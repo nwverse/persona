@@ -5,7 +5,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/claudeplugin"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -40,16 +40,3 @@ func cachedClaudePluginStatus() *proto.ClaudePlugin {
 	}
 	return nil
 }
-
-// checkClaudePlugin is the white-box entry point the retained node tests use.
-func checkClaudePlugin(ctx context.Context, lang i18n.Lang, fix bool,
-	do func(context.Context, claudeplugin.Op) (proto.ClaudePlugin, error)) (DoctorCheck, bool, bool) {
-	return doctor.CheckClaudePlugin(ctx, lang, fix, do)
-}
-
-// formatClaudePluginCheck is the white-box projection entry point.
-func formatClaudePluginCheck(lang i18n.Lang, st proto.ClaudePlugin, err error, fixed bool) (DoctorCheck, bool, bool) {
-	return doctor.FormatClaudePluginCheck(lang, st, err, fixed)
-}
-
-var _ = doctor.DoctorOK

@@ -5,6 +5,7 @@
 import type { TopicPoint } from "./kb-points";
 import { formatDate, t } from "../i18n";
 import { contextBody } from "./context-body";
+import { characters } from "./first-character";
 import type { Session } from "./types";
 
 export const KB_KINDS = ["projects", "topics", "chats", "people", "docs", "meetings", "events", "recordings"] as const;
@@ -52,8 +53,37 @@ export interface KBEntry {
   source?: string;
   /** recordings: the id of the imported meeting it overlaps, as the meetings list has it (#8872) */
   meeting_id?: string;
+  /** events and recordings: clock span when known (omitted for undated entries) */
+  start_at?: string;
+  end_at?: string;
+  /** recordings: duration in seconds when known */
+  duration?: number;
+  /** events: validated http(s) join link (unsafe schemes omitted) */
+  url?: string;
+  /** events: location or calendar origin when known */
+  where?: string;
+  /** recordings: matched calendar event or imported meeting reference */
+  meeting_ref?: { kind: string; id: string; name?: string };
+  /** recordings: number of minutes versions written (omitted when 0) */
+  minutes_version?: number;
+  /** recordings: minutes lifecycle ("pending", "ready", "failed"); absent when not applicable */
+  minutes_state?: string;
+  /** events: recordings linked to this calendar event (GET /api/v1/kb/events) */
+  recordings?: KBEventRecording[] | null;
   /** recordings in the meetings list (this client's, `mergeMeetingLists` in views/knowledge/meetings.ts): the imported meeting it stands for (#8872) */
   imported?: KBEntry;
+}
+
+/** A compact recording summary attached to a calendar event in GET /api/v1/kb/events. */
+export interface KBEventRecording {
+  id: string;
+  name: string;
+  recording_kind?: string;
+  start_at?: string;
+  end_at?: string;
+  duration?: number;
+  minutes_version?: number;
+  minutes_state?: string;
 }
 
 /** Why a stored recording's in-flight work is paused on the hub (#15214): closed so an unknown reason from a newer hub
@@ -120,6 +150,10 @@ export interface KBDetail {
   recap?: DayRecap | null;
   /** recordings: why in-flight work (minutes, recap or upload) is paused on the hub ("module_off"); absent otherwise (#15214) */
   paused?: string;
+  /** recordings (owner-private): real-time auto-explanations generated during the meeting. */
+  explanations?: LiveExplanation[] | null;
+  /** recordings (owner-private): independent direct private Q&A entries recorded during the meeting. */
+  private_asks?: PrivateAsk[] | null;
   /** topics: the knowledge points (docs/assistant/knowledge.md "Knowledge points"). */
   points?: TopicPoint[] | null;
 }
@@ -331,6 +365,52 @@ export interface RecordingLive {
   more?: boolean;
   topics?: unknown;
   topics_at?: string;
+  /** Per-meeting real-time auto-explainer state, owner-private explanation cards, and direct private Q&As. */
+  explainer?: MeetingExplainerState;
+  explanations?: LiveExplanation[] | null;
+  explanations_at?: string;
+  private_asks?: PrivateAsk[] | null;
+  private_ask_enabled?: boolean;
+  private_ask_mode?: string;
+}
+
+/** Per-meeting state of the real-time auto-explainer (`GET /api/v1/recordings/{id}/live`). */
+export interface MeetingExplainerState {
+  enabled: boolean;
+  context?: string;
+  context_set?: boolean;
+  updated_at?: string;
+}
+
+/** One owner-private real-time explanation card generated during a meeting. */
+export interface LiveExplanation {
+  id: string;
+  term: string;
+  at: number;
+  clock?: string;
+  explanation: string;
+  norm_key?: string;
+  created_at?: string;
+}
+
+/** One owner-private direct Q&A entry persisted on the recording. */
+export interface PrivateAsk {
+  id: string;
+  question: string;
+  mode?: "direct" | "main_chat" | string;
+  at?: number;
+  clock?: string;
+  conversation?: { machine_id: string; session_id: string };
+  client_msg_id?: string;
+  ref_explanation_id?: string;
+  ref_term?: string;
+  ref_at?: number;
+  state: string;
+  answer?: string;
+  model?: string;
+  error?: string;
+  asked_at: string;
+  answered_at?: string;
 }
 
 /** One line of a meeting's live log (`GET …/live?from=`): `n` its position (from 0, append-only), `start` / `end` seconds
@@ -647,7 +727,7 @@ const SKIP_INITIAL = new Set([..."#@（(【[「『《〈\"'“‘"]); // i18n-ig
 
 /** A person's or chat's tile: the first character that says something, uppercased. */
 export function initial(name: string): string {
-  for (const c of Array.from(name)) {
+  for (const c of characters(name)) {
     if (/\s/.test(c) || SKIP_INITIAL.has(c)) continue;
     return c.toUpperCase();
   }

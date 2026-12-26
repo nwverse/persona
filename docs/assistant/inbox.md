@@ -263,7 +263,7 @@ they are not listed. No relational table or connector acknowledgement protocol i
   Mail in a thread that already has an open item stays that item's, as before. The mail listing carries no
   `Delivered-To` / `X-Forwarded-To`, so forwarded mail is still not counted as direct (its rule tier is noise).
 - Mail that leaves that page (archived or deleted in the mail client, or pushed off by newer mail) follows the same rules (#5993,
-  `inbox_mail_off_page.go`): after a round applies a folder's page, its open, unread mail items with no mail on that page are
+  `inbox_mail.go` (off-page handling): after a round applies a folder's page, its open, unread mail items with no mail on that page are
   settled. One whose newest mail is past the 7 days is handled like a mail past the window on the page; for the others the manager asks
   the hub once a round which of their mails are still in the mailbox, read or not (`inbox.mail_flags`, one read-only IMAP `UID FETCH
   (FLAGS)`, at most 200 UIDs per account, the longest unasked first). Every mail read or gone means read elsewhere ("Lifecycle"); one still
@@ -324,7 +324,7 @@ Handled by the Lark plugin (formerly hub `inbox_docs.go`). Mentions / comments t
   Below, show the first mentioning row and its status (tap for a menu; selection writes directly into the document), plus "+N rows." Open `InboxDocDetailView`:
   Open base (in-App document reader), one card per row (fields + a menu per status column), and reply destination.
 - Tests: row detection, status columns, fingerprints, reply targets, AI-change validation, plus a live change-and-restore test on your own demo document. Since #1571 these live with Lark Inbox in the Lark plugin (formerly hub `inbox_docs_test.go`, TestDocsLive).
-  This repository retains `inbox_agent_test.go` / `inbox_golden_test.go` for block types (`assistant/inbox_blocks.go`) and UI `InboxDocTests` (`MOCK_DOCS=1`). Never test on someone else's sheet.
+  This repository retains `inbox_agent_test.go` / `inbox_golden_test.go` for block types (`assistant/inbox_connectors.go`) and UI `InboxDocTests` (`MOCK_DOCS=1`). Never test on someone else's sheet.
 
 ### Lark via lark-cli: watched document comments (#2691)
 
@@ -412,7 +412,8 @@ a summary up to 40 characters, and a short reason:
   its tier. A standalone pending suggestion stays available while later activity is triaged. The AI twin and policies
   treat a provisional rule tier like a triaged one (`tiered()`). With no model set up, or a held connection, the rule tier stays as before.
   Connector items use their rule-provided fallback (`tier`). Model-triaged items (empty `tier`) from hub-owned connectors (GitHub, Telegram, Messages) still fall back to noise.
-  **Plugin-provided connectors have no fallback**: noise would silently hide items the user must see (below).
+  **Plugin-provided connectors have no fallback**: noise would silently hide items the user must see (below). With triage
+  switched off by the owner, their new items come in as FYI instead of waiting (below).
 - **Scope (requested 2026-11-04)**: "Triage before admission" and "No admission without fallback" below **apply only to plugin-provided connectors** (installed plugins or plugins in the manager's manager.json, not bundled personad connectors;
   currently the Lark extension). Hub-owned mail, GitHub, Telegram, and Messages behave unchanged: new items appear immediately, then triage in the background; timing and fallback (no rule tier means noise) remain as before.
   Identify by plugin ownership (`extensionConnectors`, recorded when hub starts a plugin connector and passed each round as `InboxSource.extension`), not name.
@@ -421,6 +422,12 @@ a summary up to 40 characters, and a short reason:
 - **Triage before admission (#1644)**: hold new plugin-connector items aside for a collection round (`inbox_admit.go`). After collection, triage in the background; only then write to the database and list them:
   - Model succeeds: use its tier and summary.
   - Model fails, fallback exists: admit by fallback with "Rule-based." When the model errored or was too slow that tier is provisional and retried as above (`rule_of`, #8298); under no model or a held connection it is final.
+  - The owner switched automatic Inbox triage off (`inbox_triage_enabled: false`): no model is called and there is no
+    answer to wait for, so an item with no fallback comes in as FYI with "Rule-based." (`inboxcontext.AdmitTier`), one
+    with a fallback in that tier, and neither counts as waiting in the triage status. Mutes, the privacy boundary and
+    policies apply as usual. An item held by its backoff (below) comes in the next round. The tier is final: switching
+    triage back on does not sort these items again until they get new activity. Only the switch does this
+    (`models.IsPurposeDisabled`); a model that is not set up is the next case.
   - Model fails, no fallback: **do not write this round**. Do not store hidden rows (hard to inspect). The connector answers `inbox.collect` from its own memory and resubmits next round, naturally retrying until the model works.
     A failed or slow call is asked again the next round once, then backs off (see "Triage pacing" below): the item stays
     held with its last failure in the triage status meanwhile. No model or a held connection makes no call and does not back off.
@@ -814,8 +821,7 @@ Each item can be filed under a **folder path**: a `/`-separated string such as `
 ## Events and handling chain (phase 1, 2026-11-05)
 
 Requirements are in the team's design description "Inbox evolution, phase 1." Existing items are **events**: arrival, triage, manager handling, result, user confirmation, and execution all happen on one item,
-with a chronological **handling chain**. Additive only: IDs, sources, existing fields / APIs unchanged; only a new Working state. Code: `assistant/inbox_events.go` (chain, sections, relationships),
-`inbox_handling.go` (handling chats and suggestion shape). All fields optional; old hubs send none (Apps keep sectioning by `tier`), and old Apps ignore them.
+with a chronological **handling chain**. Additive only: IDs, sources, existing fields / APIs unchanged; only a new Working state. Code: `assistant/inbox_events.go` (chain, sections, relationships, handling chats and suggestion shape). All fields optional; old hubs send none (Apps keep sectioning by `tier`), and old Apps ignore them.
 
 **Added item fields** (included in lists, details, and all item-returning APIs):
 
@@ -1115,7 +1121,7 @@ To-dos do not store a separate tree. Code: `assistant/inbox_parent.go`.
 
 - **Origin** (`by`): a new event continuing an earlier one from grouping (`continues`), connector `InboxThing.parent` (`connector`), or user-set (`user`).
   Automatic values never overwrite user values; connector values may overwrite `continues`, not vice versa.
-- **Set**: `PUT /api/v1/inbox/{id}/parent {kind, id}`; `null` or `{}` removes it (no DELETE, avoiding collision with `DELETE /api/v1/inbox/mutes/{id}`).
+- **Set**: `PUT /api/v1/inbox/{id}/parent {kind, id}`; `null` or `{}` removes it (no DELETE, avoiding collision with `DELETE /api/v1/inbox/mutes/{id}`). An extension puts an item only under a to-do it is shown and an entry it sees; any other to-do answers 404 `todo_not_found`, as one that does not exist ([extensions.md](../extensions/extensions.md) "Never shown to extensions").
   Item parents must exist (404 otherwise); no cycles, at most 8 ancestor levels (409 otherwise). IDs up to 256 characters, no control characters (400). Return updated item.
 - **Read a thread**: `GET /api/v1/inbox/tree/{kind}/{id...}` returns `{node, item?, ancestors, children}`. `ancestors` nearest first (last may be a to-do / session / personal Agent without an item,
   or an item no longer in Inbox, with no `item`); `children` are direct child items, oldest start time first. `kind` may be `todo` / `session` / `agent` to list items growing from it.
@@ -1581,7 +1587,7 @@ serves: everyone reading the Inbox on the Assistant side; it adds no setting and
 
 - **What an item offers is the manager's** (#19151): every listed item carries `can_reply` and `can_draft`, its suggestion
   `actions`, and the item's page `handoff` (presets and eligible destinations). The rules are `server/internal/assistant/inboxoffer` (a
-  domain core) with its adapter `inboxofferadapt`, called from `assistant/inbox_offers.go`; the wire shapes are
+  domain core) with its adapter `inboxofferadapt`, called from `assistant/inbox.go` (item offers and reply routes) and `assistant/inbox_handoff.go` (handoff offers); the wire shapes are
   `schema/wire/inbox-offers.schema.json` and the shared cases `spec/fixtures/inbox-offers`. Fields are in
   `docs/protocol/protocol.md` ("Item offers"). A suggestion's actions end with `later` (#24104), which puts the card
   aside where a conversation shows it, on that device only, except on a reply whose target conversation changed.
@@ -1723,7 +1729,7 @@ serves: everyone reading the Inbox on the Assistant side; it adds no setting and
   nobody there follows the other side's answer) and an Agent started (as that conversation's own task; the chain's `agent` entry links it). A confirmed conclusion files the item as
   usual; a processing conversation still on the item is told it is over.
   **The write-back in the chat** (#5932): a reply or a conclusion handed in that way is also a card in that conversation (feed kind `inbox_suggestion`,
-  `assistant/inbox_handoff_card.go`; `docs/protocol/protocol.md` "Tasks and the chat feed"), under the turn that wrote it: the item's title and source, its
+  `assistant/inbox_handoff.go`; `docs/protocol/protocol.md` "Tasks and the chat feed"), under the turn that wrote it: the item's title and source, its
   recap folded to three lines, the reply (editable) or the conclusion, and Send / Got It with Later. The card is a snapshot of that suggestion version; the
   apps read the item for the rest, so the item stays the one home of the request and Needs you counts it once: while the item's suggestion is still that
   version from that conversation the card confirms it (`POST /api/v1/inbox/{id}/suggestion`, the same path as the item's card); otherwise it says how it
@@ -1751,7 +1757,7 @@ serves: everyone reading the Inbox on the Assistant side; it adds no setting and
   - **Key:** the item's source plus its most specific mute option (`repo`, else `chat`, else `sender`), in the hub group.
   - **Next item from that source:** starts on that target, marked **Last time**. Nothing is sent until the user sends. An item without one of those options starts as before (the bar's last target, the sheet's Main Chat).
   - **The remembered Agent can't take it now** (it has ended, can't take messages or its computer is offline: the same test as the Agents offered): Main Chat stands in, with a line saying so.
-  - **Visible Mark as Done:** on iPhone, iPad and the Mac, a preselected Agent leaves Mark as Done off, like every other default target; only the user's explicit choice turns it on. The bar's toast says "· marking done" / "· marked done" only for that choice, and the sheet shows its toggle.
+  - **Visible Mark as Done:** on iPhone, iPad and the Mac, a preselected Agent leaves Mark as Done off, like every other default target; only the user's explicit choice turns it on. The bar's toast says "· marking done" / "· marked done" only for that choice, and the sheet shows its toggle. When the Agent can't take the message now and the assistant keeps it to send later (#10194), nothing is marked done, whatever the choice: the toast says that it will be handed over automatically and that the item is not marked done.
   - **Storage:** local to the device, ids only, the 200 most recent sources, not synced, and forgotten with the group (`forgetGroups`, `unpair`).
   iOS and Mac (`InboxHandOffModel`) send it with one `client_id` per hand-off. Whenever the answer leaves open whether the text went (no answer or a timeout, the connection lost
   midway, a 5xx without a `code` from something in front of the hub or from the hub unable to keep its receipt, `assistant_in_doubt`, `delivered: unknown` or `yes`, the node lost

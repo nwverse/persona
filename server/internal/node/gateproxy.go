@@ -22,16 +22,18 @@ import (
 
 	"github.com/nwverse/persona/server/internal/actionbatch"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/actionbatchgate"
 	"github.com/nwverse/persona/server/internal/node/execpolicy"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/sessionexec"
 )
 
 // The command gates' credentials stay in the node (#1317). An assistant process gets, for a gate with Auth, its
@@ -103,6 +105,9 @@ type gateProxy struct {
 
 	// reporting holds a slot for each report to the manager in flight (gateReportsMax).
 	reporting chan struct{}
+
+	// sp is the lazy loopback attribution proxy sharing this gateProxy's owner lifecycle.
+	sp sourceproxy.Lazy
 }
 
 // gateSessionKey identifies one idempotent session-scoped proxy lease.
@@ -392,6 +397,7 @@ func (p *gateProxy) releaseSessions(sessions []string) {
 	if p == nil || len(sessions) == 0 {
 		return
 	}
+	p.sp.ReleaseSessions(sessions)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if len(p.sessionLeases) == 0 {
@@ -485,6 +491,7 @@ func (p *gateProxy) remoteSession(session string) bool {
 
 // close stops listening (tests; the node's proxy lives as long as the node).
 func (p *gateProxy) close() {
+	defer p.sp.Close()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.ln != nil {
@@ -673,17 +680,17 @@ func (p *gateProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		taintEnf = te.taintEnforcesSession(session)
 	}
 	var rewriteBody []byte
-	switch larkDecision(cfg, c) {
+	switch larkgate.LarkDecision(cfg, c) {
 	case "allow":
 		// A call larkCheck confirmed and a rule allows too (a space, remote runtime, or tainted enforcing conversation confirms what a rule allows)
 		// was let through by the card: it uses up its grant, as a confirmed call does. In those conversations
 		// a write goes only so: a rule's allow is not the phone's yes.
 		if owner, proof, rewrite, ok := p.take(n.gateStore(), snapshot, gk, actual, body, isJSON, taintEnf); ok {
 			session, through, rewriteBody = firstNonEmpty(owner, session), proof, rewrite
-		} else if (gk.space || gk.remote || taintEnf || n.isRemoteRuntimeSession(session)) && !larkGateRead(g, c) {
+		} else if (gk.space || gk.remote || taintEnf || n.isRemoteRuntimeSession(session)) && !larkgate.LarkGateRead(g, c) {
 			gateNeedsPhone(w, command, c)
 			return
-		} else if rule, ok := firstLarkForGate(g, c); ok {
+		} else if rule, ok := larkgate.FirstLarkForGate(g, c); ok {
 			through = proto.LarkLetThrough{Kind: proto.LarkThroughRule, Rule: &rule}
 		}
 	case "deny":
@@ -715,7 +722,7 @@ func (p *gateProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				c.OpaqueBody = true
 			}
 		}
-		if larkDecision(cfg, c) == "deny" {
+		if larkgate.LarkDecision(cfg, c) == "deny" {
 			gateRefuse(w, http.StatusForbidden, "这个操作按配置不允许（"+c.Method+" "+c.Path+"）。")
 			return
 		}
@@ -727,7 +734,7 @@ func (p *gateProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.TransferEncoding = nil
 	}
 	var replyBuf *nodekit.GateReplyCopy
-	if !larkGateRead(g, c) {
+	if !larkgate.LarkGateRead(g, c) {
 		replyBuf = nodekit.NewGateReplyCopy(gateReplyMax, gunzipCapped)
 	}
 	sw := nodekit.NewGateStatusWriter(w, replyBuf, gateJSON)
@@ -735,7 +742,7 @@ func (p *gateProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// http.ErrAbortHandler then): the API had taken the write by the time it answered 2xx. A client that went away
 	// before the API answered leaves no 2xx, and whether the API executed the call is not known: nothing is told.
 	defer func() {
-		if sw.Code()/100 == 2 && !larkGateRead(g, c) {
+		if sw.Code()/100 == 2 && !larkgate.LarkGateRead(g, c) {
 			p.reportSent(n, proto.LarkSent{Command: command, Method: c.Method, Path: c.Path, SessionID: session, Account: c.Account, LetThrough: through}, body, isJSON && !c.OpaqueBody, sw.Reply())
 		}
 	}()

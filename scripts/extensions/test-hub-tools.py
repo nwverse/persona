@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -90,6 +91,79 @@ class RulesTests(unittest.TestCase):
         for m in ({'id': 'x'}, {'contributes': {}}, {'contributes': {'mcp_tools': {}}}, {'contributes': []},
                   {'contributes': {'mcp_tools': [{'description': 'no id'}, 'x', None]}}):
             self.assertEqual(hub_tools.check_manifest('x', m, HUB), [], m)
+
+    HEALTH_NAMES = ('health_devices_query', 'health_tell_list', 'health_tell_receive',
+                    'health_workout_receipt', 'health_workout_report')
+
+    def test_host_owner_may_declare_its_reserved_family(self):
+        # The hub's own health_intake reserves health_; the claimed health extension owns the host-managed device
+        # offers, so its manifest may declare the same names for older managers.
+        tools = ['health_intake', 'health_strength']
+        owners = {'health': list(self.HEALTH_NAMES)}
+        self.assertEqual(
+            hub_tools.check_manifest('health', with_tools('health', *self.HEALTH_NAMES), tools, owners), [])
+
+    def test_host_owner_still_cannot_declare_an_unowned_family_member(self):
+        owners = {'health': list(self.HEALTH_NAMES)}
+        bad = hub_tools.check_manifest('health', with_tools('health', 'health_evil'), ['health_intake'], owners)
+        self.assertEqual(len(bad), 1, bad)
+        self.assertIn("'health_evil' starts like the hub's own tools (health_intake)", bad[0])
+        # Ownership explains the prefix collision, so the generic "the id must change" line must not be raised.
+        self.assertFalse(any('must change' in line for line in bad), bad)
+
+    def test_host_owner_exemption_does_not_cross_extension_ids(self):
+        owners = {'health': list(self.HEALTH_NAMES)}
+        bad = hub_tools.check_manifest('ask', with_tools('ask', 'ask_more'), ['ask_user'], owners)
+        self.assertTrue(any("'ask_more' starts like the hub's own tools (ask_user)" in b for b in bad), bad)
+
+    def test_host_owner_still_must_obey_the_prefix_rule(self):
+        owners = {'health': list(self.HEALTH_NAMES)}
+        bad = hub_tools.check_manifest('health', with_tools('health', 'other_find'), ['health_intake'], owners)
+        self.assertTrue(any("'other_find' must start with the extension prefix health_" in b for b in bad), bad)
+
+    def test_without_owners_the_reserved_family_rule_is_unchanged(self):
+        bad = hub_tools.check_manifest('health', with_tools('health', *self.HEALTH_NAMES), ['health_intake'])
+        self.assertEqual(len(bad), 6, bad)
+        self.assertIn('the extension id must change', bad[0])
+
+
+class HostOwnersTests(unittest.TestCase):
+    def write(self, data):
+        d = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        p = d / 'hub-host-tools.json'
+        p.write_text(json.dumps(data))
+        return str(p)
+
+    def test_the_committed_owner_list(self):
+        owners = hub_tools.load_host_tools()
+        self.assertEqual(owners['health'], ['health_devices_query', 'health_tell_list', 'health_tell_receive',
+                                           'health_workout_receipt', 'health_workout_report'])
+        with open(hub_tools.HOST_TOOLS_PATH, encoding='utf-8') as f:
+            data = json.load(f)
+        self.assertEqual(set(data), {'source', 'owners'})
+        self.assertIn('healthhost', data['source'])
+
+    def test_owner_file_is_validated(self):
+        good = {'source': 'test offers', 'owners': {'health': ['health_a', 'health_b']}}
+        self.assertEqual(hub_tools.load_host_tools(self.write(good)),
+                         {'health': ['health_a', 'health_b']})
+        bad_files = (
+            dict(good, extra=1),
+            {'source': 'x'},
+            {'source': '', 'owners': {'health': ['health_a']}},
+            {'source': 'x', 'owners': {}},
+            {'source': 'x', 'owners': {'Health': ['health_a']}},
+            {'source': 'x', 'owners': {'health': []}},
+            {'source': 'x', 'owners': {'health': ['health_b', 'health_a']}},
+            {'source': 'x', 'owners': {'health': ['health_a', 'health_a']}},
+            {'source': 'x', 'owners': {'health': ['bad-name']}},
+            {'source': 'x', 'owners': {'health': ['other_a']}},
+            {'source': 'x', 'owners': {'health': 'health_a'}},
+        )
+        for bad in bad_files:
+            with self.assertRaises(ValueError, msg=bad):
+                hub_tools.load_host_tools(self.write(bad))
 
 
 class ListTests(unittest.TestCase):
@@ -173,10 +247,10 @@ class RepositoryTests(unittest.TestCase):
         self.addCleanup(setattr, manifest, 'ROOT', old)
 
     def test_every_extension_here_passes(self):
-        tools = hub_tools.load()
+        tools, owners = hub_tools.load(), hub_tools.load_host_tools()
         for extension_id in manifest.ids():
-            self.assertEqual(hub_tools.check_manifest(extension_id, manifest.load(extension_id), tools), [],
-                             extension_id)
+            self.assertEqual(
+                hub_tools.check_manifest(extension_id, manifest.load(extension_id), tools, owners), [], extension_id)
 
     def test_manifest_check_refuses_a_hub_family(self):
         # What #1807 merged: scripts/manifest.py check (run by scripts/ci.sh) now fails on it.
@@ -201,6 +275,247 @@ class RepositoryTests(unittest.TestCase):
         self.assertIn('persona_\tpersona_settings', r.stdout.splitlines())
         r = subprocess.run([sys.executable, '-I', str(HERE / 'hub_tools.py'), 'nonsense'], capture_output=True, text=True)
         self.assertEqual(r.returncode, 2)
+
+
+class EntryTypeTests(unittest.TestCase):
+    def test_family_and_prefix_reject_non_strings_and_empty(self):
+        for bad in (None, 1, 1.5, b'kb_search', '', []):
+            with self.assertRaises(ValueError, msg=bad):
+                hub_tools.family(bad)
+            with self.assertRaises(ValueError, msg=bad):
+                hub_tools.prefix(bad)
+
+    def test_check_manifest_defends_a_non_string_extension_id(self):
+        for bad in (None, 7, '', b'health'):
+            with self.assertRaises(ValueError, msg=bad):
+                hub_tools.check_manifest(bad, with_tools('health', 'health_get'), HUB)
+
+    def test_a_malformed_manifest_with_a_string_id_is_still_left_to_the_schema(self):
+        for m in ({'contributes': {'mcp_tools': 'nope'}}, {'contributes': []}, None):
+            self.assertEqual(hub_tools.check_manifest('health', m, HUB), [], m)
+
+    def test_empty_tool_id_is_reported_and_later_items_are_checked(self):
+        # Regression: an {"id": ""} entry appended the prefix diagnostic and then family("") raised, aborting the
+        # whole-repo pass in manifest.py. The empty id is reported, the family check is skipped for it, and the
+        # following entries are still inspected and reported.
+        m = with_tools('notes', '', 'other_find', 'ask_more')
+        bad = hub_tools.check_manifest('notes', m, HUB)
+        self.assertTrue(bad, bad)
+        joined = '\n'.join(bad)
+        self.assertIn("'' must start with the extension prefix notes_", joined)
+        self.assertIn("'other_find' must start with the extension prefix notes_", joined)
+        self.assertTrue(any("'ask_more' starts like the hub's own tools (ask_user)" in line for line in bad), bad)
+        self.assertFalse(any("'' starts like" in line for line in bad), bad)
+
+    def test_family_still_rejects_an_empty_string_directly(self):
+        # The check_manifest skip above must not loosen the family() entry contract.
+        with self.assertRaises(ValueError):
+            hub_tools.family('')
+
+
+class StrictJsonTests(unittest.TestCase):
+    REVISION = 'a' * 40
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def write_file(self, name, payload):
+        path = self.tmp / name
+        if isinstance(payload, bytes):
+            path.write_bytes(payload)
+        else:
+            path.write_text(payload, encoding='utf-8')
+        return str(path)
+
+    def hub_payload(self, **overrides):
+        data = {'source': hub_tools.SOURCE, 'revision': self.REVISION, 'tools': ['a_b']}
+        data.update(overrides)
+        return json.dumps(data)
+
+    def owner_payload(self, **overrides):
+        data = {'source': 'test offers', 'owners': {'health': ['health_a']}}
+        data.update(overrides)
+        return json.dumps(data)
+
+    def test_load_rejects_duplicate_keys(self):
+        text = ('{"source": "first", "revision": "%s", "tools": ["a_b"], "source": "second"}'
+                % self.REVISION)
+        with self.assertRaisesRegex(ValueError, 'duplicate JSON key'):
+            hub_tools.load(self.write_file('hub-tools.json', text))
+
+    def test_load_rejects_non_standard_constants(self):
+        for constant in ('NaN', 'Infinity', '-Infinity'):
+            text = '{"source": "s", "revision": "%s", "tools": [%s]}' % (self.REVISION, constant)
+            with self.assertRaisesRegex(ValueError, 'constant'):
+                hub_tools.load(self.write_file('hub-tools.json', text))
+
+    def test_load_rejects_invalid_utf8(self):
+        raw = b'{"source": "\xff\xfe", "revision": "%s", "tools": ["a_b"]}' % self.REVISION.encode()
+        with self.assertRaisesRegex(ValueError, 'UTF-8'):
+            hub_tools.load(self.write_file('hub-tools.json', raw))
+
+    def test_load_requires_a_nonempty_string_source(self):
+        good = {'source': hub_tools.SOURCE, 'revision': self.REVISION, 'tools': ['a_b']}
+        for bad_source in ('', '   ', 42, None, ['x']):
+            data = dict(good, source=bad_source)
+            with self.assertRaises(ValueError, msg=bad_source):
+                hub_tools.load(self.write_file('hub-tools.json', json.dumps(data)))
+        # A source may carry surrounding whitespace; only a blank value is refused.
+        data = dict(good, source='  copied from the hub  ')
+        self.assertEqual(hub_tools.load(self.write_file('hub-tools.json', json.dumps(data))), ['a_b'])
+
+    def test_load_host_tools_rejects_duplicate_keys(self):
+        text = ('{"source": "first", "owners": {"health": ["health_a"]}, "owners": {}}')
+        with self.assertRaisesRegex(ValueError, 'duplicate JSON key'):
+            hub_tools.load_host_tools(self.write_file('hub-host-tools.json', text))
+
+    def test_load_host_tools_rejects_non_standard_constants(self):
+        for constant in ('NaN', 'Infinity', '-Infinity'):
+            text = '{"source": "s", "owners": {"health": [%s]}}' % constant
+            with self.assertRaisesRegex(ValueError, 'constant'):
+                hub_tools.load_host_tools(self.write_file('hub-host-tools.json', text))
+
+    def test_load_host_tools_rejects_invalid_utf8(self):
+        raw = b'{"source": "\xff", "owners": {"health": ["health_a"]}}'
+        with self.assertRaisesRegex(ValueError, 'UTF-8'):
+            hub_tools.load_host_tools(self.write_file('hub-host-tools.json', raw))
+
+
+class ScanBoundaryTests(unittest.TestCase):
+    def setUp(self):
+        self.root = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        self.tools_dir = self.root / hub_tools.PROMPTS_MCP / 'assistant'
+        self.tools_dir.mkdir(parents=True)
+        (self.tools_dir / 'kb_search.md').write_text('A tool.\n')
+
+    def test_persona_must_be_a_nonempty_string(self):
+        for bad in ('', None, 42, b'checkout'):
+            with self.assertRaises(ValueError, msg=bad):
+                hub_tools.scan(bad)
+
+    def test_symlinked_tool_file_is_refused(self):
+        outside = self.root / 'outside-tool.md'
+        outside.write_text('not part of the checkout\n')
+        os.symlink(outside, self.tools_dir / 'outside_tool.md')
+        with self.assertRaisesRegex(ValueError, 'symlink'):
+            hub_tools.scan(str(self.root))
+
+    def test_symlinked_tool_directory_is_refused(self):
+        foreign_dir = self.root / 'outside-tools' / 'agents'
+        foreign_dir.mkdir(parents=True)
+        (foreign_dir / 'foreign_tool.md').write_text('not part of the checkout\n')
+        os.symlink(foreign_dir, self.root / hub_tools.PROMPTS_MCP / 'agents')
+        with self.assertRaisesRegex(ValueError, 'symlink'):
+            hub_tools.scan(str(self.root))
+
+    def test_symlinked_mcp_directory_itself_is_refused(self):
+        real_mcp = self.root / 'outside-mcp'
+        (real_mcp / 'assistant').mkdir(parents=True)
+        (real_mcp / 'assistant' / 'foreign_tool.md').write_text('outside\n')
+        persona = self.root / 'checkout'
+        (persona / 'server' / 'internal' / 'prompts').mkdir(parents=True)
+        os.symlink(real_mcp, persona / hub_tools.PROMPTS_MCP)
+        with self.assertRaisesRegex(ValueError, 'symlink'):
+            hub_tools.scan(str(persona))
+
+
+class UpdateBoundaryTests(unittest.TestCase):
+    SHA = 'b' * 40
+
+    def setUp(self):
+        self.root = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        tools_dir = self.root / hub_tools.PROMPTS_MCP / 'assistant'
+        tools_dir.mkdir(parents=True)
+        for name in ('kb_search', 'persona_settings'):
+            (tools_dir / (name + '.md')).write_text('A tool.\n')
+        self.out = self.root / 'hub-tools.json'
+        old_path = hub_tools.PATH
+        hub_tools.PATH = str(self.out)
+        self.addCleanup(setattr, hub_tools, 'PATH', old_path)
+
+    def git_result(self, stdout=SHA + '\n', returncode=0, stderr=''):
+        return subprocess.CompletedProcess(args=['git', 'rev-parse', 'HEAD'],
+                                         returncode=returncode, stdout=stdout, stderr=stderr)
+
+    def run_update(self):
+        with redirect_stdout(io.StringIO()) as stdout:
+            hub_tools.update(str(self.root))
+        return stdout.getvalue()
+
+    def test_git_timeout_is_a_value_error(self):
+        expired = subprocess.TimeoutExpired(cmd=['git'], timeout=30)
+        with mock.patch.object(hub_tools.subprocess, 'run', side_effect=expired):
+            with self.assertRaises(ValueError):
+                hub_tools.update(str(self.root))
+        self.assertFalse(self.out.exists())
+
+    def test_missing_git_is_a_value_error(self):
+        missing = FileNotFoundError(2, 'No such file or directory', 'git')
+        with mock.patch.object(hub_tools.subprocess, 'run', side_effect=missing):
+            with self.assertRaises(ValueError):
+                hub_tools.update(str(self.root))
+        self.assertFalse(self.out.exists())
+
+    def test_invalid_commit_sha_is_refused(self):
+        for bad_sha in ('main', 'abc123', 'A' * 40, 'g' * 40, 'x' * 39):
+            with mock.patch.object(hub_tools.subprocess, 'run',
+                                    return_value=self.git_result(stdout=bad_sha + '\n')):
+                with self.assertRaisesRegex(ValueError, 'commit'):
+                    hub_tools.update(str(self.root))
+            self.assertFalse(self.out.exists(), bad_sha)
+
+    def test_git_nonzero_exit_is_still_a_value_error(self):
+        result = self.git_result(stdout='', returncode=1, stderr='fatal: not a git repository')
+        with mock.patch.object(hub_tools.subprocess, 'run', return_value=result):
+            with self.assertRaises(ValueError):
+                hub_tools.update(str(self.root))
+        self.assertFalse(self.out.exists())
+
+    def test_update_writes_atomically_and_leaves_no_temp_file(self):
+        with mock.patch.object(hub_tools.subprocess, 'run', return_value=self.git_result()):
+            output = self.run_update()
+        self.assertIn('2 tools at %s' % self.SHA, output)
+        raw = self.out.read_bytes()
+        data = json.loads(raw.decode('utf-8'))
+        self.assertEqual(data['revision'], self.SHA)
+        self.assertEqual(data['tools'], ['kb_search', 'persona_settings'])
+        self.assertEqual(hub_tools.load(str(self.out)), ['kb_search', 'persona_settings'])
+        self.assertEqual(self.out.stat().st_mode & 0o777, 0o644)
+        leftovers = [p.name for p in self.root.iterdir() if p.name.startswith('.hub-tools.')]
+        self.assertEqual(leftovers, [])
+
+    def test_replace_failure_keeps_the_previous_file_and_cleans_temp(self):
+        previous = hub_tools.dumps('c' * 40, ['kb_search'])
+        self.out.write_text(previous, encoding='utf-8')
+        original = self.out.read_bytes()
+        with mock.patch.object(hub_tools.subprocess, 'run', return_value=self.git_result()), \
+                mock.patch.object(hub_tools.os, 'replace', side_effect=OSError('boom')):
+            with self.assertRaises(OSError):
+                hub_tools.update(str(self.root))
+        self.assertEqual(self.out.read_bytes(), original)
+        leftovers = [p.name for p in self.root.iterdir() if p.name.startswith('.hub-tools.')]
+        self.assertEqual(leftovers, [])
+
+    def test_update_without_fchmod_still_writes_atomically(self):
+        # Windows has no os.fchmod; update() must take the chmod-by-path fallback instead of raising AttributeError.
+        original_fchmod = getattr(os, 'fchmod', None)
+        if original_fchmod is not None:
+            del os.fchmod
+        try:
+            with mock.patch.object(hub_tools.subprocess, 'run', return_value=self.git_result()):
+                output = self.run_update()
+        finally:
+            if original_fchmod is not None:
+                os.fchmod = original_fchmod
+        self.assertIn('2 tools at %s' % self.SHA, output)
+        data = json.loads(self.out.read_text())
+        self.assertEqual(data['revision'], self.SHA)
+        self.assertEqual(data['tools'], ['kb_search', 'persona_settings'])
+        leftovers = [p.name for p in self.root.iterdir() if p.name.startswith('.hub-tools.')]
+        self.assertEqual(leftovers, [])
 
 
 if __name__ == '__main__':

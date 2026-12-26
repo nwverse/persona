@@ -30,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
+	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
@@ -251,9 +252,9 @@ type gradingStore struct {
 	landThenFail int
 }
 
-// startPayload is startPayloadIn in the default language.
+// startPayload is pushapp.StartPayloadIn in the default language.
 func startPayload(st FleetState, now time.Time, quiet bool) map[string]any {
-	return startPayloadIn(i18n.Default, st, now, quiet)
+	return pushapp.StartPayloadIn(i18n.Default, st, now, quiet)
 }
 
 // interactionPayload is interactionPayloadIn in the default language.
@@ -491,11 +492,17 @@ type fakePublisher struct {
 	asked   func(path string) // every request's path, if set (tests that count downloads)
 }
 
+// updateTestMux is a mux with the component-owned update API mounted for the root's HTTP tests.
+func updateTestMux(u *updater) *http.ServeMux {
+	mux := http.NewServeMux()
+	u.routesDeps().RegisterRoutes(mux)
+	return mux
+}
+
 // getUpdate is GET /api/v1/hub/update as the app reads it: the view and the raw fields.
 func getUpdate(t *testing.T, u *updater) (updateView, map[string]any) {
 	t.Helper()
-	api := http.NewServeMux()
-	u.routes(api)
+	api := updateTestMux(u)
 	w := httptest.NewRecorder()
 	api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/hub/update", nil))
 	if w.Code != http.StatusOK {

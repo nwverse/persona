@@ -2,6 +2,8 @@ package recordingwire
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,6 +37,12 @@ const (
 	// CalendarAhead is how long before a recording a calendar item or imported meeting may start and still be the one
 	// it recorded (InMatchWindow).
 	CalendarAhead = 15 * time.Minute
+	// MatchVersionSpanOverlap marks a recording matched using event span overlap (rather than start-only CalendarAhead).
+	MatchVersionSpanOverlap = 1
+	// BackfillBatchLimit caps historical calendar-link backfill writes per matchRecordings round.
+	BackfillBatchLimit = 20
+	// BackfillThrottle paces consecutive historical calendar-link backfill writes to avoid disk I/O bursts.
+	BackfillThrottle = 100 * time.Millisecond
 	// MinutesHubWait is how long a hub-mode meeting's minutes wait for its final transcript after the complete upload.
 	MinutesHubWait = 45 * time.Minute
 	// SpeakersFinalWait is the minimum wait for speaker separation after the final transcript was stored (#17674).
@@ -105,6 +113,195 @@ func MatchWindow(r *Recording) (from, to time.Time, ok bool) {
 func InMatchWindow(r *Recording, at time.Time) bool {
 	from, to, ok := MatchWindow(r)
 	return ok && !at.Before(from) && at.Before(to)
+}
+
+// CalendarOverlap reports whether a calendar item with span [start, end) matches recording r.
+// When end is after start, it matches iff [start, end) overlaps [r.StartedAt, RecordingEnd(r)) and returns the
+// overlap duration. When end is absent or not after start, it falls back to InMatchWindow (the CalendarAhead=15m
+// start-only rule) and returns overlap 0.
+func CalendarOverlap(r *Recording, start, end time.Time) (overlap time.Duration, ok bool) {
+	if !r.HasClock() || start.IsZero() {
+		return 0, false
+	}
+	if !end.IsZero() && end.After(start) {
+		recEnd := RecordingEnd(r)
+		if !start.Before(recEnd) || !end.After(r.StartedAt) {
+			return 0, false
+		}
+		ovStart := r.StartedAt
+		if start.After(ovStart) {
+			ovStart = start
+		}
+		ovEnd := recEnd
+		if end.Before(ovEnd) {
+			ovEnd = end
+		}
+		return ovEnd.Sub(ovStart), true
+	}
+	if InMatchWindow(r, start) {
+		return 0, true
+	}
+	return 0, false
+}
+
+// CanBackfillCalendarMatch reports whether r was matched under an older rule with no Meeting and can safely be
+// checked against span-overlap matching without touching trimmed records or existing matches.
+func CanBackfillCalendarMatch(r *Recording) bool {
+	return r != nil && r.CanMatchCalendar() && !r.Trimmed() && r.MatchedRev >= r.Revision &&
+		r.MatchVersion < MatchVersionSpanOverlap && r.Meeting == nil
+}
+
+// ShouldUpdateBackfillName reports whether a historical backfill match may refresh r.Name (only when neither a
+// manual rename, upload title, nor AI/minutes title exists).
+func ShouldUpdateBackfillName(r *Recording) bool {
+	return r.Renamed == "" && r.Title == "" && r.AITitle == ""
+}
+
+// ApplyBackfillCalendarMatch attaches a backfilled calendar match to r without altering existing titles or minutes.
+func ApplyBackfillCalendarMatch(r *Recording, kind CalendarKind, id ItemID, name string) (updateName bool) {
+	r.Meeting = &MeetingRef{Kind: MeetingRefKind(kind), ID: id, Name: name}
+	ref := string(kind) + "/" + string(id)
+	if !slices.Contains(r.Items, ref) {
+		r.Items = append(r.Items, ref)
+	}
+	r.MatchVersion = MatchVersionSpanOverlap
+	return ShouldUpdateBackfillName(r)
+}
+
+// BackfillCalendarMatch runs the locked single-recording historical calendar-link backfill step: it re-checks
+// eligibility under Locks().Recordings, matches via match, applies the link without altering existing titles or
+// minutes, persists via PutMetaChange(ChangeLinkBackfill), and indexes on success. Returns true when a write was
+// attempted.
+func BackfillCalendarMatch(core Core, id ID, match func(*Recording) (CalendarKind, ItemID, string, bool)) bool {
+	locks := core.Locks()
+	locks.Recordings.Lock()
+	defer locks.Recordings.Unlock()
+	r, ok := core.Recording(id)
+	if !ok || !CanBackfillCalendarMatch(r) {
+		return false
+	}
+	kind, itemID, title, found := match(r)
+	if !found {
+		return false
+	}
+	if ApplyBackfillCalendarMatch(r, kind, itemID, title) {
+		r.Name = core.RecordingName(r)
+	}
+	if core.PutMetaChange(r, ChangeLinkBackfill) == nil {
+		core.Index(IndexEntry{ID: r.ID, Name: r.Name, Tagging: r.Tagging, OneLine: r.OneLine, Updated: r.StartedAt})
+	}
+	return true
+}
+
+// ClassifyMatchCandidates partitions complete recordings into due, backfill, and late-import queues.
+// Backfill candidates are ordered deterministically newest first (tie-breaking by recording ID) so capped
+// multi-round backfill resumes predictably without starving or dropping any entry.
+func ClassifyMatchCandidates(recs []*Recording, now time.Time, importWait time.Duration) (due, backfill, late []string) {
+	var backfillRecs []*Recording
+	for _, r := range recs {
+		if !r.CanMatchCalendar() {
+			continue
+		}
+		if r.MatchedRev < r.Revision {
+			due = append(due, string(r.ID))
+			continue
+		}
+		if CanBackfillCalendarMatch(r) {
+			backfillRecs = append(backfillRecs, r)
+		}
+		if r.ImportedMeeting == nil && now.Sub(RecordingEnd(r)) < importWait {
+			late = append(late, string(r.ID))
+		}
+	}
+	if len(backfillRecs) > 1 {
+		slices.SortFunc(backfillRecs, func(a, b *Recording) int {
+			if c := b.StartedAt.Compare(a.StartedAt); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.ID, b.ID)
+		})
+	}
+	if len(backfillRecs) > 0 {
+		backfill = make([]string, len(backfillRecs))
+		for i, r := range backfillRecs {
+			backfill[i] = string(r.ID)
+		}
+	}
+	return due, backfill, late
+}
+
+// BackfillPacer caps historical backfill writes per round and paces consecutive writes while honoring context
+// cancellation. Zero Limit or Delay uses BackfillBatchLimit / BackfillThrottle; negative Delay disables waiting.
+type BackfillPacer struct {
+	Limit int
+	Delay time.Duration
+	Wait  func(ctx context.Context, d time.Duration) error
+}
+
+// Run iterates ids in order, calling ready(id) (when non-nil) to skip non-matching entries without consuming the
+// batch cap or triggering waits. Before each subsequent ready write, it waits Delay via Wait (or WaitContext) outside
+// caller locks. It stops once Limit apply calls return true, ids are exhausted, or ctx is canceled, returning writes.
+func (p BackfillPacer) Run(ctx context.Context, ids []string, ready func(id string) bool, apply func(id string) bool) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	limit := p.Limit
+	if limit <= 0 {
+		limit = BackfillBatchLimit
+	}
+	delay := p.Delay
+	if delay == 0 {
+		delay = BackfillThrottle
+	}
+	wait := p.Wait
+	if wait == nil {
+		wait = WaitContext
+	}
+	written := 0
+	needWait := false
+	for _, id := range ids {
+		if written >= limit || ctx.Err() != nil {
+			break
+		}
+		if ready != nil && !ready(id) {
+			continue
+		}
+		if needWait && delay > 0 {
+			if err := wait(ctx, delay); err != nil {
+				break
+			}
+			needWait = false
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		if apply(id) {
+			written++
+			needWait = true
+		}
+	}
+	return written
+}
+
+// WaitContext waits for d or returns early when ctx is canceled, stopping its timer cleanly.
+func WaitContext(ctx context.Context, d time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if d <= 0 {
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 // MinutesSpan is the recording's start and end in the user's zone, to the second: the span minutes are about.
@@ -382,11 +579,13 @@ var ErrTranscriptExpired = errors.New("the transcript expired; only the minutes 
 var ErrRecordingIncomplete = errors.New("the transcript is not complete yet")
 
 // The model purposes of the meeting recordings' calls (docs/assistant/model-config.md): the minutes job, a question
-// asked during a meeting, an attended meeting's room conversation.
+// asked during a meeting, an attended meeting's room conversation, real-time auto-explanations, and direct private Q&A.
 const (
-	PurposeMeetingMinutes = "meeting.minutes"
-	PurposeMeetingAnswer  = "meeting.answer"
-	PurposeMeetingRoom    = "meeting.room"
+	PurposeMeetingMinutes    = "meeting.minutes"
+	PurposeMeetingAnswer     = "meeting.answer"
+	PurposeMeetingRoom       = "meeting.room"
+	PurposeMeetingExplainer  = "meeting.explainer"
+	PurposeMeetingPrivateAsk = "meeting.private_ask"
 	// PurposeMeetingTitle is the live title's: Information processing's, as chat titles are.
 	PurposeMeetingTitle = "meeting.title"
 )

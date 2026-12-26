@@ -6,9 +6,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/infotag"
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistant/privacy"
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 )
 
 // What usage is told of a piece of information on its way somewhere (#13246, docs/assistant/health.md "Using
@@ -83,6 +85,22 @@ func (s *Service) infoTagging(ctx context.Context) bool {
 	return durable && s.infoTagConfigured(ctx)
 }
 
+// infoTagOf is the Service's information tagging. It holds no state (the answers and the waits stay the Service's
+// fields, which the Host hands over), so each use makes it on the Service, also one a test builds as a literal.
+func infoTagOf(s *Service) *infotag.Component {
+	return assembly.NewInfoTag(s, s, assembly.InfoTagPorts{
+		Answers: &s.infoTags,
+		Categories: func() ([]string, int) {
+			return infoCategories, infoCategoriesVersion
+		},
+		ConversationSpace: s.conversationSpace,
+		Models:            s.models,
+		TrackFloor:        s.trackFloor,
+		TrackFocus:        s.trackFocus,
+		Waiting:           &s.infoTagWaiting,
+	})
+}
+
 // infoTagTurnEnded: a turn of conversation sid ended; until it is tagged, the conversation's categories are not known.
 func (s *Service) infoTagTurnEnded(ctx context.Context, sid string) {
 	if sid != "" && s.infoTagging(ctx) {
@@ -99,6 +117,11 @@ func (s *Service) infoTagTurnEnded(ctx context.Context, sid string) {
 // that failed).
 func (s *Service) infoTagTurnStart(ctx context.Context, machine, sid string) {
 	infoTagOf(s).TurnStart(ctx, machine, sid)
+}
+
+// infoTagTurnSettled tags the turn of conversation machine/sid that just ended, as service.go's turnEnded calls it.
+func (s *Service) infoTagTurnSettled(ctx context.Context, machine, sid string) {
+	infoTagOf(s).TurnSettled(ctx, machine, sid)
 }
 
 // trackFloor is what everything from track space carries at least: its default categories (none for the main
@@ -118,6 +141,17 @@ func (s *Service) conversationUse(ctx context.Context, sid string) infoUse {
 	space, _ := s.conversationSpace(ctx, sid)
 	cats, _, ok := infoTagOf(s).CategoryState(ctx, sid)
 	return infoUse{Categories: cats, Known: ok && !s.infoTagWaiting.Has(sid), SourceTrack: space, Rules: s.trackRules(ctx, space)}
+}
+
+// categoryStateIn is the categories of conversation sid in space, as extensionHidesConversation and
+// putConversationCategories read them.
+func (s *Service) categoryStateIn(ctx context.Context, sid, space string, known bool) (cats []string, tagged, ok bool) {
+	return infoTagOf(s).CategoryStateIn(ctx, sid, space, known)
+}
+
+// infoTagFocus is the categories the tagging leans toward in space; the track-settings tests read it.
+func (s *Service) infoTagFocus(ctx context.Context, space string) []string {
+	return infoTagOf(s).Focus(ctx, space)
 }
 
 // exitUse is text's information on its way out of conversation sid of track space (scenes 3, 4, 5 and 7): the
@@ -147,7 +181,7 @@ func (s *Service) exitUseTagged(ctx context.Context, text, sid, space string) (i
 func (s *Service) privacyDecide(ctx context.Context, text, sid, space string, boundary privacy.Boundary) (privacy.Verdict, infoUse) {
 	floor, known := s.trackFloor(ctx, space)
 	defaultConfirm := privacy.ConfirmNone()
-	if s.trackPolicy(ctx, space).ConfirmOutbound {
+	if s.trackPolicy(ctx, space).ConfirmsOutbound() {
 		defaultConfirm = privacy.ConfirmRequired()
 	}
 	if known && defaultConfirm == privacy.ConfirmNone() && boundary == privacy.BoundaryInside() {
@@ -165,7 +199,7 @@ func (s *Service) privacyDecide(ctx context.Context, text, sid, space string, bo
 		trackKnown = privacy.TrackRegistered()
 	}
 	tagConfirm := privacy.ConfirmNone()
-	if policyOf(info).ConfirmOutbound {
+	if usageTables.PolicyOf(info).ConfirmsOutbound() {
 		tagConfirm = privacy.ConfirmRequired()
 	}
 	verdict := privacy.Decide(
@@ -185,14 +219,19 @@ func infoTagClip(text string) string {
 }
 
 // exitPolicy is the policy of text leaving conversation sid of track space (exitUse).
-func (s *Service) exitPolicy(ctx context.Context, text, sid, space string) TrackPolicy {
-	return policyOf(s.exitUse(ctx, text, sid, space))
+func (s *Service) exitPolicy(ctx context.Context, text, sid, space string) sceneuse.TrackPolicy {
+	return usageTables.PolicyOf(s.exitUse(ctx, text, sid, space))
+}
+
+// exitRedacts: text leaving conversation sid of space is redacted on the way out (exitPolicy's Redact).
+func (s *Service) exitRedacts(ctx context.Context, text, sid, space string) bool {
+	return s.exitPolicy(ctx, text, sid, space).Redacts()
 }
 
 // conversationPolicy is the policy of conversation sid as a whole (conversationUse). The extension side and the
 // main chat's reads still hide by track; they switch to this in the next step (#13246).
-func (s *Service) conversationPolicy(ctx context.Context, sid string) TrackPolicy {
-	return policyOf(s.conversationUse(ctx, sid))
+func (s *Service) conversationPolicy(ctx context.Context, sid string) sceneuse.TrackPolicy {
+	return usageTables.PolicyOf(s.conversationUse(ctx, sid))
 }
 
 // putConversationCategories attaches conversation sid's accumulated information categories to an assistant.send,

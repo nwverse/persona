@@ -105,6 +105,9 @@ func (m *Manifest) validate(installed bool) error {
 		if (u.Prepare || u.HealthCheck) && !m.Runtime.SpeaksRPC() {
 			bad("upgrade.prepare and upgrade.health_check need a runtime that speaks the protocol")
 		}
+		if u.WriterDrain && !m.Runtime.SpeaksRPC() && !m.Node.SpeaksRPC() {
+			bad("upgrade.writer_drain needs a runtime that speaks the protocol")
+		}
 	}
 	for _, name := range sortedKeys(m.Contributes) {
 		p, known := Points[name]
@@ -214,6 +217,12 @@ func (m *Manifest) validate(installed bool) error {
 					}
 					claimed[h] = it.ID
 				}
+			}
+			if err := checkReservedRepositoryHosts(m, true); err != nil {
+				bad("contributes.%v", err)
+			}
+			for _, err := range m.checkRepositoryHostSettings() {
+				bad("contributes.%v", err)
 			}
 		}
 		if name == "deployment_verifiers" {

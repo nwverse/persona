@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -24,6 +25,9 @@ func ReadSystem(ctx context.Context) proto.System {
 		osr, _ = os.ReadFile("/usr/lib/os-release")
 	}
 	s := linuxSystem(parseOSRelease(osr))
+	if osproc.IsHarmonyOS() {
+		s.Distro, s.Name = "harmonyos", "HarmonyOS"
+	}
 	s.Arch, s.Cores = runtime.GOARCH, runtime.NumCPU()
 	s.Timezone = LocalTimezone()
 	if b, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
@@ -41,10 +45,24 @@ func ReadSystem(ctx context.Context) proto.System {
 	if limit, _, ok := cgroupMemory(cgroupRoot); ok && limit < s.Memory {
 		s.Memory = limit
 	}
-	if b, err := os.ReadFile("/proc/stat"); err == nil {
-		_, _, s.BootTime = parseProcStat(b)
-	}
+	s.BootTime = bootTimeUnix()
 	return s
+}
+
+// BootTime returns the operating system boot time in UTC, or the zero Time when unavailable.
+func BootTime() time.Time {
+	if sec := bootTimeUnix(); sec > 0 {
+		return time.Unix(sec, 0).UTC()
+	}
+	return time.Time{}
+}
+
+func bootTimeUnix() int64 {
+	if b, err := os.ReadFile("/proc/stat"); err == nil {
+		_, _, boot := parseProcStat(b)
+		return boot
+	}
+	return 0
 }
 
 type linuxCollector struct {

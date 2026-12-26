@@ -156,6 +156,72 @@ func TestAfterSeqStoreMergesAndTracksEnd(t *testing.T) {
 	}
 }
 
+// A catch-up can bring a line from far before it again (a call that has ended now). The cache does not hold what lies
+// between, so no page it serves has the line right before the ones after it.
+func TestAfterSeqLinesWrittenAgainLeaveNoHole(t *testing.T) {
+	k := keyOf("m", "s")
+	s := Session{listed: true, rev: 2}
+	again := Page{items: []proto.Item{assistantItem(40, "built"), userItem(101, "q"), assistantItem(102, "a")}, committedToSeq: ptr(102),
+		span: Span{history: "h", fromSeq: ptr(100), toSeq: ptr(102)}}
+	page := func(c *Cache, q Query) string {
+		got, ok := c.Lookup(k, s, q)
+		if !ok {
+			return "asks the computer"
+		}
+		var seqs []int
+		for _, it := range got.Items() {
+			seqs = append(seqs, it.Seq)
+		}
+		return fmt.Sprint(seqs, got.HasMore())
+	}
+	var c Cache
+	c.Store(k, s, Query{after: true, afterSeq: 100}, again)
+	for _, tc := range []struct {
+		q    Query
+		want string
+	}{
+		{Query{turns: 1}, "[101 102] true"},
+		{Query{limit: 2}, "[101 102] true"},
+		{Query{limit: 3}, "asks the computer"},
+		{Query{limit: 1, beforeSeq: 101}, "asks the computer"},
+	} {
+		if got := page(&c, tc.q); got != tc.want {
+			t.Errorf("read alone, %+v: %s, want %s", tc.q, got, tc.want)
+		}
+	}
+	// Joined to a page the cache has: a line inside it is renewed, one before it is not taken.
+	for _, tc := range []struct {
+		first int
+		want  string
+	}{{40, "[40 100 101 102] true"}, {91, "[91 100 101 102] true"}} {
+		var c Cache
+		c.Store(k, s, Query{turns: 2}, Page{items: []proto.Item{assistantItem(tc.first, "building"), assistantItem(100, "b")}, hasMore: true,
+			committedToSeq: ptr(100), span: Span{history: "h", toSeq: ptr(100)}})
+		c.Store(k, s, Query{after: true, afterSeq: 100}, again)
+		if got := page(&c, Query{limit: 4}); got != tc.want {
+			t.Errorf("after a page from %d: %s, want %s", tc.first, got, tc.want)
+		}
+		if got, _ := c.Lookup(k, s, Query{limit: 4}); tc.first == 40 && got.Items()[0].Text != "built" {
+			t.Errorf("the line written again is %q", got.Items()[0].Text)
+		}
+	}
+}
+
+// The same of a pushed frame.
+func TestPushedLinesWrittenAgainLeaveNoHole(t *testing.T) {
+	var c Cache
+	k, s := keyOf("m", "s"), Session{listed: true, rev: 2}
+	c.Store(k, s, Query{limit: 2}, Page{items: []proto.Item{assistantItem(99, "a"), assistantItem(100, "building")}, hasMore: true, span: Span{history: "h", toSeq: ptr(100)}})
+	c.ApplyPush(k, s, Span{history: "h", fromSeq: ptr(100), toSeq: ptr(103)}, false, []proto.Item{assistantItem(40, "far"), assistantItem(100, "built"), assistantItem(103, "b")})
+	got, ok := c.Lookup(k, s, Query{limit: 3})
+	if !ok || len(got.Items()) != 3 || got.Items()[0].Seq != 99 || got.Items()[1].Text != "built" || got.Items()[2].Seq != 103 {
+		t.Fatalf("served %v: %+v", ok, got.Items())
+	}
+	if _, ok := c.Lookup(k, s, Query{limit: 4}); ok {
+		t.Fatal("a page that goes back past what the cache has came from it")
+	}
+}
+
 func TestPushWriteThroughAndRewriteInvalidation(t *testing.T) {
 	var c Cache
 	k := keyOf("m", "s")
@@ -1440,4 +1506,184 @@ func TestAfterSeqMissesWhenFoldSpansCursor(t *testing.T) {
 	if p, ok := c.Lookup(k2, s, Query{after: true, afterSeq: 1}); ok {
 		t.Fatalf("after_seq=1 before nil-Fold KindFold hit cache with items=%+v", p.Items())
 	}
+}
+
+func TestMergeItemsRespectsReplaceThroughDirection(t *testing.T) {
+	s := Session{listed: true, rev: 1}
+
+	t.Run("push advancing same ID past coveredTo replaces older item", func(t *testing.T) {
+		var c Cache
+		k := keyOf("m", "push-advance")
+		c.Store(k, s, Query{limit: 10}, latestPage("h", false,
+			userItem(1, "q"),
+			item("a1", 8, "assistant", proto.KindText, "partial"),
+			assistantItem(10, "tail"),
+		))
+		c.ApplyPush(k, s, Span{history: "h", fromSeq: ptr(10), toSeq: ptr(12)}, false, []proto.Item{
+			item("a1", 12, "assistant", proto.KindText, "complete"),
+		})
+		got, ok := c.Lookup(k, s, Query{limit: 10})
+		if !ok {
+			t.Fatal("expected cache hit after push")
+		}
+		var found *proto.Item
+		for i := range got.Items() {
+			if got.Items()[i].ID == "a1" {
+				it := got.Items()[i]
+				found = &it
+			}
+		}
+		if found == nil || found.Seq != 12 || found.Text != "complete" {
+			t.Fatalf("a1 after push = %+v, want Seq=12 Text=complete (all=%+v)", found, got.Items())
+		}
+	})
+
+	t.Run("overlapping after_seq starting before coveredFrom replaces item moved past coveredTo", func(t *testing.T) {
+		var c Cache
+		k := keyOf("m", "after-before-overlap")
+		c.Store(k, s, Query{limit: 10}, Page{
+			items:   []proto.Item{userItem(6, "q"), item("a1", 8, "assistant", proto.KindText, "old"), assistantItem(10, "t")},
+			hasMore: true,
+			span:    Span{history: "h", toSeq: ptr(10)},
+		})
+		c.Store(k, s, Query{after: true, afterSeq: 1}, Page{
+			items: []proto.Item{
+				userItem(2, "earlier"),
+				userItem(6, "q"),
+				assistantItem(10, "t"),
+				item("a1", 12, "assistant", proto.KindText, "new"),
+			},
+			span: Span{history: "h", fromSeq: ptr(1), toSeq: ptr(15)},
+		})
+		got, ok := c.Lookup(k, s, Query{limit: 4})
+		if !ok {
+			t.Fatal("expected cache hit after overlapping after_seq store")
+		}
+		var found *proto.Item
+		for i := range got.Items() {
+			if got.Items()[i].ID == "a1" {
+				it := got.Items()[i]
+				found = &it
+			}
+		}
+		if found == nil || found.Seq != 12 || found.Text != "new" {
+			t.Fatalf("a1 after overlapping after_seq = %+v, want Seq=12 Text=new (all=%+v)", found, got.Items())
+		}
+	})
+
+	t.Run("slower in-flight latest read preserves newer item beyond replaceThrough", func(t *testing.T) {
+		var c Cache
+		k := keyOf("m", "stale-latest")
+		c.Store(k, s, Query{limit: 10}, latestPage("h", false,
+			userItem(1, "q"),
+			item("a1", 18, "assistant", proto.KindText, "final"),
+			assistantItem(20, "end"),
+		))
+		c.Store(k, s, Query{limit: 10}, latestPage("h", false,
+			userItem(1, "q"),
+			item("a1", 10, "assistant", proto.KindText, "draft"),
+			assistantItem(15, "mid"),
+		))
+		got, ok := c.Lookup(k, s, Query{limit: 10})
+		if !ok {
+			t.Fatal("expected cache hit after older latest store")
+		}
+		var found *proto.Item
+		for i := range got.Items() {
+			if got.Items()[i].ID == "a1" {
+				it := got.Items()[i]
+				found = &it
+			}
+		}
+		if found == nil || found.Seq != 18 || found.Text != "final" {
+			t.Fatalf("a1 after slower latest read = %+v, want Seq=18 Text=final (all=%+v)", found, got.Items())
+		}
+	})
+
+	t.Run("delayed after_seq read preserves newer item beyond incoming toSeq", func(t *testing.T) {
+		var c Cache
+		k := keyOf("m", "delayed-after")
+		c.Store(k, s, Query{limit: 10}, latestPage("h", false,
+			userItem(1, "q"),
+			item("a1", 18, "assistant", proto.KindText, "final"),
+			assistantItem(20, "end"),
+		))
+		c.Store(k, s, Query{after: true, afterSeq: 5}, Page{
+			items: []proto.Item{item("a1", 10, "assistant", proto.KindText, "draft")},
+			span:  Span{history: "h", fromSeq: ptr(5), toSeq: ptr(12)},
+		})
+		got, ok := c.Lookup(k, s, Query{limit: 10})
+		if !ok {
+			t.Fatal("expected cache hit after delayed after_seq")
+		}
+		var found *proto.Item
+		for i := range got.Items() {
+			if got.Items()[i].ID == "a1" {
+				it := got.Items()[i]
+				found = &it
+			}
+		}
+		if found == nil || found.Seq != 18 || found.Text != "final" {
+			t.Fatalf("a1 after delayed after_seq = %+v, want Seq=18 Text=final (all=%+v)", found, got.Items())
+		}
+	})
+
+	t.Run("delayed push frame preserves newer item beyond incoming toSeq", func(t *testing.T) {
+		var c Cache
+		k := keyOf("m", "delayed-push")
+		c.Store(k, s, Query{limit: 10}, latestPage("h", false,
+			userItem(1, "q"),
+			item("a1", 18, "assistant", proto.KindText, "final"),
+			assistantItem(20, "end"),
+		))
+		c.ApplyPush(k, s, Span{history: "h", fromSeq: ptr(5), toSeq: ptr(12)}, false, []proto.Item{
+			item("a1", 10, "assistant", proto.KindText, "draft"),
+		})
+		got, ok := c.Lookup(k, s, Query{limit: 10})
+		if !ok {
+			t.Fatal("expected cache hit after delayed push")
+		}
+		var found *proto.Item
+		for i := range got.Items() {
+			if got.Items()[i].ID == "a1" {
+				it := got.Items()[i]
+				found = &it
+			}
+		}
+		if found == nil || found.Seq != 18 || found.Text != "final" {
+			t.Fatalf("a1 after delayed push = %+v, want Seq=18 Text=final (all=%+v)", found, got.Items())
+		}
+	})
+
+	t.Run("authoritative after_seq covering existing seq still replaces re-indexed item", func(t *testing.T) {
+		var c Cache
+		k := keyOf("m", "reindex-within-range")
+		c.Store(k, s, Query{limit: 10}, latestPage("h", false,
+			userItem(1, "q"),
+			item("a1", 18, "assistant", proto.KindText, "old"),
+			assistantItem(20, "end"),
+		))
+		c.Store(k, s, Query{after: true, afterSeq: 0}, Page{
+			items: []proto.Item{
+				userItem(1, "q"),
+				item("a1", 10, "assistant", proto.KindText, "reindexed"),
+				assistantItem(20, "end"),
+			},
+			span: Span{history: "h", fromSeq: ptr(0), toSeq: ptr(20)},
+		})
+		got, ok := c.Lookup(k, s, Query{limit: 10})
+		if !ok {
+			t.Fatal("expected cache hit after authoritative after_seq")
+		}
+		var found *proto.Item
+		for i := range got.Items() {
+			if got.Items()[i].ID == "a1" {
+				it := got.Items()[i]
+				found = &it
+			}
+		}
+		if found == nil || found.Seq != 10 || found.Text != "reindexed" {
+			t.Fatalf("a1 after authoritative after_seq = %+v, want Seq=10 Text=reindexed (all=%+v)", found, got.Items())
+		}
+	})
 }

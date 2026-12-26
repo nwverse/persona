@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func CheckReservedWebBundleSessions(ids ...string) error {
@@ -266,6 +267,25 @@ func (s *Component) LogicalInteractionAnswer(ctx context.Context, id string, r p
 	return next()
 }
 
+// AnswerNode answers a computer's request (devices.Options.Answer): what the assistant answers itself, then the
+// interactions and the MCP tools. trust refuses a computer that may ask for nothing yet. A message waits for its live
+// context only so long (contextbudget), these checks included.
+func (c *Component) AnswerNode(ctx context.Context, machine, method string, params json.RawMessage, trust func(context.Context, string) error) (any, bool, error) {
+	answer := func(ctx context.Context) (any, bool, error) {
+		if err := trust(ctx, machine); err != nil {
+			return nil, true, err
+		}
+		if out, ok, err := c.NodeAnswer(ctx, machine, method, params); ok {
+			return out, ok, err
+		}
+		return c.NodeRequest(ctx, machine, method, params)
+	}
+	if method == assistantwire.MethodContext {
+		return c.contexts.Answer(ctx, machine, params, c.host.Logf, answer)
+	}
+	return answer(ctx)
+}
+
 func (c *Component) NodeAnswer(ctx context.Context, machine, method string, params json.RawMessage) (any, bool, error) {
 	return c.LogicalNodeRequest(ctx, machine, method, params, c.w.NodeAnswer)
 }
@@ -274,14 +294,37 @@ func (c *Component) NodeRequest(ctx context.Context, machine, method string, par
 	if method == assistantwire.NodeTerminalReclaim {
 		return c.w.NodeRequest(ctx, machine, method, params)
 	}
+	if method == assistantwire.NodeHeldRefused {
+		return c.heldRefused(ctx, machine, params)
+	}
 	// A direction or quiet-send request's session_id names the outside coding Agent it reports for (#8236), files
 	// (#22440), reads the filing of (#33333) or references (#22439), never the calling conversation, so it is not
 	// remapped or refused as a logical caller.
 	if method == "direction.create" || method == "direction.progress" || method == "direction.file" ||
-		method == assistantwire.MethodDirectionFiling || method == "conversation.quiet_send" {
+		method == assistantwire.MethodDirectionFiling || method == "conversation.quiet_send" || method == assistantwire.MethodConversationDaemonAlert {
 		return c.w.NodeRequest(ctx, machine, method, params)
 	}
 	return c.LogicalNodeRequest(ctx, machine, method, params, c.w.NodeRequest)
+}
+
+// heldRefused names a refused message's conversation as the owner knows it, also when the segment it was sent to is retired: that
+// is one of the reasons it was refused.
+func (c *Component) heldRefused(ctx context.Context, machine string, params json.RawMessage) (any, bool, error) {
+	var q assistantwire.HeldRefused
+	if err := json.Unmarshal(params, &q); err != nil {
+		return nil, true, err
+	}
+	_, _, logical, err := c.w.LogicalCaller(ctx, machine, string(q.SessionID))
+	if logical != nil {
+		machine, q.SessionID = logical.MachineID, wireids.SessionID(logical.SessionID)
+	} else if err != nil {
+		return nil, true, err
+	}
+	raw, err := json.Marshal(q)
+	if err != nil {
+		return nil, true, err
+	}
+	return c.w.NodeRequest(ctx, machine, assistantwire.NodeHeldRefused, raw)
 }
 
 // Publication occurs after the ordinary card pipeline has validated and cleaned

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Regression test for scripts/extensions/package.sh: macOS/editor junk already in an extension's source tree must
-never land in the package tarball (issue #99). A small declarative extension (no runtime, so no Go toolchain needed)
-is staged in a temp directory with copies of the packaging scripts; ._* AppleDouble files, .DS_Store and a
-__pycache__ directory are planted under skills/ and assistant/, and the built tarball is inspected.
+"""Regression tests for scripts/extensions/package.sh and the shared market archive closure gate.
+
+The junk test stages a small declarative extension and plants macOS/editor leftovers that must never reach the
+tarball. Further tests use a deterministic fake `go` to cover byte-identical rebuilds, iMessage's shared
+Manager/Node paths, Office's six skill-program platforms, and rejection of a declared program that is absent
+from the archive. No real cross-platform Go compilation is needed here.
 
 Run: python3 -I scripts/extensions/test-package.py
 """
@@ -15,11 +17,16 @@ import pathlib
 import platform
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "scripts"))
+import host_bash  # noqa: E402
+sys.path.insert(0, str(REPO / "scripts" / "test"))
+import fake_exe  # noqa: E402
 _spec = importlib.util.spec_from_file_location('manifest', pathlib.Path(__file__).with_name('manifest.py'))
 manifest = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(manifest)
@@ -29,6 +36,13 @@ _cf_spec.loader.exec_module(config_form)
 _cat_spec = importlib.util.spec_from_file_location('catalog', pathlib.Path(__file__).with_name('catalog.py'))
 catalog = importlib.util.module_from_spec(_cat_spec)
 _cat_spec.loader.exec_module(catalog)
+_pub_spec = importlib.util.spec_from_file_location('publish_oci', pathlib.Path(__file__).with_name('publish-oci.py'))
+publish_oci = importlib.util.module_from_spec(_pub_spec)
+_pub_spec.loader.exec_module(publish_oci)
+
+PACKAGING_FILES = ('package.sh', 'manifest.py', 'catalog.py', 'config_form.py', 'icons.py')
+MANAGER_PLATFORMS = ('linux-amd64', 'linux-arm64', 'darwin-amd64', 'darwin-arm64')
+DARWIN_PLATFORMS = ('darwin-amd64', 'darwin-arm64')
 
 EXT_ID = 'starter-kit'
 # Junk planted in the source tree: every basename here must be filtered out by scripts/package.sh.
@@ -82,7 +96,7 @@ class PackageJunkTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
 
     def test_junk_planted_in_source_never_lands_in_tarball(self):
-        r = subprocess.run(['bash', 'scripts/extensions/package.sh', EXT_ID], cwd=self.tmp,
+        r = subprocess.run([host_bash.bash(), 'scripts/extensions/package.sh', EXT_ID], cwd=self.tmp,
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         version = json.loads((self.tmp / 'extensions' / EXT_ID / manifest.NEW).read_text())['version']
@@ -102,6 +116,36 @@ class PackageJunkTests(unittest.TestCase):
         # The junk really was in the source tree, so the tar flags did the filtering (not an empty fixture).
         for rel in JUNK:
             self.assertTrue((self.tmp / 'extensions' / EXT_ID / rel).is_file(), rel)
+
+    def test_package_version_override_updates_both_manifests_and_archive_name(self):
+        source_manifest = json.loads(
+            (self.tmp / 'extensions' / EXT_ID / manifest.NEW).read_text())
+        self.assertNotEqual(source_manifest['version'], '0.1.99')
+        env = dict(os.environ)
+        env['PERSONA_PACKAGE_VERSION'] = '0.1.99'
+        result = subprocess.run([host_bash.bash(), 'scripts/extensions/package.sh', EXT_ID],
+                                cwd=self.tmp, env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        tarball = self.tmp / 'dist' / f'{EXT_ID}-0.1.99.tar.gz'
+        self.assertTrue(tarball.is_file())
+        with tarfile.open(tarball, 'r:gz') as t:
+            for member_name in (manifest.NEW, manifest.OLD):
+                member = t.extractfile(f'{EXT_ID}/{member_name}')
+                packaged = json.loads(member.read().decode('utf-8'))
+                self.assertEqual(packaged['version'], '0.1.99')
+                self.assertNotIn('tags', packaged)
+        # The tracked source manifest is untouched; the override is build-time only.
+        unchanged = json.loads(
+            (self.tmp / 'extensions' / EXT_ID / manifest.NEW).read_text())
+        self.assertEqual(unchanged['version'], source_manifest['version'])
+
+    def test_invalid_package_version_override_is_rejected_before_packaging(self):
+        env = dict(os.environ)
+        env['PERSONA_PACKAGE_VERSION'] = '1.2'
+        result = subprocess.run([host_bash.bash(), 'scripts/extensions/package.sh', EXT_ID],
+                                cwd=self.tmp, env=env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.tmp / 'dist' / f'{EXT_ID}-1.2.tar.gz').exists())
 
 
 class MontereyPackageTests(unittest.TestCase):
@@ -124,7 +168,7 @@ class MontereyPackageTests(unittest.TestCase):
                     m['runtime']['command'] = command
                     m['node']['command'] = command
                     (src / manifest.NEW).write_text(json.dumps(m))
-                    r = subprocess.run(['bash', 'scripts/extensions/package.sh', extension], cwd=root,
+                    r = subprocess.run([host_bash.bash(), 'scripts/extensions/package.sh', extension], cwd=root,
                                        capture_output=True, text=True, timeout=300)
                     self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
                     archive = root / 'dist' / f"{extension}-{m['version']}.tar.gz"
@@ -146,7 +190,7 @@ class LooksPackageTests(unittest.TestCase):
         for name in ('package.sh', 'manifest.py', 'catalog.py', 'config_form.py', 'icons.py'):
             shutil.copy2(REPO / 'scripts' / 'extensions' / name, tmp / 'scripts' / 'extensions' / name)
         shutil.copytree(REPO / 'extensions' / 'custom-looks', tmp / 'extensions' / 'custom-looks')
-        r = subprocess.run(['bash', 'scripts/extensions/package.sh', 'custom-looks'], cwd=tmp, capture_output=True, text=True)
+        r = subprocess.run([host_bash.bash(), 'scripts/extensions/package.sh', 'custom-looks'], cwd=tmp, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         m = json.loads((tmp / 'extensions' / 'custom-looks' / manifest.NEW).read_text())
         wanted = {p for _, p, _ in manifest.referenced(m)}
@@ -185,7 +229,7 @@ class SkillProgramsPackageTests(unittest.TestCase):
         m = {'manifest_version': 1, 'id': self.TOOL_ID, 'name': 'Skill tool', 'version': '1.0.0', 'publisher': 'nwverse',
              'engines': {'persona': '>=202612021428'}, 'contributes': {'skills': [skill]}}
         (src / manifest.NEW).write_text(json.dumps(m))
-        r = subprocess.run(['bash', 'scripts/extensions/package.sh', self.TOOL_ID], cwd=tmp, capture_output=True, text=True,
+        r = subprocess.run([host_bash.bash(), 'scripts/extensions/package.sh', self.TOOL_ID], cwd=tmp, capture_output=True, text=True,
                            timeout=300)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         tarball = tmp / 'dist' / ('%s-1.0.0.tar.gz' % self.TOOL_ID)
@@ -227,6 +271,457 @@ class SkillProgramsPackageTests(unittest.TestCase):
         binary.write_bytes(members['bin/tool-linux-amd64'][1])
         binary.chmod(0o755)
         return subprocess.check_output([str(binary)], text=True, timeout=30).strip()
+
+
+class GoVersionOverlayTests(unittest.TestCase):
+    """A PERSONA_PACKAGE_VERSION override reaches both Go embed loops via -overlay, never $src."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix='persona-package-overlay-'))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.root = self.tmp / 'checkout'
+        (self.root / 'scripts' / 'extensions').mkdir(parents=True)
+        for name in PACKAGING_FILES:
+            shutil.copy2(REPO / 'scripts' / 'extensions' / name,
+                         self.root / 'scripts' / 'extensions' / name)
+        self.src = self.root / 'extensions' / 'embedcheck'
+        (self.src / 'skills' / 'tool').mkdir(parents=True)
+        (self.src / 'go.mod').write_text(
+            'module example.invalid/embedcheck\n\ngo 1.22\n')
+        self.embedded = '''package main
+
+import (
+    _ "embed"
+    "encoding/json"
+    "fmt"
+)
+
+//go:embed persona-extension.json
+var raw string
+
+func main() {
+    var m struct {
+        Version string `json:"version"`
+    }
+    if err := json.Unmarshal([]byte(raw), &m); err != nil { panic(err) }
+    fmt.Println("root:" + m.Version)
+}
+'''
+        (self.src / 'main.go').write_text(self.embedded)
+        (self.src / 'skills' / 'tool' / 'SKILL.md').write_text(
+            '---\nname: tool\ndescription: Synthetic.\n---\nRun bin/tool.\n')
+        system, machine = platform.system(), platform.machine()
+        if system == 'Linux':
+            goos, goarch = 'linux', {'x86_64': 'amd64', 'amd64': 'amd64', 'aarch64': 'arm64'}[machine]
+        elif system == 'Darwin':
+            goos, goarch = 'darwin', {'x86_64': 'amd64', 'arm64': 'arm64'}[machine]
+        else:
+            self.skipTest('host platform is not a declared Go target')
+        self.platform = f'{goos}-{goarch}'
+        self.manifest = {
+            'manifest_version': 1, 'id': 'embedcheck', 'name': 'Embed check',
+            'version': '1.0.0', 'publisher': 'nwverse',
+            'description': 'Preserve every source field but the version.',
+            'runtime': {'command': {self.platform: 'bin/embedcheck'}},
+            'contributes': {'skills': [{
+                'id': 'tool', 'dir': 'skills/tool', 'agents': True,
+                'programs': {'tool': {self.platform: 'bin/tool'}},
+            }]},
+        }
+        self.manifest_path = self.src / manifest.NEW
+        self.manifest_path.write_text(json.dumps(self.manifest))
+        self.source_bytes = self.manifest_path.read_bytes()
+        self.dist = self.tmp / 'dist'
+        self.dist.mkdir()
+
+    def temp_dirs(self):
+        base = pathlib.Path(os.environ.get('TMPDIR', '/tmp'))
+        return {p.name for p in base.glob('persona-package.*')}
+
+    def test_override_is_embedded_in_runtime_and_skill_programs_and_source_stays_clean(self):
+        if not shutil.which('go'):
+            self.skipTest('real Go toolchain required')
+        before = self.temp_dirs()
+        env = dict(os.environ)
+        env.update({'PERSONA_PACKAGE_DIST': str(self.dist),
+                    'PERSONA_PACKAGE_VERSION': '1.0.1',
+                    'GOTOOLCHAIN': 'local', 'GOPROXY': 'off', 'GOSUMDB': 'off'})
+        result = subprocess.run(
+            [host_bash.bash(), 'scripts/extensions/package.sh', 'embedcheck'],
+            cwd=self.root, env=env, capture_output=True, text=True, timeout=300)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # The private overlay manifest is removed by the EXIT trap.
+        self.assertFalse(self.temp_dirs() - before)
+        # The tracked source manifest is byte-for-byte untouched.
+        self.assertEqual(self.manifest_path.read_bytes(), self.source_bytes)
+        archive = self.dist / 'embedcheck-1.0.1.tar.gz'
+        self.assertTrue(archive.is_file())
+        files = {}
+        with tarfile.open(archive, 'r:gz') as package:
+            for member in package.getmembers():
+                if member.isfile():
+                    rel = member.name.split('/', 1)[1]
+                    files[rel] = package.extractfile(member).read()
+        packaged = json.loads(files[manifest.NEW].decode())
+        self.assertEqual(packaged['version'], '1.0.1')
+        self.assertEqual(packaged['description'], self.manifest['description'])
+        self.assertEqual(packaged['runtime']['command'], self.manifest['runtime']['command'])
+        self.assertEqual(packaged['contributes']['skills'][0]['programs'],
+                         self.manifest['contributes']['skills'][0]['programs'])
+        for rel in ('bin/embedcheck', 'bin/tool'):
+            binary = self.tmp / pathlib.Path(rel).name
+            binary.write_bytes(files[rel])
+            binary.chmod(0o755)
+            output = subprocess.check_output([str(binary)], text=True, timeout=30).strip()
+            self.assertEqual(output, 'root:1.0.1', rel)
+        # The archive manifest and shipped binaries are self-consistent with the catalog gate.
+        self.assertEqual(publish_oci.check_archive(archive.read_bytes(), packaged), [])
+
+
+FAKE_GO_SOURCE = r'''
+import os
+import sys
+
+args = sys.argv[1:]
+out = None
+for index, arg in enumerate(args):
+    if arg == "-o" and index + 1 < len(args):
+        out = args[index + 1]
+if not out:
+    raise SystemExit("fake go: missing -o")
+platform = os.environ.get("GOOS", "") + "-" + os.environ.get("GOARCH", "")
+with open(os.environ["FAKE_GO_LOG"], "a", encoding="utf-8") as stream:
+    stream.write(platform + " " + out + "\n")
+skip = os.environ.get("FAKE_GO_SKIP", "")
+if skip and skip in out:
+    raise SystemExit(0)
+os.makedirs(os.path.dirname(out), exist_ok=True)
+with open(out, "w", encoding="utf-8") as stream:
+    stream.write("fake-go:%s\n" % platform)
+os.chmod(out, 0o755)
+'''
+
+
+class GoPackageFixture(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix='persona-package-go-'))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.root = self.tmp / 'checkout'
+        (self.root / 'scripts' / 'extensions').mkdir(parents=True)
+        for name in PACKAGING_FILES:
+            shutil.copy2(REPO / 'scripts' / 'extensions' / name,
+                         self.root / 'scripts' / 'extensions' / name)
+        fake_bin = self.tmp / 'fake-bin'
+        fake_bin.mkdir()
+        self.go_log = self.tmp / 'go-builds.log'
+        fake_exe.write(fake_bin / 'go', fake_exe.PYTHON + FAKE_GO_SOURCE)
+        self.env = dict(os.environ)
+        self.env['PATH'] = os.pathsep.join((str(fake_bin), self.env.get('PATH', '/usr/local/bin:/usr/bin:/bin')))
+        self.env.update({
+            'FAKE_GO_LOG': str(self.go_log),
+            'GOPROXY': 'off',
+            'GOSUMDB': 'off',
+        })
+
+    def write_extension(self, extension_id, source, copy_skills=False):
+        src = self.root / 'extensions' / extension_id
+        src.mkdir(parents=True)
+        (src / 'go.mod').write_text(f'module example.invalid/{extension_id}\n\ngo 1.22\n')
+        (src / 'main.go').write_text('package main\n\nfunc main() {}\n')
+        (src / manifest.NEW).write_text(json.dumps(source))
+        if copy_skills:
+            shutil.copytree(REPO / 'extensions' / extension_id / 'skills', src / 'skills')
+        return src
+
+    def package(self, extension_id, source, dist, extra_env=None, check=True):
+        env = dict(self.env)
+        env['PERSONA_PACKAGE_DIST'] = str(dist)
+        if extra_env:
+            env.update(extra_env)
+        result = subprocess.run(
+            [host_bash.bash(), 'scripts/extensions/package.sh', extension_id],
+            cwd=self.root, env=env, capture_output=True, text=True, timeout=180,
+        )
+        if check:
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        archive = pathlib.Path(dist) / f"{extension_id}-{source['version']}.tar.gz"
+        return archive, result
+
+    def archive_files(self, archive):
+        files = {}
+        with tarfile.open(archive, 'r:gz') as package:
+            for member in package.getmembers():
+                if member.isfile():
+                    relative = member.name.split('/', 1)[1] if '/' in member.name else ''
+                    extracted = package.extractfile(member)
+                    files[relative] = (member, extracted.read() if extracted else b'')
+        return files
+
+    def packaged_manifest(self, files):
+        return json.loads(files[manifest.NEW][1].decode('utf-8'))
+
+    def assert_closure(self, archive, files):
+        packaged = self.packaged_manifest(files)
+        self.assertEqual(publish_oci.check_archive(archive.read_bytes(), packaged), [])
+        return packaged
+
+    def go_builds(self):
+        if not self.go_log.is_file():
+            return []
+        builds = []
+        for line in self.go_log.read_text(encoding='utf-8').splitlines():
+            platform, output = line.split(' ', 1)
+            builds.append((platform, pathlib.Path(output)))
+        return builds
+
+    def assert_program(self, files, path):
+        self.assertIn(path, files)
+        member, _ = files[path]
+        self.assertTrue(bool(member.mode & 0o111), f'{path} is not executable: {member.mode:o}')
+
+
+class PackageBoundaryTests(GoPackageFixture):
+    def setUp(self):
+        super().setUp()
+        self.source = {'id': 'reader', 'version': '1.0.0'}
+        self.src = self.write_extension('reader', self.source)
+        self.dist = self.tmp / 'output' / 'dist'
+        self.dist.mkdir(parents=True)
+
+    def test_invalid_ids_cannot_replace_existing_output(self):
+        for invalid in ('../outside', 'bad.name', '-option', 'a' * 33, 'nested/reader'):
+            with self.subTest(invalid=invalid):
+                self.write_extension(invalid, dict(self.source, id=invalid))
+                target = self.dist / invalid
+                target.mkdir(parents=True)
+                marker = target / 'keep'
+                marker.touch()
+                _, result = self.package(invalid, self.source, self.dist, check=False)
+                self.assertTrue(marker.exists())
+                self.assertNotEqual(result.returncode, 0)
+
+    def test_symlinks_and_source_output_overlap_are_rejected(self):
+        outside = self.tmp / 'outside'
+        outside.mkdir()
+        self.src.rename(outside / 'reader')
+        self.src.symlink_to(outside / 'reader', target_is_directory=True)
+        _, result = self.package('reader', self.source, self.dist, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.src.unlink()
+        (outside / 'reader').rename(self.src)
+        link = self.dist / 'reader'
+        link.symlink_to(outside, target_is_directory=True)
+        _, result = self.package('reader', self.source, self.dist, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(link.is_symlink())
+        _, result = self.package('reader', self.source, self.src.parent, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue((self.src / manifest.NEW).exists())
+
+    def test_supported_id_spellings_still_build(self):
+        for arg in ('reader', 'reader/', 'extensions/reader', 'extensions/reader/'):
+            self.package(arg, self.source, self.dist)
+            self.assertTrue((self.dist / 'reader-1.0.0.tar.gz').is_file())
+
+    def test_output_path_cannot_change_after_validation(self):
+        marker = self.src / 'keep'
+        marker.touch()
+        _, result = self.package('reader', self.source, str(self.src.parent) + '\n', check=False)
+        self.assertTrue(marker.exists())
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_source_build_cannot_replace_the_declared_digest(self):
+        path = self.src / manifest.NEW
+        source = {'bundle': 'build/reader.mjs', 'sha256': '0' * 64}
+        original = json.dumps(dict(self.source, runtime={'mode': 'deno', 'source': source}))
+        path.write_text(original)
+        fake_exe.write(self.tmp / 'fake-bin' / 'npm', fake_exe.PYTHON + """
+import hashlib, json, pathlib, sys
+if 'build:source' in sys.argv:
+    root = pathlib.Path(sys.argv[2])
+    path = root / 'persona-extension.json'
+    manifest = json.loads(path.read_bytes())
+    source = manifest['runtime']['source']
+    bundle = root / source['bundle']
+    bundle.parent.mkdir(exist_ok=True)
+    bundle.write_bytes(b'changed')
+    source['sha256'] = hashlib.sha256(bundle.read_bytes()).hexdigest()
+    path.write_text(json.dumps(manifest))
+""")
+        archive, result = self.package('reader', self.source, self.dist, check=False)
+        self.assertEqual(path.read_text(), original)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(archive.exists())
+        source['sha256'] = hashlib.sha256(b'changed').hexdigest()
+        path.write_text(json.dumps(dict(self.source, runtime={'mode': 'deno', 'source': source})))
+        self.package('reader', self.source, self.dist)
+        self.assertEqual(self.archive_files(archive)[source['bundle']][1], b'changed')
+        (self.src / 'src').mkdir()
+        (self.src / 'src' / 'linked').symlink_to(self.tmp / 'fake-bin', target_is_directory=True)
+        _, result = self.package('reader', self.source, self.dist, check=False)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_version_override_rewrites_deno_bundle_and_syncs_its_digest(self):
+        path = self.src / manifest.NEW
+        source = {'entry': 'src/index.ts', 'bundle': 'build/reader.mjs', 'sha256': '0' * 64}
+        original = json.dumps(dict(self.source, runtime={'mode': 'deno', 'source': source}))
+        path.write_text(original)
+        fake_exe.write(self.tmp / 'fake-bin' / 'npm', fake_exe.PYTHON + """
+import json, pathlib, sys
+if 'build:source' in sys.argv:
+    root = pathlib.Path(sys.argv[2])
+    manifest = json.loads((root / 'persona-extension.json').read_bytes())
+    source = manifest['runtime']['source']
+    bundle = root / source['bundle']
+    bundle.parent.mkdir(parents=True, exist_ok=True)
+    bundle.write_text("export const version = '%s';\\n" % manifest['version'])
+""")
+        _, result = self.package(
+            'reader', self.source, self.dist,
+            extra_env={'PERSONA_PACKAGE_VERSION': '0.1.99'})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # The tracked source manifest and its reference digest are untouched.
+        self.assertEqual(path.read_text(), original)
+        archive = self.dist / 'reader-0.1.99.tar.gz'
+        files = self.archive_files(archive)
+        bundle = files[source['bundle']][1]
+        self.assertIn(b"version = '0.1.99'", bundle)
+        expected_sha = hashlib.sha256(bundle).hexdigest()
+        for manifest_name in (manifest.NEW, manifest.OLD):
+            packaged = json.loads(files[manifest_name][1].decode())
+            self.assertEqual(packaged['version'], '0.1.99')
+            self.assertEqual(packaged['runtime']['source']['sha256'], expected_sha)
+        packaged = self.packaged_manifest(files)
+        # The catalog manifest carries the resolved override version but keeps the tracked
+        # reference digest; strict equality ignores only that derived field, while the shipped
+        # bundle must match the archive manifest's own (synced) digest.
+        catalog_manifest = dict(json.loads(original), version='0.1.99')
+        differences = publish_oci.check_archive(archive.read_bytes(), catalog_manifest, strict=True)
+        self.assertEqual(differences, [])
+        self.assertEqual(
+            publish_oci.check_archive(archive.read_bytes(), packaged, strict=True), [])
+
+
+class ReproduciblePackageTests(GoPackageFixture):
+    def reader_manifest(self):
+        runtime = {platform: f'bin/reader-{platform}' for platform in MANAGER_PLATFORMS}
+        node = {platform: f'bin/reader-{platform}' for platform in DARWIN_PLATFORMS}
+        return {
+            'manifest_version': 1,
+            'id': 'reader',
+            'name': 'Reader',
+            'version': '1.0.0',
+            'publisher': 'nwverse',
+            'engines': {'persona': '>=202612021428', 'extension_protocol': 1},
+            'runtime': {'command': runtime, 'rpc': 'stdio'},
+            'node': {'command': node, 'machines': 'machines', 'rpc': 'stdio'},
+        }
+
+    def test_same_inputs_with_different_mtimes_build_byte_identically(self):
+        source = self.reader_manifest()
+        src = self.write_extension('reader', source)
+        first = self.tmp / 'first'
+        second = self.tmp / 'second'
+        first_archive, _ = self.package('reader', source, first)
+        first_digest = hashlib.sha256(first_archive.read_bytes()).hexdigest()
+
+        for path in src.rglob('*'):
+            if path.is_file():
+                os.utime(path, (1_700_000_000, 1_700_000_000))
+
+        second_archive, _ = self.package('reader', source, second)
+        self.assertEqual(hashlib.sha256(second_archive.read_bytes()).hexdigest(), first_digest)
+        self.assertEqual(
+            first_archive.with_name(first_archive.name + '.sha256').read_text(encoding='ascii'),
+            second_archive.with_name(second_archive.name + '.sha256').read_text(encoding='ascii'),
+        )
+
+        with tarfile.open(first_archive, 'r:gz') as package:
+            members = package.getmembers()
+        names = [member.name for member in members]
+        self.assertEqual(names, sorted(names))
+        for member in members:
+            self.assertEqual(member.mtime, 0)
+            self.assertEqual((member.uid, member.gid), (0, 0))
+            self.assertEqual((member.uname, member.gname), ('', ''))
+            if member.isdir():
+                self.assertEqual(member.mode, 0o755)
+            elif member.isfile():
+                self.assertIn(member.mode, (0o644, 0o755))
+
+        files = self.archive_files(first_archive)
+        self.assertEqual(files[manifest.NEW][1], files[manifest.OLD][1])
+        self.assert_closure(first_archive, files)
+
+    def test_missing_extension_fails_closed_before_any_go_build(self):
+        result = subprocess.run(
+            [host_bash.bash(), 'scripts/extensions/package.sh', 'does-not-exist'],
+            cwd=self.root, env=self.env, capture_output=True, text=True, timeout=60,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.go_builds(), [])
+
+
+class PlatformClosurePackageTests(GoPackageFixture):
+    def real_manifest(self, extension_id):
+        return json.loads((REPO / 'extensions' / extension_id / manifest.NEW).read_text(encoding='utf-8'))
+
+    def test_imessage_shared_manager_and_node_paths_build_once_and_target_does_not_prune(self):
+        source = self.real_manifest('imessage')
+        self.write_extension('imessage', source)
+        dist = self.tmp / 'imessage-dist'
+        # PERSONA_PACKAGE_TARGET belonged to the retired single-Manager bundle builder. It must not change the
+        # standalone market package's platform closure even if a stale caller still exports it.
+        archive, _ = self.package('imessage', source, dist,
+                                  extra_env={'PERSONA_PACKAGE_TARGET': 'linux-amd64'})
+
+        builds = self.go_builds()
+        self.assertEqual(len(builds), 4, builds)
+        for platform in DARWIN_PLATFORMS:
+            self.assertEqual(sum(1 for name, _ in builds if name == platform), 1, builds)
+
+        files = self.archive_files(archive)
+        packaged = self.assert_closure(archive, files)
+        self.assertEqual(packaged['runtime']['command'], source['runtime']['command'])
+        self.assertEqual(packaged['node']['command'], source['node']['command'])
+        for path in set(source['runtime']['command'].values()) | set(source['node']['command'].values()):
+            self.assert_program(files, path)
+
+    def test_office_six_platform_skill_programs_form_a_complete_archive(self):
+        source = self.real_manifest('office')
+        self.write_extension('office', source, copy_skills=True)
+        dist = self.tmp / 'office-dist'
+        archive, _ = self.package('office', source, dist)
+
+        programs = source['contributes']['skills'][0]['programs']['office']
+        self.assertEqual(set(programs), {
+            'darwin-amd64', 'darwin-arm64', 'linux-amd64', 'linux-arm64',
+            'windows-amd64', 'windows-arm64',
+        })
+        builds = self.go_builds()
+        self.assertEqual(len(builds), 6, builds)
+        self.assertEqual({name for name, _ in builds}, set(programs))
+
+        files = self.archive_files(archive)
+        self.assert_closure(archive, files)
+        for path in programs.values():
+            self.assert_program(files, path)
+        self.assertIn('skills/persona-office/SKILL.md', files)
+
+    def test_missing_declared_program_is_rejected_by_the_closure_gate(self):
+        source = self.real_manifest('office')
+        self.write_extension('office', source, copy_skills=True)
+        dist = self.tmp / 'office-missing-dist'
+        archive, _ = self.package('office', source, dist,
+                                  extra_env={'FAKE_GO_SKIP': 'office-windows-arm64'})
+
+        programs = source['contributes']['skills'][0]['programs']['office']
+        missing = programs['windows-arm64']
+        files = self.archive_files(archive)
+        self.assertNotIn(missing, files)
+        packaged = self.packaged_manifest(files)
+        with self.assertRaisesRegex(ValueError, 'missing a regular platform binary'):
+            publish_oci.check_archive(archive.read_bytes(), packaged)
 
 
 def _assert_pre_section_strict_schema(schema):
@@ -273,7 +768,7 @@ class PreSectionHubCompatibilityTests(unittest.TestCase):
         for name in ('package.sh', 'manifest.py', 'catalog.py', 'config_form.py', 'icons.py'):
             shutil.copy2(REPO / 'scripts' / 'extensions' / name, tmp / 'scripts' / 'extensions' / name)
         shutil.copytree(REPO / 'extensions' / 'larkx', tmp / 'extensions' / 'larkx')
-        r = subprocess.run(['bash', 'scripts/extensions/package.sh', 'larkx'], cwd=tmp, capture_output=True, text=True)
+        r = subprocess.run([host_bash.bash(), 'scripts/extensions/package.sh', 'larkx'], cwd=tmp, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
 
         source = json.loads((tmp / 'extensions' / 'larkx' / manifest.NEW).read_text())
@@ -347,7 +842,7 @@ class WebBundlePackageTests(unittest.TestCase):
 
     def _run_package(self, tmp):
         return subprocess.run(
-            ['bash', 'scripts/extensions/package.sh', self.EXT_ID],
+            [host_bash.bash(), 'scripts/extensions/package.sh', self.EXT_ID],
             cwd=tmp,
             capture_output=True,
             text=True,

@@ -16,7 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/settingshape"
 )
@@ -126,64 +125,9 @@ func ruleMessageStandingScope(channel, target, scenario, identity string) string
 	return "messages\x00" + channel + "\x00" + target + "\x00" + scenario + "\x00" + identity
 }
 
-// ruleStandingConditions are the conditions a suggested grant carries: a merge waits for green checks and a clean
-// merge, both checked at run time (standingConditions); push and deploy-test carry none.
-func ruleStandingConditions(action string) []string {
-	if action == "merge" {
-		return []string{"ci_green", "no_conflicts"}
-	}
-	return []string{}
-}
-
 // ---- reading an answer ----
 
-// ruleActions are the only actions a rule is ever suggested for: deploy-production, send, delete and spend cannot be
-// undone or are seen by others, and stay asked each time.
-var ruleActions = []string{"merge", "push", "deploy-test"}
-
-var ruleActionNames = map[string]string{
-	"merge": "merge", "push": "push", "deploy-test": "deploy-test", "deploy to test": "deploy-test",
-	"合并": "merge", "推送": "push", "部署测试": "deploy-test", "部署到测试": "deploy-test", // i18n-ignore: matched option labels
-	"マージ": "merge", "プッシュ": "push", // i18n-ignore: matched option labels
-}
-
-// ruleActionLabel is an option that is the action and nothing else ("Merge", "Merge the PR now", "Deploy to test").
-var ruleActionLabel = lazyre.New(`(?i)^(merge|push|deploy-test|deploy to test|合并|推送|部署测试|部署到测试|マージ|プッシュ)(?:\s*(?:it|now|(?:the |this )?(?:pr|branch|changes)|现在))*[.!。！]?$`) // i18n-ignore: matched option labels
-
-// ruleNever: words that put a decision out of reach of a rule whatever its option says.
-var ruleNever = lazyre.New(`(?i)force|prod|delete|remove|send|spend|pay|release|publish|生产|线上|强制|删除|发送|花钱|付款|发布|本番|強制|削除|送信|支払|公開`) // i18n-ignore: matched decision text
-
-var ruleRecommendedSuffix = lazyre.New(`(?i)\s*[（(]\s*(?:recommended|推荐|おすすめ)\s*[)）]$`) // i18n-ignore: matched option labels
-
-var (
-	ruleYes = []string{"yes", "continue", "approve", "proceed", "是", "继续", "批准", "はい", "続行"} // i18n-ignore: matched option labels
-	ruleNo  = []string{"no", "not now", "cancel", "否", "暂不", "取消", "いいえ", "キャンセル"}           // i18n-ignore: matched option labels
-)
-
-// ruleAction reads an answer as a go-ahead for one of ruleActions: a plain confirmation of the action ("Merge the PR
-// now?", standingRequest) answered Yes or No, or a decision's option that is the action itself. ok false: the answer
-// is about something else, or about something a rule never covers; yes false: the owner said no to the action.
-func ruleAction(question, choice string) (action string, yes, ok bool) {
-	question = strings.TrimSpace(question)
-	choice = strings.ToLower(strings.TrimSpace(ruleRecommendedSuffix.ReplaceAllString(strings.TrimSpace(choice), "")))
-	if m := cardpolicy.StandingRequestSubmatch(question); len(m) > 0 {
-		action = ruleActionNames[strings.ToLower(m[1])]
-		switch {
-		case !slices.Contains(ruleActions, action):
-			return "", false, false
-		case slices.Contains(ruleYes, choice):
-			return action, true, true
-		case slices.Contains(ruleNo, choice):
-			return action, false, true
-		}
-		return "", false, false
-	}
-	m := ruleActionLabel.FindStringSubmatch(choice)
-	if len(m) == 0 || ruleNever.MatchString(question) {
-		return "", false, false
-	}
-	return ruleActionNames[strings.ToLower(m[1])], true, true
-}
+var ruleAction = cardpolicy.RuleAction
 
 // ---- counting ----
 
@@ -405,7 +349,7 @@ func ruleDecisionRuns(rows []db.TodoDecisionRow, passed map[string]ruleEscalatio
 		runs[k].quote = ruleQuote(row.Question, row.Choice)
 	}
 	for _, card := range cards {
-		if answers := byCard[card]; len(answers) == 1 && ruleSameAnswer(answers[0].Choice, passed[card].recommend) {
+		if answers := byCard[card]; len(answers) == 1 && cardpolicy.RuleSameAnswer(answers[0].Choice, passed[card].recommend) {
 			recommended++
 		} else {
 			recommended = 0
@@ -427,13 +371,6 @@ func ruleOwnAnswer(row db.TodoDecisionRow, passed map[string]ruleEscalation, dec
 		return chosen && !neverDefault(why)
 	}
 	return false
-}
-
-func ruleSameAnswer(choice, recommend string) bool {
-	norm := func(v string) string {
-		return strings.ToLower(strings.TrimSpace(ruleRecommendedSuffix.ReplaceAllString(strings.TrimSpace(v), "")))
-	}
-	return norm(choice) != "" && norm(choice) == norm(recommend)
 }
 
 // ruleCandidates are the rules the owner's answers earned as of now, by id, with the quiet ones marked. They are read
@@ -654,7 +591,7 @@ func (s *Service) ruleTodoScope(ctx context.Context, t Todo, plans map[string]*T
 			}
 		}
 	}
-	if machineID == "" || !validStandingDirectory(directory) || s.trackPolicy(ctx, identity.SpaceAt(directory)).ConfirmOutbound {
+	if machineID == "" || !validStandingDirectory(directory) || s.trackPolicy(ctx, identity.SpaceAt(directory)).ConfirmsOutbound() {
 		return "", "", false
 	}
 	return machineID, directory, true
@@ -687,7 +624,7 @@ func (s *Service) ruleSuggestion(ctx context.Context, c *ruleCandidate, l i18n.L
 			out.Text = i18n.T(l, "assistant-rule_suggest.message_send_bot", i18n.Args{"n": c.count, "channel": c.messages.Channel, "target": c.messages.Target})
 		} else {
 			out.Scope = proto.RuleScope{MachineID: c.machineID, Machine: s.machineName(c.machineID), Directory: c.directory,
-				Action: c.action, Conditions: ruleStandingConditions(c.action), Quote: c.quote}
+				Action: c.action, Conditions: cardpolicy.RuleStandingConditions(c.action), Quote: c.quote}
 			out.Text = i18n.T(l, "assistant-rule_suggest."+strings.ReplaceAll(c.action, "-", "_"),
 				i18n.Args{"n": c.count, "directory": c.directory, "machine": out.Scope.Machine})
 		}
@@ -699,8 +636,12 @@ func (s *Service) ruleSuggestion(ctx context.Context, c *ruleCandidate, l i18n.L
 }
 
 // ruleFor is the suggestion with id, when the answers earned it and it is not quiet. A count that cannot be read
-// suggests nothing: the card goes out as it always did.
+// suggests nothing: the card goes out as it always did. Nor is there one while the owner keeps suggestions switched off
+// (rule_suggestions_enabled): every suggestion on a card comes from here, and the rules already made are read elsewhere.
 func (s *Service) ruleFor(ctx context.Context, id string, l i18n.Lang) *proto.RuleSuggestion {
+	if v, _ := s.settingsLastGood(ctx); !quietOn(v.RuleSuggestionsEnabled) {
+		return nil
+	}
 	cands, err := s.ruleCandidates(ctx, false)
 	if err != nil {
 		s.logf("rule suggestions: %v", err)
@@ -724,7 +665,7 @@ func (s *Service) planWithSuggestion(ctx context.Context, p *TaskPlan, l i18n.La
 			continue
 		}
 		if sg := s.ruleFor(ctx, ruleSuggestionID(ruleKindPlanStart, trustKey(t)), l); sg != nil {
-			if s.selfPolicy(ctx, p.Conversation).ConfirmOutbound {
+			if s.selfPolicy(ctx, p.Conversation).ConfirmsOutbound() {
 				return p
 			}
 			cp := *p
@@ -941,7 +882,7 @@ func (s *Service) ruleGrant(ctx context.Context, c *ruleCandidate, l i18n.Lang) 
 		}
 	} else {
 		grant = StandingAuthorization{MachineID: c.machineID, Directory: c.directory, Actions: []string{c.action},
-			Conditions: ruleStandingConditions(c.action), Quote: c.quote,
+			Conditions: cardpolicy.RuleStandingConditions(c.action), Quote: c.quote,
 			Source: i18n.T(l, "assistant-rule_suggest.source", i18n.Args{"n": c.count}), Reversible: true}
 	}
 	var readIdentity func(machine, dir string) (proto.RepositoryIdentity, bool)

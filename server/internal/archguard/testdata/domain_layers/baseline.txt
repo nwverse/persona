@@ -21,8 +21,6 @@
 # server/internal/archguard/testdata/domainrules/planted (assistant/fleetcount and its adapter), or start with
 # python3 scripts/gen/new_domain_slice.py.
 cmd/persona-link app-named-primitive 1
-internal/agentexec/claude/desktop app-exported-record 10
-internal/agentexec/termhost/herdr/classic app-exported-record 3
 internal/agents app-exported-record 23
 internal/agentsend app-named-primitive 1
 internal/ai app-exported-record 6
@@ -176,8 +174,6 @@ internal/modules/lark/larkcli app-named-primitive 1
 internal/modules/phone-extra/iphone app-exported-record 12
 internal/modules/phone-extra/iphonectl app-exported-record 34
 internal/modules/phone-extra/iphonectl app-named-primitive 3
-internal/modules/recording app-named-primitive 1
-internal/modules/recording/writers app-named-primitive 3
 internal/modules/screen-share/screenlink app-exported-record 5
 internal/modules/screen-share/vncbench app-named-primitive 1
 internal/modules/voice app-exported-record 6
@@ -189,8 +185,11 @@ internal/netaddr app-named-primitive 2
 internal/netproxy app-exported-record 1
 internal/netshape app-exported-record 1
 internal/netshape app-named-primitive 1
-internal/node app-exported-record 12
+internal/node app-exported-record 9
 internal/node app-named-primitive 6
+internal/node/agentexec/claude/desktop app-exported-record 10
+internal/node/agentexec/termhost/herdr/classic app-exported-record 3
+internal/node/assistant app-exported-record 1
 internal/node/larkgate app-exported-record 7
 internal/node/netdiag app-exported-record 2
 internal/node/workspace app-exported-record 1
@@ -236,7 +235,6 @@ internal/streams app-named-primitive 1
 internal/subscriptions app-exported-record 42
 internal/subscriptionsui app-exported-record 14
 internal/taskworkspace app-exported-record 6
-internal/teamdocs app-exported-record 2
 internal/terminalmaintenance app-exported-record 7
 internal/textfmt app-exported-record 1
 internal/tmux app-exported-record 2

@@ -1,7 +1,7 @@
 // Refined one-line chat status bar (Settings › Labs: session-insights, #30151).
 // Loaded lazily from AgentStatusLine only when the browser-local lab toggle is on,
 // keeping session-insights and status-line preference code off the cold path when off.
-import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { Fragment, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { t } from "../../../i18n";
 import { currentContextTokens } from "../../../lib/context-usage";
@@ -9,6 +9,7 @@ import { sourceSubtitle } from "../../../lib/format";
 import { agentLabel } from "../../../lib/mentions";
 import { togglePanel } from "../../../lib/panel";
 import { summarizeSessionPerformance } from "../../../lib/session-insights";
+import { useStatusLineCache } from "./useStatusLineCache";
 import {
   isDefaultStatusLinePrefs,
   moveStatusLineItem,
@@ -26,7 +27,8 @@ import { cx, EASE, Switch, useNow } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
 import { placeMenu, useEscapeClose, useModalFocus } from "../../../ui/overlay";
 import { gitPanelCwd, sessionQuota, useStatusControls, workingLocation, type AgentStatusLineProps } from "./AgentStatusLine";
-import { meterVariant } from "../../chat/composer-layout/resolve";
+import { ComposerBottomActionSlot } from "./composer-layout/host";
+import { COMPOSER_VOICE_CALL, meterVariant } from "../../chat/composer-layout/resolve";
 import {
   COMPOSER_STATUS_QUOTA,
   COMPOSER_STATUS_SOURCE,
@@ -37,6 +39,7 @@ import { ContextMeter, hasSessionTokenUsage } from "../../chat/ContextMeter";
 const EMPTY_ITEMS: readonly Item[] = [];
 const MENU_WIDTH = 272;
 const MENU_MAX_HEIGHT = "min(70vh, 360px)";
+const STATUS_LINE_CLASS = "@container/agent-status min-w-0 pr-2 pl-3.5 pt-0.5 [@media(pointer:coarse)]:[clip-path:inset(0_-100vw_-100vh)]";
 
 interface RuntimeDisplay {
   label: string;
@@ -73,6 +76,7 @@ interface StatusLineMenuProps {
   prefs: StatusLinePrefs;
   applicableItems: readonly StatusLineItemId[];
   hasSpeedData: boolean;
+  cacheUnavailable: boolean;
   quotaAllowed: boolean;
   quotaSummary: string | null;
   onClose: () => void;
@@ -83,6 +87,7 @@ function StatusLineMenu({
   prefs,
   applicableItems,
   hasSpeedData,
+  cacheUnavailable,
   quotaAllowed,
   quotaSummary,
   onClose,
@@ -180,7 +185,8 @@ function StatusLineMenu({
           const visible = prefs.visible[id];
           const first = index === 0;
           const last = index === applicableItems.length - 1;
-          const hint = id === "speed" && !hasSpeedData ? t("chat-agent-status.speed_no_data") : null;
+          const missing = (id === "speed" && !hasSpeedData) || (id === "cache" && cacheUnavailable);
+          const hint = missing ? t("chat-agent-status.speed_no_data") : null;
           return (
             <div
               key={id}
@@ -255,12 +261,22 @@ export function RefinedAgentStatusLine({
   showSource,
   assistant,
   items,
+  stretch,
+  lines,
+  hasUnloadedHistory,
   onCompact,
   compactBlocked,
+  compactBusy,
   onJumpToItem,
+  hasAction,
+  noContext = false,
 }: AgentStatusLineProps) {
   const isAssistant = Boolean(assistant || session.assistant);
   const { entries, variants, wants } = useStatusControls();
+  const setBottomActionEl = useContext(ComposerBottomActionSlot)?.[1];
+  const voiceAction = wants(COMPOSER_VOICE_CALL) && hasAction && setBottomActionEl ? (
+    <span ref={setBottomActionEl} className="inline-flex items-center" />
+  ) : null;
   const placeVariant = variants[COMPOSER_STATUS_WORKSPACE];
   const percentOnly = variants[COMPOSER_STATUS_QUOTA] === "percent";
   const model = wants("core/composer.model") && trailing;
@@ -272,8 +288,11 @@ export function RefinedAgentStatusLine({
   const closeMenu = useCallback(() => setMenuOpen(false), []);
 
   const place = wants(COMPOSER_STATUS_WORKSPACE) && !isAssistant ? workingLocation(session) : null;
-  const hasContext = currentContextTokens(session) > 0 || hasSessionTokenUsage(items);
-  const showContextInline = hasContext && wants("core/composer.context-meter");
+  const contextAllowed = !noContext && wants("core/composer.context-meter");
+  const showContextInline = contextAllowed && (currentContextTokens(session) > 0 || hasSessionTokenUsage(items));
+  // Respect the context placement and avoid scanning the transcript until opted in.
+  const showCache = contextAllowed && prefs.visible.cache;
+  const cache = useStatusLineCache(showCache ? items ?? EMPTY_ITEMS : undefined, lines, stretch);
   const runtime = wants(COMPOSER_STATUS_SOURCE) ? conciseRuntime(session, isAssistant, showSource) : null;
   const quotaAllowed = !isAssistant && wants(COMPOSER_STATUS_QUOTA);
   const needQuota = quotaAllowed && (prefs.visible.quota || menuOpen);
@@ -294,19 +313,21 @@ export function RefinedAgentStatusLine({
   const speedSource = streamRate !== null ? "stream" : turnRate ? "turn" : null;
   const hasSpeedData = Boolean(speedSource && formattedSpeed);
 
-  const externalTrigger = Boolean(session.botmux_external_trigger);
+  const botmuxNote = Boolean(session.botmux_external_trigger);
+  // A bottom-bar voice action also needs the line mounted when there is no other status surface.
+  const externalTrigger = botmuxNote || voiceAction !== null;
   const hasBaseSurface = Boolean(place || showContextInline || hasSpeedData || runtime || quotaAllowed || model || permission);
-
   const applicableItems = useMemo(() => {
     if (!hasBaseSurface) return [] as StatusLineItemId[];
     return prefs.order.filter((id) => {
       if (id === "workspace") return Boolean(place);
       if (id === "context") return showContextInline;
+      if (id === "cache") return contextAllowed;
       if (id === "speed") return true;
       if (id === "runtime") return Boolean(runtime);
       return quotaAllowed;
     });
-  }, [hasBaseSurface, prefs.order, place, showContextInline, runtime, quotaAllowed]);
+  }, [hasBaseSurface, prefs.order, place, showContextInline, contextAllowed, runtime, quotaAllowed]);
 
   useEffect(() => {
     if (!hasBaseSurface && menuOpen) setMenuOpen(false);
@@ -349,12 +370,24 @@ export function RefinedAgentStatusLine({
       variant={meterVariant(variants["core/composer.context-meter"])}
       session={session}
       items={items}
+      hasUnloadedHistory={hasUnloadedHistory}
       assistant={isAssistant}
       refined
       onCompact={onCompact}
       compactBlocked={compactBlocked}
+      compactBusy={compactBusy}
       onJumpToItem={onJumpToItem}
     />
+  ) : null;
+
+  const cacheTitle = !cache?.rate ? undefined : cache.latest
+    ? t("chat-agent-status.cache_with_turn", { rate: cache.rate, latest: cache.latest })
+    : t("chat-agent-status.cache_session", { rate: cache.rate });
+  const cacheNode = cache?.rate ? (
+    <span data-status-line-cache title={cacheTitle} className="shrink-0 whitespace-nowrap text-submeta tabular-nums text-ink-3">
+      <span aria-hidden="true">{t("chat-agent-status.cache", { rate: cache.rate })}</span>
+      <span className="sr-only">{cacheTitle}</span>
+    </span>
   ) : null;
 
   const speedNode = hasSpeedData && speedSource ? (
@@ -411,15 +444,13 @@ export function RefinedAgentStatusLine({
     ? quota.windows.slice(0, 2).map((w) => `${w.label} ${Math.round(w.used_percent)}%`).join(" · ")
     : null;
 
+  const groups: Record<StatusLineItemId, ReactNode> = {
+    workspace: placeNode, context: contextNode, speed: speedNode, runtime: runtimeNode, quota: quotaNode, cache: cacheNode,
+  };
   const renderedGroups: { id: string; node: ReactNode }[] = [];
   for (const id of applicableItems) {
     if (!prefs.visible[id]) continue;
-    const node =
-      id === "workspace" ? placeNode
-        : id === "context" ? contextNode
-          : id === "speed" ? speedNode
-            : id === "runtime" ? runtimeNode
-              : quotaNode;
+    const node = groups[id];
     if (node) renderedGroups.push({ id, node });
   }
   if (model || permission) {
@@ -441,7 +472,7 @@ export function RefinedAgentStatusLine({
   // the DOM, take its toolbar's taps (#34781). Clip hit-testing and painting at this line's own top edge only; the
   // touch areas still reach down and sideways, and pt-0.5 keeps room for the focus rings.
   return (
-    <div data-composer-usage data-refined-status-line className="@container/agent-status min-w-0 px-2 pt-0.5 [@media(pointer:coarse)]:[clip-path:inset(0_-100vw_-100vh)]">
+    <div data-composer-usage data-refined-status-line className={STATUS_LINE_CLASS}>
       {hasBaseSurface ? (
         <div className="flex min-w-0 items-center gap-1.5 @min-[30rem]/agent-status:gap-2">
           <div className="scrollbar-none -mx-1.5 -my-1 flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto overflow-y-hidden px-1.5 py-1 @min-[30rem]/agent-status:gap-2 [@media(pointer:coarse)]:-my-4 [@media(pointer:coarse)]:py-4">
@@ -458,6 +489,7 @@ export function RefinedAgentStatusLine({
               </span>
             )}
           </div>
+          {voiceAction}
           <button
             ref={menuBtnRef}
             type="button"
@@ -480,6 +512,7 @@ export function RefinedAgentStatusLine({
               prefs={prefs}
               applicableItems={applicableItems}
               hasSpeedData={hasSpeedData}
+              cacheUnavailable={cache?.rate === null}
               quotaAllowed={quotaAllowed}
               quotaSummary={quotaSummary}
               onClose={closeMenu}
@@ -487,7 +520,8 @@ export function RefinedAgentStatusLine({
           )}
         </div>
       ) : null}
-      {externalTrigger && (
+      {!hasBaseSurface && voiceAction}
+      {botmuxNote && (
         <div role="status" data-testid="botmux-external-trigger-note" className="truncate pt-0.5 text-submeta text-ink-3">
           {t(session.botmux_external_trigger_reason === "owner_unset" ? "chat-botmux.owner_unset_notice" : "chat-botmux.external_trigger_notice")}
         </div>

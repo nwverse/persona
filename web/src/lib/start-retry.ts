@@ -4,9 +4,10 @@
 // these (its Needs you row, the task panel, the to-do's page), all loaded after the first screen, so they are apart
 // from lib/feed.ts and lib/start-failure.ts (startup-preload's budget).
 import { t } from "../i18n";
-import { getFeedState, type PlanTask, type TaskPlan } from "./feed";
+import { getFeedState, startFailure, startInFlight, type PlanTask, type TaskPlan } from "./feed";
 import { retryKey, retryTask } from "./feed-actions";
 import { getState, hubHas } from "./store";
+import { reviewState } from "./supervision";
 import type { Todo } from "./todos";
 
 /** The hub starts a failed task again on another launcher of its computer when a Retry names one (hello `features`,
@@ -26,6 +27,29 @@ export function planTaskOf(todo: Todo, plans: Record<string, TaskPlan>): PlanTas
     if (task) return task;
   }
   return undefined;
+}
+
+/** Whether an Agent is being started for a not-started task, the one rule of the task panel, the conversation's task
+ *  lists and the In progress rows (#39633). What the hub says of the task goes first: a failed start, a wait, then its
+ *  view's reason, then a review that holds. */
+export function beingStarted(todo: Todo, plans: Record<string, TaskPlan>): boolean {
+  if (todo.done_at || startFailure(todo, plans) || todo.wait != null) return false;
+  if (todo.view) {
+    if (todo.view.reason !== "starting") return false;
+    // A done report or terminal completion judgment at or after the start moment proves the Agent already stopped
+    // while a stale stage/view still says starting; an older judgment belongs to a previous round and a genuine
+    // retry keeps its start word.
+    const finishAt = [todo.check?.at, todo.supervision?.progress?.at]
+      .map((at) => Date.parse(at ?? ""))
+      .filter(Number.isFinite)
+      .sort()
+      .at(-1);
+    const startAt = Date.parse(todo.view.since ?? "");
+    if (Number.isFinite(startAt) && finishAt !== undefined && finishAt >= startAt) return false;
+    return true;
+  }
+  const review = reviewState(todo);
+  return (!review || review === "rework") && startInFlight(todo, plans);
 }
 
 /** The manager's description of the plan's current dispatch wait. */

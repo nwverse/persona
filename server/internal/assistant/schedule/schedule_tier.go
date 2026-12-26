@@ -71,13 +71,41 @@ func (s *Component) TaskTierCandidates(ctx context.Context, tier, machine string
 	return eligible, nil
 }
 
-// TaskBinding is what t's own conversation runs on: its tier's pick when it names one, else its model record over
-// Main chat's.
+func inheritsTaskRoute(b assistantwire.ModelBinding) bool {
+	return b.Provider == "" && b.Model == "" && b.Effort == "" && b.Orchestrator.Empty()
+}
+
+// TaskBinding previews the next run without reserving a recovery probe.
 func (c *Component) TaskBinding(ctx context.Context, t Task, machine string) (assistantwire.ModelBinding, error) {
 	if t.Tier != "" {
 		return c.TaskTierBinding(ctx, t.Tier, machine)
 	}
-	return c.host.Models().ResolveModel(ctx, "task."+t.ID)
+	ctx = models.WithSettingsMemo(ctx)
+	m := c.host.Models()
+	id := "task." + t.ID
+	r, err := m.ModelRecord(ctx, id)
+	if err != nil {
+		return assistantwire.ModelBinding{}, err
+	}
+	b, err := m.ResolveModelRecord(ctx, id, &r)
+	if err != nil {
+		return b, err
+	}
+	return c.previewTaskDefault(ctx, t.ID, machine, b, r.Binding)
+}
+
+// Edits and input previews may have a pending binding that is not stored yet.
+func (c *Component) previewTaskDefault(ctx context.Context, taskID, machine string, b, override assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
+	if !inheritsTaskRoute(override) {
+		return b, nil
+	}
+	m := c.host.Models()
+	def, err := m.ModelRecord(ctx, models.TaskDefaultPurpose(taskID))
+	if err != nil {
+		return b, err
+	}
+	b, _ = m.SelectTaskDefault(ctx, taskID, machine, b, def, false)
+	return b, nil
 }
 
 // scheduleToolTier returns the requested replacement. Omitting all fields preserves the existing tier.

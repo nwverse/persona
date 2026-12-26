@@ -132,10 +132,18 @@ extension ManagerRoster {
         for manager in managers {
             var features = TaskRouteFeatures()
             features.writeRoutes = manager.tasksWriteRoutes == true
+            features.tasksContracts = manager.tasksContracts
+                ?? (manager.id == defaultID ? hello.tasksContracts : false)
+            features.tasksSummaryV2 = manager.tasksSummaryV2
+                ?? (manager.id == defaultID ? hello.tasksSummaryV2 : false)
+            features.tasksWriteAckV2 = manager.tasksWriteAckV2
+                ?? (manager.id == defaultID ? hello.tasksWriteAckV2 : false)
             if let modules = manager.moduleFeatures {
+                features.modulesSupported = modules.contains(TaskRouteCapabilities.modulesMarker)
                 features.personalTodos = modules.contains(TaskRouteCapabilities.personalTodosFeature)
                 features.taskWorkspace = modules.contains(TaskRouteCapabilities.taskWorkspaceFeature)
             } else if manager.id == defaultID {
+                features.modulesSupported = hello.modulesSupported
                 features.personalTodos = hello.personalTodos
                 features.taskWorkspace = hello.taskWorkspace
             }

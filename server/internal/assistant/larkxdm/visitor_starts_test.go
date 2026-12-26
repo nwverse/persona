@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 var errLost = errors.New("the answer was lost")
@@ -32,7 +33,7 @@ func TestVisitorStartsAreKept(t *testing.T) {
 	ids := 0
 	h.nextSessionID = func() string { ids++; return fmt.Sprint("given-", ids) }
 	s := &Service{newID: h.allocSessionID}
-	s.Bind(h)
+	s.Bind(h, WithWorkspaceHost(h))
 	runs := func(_ context.Context, machine, launcher string) (string, string, bool) {
 		agent := map[string]string{"claude": "claude", "cc-relay": "claude", "claude-desktop": "claude", "codex": "codex"}[launcher]
 		return agent, map[string]string{"paseo-mac": "paseo"}[machine], launcher == "claude-desktop" || machine == "old-node"
@@ -87,7 +88,7 @@ func TestVisitorStartsAreKept(t *testing.T) {
 			t.Errorf("a start not looked at (%v) was changed or refused: %v", p, err)
 		}
 	}
-	refused := map[string]map[string]any{"codex": {"launcher": "codex"}, "an agent_type": {"agent_type": "codex"}, "unknown launcher": {"launcher": "mystery"},
+	refused := map[string]map[string]any{"conflicting launcher": {"launcher": "codex", "agent_type": "claude"}, "an agent_type": {"agent_type": "codex"}, "unknown launcher": {"launcher": "mystery"},
 		"Claude's desktop app": {"launcher": "claude-desktop"}, "a runtime engine's host": {"launcher": "claude", "host": "paseo"}}
 	for name, p := range refused {
 		if err := start(s, "full", "session.start", p); err == nil || !strings.Contains(err.Error(), "picks its own") || p["session_id"] != nil {
@@ -193,14 +194,15 @@ func TestVisitorStartsAreKept(t *testing.T) {
 	check(s, "not-a-visitors", "")
 
 	restarted := &Service{}
-	restarted.Bind(h)
+	restarted.Bind(h, WithWorkspaceHost(h))
 	check(restarted, "asked", "full")
 	check(restarted, "node-picked", "full")
 	check(restarted, "owner-agent", "")
 
 	flaky := &flakyStore{testStore: h.store}
 	down := &Service{newID: h.allocSessionID}
-	down.Bind(storeHost{*h, flaky})
+	sh := storeHost{*h, flaky}
+	down.Bind(sh, WithWorkspaceHost(sh))
 	flaky.unsaved = true
 	if err := start(down, "full", "session.start", map[string]any{"launcher": "claude"}); err == nil {
 		t.Error("a start whose session could not be kept was made")
@@ -229,7 +231,7 @@ func TestVisitorStartsAreKept(t *testing.T) {
 	if r, err := (&Service{}).VisitorKept(ctx, "x"); r != "" || err != nil {
 		t.Errorf("no store: %q, %v", r, err)
 	}
-	s.Bind(h)
+	s.Bind(h, WithWorkspaceHost(h))
 	full := &record{Key: "ou_v/oc_v", SessionID: "full", FullSession: true, At: time.Now()}
 	s.larkxDMBook().records, s.larkxDMBook().loaded = map[string]*record{full.Key: full}, true
 	check(s, "full", "full")
@@ -290,10 +292,11 @@ func (h stopHost) StopGuestSession(_ context.Context, machine, session string) b
 	return true
 }
 
-// flakyStore is a store whose reads and writes fail while down, and whose writes fail while unsaved.
+// flakyStore is a store whose reads and writes fail while down, and whose writes (of unsavedKey alone) fail while unsaved.
 type flakyStore struct {
 	*testStore
 	down, unsaved bool
+	unsavedKey    string // the only setting whose writes fail
 }
 
 func (f *flakyStore) Setting(ctx context.Context, key string, out any) (bool, error) {
@@ -304,7 +307,7 @@ func (f *flakyStore) Setting(ctx context.Context, key string, out any) (bool, er
 }
 
 func (f *flakyStore) PutSetting(ctx context.Context, key string, v any) error {
-	if f.down || f.unsaved {
+	if f.down || f.unsaved || key != "" && key == f.unsavedKey {
 		return errLost
 	}
 	return f.testStore.PutSetting(ctx, key, v)
@@ -325,7 +328,7 @@ func TestOwnersStartsUnderWay(t *testing.T) {
 	ids := 0
 	h.nextSessionID = func() string { ids++; return fmt.Sprint("given-", ids) }
 	s := &Service{newID: h.allocSessionID}
-	s.Bind(h)
+	s.Bind(h, WithWorkspaceHost(h))
 	runs := func(context.Context, string, string) (string, string, bool) { return "claude", "", false }
 	nothing := func(context.Context, string) (func(string) (bool, error), error) {
 		return func(string) (bool, error) { return false, nil }, nil
@@ -504,6 +507,66 @@ func TestOwnersStartsUnderWay(t *testing.T) {
 	if err := visitor("after-the-fork"); err != nil {
 		t.Errorf("an answer once the fork was reported: %v", err)
 	}
+	// A waiting row's first message, the hub's (agents.forks, first_message) or the manager's own (FirstMessage), is under
+	// way until its answer names the thread it began; after that the row's next message begins none, whoever sends it,
+	// even while its computer still lists it waiting. One its hub answers sent_before (its message id went in before) made
+	// none either. A clear or a switch's message from the row makes a session of its own: it is noted, begun row or not,
+	// and its end marks no row begun.
+	waiting := func(string, string) (proto.Session, bool) { return proto.Session{AwaitingFirstMessage: true}, true }
+	from := func(row string, start assistantwire.StartKey, first bool) {
+		s.OwnerForks(assistantwire.AgentForksParams{SessionRef: assistantwire.SessionRef{MachineID: "mac", SessionID: row}, Start: start,
+			FirstMessage: first}, true)
+	}
+	reported := func(start assistantwire.StartKey, id string) {
+		s.OwnerStartEnded(assistantwire.StartEnded{MachineID: "mac", OK: true, Start: start, Result: &assistantwire.AgentStartResult{SessionID: wireids.SessionID(id)}})
+	}
+	if from("c0de-fresh", "clear-0", false); len(s.starts.Owners) != 1 || s.starts.Owners[s.starts.Next].Row != "" {
+		t.Errorf("a clear of a waiting row, through the hub: under way %v", s.starts.Owners)
+	}
+	if reported("clear-0", "cleared-0"); s.starts.begun(s.host, "mac", "c0de-fresh") || len(s.starts.Owners) != 0 {
+		t.Errorf("a clear's end marked its waiting row begun, or left it under way: %v", s.starts.Owners)
+	}
+	if from("c0de-row", "first", true); len(s.starts.Owners) != 1 || s.starts.Owners[s.starts.Next].Row != "c0de-row" {
+		t.Errorf("a waiting row's first message, through the hub: under way %v", s.starts.Owners)
+	}
+	reported("first", "row-thread")
+	for _, start := range []assistantwire.StartKey{"clear-1", "switch-1"} {
+		if from("c0de-row", start, false); len(s.starts.Owners) != 1 {
+			t.Errorf("%s from a begun waiting row was not noted: under way %v", start, s.starts.Owners)
+		}
+		reported(start, "made-"+string(start))
+	}
+	from("c0de-row", "second", true)
+	sent := 0
+	send := func(row, answer string) {
+		_, _ = s.FirstMessage("mac", assistantwire.DeviceSessionSendOnce, map[string]any{"session_id": row}, waiting, func() (json.RawMessage, error) {
+			sent++
+			return json.RawMessage(answer), nil
+		})
+	}
+	send("c0de-row", `{"ok":true}`)
+	if send("c0de-other", `{"sent_before":true}`); len(s.starts.Owners) != 0 || sent != 2 || !s.starts.begun(s.host, "mac", "c0de-row") {
+		t.Errorf("messages after a waiting row's thread was begun, and one sent before: under way %v, sent %d", s.starts.Owners, sent)
+	}
+	if send("c0de-other", `{"ok":true}`); len(s.starts.Owners) != 1 || s.starts.begun(s.host, "mac", "c0de-other") {
+		t.Errorf("a first message answered with no thread: under way %v", s.starts.Owners)
+	}
+	s.starts.Owners = nil
+	// An A2A delivery to a waiting row (session.a2a.send, which its node sends as session.send) is its first message too;
+	// a wake (session.a2a.wake) begins none.
+	a2a := func(method, row string) (under int) {
+		_, _ = s.FirstMessage("mac", method, map[string]any{"session_id": row}, waiting, func() (json.RawMessage, error) {
+			under = len(s.starts.Owners)
+			return json.RawMessage(`{"ok":true,"session":{"session_id":"` + row + `-thread"}}`), nil
+		})
+		return under
+	}
+	if under := a2a("session.a2a.send", "c0de-a2a"); under != 1 || len(s.starts.Owners) != 0 || !s.starts.begun(s.host, "mac", "c0de-a2a") {
+		t.Errorf("an A2A delivery to a waiting row: under way while sent %d, after %v, begun %v", under, s.starts.Owners, s.starts.begun(s.host, "mac", "c0de-a2a"))
+	}
+	if gave, _ := s.starts.gave(s.host, "c0de-a2a-thread"); !gave || a2a("session.a2a.wake", "c0de-woken") != 0 {
+		t.Errorf("an A2A delivery's thread named %v; a wake noted as a start", gave)
+	}
 	// A conversation's next segment (assistant.segment.prepare, a call KeepStart does not read) is a start under way
 	// until it answers, under the id it answers; another call is none.
 	s.Starting("mac", "session.send")(nil, nil)
@@ -532,7 +595,8 @@ func TestOwnersStartsUnderWay(t *testing.T) {
 	}
 	flaky := &flakyStore{testStore: h.store, down: true}
 	down := &Service{}
-	down.Bind(storeHost{*h, flaky})
+	sh := storeHost{*h, flaky}
+	down.Bind(sh, WithWorkspaceHost(sh))
 	if !down.AdoptsOnlyByID(ctx, "anything") {
 		t.Error("a lost answer's start is guessed while the books cannot be read")
 	}
@@ -564,7 +628,7 @@ func TestOwnersStartsOutliveARestart(t *testing.T) {
 	boot := func() *Service { // the manager (re)started
 		h := storeHost{stopHost{testHost: base, stopped: stopped}, store}
 		s := &Service{newID: h.allocSessionID}
-		s.Bind(h)
+		s.Bind(h, WithWorkspaceHost(h))
 		return s
 	}
 	runs := func(context.Context, string, string) (string, string, bool) { return "claude", "", false }

@@ -21,16 +21,19 @@ class ModuleRegistry(val modules: List<PersonaModule>) {
      * flag. No hello yet, demo mode (both an empty set) and an older hub without the marker leave every module on, so
      * defaults do not change.
      */
-    fun active(features: Set<String>): List<PersonaModule> = modules.filter { isActive(it, features) }
+    fun active(features: Set<String>, connected: Boolean = true): List<PersonaModule> =
+        modules.filter { isActive(it, features, connected) }
 
     /**
      * Modules whose [PersonaModule.navEntries] the shell registers: active modules plus any module with
      * [PersonaModule.keepsHistory] so retained history routes remain readable when the module is switched off.
      */
-    fun pageModules(features: Set<String>): List<PersonaModule> = modules.filter { isActive(it, features) || it.keepsHistory }
+    fun pageModules(features: Set<String>, connected: Boolean = true): List<PersonaModule> =
+        modules.filter { isActive(it, features, connected) || it.keepsHistory }
 
     /** The Settings pages of the modules active on a hub whose hello offers [features], in list order. */
-    fun settingsPages(features: Set<String>): List<ModuleSettingsPage> = active(features).flatMap { it.settingsPages() }
+    fun settingsPages(features: Set<String>, connected: Boolean = true): List<ModuleSettingsPage> =
+        active(features, connected).flatMap { it.settingsPages() }
 
     /** Each module's [PersonaModule.services] for one pairing, by id; modules that keep none are left out. */
     fun services(hub: ModuleHub): Map<String, ModuleServices> =
@@ -52,13 +55,33 @@ class ModuleRegistry(val modules: List<PersonaModule>) {
         fun moduleFeature(id: String): String = "module.$id"
 
         /** Whether [module] is on for a hub whose hello offers [features] ([active]). */
-        fun isActive(module: PersonaModule, features: Set<String>): Boolean {
+        fun isActive(module: PersonaModule, features: Set<String>, connected: Boolean = true): Boolean {
             val feature = module.feature ?: return true
+            if (module.defaultOff) return isOptInFeatureActive(feature, features, connected)
             return flagOn(feature, features)
         }
 
         /** Whether the hub's own [module] is on for a hub whose hello offers [features]: the same rule as [active]. */
         fun isActive(module: HubModule, features: Set<String>): Boolean = flagOn(module.feature, features)
+
+        /**
+         * Strict opt-in rule for default-off hub modules ([HubModule.Recording], [HubModule.Health],
+         * [HubModule.ExternalReview], [HubModule.WeeklyReview]):
+         * active ONLY when a live connection explicitly announces BOTH [MODULES_MARKER] and [module.feature].
+         * Off before first handshake, while disconnected/switching (`connected == false`), and on older hubs
+         * without [MODULES_MARKER]. Other default-on modules continue using [isActive] with legacy compat preserved.
+         */
+        fun isOptInActive(module: HubModule, features: Set<String>, connected: Boolean = true): Boolean =
+            isOptInFeatureActive(module.feature, features, connected)
+
+        /** Strict opt-in rule for any default-off [PersonaModule]. */
+        fun isOptInActive(module: PersonaModule, features: Set<String>, connected: Boolean = true): Boolean {
+            val feature = module.feature ?: return false
+            return isOptInFeatureActive(feature, features, connected)
+        }
+
+        private fun isOptInFeatureActive(feature: String, features: Set<String>, connected: Boolean): Boolean =
+            connected && MODULES_MARKER in features && feature in features
 
         /** The one rule (#13844): off only when the hello has [MODULES_MARKER] and lacks [feature]. */
         private fun flagOn(feature: String, features: Set<String>): Boolean = MODULES_MARKER !in features || feature in features
@@ -77,6 +100,15 @@ class ModuleRegistry(val modules: List<PersonaModule>) {
 enum class HubModule(val id: String) {
     /** Meeting recording: minutes, their to-dos and hand-offs are its routes; stored recordings are read through the core's. */
     Recording("recording"),
+
+    /** Personal health: Health space, intake/strength tracking, quick notes, workout uploads and phone health tools. */
+    Health("health"),
+
+    /** External reviews: authenticated static snapshot review shares (`review-shares`, Review Center). */
+    ExternalReview("external-review"),
+
+    /** Weekly review: scheduled weekly summaries, presenter and meeting booking. */
+    WeeklyReview("weekly-review"),
 
     /**
      * Feishu / Lark (#15995): the Lark bot, which the hub connects only while this is on. Not the Lark extension's

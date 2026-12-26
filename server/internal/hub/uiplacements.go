@@ -63,13 +63,13 @@ func (h *Hub) forwardUIPlacements(w http.ResponseWriter, r *http.Request) {
 		}
 		id = target
 	}
-	if !assistantwire.ValidUIPlacementTimelineQuery(r.URL.Query()) {
+	if !assistantwire.ValidUIPlacementQueries(r.URL.Query()) {
 		w.WriteHeader(http.StatusBadRequest)
 		writeJSON(w, assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation})
 		return
 	}
 	c, capabilities := h.placementManager(id)
-	if c == nil || (r.URL.Query().Has("view") && !slices.Contains(capabilities, assistantwire.CapabilityUIPlacementsEntryPresentationV1)) || (r.URL.Query().Has(assistantwire.UIPlacementTimelineQuery) && !slices.Contains(capabilities, assistantwire.CapabilityUIPlacementsTimelineV1)) {
+	if c == nil || !assistantwire.UIPlacementCapabilitiesMet(r.Pattern, r.URL.Query(), capabilities) {
 		if h.busConnOf(id) == nil {
 			writeErrCode(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, errAssistantOffline)
 		} else {
@@ -82,8 +82,7 @@ func (h *Hub) forwardUIPlacements(w http.ResponseWriter, r *http.Request) {
 }
 
 func isUIPlacementsRoute(pattern string) bool {
-	return pattern == assistantwire.RouteUIPlacementsGet || pattern == assistantwire.RouteUIPlacementsPatch ||
-		pattern == assistantwire.RoutePrivatePlacementsGet || pattern == assistantwire.RoutePrivatePlacementsPatch
+	return assistantwire.IsUIPlacementRoute(pattern)
 }
 
 // A public invalidation is only ever accepted from the same Manager that serves the public routes.

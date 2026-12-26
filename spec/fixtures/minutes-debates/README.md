@@ -40,8 +40,8 @@ Numbers are compared as numbers (`312` and `312.0` are the same); keys as named.
 
 ## Checks
 
-- Hub: `cd server && go test ./internal/modules/recording/writers -run 'MinutesDebatesFixture'`
-  (`server/internal/modules/recording/writers/minutes_debates_test.go`; the rules in `server/internal/modules/recording/writers/minutes_debates.go` and `server/internal/recordingwire/minutes_debates.go`).
+- Hub: `cd server/extensions/recording && go test ./minutesalgo/...`
+  (`server/extensions/recording/minutesalgo/debates_b2c_test.go`; the rules in `server/extensions/recording/minutesalgo/debates.go` and `server/internal/recordingwire/minutes_debates.go`).
 - Mock hub: `python3 scripts/mock/test_recording_minutes_debates_mock.py`.
 - A new case: work the expected values out by hand from the rules above, then run every consumer; never copy expectations
   from the output of the implementation it checks.

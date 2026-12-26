@@ -13,8 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/hooks"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -149,6 +150,13 @@ type replayHub struct {
 	onGot func(count int) // runs (under mu) after each event or notification the hub got
 }
 
+// newReplayNode is a node whose replays go to a replayHub, and an empty spool.
+func newReplayNode(t *testing.T) (*Node, *replayHub, *hooks.Spool) {
+	n, _ := testNode(t)
+	n.logger, n.panes = log.New(io.Discard, "", 0), map[string]string{}
+	return n, newReplayHub(t, n), hooks.OpenSpool(filepath.Join(t.TempDir(), hooks.SpoolFile))
+}
+
 func newReplayHub(t testing.TB, n *Node) *replayHub {
 	ctx, cancel := context.WithCancel(context.Background())
 	n2hR, n2hW := io.Pipe()
@@ -195,11 +203,7 @@ func newReplayHub(t testing.TB, n *Node) *replayHub {
 }
 
 func TestReplayHandsTheManagerWhatStandbyTookInOrderOnce(t *testing.T) {
-	n, _ := testNode(t)
-	n.logger = log.New(io.Discard, "", 0)
-	n.panes = map[string]string{}
-	rec := newReplayHub(t, n)
-	sp := hooks.OpenSpool(filepath.Join(t.TempDir(), hooks.SpoolFile))
+	n, rec, sp := newReplayNode(t)
 	at := time.Now().Add(-time.Minute)
 	add := func(kind string, req sockRequest, at time.Time) {
 		if _, err := sp.Add(hooks.NewEntry(newUUID(), at, kind, req)); err != nil {
@@ -209,6 +213,11 @@ func TestReplayHandsTheManagerWhatStandbyTookInOrderOnce(t *testing.T) {
 	add("hook", hookReq("UserPromptSubmit", "", nil), at)
 	add("notify", sockRequest{Kind: "notify", Input: json.RawMessage(`{"title":"tests passed"}`)}, at)
 	add("hook", hookReq("Stop", "", nil), at)
+	n.panes["p1"] = "aaaaaaaa-0000-4000-8000-000000000001" // whose task is stopped: dropped
+	n.state.put(n.panes["p1"], sessionState{TodoCreationID: "todo_1"})
+	n.stopLoss.ApplySync(proto.StopLossSnapshot{Revision: 1, Directives: []proto.StopLossDirective{{ID: "sl-1", Revision: 1,
+		Scope: proto.StopLossScopeWorkflow, Target: "todo:todo_1", Action: proto.StopLossActionCancel, State: proto.StopLossStateActive}}})
+	add("notify", sockRequest{Kind: "notify", Input: json.RawMessage(`{"title":"half done"}`), Pane: "p1"}, at)
 	add("hook", hookReq("Stop", "", nil), time.Now().Add(-hooks.SpoolMaxAge-time.Hour)) // too old: dropped
 
 	n.replayed, n.stateReady = make(chan struct{}), make(chan struct{})
@@ -251,11 +260,7 @@ func TestReplayHandsTheManagerWhatStandbyTookInOrderOnce(t *testing.T) {
 // A replay cut short (the connection ended) still takes out what it handed over before it returns: the next one sends
 // none of it again, and has the rest in order.
 func TestReplayCutShortTakesOutWhatItHandedOver(t *testing.T) {
-	n, _ := testNode(t)
-	n.logger = log.New(io.Discard, "", 0)
-	n.panes = map[string]string{}
-	rec := newReplayHub(t, n)
-	sp := hooks.OpenSpool(filepath.Join(t.TempDir(), hooks.SpoolFile))
+	n, rec, sp := newReplayNode(t)
 	var ids []string
 	for range 200 {
 		e := hooks.NewEntry(newUUID(), time.Now(), "hook", hookReq("Stop", "", nil))

@@ -49,7 +49,7 @@ func (s *Service) saveDeferredTaskAction(ctx context.Context, todo string, work 
 	}
 	e.Signal = nil
 	e.Judged = &turnJudged{Check: c, Run: c.run, ReasonKey: c.reasonKey, Unlinked: c.unlinked, At: time.Now().UTC(), Deferred: &action}
-	e.JudgeFailures, e.JudgeError, e.restoreUnlinked = 0, "", false
+	e.JudgeFailures, e.JudgeError = 0, ""
 	b.doc.Turns[todo] = e
 	key := turnRecoveryKey{Todo: todo, Machine: e.Machine, Session: e.Session}
 	delete(b.looked, key)
@@ -60,7 +60,7 @@ func (s *Service) saveDeferredTaskAction(ctx context.Context, todo string, work 
 
 func (s *Service) taskResultStillCurrent(t Todo, e taskTurn) bool {
 	d := e.deferredAction()
-	if d == nil || autoDoneSkip(t, e.Work, true) != "" || !s.taskWorkCurrent(t.ID, e.Work) {
+	if d == nil || autoDoneSkip(t, e.Work, true, e) != "" || !s.taskWorkCurrent(t.ID, e.Work) {
 		return false
 	}
 	if d.Close {
@@ -352,7 +352,7 @@ func (s *Service) refusedReviewResult(g superviseSignal, e taskTurn, to string) 
 	t, ok := s.todoNow(g.Todo)
 	v := t.Supervision
 	if !ok || v == nil || v.Supervisor != to || v.PendingSince == nil || v.state(t) != reviewPending ||
-		(g.Key != reviewKey(v) && g.Key != ordinaryReviewKey(*v.PendingSince)) || v.handoffResult() != nil {
+		(g.Key != reviewKey(v) && g.Key != taskapp.OrdinaryReviewKey(*v.PendingSince)) || v.handoffResult() != nil {
 		return deferredTaskAction{}, false
 	}
 	d := deferredTaskAction{Parent: to, Round: v.Round, ResultID: assistantwire.TaskResultID(randomHex(12)), Released: true,

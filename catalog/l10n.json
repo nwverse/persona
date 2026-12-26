@@ -1,8 +1,26 @@
 {
+  "rsi-collect": {
+    "en": {
+      "name": "RSI Collect",
+      "description": "Archive troubleshooting logs from selected group chats after redacting credentials.",
+      "tags": [
+        "Troubleshooting",
+        "Archives"
+      ]
+    },
+    "ja": {
+      "name": "RSI Collect",
+      "description": "選択したグループチャットの調査ログから認証情報を除いてアーカイブします。",
+      "tags": [
+        "トラブルシューティング",
+        "アーカイブ"
+      ]
+    }
+  },
   "larkx": {
     "en": {
       "name": "Feishu (LarkAgentX)",
-      "description": "Use LarkAgentX to handle Feishu as yourself: scan to log in, get every message into your inbox and knowledge base, and send after confirmation on your phone. Hand chats to the assistant with a trigger prefix (default /agent) or by @mentioning yourself. Uses the reverse-engineered web protocol, not an official API.",
+      "description": "Use LarkAgentX to handle Feishu as yourself: scan to log in, get every message into your inbox and knowledge base, and send after confirmation on your phone. Hand chats to the assistant with a trigger prefix (default /agent) or by @mentioning yourself, or authorize trusted senders by scoped rules to trigger the full assistant. Set visitor triggers, topics and reply modes by sender and group. Uses the reverse-engineered web protocol, not an official API.",
       "tags": [
         "Feishu",
         "Messaging"
@@ -10,7 +28,7 @@
     },
     "ja": {
       "name": "Feishu（LarkAgentX）",
-      "description": "LarkAgentX で自分の身分のまま Feishu を使えます。QR ログインで全メッセージを受信トレイとナレッジベースに取り込み、送信はスマホ確認後に行います。トリガー接頭辞（既定 /agent）または自分への @ でアシスタントに任せられます。非公式の Web 版プロトコルを使用します。",
+      "description": "LarkAgentX で自分の身分のまま Feishu を使えます。QR ログインで全メッセージを受信トレイとナレッジベースに取り込み、送信はスマホ確認後に行います。トリガー接頭辞（既定 /agent）や自分への @ でアシスタントに任せられるほか、信頼済み送信者ルールで対象範囲を絞ってフルアシスタント起動を許可できます。訪客の起動条件、話題、返信モードを送信者やグループごとに設定できます。非公式の Web 版プロトコルを使用します。",
       "tags": [
         "Feishu",
         "メッセージ"
@@ -68,7 +86,7 @@
   "feishu-bots": {
     "en": {
       "name": "Feishu Multi-Bot",
-      "description": "Publish and manage multiple independent Feishu/Lark bots inside one Persona: per-bot dedicated system prompt and isolated non-main conversations, 4-tier proactive group rules (L1 shadow research, L2 owner confirm card, L2.5 smart triage NO_REPLY, L3 auto reply), wildcard dynamic groups, non-owner permit cards, and rule-based Feishu VC meeting auto-join.",
+      "description": "Publish and manage multiple independent Feishu/Lark bots inside one Persona: one-click Feishu device-code app creation, auto-configuration and publishing, per-bot dedicated system prompt and isolated non-main conversations, 4-tier proactive group rules (L1 shadow research, L2 owner confirm card, L2.5 smart triage NO_REPLY, L3 auto reply), wildcard dynamic groups, non-owner permit cards, and rule-based Feishu VC meeting auto-join.",
       "tags": [
         "Feishu",
         "Bots",
@@ -79,13 +97,31 @@
     },
     "ja": {
       "name": "Feishu マルチボット",
-      "description": "1 つの Persona 上で複数の独立した Feishu/Lark ボットを公開・管理します。ボットごとの専用システムプロンプトとメイン会話から分離されたセッション、L1/L2/L2.5/L3 のプロアクティブ振り分け、動的グループ、非オーナー承認カード、Feishu 会議への自動参加に対応します。",
+      "description": "1 つの Persona 上で複数の独立した Feishu/Lark ボットを公開・管理します。ワンクリックの Feishu デバイスコード認証によるアプリ自動作成・長接続イベント設定・公開、ボットごとの専用システムプロンプトとメイン会話から分離されたセッション、L1/L2/L2.5/L3 のプロアクティブ振り分け、動的グループ、非オーナー承認カード、Feishu 会議への自動参加に対応します。",
       "tags": [
         "Feishu",
         "ボット",
         "マルチボット",
         "会議",
         "振り分け"
+      ]
+    }
+  },
+  "feishu-doc-comments": {
+    "en": {
+      "name": "Feishu document comments",
+      "description": "Monitor selected Feishu documents for trusted commenters. Observe, review drafts or reply automatically in separate conversations per document.",
+      "tags": [
+        "Feishu",
+        "Documents"
+      ]
+    },
+    "ja": {
+      "name": "Feishu ドキュメントのコメント",
+      "description": "指定した文書で信頼するユーザーのコメントを監視し、文書ごとに確認または自動返信します。",
+      "tags": [
+        "Feishu",
+        "ドキュメント"
       ]
     }
   },
@@ -1498,7 +1534,7 @@
   "linear": {
     "en": {
       "name": "Linear Work Items",
-      "description": "Work with Linear in Persona: your in-progress assigned items with statuses and priorities by team workflow, plus details and discussions. Create items, change status or assignee and post comments after confirmation on your phone. A personal API key is encrypted in the Hub; it runs no arbitrary GraphQL.",
+      "description": "Work with Linear in Persona: your in-progress assigned items with statuses and priorities by team workflow, plus details and discussions. Create items, change status or assignee and post comments; whether the assistant asks first follows your autonomy setting. Optionally keep your Persona to-dos in step with a team, and bind projects to directions (off by default). A personal API key is encrypted in the Hub; it runs no arbitrary GraphQL.",
       "tags": [
         "Linear",
         "Projects",
@@ -1508,7 +1544,7 @@
     },
     "ja": {
       "name": "Linear 課題",
-      "description": "Persona で Linear の作業を処理します。自分に割り当てられた進行中項目をチームのワークフローに沿った状態・優先度で確認し、詳細とディスカッションを読めます。項目作成、状態・担当者変更、コメント投稿はスマホ確認後です。個人 API キーは Hub に暗号化保存され、任意の GraphQL は実行しません。",
+      "description": "Persona で Linear の作業を処理します。自分に割り当てられた進行中項目をチームのワークフローに沿った状態・優先度で確認し、詳細とディスカッションを読めます。項目作成、状態・担当者変更、コメント投稿ができ、アシスタントが事前に確認するかは自律性の設定に従います。Persona の ToDo とチームの課題を同期し、プロジェクトを方向に結び付けることもできます（初期設定はオフ）。個人 API キーは Hub に暗号化保存され、任意の GraphQL は実行しません。",
       "tags": [
         "Linear",
         "プロジェクト",
@@ -2213,18 +2249,18 @@
   },
   "voice": {
     "en": {
-      "name": "Real-time Voice",
-      "description": "Have real-time voice conversations with Persona in the app through a GPT-Live-compatible realtime service. Enter the service URL and key in settings to enable it."
+      "name": "Realtime voice",
+      "description": "Talk with Persona by voice in the app through a realtime service compatible with the GPT-Live protocol. Enter the service address and key, then turn the extension on; upstreams configured in manager.json keep working."
     },
     "ja": {
       "name": "リアルタイム音声",
-      "description": "GPT-Live 互換のリアルタイムサービスを通じて、アプリ内で Persona とリアルタイム音声会話ができます。設定でサービスアドレスと Key を入力して有効化します。"
+      "description": "アプリで Persona とリアルタイム音声で会話できます。音声は GPT-Live 互換のリアルタイムサービスから届きます。サービスのアドレスとキーを入力して拡張機能をオンにすると、manager.json に書いた上流もそのまま使えます。"
     }
   },
   "cloud-hosts": {
     "en": {
       "name": "Cloud Hosts",
-      "description": "Puts your rented servers and serverless containers on the computers' page: lists the instances and services of your AWS (EC2, Lightsail, App Runner), Google Cloud (Compute Engine, Cloud Run), Oracle Cloud, Fly.io Machines, Render and common VPS panels (Pterodactyl / Pelican, SolusVM, Virtualizor, Proxmox VE, Hetzner Cloud, DigitalOcean, Vultr) and servers without an API, shows whether each is running, starts, stops, restarts or redeploys them, reads their addresses back, takes snapshots and opens their console. Credentials are kept in the Hub's sealed secrets and never leave this extension.",
+      "description": "Puts your rented servers and serverless containers on the computers' page: lists your AWS (EC2, Lightsail, App Runner), Google Cloud (Compute Engine, Cloud Run), Oracle Cloud, Fly.io Machines, Render, Lightning AI Studios and common VPS panels (Pterodactyl / Pelican, SolusVM, Virtualizor, Proxmox VE, Hetzner Cloud, DigitalOcean, Vultr) and servers without an API, shows whether each is running, starts, stops, restarts or redeploys them, reads their addresses back, takes snapshots and opens their console. Credentials are kept in the Hub's sealed secrets and never leave this extension.",
       "tags": [
         "Cloud",
         "Servers",
@@ -2238,7 +2274,7 @@
     },
     "ja": {
       "name": "クラウドホスト",
-      "description": "レンタルサーバーとサーバーレスコンテナをコンピューターページにまとめます。AWS（EC2・Lightsail・App Runner）、Google Cloud（Compute Engine・Cloud Run）、Oracle Cloud、Fly.io Machines、Render、主要 VPS パネル（Pterodactyl/Pelican、SolusVM、Virtualizor、Proxmox VE、Hetzner Cloud、DigitalOcean、Vultr）、API のないサーバーのインスタンスとサービスを一覧し、稼働状態表示、起動・停止・再起動・再デプロイ、アドレス読取、スナップショット、コンソール表示ができます。認証情報は Hub の封印シークレットに保管され、この拡張の外に出ません。",
+      "description": "レンタルサーバーとサーバーレスコンテナをコンピューターページにまとめます。AWS（EC2・Lightsail・App Runner）、Google Cloud（Compute Engine・Cloud Run）、Oracle Cloud、Fly.io Machines、Render、Lightning AI Studios、主要 VPS パネル（Pterodactyl/Pelican、SolusVM、Virtualizor、Proxmox VE、Hetzner Cloud、DigitalOcean、Vultr）、API のないサーバーのインスタンスとサービスを一覧し、稼働状態表示、起動・停止・再起動・再デプロイ、アドレス読取、スナップショット、コンソール表示ができます。認証情報は Hub の封印シークレットに保管され、この拡張の外に出ません。",
       "tags": [
         "クラウド",
         "サーバー",
@@ -2274,7 +2310,7 @@
   "whatsapp": {
     "en": {
       "name": "WhatsApp",
-      "description": "Use your own WhatsApp account over the multi-device protocol with proxy support: QR scan or 8-digit phone pairing, silent online presence with local real-time indexing and full-text search, on-demand history backfill from the primary device, an inbox for unread private chats and group @mentions and replies with direct reply, knowledge-base archiving, an in-app conversation page and assistant tools. Sending, replying, reacting and marking read all need phone confirmation. Device state and keys are encrypted in the Hub database, never plaintext in the extension directory.",
+      "description": "Use your own WhatsApp account over the multi-device protocol (with proxy support): QR or 8-digit pairing, quiet presence, local real-time indexing and full-text search, on-demand history backfill, inbox for unread DMs and group @mentions/replies, knowledge-base archiving, in-app threads, assistant tools, and opt-in /agent mode (short-command routing, model aliases, retry/fallback, trusted sender rules, and quoted AI-marked replies). Writes require phone confirmation; keys stay encrypted in the Hub database.",
       "tags": [
         "Chat",
         "Inbox",
@@ -2284,7 +2320,7 @@
     },
     "ja": {
       "name": "WhatsApp",
-      "description": "マルチデバイスプロトコルの純粋 Go 実装で自分の WhatsApp アカウントを使います（HTTPS_PROXY/ALL_PROXY 対応）。QR スキャンまたは8桁の電話番号ペアリング、既定オンライン状態とローカルのリアルタイム索引・全文検索、メイン端末からの履歴オンデマンド補填、未読個人チャットとグループの @メンション/返信の受信トレイ（直接返信可）、ナレッジベースへのアーカイブ、アプリ内会話ページ、アシスタントツールを提供。送信・返信・リアクション・既読化はすべてスマホ確認。端末状態と鍵は Hub データベースに暗号化保存され、拡張ディレクトリに平文保存しません。",
+      "description": "マルチデバイスプロトコルの純粋 Go 実装で自分の WhatsApp アカウントを使います（HTTPS_PROXY/ALL_PROXY 対応）。QR スキャンまたは8桁の電話番号ペアリング、既定オフライン表示とローカルのリアルタイム索引・全文検索、メイン端末からの履歴オンデマンド補填、未読個人チャットとグループの @メンション/返信の受信トレイ（直接返信可）、ナレッジベースへのアーカイブ、アプリ内会話ページ、アシスタントツール、さらに任意のチャットで /agent または @自分 から呼び出せるオプトイン /agent モード（短縮コマンド振り分け、モデル別名、自動リトライ・フォールバック、信頼済み送信者ルール、AI 代答表記付き引用返信対応）を提供。送信・返信・リアクション・既読化はすべてスマホ確認。端末状態と鍵は Hub データベースに暗号化保存され、拡張ディレクトリに平文保存しません。",
       "tags": [
         "チャット",
         "受信トレイ",
@@ -2706,6 +2742,268 @@
         "TRAE",
         "メッセージ",
         "協業"
+      ]
+    }
+  },
+  "briefing": {
+    "en": {
+      "name": "Daily briefing",
+      "description": "Summarize what needs your attention in your morning and evening routines."
+    },
+    "ja": {
+      "name": "毎日のまとめ",
+      "description": "朝と夜に、確認が必要なことをまとめてお知らせします。"
+    }
+  },
+  "cache-monitor": {
+    "en": {
+      "name": "Cache monitor",
+      "description": "See prompt cache hits and cold wakes on the computer running the Persona server."
+    },
+    "ja": {
+      "name": "キャッシュモニター",
+      "description": "Persona サーバーを動かしているコンピューターでプロンプトキャッシュのヒット率とコールドウェイクを確認します。"
+    }
+  },
+  "web-publishing": {
+    "en": {
+      "name": "Web publishing",
+      "description": "Publish a page and read feedback on shared reviews."
+    },
+    "ja": {
+      "name": "ウェブ公開",
+      "description": "ページを公開し、共有したレビューへのフィードバックを確認します。"
+    }
+  },
+  "deploy-health-check": {
+    "en": {
+      "name": "HTTP Health Deployment Verifier",
+      "description": "Reference read-only deployment verifier that checks an HTTPS service health endpoint for running commit or release version."
+    },
+    "ja": {
+      "name": "HTTP ヘルス デプロイ検証",
+      "description": "HTTPS サービスのヘルスエンドポイントを確認し、実行中のコミットまたはリリースバージョンを照合する、読み取り専用の参照用デプロイ検証ツールです。"
+    }
+  },
+  "deploy-release-file": {
+    "en": {
+      "name": "Release Manifest Deployment Verifier",
+      "description": "Reference read-only deployment verifier that reads a local JSON release ledger file to check deployed commits."
+    },
+    "ja": {
+      "name": "リリース台帳デプロイ検証",
+      "description": "ローカルの JSON リリース台帳ファイルを読み取り、デプロイ済みコミットを確認する、読み取り専用の参照用デプロイ検証ツールです。"
+    }
+  },
+  "essentials-pack": {
+    "en": {
+      "name": "Essentials Pack",
+      "description": "Installs six everyday official extensions together: Starter Kit, Spaces, Weather, Currency & Unit Converter, Wikipedia Daily Reading and Wikimedia Commons Search.",
+      "tags": [
+        "Essentials",
+        "Pack",
+        "Official"
+      ]
+    },
+    "ja": {
+      "name": "定番パック",
+      "description": "日常使いの公式拡張6個（スターターキット、スペース、天気、通貨・単位換算、Wikipedia 今日の記事、Wikimedia Commons 画像検索）をまとめてインストールします。",
+      "tags": [
+        "定番",
+        "パック",
+        "公式"
+      ]
+    }
+  },
+  "weekly-review": {
+    "en": {
+      "name": "Weekly review",
+      "description": "Review your last seven days: what got done, what has not moved, where the work went, and when you were active, with an optional review meeting with Persona.",
+      "tags": [
+        "Weekly review",
+        "Productivity",
+        "Summary",
+        "Meetings"
+      ]
+    },
+    "ja": {
+      "name": "週間レビュー",
+      "description": "過去 7 日間を振り返り、完了したこと、止まっていること、作業の配分、活動した時間帯をまとめます。Persona とのレビュー会議も予約できます。",
+      "tags": [
+        "週間レビュー",
+        "振り返り",
+        "生産性",
+        "会議"
+      ]
+    }
+  },
+  "second-opinion": {
+    "en": {
+      "name": "Plan & decision second opinion",
+      "description": "Get an independent review of a plan or a pending decision.",
+      "tags": [
+        "Second opinion",
+        "Review",
+        "Plans",
+        "Decisions"
+      ]
+    },
+    "ja": {
+      "name": "計画と判断のセカンドオピニオン",
+      "description": "計画や判断待ちの事項について独立した意見を得られます。",
+      "tags": [
+        "セカンドオピニオン",
+        "レビュー",
+        "計画",
+        "判断"
+      ]
+    }
+  },
+  "openai-speech": {
+    "en": {
+      "name": "OpenAI-Compatible Speech",
+      "description": "Transcribe meetings, dictation, and read answers aloud with any OpenAI-compatible or local speech server (such as Whisper, Speaches, Kokoro, or OpenAI). Enter your server address to begin.",
+      "tags": [
+        "Speech",
+        "Transcription",
+        "Text to speech",
+        "OpenAI"
+      ]
+    },
+    "ja": {
+      "name": "OpenAI 互換音声",
+      "description": "OpenAI 互換またはローカルの音声サーバー（Whisper、Speaches、Kokoro、OpenAI など）で会議の文字起こし、音声入力、回答の読み上げを行います。サーバー URL を入力して始めましょう。",
+      "tags": [
+        "音声",
+        "文字起こし",
+        "読み上げ",
+        "OpenAI"
+      ]
+    }
+  },
+  "deepseek-speech": {
+    "en": {
+      "name": "DeepSeek Speech",
+      "description": "Transcribe meetings, take dictation, and read answers aloud with your DeepSeek API key. The same key adds a DeepSeek voice-call model (chat plus DeepSeek speech) to the call model list.",
+      "tags": [
+        "Speech",
+        "Transcription",
+        "Text to speech",
+        "DeepSeek"
+      ]
+    },
+    "ja": {
+      "name": "DeepSeek 音声",
+      "description": "DeepSeek の API Key 1 つで会議の文字起こし、音声入力、回答の読み上げを行います。同じキーで通話モデル一覧に DeepSeek カスケードモデル（チャット＋DeepSeek 音声）も追加されます。",
+      "tags": [
+        "音声",
+        "文字起こし",
+        "読み上げ",
+        "DeepSeek"
+      ]
+    }
+  },
+  "outbound-style": {
+    "en": {
+      "name": "Outbound style",
+      "description": "Context-aware outbound message style engine: dialect and group-review aware rewrites with deterministic guards and fail-open spacing normalization."
+    },
+    "ja": {
+      "name": "アウトバウンド スタイル",
+      "description": "コンテキスト対応のアウトバウンド メッセージ スタイル エンジン。方言とグループ レビューを考慮した書き換えを、決定論的ガードとフェイルオープンのスペース正規化で行います。"
+    }
+  },
+  "proposal-brief": {
+    "en": {
+      "name": "Proposal brief",
+      "description": "Document-surface Decision Brief: deterministic prechecks, a bounded anonymous document-write ledger, and a model-written decision summary that fails open."
+    },
+    "ja": {
+      "name": "提案ブリーフ",
+      "description": "ドキュメント面の Decision Brief。決定論的な事前チェック、匿名ドキュメント書き込みの有界な台帳、フェイルオープンで動作するモデル作成の意思決定サマリーを備えます。"
+    }
+  },
+  "knowledge-history": {
+    "en": {
+      "name": "Chat history import",
+      "description": "Import earlier conversations you choose into your knowledge base."
+    },
+    "ja": {
+      "name": "チャット履歴の読み込み",
+      "description": "選んだ過去の会話をナレッジベースに読み込みます。"
+    }
+  },
+  "captures": {
+    "en": {
+      "name": "Quick capture",
+      "description": "Save a note or link immediately, without starting a conversation."
+    },
+    "ja": {
+      "name": "クイックメモ",
+      "description": "会話を開始せずに、メモやリンクをすぐに保存できます。"
+    }
+  },
+  "health": {
+    "en": {
+      "name": "Health",
+      "description": "A home for health intake, strength training, archived records and authorized phone sync."
+    },
+    "ja": {
+      "name": "ヘルス",
+      "description": "健康の摂取、筋力トレーニング、保存済み記録、許可されたスマートフォン同期のためのホーム。"
+    }
+  },
+  "mail": {
+    "en": {
+      "name": "Mail",
+      "description": "Connect Gmail, Outlook and other IMAP/SMTP accounts. Ask Persona to search, read, organize and move messages, or draft and send email with a preview and your approval before sending. New mail is checked every six minutes."
+    },
+    "ja": {
+      "name": "メール",
+      "description": "Gmail、Outlook、その他の IMAP/SMTP メールアカウントを接続します。メッセージの検索・閲覧・整理・移動や、下書き・送信を Persona に頼めます。送信前には内容をプレビューして承認できます。新着メールは約6分ごとに確認されます。"
+    }
+  },
+  "kb-readonly": {
+    "en": {
+      "name": "Knowledge Base Read-Only",
+      "description": "Declarative read-only skill for searching, listing, and reading the Persona knowledge base via credential-free personad kb search, list, and get commands over the local node socket.",
+      "tags": [
+        "Knowledge",
+        "Search",
+        "Read-Only",
+        "Skill"
+      ]
+    },
+    "ja": {
+      "name": "Knowledge Base Read-Only",
+      "description": "ローカルのノードソケット経由で認証情報不要の personad kb search、list、get コマンドを使い、Persona ナレッジベースを検索・一覧取得・閲覧するための宣言的な読み取り専用スキルです。",
+      "tags": [
+        "ナレッジベース",
+        "検索",
+        "読み取り専用",
+        "スキル"
+      ]
+    }
+  },
+  "recording": {
+    "en": {
+      "name": "Meeting recording",
+      "description": "Record meetings and all-day audio with live and final transcription, meeting rooms, minutes, daily recaps, titles, and speaker labels.",
+      "tags": [
+        "Meetings",
+        "Recording",
+        "Minutes",
+        "Transcription"
+      ]
+    },
+    "ja": {
+      "name": "会議録音",
+      "description": "会議や終日の音声を録音し、リアルタイム・最終文字起こし、会議室での質問応答、議事録、1日の振り返り、タイトル生成、話者ラベル付けを行います。",
+      "tags": [
+        "会議",
+        "録音",
+        "議事録",
+        "文字起こし"
       ]
     }
   }

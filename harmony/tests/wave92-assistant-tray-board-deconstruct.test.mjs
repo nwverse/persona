@@ -58,7 +58,7 @@ test('Wave 92: board, tray, decision, verification and dock hooks retain their o
     'tray.decision.visual.', 'tray.decision.inline_img.', 'tray.decision.image_viewer.close', 'tray.decision.restore.',
     'tray.decision.blocked_resend.', 'tray.decision.blocked_dismiss.', 'tray.decision.blocked_terminal.',
     'tray.decision.more.', 'tray.decision.option.', 'tray.decision.other.', 'tray.decision.more.',
-    'tray.decision.reply_cancel.', 'tray.decision.reply_check.', 'tray.decision.reply_send.', 'tray.verify.criterion.',
+    'tray.decision.reply_cancel.', 'tray.decision.reply_check.', 'tray.decision.reply_send.',
     'tray.verify.return_cancel.', 'tray.verify.return_submit.', 'tray.verify.details.', 'tray.verify.return.', 'tray.verify.pass.'
   ].sort());
   assert.match(cards, /\.id\(this\.markDoneArmedId === entry\.id \? 'action-tray\.mark-done\.confirm' : 'action-tray\.mark-done'\)/);
@@ -72,7 +72,7 @@ test('Wave 92: Done can scroll a full gap clear of the fade without moving Needs
   assert.equal(vp('fine'), 4);
   assert.equal(vp('spaceXl'), 24);
   assert.ok(vp('gap') >= 8);
-  assert.match(strip, /Scroll\(\) \{[^]*?Row\(\{space:6\}\)[^]*?ForEach\(\['needs','progress','verify','parked','review','done'\]/);
+  assert.match(strip, /Scroll\([^)]*\) \{[^]*?Row\(\{space:6\}\)[^]*?ForEach\(\['needs','progress','verify','parked','review','done'\]/);
   assert.match(strip, /if \(bucket==='needs' \|\| bucket==='progress' \|\|/);
   assert.match(strip, /\.constraintSize\(\{minHeight:32\}\)\.flexShrink\(0\)\.padding\(\{left:9,right:7,top:5,bottom:5\}\)/);
   assert.doesNotMatch(strip.slice(strip.indexOf('Text(this.trayLabel(bucket))'), strip.indexOf('.constraintSize({minHeight:32})')), /\.(?:width|maxLines|textOverflow|clip)\(/);

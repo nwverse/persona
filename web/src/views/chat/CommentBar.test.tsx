@@ -3,7 +3,8 @@ import { act, useRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { onJumpToComment, rangeFor } from "../../lib/comment-marks";
-import { textQuote, parseCommentBlock } from "../../lib/comments";
+import { parseCommentBlock } from "../../lib/comments";
+import { textQuote } from "../../lib/comments-code";
 import { addQuote, getQuotes, removeQuote, setQuotes, withQuoteBlock } from "../../lib/drafts";
 import { currentLanguage, initI18n, t } from "../../i18n";
 import { Toasts } from "../../ui/atoms";
@@ -1670,6 +1671,7 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
       const bar = document.querySelector<HTMLElement>("[data-comment-bar]")!;
       const input = bar.querySelector<HTMLTextAreaElement>("textarea")!;
       expect(bar.dataset.focused).toBe("false");
+      expect(bar.classList.contains("comment-bar-focused")).toBe(false);
       expect(bar.getAttribute("role")).toBeNull();
       expect(bar.querySelector("[data-comment-shortcut]")?.textContent).toBe("C");
 
@@ -1686,6 +1688,8 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
       });
       expect(document.activeElement).toBe(input);
       expect(bar.dataset.focused).toBe("true");
+      expect(bar.classList.contains("comment-bar-focused")).toBe(true);
+      expect(bar.classList.contains("border-accent")).toBe(false);
       expect(bar.getAttribute("role")).toBe("dialog");
       expect(bar.querySelector("[data-comment-shortcut]")).toBeNull();
 

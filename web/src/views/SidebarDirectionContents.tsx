@@ -1,5 +1,6 @@
 // Content below a direction’s disclosure, loaded only when opened.
 import { memo, useMemo } from "react";
+import { sessionRowKey } from "../lib/child-sessions";
 import { t } from "../i18n";
 import {
   filedSessionRoute,
@@ -131,7 +132,7 @@ export default function SidebarDirectionContents({ node, mode, agentSessions, sh
     return isHiddenFiledSession ? list.filter((s) => !isHiddenFiledSession(s)) : list;
   }, [node.sessions, isHiddenFiledSession]);
   const { todos, direct } = useMemo(() => {
-    const sessions = new Map(agentSessions.map((s) => [`${s.machine_id}/${s.session_id}`, s]));
+    const sessions = new Map(agentSessions.map((s) => [sessionRowKey(s.machine_id, s.session_id, ""), s]));
     const placed = new Set<string>();
     const todos = (node.tasks ?? []).map((td) => directionTaskNode(td, sessions, placed, { keyPrefix: "direction:task:", folded: true, standIns: true }));
     const direct = mode === "pinned" ? [] : directionAgentNodes(orderFiledSessions(visibleSessions), sessions, placed, true);
@@ -140,9 +141,9 @@ export default function SidebarDirectionContents({ node, mode, agentSessions, sh
   const row = { keyPrefix: `d:${node.id}:`, reg, hover, go };
   return <>
     {todos.map((td) => mode === "conversation" && td.sessions.length === 1 && td.todoId ? (
-      <ConversationAgentRow key={td.key} session={td.sessions[0]} todo={{ id: td.todoId, title: td.name }} needsYou={td.taskState === "needs_you"} {...row} />
+      <ConversationAgentRow key={td.key} session={td.sessions[0]} todo={{ id: td.todoId, title: td.name }} needsYou={td.taskState === "needs_you"} standaloneTodo {...row} />
     ) : (
-      <TreeTodoRows key={td.key} td={td} alignDirectionEnd={mode === "pinned"} activeKey="" onNavigate={onNavigate} {...row} />
+      <TreeTodoRows key={td.key} td={td} alignDirectionEnd={mode === "pinned"} standaloneTodo activeKey="" onNavigate={onNavigate} {...row} />
     ))}
     {direct.map(({ key, session }) => <ConversationAgentRow key={key} session={session} {...row} />)}
     {showDetailLink && <SidebarDirectionFiled directionId={node.id} hasTasks={todos.length > 0} showDirectionDetails={showDirectionDetails} sessions={visibleSessions} agentSessions={agentSessions} reg={reg} hover={hover} go={go} />}

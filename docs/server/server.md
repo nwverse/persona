@@ -147,85 +147,6 @@ requiring a separate owner retry when the check cannot confirm delivery. Discard
 already reached the chat stays there. Messages from a signed-out device can only be discarded. If a request's outcome
 is unclear, list the outbox again before trying an action. See [Messages to an Agent whose computer is away](../assistant/assistant.md#messages-to-an-agent-whose-computer-is-away-10661).
 
-## Team project documents pilot
-
-An operator can run `persona-projects` separately to hand a versioned text document to another project member. Build the pilot from source in the `server` directory with `go build -o persona-projects ./cmd/persona-projects`. Provision a dedicated PostgreSQL database and login that can create tables in it. Set `TEAM_PROJECT_DATABASE_URL` in the operator's environment to that database's connection URL. Use a TLS-verified database connection for a remote database.
-
-Run `./persona-projects serve -listen 127.0.0.1:18082` and keep it running. It accepts local connections. For remote members, put an HTTPS reverse proxy on the same host and give them the HTTPS URL. Configure the proxy to keep authorization headers and document bodies out of its logs.
-
-On the service host, grant each member their project role. The operator assigns stable project and member identifiers. Keep each member identifier bound to the same person so earlier authorship and approvals remain attributable. The first grant can use a new project identifier. Each command prints a secret for one member in one project. Deliver each secret privately to its owner. Granting the same member again rotates their token and sets their role. Use `./persona-projects revoke checkout product` to remove a grant.
-
-~~~sh
-umask 077
-./persona-projects grant checkout product writer > product.token
-./persona-projects grant checkout lead approver > lead.token
-./persona-projects grant checkout engineering reader > engineering.token
-~~~
-
-### Publish and review with the member CLI
-
-On each member's computer, set `TEAM_PROJECT_URL` to the project service URL and `TEAM_PROJECT_TOKEN_FILE` to the file containing that member's token. Use HTTPS for a remote service. For a single-host trial use `http://127.0.0.1:18082`. Each command also accepts `-url` and `-token-file`.
-
-1. The writer publishes the chosen UTF-8 file. Use expected version zero to create the document. To edit it, supply the current published version. The receipt identifies the new revision and its SHA-256.
-
-   ~~~sh
-   persona-projects publish -expected 0 -file refund.md checkout refund
-   ~~~
-
-2. The reviewer saves the numbered revision, then inspects the file. Reading succeeds only after the client verifies the identifier, revision and SHA-256. Standard output contains the exact bytes, including any final newline.
-
-   ~~~sh
-   persona-projects read -revision 1 checkout refund > review.md
-   ~~~
-
-3. After reviewing the text, calculate its digest and approve that version. The command checks the pinned revision against the supplied digest before submitting approval. If the author has already published a new head, review that version separately.
-
-   ~~~sh
-   digest=$(python3 -c 'import hashlib; print(hashlib.sha256(open("review.md", "rb").read()).hexdigest())')
-   persona-projects approve -revision 1 -sha256 "$digest" checkout refund
-   ~~~
-
-The project service returns the approved revision and approver in the receipt. Keep those details with the work that uses the document.
-
-### HTTP API
-
-Each member can use curl with their own token. In the examples below, each member saves their token as `member.token` on their own machine, runs the shared setup and performs their role's step. Use the local URL below for a single-host trial, or the team's HTTPS URL from another machine.
-
-~~~sh
-umask 077
-API=http://127.0.0.1:18082/v1/projects/checkout/documents/refund
-awk '{print "Authorization: Bearer " $0}' member.token > member.header
-~~~
-
-1. The writer selects the text to share in a UTF-8 file called `refund.md`. Publish it with the expected head revision (zero for a new document). The response identifies the author, revision and SHA-256 digest.
-
-   ~~~sh
-   jq -n --rawfile text refund.md '{expected_revision: 0, content: $text}' |
-     curl --fail-with-body -H @member.header -H 'Content-Type: application/json' \
-       --data-binary @- "$API/revisions"
-   ~~~
-
-2. The approver reads the exact revision, then approves that number. If another writer has published a newer head in the meantime, approval returns a conflict. Review the newer text before approving again.
-
-   ~~~sh
-   curl --fail-with-body -H @member.header "$API/revisions/1"
-   curl --fail-with-body -H @member.header -H 'Content-Type: application/json' \
-     --data '{"revision":1}' "$API/approvals"
-   ~~~
-
-3. The reader retrieves the approved document. Record its revision and digest with the work that used it. The pinned URL continues to return that revision when someone publishes a new draft.
-
-   ~~~sh
-   curl --fail-with-body -H @member.header "$API/approved"
-   curl --fail-with-body -H @member.header "$API/revisions/1"
-   ~~~
-
-Members can also discover documents before requesting their text. `GET /v1/projects/{project}/documents` lists one entry per document with an approval, ordered by document identifier in ASCII order. Each entry describes the latest approved revision. `GET /v1/projects/{project}/documents/{document}/approvals` lists that document's approved revisions, newest first. Both return an `items` array containing the project, document, revision, SHA-256 digest, author, approver and approval time. Fetch the numbered revision for the text.
-
-Both lists accept `limit` from 1 to 100 (default 25). When more rows are available, pass the response's `next` string as `after` for documents or `before` for revisions. Each request reads the current approvals. Restart the list to see a document or a new revision that sorts before your cursor.
-
-Publishing and approving are separate actions. A reader may retrieve a published, pending revision by number. Members can distinguish approval from authorship using `approved_by`, `approved_at` and `author`. A later draft leaves the previous approved revision current until an approver accepts the new head. Writers editing the same head receive one success and one conflict. A document holds up to 256 KiB of UTF-8 text per revision. The [team project proposal](../design/proposals/team-project-spaces.md) covers the planned Web experience, attachments and opening a revision in a personal agent.
-
 ## Code
 
 | Package | Content |
@@ -278,6 +199,16 @@ when joining them, never a display-name match.
   TLS, compression or physical wire-byte measurements. WebSocket ping/pong buckets
   count attempts/replies and the latter's elapsed time; the persisted device-session
   history retains connection duration and observed close reasons.
+- A machine's whole session list (`type=sessions`: a delta app's snapshot on connect,
+  every list an older app gets) also counts as `event=websocket_list action=sessions`
+  with its bytes before compression, and each socket counts once as
+  `event=websocket_compression action=deflate|none`, by whether its upgrade negotiated
+  per-message deflate. Together they say how many whole lists each platform gets, how
+  big, and whether they travel compressed (#38408). A whole list over 512 KiB also logs
+  `warn: oversized websocket frame` with its rows, its biggest row's bytes and session,
+  and that row's biggest field: `largest_field`, a key path at most three plain
+  identifiers deep (`*` for any other key, which may be data; never a value), and
+  `largest_field_bytes`.
 - Push buckets distinguish alert, background categories and Live Activity
   start/update/end, with logical attempt and accepted/failed actions. A successful
   transport retry produces one terminal result for the logical send; do not add
@@ -326,6 +257,32 @@ Session-start refusals are logged every time.
 ```
 
 `journalctl -u jarvisd | grep "rpc call"` lists them; filter on `result=` and `method=`.
+
+## A turn that ended without a reply (#41315)
+
+The page says "No response returned" for a turn that ended with no words after its last tool call. When the turn had done
+work, the node (Claude Code) or the Antigravity companion writes one line about it, with counts and names only:
+
+`turn_end_without_text runtime=claude launcher=… asked_model=… reported_model=… stop=end_turn tools=4 last_step=tool_use runtime_text_chars=0 background=false elapsed_ms=64000`
+
+- `runtime_text_chars`: the length of the reply Claude Code itself reports for the turn. Above 0, Persona lost it. 0, the model
+  wrote none. Always 0 for Antigravity: the page shows Antigravity's own record, so a turn whose reply is in it leaves no line.
+- `asked_model`, `reported_model`: the model the conversation was set to, and the one that answered. `-`: not known.
+- `stop`: the model's stop reason. `none`: the last message was cut off before it gave one; `other`: one Persona does not know.
+- `background=true`: the turn left background work running, which wakes it for another turn (for Antigravity as far as its
+  record tells).
+
+In front of it is the short id of the conversation. `launcher` is the channel the conversation runs on: a managed channel's
+own name, or the launcher's when it runs on its own sign-in. Antigravity's line comes 15 seconds after the turn, once its
+record has had time to come.
+
+There is no line for a turn that was stopped or replaced by a message sent at once, that failed with an error the page shows
+or did nothing, for a compaction, or for a round that has nothing to say by design (a silent finish, a quiet scheduled run).
+Agents in a terminal pane have no such line, nor has Claude Code run interactively (`claude_interactive`). A Claude Code too
+old to give a `terminal_reason` leaves none for a turn that failed without a word: it cannot be told from a stopped one.
+
+The code that writes the line only watches. It must not touch the turn, its receipts or its queue
+(`integrations/antigravity/test/turn-end-readonly.test.js`).
 
 ## Connecting to herdr
 
@@ -722,7 +679,9 @@ Hub launches node via SSH (`personad node --stdio`), which launches assistant Cl
 - Run `scripts/deploy/node-launchd.sh install` on Mac: installs user LaunchAgent `com.persona.node`, persistent `personad node --attach` after login, listening ~/.persona/node-attach.sock.
 - Hub still SSH-launches `personad node --stdio`; detecting persistent listener, it forwards SSH I/O only (Relay in `internal/node/attach.go`). Persistent node handles connection; its assistant Claude / key helper inherit login session and keychain access. Hub unchanged, cannot distinguish.
 - Without persistent node (not installed, exited, stale socket), stdio handles itself as before, and keeps looking: once a persistent node listens (a Mac's starts only at the desktop sign-in, so after a restart nobody signed in to, the hub's ssh node serves itself until then) and nothing would be cut, it ends its connection as a planned restart and the hub's next one is relayed (#24268, `internal/node/attach_watch.go`). While the socket file is there it announces `resident_pending_v1`, and secret fills say the persistent node was not reached yet rather than to install one.
-- One connection at a time: new hub reconnect replaces old connection's node; waiting hooks ask new one, as with replaced SSH node. Only one persistent node.
+- One connection at a time: new hub reconnect replaces old connection's node; waiting hooks ask new one, as with replaced SSH node. One persistent node per data directory, since each listens on its own directory's `node-attach.sock`:
+  - `~/.persona` (the hub, its built-in manager, SSH and Persona Link): Linux `personad-node.service`, Mac `com.persona.node`, or `com.persona.link.node` when Persona Link.app runs it. `node-launchd.sh install`, `persona-link node install` and `personad manager node install --builtin` set up the same service.
+  - A manager with its own directory (`~/.persona/managers/<id>`): Linux `persona-manager-node-<id>.service`, Mac `com.persona.manager-node.<id>`, running its own copy of the program, `<directory>/bin/node/personad`. Installed by `personad manager node install --dir <directory>` ([managers.md](../assistant/managers.md) "Commands").
 - `deploy.sh` replaces binary then `node-launchd.sh restart`; SSH can control login-session launchd. An ssh node the hub reconnects before the new persistent node listens serves itself, then moves to it (bullet above); a node from before #24268 needs a hub reconnect (restart hub / app Reconnect).
 - Agent runtime `~/.persona/runtime.sock` belongs to persistent process, not individual hub connection (`node/runtimehost.go`). Opens at persistent startup; runtimes such as DSH plugin need not wait for hub. Hub connection replacement does not disconnect runtimes; new connection immediately lists sessions (`docs/protocol/protocol.md`, “Runtime ↔ node”).
 - `scripts/deploy/node-launchd.sh uninstall` returns to SSH-launched node. Log ~/.persona/node-attach.log.
@@ -815,7 +774,7 @@ Every `db.Open` works under the advisory lock from one read of `schema_migration
 
 `db.Attach` and `db.ReadMigrationLedger` inspect the ledger in a read-only snapshot. The compatibility policy declares separate read and write generation ranges for each track and can require specific additive migration milestones. A database starts at generation 1. Additive SQL preserves the data generation, including files added by newer builds. Pre-split `NULL` rows through version 419 cover both tracks. After 419, a `NULL` row counts for the matching filename. Historical renumbers are resolved in memory during inspection. An unreadable ledger returns an error.
 
-Installers can register preflight checks and controlled migrations through `server/internal/upgrade`. A controlled unit declares its predecessor generation and milestones and requires separate installation permission. It takes the database's migration lock and commits its transform, assertion and receipt in one transaction. The receipt lives in `schema_migrations` under `upgrade:<track>`, with the negative target generation as its version. `db.Open` uses the same ledger read to refuse unsupported write generations before applying ordinary SQL migrations. The legacy shared-to-private manager copy accepts generation 1 at both ends because its table list comes from the additive migrations. Old-table cleanup excludes the migration ledger from its table list. The reference consumer tests in `server/internal/upgrade` exercise each form of opt-in registration.
+Installers can register preflight checks and controlled migrations through `server/internal/upgrade`. A controlled unit declares its predecessor generation and milestones and requires separate installation permission. It takes the database's migration lock and commits its transform, assertion and receipt in one transaction. The receipt lives in `schema_migrations` under `upgrade:<track>`, with the negative target generation as its version. A unit can also declare `JoinsFrom`, the lowest generation it starts from: a Manager database at generation 1 and a Health-claimed one at generation 3 then take the same step to generation 4, with only that step's receipt added. Manager generation 2 was never written on its own by a release and is not reused. Whether a Manager's to-dos are split is a closed verdict (`db.ManagerLayout`: unsplit, split or unknown) read from the dedicated receipt together with the tables and foreign keys, never from the generation. `db.Open`, Manager admission, upgrade preflight and cutover selection all refuse an unknown layout and leave the database as it is. No release registers a Manager step yet. `db.Open` uses the same ledger read to refuse unsupported write generations before applying ordinary SQL migrations. The legacy shared-to-private manager copy accepts generation 1 at both ends because a controlled step can change which tables hold manager data. The table lists (`HubTables`, `ManagerTables`) read each track's ordinary migrations and its `controlled/` directory. Old-table cleanup excludes the migration ledger from its table list. The reference consumer tests in `server/internal/upgrade` exercise each form of opt-in registration.
 
 Settings are each side's own too: the hub's in `hub_settings` (`0421_hub_settings.sql`, which on a database shared with the default manager copies the hub's keys out of `settings` once and leaves the rows there for an older build), a manager's in `settings`. On such a shared database the hub also keeps its keys in `settings` for a hub build from before `hub_settings`: each write goes to both tables in one transaction, and at start (or once the table appears, on a fresh install) the hub takes up the keys an older build wrote there later than it did (an event log hand-over too: it stays in both tables until a hub takes it, which removes both; its own that an older build took meanwhile is dropped), and writes its other values in effect back (`db.sharedWithOlderHub`; the shared table is locked first, as every write of a hub key starts there). A hand-over this build left before the shared table existed (a fresh install) was never an older build's to take and is resumed. A known gap: a build from between `hub_settings` and this mirroring (#5710 alone) that takes a hand-over and then crashes leaves the mirrored copy, which is resumed. A switch back starts from current values, and switching forward again keeps what the older build changed. `db.DB.Setting` and the rest use the table of the side the database was opened for (`db.HubSet` alone: `hub_settings`). Neither side reads the other's keys; what one needs of the other comes over the bus: the mutes go in every manager's `manager.hello` answer and with `fleet.mutes` (once more on its first word after the handshake, which the answer cannot overtake, and after each change; not sent while the hub cannot read them, so a manager keeps the last ones), the computers waiting to be confirmed with the devices handover, and the hub hands its next process the machines as the managers reported them (`hub.devices_warm`) instead of reading the manager's warm start. The inbox's rules (`inbox.rules`, `inbox.agent_rules`) are the manager's settings (listed among its `persona_settings`). `TestSettingsKeysAreOneSidesOwn` (`internal/hub/storeguard`) fails when the hub and a manager package (the same directories) use the same literal key.
 
@@ -847,7 +806,7 @@ The built-in manager (the assistant the hub starts) used to keep its state in th
 - **The move, once, at its start, before it serves anything.**
   - It makes or starts its database and checks there is room for the copy. When the free space can be told (a Postgres on this machine, its container's volume), it refuses if there is too little and says so; for a Postgres in a container or on another machine it cannot be told, and the copy goes on.
   - It waits until nothing else uses its tables in the hub's database: every manager running there holds a share of an advisory lock (on a connection of its own, checked every 30 s), and connections of a build from before carry no `application_name`. It waits up to a minute; otherwise it tries again at the next start. Limits: a `database_url` that sets `application_name` hides an older build; an older build with no connection open at that moment is not seen; a pooler in transaction mode (PgBouncer) breaks session advisory locks.
-  - It copies the manager set's tables from one REPEATABLE READ snapshot, in foreign-key order, as COPY text with pg_dump's date and number formats, in one transaction on its own database, which must hold none of the manager's data yet. It logs progress for big tables, checks each table's row count against the snapshot, and sets sequences as they were.
+  - It copies the manager set's tables from one REPEATABLE READ snapshot, in foreign-key order, as COPY text with pg_dump's date and number formats, in one transaction on its own database, which must hold none of the manager's data yet. The rows its migrations write into an empty database (`migrationRows` in `copy.go`) are not data as long as they are unchanged: the source's rows of those tables take their place. It logs progress for big tables, checks each table's row count against the snapshot, and sets sequences as they were.
   - The same transaction records the copy in its own database (`manager_moved` 'in'), so the data and the record go together; then the hub's database records that the data left (`manager_moved` 'out'), and its `manager.json` says so (`moved_to_own_database`).
 - **On a fresh install** the hub's database never gets the manager's tables: the manager starts on its own database, with nothing to copy (unless its own cannot be made at that first start: it then runs on the hub's, and moves at a later one).
 - **When the move cannot happen.** No CREATE DATABASE right, Docker down, too little room, or another process still in the tables: it runs on the hub's database for that start, says so once, and tries again at the next one.
@@ -861,7 +820,7 @@ The built-in manager (the assistant the hub starts) used to keep its state in th
 Adding a migration:
 
 1. Decide whose table it is: the side whose store reads and writes it. A table both sides need is a sign that one side should ask the other over the bus instead (as the manager learns the computers waiting to be confirmed from the hub's handover, `devicewire.Config.Pending`, rather than reading `machine_trust`).
-2. Put the file in exactly that set's directory, named by the UTC second you write it, `YYYYMMDDHHMMSS_what.sql` in lower case: `echo "$(date -u +%Y%m%d%H%M%S)_what.sql"` prints it. Its version is that second as a number (`20261119123000`), so two lines of work adding migrations at once practically never pick the same one, and there is nothing to look up first. Two files of one second in one set can still happen: the runner then refuses the set, applying nothing, so keep the name of the one that merged first (a database may have recorded it) and give the other a second of its own (`scripts/ci/migration_freeze.py` lets one of two such files on the base be renamed). Two files of one second, one in each set, are fine: each records its own part. One file in both sets is not: on a database both sides share it would run once for each, so a backfill would be applied twice. The runner applies every migration a part has not recorded, in name order: the timestamped files sort after the numbered ones (`NNNN_what.sql`, picked by hand up to `0561`, frozen), and one that merges after a later second still runs where that one already has (`docs/lessons/workflow.md`). Hand-picked numbers collided: 421 is in both sets (`hub/0421_hub_settings.sql`, `manager/0421_machine_usage.sql`), frozen in the guard and harmless since each set records its own part, and `db.go` moves the records of the renumbered migrations listed in `renumbered`. Write it idempotently (`IF NOT EXISTS`) where you can.
+2. Put the file in exactly that set's directory, named by the UTC second you write it, `YYYYMMDDHHMMSS_what.sql` in lower case: `echo "$(date -u +%Y%m%d%H%M%S)_what.sql"` prints it. Its version is that second as a number (`20261119123000`), so two lines of work adding migrations at once practically never pick the same one, and there is nothing to look up first. Two files of one second in one set can still happen: the runner then refuses the set, applying nothing, so keep the name of the one that merged first (a database may have recorded it) and give the other a second of its own (`scripts/ci/migration_freeze.py` lets one of two such files on the base be renamed). Two files of one second, one in each set, are fine: each records its own part. One file in both sets is not: on a database both sides share it would run once for each, so a backfill would be applied twice. The runner applies every migration a part has not recorded, in name order: the timestamped files sort after the numbered ones (`NNNN_what.sql`, picked by hand up to `0561`, frozen), and one that merges after a later second still runs where that one already has (`docs/lessons/workflow.md`). Hand-picked numbers collided: 421 is in both sets (`hub/0421_hub_settings.sql`, `manager/0421_machine_usage.sql`), frozen in the guard and harmless since each set records its own part, and `db.go` moves the records of the renumbered migrations listed in `renumbered`. Write it idempotently (`IF NOT EXISTS`) where you can. One in the manager set that inserts a row into an empty database adds that row to `migrationRows` (`internal/db/copy.go`), or the move into the manager's own database is refused on every install that has not moved yet (`TestMigrationRowsAreThoseOfAFreshDatabase`).
 3. Guards: `TestMigrationSets` (`internal/db`) fails for a file in both sets (one name in `hub/` and `manager/`, but the three frozen above) or at the top level, for a number used by both sets outside the frozen exceptions above, for a version used twice in one set, for a name that is neither a frozen number nor a real UTC second from 2026-11-18 00:00:00 UTC to a day after now (`firstStamp`, `stampAhead`), and for a numbered file added after the freeze (`lastNumbered`, `numberedFiles`); the runner refuses a set with two files of one version rather than take one for done. `TestStoresTouchTheirOwnTables` (`internal/hub/storeguard`) fails when a store interface of the hub reaches a table outside the hub set, or one of the managers' (`internal/assistant` with every package below it, devices, extmgr, extension, mailwire, modules/mail, agents) a table outside the manager set; a listed directory with no Go files fails too. `scripts/ci/migration_freeze.py` (from `scripts/ci/guards.sh` on every pull request, and from `scripts/check-fast.sh` when a migration changes) fails when a file already on the base branch is edited, deleted or renamed, or a new one is neither one of the frozen numbered files nor named by a UTC second within the same bounds, whatever the base. A comment-only or whitespace-only edit passes; add a new migration instead.
 
 ## Configuration (hub `~/.persona/`, 0600, never committed)
@@ -891,6 +850,7 @@ Pairing: hub `~/.persona/bin/personad hub pair` calls running hub via loopback H
   - Duration = first working to final completion. Per-device `prefs.done` off / long / always; long receives turns at least `long_turn_seconds`; `prefs.input` off suppresses Needs you.
   - Hidden Agents and assistant turns already pushed by `notify_user` are skipped. Hub restart measures ongoing turns from first post-restart observation.
   - A session hosted in a Lark chat bridge that finished normally gets no push and no Lark card: the bridge answered in the topic it was asked in (#8592, `chatBridgeFinish` in `server/internal/assistant/fleet_push.go`). Hosted means origin `feishu` (`server/internal/sessionorigin/origin.go`, the Agents rows' "Lark group"), or a pane of the herdr session the bridge runs its agents in on its herdr backend, which the clients label a terminal (`sessionorigin.ChatBridge`, #8845); on Claude Code, Codex or TRAE CLI. An error, a cut-off, a stuck turn, a usage limit or a stop the host reports is pushed as ever; the Agents list still shows it finished and unread.
+- The server itself (`hub/health_selfheal.go`, `hubhealth/owner_alert.go`): the database does not answer, or a disk is running out, and when that is over. Limits and what it cannot tell: [config.md](../operations/config.md) ("Alerts about the server itself"). The hub sends it as its own P0 without reading the database; for the same reason quiet hours use the user's time zone as last read (`hub/usertz.go`).
 - Extension notifications (`POST /api/v1/notify`, `hub/notify_api.go`): extension picks active / `time-sensitive`, filtered by device input and hidden status. Decision / rate limits belong to extension; `docs/extensions/extensions.md` (“Sending notifications”).
 
 ### Push grading (push urgency filtering, `hub/push_grading.go`)
@@ -970,7 +930,7 @@ Foreground app keeps WebSocket to hub, receiving change broadcasts. A 19-minute 
 ## Self-update (`hub/selfupdate.go`, `docs/operations/hub-update.md`)
 
 `channel=release` hubs check release site's `latest.json` every hour. New version waits until assistant / Agents idle, replaces binary / restarts, rolls back if unable to start.
-- Files under `~/.persona/update/`: `<build>/` downloads, node binaries in `nodes/` later copied to `~/.persona/bin/nodes/` (the whole `<build>/` is removed once the update fails, is confirmed or goes back, and a hub start removes any other `<build>/` left behind); `pending.json` ongoing update, deleted after confirmation; `rolledback.json` latest rollback, recorded by old version, marked bad then deleted; `watch.log` watchdog output, `hub.log` rollback hub output without service manager.
+- Files under `~/.persona/update/`: `<build>/` downloads, node binaries in `nodes/` later copied to `~/.persona/bin/nodes/` (the whole `<build>/` is removed once the update fails, is confirmed or goes back, and a hub start removes any other `<build>/` left behind); `pending.json` ongoing update, deleted after confirmation; `development/adopting.json` an update being installed, confirmed or finished ([hub-update.md](../operations/hub-update.md), "Finishing record"); `rolledback.json` latest rollback, recorded by old version, marked bad then deleted; `watch.log` watchdog output, `hub.log` rollback hub output without service manager.
 - Previous binary ~/.persona/bin/personad.prev. Manual restore: `cp ~/.persona/bin/personad.prev ~/.persona/bin/personad && systemctl --user restart personad`; launchd uses launchctl kickstart -k. Disable auto-update in app afterward to avoid reinstall (rolled-back builds already excluded automatically).
 - Disable in app Settings or `PUT /api/v1/hub/update/settings {"auto": false}`.
 - Notifications: confirmed auto-update pushes Hub Updated to X; recorded rollback pushes Hub Update Failed + reason (`updater.notify`, all devices, thread `hub_update`). Manual updates no separate push.
@@ -985,7 +945,21 @@ Foreground app keeps WebSocket to hub, receiving change broadcasts. A 19-minute 
 - Network issues: read-only personad hub doctor on hub machine, [Network troubleshooting](../operations/network.md#network-troubleshooting).
 - Admin failed login: admin: wrong password from <masked source>. Password set / change, scope changes, computer add / remove, device revocation, pairing-code generation each `admin: …` log, no passwords / codes. Admin 401 / 404 uses request IDs too.
 - Request IDs: `X-Request-Id` on every response, reusing app `X-Client-Request-Id` if present. The hub logs ≥400 failures and >2-second slow requests as `[<id>] method path[?query shape] -> status (duration)`. The optional shape is capped at 200 bytes and shows sorted short parameter names. Only allowlisted pagination and read options keep values of one to nine ASCII digits or `true`/`false`. Empty values stay empty and all other values are masked. Queries on share and install-script paths are omitted, and request bodies stay out of the log. A 5xx line also names the error the hub wrote itself (`apierr.WriteBody`, which notes it on the request's writer: `apierr.NoteError`): `code=<code>`, then `detail="…"` (the technical words a localized failure keeps apart from its generic `error`) or else `error="…"`, one line, quoted, clipped at 300 characters (#13468); no other response body is logged, nor is an answer the hub passes on as it is from a manager, an extension or a linked hub, whatever its status and shape (#14490). App 5xx adds “(Request <id>)”; find corresponding `journalctl --user -u personad` line.
-- Trace context (#35459, `telemetry/requests.go`): while traces go to an OTLP Collector, a request from one of the user's own full devices (a device credential of its own: not the master token, a pairing code, an extension, a signed URL, a scoped or read-only device, or a request a linked hub forwarded) that carries exactly one W3C `traceparent` of version `00` with lowercase, non-zero ids continues that trace: the hub's `<METHOD> <route template>` span is its child, and a message it brings (`message.send` and its phases, `message.execute` from dispatch to the first streamed token) hangs below it. Each device gets 120 such requests per clock minute; anything else (another caller, a malformed header, `tracestate`, `baggage`, a socket or other long-lived request) is served as if it had none, and its send starts a trace of its own. The trace is only exported: nothing logs it or decides by it, and the server's own outgoing requests (models, mail, connectors, extensions) never carry one. `message.send` also carries `persona.send.trace`, the id its `send_timing` lines on the hub and the node print, so the two can be joined. Whether a continued trace is kept follows the page's sampled flag under the default `parentbased_*` samplers.
+- Trace context (#35459, `telemetry/requests.go`): while traces go to an OTLP Collector, a request from one of the user's own full devices (a device credential of its own: not the master token, a pairing code, an extension, a signed URL, a scoped or read-only device, or a request a linked hub forwarded) that carries exactly one W3C `traceparent` of version `00` with lowercase, non-zero ids continues that trace: the hub's `<METHOD> <route template>` span is its child, and a message it brings (`message.send` and its phases, `message.execute` from dispatch to the first streamed token) hangs below it. Each device gets 1,000 such requests per clock minute (a device's busiest minute had 549 on one hub in the day up to 2026-12-22, #39099; the limit is there for a page that loops); the sampled ones over it are counted (`persona.trace.requests.over_limit`), so a gap in the hub's spans can be told from a hub that stood still. Anything else (another caller, a malformed header, `tracestate`, `baggage`, a socket or other long-lived request) is served as if it had none, and its send starts a trace of its own. The trace is only exported: nothing logs it or decides by it, and the server's own outgoing requests (models, mail, connectors, extensions) never carry one. `message.send` also carries `persona.send.trace`, the id its `send_timing` lines on the hub and the node print, so the two can be joined. Whether a continued trace is kept follows the page's sampled flag under the default `parentbased_*` samplers.
+- The work behind a request (#38442, `telemetry/phases.go`):
+  - **Manager request spans.** A request the manager answers for the hub (`managerhost.ServeRelayedHTTP`) is a server span, `<METHOD> <route>` (`relayed.unmatched` until a route answers it), and the child of the hub's span for that request.
+    - The hub's causal request slot follows its span (`hubhealth.TraceRequest`, `causaltrace.RequestSlot.Follow`), so the traceparent the hub's call carries (`rpc.CallerTrace`) names that span.
+    - A request the hub does not trace hands on an unsampled traceparent, and the manager records nothing for it. Untraced means not from the user's own full device (a master token, an extension, a pairing code, a signed URL, a linked hub), over the device's budget, or from a page that did not sample. The manager does not record what the hub chose not to.
+    - The causal trace is unchanged. Its spans set the sampled flag again themselves (`StartSpan`), and a traced request's causal span is the hub's span, so the manager's causal spans keep the same parent.
+  - **List-build phases.** The phases of the large list builds are spans: todos, inbox and tasks in the manager, the sessions list on the hub.
+    - `list.lookup` has `persona.list.cache` (`built`, `hit` or `cancelled`). Its length is the wait for another request's build of the same list, which is built only once (single flight).
+    - `list.build`, `list.settings`, `list.collect` and `list.project` each carry `persona.list` and, where they have one, `persona.list.rows`.
+    - Every way `GET /api/v1/inbox` lists items has the same two phases, `list.collect` and `list.project`: the whole list, `since`, one `source` or `scope`, and `ai_visible`. A handler starts them with `inboxview.StartList`. A list that is not projected (none of its items, or no full credential) has no `list.project`.
+  - **Database spans.** Every statement run through `Exec`, `Query` or `QueryRow` inside a traced request, hub or manager, is a `db.query` span, in a transaction too. A batch (`SendBatch`, #38629) is one `db.query` span from sending it to its end, and so is a `CopyFrom`.
+    - It carries `db.operation.name`, `db.collection.name` (the first table, `unknown` when the statement names none plainly) and `db.response.returned_rows`.
+    - A batch carries what its statements share: their operation and first table, `other` and `unknown` once two statements differ, and their rows together. A `CopyFrom` is an `insert` into its target table. The copy a manager makes of its data when it moves to its own database (`db.CopyTables`) runs `COPY` below pgx and only at start-up, so it has no span.
+    - It never carries the statement or its parameters.
+    - Each wait for a guarded pool's connection is a `db.acquire` span.
 - Node spans (#35524, `devices/node_spans.go`, `telemetry/nodespans.go`; the node's side is [protocol.md](../protocol/protocol.md) "Spans a node relays"): a node's part of a send (`message.node`) reaches the trace through its manager, so a computer needs no Collector of its own. While the manager exports traces, it calls `telemetry.spans` every 10 seconds on each computer it manages itself whose node announces `telemetry_relay`: again at once after a full answer (64 spans), at most 5 calls a round, each given 5 seconds; a node nobody asks keeps nothing. A span is taken only when it continues a trace the manager handed that computer in the last 10 minutes (every call carrying a trace is noted, at most 256 traces per computer) and has a parent, at most 600 a minute per computer and 3000 in all. Telemetry then checks its ids, name, kind, status, times and attributes, and exports it with the node's own ids under `service.name` `persona-node` and the version the node reported. Computers reached through a member hub are left to their own manager, and the hub may not call `telemetry.spans` through `devices.call`. Each span carries `persona.node.machine`, the first 8 bytes in hex of an HMAC-SHA256 of the machine id under a key derived (HKDF) from the manager's own `secret.key` and kept only in memory: it tells one computer's spans from another's and names none. A new `secret.key` (a rotation) gives every computer a new tag. What became of each computer's spans (exported, refused, dropped on the node) is logged at most every 10 minutes. Every call counts in `persona.relay.pulls` by `persona.relay.outcome`: `ok` (spans), `empty` (none), `refused` (the node answered with an error) or `error` (no answer: a timeout, the connection gone). A failed call is logged as a `WARN` line, at once for a computer's first and then at most every 10 minutes with how many failed since.
 - Compression (#2149, `gzip.go`): `Accept-Encoding: gzip` gets gzip for >1 KB JSON / JS / CSS / HTML / SVG / plain text (Lark chat 2.9 MB → 70 KB). App, web, Go clients decompress automatically. WebSocket upgrade, persistent connections, Range, HEAD, event-stream, images / binaries, already encoded / cookie-setting responses unchanged. Admin `/admin` and `/api/v1/admin/` uncompressed to avoid cookie / CSRF size leakage (BREACH). Layer outside `logRequests`; handlers still receive logging statusWriter. Debug `curl --compressed` or `-H 'Accept-Encoding: gzip'` and inspect Content-Encoding. The web client built into personad keeps its hashed assets gzipped already and sends them as stored, and its first-screen files' brotli copies to a client that names `br` (`web.go`, `docs/web/web.md` "Precompressed assets"); `<hub data dir>/web` is still compressed as it is sent. The compressible types and the 1 KB minimum live in `server/internal/webasset`, shared with the build's precompress step.
   The hub uses gzip level 6 for responses it compresses, including cached inbox JSON.

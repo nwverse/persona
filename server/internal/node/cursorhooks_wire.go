@@ -2,27 +2,21 @@ package node
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 
-	"github.com/nwverse/persona/server/internal/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 )
 
 func (n *Node) cursorHooksFile() string {
-	return filepath.Join(cursor.ECursorRoot(n.home), "hooks.json")
+	return cursor.HooksFile(n.home)
 }
 
 func (n *Node) cursorInstalled() bool {
-	if st, err := os.Stat(cursor.ECursorRoot(n.home)); err == nil && st.IsDir() {
-		return true
-	}
-	_, err := exec.LookPath("cursor-agent")
-	return err == nil
+	return cursor.Installed(n.home)
 }
 
 func (n *Node) cursorHooksOptedOut() bool {
-	_, err := os.Stat(filepath.Join(n.dir, cursor.ECursorHooksOffFile))
-	return err == nil
+	return cursor.HooksOptedOut(n.dir)
 }
 
 func (n *Node) hasCursorLauncher() bool {
@@ -71,7 +65,7 @@ func (n *Node) ensureCursorHooksForLaunch() {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return
 	}
-	switch changed, err := cursor.EEditCursorHooks(path, cursor.ECursorHooksWanted(n.bin, n.dir, n.home)); {
+	switch changed, err := cursor.EditHooks(path, cursor.HooksWanted(n.bin, n.dir, n.home)); {
 	case err != nil:
 		n.logf("cursor hooks (%s): %v", path, err)
 	case changed:

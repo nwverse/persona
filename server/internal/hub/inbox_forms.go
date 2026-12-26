@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/nwverse/persona/server/internal/hub/jsoncut"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -161,7 +162,7 @@ func (l *inboxLocalize) items(key string, size int, s answerScan) (answerScan, b
 	if !changed {
 		return s, true
 	}
-	members, _, plain := jsonMembers(topForm, jsonWS(topForm, 0), make([]jsonMember, 0, len(s.members)))
+	members, _, plain := jsonMembers(topForm, jsoncut.WS(topForm, 0), make([]jsonMember, 0, len(s.members)))
 	if !plain {
 		return s, false
 	}
@@ -245,4 +246,13 @@ func inboxFormOf(l i18n.Lang, it scannedItem) inboxForm {
 	}
 	_, shape, _ := scanItem(localized, 0, false)
 	return inboxForm{changed: true, form: localized, shape: shape}
+}
+
+func sourceAnswerBodies(answers []listAnswer) ([]bool, [][]byte) {
+	ok := make([]bool, len(answers))
+	bodies := make([][]byte, len(answers))
+	for i, answer := range answers {
+		ok[i], bodies[i] = answer.ok(), answer.body
+	}
+	return ok, bodies
 }

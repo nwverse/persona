@@ -62,8 +62,9 @@ const (
 	// EventSessionItems / EventSessionDelta until DeviceSessionUnfollow, or until the assistant disconnects.
 	DeviceSessionFollow   = "session.follow"
 	DeviceSessionUnfollow = "session.unfollow"
-	// DeviceSessionSendOnce: the node's session.send params (with client_msg_id) → {}: sent under the apps' once-only
-	// guard — a message id already delivered is not sent again, one whose send was cut off is refused.
+	// DeviceSessionSendOnce: the node's session.send params (with client_msg_id) → its node's answer, or
+	// {"sent_before":true}: sent under the apps' once-only guard — a message id already delivered is not sent again,
+	// one whose send was cut off is refused.
 	DeviceSessionSendOnce = "session.send_once"
 	// DeviceChannelStart is a node-scoped once-only guard for a plugin channel's
 	// first turn. An empty request opens a replay window before the manager pins it.
@@ -91,6 +92,8 @@ const (
 	AppFeishu = "feishu"
 	// FeishuStatusGet: {} → FeishuStatus.
 	FeishuStatusGet = "feishu.status"
+	// FeishuGroupKBScopeGet: {chat_id} → FeishuGroupKBScope: the chat's current read-only KB allowlist (fail-closed when off or empty).
+	FeishuGroupKBScopeGet = "feishu.group_kb_scope"
 	// FeishuPost: {reply_to?, card, fallback?, uuid?, no_detour?} → {message_id}: a card (JSON 2.0) as a reply, else
 	// into the owner's chat; one Feishu refuses goes again as rich text (fallback, Markdown). uuid is the caller's key
 	// for a send that may be made again (a retried morning brief): the same key lands once, and a reply under it is
@@ -176,6 +179,8 @@ const (
 	FeishuGuestEnd = "feishu.guest_end"
 	// CodeGuestBusy: the conversation still answers its last question.
 	CodeGuestBusy = "guest_busy"
+	// CodeGuestStartRefused: larkx.guest's session was refused; the message is the reason, written for the visitor.
+	CodeGuestStartRefused = "guest_start_refused"
 
 	// AppChannels is the plugins' channel programs, and the list of every channel as the transport has it.
 	AppChannels = "channels"
@@ -308,10 +313,12 @@ type ChannelUnbound struct {
 type FeishuMessage struct {
 	Event  json.RawMessage `json:"event"`
 	Action string          `json:"action,omitempty"`
-	// From says where the hub took the message from when it is not the owner's private chat or a topic of a group the
-	// owner opted in: FeishuFromElsewhere is the owner's "@bot /ai …" in a group that is not opted in (#6146), the only
-	// thing the hub lets through from one; FeishuFromRead is the owner's "@bot /read …" from any group (#11803). "" for
-	// the usual two.
+	// From says where the hub took the message from when it is not the owner's private chat or a regular topic message
+	// of a group the owner opted in: FeishuFromElsewhere is the owner's "@bot /ai …" in a group that is not opted in
+	// (#6146), the only thing the hub lets through from one; FeishuFromRead is the owner's "@bot /read …" from any group
+	// (#11803); FeishuFromGroupMention is the owner's top-level "@bot …" (empty thread_id) in an opted-in ordinary group;
+	// FeishuFromTopicAnswer is an unmentioned owner reply in a topic of a require_owner_mention group admitted solely to
+	// settle a waiting single-question card. "" for the usual two.
 	From string `json:"from,omitempty"`
 }
 
@@ -392,6 +399,16 @@ const FeishuFromElsewhere = "elsewhere"
 // (modules/lark/read.go). The hub lets it through only with the read_group switch on.
 const FeishuFromRead = "read"
 
+// FeishuFromGroupMention is FeishuMessage.From of the owner's top-level "@bot …" (empty thread_id) in an opted-in
+// ordinary group (extmgr/bots_topics.go). The hub verified a structured mention of the bot and opted-in group
+// membership; the assistant anchors the reply under the message with in_thread so Feishu creates a thread for follow-ups.
+const FeishuFromGroupMention = "group_mention"
+
+// FeishuFromTopicAnswer is FeishuMessage.From of an unmentioned owner reply inside a topic of a require_owner_mention
+// group: the assistant may consume it only to settle a waiting single-question card in that topic, and drops it
+// silently otherwise.
+const FeishuFromTopicAnswer = "topic_answer"
+
 // FeishuAction is feishu.card_action's params: card.action.trigger's event as Feishu sent it (the owner's press), and
 // the owner's action for the card it presses (InteractionsResolve).
 type FeishuAction struct {
@@ -458,14 +475,15 @@ type FeishuRecalled struct {
 
 // FeishuFeatures are the Feishu bot's switches (settings bots.feishu, the hub's with its credentials).
 type FeishuFeatures struct {
-	Main     bool `json:"main"`
-	Cards    bool `json:"cards"`
-	AllCards bool `json:"all_cards"`
-	Pushes   bool `json:"pushes"`
-	Sync     bool `json:"sync"`
-	Agents   bool `json:"agents"`
-	Reports  bool `json:"reports"` // the main conversation's tasks are told in the chat (#2768)
-	Board    bool `json:"board"`   // /tasks keeps one standing "waiting for you" card, edited in place (#6052)
+	Main         bool `json:"main"`
+	Cards        bool `json:"cards"`
+	PersonaCards bool `json:"persona_cards"`
+	AllCards     bool `json:"all_cards"`
+	Pushes       bool `json:"pushes"`
+	Sync         bool `json:"sync"`
+	Agents       bool `json:"agents"`
+	Reports      bool `json:"reports"` // the main conversation's tasks are told in the chat (#2768)
+	Board        bool `json:"board"`   // /tasks keeps one standing "waiting for you" card, edited in place (#6052)
 	// Workbench: /home, /today and /inbox, the standing board drawn as a pinned home card, a workbench button on every
 	// card, a permission field in /start and the companion bots' hooks (#1961).
 	Workbench bool `json:"workbench"`
@@ -565,8 +583,8 @@ type InteractionAnnounced struct {
 	Interaction proto.Interaction `json:"interaction"`
 }
 
-// InteractionEnded is interaction.ended's params: Resolution when it was answered (how, for its cards), nil when it
-// ended otherwise (withdrawn, expired, answered and gone).
+// InteractionEnded is interaction.ended's params: Resolution when it was answered (how, for its cards) or put away
+// (proto.DismissedUnreadable), nil when it ended otherwise (withdrawn, expired, answered and gone).
 type InteractionEnded struct {
 	Interaction proto.Interaction `json:"interaction"`
 	Resolution  *proto.Resolution `json:"resolution,omitempty"`

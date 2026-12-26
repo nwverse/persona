@@ -11,12 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/termhost/herdr"
-	"github.com/nwverse/persona/server/internal/agentexec/termhost/hostproc"
-	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -105,104 +104,8 @@ func TestHerdrCoreLinksStartedTerminals(t *testing.T) {
 	}
 }
 
-func TestHerdrCoreStatusAndAgent(t *testing.T) {
-	cases := []struct {
-		app, state, fg string // fg: the foreground's argv[0], "" for none
-		agent, status  string
-	}{
-		{"claude-code", "working", "claude", "claude", proto.StatusWorking},
-		{"claude-code", "blocked", "claude", "claude", proto.StatusBlocked},
-		{"claude-code", "done", "claude", "claude", proto.StatusDone},
-		{"claude-code", "idle", "claude", "claude", proto.StatusIdle},
-		{"claude-code", "error", "claude", "claude", proto.StatusUnknown},
-		{"codex", "working", "codex", "codex", proto.StatusWorking},
-		{"traex", "working", "traex", traexAgent, proto.StatusWorking},
-		{"traecli", "done", "traecli", traexAgent, proto.StatusDone},
-		{"codex", "done", "traecli", traexAgent, proto.StatusDone},
-		{"grok-build", "idle", "grok", "", ""},            // not a program the node drives: left for a compatible CLI
-		{"", "", "claude", "claude", proto.StatusUnknown}, // has not reported yet
-		{"", "", "/opt/bin/codex", "codex", proto.StatusUnknown},
-		{"", "", "/opt/bin/traecli", traexAgent, proto.StatusUnknown},
-		{"", "", "zsh", "", ""},
-		{"claude-code", "done", "zsh", "", ""},      // claude exited: its last state stays on the terminal
-		{"claude-code", "done", "-zsh", "", ""},     // a login shell
-		{"claude-code", "working", "", "", ""},      // nothing in the foreground
-		{"claude-code", "working", "herdr", "", ""}, // classic herdr inside
-	}
-	for _, c := range cases {
-		var tm herdrcore.Terminal
-		tm.Address, tm.Cwd = "t1", hcCwd
-		if c.app != "" {
-			tm.Status = &herdrcore.Status{App: c.app, State: c.state}
-		}
-		if c.fg != "" {
-			tm.Foreground = &herdrcore.Foreground{Pid: 1, Name: "2.1.0", Argv: []string{c.fg}}
-		}
-		a := fromTerminal(tm)
-		if a.Agent != c.agent || a.AgentStatus != c.status || a.PaneID != "herdr-core:t1" {
-			t.Errorf("%s/%s/%s: agent %q status %q pane %q", c.app, c.state, c.fg, a.Agent, a.AgentStatus, a.PaneID)
-		}
-	}
-	if got := stripSpinner("✳ fix the build"); got != "fix the build" {
-		t.Errorf("stripSpinner = %q", got)
-	}
-	if got := stripSpinner("a fix"); got != "a fix" {
-		t.Errorf("stripSpinner = %q", got)
-	}
-}
-
-func TestHerdrCoreOSC7501Metadata(t *testing.T) {
-	hc := newFakeHC(t)
-	h := hcHost(hc)
-	for _, tc := range []struct {
-		state, kind, foreground string
-		wantState               dialogwire.OSC7501State
-		wantKind                dialogwire.OSC7501Kind
-		authoritative           bool
-	}{
-		{"blocked", "permission", "claude", dialogwire.OSC7501Blocked, dialogwire.OSC7501Permission, true},
-		{"blocked", "question", "claude", dialogwire.OSC7501Blocked, dialogwire.OSC7501Question, true},
-		{"blocked", "auth", "claude", dialogwire.OSC7501Blocked, dialogwire.OSC7501Auth, true},
-		{"blocked", "future", "claude", dialogwire.OSC7501Blocked, dialogwire.OSC7501KindUnknown, true},
-		{"future", "", "claude", dialogwire.OSC7501Unknown, dialogwire.OSC7501KindUnknown, false},
-		{"working", "permission", "claude", dialogwire.OSC7501Working, dialogwire.OSC7501Permission, false},
-		{"error", "", "claude", dialogwire.OSC7501Error, dialogwire.OSC7501KindUnknown, false},
-		{"idle", "", "codex", dialogwire.OSC7501Idle, dialogwire.OSC7501KindUnknown, false},
-	} {
-		t.Run(tc.state+"/"+tc.kind+"/"+tc.foreground, func(t *testing.T) {
-			terminal := hcTerminal("t1", "claude-code", tc.state, 4242, tc.foreground, hcCwd, "", "", "")
-			const message = "Please review this request"
-			terminal["status"] = map[string]any{"app": "claude-code", "state": tc.state, "kind": tc.kind, "msg": message}
-			hc.setTerminals(terminal)
-			agents, err := h.Agents(t.Context())
-			if err != nil || len(agents) != 1 {
-				t.Fatalf("agents: %+v, %v", agents, err)
-			}
-			want := dialogwire.OSC7501Status{App: "claude-code", State: tc.wantState, Kind: tc.wantKind,
-				Message: message, Authoritative: tc.authoritative}
-			if got := agents[0].OSC7501; got == nil || *got != want {
-				t.Fatalf("OSC 7501 = %+v, want %+v", got, want)
-			}
-			if tc.foreground != "claude" && (agents[0].Agent != tc.foreground || agents[0].AgentStatus != proto.StatusUnknown) {
-				t.Fatalf("an old report overrode the new foreground: %+v", agents[0])
-			}
-		})
-	}
-	for _, foreground := range []string{"claude", "zsh", "herdr", ""} {
-		terminal := hcTerminal("t1", "claude-code", "blocked", 4242, foreground, hcCwd, "", "", "")
-		switch foreground {
-		case "claude":
-			terminal["status"] = nil // cleared while the agent is still in the foreground
-		case "":
-			delete(terminal, "foreground")
-		}
-		hc.setTerminals(terminal)
-		layout, err := h.Snapshot(t.Context())
-		if err != nil || len(layout.Panes) != 1 || layout.Panes[0].OSC7501 != nil {
-			t.Fatalf("foreground %q: stale report in layout %+v, err %v", foreground, layout, err)
-		}
-	}
-}
+// Pure status/OSC-7501/foreground white-box tests live in
+// agentexec/termhost/herdr/hostherdrcore_test.go.
 
 // A send reads the plain screen once (no colors: only a dialog refuses it, a draft cannot be told from the
 // placeholder), looks that the agent still runs there, and pastes and submits in one terminal.send; nothing is pressed
@@ -447,7 +350,7 @@ func TestHerdrCoreOldCoreHasNoTerminalStream(t *testing.T) {
 	n, _ := hcSession(t)
 	watchHerdrCore(t, n.hosts.Get(host.HerdrCore).(host.Watcher))
 	// herdr can stream here (the default-binary cache terminal tests use): only herdr-core cannot.
-	observeSupport.Set("", true)
+	classic.ObserveSupport.Set("", true)
 	_, err := request(t, n, "terminal.watch", map[string]any{"session_id": sidA})
 	if err == nil || !strings.HasPrefix(err.Error(), "unsupported") {
 		t.Fatalf("terminal.watch = %v", err)
@@ -574,116 +477,6 @@ func TestHerdrCoreSkipsANestedHerdr(t *testing.T) {
 	if _, ok := n.agent(sidA); ok {
 		t.Error("a nested herdr is an agent")
 	}
-	for _, fg := range []herdrcore.Foreground{{Pid: 1, Name: "herdr"}, {Pid: 1, Name: "x", Argv: []string{"herdr"}}} {
-		tm := herdrcore.Terminal{Address: "t2", Status: &herdrcore.Status{App: "claude-code", State: "idle"}, Foreground: &fg}
-		if a := fromTerminal(tm); a.Agent != "" {
-			t.Errorf("%+v: agent %q", fg, a.Agent)
-		}
-	}
-}
-
-// herdr-core opens Windows PowerShell by default on Windows: its terminal is a shell to start in and to type into.
-// On Linux and macOS herdr-core reports the foreground process-group leader. A non-exec shell wrapper (e.g. a bash
-// script with an EXIT trap) or a launcher wrapper (e.g. node) hides the real agent beneath it (#18630), while an idle
-// interactive shell or nested classic herdr client must stay untouched.
-func TestHerdrCoreWrapperForegroundOnUnix(t *testing.T) {
-	procs := map[int]proc{
-		100: {cmd: "bash"},
-		200: {ppid: 100, cmd: "bash"},   // bash /usr/local/bin/claude-wrapper
-		201: {ppid: 200, cmd: "claude"}, // real claude under wrapper
-		300: {ppid: 100, cmd: "sh"},     // sh -c "claude --model foo"
-		301: {ppid: 300, cmd: "claude"},
-		400: {ppid: 100, cmd: "node"}, // node /usr/local/bin/codex-wrapper.js
-		401: {ppid: 400, cmd: "codex"},
-		500: {cmd: "bash"}, // idle interactive shell with a backgrounded claude
-		501: {ppid: 500, cmd: "claude"},
-		600: {ppid: 100, cmd: "bash"}, // wrapper running nested classic herdr
-		601: {ppid: 600, cmd: "herdr"},
-		602: {ppid: 601, cmd: "claude"},
-		700: {ppid: 100, cmd: "herdr"}, // direct nested classic herdr
-		701: {ppid: 700, cmd: "claude"},
-	}
-
-	// Verify shellRunsCommand distinguishes script / -c wrappers from interactive shells.
-	for _, tc := range []struct {
-		argv []string
-		want bool
-	}{
-		{[]string{"bash", "/usr/local/bin/claude-wrapper"}, true},
-		{[]string{"/bin/sh", "-c", "claude"}, true},
-		{[]string{"bash", "-lc", "claude"}, true},
-		{[]string{"bash", "-o", "pipefail", "/usr/local/bin/wrapper"}, true},
-		{[]string{"bash", "--", "/usr/local/bin/wrapper"}, true},
-		{[]string{"-zsh"}, false},
-		{[]string{"bash"}, false},
-		{[]string{"/bin/bash", "-i"}, false},
-		{[]string{"/bin/bash", "--init-file", "/tmp/rc.bash", "-i"}, false},
-		{[]string{"/bin/bash", "--rcfile", "/tmp/rc", "-l"}, false},
-		{[]string{"/bin/bash", "-o", "vi", "-i"}, false},
-		{[]string{"bash", "-s", "arg1"}, false},
-		{[]string{"bash", "--"}, false},
-	} {
-		fg := &herdrcore.Foreground{Pid: 1, Name: "bash", Argv: tc.argv}
-		if got := shellRunsCommand(fg); got != tc.want {
-			t.Errorf("shellRunsCommand(%q) = %v, want %v", tc.argv, got, tc.want)
-		}
-	}
-
-	// When no terminal needs resolution (direct agent + idle interactive shells + nested herdr), readProcs is not called.
-	var calls int
-	read := func(context.Context) (map[int]proc, error) {
-		calls++
-		return procs, nil
-	}
-	idle := []herdrcore.Terminal{
-		{Address: "t-direct", Pid: 100, State: "live", Foreground: &herdrcore.Foreground{Pid: 201, Name: "claude", Argv: []string{"claude"}}},
-		{Address: "t-idle", Pid: 500, State: "live", Status: &herdrcore.Status{App: "claude-code", State: "done"},
-			Foreground: &herdrcore.Foreground{Pid: 500, Name: "bash", Argv: []string{"/bin/bash", "--init-file", "/tmp/rc.bash", "-i"}}},
-		{Address: "t-herdr", Pid: 100, State: "live", Status: &herdrcore.Status{App: "claude-code", State: "working"},
-			Foreground: &herdrcore.Foreground{Pid: 700, Name: "herdr", Argv: []string{"/usr/local/bin/herdr"}}},
-	}
-	agentForegroundsForOS(context.Background(), idle, "linux", read)
-	if calls != 0 {
-		t.Fatalf("readProcs called %d times for direct/idle/herdr terminals, want 0", calls)
-	}
-	if a := fromTerminal(idle[1]); a.Agent != "" {
-		t.Errorf("idle interactive shell with background claude claimed agent %q", a.Agent)
-	}
-	if a := fromTerminal(idle[2]); a.Agent != "" {
-		t.Errorf("nested herdr claimed agent %q", a.Agent)
-	}
-
-	// Wrapped terminals resolve in a single process-table read; a wrapper launching classic herdr is still skipped.
-	ts := []herdrcore.Terminal{
-		{Address: "t-bash-wrap", Pid: 100, State: "live", Cwd: hcCwd,
-			Status:     &herdrcore.Status{App: "claude-code", State: "done"},
-			Foreground: &herdrcore.Foreground{Pid: 200, Name: "bash", Argv: []string{"bash", "/usr/local/bin/claude-wrapper"}, Cwd: hcCwd}},
-		{Address: "t-sh-c", Pid: 100, State: "live", Cwd: hcCwd,
-			Status:     &herdrcore.Status{App: "claude-code", State: "working"},
-			Foreground: &herdrcore.Foreground{Pid: 300, Name: "sh", Argv: []string{"/bin/sh", "-c", "claude --model foo"}, Cwd: hcCwd}},
-		{Address: "t-node-wrap", Pid: 100, State: "live", Cwd: hcCwd,
-			Status:     &herdrcore.Status{App: "codex", State: "idle"},
-			Foreground: &herdrcore.Foreground{Pid: 400, Name: "node", Argv: []string{"node", "/usr/local/bin/codex-wrapper.js"}, Cwd: hcCwd}},
-		{Address: "t-wrap-herdr", Pid: 100, State: "live", Cwd: hcCwd,
-			Status:     &herdrcore.Status{App: "claude-code", State: "working"},
-			Foreground: &herdrcore.Foreground{Pid: 600, Name: "bash", Argv: []string{"bash", "/usr/local/bin/herdr-wrapper"}, Cwd: hcCwd}},
-	}
-	agentForegroundsForOS(context.Background(), ts, "linux", read)
-	if calls != 1 {
-		t.Fatalf("readProcs called %d times across 4 terminals, want 1", calls)
-	}
-	if got := fromTerminal(ts[0]); got.Agent != "claude" || got.AgentStatus != proto.StatusDone || got.ForegroundPID != 201 {
-		t.Errorf("bash wrapper: got %+v, want claude done pid 201", got)
-	}
-	if got := fromTerminal(ts[1]); got.Agent != "claude" || got.AgentStatus != proto.StatusWorking || got.ForegroundPID != 301 {
-		t.Errorf("sh -c wrapper: got %+v, want claude working pid 301", got)
-	}
-	if got := fromTerminal(ts[2]); got.Agent != "codex" || got.AgentStatus != proto.StatusIdle || got.ForegroundPID != 401 {
-		t.Errorf("node wrapper: got %+v, want codex idle pid 401", got)
-	}
-	if got := fromTerminal(ts[3]); got.Agent != "" {
-		t.Errorf("wrapper launching nested herdr claimed agent %q, want empty", got.Agent)
-	}
 }
 
 // End-to-end through herdrCoreHost + Node: a claude session launched via a non-exec bash wrapper is bound to its
@@ -738,35 +531,6 @@ func TestHerdrCoreHostBindsWrappedClaudeSession(t *testing.T) {
 		pids, err := wrapped(cmd).PaneProcesses(context.Background(), pane)
 		if err != nil || len(pids) != 2 || pids[0] != agentPID || pids[1] != shellPID {
 			t.Errorf("%s: PaneProcesses = %v, %v, want [%d %d]", cmd, pids, err, agentPID, shellPID)
-		}
-	}
-}
-
-func TestHookPane(t *testing.T) {
-	env := func(kv ...string) func(string) string {
-		return func(k string) string {
-			for i := 0; i+1 < len(kv); i += 2 {
-				if kv[i] == k {
-					return kv[i+1]
-				}
-			}
-			return ""
-		}
-	}
-	for _, c := range []struct {
-		env  func(string) string
-		want string
-	}{
-		{env("HERDR_PANE_ID", "w1:p2", "HC_TERMINAL_ID", "t7"), "w1:p2"},
-		{env("HC_TERMINAL_ID", "t7"), "herdr-core:t7"},
-		{env("TERN_PANE", "42"), "tern:42"},
-		{env("HERDR_PANE_ID", "w1:p2", "TERN_PANE", "42"), "w1:p2"}, // herdr's client in a Tern tab: the agent is herdr's
-		{env("REX_BLOCK", "block:b1"), "rex:block:b1"},
-		{env("HERDR_PANE_ID", "w1:p2", "REX_BLOCK", "block:b1"), "w1:p2"}, // herdr's client in a Rex pane: the agent is herdr's
-		{env(), ""},
-	} {
-		if got := nodeclient.HookPane(c.env); got != c.want {
-			t.Errorf("HookPane = %q, want %q", got, c.want)
 		}
 	}
 }

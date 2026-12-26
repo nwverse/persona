@@ -7,12 +7,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.test.core.app.ApplicationProvider
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onAllNodes
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -20,6 +28,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.semantics.Role
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.runTest
@@ -59,6 +68,7 @@ import persona.core.contracts.api.TaskTrustKind
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.LocalManagerRoster
 import persona.core.designsystem.PersonaTheme
+import persona.feature.assistant.R
 
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [35], qualifiers = "en-w411dp-h900dp")
@@ -175,7 +185,9 @@ class AssistantGovernanceTest {
             trustList.removeAll { it.key == key }
         }
         private var directionNotesVersion = 0
+        val directionNotesById = mutableMapOf<String, DirectionLeader>()
         override suspend fun leaders(): List<DirectionLeader> = leaderList.toList()
+        override suspend fun directionNotes(id: String): DirectionLeader? = directionNotesById[id]
         override suspend fun updateDirectionNotes(id: String, notes: String, notesAt: String?): DirectionNotesResult {
             conflictOnce?.let { err ->
                 conflictOnce = null
@@ -323,15 +335,37 @@ class AssistantGovernanceTest {
         assertEquals(listOf("mac|/repo/app|edit"), hub.revokedTrust)
         assertEquals(1, state.state.value.taskTrust.kinds?.size)
 
-        // Direction notes filters ended leaders and handles 409 conflict + force overwrite.
+        // Direction notes merges active leaders and pinned ordinary conversations (deduplicated, 404 fallback), and handles 409 conflict.
+        hub.config = hub.config.copy(
+            main = "main-1",
+            conversationPins = listOf(
+                persona.core.contracts.api.ConversationPin("dir-1", "mac"),
+                persona.core.contracts.api.ConversationPin("pin-1", "mac"),
+                persona.core.contracts.api.ConversationPin("pin-404", "mac"),
+                persona.core.contracts.api.ConversationPin("main-1", "mac"),
+            ),
+        )
+        hub.directionNotesById["pin-1"] = DirectionLeader(
+            id = "pin-1",
+            name = "Release checklist",
+            project = "ops",
+            notes = "Verify rollback",
+            notesAt = "2026-11-01T11:00:00Z",
+        )
+        state.load()
         state.loadLeaders()
-        assertEquals(listOf("dir-1"), state.state.value.directionNotes.leaders?.map { it.id })
+        assertEquals(listOf("dir-1", "pin-1", "pin-404"), state.state.value.directionNotes.leaders?.map { it.id })
+        assertEquals("Verify rollback", state.state.value.directionNotes.leaders?.first { it.id == "pin-1" }?.notes)
+        assertEquals("", state.state.value.directionNotes.leaders?.first { it.id == "pin-404" }?.notes)
+        assertNotNull(state.saveDirectionNotes("pin-404", "Pinned chat rule", null))
+        assertEquals("Pinned chat rule", state.state.value.directionNotes.leaders?.first { it.id == "pin-404" }?.notes)
+
         hub.conflictOnce = DirectionNotesConflictException("changed", "Server latest", "2026-11-01T15:00:00Z")
         assertNull(state.saveDirectionNotes("dir-1", "My draft", "2026-11-01T10:00:00Z"))
         assertEquals("Server latest", state.state.value.directionNotes.conflict?.currentNotes)
         val overwritten = state.saveDirectionNotes("dir-1", "My draft", "2026-11-01T10:00:00Z", forceOverwrite = true)
         assertNotNull(overwritten)
-        assertEquals("2026-11-02T12:01:00Z", overwritten?.notesAt)
+        assertEquals("2026-11-02T12:02:00Z", overwritten?.notesAt)
         assertNull(state.state.value.directionNotes.conflict)
         assertEquals("2026-11-01T15:00:00Z", hub.savedDirectionNotes.last().third)
 
@@ -593,6 +627,41 @@ class AssistantGovernanceTest {
         rule.onNodeWithTag("governance-cleanup-card").assertIsDisplayed()
         rule.onNodeWithTag("governance-delivery-gate").assertDoesNotExist()
         rule.onNodeWithText("Task governance").assertDoesNotExist()
+    }
+
+    @Test fun unknownReplyWakeModeIsShownWithoutCoercingToImmediate() {
+        val hub = FakeGovernanceManagement().apply {
+            config = config.copy(agentReplyWakeDefault = "future_wake_mode")
+        }
+        val roster = ManagerRoster(listOf(HubManager("assistant", "Persona", online = true, isDefault = true)), "assistant")
+
+        rule.setContent {
+            PersonaTheme(darkTheme = false, reduceMotion = true, style = AppStyle.Glass) {
+                CompositionLocalProvider(LocalManagerRoster provides roster) {
+                    AssistantSettingsScreen(management = hub, machines = emptyList(), onBack = {})
+                }
+            }
+        }
+        rule.waitForIdle()
+
+        rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("governance-reply-wake-default"))
+        rule.onNodeWithTag("governance-reply-wake-default").assertIsDisplayed()
+        // The unknown wire value stays visible as its own state, and no known segment is selected.
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val hasTabRole = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
+        rule.onNodeWithText("future_wake_mode").assertIsDisplayed()
+        val immediateLabel = context.getString(R.string.assistant_governance_reply_wake_immediate)
+        val noneLabel = context.getString(R.string.assistant_governance_reply_wake_none)
+        val immediate = rule.onAllNodes(
+            hasTabRole and hasAnyAncestor(hasTestTag("governance-reply-wake-default")) and
+                hasText(immediateLabel),
+        )
+        immediate.assertCountEquals(1)
+        immediate.onFirst().assertIsNotSelected()
+        rule.onNode(
+            hasTabRole and hasAnyAncestor(hasTestTag("governance-reply-wake-default")) and
+                hasText(noneLabel),
+        ).assertIsNotSelected()
     }
 
     @Test fun legacyHubWithOtherTaskControlsStillHidesCompletionGateCard() {

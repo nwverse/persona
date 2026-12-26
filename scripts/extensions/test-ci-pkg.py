@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Tests for the single-extension CI router and ci.sh pkg selection.
 
-Run: python3 -I scripts/test-ci-pkg.py
+Run: python3 -I scripts/extensions/test-ci-pkg.py
 
 The ci.sh integration tests build a synthetic repository and put fake go/node/gofmt
 tools first on PATH.  No real Go compiler, extension build or network access is used.
 """
+import contextlib
 import importlib.util
+import io
 import os
 import pathlib
 import shutil
@@ -14,10 +16,15 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
-ROOT = pathlib.Path(__file__).resolve().parents[1]
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import host_bash  # noqa: E402
 
-spec = importlib.util.spec_from_file_location("ci_pkg", ROOT / "scripts" / "ci-pkg.py")
+spec = importlib.util.spec_from_file_location(
+    "ci_pkg", ROOT / "scripts" / "extensions" / "ci-pkg.py"
+)
 ci_pkg = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ci_pkg)
 
@@ -26,6 +33,8 @@ PYTHON_STEPS = (
     "check-docs.py",
     "test-docs.py",
     "check-layout.py",
+    "check-isolation.py",
+    "test-isolation.py",
     "test-layout.py",
     "test-ci-pkg.py",
     "test-source-rebuild.py",
@@ -102,11 +111,13 @@ class GitFixture:
 
 class WiringTests(unittest.TestCase):
     def test_full_gate_runs_this_suite_and_exposes_the_runner_contract(self):
-        pipeline = (ROOT / "scripts" / "ci.sh").read_text(encoding="utf-8")
-        self.assertIn("python3 -I scripts/test-ci-pkg.py", pipeline)
+        pipeline = (ROOT / "scripts" / "extensions" / "ci.sh").read_text(encoding="utf-8")
+        self.assertIn("python3 -I scripts/extensions/test-ci-pkg.py", pipeline)
         self.assertIn("PERSONA_CI_PKG_SUPPORT=1", pipeline)
-        self.assertTrue((ROOT / "scripts" / "ci-pkg.sh").is_file())
-        self.assertTrue((ROOT / "scripts" / "ci-pkg.py").is_file())
+        self.assertIn(".github/workflows/extensions-ci.yml", pipeline)
+        self.assertIn(".github/workflows/extensions-publish.yml", pipeline)
+        self.assertTrue((ROOT / "scripts" / "extensions" / "ci-pkg.sh").is_file())
+        self.assertTrue((ROOT / "scripts" / "extensions" / "ci-pkg.py").is_file())
 
 
 class IdValidationTests(unittest.TestCase):
@@ -133,11 +144,40 @@ class IdValidationTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertFalse(ci_pkg.valid_ext_id(value))
 
+    def test_rejects_trailing_newline_and_other_whitespace_ids(self):
+        values = (
+            "demo\n",
+            "demo\r",
+            "demo\r\n",
+            "demo\nx",
+            "demo ",
+            " demo",
+            "demo\t",
+            "demo\x00",
+            "demo\x7f",
+        )
+        for value in values:
+            with self.subTest(value=value):
+                self.assertFalse(ci_pkg.valid_ext_id(value))
+
+    def test_rejects_non_string_ids_without_raising(self):
+        for value in (None, 123, ["demo"], ("demo",), b"demo", True):
+            with self.subTest(value=value):
+                self.assertFalse(ci_pkg.valid_ext_id(value))
+
+    def test_id_pattern_uses_absolute_anchors(self):
+        # \A/\Z must be literal in the compiled pattern so a trailing newline
+        # cannot satisfy the end anchor under any matching method.
+        self.assertTrue(ci_pkg.ID_RE.pattern.startswith(r"\A"))
+        self.assertTrue(ci_pkg.ID_RE.pattern.endswith(r"\Z"))
+        self.assertIsNone(ci_pkg.ID_RE.fullmatch("demo\n"))
+        self.assertTrue(ci_pkg.ID_RE.fullmatch("demo"))
+
     def test_real_entry_rejects_invalid_and_missing_ids_before_git(self):
         for ext_id in ("../escape", "A", "missing-extension-for-ci-pkg-test"):
             with self.subTest(ext_id=ext_id):
                 result = subprocess.run(
-                    [sys.executable, "-I", str(ROOT / "scripts" / "ci-pkg.py"), ext_id],
+                    [sys.executable, "-I", str(ROOT / "scripts" / "extensions" / "ci-pkg.py"), ext_id],
                     cwd=str(ROOT),
                     capture_output=True,
                     text=True,
@@ -151,7 +191,7 @@ class DecisionTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="ci-pkg-decision-")
         self.addCleanup(self.temp.cleanup)
         self.repo = GitFixture(self.temp.name)
-        self.repo.write("scripts/ci.sh", "# baseline\n")
+        self.repo.write("scripts/extensions/ci.sh", "# baseline\n")
         self.repo.write("extensions/demo/app.go", "package demo\n")
         self.base = self.repo.commit("base")
         self.repo.origin_main(self.base)
@@ -228,12 +268,13 @@ class DecisionTests(unittest.TestCase):
 
     def test_shared_paths_always_fall_back_to_all(self):
         cases = (
-            "scripts/ci.sh",
+            "scripts/extensions/ci.sh",
             "sdk/go/example.go",
             "pluginkit/rpc.go",
             "tools/check.go",
             "schema/extension.json",
-            ".github/workflows/ci.yml",
+            ".github/workflows/extensions-ci.yml",
+            ".github/workflows/extensions-publish.yml",
             "persona-extensions.json",
             "docs/releases.md",
             "extensions/other/app.go",
@@ -253,10 +294,10 @@ class DecisionTests(unittest.TestCase):
 
     def test_uncommitted_shared_change_falls_back(self):
         self.commit_change("extensions/demo/app.go")
-        self.repo.write("scripts/manifest.py", "uncommitted\n")
+        self.repo.write("scripts/extensions/manifest.py", "uncommitted\n")
         decision = self.decide()
         self.assertEqual(decision.mode, "all")
-        self.assertIn("scripts/manifest.py", decision.reason)
+        self.assertIn("scripts/extensions/manifest.py", decision.reason)
 
     def test_untracked_shared_and_private_files_are_classified(self):
         self.commit_change("extensions/demo/app.go")
@@ -300,10 +341,100 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(decision.mode, "all")
         self.assertIn("origin/main is unavailable", decision.reason)
 
+    def test_resolve_commit_rejects_unsafe_revisions_before_git(self):
+        bad = (
+            "",
+            "-x",
+            "demo\n",
+            "demo\r",
+            "demo\r\n",
+            "demo ref",
+            "demo\t",
+            "demo\x00",
+            "demo\x7f",
+            None,
+            123,
+            b"demo",
+        )
+        with mock.patch.object(
+            ci_pkg, "_git", side_effect=AssertionError("git must not be invoked")
+        ) as git_mock:
+            for rev in bad:
+                with self.subTest(rev=rev):
+                    self.assertEqual(ci_pkg.resolve_commit(self.repo.root, rev), "")
+            git_mock.assert_not_called()
+
+    def test_decide_fails_closed_for_unsafe_explicit_base_refs(self):
+        for rev in ("demo\n", "demo\r", "demo ref", "demo\t", "demo\x00"):
+            with self.subTest(rev=rev):
+                decision = self.decide(base=rev)
+                self.assertEqual(decision.mode, "all", decision.reason)
+                self.assertIn("provided base cannot be resolved", decision.reason)
+
+    def test_git_call_uses_a_timeout(self):
+        run_mock = mock.Mock(
+            return_value=subprocess.CompletedProcess([], 0, stdout=b"", stderr=b"")
+        )
+        with mock.patch.object(subprocess, "run", run_mock):
+            result = ci_pkg._git(self.repo.root, ["rev-parse", "HEAD"])
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(run_mock.call_args.kwargs["timeout"], 30)
+        self.assertEqual(run_mock.call_args.kwargs["timeout"], ci_pkg.GIT_TIMEOUT_SECONDS)
+
+    def test_git_oserror_returns_a_nonzero_result_with_clear_stderr(self):
+        with mock.patch.object(
+            subprocess, "run", side_effect=OSError("git binary missing")
+        ):
+            result = ci_pkg._git(self.repo.root, ["rev-parse", "HEAD"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"")
+        self.assertTrue(result.stderr)
+        self.assertIn(b"git", result.stderr.lower())
+
+    def test_git_timeout_returns_a_nonzero_result_with_clear_stderr(self):
+        with mock.patch.object(
+            subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(["git"], ci_pkg.GIT_TIMEOUT_SECONDS),
+        ):
+            result = ci_pkg._git(self.repo.root, ["rev-parse", "HEAD"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(b"timed out", result.stderr)
+
+    def test_decide_falls_back_to_all_when_git_cannot_start(self):
+        with mock.patch.object(
+            subprocess, "run", side_effect=OSError("git binary missing")
+        ):
+            decision = self.decide(base="0" * 40)
+        self.assertEqual(decision.mode, "all", decision.reason)
+        self.assertIn("provided base cannot be resolved", decision.reason)
+
+    def test_decide_falls_back_to_all_when_git_times_out(self):
+        with mock.patch.object(
+            subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(["git"], ci_pkg.GIT_TIMEOUT_SECONDS),
+        ):
+            decision = self.decide(base="0" * 40)
+        self.assertEqual(decision.mode, "all", decision.reason)
+        self.assertIn("provided base cannot be resolved", decision.reason)
+
+    def test_decide_default_base_falls_back_when_git_unavailable(self):
+        repo = self.make_repo("ci-pkg-git-missing-")
+        repo.write("extensions/demo/app.go", "package demo\n")
+        repo.commit("base")
+        with mock.patch.object(
+            subprocess, "run", side_effect=OSError("git binary missing")
+        ):
+            decision = ci_pkg.decide(repo.root, "demo", "", {})
+        self.assertEqual(decision.mode, "all", decision.reason)
+        self.assertIn("origin/main is unavailable", decision.reason)
+
     def test_path_classification_rejects_traversal_and_unknown_shapes(self):
         self.assertEqual(ci_pkg._path_kind("extensions/demo/app.go", "demo"), "private")
         self.assertEqual(ci_pkg._path_kind("extensions/other/app.go", "demo"), "another extension")
-        self.assertEqual(ci_pkg._path_kind("scripts/ci.sh", "demo"), "shared repository path")
+        self.assertEqual(ci_pkg._path_kind("scripts/extensions/ci.sh", "demo"), "shared repository path")
         for path in ("../escape", "/absolute", "extensions/demo/../other", "extensions//demo"):
             self.assertNotEqual(ci_pkg._path_kind(path, "demo"), "private", path)
 
@@ -343,19 +474,98 @@ class DecisionTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(ci_pkg._path_kind(path, "demo"), "invalid path")
 
+    def test_path_kind_rejects_non_string_and_control_characters(self):
+        bad = (
+            None,
+            123,
+            b"extensions/demo/app.go",
+            "extensions/demo/app.go\x00",
+            "extensions/demo/app.go\n",
+            "extensions/demo/app.go\r",
+            "extensions/demo/app.go\t",
+            "extensions/demo/app.go\x7f",
+        )
+        for path in bad:
+            with self.subTest(path=path):
+                self.assertEqual(ci_pkg._path_kind(path, "demo"), "invalid path")
+
+    def test_decide_falls_back_to_all_for_control_character_paths(self):
+        paths = {
+            "extensions/demo/app.go",
+            "extensions/demo/evil\x00name.go",
+            "extensions/demo/line\nbreak.go",
+        }
+        with mock.patch.object(ci_pkg, "changed_paths", return_value=paths):
+            decision = self.decide()
+        self.assertEqual(decision.mode, "all", decision.reason)
+        self.assertIn("invalid path", decision.reason)
+
+
+class ExtensionDirectoryTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="ci-pkg-ext-dir-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = pathlib.Path(self.temp.name)
+
+    def run_main(self, ext_id):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = ci_pkg.main([ext_id], root=str(self.root))
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_symlink_extension_directory_is_rejected_before_git(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "app.go").write_text("package outside\n", encoding="utf-8")
+        ext_dir = self.root / "extensions" / "demo"
+        ext_dir.parent.mkdir(parents=True)
+        os.symlink(outside, ext_dir)
+
+        code, stdout, stderr = self.run_main("demo")
+        self.assertEqual(code, 64)
+        self.assertEqual(stdout, "")
+        self.assertIn("symbolic link", stderr)
+
+    def test_regular_file_where_directory_is_expected_is_rejected(self):
+        ext_dir = self.root / "extensions" / "demo"
+        ext_dir.parent.mkdir(parents=True)
+        ext_dir.write_text("not a directory", encoding="utf-8")
+
+        code, stdout, stderr = self.run_main("demo")
+        self.assertEqual(code, 64)
+        self.assertEqual(stdout, "")
+        self.assertIn("does not exist", stderr)
+
+    def test_real_directory_passes_the_directory_guard(self):
+        ext_dir = self.root / "extensions" / "demo"
+        ext_dir.mkdir(parents=True)
+        sentinel = ci_pkg.Decision("all", reason="synthetic decision")
+        with mock.patch.object(ci_pkg, "decide", return_value=sentinel) as decide_mock, \
+                mock.patch.object(os, "chdir"), \
+                mock.patch.object(os, "execvp", side_effect=OSError("blocked in test")):
+            code, stdout, stderr = self.run_main("demo")
+        self.assertEqual(code, 127, stdout + stderr)
+        decide_mock.assert_called_once()
+        self.assertNotIn("symbolic link", stderr)
+
 
 class RouterProcessTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="ci-pkg-router-")
         self.addCleanup(self.temp.cleanup)
         self.repo = GitFixture(self.temp.name)
+        shutil.copy2(ROOT / ".gitignore", self.repo.root / ".gitignore")
         (self.repo.root / "scripts").mkdir(exist_ok=True)
-        shutil.copy2(ROOT / "scripts" / "ci-pkg.py", self.repo.root / "scripts" / "ci-pkg.py")
-        shutil.copy2(ROOT / "scripts" / "ci-pkg.sh", self.repo.root / "scripts" / "ci-pkg.sh")
+        scripts = self.repo.root / "scripts" / "extensions"
+        scripts.mkdir()
+        shutil.copy2(ROOT / "scripts" / "host_bash.py", self.repo.root / "scripts" / "host_bash.py")
+        shutil.copy2(ROOT / "scripts" / "extensions" / "ci-pkg.py", scripts / "ci-pkg.py")
+        shutil.copy2(ROOT / "scripts" / "extensions" / "ci-pkg.sh", scripts / "ci-pkg.sh")
         self.args_dir = tempfile.TemporaryDirectory(prefix="ci-pkg-args-")
         self.addCleanup(self.args_dir.cleanup)
         self.args_file = pathlib.Path(self.args_dir.name) / "ci-args.txt"
-        self.fake_ci = self.repo.root / "scripts" / "ci.sh"
+        self.fake_ci = scripts / "ci.sh"
         self.fake_ci.write_text(
             "#!/bin/bash\n"
             " : > \"$CI_ARGS_FILE\"\n"
@@ -371,7 +581,7 @@ class RouterProcessTests(unittest.TestCase):
 
     def invoke(self, *args):
         return run(
-            ["bash", "scripts/ci-pkg.sh", *args],
+            [host_bash.bash(), "scripts/extensions/ci-pkg.sh", *args],
             self.repo.root,
             self.env,
             check=False,
@@ -422,14 +632,16 @@ class CiScriptSelectionTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="ci-pkg-script-")
         self.addCleanup(self.temp.cleanup)
         self.root = pathlib.Path(self.temp.name)
-        self.scripts = self.root / "scripts"
+        self.scripts = self.root / "scripts" / "extensions"
         self.bin = self.root / "fake-bin"
-        self.scripts.mkdir()
+        self.scripts.mkdir(parents=True)
         self.bin.mkdir()
         self.log = self.root / "commands.log"
-        shutil.copy2(ROOT / "scripts" / "ci.sh", self.scripts / "ci.sh")
-        shutil.copy2(ROOT / "scripts" / "ci-pkg.py", self.scripts / "ci-pkg.py")
-        shutil.copy2(ROOT / "scripts" / "ci-pkg.sh", self.scripts / "ci-pkg.sh")
+        shutil.copy2(ROOT / ".gitignore", self.root / ".gitignore")
+        shutil.copy2(ROOT / "scripts" / "extensions" / "ci.sh", self.scripts / "ci.sh")
+        shutil.copy2(ROOT / "scripts" / "extensions" / "ci-pkg.py", self.scripts / "ci-pkg.py")
+        shutil.copy2(ROOT / "scripts" / "extensions" / "ci-pkg.sh", self.scripts / "ci-pkg.sh")
+        shutil.copy2(ROOT / "scripts" / "host_bash.py", self.root / "scripts" / "host_bash.py")
 
         for name in PYTHON_STEPS:
             body = (
@@ -454,8 +666,6 @@ class CiScriptSelectionTests(unittest.TestCase):
             "if [ \"$1\" = ids ]; then printf '%s\\n' alpha beta pyext enkeep-memory; fi\n"
             "if [ \"$1\" = version ]; then echo 1.2.3; fi\n",
         )
-        self._shell_stub("index.py", "printf 'index:%s\\n' \"$*\" >> \"$CI_LOG\"\n")
-        self._shell_stub("sign-index.py", "printf 'signature:%s\\n' \"$*\" >> \"$CI_LOG\"\n")
         self._shell_stub("package.sh", "printf 'package:%s\\n' \"$1\" >> \"$CI_LOG\"\n")
 
         self._fake(
@@ -502,7 +712,7 @@ class CiScriptSelectionTests(unittest.TestCase):
         path.chmod(0o755)
 
     def run_ci(self, *args):
-        return run(["bash", "scripts/ci.sh", *args], self.root, self.env, check=False)
+        return run([host_bash.bash(), "scripts/extensions/ci.sh", *args], self.root, self.env, check=False)
 
     def lines(self):
         return self.log.read_text(encoding="utf-8").splitlines() if self.log.exists() else []
@@ -512,8 +722,6 @@ class CiScriptSelectionTests(unittest.TestCase):
         for name in PYTHON_STEPS:
             self.assertIn("python:" + name, joined, name)
         self.assertIn("manifest:check", lines)
-        self.assertIn("index:check", lines)
-        self.assertIn("signature:verify", lines)
         self.assertTrue(any(line.startswith("gofmt:") for line in lines))
         self.assertTrue(any(line.startswith("go <run>") for line in lines))
 
@@ -564,7 +772,7 @@ class CiScriptSelectionTests(unittest.TestCase):
         run(["git", "commit", "-q", "-m", "guide"], self.root, git_env)
 
         result = run(
-            ["bash", "scripts/ci-pkg.sh", "alpha", "--base", base],
+            [host_bash.bash(), "scripts/extensions/ci-pkg.sh", "alpha", "--base", base],
             self.root,
             git_env,
             check=False,

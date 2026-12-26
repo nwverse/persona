@@ -36,6 +36,7 @@ FAKE_PYTHON = '#!/bin/sh\nprintf "%s|%s\\n" "$PWD" "$*" >> "$FAKE_PYTHON_LOG"\n'
 # compares it with the merge base (#12733), the partitioned Go runner (#12765) and the gofmt script its gofmt job runs
 # (#12894): what a throwaway repository needs to plan and report.
 CHECK_FAST_FILES = ("scripts/test/check-fast.sh", "scripts/ci/check_fast_map.py", "scripts/ci/check_fast_compare.py",
+                    "scripts/ci/base_results.py",
                     "scripts/ci/affected_drift.py", "scripts/test/go_test_partitioned.py", "scripts/test/go_partitions.py",
                     "scripts/ci/gofmt.py", "scripts/ci/_proc.py")
 # A go for the --compare-main tests: TestRed fails everywhere, TestMine only outside the merge base's checkout, where
@@ -341,6 +342,16 @@ class CheckFastTableTests(unittest.TestCase):
                      "server/internal/node/agyswarm/testdata/case.json"):
             with self.subTest(path=path):
                 self.assertIn("go-package:internal/node", checks(path))
+                self.assertIn("go-guards", checks(path))
+
+    def test_hub_root_and_component_paths_share_the_hub_go_group(self):
+        # check-fast's hub component rule sees every hub path through this one group; the narrowing decides whether
+        # that group's root package tests and its named guard tests run (#34788).
+        checks = self.table.checks
+        for path in ("server/internal/hub/hub.go", "server/internal/hub/pushburst/push.go",
+                     "server/internal/hub/pushburst/testdata/case.json"):
+            with self.subTest(path=path):
+                self.assertIn("go-package:internal/hub", checks(path))
                 self.assertIn("go-guards", checks(path))
 
     def test_check_fast_and_the_table_name_the_same_checks(self):

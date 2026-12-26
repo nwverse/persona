@@ -1,5 +1,113 @@
 schema_version: 1
 items:
+  - id: orca-bot-rows
+    title: Say on a bot's row what it is doing and needs, and open its own chat
+    priority: P2
+    kind: feature
+    client_changes:
+      - Read `bot` of a personal Agent's row as the server sends it (docs/protocol/protocol.md, "An Orca bot's row"). Never work out a status or a count.
+      - Say on the row what matters now, the newest question first.
+      - Open `machineId` and `sessionId` as that computer's ordinary Agent chat. Without a `sessionId`, open the row's own messages as before.
+    impact: People see which of their bots works, waits for them or cannot be reached, and answer it in its own chat, with its approvals, questions, stop, model and images.
+    rollout: Rows of an older server have no `bot` and read as before. Clients without the change ignore it.
+    clients:
+      server:
+        status: shipped
+        note: Rows are made from the roster the manager read last, so a list asks no computer.
+      web:
+        status: shipped
+        note: The sidebar and the page `/a` (#41197). An old link to a bot turns into its chat.
+      ios:
+        status: shipped
+        note: The Bots page (#41199). A tap opens the bot's chat, also from the Messages page, Spotlight and the Open Personal Agent intent.
+      android:
+        status: shipped
+        note: A Bots section on top of the Agents list (#41195), shown by default while a computer lists a bot's chat (#42489) and switched in Settings › Appearance › Interface layout; when shown, covered `bot.home` chats leave the Agents list, and when hidden they carry a Bot mark (#42034).
+      harmony:
+        status: gap
+        note: No Bots list yet; lists personal Agent rows in the Personal Agents sheet and opens their own messages without reading `bot`.
+    exit_bar: Every client says the status, shows the newest question and opens the bot's own chat.
+    evidence:
+      issues: [41188]
+      paths:
+        - server/internal/agents/bot_row.go
+        - server/internal/extmgr/orcabots_rows.go
+        - server/internal/node/agentexec/termhost/orcahost/roster.go
+        - spec/fixtures/agent-bots/rows.json
+  - id: reply-visualizations
+    title: Draw HTML visualization pages in a reply
+    priority: P2
+    kind: feature
+    client_changes:
+      - Declare `visualizations` in the hello and item reads (docs/protocol/protocol.md, "Pages in a reply (`visualizations`)").
+      - Render `visualization` items inline (and full screen) by loading HTML from `session.visualization` in a sandbox with the app's theme tokens.
+      - Keep the page's title with a retry state when unavailable, and name pages in copied, forwarded or exported text.
+    impact: People see interactive charts, diagrams and tables from Codex, `::persona-visual` and Orca chats directly in the reply instead of a worded fallback.
+    rollout: Clients that do not declare `visualizations` receive a worded sentence naming each page at the end of the reply.
+    clients:
+      server:
+        status: shipped
+        note: "Parses Codex visualize, `::persona-visual` and Orca `::orca-visual` (#41194, #41414, #41558), serves sandboxed pages with theme tokens and names pages in words for clients without `visualizations`."
+      web:
+        status: shipped
+        note: "Draws `VisualizationCard` inline with theme tokens and chart colors (#10321, #41414)."
+      ios:
+        status: gap
+        note: "Tracked in #41217; receives the worded fallback until the client declares `visualizations`."
+      android:
+        status: shipped
+        note: "Renders `ReplyPageCard` and `ReplyHtmlPage` inline and full screen on phones and tablets (#41216, #41501, #41556, #41602); Space Pro declares nothing and receives the worded fallback."
+      harmony:
+        status: gap
+        note: "Draws no pages of replies yet; `AgentEvents.ts` shows a labelled receipt only, without fetching or rendering HTML."
+    exit_bar: Every client declares `visualizations` and renders reply HTML pages inline and full screen in a sandbox with app theme tokens.
+    evidence:
+      issues: [41194, 41216, 41217]
+      paths:
+        - server/internal/transcript/orca_visual.go
+        - server/internal/node/agentexec/termhost/orcahost/visual.go
+        - server/internal/hub/transcripttext/draws.go
+        - web/src/views/chat/VisualizationCard.tsx
+        - android/feature/chat/src/main/kotlin/persona/feature/chat/ReplyPageCard.kt
+        - android/feature/settings/src/main/kotlin/persona/feature/settings/ReplyHtmlPage.kt
+        - harmony/entry/src/main/ets/core/AgentEvents.ts
+  - id: rewind-any-point
+    title: Rewind a Persona conversation to any turn or reply
+    priority: P2
+    kind: feature
+    client_changes:
+      - Read capabilities.rewind_any_point and replay spec/fixtures/rewind-edit/rewind_points.json beside eligibility.json.
+      - Offer rewind on every turn and reply, with a preview before confirming, a new check when the conversation moves on meanwhile, and Stop and rewind on a running turn. (The server also takes a single tool step; no client offers one.)
+      - Add the list of turns, and Rewind to before this turn under a refused turn, whose confirmation leads to the list.
+    impact: A conversation whose turns are refused can be brought back from any point, not only from a message the owner typed.
+    rollout: Clients without the change keep rewinding the owner's own messages of an idle conversation.
+    clients:
+      server:
+        status: shipped
+        note: Claude Code conversations. Codex and Antigravity do not advertise the capability yet.
+      web:
+        status: shipped
+        note: List, confirmation, message menus and the refusal's action. The list's menu entry and the button on messages nobody typed start hidden (Interface Layout).
+      ios:
+        status: shipped
+        note: Message menus on any turn and reply, the confirmation with the list behind it, and the way back under a refused, failed or interrupted turn.
+      android:
+        status: gap
+        note: Keeps the eligibility.json rule.
+      harmony:
+        status: gap
+        note: Keeps the eligibility.json rule.
+    exit_bar: Every client replays rewind_points.json.
+    evidence:
+      issues: [40310, 41719]
+      paths:
+        - server/internal/transcript/rewind_point.go
+        - server/internal/node/assistant_rewind.go
+        - apple/Shared/RewindPoints.swift
+        - apple/Persona/Views/Rewind/RewindPointSheet.swift
+        - web/src/lib/rewind-points.ts
+        - web/src/pages/rewind/RewindPicker.tsx
+        - spec/fixtures/rewind-edit/rewind_points.json
   - id: selective-background-unread
     title: Selective background results in Agents Unread
     priority: P2
@@ -23,8 +131,8 @@ items:
         status: gap
         note: The preference is set on Web. Independent native selection remains open.
       harmony:
-        status: gap
-        note: The preference is set on Web. Independent native selection remains open.
+        status: experiment
+        note: "PhoneAgentSettingsPage.ets offers an opt-in switch. UnreadQuietRules.ts defaults it to off and checks the manager’s acknowledgment (#34961, #35539, #38660)."
     exit_bar: Confirm opt-in use, owner takeovers and rollback on each client before wider rollout.
     evidence:
       issues: [34961]
@@ -32,6 +140,10 @@ items:
         - server/internal/assistant/fleetinventory/background_unread.go
         - server/internal/hub/assistant_subagent_test.go
         - web/src/views/settings/AgentsDisplayRow.tsx
+        - harmony/entry/src/main/ets/core/UnreadQuietRules.ts
+        - harmony/entry/src/main/ets/components/PhoneAgentSettingsPage.ets
+        - harmony/tests/wave63-unread-quiet-idle-close-inbox-automation.test.mjs
+        - harmony/tests/wave108-compact-focus-parity-closeout.test.mjs
   - id: extension-page-uploads
     title: Files from the user on extension pages
     priority: P2
@@ -250,20 +362,30 @@ items:
         status: experiment
         note: Both sidebars and All Chats prefer the server total, with older-hub fallback.
       ios:
-        status: gap
-        note: Trailing secondary-color count and optional decoder remain unimplemented; Xcode unavailable locally. Tracked by issue 26180.
+        status: experiment
+        note: "The iPhone and iPad Tab Bar drawer shows the selected manager's total in secondary color after View All Chats. Snapshots and live updates preserve zero. Older hubs leave the space blank."
       android:
-        status: gap
-        note: Consume the same field when the drawer has View All Chats. Tracked by issue 26180.
+        status: experiment
+        note: "The narrow, wide and merged sidebars use the Hub total on All chats (#31817). The two-section layout keeps that total when conversation pins are independent of directions (#32767). Verify switching managers and filtering directions on devices."
       harmony:
         status: experiment
         note: The drawer, menu and both All Chats headings use the manager total, including zero. Older hubs omit the count.
-    exit_bar: Verify and ship Hub and Web; implement and verify native decoding and rendering.
+    exit_bar: Compare totals across clients after creating, archiving, unarchiving and deleting a chat. Check manager switches, reconnects and older hubs before rollout.
     evidence:
       issues: [26180]
       paths:
         - server/internal/assistant/sidebar/sidebar.go
         - server/internal/assistantwire/sidebar.go
+        - apple/Shared/APIClient.swift
+        - apple/Shared/LiveConnection.swift
+        - apple/Persona/App/AppModel.swift
+        - apple/Persona/App/HubLinks.swift
+        - apple/Persona/Views/Assistant/AssistantSidebar.swift
+        - apple/PersonaTests/AssistantSidebarTotalTests.swift
+        - android/core/data/src/main/kotlin/persona/core/data/RealAssistantRepository.kt
+        - android/feature/assistant/src/main/kotlin/persona/feature/assistant/AssistantScreen.kt
+        - android/feature/assistant/src/main/kotlin/persona/feature/assistant/OrthogonalPinsProjection.kt
+        - android/feature/assistant/src/test/kotlin/persona/feature/assistant/SidebarAllChatsTotalUiTest.kt
         - harmony/entry/src/main/ets/models/ClientModel.ets
         - harmony/entry/src/main/ets/pages/Index.ets
         - harmony/entry/src/main/ets/components/AutoConversationsSheet.ets
@@ -632,7 +754,7 @@ items:
       issues: [22595, 24259]
       paths:
         - schema/wire/card-links.schema.json
-        - server/internal/assistant/card_links.go
+        - server/internal/assistant/cardreport/view.go
         - web/src/views/assistant/EvidenceLink.tsx
         - apple/Persona/Views/Interactions/DelegateViews.swift
         - harmony/entry/src/main/ets/core/CardLinks.ts
@@ -898,7 +1020,7 @@ items:
       paths:
         - server/internal/assistant/integrationscompat/integrations_compat.go
         - server/internal/assistant/capability_routes.go
-        - server/internal/assistant/channels_revision_test.go
+        - server/internal/assistant/channelroute/integration/revision_root_test.go
         - server/internal/extmgr/extension_compat.go
         - web/src/lib/integrations-projection.ts
         - web/src/lib/extensions.ts
@@ -986,7 +1108,7 @@ items:
     evidence:
       issues: [18592, 23394, 31597]
       paths:
-        - server/internal/assistant/question_reads.go
+        - server/internal/assistant/questionreads/question_reads.go
         - server/internal/assistantwire/question_reads.go
         - web/src/lib/question-reads.ts
         - web/src/views/chat/useQuestionMarks.ts
@@ -1037,7 +1159,7 @@ items:
     evidence:
       issues: [19902, 31537]
       paths:
-        - server/internal/hub/sessions_archived.go
+        - server/internal/hub/sessions_read.go
         - server/internal/sessionlist/index.go
         - server/internal/sessionlist/params.go
         - web/src/lib/runtime-session.ts
@@ -1497,6 +1619,44 @@ items:
         - harmony/tests/reply-translation-protocol.test.mjs
         - spec/fixtures/reply-language/cases.json
 
+  - id: translation-switched-off
+    title: No Translate while the owner keeps translation switched off
+    priority: P2
+    kind: feature
+    client_changes:
+      - Read `disabled` from `GET /api/v1/model-config/purposes/translate` (absent means on, also from an older hub) as a chat opens or on connect.
+      - While it is true, offer no Translate under a reply or in its menu; keep the button of a translation already running or shown, so it can be put away.
+      - Show the sentence of a 409 `model_switched_off` where someone pressed Translate, and the original without an error where a mail was to be translated by itself.
+    impact: Without it, a client keeps a Translate button whose press only answers that translation is switched off.
+    rollout: A client from before shows the 409 as an error. An older hub has no switch and never sends it.
+    clients:
+      server:
+        status: shipped
+        note: "`translate` is one of the purposes `PurposeCanDisable` names; the routes answer 409 `model_switched_off` and what was translated before is still read (#42561)."
+      web:
+        status: shipped
+        note: "Allow translation in Settings › General and Settings › Background AI; `lib/translation-switch.ts` hides Translate under replies, in their menus and on selected words (#42561)."
+      ios:
+        status: gap
+        note: "`TranslationSwitch` hides Translate under replies and in the long press (#42561); written without an Xcode build, so compile, tests and screenshots remain. The switch itself is on the web."
+      android:
+        status: gap
+        note: "`ReplyTranslationManager.readSwitch` hides Translate in the footer and the menu (#42561); written without a Gradle build, so compile, tests and screenshots remain. The switch itself is on the web, and SpacePro still offers Translate."
+      harmony:
+        status: gap
+        note: "`ReplyTranslationStore.readSwitch` and `ConversationMessages.offersTranslation` hide Translate in the footer and the menu (#42561), host-tested; an ArkTS build remains. The mail page keeps its Translate button and says it is switched off. The switch itself is on the web."
+    exit_bar: Every client hides Translate while it is switched off and shows the hub's sentence when a press is refused.
+    evidence:
+      issues: [42561]
+      paths:
+        - server/internal/assistant/inboxtranslate/switch_off_test.go
+        - web/src/lib/translation-switch.ts
+        - web/src/views/chat/MessageActions.translation.test.tsx
+        - apple/Persona/App/ReplyTranslation.swift
+        - android/feature/chat/src/main/kotlin/persona/feature/chat/ReplyTranslationManager.kt
+        - harmony/entry/src/main/ets/models/ReplyTranslationStore.ets
+        - harmony/tests/reply-translation-prefs-race.test.mjs
+
   - id: voice-playout-reports
     title: Voice calls report what the speaker actually played
     priority: P2
@@ -1520,8 +1680,8 @@ items:
         status: shipped
         note: "`VoicePlayoutReport` and `AndroidVoiceAudio.pending`, reported from `VoiceSession` (#38071)."
       harmony:
-        status: gap
-        note: Sends no reports yet; the extension keeps its byte estimate for it.
+        status: shipped
+        note: "DeviceFeatures.ets negotiates playout by default and reports every 500 ms. VoiceRendererClock and VoicePlayoutTracker use renderer frame positions, flush on reply rollover and report before interrupt or clear (#38817). Host tests verify report timing and ordering; on-device verification against the voice extension log remains follow-up."
     exit_bar: Every client that plays the voice reports playout, verified on a device against the extension's log.
     evidence:
       issues: [33179, 38071]
@@ -1531,7 +1691,10 @@ items:
         - web/src/modules/voice/playout.ts
         - apple/Persona/Voice/VoicePlayout.swift
         - android/module/voice/src/main/kotlin/persona/module/voice/VoiceProtocol.kt
-
+        - harmony/entry/src/main/ets/core/VoicePlayoutReport.ts
+        - harmony/entry/src/main/ets/platform/device/VoiceAudioBridge.ets
+        - harmony/entry/src/main/ets/models/DeviceFeatures.ets
+        - harmony/tests/wave116-voice-playout-banners-polish.test.mjs
   - id: main-accept-all-verifications
     title: Accept all for verification-only tasks in the main conversation
     priority: P2
@@ -1973,6 +2136,39 @@ items:
         - android/feature/settings/src/main/kotlin/persona/feature/settings/IntegrationsState.kt
         - android/feature/settings/src/main/kotlin/persona/feature/settings/ExtensionUiScreen.kt
         - docs/extensions/extensions.md
+  - id: machine-op-guard-switch
+    title: Per-machine switch for the 1Password CLI guard
+    priority: P2
+    kind: feature
+    client_changes:
+      - Show the switch per computer from `GET /api/v1/machines/{mid}/op-guard` and change it with `PUT {"on"}`, on by default, with the risk of turning it off in its footer.
+      - Hide the switch when the hub answers 404 (a hub older than the route).
+    impact: An owner at their desk can let Agents run the 1Password CLI and approve it themselves, while unattended computers keep the guard.
+    rollout: Additive route and node.configure field; a hub or node that never says keeps the guard on, and the assistant can already change it through `persona_settings` with a phone card.
+    clients:
+      server:
+        status: shipped
+        note: "`devices/op_guard.go` keeps the switch and sends `node.configure op_guard`; `node/secgate/op_guard.go` applies it to the environment, the PATH shim and the PreToolUse gate; `hub/httpauth/self_settings_opguard.go` adds `agents.op_guard`."
+      web:
+        status: gap
+        note: No settings row yet; the switch is reachable through the API and the assistant's `persona_settings`.
+      ios:
+        status: gap
+        note: No settings row yet; the switch is reachable through the API and the assistant's `persona_settings`.
+      android:
+        status: gap
+        note: No settings row yet; the switch is reachable through the API and the assistant's `persona_settings`.
+      harmony:
+        status: gap
+        note: No settings row yet; the switch is reachable through the API and the assistant's `persona_settings`.
+    exit_bar: Every client with machine settings shows the switch for each computer, reads and writes the route, and hides it on a hub without the route.
+    evidence:
+      issues: [25340]
+      paths:
+        - server/internal/devices/op_guard.go
+        - server/internal/node/secgate/op_guard.go
+        - server/internal/hub/httpauth/self_settings_opguard.go
+        - docs/extensions/secret-providers.md
   - id: model-names-and-reply-model
     title: Friendly model names, the answering model on each reply, and switches that are no message
     priority: P2
@@ -1980,6 +2176,7 @@ items:
     client_changes:
       - Name models through the shared formatter checked against `spec/fixtures/model-names`; the composer button and lists name the model picked, never the gateway's echo.
       - Under each reply, name the model that answered; its exact reported id and a copy button one tap away; say plainly when it is not the model picked.
+      - Compare each reply with its own optional `turn_model` before using the session request or switch history. A dedicated supervision turn leaves the next message’s pick intact.
       - Draw a `model_switch` notice as "Switched to ..." on the next reply instead of a user message; keep the thinking effort across a switch where the model takes it.
     impact: People choose and read models by name, see which model actually answered, and never see a switch as a message they did not type.
     rollout: The new `model_switch` notice field is optional; older clients show it as a notice, and newer clients keep drawing an older hub's `/model` user message as before.
@@ -2001,7 +2198,7 @@ items:
         note: "The composer names the pick and each reply names the answering model, including switches and fallbacks (#26576, #31228). Node tests cover attribution. The emulator suite verified catalog discovery, handoff confirmation and refusal, then a successful pick. `ohosTest` against live `mock_hub.py` on the API 26 Mate 90 Pro emulator (#37339) passed 2/2 (`VISUAL_PASS`)."
     exit_bar: Every client passes the shared model-names fixture, names the picked model on its composer, labels each reply with the model that answered (loud when it differs from the pick), and draws a switch as a marker on the next reply.
     evidence:
-      issues: [26534, 26575, 26576, 31884, 31228, 37339]
+      issues: [26534, 26575, 26576, 31884, 31228, 37339, 40370]
       paths:
         - apple/Shared/ModelNames.swift
         - apple/Persona/Views/Chat/SessionModes.swift
@@ -2053,8 +2250,8 @@ items:
         status: shipped
         note: Generated contract and compatibility fixtures for the existing decoder and Settings grouping.
       harmony:
-        status: gap
-        note: "ModelSwitchAll.ts and PhoneAgentSettingsPage.ets read top-level ModelInheritanceCatalog metadata (layout_version, overrides_revision, switch_all, counts) with live Mate 90 Pro verification (#37339, ModelCatalogSwitchAllE2E.test.ets); per-purpose ModelPurposeInheritance reset previews and catalogs.json fixture coverage remain open."
+        status: shipped
+        note: "Settings shows each purpose’s inheritance, reset target and compatibility from the versioned catalog. Shared fixtures cover reset previews; ModelCatalogSwitchAllE2E checks the live catalog (#38660)."
     exit_bar: The shared fixture reads through the legacy selectors and the generated types preserve verified, incompatible and unknown reset targets.
     evidence:
       issues: [29747, 29753, 35412, 37339]
@@ -2069,6 +2266,8 @@ items:
         - harmony/entry/src/ohosTest/ets/test/ModelCatalogSwitchAllE2E.test.ets
         - harmony/tests/wave61-models-switch-all-quota.test.mjs
         - docs/assistant/model-config.md
+        - harmony/entry/src/main/ets/components/PhoneAgentSettingsPage.ets
+        - harmony/tests/wave108-settings.mjs
   - id: model-override-reset-restore
     title: Atomic model override reset and undo
     priority: P2
@@ -2093,8 +2292,8 @@ items:
         status: shipped
         note: Generated Kotlin contract for the new commands.
       harmony:
-        status: gap
-        note: "PhoneAgentSettingsPage.ets clears single purpose overrides via PATCH and uses POST /api/v1/model-config/overrides/restore for Switch-All Undo with live Mate 90 Pro verification (#37339, ModelCatalogSwitchAllE2E.test.ets); atomic POST /api/v1/model-config/overrides/reset with expected_revision and ModelOverrideReset* result views remain open."
+        status: shipped
+        note: "Settings previews and commits an atomic reset at the reviewed revision and keeps Undo bound to the same manager. ModelCatalogSwitchAllE2E covers live override edits and Switch All undo (#38660)."
     exit_bar: A real Postgres run covers an interrupted transaction, concurrent revisions, compatibility skips and a Manager-bound undo.
     evidence:
       issues: [29747, 29754, 29755, 35412, 37339]
@@ -2107,6 +2306,8 @@ items:
         - harmony/entry/src/main/ets/components/AssistantModelSheet.ets
         - harmony/entry/src/ohosTest/ets/test/ModelCatalogSwitchAllE2E.test.ets
         - docs/assistant/model-config.md
+        - harmony/entry/src/main/ets/core/ModelSwitchAll.ts
+        - harmony/tests/wave108-settings.mjs
   - id: model-switch-all
     title: Switch all models, defaults only, with one Undo
     priority: P2
@@ -2138,8 +2339,8 @@ items:
         status: shipped
         note: Settings › Model configuration has a Switch all models page (single-source or balanced-pool mode with 2-3 sources when advertised, model, thinking level, options off by default including tiers_mode under Agent presets in single-source mode, preview, apply) and Undo on its result; a 409 reloads the catalog, and an expired or outdated receipt is said and takes Undo away. Sources say their health and quota, the preview folds out the conversations that will follow with pick source and time, and the cross-agent switch sits under the options.
       harmony:
-        status: gap
-        note: "ModelSwitchAll.ts and PhoneAgentSettingsPage.ets run Switch-All preview, bulk apply, pinned-skip count reporting, and Undo/restore with live Mate 90 Pro verification (#37339, ModelCatalogSwitchAllE2E.test.ets); replaceBalancedTiers UI toggle, follow_defaults_across_agents, and folded per-conversation preview rows remain open."
+        status: shipped
+        note: "Settings previews affected conversations, offers balanced tier replacement and saves handoff defaults separately. ModelCatalogSwitchAllE2E verifies live preview, apply and undo (#38660)."
     exit_bar: A real Postgres run covers a preview, an apply with overrides, scheduled tasks and presets, an Undo, a stale revision and follow_defaults staying off by default.
     evidence:
       issues: [30020, 29747, 29754, 35412, 37339]
@@ -2153,6 +2354,8 @@ items:
         - harmony/entry/src/main/ets/components/AssistantModelSheet.ets
         - harmony/entry/src/ohosTest/ets/test/ModelCatalogSwitchAllE2E.test.ets
         - docs/assistant/model-config.md
+        - harmony/tests/wave108-settings.mjs
+        - harmony/tests/wave85-model-catalog-override-switchall-e2e.test.mjs
   - id: model-pick-pin
     title: Pin a conversation's model so Switch all models leaves it alone
     priority: P2
@@ -2178,8 +2381,8 @@ items:
         status: shipped
         note: "`android/feature/chat/.../ChatModelPill.kt` (pin switch) and `android/feature/settings/.../ModelSwitchAllPage.kt` (direction pins, pinned counts, will-skip line, pinned skips in the preview)."
       harmony:
-        status: gap
-        note: "AssistantModelSwitch.ets holds setPickPinned/canPinCurrentPick and AssistantModelSheet.ets renders a read-only pinned badge with live Mate 90 Pro Switch-All pinned-skip verification (#37339, ModelCatalogSwitchAllE2E.test.ets); interactive conversation pin switch (core/composer.pin-conversation-model), pre-preview will-skip line, and separated pinned_* applied skips remain open."
+        status: shipped
+        note: "AssistantModelSheet.ets lets people pin a conversation’s model. Switch All separates skipped pins by target in preview and results. ModelCatalogSwitchAllE2E verifies live pin skips (#38660)."
     exit_bar: A real Postgres run pins a conversation and a lead, previews and applies follow_defaults with both skipped, keeps their picks, undoes, and unpins.
     evidence:
       issues: [30020, 35412, 37339]
@@ -2195,6 +2398,8 @@ items:
         - harmony/entry/src/ohosTest/ets/test/ModelCatalogSwitchAllE2E.test.ets
         - harmony/tests/wave61-models-switch-all-quota.test.mjs
         - docs/assistant/model-config.md
+        - harmony/tests/wave108-queue.mjs
+        - harmony/tests/wave108-settings.mjs
   - id: share-first-use-and-one-dialog
     title: First share on a single-owner hub, one Share entry, and the prerequisite-first Share dialog
     priority: P1
@@ -2318,7 +2523,7 @@ items:
       issues: [27102, 30859]
       paths:
         - server/internal/proto/interaction.go
-        - server/internal/agentexec/t3code/t3codebridge_questions.go
+        - server/internal/node/agentexec/t3code/t3codebridge_questions.go
         - web/src/views/chat/Interactions.tsx
         - docs/protocol/protocol.md
         - harmony/entry/src/main/ets/models/InteractionDecision.ets
@@ -2437,7 +2642,8 @@ items:
     evidence:
       issues: [27480, 28480, 28521, 28522, 31144, 31174, 37919]
       paths:
-        - server/internal/modules/recording/meeting_conversation.go
+        - extensions/recording/internal/recording/capturelive/capture_commands.go
+        - extensions/recording/internal/recording/capturelive/routes.go
         - web/src/modules/recording/RecordingConversation.tsx
         - apple/Persona/Recording/HubMeetingAttendance.swift
         - apple/Persona/Views/Knowledge/KBRecordingDetailSections.swift
@@ -2477,9 +2683,9 @@ items:
     evidence:
       issues: [199, 20082]
       paths:
-        - server/internal/agentexec/cursor/cursoracp_bridge.go
-        - server/internal/agentexec/cursor/cursoracp_protocol.go
-        - server/internal/agentexec/cursor/cursoracp_route.go
+        - server/internal/node/agentexec/cursor/cursoracp_bridge.go
+        - server/internal/node/agentexec/cursor/cursoracp_protocol.go
+        - server/internal/node/cursoracp_route_wire.go
         - android/core/contracts/src/main/kotlin/persona/core/contracts/Models.kt
         - apple/Shared/Models.swift
         - harmony/entry/src/main/ets/core/LauncherFleetHealth.ts
@@ -2673,8 +2879,8 @@ items:
         status: gap
         note: "NewChatPage has no call button and voice speaks protocol 1 (#31272, #31058)."
       harmony:
-        status: experiment
-        note: "Call-first starter dialer starts voice calls from the new-conversation screen, preserves slow handoffs over 20s, hardens first-time mic permission reconnect in DeviceFeatures.ets/EntryAbility.ets, and passes Node WS + live Mate 90 Pro start-routing E2E (#37862, ShareHubAddressStarterCallE2E.test.ets); live on-device connected voice audio verification remains open."
+        status: shipped
+        note: "The starter dialer is enabled by default and handles slow conversation starts (#37862). ShareHubAddressStarterCallE2E checked protocol 2 routing to a newly opened conversation on API 26 (#37862, #38817, #38736, #38961); >20s start and continuous audio verification remain follow-up."
     exit_bar: Every client calls from the new-conversation screen and the call connects in a listed conversation, also when its start takes over 20 seconds.
     evidence:
       issues: [31254, 31271, 31272, 31273, 34101, 37862]
@@ -2692,6 +2898,8 @@ items:
         - harmony/entry/src/main/ets/entryability/EntryAbility.ets
         - harmony/entry/src/ohosTest/ets/test/ShareHubAddressStarterCallE2E.test.ets
         - harmony/tests/wave88-share-default-hub-direct-call-e2e.test.mjs
+        - harmony/entry/src/main/ets/models/HubRepository.ets
+        - harmony/entry/src/main/ets/components/ShellOverlayHost.ets
   - id: lark-bot-token-source
     title: Lark bot tokens from an extension instead of the App Secret
     priority: P2
@@ -2867,8 +3075,8 @@ items:
         status: shipped
         note: "Native Compose Live Swarm Board sheet, multi-hub GroupTranslation routing, and top-bar entry across :feature:chat and :feature:assistant; en, zh, and ja resources (#34448)."
       harmony:
-        status: gap
-        note: "SwarmBoard.ts, SwarmBoardModel.ets, SwarmBoardPanel.ets, and FoldInspectorPanel.ets render and incrementally poll the Live Swarm Board in the wide foldable Pulse inspector with live Mate X7 and Mate 90 Pro fallback E2E (#35713, #37980, FoldableSwarmMatrixE2E.test.ets); compact phone top-bar Swarm entry and jump-to-worker session navigation remain open."
+        status: shipped
+        note: "The compact entry opens a read-only sheet with guarded worker navigation (#38660). FoldableSwarmMatrixE2E verifies the wide inspector and phone fallback on two device profiles."
     exit_bar: Every client supporting Coding Agent sessions and Assistant conversations exposes the read-only Live Swarm Board with consistent member states and incremental message sync.
     evidence:
       issues: [34448, 35367, 35713, 37980]
@@ -2888,6 +3096,8 @@ items:
         - harmony/entry/src/ohosTest/ets/test/FoldableSwarmMatrixE2E.test.ets
         - harmony/tests/wave66-swarm-fold-inspector.test.mjs
         - android/feature/chat/src/main/kotlin/persona/feature/chat/SwarmBoardSheet.kt
+        - harmony/entry/src/main/ets/models/SwarmCompact.ets
+        - harmony/tests/wave108-swarm.mjs
   - id: long-picture-slices
     title: Long screenshots sent as ordered slices
     priority: P2
@@ -2912,8 +3122,8 @@ items:
         status: shipped
         note: "`LongImageSlices.kt` in the chat composer, the thumbnail badge and the slice note (#35106)."
       harmony:
-        status: gap
-        note: Not yet implemented on HarmonyOS.
+        status: shipped
+        note: "LongImageSlices.ts applies three integer readability checks. ChatAttachments.ets sends JPEG slices in order, falls back to the original on failure and releases native pixel maps and packers (#38808)."
     exit_bar: Every client that sends pictures in a message cuts long ones with the constants in docs/protocol/protocol.md "Pictures in a message".
     evidence:
       issues: [35106, 35218, 35244]
@@ -2921,6 +3131,9 @@ items:
         - android/feature/chat/src/main/kotlin/persona/feature/chat/LongImageSlices.kt
         - web/src/lib/image-slices.ts
         - docs/protocol/protocol.md
+        - harmony/entry/src/main/ets/core/LongImageSlices.ts
+        - harmony/entry/src/main/ets/models/ChatAttachments.ets
+        - harmony/tests/wave115-rich-media-long-picture-slices.test.mjs
   - id: main-background-to-notifications
     title: Opt-in detachment of routine background rounds and scheduled conclusions from Main Chat
     priority: P1
@@ -2945,8 +3158,8 @@ items:
         status: gap
         note: Follow-up needed to read `main_background_to_notifications`, `background_seen`, `owner_alert`, and `unrecovered_error`, detach eligible Main Chat rounds, and expose per-conversation Mark seen (#24004).
       harmony:
-        status: gap
-        note: Not yet implemented on HarmonyOS (#24004).
+        status: experiment
+        note: "MainChatBackgroundDetach.ts matches every shared fixture. ClientModel.ets and BackgroundActivity.ts route eligible Main Chat rounds to PhoneBackgroundActivity.ets with per-conversation Mark seen, and SettingsPage.ets partitions Scheduled Tasks runs via projectRoutineRunOutcomes/partitionScheduledRunOutcomes with unseen badges and monotonic routines_seen_at acknowledgement on opening settled runs."
     exit_bar: Server, Web, iOS, and Android honor `assistant.main_background_to_notifications`, the shared `spec/fixtures/main-chat-background/cases.json` fail-open rules, and server-backed per-conversation seen watermarks.
     evidence:
       issues: [24004]
@@ -2961,6 +3174,13 @@ items:
         - web/src/lib/background-seen.ts
         - web/src/views/chat/BackgroundActivity.tsx
         - web/src/views/assistant/RoutinesAttentionSection.tsx
+        - harmony/entry/src/main/ets/core/MainChatBackgroundDetach.ts
+        - harmony/entry/src/main/ets/core/BackgroundActivity.ts
+        - harmony/entry/src/main/ets/components/PhoneBackgroundActivity.ets
+        - harmony/entry/src/main/ets/components/SettingsPage.ets
+        - harmony/entry/src/main/ets/models/ClientModel.ets
+        - harmony/tests/wave77-cross-client-zero-gap.test.mjs
+        - harmony/tests/wave120-zero-gap-certification.test.mjs
   - id: plan-owner-confirm-unverified
     title: The owner's own confirmation of an unverified plan task
     priority: P1
@@ -3024,8 +3244,8 @@ items:
         status: gap
         note: Does not read `capabilities.model_queue` or `pending_model`.
       harmony:
-        status: gap
-        note: Does not read `capabilities.model_queue` or `pending_model`.
+        status: shipped
+        note: "When the node advertises model_queue, the composer and Assistant sheet queue model and effort changes, show the pending pick and send cancel_queued_model to keep the current pick (#38660)."
     exit_bar: Every client sends a model picked while the Agent works as a queued change and shows the pick that waits.
     evidence:
       issues: [38181, 38215, 38280, 38346, 38360, 38384]
@@ -3036,3 +3256,8 @@ items:
         - web/src/lib/session-models.ts
         - apple/Persona/Views/Chat/SessionModes.swift
         - apple/Persona/App/AppModel+QueuedModel.swift
+        - harmony/entry/src/main/ets/core/QueuedModelChange.ts
+        - harmony/entry/src/main/ets/models/SessionComposerModes.ets
+        - harmony/entry/src/main/ets/components/SessionComposerModeChip.ets
+        - harmony/entry/src/main/ets/components/AssistantModelSheet.ets
+        - harmony/tests/wave108-queue.mjs

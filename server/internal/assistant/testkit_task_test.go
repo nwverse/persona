@@ -41,6 +41,18 @@ import (
 // holds helpers only (no Test, Benchmark, Fuzz or Example functions) and carries no shard
 // build tag, so every shard build of this package compiles it.
 
+// waitSignal blocks until ch is closed or fails the test after a bounded deadline, without fixed sleeps.
+func waitSignal(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	select {
+	case <-ch:
+	case <-timeout.C:
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
 const (
 	delegateAnswer = "answer" // the assistant answers for the user
 	delegateAsk    = "ask"    // the user is asked
@@ -300,9 +312,9 @@ func toolListed(tools []proto.Tool, name string) bool {
 	return false
 }
 
-// withOptIn is the switched-off list ReadModuleSwitch returns for disabled on a switch that enables nothing.
+// withOptIn is the switched-off list ReadModuleSwitch returns for disabled on a switch that enables nothing (#39824).
 func withOptIn(disabled ...string) []string {
-	return append(slices.Clone(disabled), modapi.OptInModules()...)
+	return append(slices.Clone(disabled), slices.DeleteFunc(append([]string{"external-review"}, modapi.OptInModules()...), func(id string) bool { return slices.Contains(disabled, id) })...)
 }
 
 const testChannel = `{"base_url":"https://gw.example.com","api_key":"` + fakeKey + `",
@@ -2727,9 +2739,6 @@ func stoppedTaskOnGate(t *testing.T) (*Service, *successorGateHub, Todo) {
 	old := quietNoticeDelay
 	quietNoticeDelay = 30 * time.Millisecond
 	t.Cleanup(func() { quietNoticeDelay = old })
-	reachA, reachB, reachM := agentReachAttempts, agentReachBackoff, agentReachMax
-	agentReachAttempts, agentReachBackoff, agentReachMax = 2, time.Millisecond, 200*time.Millisecond
-	t.Cleanup(func() { agentReachAttempts, agentReachBackoff, agentReachMax = reachA, reachB, reachM })
 	f := newFakeHub()
 	f.sessions["box"] = nil
 	f.settings = &Settings{Timezone: "Asia/Shanghai"}
@@ -2738,6 +2747,7 @@ func stoppedTaskOnGate(t *testing.T) (*Service, *successorGateHub, Todo) {
 	f.ownModels = true
 	h := &successorGateHub{Hub: f, arrived: make(chan struct{}, 4), gate: make(chan struct{})}
 	s := withSettings(t, f, New(Options{Hub: h, Logf: testLogf(t)}))
+	shortAgentReach(s)
 	t.Cleanup(s.stopQuietTimers)
 	shortSupervise(t, s)
 	f.hello.Assistant.MachineID = "server"

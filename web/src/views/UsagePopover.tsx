@@ -35,7 +35,7 @@ import {
   type UsageViewMode,
 } from "../lib/usage-popover-model";
 import { isWindowPaused, unifiedTimeline, type TimelineLane, type UnifiedTimelineRow } from "../lib/usage-timeline";
-import { canAliasUsageAccount, canonicalUsageProvider, isBalanceAccount, isPinnableUsageAccount, liveAccounts, protectReserve, remainingPercent, remainingTone, resetPinnedUsageAccounts, sampleAge, selectSidebarUsageItems, setUsagePercentScale, sourceNames, togglePinnedUsageAccount, usageCanRefresh, usageWindowPinId, usedPercent, usePinnedUsageAccounts, useUsagePercentScale, useUsageWindows, windowKey, type UnconnectedProvider, type UsageAccount, type UsagePercentScale, type UsageWindow } from "../lib/usage-windows";
+import { canAliasUsageAccount, canonicalUsageProvider, displayUsageAccounts, isBalanceAccount, isHistoricalCodexReading, isPinnableUsageAccount, liveAccounts, protectReserve, remainingPercent, remainingTone, resetPinnedUsageAccounts, sampleAge, selectSidebarUsageItems, setUsagePercentScale, sourceNames, togglePinnedUsageAccount, usageCanRefresh, usageWindowPinId, usedPercent, usePinnedUsageAccounts, useUsagePercentScale, useUsageWindows, windowKey, type UnconnectedProvider, type UsageAccount, type UsagePercentScale, type UsageWindow } from "../lib/usage-windows";
 import { useMacTitlebarInset } from "../lib/mac-chrome";
 import { mediaMatches, NARROW } from "../lib/viewport";
 import { AgentMark } from "../ui/AgentMark";
@@ -47,6 +47,9 @@ import { reducedMotion } from "../ui/motion";
 import { NARROW_QUERY, returnFocus, useMedia } from "../ui/overlay";
 import { PanelHeader } from "../ui/PanelHeader";
 import { TONE_BG, TONE_TEXT } from "./UsageBars";
+import { USAGE_SEGMENT_TRACK_CLASS, usageSegmentOptionClass } from "./SidebarLazyAtoms";
+import { Meter } from "./UsageMeter";
+export { Meter };
 import { UsageUnconnectedLoader } from "./UsageUnconnectedLoader";
 import { usePublicUIPlacements } from "../lib/ui-placements-client";
 import {
@@ -60,82 +63,7 @@ import {
 } from "./usage-popover-placements";
 import "./usage-popover.css";
 
-const percent = (p: number) => Math.min(100, Math.max(0, p));
-const roundPct = (p: number) => Math.round(p * 1e6) / 1e6;
 const shown = (p: number) => `${Math.round(p)}%`;
-
-/** Quota meter bar for the popover.
- *  - In "remaining" scale: fills left-to-right to `remaining%`, draws optional `[0, R]` hatched reserve zone on the
- *    left with line/flag at `R`, and places the pace tick at `expectedRemaining` (`100 - expectedUsed`).
- *  - In "used" scale: fills left-to-right to `used%` (`100 - remaining`), draws optional `[protect_percent, 100]`
- *    hatched cap zone on the right with line/flag at `protect_percent` (`100 - R`), and places the pace tick at
- *    `expectedUsed` (`100 - expectedRemaining`). Color tone always reflects remaining headroom. */
-export function Meter({
-  remaining,
-  expectedRemaining,
-  reserve,
-  scale = "remaining",
-  label,
-  tall,
-  barClass,
-  reserveTop = true,
-}: {
-  remaining: number;
-  expectedRemaining?: number;
-  reserve?: number;
-  scale?: UsagePercentScale;
-  label: string;
-  tall?: boolean;
-  barClass?: string;
-  reserveTop?: boolean;
-}) {
-  const hasReserve = typeof reserve === "number" && Number.isFinite(reserve) && reserve >= 0 && reserve <= 100;
-  const r = percent(remaining);
-  const R = hasReserve ? percent(reserve) : 0;
-  const isUsed = scale === "used";
-  const value = isUsed ? roundPct(100 - r) : r;
-  const protectPos = isUsed ? roundPct(100 - R) : R;
-  const flagAlign = protectPos <= 18 ? "left-0" : protectPos >= 82 ? "right-0" : "-translate-x-1/2";
-  const flagStyle = protectPos <= 18 || protectPos >= 82 ? undefined : { left: `${protectPos}%` };
-  const protectAria = isUsed ? tr("usage.protect_label_used", { percent: Math.round(protectPos) }) : tr("usage.protect_label", { percent: Math.round(R) });
-  const protectFlag = isUsed ? tr("usage.protect_flag_used", { percent: Math.round(protectPos) }) : tr("usage.protect_flag", { percent: Math.round(R) });
-  const paceTickPos = expectedRemaining !== undefined
-    ? (isUsed ? roundPct(100 - percent(expectedRemaining)) : percent(expectedRemaining))
-    : undefined;
-  return (
-    <div
-      role="progressbar"
-      aria-label={hasReserve ? `${label}, ${protectAria}` : label}
-      aria-valuemin={0}
-      aria-valuemax={100}
-      aria-valuenow={Math.round(value)}
-      className={cx("relative w-full rounded-full bg-inset", tall ? "h-1.5" : "h-1", hasReserve && reserveTop && "mt-3.5")}
-    >
-      <div className={cx("h-full rounded-full transition-[width] duration-300", barClass ?? TONE_BG[remainingTone(r, R)])} style={{ width: `${value}%` }} />
-      {hasReserve && (
-        <>
-          <span
-            aria-hidden
-            data-protect-zone
-            className={cx("pointer-events-none absolute inset-y-0", isUsed ? "right-0" : "left-0")}
-            style={{
-              width: `${R}%`,
-              ...(isUsed
-                ? { borderTopRightRadius: "9999px", borderBottomRightRadius: "9999px" }
-                : { borderTopLeftRadius: "9999px", borderBottomLeftRadius: "9999px" }),
-              backgroundImage: "repeating-linear-gradient(135deg, transparent 0 2px, color-mix(in srgb, var(--orange) 45%, transparent) 2px 3px)",
-            }}
-          />
-          <span aria-hidden data-protect-line className="pointer-events-none absolute -top-1 -bottom-1 w-0.5 -translate-x-1/2 rounded-full bg-orange" style={{ left: `${protectPos}%` }} />
-          <span aria-hidden data-protect-flag className={cx("pointer-events-none absolute -top-4 whitespace-nowrap rounded-sm bg-surface px-0.5 text-submeta font-bold leading-none text-orange", flagAlign)} style={flagStyle}>
-            {protectFlag}
-          </span>
-        </>
-      )}
-      {paceTickPos !== undefined && <span aria-hidden data-pace-tick className="pointer-events-none absolute -top-px -bottom-px w-px -translate-x-1/2 rounded-full bg-ink-3 ring-1 ring-surface" style={{ left: `${paceTickPos}%` }} />}
-    </div>
-  );
-}
 
 /** Adaptive multi-column popover geometry constants. */
 export const POPOVER_COL_WIDTH = 340;
@@ -422,16 +350,21 @@ export function compactResetText(resetsAt: string | undefined, now: number): str
   return remainingText(at - now, true);
 }
 
+function hasHiddenQuota(a: UsageAccount): boolean {
+  return Boolean(a.stale && a.hide_stale_windows) && !a.windows.length;
+}
+
 function problemText(a: UsageAccount): string {
+  const hidden = hasHiddenQuota(a);
   switch (a.problem) {
     case "rejected":
-      return tr("usage.problem_rejected");
+      return hidden ? tr("usage.problem_rejected_no_quota") : tr("usage.problem_rejected");
     case "unreachable":
-      return tr("usage.problem_unreachable");
+      return hidden ? tr("usage.problem_unreachable_no_quota") : tr("usage.problem_unreachable");
     case "failed":
-      return tr("usage.problem_failed");
+      return hidden ? tr("usage.problem_failed_no_quota") : tr("usage.problem_failed");
     case "error":
-      return tr("usage.problem_error");
+      return hidden ? tr("usage.problem_error_no_quota") : tr("usage.problem_error");
     default:
       return "";
   }
@@ -530,7 +463,7 @@ function readViewport(): { width: number; height: number } {
   };
 }
 
-type RefreshStatus = "loading" | "success" | "error";
+type RefreshStatus = "loading" | "success" | "partial" | "error";
 
 // The accounts with details: their IDs, or with `samples` also what was read of them (new numbers may come with a new
 // plan, or be another seat's under the same ID).
@@ -553,7 +486,7 @@ function hasAGYQuotaTarget(accounts: readonly UsageAccount[], unconnected: reado
 function useUsageDialogDetails(
   given: UsageAccount[],
   open: boolean,
-  options: { refreshWindows: boolean; checkAGY: boolean },
+  options: { refreshWindows: boolean; checkAGY: boolean; fixed?: number; now: number },
 ) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   // `ids`: the accounts the rows were read for. Once they change, an ID may now be another seat's (two seats that
@@ -599,72 +532,44 @@ function useUsageDialogDetails(
     const isAbort = (err: unknown) => err instanceof DOMException && err.name === "AbortError";
 
     let request!: Promise<void>;
+    const current = () => pending.current?.request === request && credentialOwner() === mine;
+    const finish = (readings: UsageAccount[], failed = false) => {
+      if (!current()) return;
+      const live = liveAccounts(readings, options.fixed);
+      const missing = options.checkAGY && !live.some((a) => canonicalUsageProvider(a.provider) === "antigravity" && a.windows.length);
+      const stale = live.some((a) => a.stale && (a.windows.length > 0 || isBalanceAccount(a)) && !isHistoricalCodexReading(a));
+      setRefresh({ owner: mine, status: failed || missing || stale ? "partial" : "success" });
+    };
     const run = async () => {
-      if (!runWindows) {
-        if (runAGY) {
-          await checkAGYQuota();
-          if (pending.current?.request !== request) return;
-          agyCooldownUntil.current = { owner: mine, until: Date.now() + AGY_QUOTA_COOLDOWN_MS };
-        }
-        await readUsageWindows(mine);
-        if (pending.current?.request !== request) return;
-        setRefresh({ owner: mine, status: "success" });
-        return;
-      }
-
-      const windowsPromise = refreshUsageWindows((r) => {
-        if (pending.current?.request !== request) return;
-        asking.current?.abort(); // an older details answer must not land over these
-        const accounts = r.accounts ?? [];
-        fresh.current = `${mine}\n${detailsKey(accounts, true)}`;
-        setReply({ owner: mine, ids: detailsKey(accounts), rows: r.details ?? null });
+      let collected: UsageAccount[] = [];
+      // Publish the collector immediately, even if a native quota check is still pending.
+      const windows = runWindows && refreshUsageWindows((r) => {
+        if (!current()) return;
+        asking.current?.abort();
+        collected = r.accounts ?? [];
+        fresh.current = `${mine}\n${detailsKey(collected, true)}`;
+        setReply({ owner: mine, ids: detailsKey(collected), rows: r.details ?? null });
       });
-
-      if (!runAGY) {
-        await windowsPromise;
-        if (pending.current?.request !== request) return;
-        setRefresh({ owner: mine, status: "success" });
-        return;
+      const [general, native] = await Promise.allSettled([windows, runAGY && checkAGYQuota()]);
+      if (!current()) return;
+      if (general.status === "rejected" && isAbort(general.reason)) throw general.reason;
+      if (native.status === "rejected" && isAbort(native.reason)) throw native.reason;
+      if (!runAGY && runWindows) {
+        if (general.status === "rejected") throw general.reason;
+        return finish(collected);
       }
-
-      const [windowsOutcome, agyOutcome] = await Promise.allSettled([
-        windowsPromise,
-        checkAGYQuota(),
-      ]);
-      if (pending.current?.request !== request) return;
-
-      if (
-        (windowsOutcome.status === "rejected" && isAbort(windowsOutcome.reason))
-        || (agyOutcome.status === "rejected" && isAbort(agyOutcome.reason))
-      ) {
-        setRefresh(undefined);
-        return;
-      }
-
-      if (agyOutcome.status === "fulfilled") {
+      if (native.status === "rejected" && (!runWindows || general.status === "rejected")) throw native.reason;
+      if (runAGY && native.status === "fulfilled") {
         agyCooldownUntil.current = { owner: mine, until: Date.now() + AGY_QUOTA_COOLDOWN_MS };
-        try {
-          await readUsageWindows(mine);
-          if (pending.current?.request !== request) return;
-        } catch (err) {
-          if (pending.current?.request !== request) return;
-          if (isAbort(err)) {
-            setRefresh(undefined);
-            return;
-          }
-          // Non-AGY windows already refreshed; degrade gracefully if the post-AGY readback fails.
-          if (windowsOutcome.status !== "fulfilled") throw err;
-        }
-        setRefresh({ owner: mine, status: "success" });
-        return;
       }
-
-      // AGY check failed; keep the global refresh successful if general windows refreshed.
-      if (windowsOutcome.status === "fulfilled") {
-        setRefresh({ owner: mine, status: "success" });
-        return;
+      // A successful launcher can publish even when another launcher failed. Read snapshots once, never probe again.
+      try {
+        const result = await readUsageWindows(mine);
+        finish(result.accounts ?? [], general.status === "rejected" || native.status === "rejected");
+      } catch (err) {
+        if (isAbort(err) || !runWindows || general.status === "rejected") throw err;
+        finish(collected, true);
       }
-      throw windowsOutcome.reason;
     };
 
     request = run()
@@ -682,13 +587,23 @@ function useUsageDialogDetails(
   };
 
   const rows = reply?.owner === owner && reply.ids === key ? reply.rows : undefined;
-  // An account with details is drawn whole from the details answer, so its email and plan never sit on numbers of
-  // another read; until the answer for the current reading comes, the last one stands.
+  // Antigravity details can identify a matching sample, but must never revive a stale quota.
   const accounts = useMemo(() => {
-    if (!rows) return given;
+    if (!rows) return displayUsageAccounts(given, options.now);
     const byId = new Map(rows.map((r) => [r.id, r]));
-    return given.map((a) => (a.has_account_details && byId.get(a.id)) || a);
-  }, [given, rows]);
+    const resolved = given.map((a) => {
+      const row = a.has_account_details && byId.get(a.id);
+      if (!row) return a;
+      if (a.hide_stale_windows) {
+        if (a.sampled_at !== row.sampled_at) return a;
+        if (a.stale || (a.stale_at && Date.parse(a.stale_at) <= options.now)) {
+          return { ...a, name: row.name, account_label: row.account_label, plan: row.plan };
+        }
+      }
+      return row;
+    });
+    return displayUsageAccounts(resolved, options.now);
+  }, [given, rows, options.now]);
   return {
     accounts,
     detailsUnavailable: Boolean(key) && rows === null,
@@ -697,10 +612,14 @@ function useUsageDialogDetails(
   };
 }
 
-function refreshText(status: RefreshStatus | undefined): string {
+function refreshText(status: RefreshStatus | undefined, accounts: UsageAccount[]): string {
   if (status === "loading") return tr("usage.refresh_loading");
   if (status === "success") return tr("usage.refresh_success");
-  if (status === "error") return tr("usage.refresh_error");
+  if (status === "partial") return tr("usage.refresh_partial");
+  if (status === "error") {
+    const hiddenOnly = accounts.some(hasHiddenQuota) && !accounts.some((a) => a.windows.length || a.balance);
+    return hiddenOnly ? tr("usage.refresh_error_no_quota") : tr("usage.refresh_error");
+  }
   return "";
 }
 
@@ -754,6 +673,8 @@ export function UsagePopover({
   const { accounts, detailsUnavailable, refreshStatus, refreshNow } = useUsageDialogDetails(given, open, {
     refreshWindows: given.length > 0 && refreshable,
     checkAGY: hasAGY,
+    fixed,
+    now: fixed ?? tick,
   });
   useUsageAlertAt(); // the bars' tones follow the alert level (lib/sidebar-usage.ts)
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -1015,8 +936,8 @@ export function UsagePopover({
                         {sortSubtitle}
                       </p>
                     )}
-                    <p role="status" aria-live="polite" data-usage-refresh-status={refreshStatus} className={cx("text-submeta empty:hidden", refreshStatus === "error" ? "text-orange" : "text-ink-3")}>
-                      {refreshText(refreshStatus)}
+                    <p role="status" aria-live="polite" data-usage-refresh-status={refreshStatus} className={cx("text-submeta empty:hidden", refreshStatus === "error" || refreshStatus === "partial" ? "text-orange" : "text-ink-3")}>
+                      {refreshText(refreshStatus, accounts)}
                     </p>
                     {detailsUnavailable && (
                       <p data-usage-details-unavailable className="text-submeta text-ink-3">
@@ -1081,8 +1002,8 @@ export function UsagePopover({
                     )}
                   </div>
                 </div>
-                <p role="status" aria-live="polite" data-usage-refresh-status={refreshStatus} className={cx("text-submeta empty:hidden", refreshStatus === "error" ? "text-orange" : "text-ink-3")}>
-                  {refreshText(refreshStatus)}
+                <p role="status" aria-live="polite" data-usage-refresh-status={refreshStatus} className={cx("text-submeta empty:hidden", refreshStatus === "error" || refreshStatus === "partial" ? "text-orange" : "text-ink-3")}>
+                  {refreshText(refreshStatus, accounts)}
                 </p>
               </header>
             ) : null}
@@ -1158,7 +1079,7 @@ function UsageScaleToggle({ scale, onPick, placementId }: { scale: UsagePercentS
       aria-label={tr("usage.scale_label")}
       data-usage-scale-toggle
       data-ui-placement={placementId}
-      className="inline-flex shrink-0 items-center rounded-control border border-line bg-inset p-0.5 text-submeta"
+      className={USAGE_SEGMENT_TRACK_CLASS}
     >
       {(["remaining", "used"] as const).map((mode) => {
         const active = scale === mode;
@@ -1169,10 +1090,7 @@ function UsageScaleToggle({ scale, onPick, placementId }: { scale: UsagePercentS
             data-usage-scale={mode}
             aria-pressed={active}
             onClick={() => onPick(mode)}
-            className={cx(
-              "whitespace-nowrap rounded-chip px-2 py-0.5 transition-colors",
-              active ? "bg-surface font-medium text-ink shadow-hairline" : "text-ink-3 hover:text-ink",
-            )}
+            className={usageSegmentOptionClass(active)}
           >
             {mode === "remaining" ? tr("usage.scale_remaining") : tr("usage.scale_used")}
           </button>
@@ -1189,7 +1107,7 @@ function UsageViewToggle({ viewMode, onPick, placementId }: { viewMode: UsageVie
       aria-label={tr("usage.view_label")}
       data-usage-view-toggle
       data-ui-placement={placementId}
-      className="inline-flex shrink-0 items-center rounded-control border border-line bg-inset p-0.5 text-submeta"
+      className={USAGE_SEGMENT_TRACK_CLASS}
     >
       {(["cards", "table"] as const).map((mode) => {
         const active = viewMode === mode;
@@ -1200,10 +1118,7 @@ function UsageViewToggle({ viewMode, onPick, placementId }: { viewMode: UsageVie
             data-usage-view={mode}
             aria-pressed={active}
             onClick={() => onPick(mode)}
-            className={cx(
-              "whitespace-nowrap rounded-chip px-2 py-0.5 transition-colors",
-              active ? "bg-surface font-medium text-ink shadow-hairline" : "text-ink-3 hover:text-ink",
-            )}
+            className={usageSegmentOptionClass(active)}
           >
             {mode === "cards" ? tr("usage.view_cards") : tr("usage.view_table")}
           </button>
@@ -1366,6 +1281,8 @@ export function UsagePanel({
   const { accounts, detailsUnavailable, refreshStatus, refreshNow } = useUsageDialogDetails(given, true, {
     refreshWindows: given.length > 0 && refreshable,
     checkAGY: hasAGY,
+    fixed,
+    now: fixed ?? tick,
   });
   useUsageAlertAt();
   const narrow = useMedia(NARROW_QUERY);
@@ -1486,8 +1403,8 @@ export function UsagePanel({
         <div className="flex flex-col gap-2.5">
           {(refreshStatus || detailsUnavailable) && (
             <div className="flex flex-col gap-0.5">
-              <p role="status" aria-live="polite" data-usage-refresh-status={refreshStatus} className={cx("text-submeta empty:hidden", refreshStatus === "error" ? "text-orange" : "text-ink-3")}>
-                {refreshText(refreshStatus)}
+              <p role="status" aria-live="polite" data-usage-refresh-status={refreshStatus} className={cx("text-submeta empty:hidden", refreshStatus === "error" || refreshStatus === "partial" ? "text-orange" : "text-ink-3")}>
+                {refreshText(refreshStatus, accounts)}
               </p>
               {detailsUnavailable && (
                 <p data-usage-details-unavailable className="text-submeta text-ink-3">

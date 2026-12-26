@@ -83,21 +83,25 @@ func (c *conversation) handOverBound(name, task, delegation string, gen int, at 
 		// stop would cut the room's work on the meeting short.
 		kind, rest = splitMark(task)
 	}
+	c.handOverBoundAs(name, kind, task, rest, delegation, gen, at, reply)
+}
+
+// controlKinds are what each of the bound conversation's control tools (controlTools, #33179) does, as the mark a
+// delegation would start with.
+var controlKinds = map[string]string{"get_status": "status", "stop_target": "stop", "answer_card": "answer"}
+
+// handOverBoundAs is protocol 2's handover of kind (a mark's: status, stop, answer; "" none), task as the model
+// handed it over and rest what follows its mark (mu held). The control tools come here with their kind and no mark.
+func (c *conversation) handOverBoundAs(name, kind, task, rest, delegation string, gen int, at time.Time, reply string) {
 	switch kind {
 	case "status":
 		c.logf("%s: a status (not gated)", name)
 		go c.answerStatus(name, delegation, gen)
 		return
 	case "stop":
-		c.logf("%s: a stop", name)
-		c.whenSpoken(name, at, func(spoken bool) {
-			if !spoken {
-				c.tell(&voiceRun{Delegation: delegation, Gen: gen}, plainWords(prompts.RenderVoiceRefused(prompts.VoiceRefused{
-					Lang: string(c.language()), Code: "unprompted", Task: clipRunes(task, taskMost), To: c.target.to()})), true, false)
-				return
-			}
-			c.stopTarget(name, delegation, gen)
-		})
+		// The user can set it going again, so it does not wait for their words (#33179); an answer or a task does.
+		c.logf("%s: a stop (not gated)", name)
+		go c.stopTarget(name, delegation, gen)
 		return
 	}
 	if card := c.askingCardLocked(); card != "" { // a question asked by voice: anything else is its answer (asks.go)
@@ -112,6 +116,7 @@ func (c *conversation) handOverBound(name, task, delegation string, gen int, at 
 	c.logf("%s: %s for %s (%s)", name, what, c.target.logName(), taskSize(task))
 	continuousMeeting := c.meeting != nil && c.meeting.continuous
 	acted := time.Now()
+	voiced := c.pace.voice // the app's audio last had a voice in it, as the model acted (the soft gate)
 	if continuousMeeting {
 		c.noteMeetingDelegationLocked(acted)
 	}
@@ -121,7 +126,10 @@ func (c *conversation) handOverBound(name, task, delegation string, gen int, at 
 			task = c.lastUserLine()
 		}
 		recent := c.recent(recentLines)
-		anyway := c.sendsAnyway
+		anyway, sure := c.sendsAnyway, c.sure()
+		// The soft gate (#33179): the app's audio had a voice in it after the agent words and before the model acted,
+		// but neither their caption nor their own voice (clear of the model's speech) counted in time.
+		soft := !spoken && sure && c.softGate() && !c.gate.echoes && voiced.After(at)
 		if continuousMeeting {
 			if spoken && task != "" {
 				c.armMeetingHoldingLocked(acted, time.Now())
@@ -132,16 +140,19 @@ func (c *conversation) handOverBound(name, task, delegation string, gen int, at 
 		c.mu.Unlock()
 		r := c.newBoundRun(task, delegation, gen)
 		c.logf("run %s: for %s, in session %d", r.ID, name, sessionNo(gen))
-		switch {
-		case !spoken && task != "" && anyway && r.task == strings.TrimSpace(task):
+		switch unprompted := (sendFail{state: runRefused, code: "unprompted", prompt: "unprompted"}); {
+		case !spoken && task != "" && (anyway || soft) && r.task == strings.TrimSpace(task):
 			// Kept as it would have gone: the user may send it anyway (the app's Send Anyway, #5904), their own
 			// confirmation past the gate. An app from before it has no such button: nothing kept, nothing said of it.
 			// Only a task the run shows whole (taskMost): the app quotes the run's task beside the button, and the
 			// user must see all of what they confirm; a longer one is only said again.
+			// Kept too for the user's words that come late (the soft gate, #33179): their caption after the agent words,
+			// within lateWordsMost, sends it as their resend would (tracker.lateWords).
 			r.message = c.message(task, recent)
-			c.runs.notSent(r, sendFail{state: runRefused, code: "unprompted", prompt: "unprompted", resendable: true})
+			unprompted.resendable, unprompted.kept, unprompted.lateAfter = anyway, sure, at
+			fallthrough
 		case !spoken:
-			c.runs.notSent(r, sendFail{state: runRefused, code: "unprompted", prompt: "unprompted"})
+			c.runs.notSent(r, unprompted)
 		case task == "":
 			c.runs.notSent(r, sendFail{state: runRefused, code: "empty", prompt: "empty"})
 		default:
@@ -156,6 +167,12 @@ func (c *conversation) handOverBound(name, task, delegation string, gen int, at 
 		return
 	}
 	c.whenSaid(name, at, reply, proceed)
+}
+
+// softGate: an unprompted handover of this call is kept for the user's late words (mu held, #33179): a full device's
+// ordinary call; never another extension's or a meeting call, which keep the strict gate.
+func (c *conversation) softGate() bool {
+	return c.meeting == nil && (c.role == "" || c.role == roleFull)
 }
 
 // newBoundRun is a run of task to the bound conversation; its words go back on delegation, of upstream session gen.
@@ -199,13 +216,9 @@ func (c *conversation) waitingCards(ctx context.Context, kinds ...string) []prot
 	if err != nil {
 		return nil
 	}
-	var out []proto.Interaction
-	for _, ix := range ixs {
-		if ix.MachineID == c.target.MachineID && ix.SessionID == c.target.SessionID && slices.Contains(kinds, ix.Kind) {
-			out = append(out, ix)
-		}
-	}
-	return out
+	return slices.DeleteFunc(ixs, func(ix proto.Interaction) bool {
+		return ix.MachineID != c.target.MachineID || ix.SessionID != c.target.SessionID || !slices.Contains(kinds, ix.Kind)
+	})
 }
 
 // cardsWaiting says whether a card of one of kinds waits in the bound conversation (false when the hub cannot say).
@@ -220,6 +233,10 @@ type sendFail struct {
 	state, code, reason, prompt string
 	draft, clearable            string
 	plan, resendable            bool
+	// kept: an unprompted run kept for the user's late words (the soft gate, #33179) whether or not the app may send it
+	// again (resendable); lateAfter is the agent time its gate went by: only the user's words after it send it.
+	kept      bool
+	lateAfter time.Time
 }
 
 // boundFailure is what a failed send to the bound conversation was (docs/assistant/voice.md "Rejection mapping").
@@ -259,7 +276,7 @@ func (t *tracker) notSent(r *voiceRun, f sendFail) {
 		c.tell(r, plainWords(prompts.RenderVoiceRefused(prompts.VoiceRefused{Lang: string(c.language()), Code: f.prompt, Task: r.task,
 			Reason: f.reason, Plan: f.plan, To: c.target.to(), Resend: f.resendable})), true, false)
 	}
-	if !f.resendable {
+	if !f.resendable && !f.kept {
 		notify()
 		return
 	}
@@ -272,6 +289,29 @@ func (t *tracker) notSent(r *voiceRun, f sendFail) {
 			}
 		}
 		t.refused[r.ID] = r
+		if f.kept {
+			// Not said yet: the user's late caption sends it instead (lateWords); without one by lateWordsMost the
+			// refusal is said as ever.
+			t.lateMu.Lock()
+			t.late = lateRun{id: r.ID, after: f.lateAfter, until: clock().Add(lateWordsMost)}
+			t.lateMu.Unlock()
+			time.AfterFunc(lateWordsMost, func() {
+				t.lateMu.Lock()
+				still := t.late.id == r.ID
+				if still {
+					t.late = lateRun{}
+				}
+				t.lateMu.Unlock()
+				if !still {
+					return
+				}
+				select {
+				case t.ops <- notify:
+				case <-c.ctx.Done():
+				}
+			})
+			return
+		}
 		// A tap can arrive as soon as the refusal is visible. Publish it on the same
 		// queue that owns the run so resend cannot overtake registration or delivery.
 		notify()
@@ -301,16 +341,11 @@ func (t *tracker) sendBound(r *voiceRun, opts sendOpts, approval bool) {
 			if waiting := c.waitingCards(ctx, approvalCards...); len(waiting) > 0 {
 				c.logf("run %s: only an approval word while a card waits: not sent", r.ID)
 				r.State = "" // a resend's run was refused already: the app is told it is now on_screen
+				f := sendFail{state: runRefused, code: "on_screen", prompt: "on_screen"}
 				if slices.ContainsFunc(waiting, requiresScreenConfirm) {
-					t.notSent(r, sendFail{
-						state:  runRefused,
-						code:   "on_screen",
-						reason: i18n.T(c.language(), "voice-session.outbound_approval_on_screen"),
-						prompt: "failed",
-					})
-					return
+					f.prompt, f.reason = "failed", i18n.T(c.language(), "voice-session.outbound_approval_on_screen")
 				}
-				t.notSent(r, sendFail{state: runRefused, code: "on_screen", prompt: "on_screen"})
+				t.notSent(r, f)
 				return
 			}
 		}
@@ -404,6 +439,9 @@ func (t *tracker) sendTo(ctx context.Context, r *voiceRun, opts sendOpts) error 
 // sendLogged sends r's message to its conversation, and logs how that went: the hub's status and code, how long it took.
 func (t *tracker) sendLogged(ctx context.Context, r *voiceRun, opts sendOpts) error {
 	began := time.Now()
+	if opts.OriginDevice == "" {
+		opts.OriginDevice = t.c.originDevice()
+	}
 	err := t.c.pl.hub.send(ctx, r.MachineID, r.SessionID, r.message, r.ID, opts)
 	t.c.logf("run %s: sent to %s/%s: %s in %v%s", r.ID, r.MachineID, r.SessionID, hubOutcome(err), logDur(time.Since(began)), optsLog(opts))
 	return err
@@ -421,6 +459,31 @@ func optsLog(o sendOpts) string {
 	return s
 }
 
+// lateRun is the unprompted run kept for the user's late words (the soft gate, #33179): the user's words after its agent
+// time, by until, send it (lateWords).
+type lateRun struct {
+	id           string
+	after, until time.Time
+}
+
+// lateWords: a caption of the user's came at at (mu of the conversation held): the run the gate refused for want of
+// it, kept because the app's audio had their voice in it before the model acted (softGate), is sent as their resend
+// would send it (resend: past the gate, with the approval-word check), instead of the model asking them to say it
+// again (#33179). Only a caption: a line typed or words said after the refusal are a new request, maybe "no".
+func (t *tracker) lateWords(at time.Time) {
+	t.lateMu.Lock()
+	l := t.late
+	if l.id == "" || !at.After(l.after) || at.After(l.until) {
+		t.lateMu.Unlock()
+		return
+	}
+	t.late = lateRun{}
+	t.lateMu.Unlock()
+	t.c.logf("run %s: the user's words came %v after the agent words, late for the gate: sent as their resend (soft gate)",
+		l.id, logDur(at.Sub(l.after)))
+	go t.resendRun(l.id, "", true)
+}
+
 // resend sends again a run the hub refused, as the app asks (its "Resend" / "Clear and send"), or one the user-speech
 // gate refused (unprompted: its "Send Anyway", #5904): the same id, a new run (restart). It is the user's own act, so
 // not held to the gate: for an unprompted run, the user's confirmation that they asked for it. Such a run still has
@@ -428,7 +491,11 @@ func optsLog(o sendOpts) string {
 // clearDraft not "": clear the box first, what the refusal said can be cleared (its clearable, which the node checks
 // against the box: an IDE's selection marker in the draft is not part of it). A run this connection does not know (not
 // refused, or before a reconnect) is let be.
-func (t *tracker) resend(id, clearDraft string) {
+func (t *tracker) resend(id, clearDraft string) { t.resendRun(id, clearDraft, false) }
+
+// resendRun is resend; late: the user's late caption sends a run whose refusal was never said (lateWords), so its
+// answer still goes on its delegation.
+func (t *tracker) resendRun(id, clearDraft string, late bool) {
 	select {
 	case t.ops <- func() {
 		r := t.refused[id]
@@ -444,7 +511,9 @@ func (t *tracker) resend(id, clearDraft string) {
 		delete(t.refused, id)
 		// What the user-speech gate held back stopped before the approval-word check: its resend has it.
 		approval := r.Code == "unprompted"
-		r.Delegation = "" // it had its one commentary (the refusal): what comes is said
+		if !late {
+			r.Delegation = "" // it had its one commentary (the refusal): what comes is said
+		}
 		if clearDraft != "" && r.Clearable != "" {
 			clearDraft = r.Clearable // what the hub said can be cleared, to the letter (the app may hand back the draft)
 		}

@@ -24,9 +24,13 @@ vi.hoisted(() => {
 });
 
 import { initI18n } from "../../i18n";
+import { feedCacheScope, scopedKey } from "../../lib/feed-cache";
 import { loadPages } from "../../lib/lazy-page";
+import { resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
 import { defaultReplyMode } from "../../lib/reply-translation-mode";
 import { writeSettingsScrollMode } from "../../lib/settings/scroll-mode";
+import { keepStartPage } from "../../lib/start-page";
+import { getState, reset as resetStore } from "../../lib/store";
 import { getTranslatePrefs } from "../../lib/translate";
 import { SettingsV2Shell } from "./SettingsV2Shell";
 
@@ -150,7 +154,7 @@ async function searchAndPick(query: string, title: string) {
 }
 
 describe("Settings v2 GeneralPage", () => {
-  it("consolidates General into 4 titled cards with 1:1 right-rail TOC, zero footers, and zero cross-domain clutter", async () => {
+  it("consolidates General into 5 titled cards with 1:1 right-rail TOC, zero footers, and zero cross-domain clutter", async () => {
     history.replaceState(null, "", "/settings?tab=general");
     await act(async () => {
       root.render(
@@ -161,14 +165,14 @@ describe("Settings v2 GeneralPage", () => {
     });
     await flush();
 
-    // Exactly 4 top-level titled cards, zero untitled cards, zero outer footers.
+    // Exactly 5 top-level titled cards, zero untitled cards, zero outer footers.
     const groups = [...host.querySelectorAll<HTMLElement>("[data-group]")];
-    expect(groups).toHaveLength(4);
+    expect(groups).toHaveLength(5);
     const titles = groups.map((g) => g.querySelector("[data-group-title]")?.textContent?.trim());
-    expect(titles).toEqual(["Language", "Translation", "Start & Main Chat", "About Persona"]);
+    expect(titles).toEqual(["Language", "Translation", "Start & Main Chat", "Templates", "About Persona"]);
     expect(host.querySelectorAll("[data-group-footer]")).toHaveLength(0);
 
-    // SSOT right-rail TOC matches the 4 cards 1:1.
+    // SSOT right-rail TOC matches the 5 cards 1:1.
     const rail = host.querySelector('[data-settings-toc="rail"]');
     expect(rail).not.toBeNull();
     const tocItems = [...rail!.querySelectorAll("button")].map((b) => b.textContent?.trim());
@@ -205,7 +209,7 @@ describe("Settings v2 GeneralPage", () => {
     expect(language.querySelector("[aria-expanded]")).toBeNull();
     expect(language.querySelector("select")!.closest("[inert]")).toBeNull();
 
-    for (const anchor of ["settings-translation", "start-page", "about-persona"]) {
+    for (const anchor of ["settings-translation", "start-page", "templates", "about-persona"]) {
       const group = host.querySelector<HTMLElement>(`[data-settings-group="${anchor}"]`)!;
       const toggle = group.querySelector<HTMLButtonElement>('[data-group-title] button[aria-expanded]');
       expect(toggle, anchor).not.toBeNull();
@@ -331,6 +335,55 @@ describe("Settings v2 GeneralPage", () => {
     expect(modified.getAttribute("aria-pressed")).toBe("true");
   });
 
+  it("switches translation off for the assistant, holds the rows that need it, and brings them back", async () => {
+    const purpose = { id: "translate", revision: 4, can_disable: true, disabled: false, effective: { provider: "openai", model: "gpt-4o-mini" } };
+    const writes: unknown[] = [];
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).includes("/model-config/purposes/translate")) return Promise.resolve(json({}));
+      if (init?.method === "PATCH") {
+        const body = JSON.parse(String(init.body)) as { disabled: boolean };
+        writes.push(body);
+        purpose.revision += 1;
+        purpose.disabled = body.disabled;
+      }
+      return Promise.resolve(json({ purpose: { ...purpose }, providers: [{ id: "openai", name: "OpenAI" }] }));
+    }));
+    history.replaceState(null, "", "/settings?tab=general");
+    await act(async () => root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>));
+    await flush();
+    await revealGroup("settings-translation");
+    const row = (anchor: string) => host.querySelector<HTMLElement>(`[data-settings-row="${anchor}"]`);
+    const toggle = (anchor: string) => row(anchor)!.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    expect(toggle("translate-allow").getAttribute("aria-checked")).toBe("true");
+    await act(async () => toggle("translate-auto").click());
+    expect(row("translate-target")).not.toBeNull();
+
+    await act(async () => toggle("translate-allow").click());
+    await flush();
+    expect(writes).toEqual([{ revision: 4, disabled: true }]);
+    expect(toggle("translate-allow").getAttribute("aria-checked")).toBe("false");
+    expect(toggle("translate-auto").disabled).toBe(true);
+    expect(row("translate-auto")!.textContent).toContain("Turn on Allow translation above to use this.");
+    expect(row("translate-target")).toBeNull();
+    expect(getTranslatePrefs().enabled).toBe(true); // this browser's own choice is kept
+
+    await act(async () => toggle("translate-allow").click());
+    await flush();
+    expect(writes[1]).toEqual({ revision: 5, disabled: false });
+    expect(toggle("translate-auto").getAttribute("aria-checked")).toBe("true");
+    expect(row("translate-target")).not.toBeNull();
+    await act(async () => toggle("translate-auto").click()); // the preference outlives the page in this module
+  });
+
+  it("has no assistant-wide translation switch on a hub that cannot switch it off", async () => {
+    history.replaceState(null, "", "/settings?tab=general");
+    await act(async () => root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>));
+    await flush();
+    await revealGroup("settings-translation");
+    expect(host.querySelector('[data-settings-row="translate-auto"]')).not.toBeNull();
+    expect(host.querySelector('[data-settings-row="translate-allow"]')).toBeNull();
+  });
+
   it("keeps Translation in one card when Auto-translate turns on and persists real controls", async () => {
     history.replaceState(null, "", "/settings?tab=general");
     await act(async () => {
@@ -356,8 +409,8 @@ describe("Settings v2 GeneralPage", () => {
     expect(autoSwitch.getAttribute("aria-checked")).toBe("true");
     expect(host.querySelector('[data-settings-row="translate-target"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-row="translate-mail"]')).not.toBeNull();
-    // Still strictly 4 cards (zero fragmented sub-cards).
-    expect(host.querySelectorAll("[data-group]")).toHaveLength(4);
+    // Still strictly 5 cards (zero fragmented sub-cards).
+    expect(host.querySelectorAll("[data-group]")).toHaveLength(5);
 
     // Change target language and reply display mode.
     const targetSelect = host.querySelector<HTMLSelectElement>(
@@ -417,12 +470,77 @@ describe("Settings v2 GeneralPage", () => {
     });
     await flush();
 
-    // Still 4 titled cards — Desktop options lives cleanly inside About Persona.
-    expect(host.querySelectorAll("[data-group]")).toHaveLength(4);
+    // Still 5 titled cards — Desktop options lives cleanly inside About Persona.
+    expect(host.querySelectorAll("[data-group]")).toHaveLength(5);
     await revealGroup("about-persona");
     const desktopBtn = host.querySelector<HTMLButtonElement>('[data-settings-row="desktop-options"]')!;
     expect(desktopBtn).not.toBeNull();
     await act(async () => desktopBtn.click());
     expect(openLocalSettings).toHaveBeenCalledOnce();
+  });
+
+  it("opens a shared template link in preview mode without writing any setting automatically", async () => {
+    const encoded = btoa(JSON.stringify({
+      persona_template: 1,
+      id: "phone-console",
+      name: "Phone Console",
+      browser: { phone_nav: "tabs" },
+    })).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+    history.replaceState(null, "", `/settings?tab=general&template=${encoded}`);
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+
+    // Preview dialog opens with link notice, parameter is stripped, and phone_nav is untouched until Apply.
+    expect(location.search).toBe("?tab=general");
+    expect(localStorage.getItem("persona.phone-nav")).toBeNull();
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.textContent).toContain("Phone Console");
+    expect(dialog!.textContent).toContain("This template came from a link");
+    expect(dialog!.querySelector("[data-template-items]")?.textContent).toContain("Phone navigation");
+  });
+
+  it("resolves legacy saved 'health' start page to standalone p:health/home in Settings v2 Start & Main Chat", async () => {
+    setRosterDefault("assistant");
+    Object.assign(getState(), { conn: "online", features: ["extensions", "extension_ui_slots"] });
+    const healthPlace = { extension: "health", extension_name: "Health", id: "home", title: "Health", placement: "nav_page", icon: "heart" };
+    const prevFetch = vi.mocked(fetch).getMockImplementation();
+    vi.mocked(fetch).mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/extensions/-/ui") || url.includes("/plugins/-/ui")) return Promise.resolve(json({ ui: [healthPlace] }));
+      return prevFetch ? prevFetch(input, init) : Promise.resolve(json({}));
+    });
+    const cacheKey = scopedKey(feedCacheScope(), "ext-places:assistant")!;
+    localStorage.setItem(cacheKey, JSON.stringify([healthPlace]));
+    keepStartPage("health");
+    try {
+      history.replaceState(null, "", "/settings?tab=general");
+      await act(async () => {
+        root.render(
+          <Suspense fallback={null}>
+            <SettingsV2Shell onToggleSidebar={() => {}} />
+          </Suspense>,
+        );
+      });
+      await flush();
+      await revealGroup("start-page");
+
+      const row = host.querySelector<HTMLElement>('[data-settings-row="open-on"]')!;
+      const select = row.querySelector<HTMLSelectElement>("select")!;
+      expect(select.value).toBe("p:health/home");
+      expect([...select.options].some((o) => o.disabled)).toBe(false);
+      expect(row.textContent).not.toContain("isn't available");
+    } finally {
+      keepStartPage("");
+      resetStore();
+      resetManagerChoice();
+    }
   });
 });

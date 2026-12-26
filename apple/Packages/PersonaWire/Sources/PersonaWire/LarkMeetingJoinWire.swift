@@ -138,11 +138,12 @@ public nonisolated enum LarkMeetingJoinState: Codable, Hashable, Sendable {
 /// (it is wrong or has expired). bot_busy: the bot is in another meeting; it can be in one at a time. meeting_full,
 /// meeting_locked, not_allowed (this meeting does not let the bot in), security_blocked (a security policy forbids
 /// it). password_required, password_wrong, password_attempts (too many wrong passwords). agents_not_allowed: the host
-/// has not turned on AI Summary and Allow agents to join meetings. no_permission: the bot's app lacks the meeting
-/// permission (offer Enable meeting permissions). meeting_unavailable: the meeting cannot be joined in its state
-/// (ended or cancelled). rate_limited: Feishu asked to slow down. not_started_timeout: the meeting did not start
-/// before the hub stopped waiting. join_failed: anything else (the network, Feishu unavailable, a request Feishu
-/// calls invalid). action and retryable on the answer say what to offer, so a client never maps reasons itself.
+/// has not turned on AI Summary and Allow agents to join meetings. ai_summary_off: AI Summary is off in this meeting;
+/// the host can turn it on during the meeting. no_permission: the bot's app lacks the meeting permission (offer
+/// Enable meeting permissions). meeting_unavailable: the meeting cannot be joined in its state (ended or cancelled).
+/// rate_limited: Feishu asked to slow down. not_started_timeout: the meeting did not start before the hub stopped
+/// waiting. join_failed: anything else (the network, Feishu unavailable, a request Feishu calls invalid). action and
+/// retryable on the answer say what to offer, so a client never maps reasons itself.
 /// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
 public nonisolated enum LarkMeetingJoinReason: Codable, Hashable, Sendable {
     case notStarted
@@ -156,6 +157,7 @@ public nonisolated enum LarkMeetingJoinReason: Codable, Hashable, Sendable {
     case passwordWrong
     case passwordAttempts
     case agentsNotAllowed
+    case aiSummaryOff
     case noPermission
     case meetingUnavailable
     case rateLimited
@@ -164,7 +166,7 @@ public nonisolated enum LarkMeetingJoinReason: Codable, Hashable, Sendable {
     /// A value this app does not know, kept as it came.
     case unknown(String)
 
-    public static let all: [LarkMeetingJoinReason] = [.notStarted, .meetingNotFound, .botBusy, .meetingFull, .meetingLocked, .notAllowed, .securityBlocked, .passwordRequired, .passwordWrong, .passwordAttempts, .agentsNotAllowed, .noPermission, .meetingUnavailable, .rateLimited, .notStartedTimeout, .joinFailed]
+    public static let all: [LarkMeetingJoinReason] = [.notStarted, .meetingNotFound, .botBusy, .meetingFull, .meetingLocked, .notAllowed, .securityBlocked, .passwordRequired, .passwordWrong, .passwordAttempts, .agentsNotAllowed, .aiSummaryOff, .noPermission, .meetingUnavailable, .rateLimited, .notStartedTimeout, .joinFailed]
 
     public init(rawValue: String) {
         switch rawValue {
@@ -179,6 +181,7 @@ public nonisolated enum LarkMeetingJoinReason: Codable, Hashable, Sendable {
         case "password_wrong": self = .passwordWrong
         case "password_attempts": self = .passwordAttempts
         case "agents_not_allowed": self = .agentsNotAllowed
+        case "ai_summary_off": self = .aiSummaryOff
         case "no_permission": self = .noPermission
         case "meeting_unavailable": self = .meetingUnavailable
         case "rate_limited": self = .rateLimited
@@ -201,6 +204,7 @@ public nonisolated enum LarkMeetingJoinReason: Codable, Hashable, Sendable {
         case .passwordWrong: "password_wrong"
         case .passwordAttempts: "password_attempts"
         case .agentsNotAllowed: "agents_not_allowed"
+        case .aiSummaryOff: "ai_summary_off"
         case .noPermission: "no_permission"
         case .meetingUnavailable: "meeting_unavailable"
         case .rateLimited: "rate_limited"
@@ -397,10 +401,30 @@ public nonisolated struct LarkUpcomingMeetings: Codable, Hashable, Sendable {
     }
 }
 
-/// POST /api/v1/meetings/lark/calendar-grant: the Feishu page that lets the bot's app read the owner's calendar in
-/// one tap. A client sends it only when the owner taps Allow while GET /api/v1/meetings/lark/upcoming says
-/// needs_grant without grant_pending (while one is open its page is grant_link there), opens the page, and reads
-/// upcoming again until calendar is no longer needs_grant.
+/// POST /api/v1/meetings/lark/calendar-grant request body (optional; empty body is valid). redirect_uri is the web
+/// client's /lark-oauth return URL when the primary bot's tokens come from an extension and browser OAuth is used;
+/// when omitted, the hub derives public_url + /lark-oauth.
+public nonisolated struct LarkCalendarGrantRequest: Codable, Hashable, Sendable {
+    public var redirectUri: String?
+
+    public init(redirectUri: String? = nil) {
+        self.redirectUri = redirectUri
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case redirectUri = "redirect_uri"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.redirectUri = try? c.decodeIfPresent(String.self, forKey: .redirectUri)
+    }
+}
+
+/// POST /api/v1/meetings/lark/calendar-grant: the Feishu page that lets the bot's app read the owner's calendar
+/// (one-tap device flow, or browser OAuth when tokens come from an extension). A client sends it only when the owner
+/// taps Allow while GET /api/v1/meetings/lark/upcoming says needs_grant without grant_pending (while one is open its
+/// page is grant_link there), opens the page, and reads upcoming again until calendar is no longer needs_grant.
 public nonisolated struct LarkCalendarGrant: Codable, Hashable, Sendable {
     public var link: String
 
@@ -462,16 +486,18 @@ public nonisolated enum LarkMeetingJoinAction: Codable, Hashable, Sendable {
     }
 }
 
-/// The code of a refusal of the four routes (LarkMeetingJoinError). invalid_meeting_no (400): meeting_no is not a
-/// meeting number or link, the password is too long, or the body is not JSON; forbidden (403): not one of the owner's
-/// own signed-in devices; lark_meeting_join_off (409): the bot cannot join meetings on this hub now; join_not_found
-/// (404, GET …/join/{id} only): the hub does not follow that join; lark_calendar_failed (502, upcoming only):
-/// Feishu's calendar could not be read; lark_calendar_grant_unavailable (503, calendar-grant only): the authorization
-/// is not offered here. A client hides the Feishu meeting option on forbidden and lark_meeting_join_off. An unknown
-/// code reads as a failure of the request.
+/// The code of a refusal of the four routes (LarkMeetingJoinError). invalid_meeting_no (400, join): meeting_no is not
+/// a meeting number or link, the password is too long, or the body is not JSON; invalid_request (400,
+/// calendar-grant): the request body is not JSON or redirect_uri is not a valid /lark-oauth URL; forbidden (403): not
+/// one of the owner's own signed-in devices; lark_meeting_join_off (409): the bot cannot join meetings on this hub
+/// now; join_not_found (404, GET …/join/{id} only): the hub does not follow that join; lark_calendar_failed (502,
+/// upcoming only): Feishu's calendar could not be read; lark_calendar_grant_unavailable (503, calendar-grant only):
+/// the authorization is not offered here. A client hides the Feishu meeting option on forbidden and
+/// lark_meeting_join_off. An unknown code reads as a failure of the request.
 /// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
 public nonisolated enum LarkMeetingJoinErrorCode: Codable, Hashable, Sendable {
     case invalidMeetingNo
+    case invalidRequest
     case forbidden
     case larkMeetingJoinOff
     case joinNotFound
@@ -480,11 +506,12 @@ public nonisolated enum LarkMeetingJoinErrorCode: Codable, Hashable, Sendable {
     /// A value this app does not know, kept as it came.
     case unknown(String)
 
-    public static let all: [LarkMeetingJoinErrorCode] = [.invalidMeetingNo, .forbidden, .larkMeetingJoinOff, .joinNotFound, .larkCalendarFailed, .larkCalendarGrantUnavailable]
+    public static let all: [LarkMeetingJoinErrorCode] = [.invalidMeetingNo, .invalidRequest, .forbidden, .larkMeetingJoinOff, .joinNotFound, .larkCalendarFailed, .larkCalendarGrantUnavailable]
 
     public init(rawValue: String) {
         switch rawValue {
         case "invalid_meeting_no": self = .invalidMeetingNo
+        case "invalid_request": self = .invalidRequest
         case "forbidden": self = .forbidden
         case "lark_meeting_join_off": self = .larkMeetingJoinOff
         case "join_not_found": self = .joinNotFound
@@ -497,6 +524,7 @@ public nonisolated enum LarkMeetingJoinErrorCode: Codable, Hashable, Sendable {
     public var rawValue: String {
         switch self {
         case .invalidMeetingNo: "invalid_meeting_no"
+        case .invalidRequest: "invalid_request"
         case .forbidden: "forbidden"
         case .larkMeetingJoinOff: "lark_meeting_join_off"
         case .joinNotFound: "join_not_found"
@@ -522,20 +550,44 @@ public nonisolated enum LarkMeetingJoinErrorCode: Codable, Hashable, Sendable {
 public nonisolated struct LarkMeetingJoinError: Codable, Hashable, Sendable {
     public var error: String
     public var code: LarkMeetingJoinErrorCode
+    /// True only on a 503 lark_calendar_grant_unavailable refusal when the bot could not register the OAuth redirect
+    /// automatically: the owner must add redirect_uri to the app's allowed redirect URLs in console_url before
+    /// opening authorize_url. Absent on every other refusal.
+    public var manual: Bool?
+    /// The OAuth callback URL the owner must register in the Feishu console when manual is true. Absent otherwise.
+    public var redirectUri: String?
+    /// The Feishu developer-console page where redirect_uri is added when manual is true. Absent when the hub knows
+    /// no console URL.
+    public var consoleUrl: String?
+    /// The browser OAuth URL the owner opens after registering redirect_uri when manual is true; it carries a
+    /// one-time OAuth state, and the hub never logs it. Absent otherwise.
+    public var authorizeUrl: String?
 
-    public init(error: String = "", code: LarkMeetingJoinErrorCode = .unknown("")) {
+    public init(error: String = "", code: LarkMeetingJoinErrorCode = .unknown(""), manual: Bool? = nil, redirectUri: String? = nil, consoleUrl: String? = nil, authorizeUrl: String? = nil) {
         self.error = error
         self.code = code
+        self.manual = manual
+        self.redirectUri = redirectUri
+        self.consoleUrl = consoleUrl
+        self.authorizeUrl = authorizeUrl
     }
 
     enum CodingKeys: String, CodingKey {
         case error
         case code
+        case manual
+        case redirectUri = "redirect_uri"
+        case consoleUrl = "console_url"
+        case authorizeUrl = "authorize_url"
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.error = (try? c.decodeIfPresent(String.self, forKey: .error)) ?? ""
         self.code = (try? c.decodeIfPresent(LarkMeetingJoinErrorCode.self, forKey: .code)) ?? .unknown("")
+        self.manual = try? c.decodeIfPresent(Bool.self, forKey: .manual)
+        self.redirectUri = try? c.decodeIfPresent(String.self, forKey: .redirectUri)
+        self.consoleUrl = try? c.decodeIfPresent(String.self, forKey: .consoleUrl)
+        self.authorizeUrl = try? c.decodeIfPresent(String.self, forKey: .authorizeUrl)
     }
 }

@@ -39,22 +39,13 @@ import {
 } from '../core/VoiceManagerRouting';
 import type { VoiceSettingsTarget } from '../core/VoiceManagerRouting';
 import { voicePlaybackActive } from '../core/VoiceBarLogic';
+import { PLAYOUT_FEATURE, PLAYOUT_REPORT_MS, VoicePlayoutTracker, parseVoiceReplyId } from '../core/VoicePlayoutReport';
 import { VoiceAudioBridge } from '../platform/device/VoiceAudioBridge';
 import {
   LocalVoiceBargeIn,
   VOICE_PCM_CUT_MAX_MS,
   buildVoiceAudioCapabilitiesFrame
 } from '../core/VoiceBargeIn';
-import type { HarmonySpeechSetupOffer } from '../core/SpeechSetup';
-import {
-  buildSpeechSetupPostBody,
-  parseSpeechSetup,
-  SPEECH_SETUP_PATH,
-  SPEECH_SETUP_TIMEOUT_MS,
-  speechSetupAcceptLanguageHeader,
-  speechSetupNeedOffer,
-  speechSetupPostPath
-} from '../core/SpeechSetup';
 import { tr } from '../design/Strings';
 import { documentScanBridge } from '../platform/NativeVisionTools';
 import {
@@ -69,6 +60,7 @@ import type { NativePhoneWritePlan } from '../platform/NativePhoneWrites';
 import { prepareContactWrite, prepareCalendarWrite, searchNativePlaces, hasNativeRecurrence } from '../platform/NativePhoneWrites';
 import type { HealthSnapshotBacking } from '../platform/NativeHealthSync';
 import { nativeHealthSync } from '../platform/NativeHealthSync';
+import { HarmonyDeviceRelay } from '../platform/device/HarmonyDeviceRelay';
 import type { PhoneToolSpec } from '../core/PhoneToolsCatalog';
 import {
   buildDeviceDiagnostics,
@@ -325,7 +317,6 @@ export class DeviceFeatures {
   @Trace voiceAskingId: string = '';
   @Trace voiceNotice: string = '';
   @Trace voiceNoticeCode: string = '';
-  @Trace voiceCallsOffer: HarmonySpeechSetupOffer | undefined = undefined;
   @Trace voiceBoundMachine: string = '';
   @Trace voiceBoundSession: string = '';
   @Trace voiceBoundKind: string = '';
@@ -405,6 +396,9 @@ export class DeviceFeatures {
   private voiceStableTimer: number = -1;
   private voiceInputRate: number = 16000;
   private voiceOutputRate: number = 24000;
+  private voicePlayout: VoicePlayoutTracker = new VoicePlayoutTracker();
+  private voicePlayoutFeature: boolean = false;
+  private voicePlayoutTimer: number = -1;
   private voiceResumePending: boolean = false;
   private voiceTools: Map<string, string> = new Map();
   private voiceStarting: boolean = false;
@@ -421,6 +415,9 @@ export class DeviceFeatures {
   private registeredDeviceId: string = '';
   private healthStoreBacking: HealthSnapshotBacking | undefined;
   private healthStoreOverride: HealthSnapshotBacking | undefined;
+  private deviceRelay: HarmonyDeviceRelay | undefined;
+  private readonly relayCredentialByScope: Map<string, string> = new Map<string, string>();
+  private readonly relayCredentialLoading: Set<string> = new Set<string>();
   private lockedOverride: boolean | undefined;
   private readonly launchedAtIso: string = new Date().toISOString();
 
@@ -433,6 +430,19 @@ export class DeviceFeatures {
     this.lockedOverride = locked;
   }
 
+  private ensureDeviceRelay(): HarmonyDeviceRelay {
+    if (!this.deviceRelay) {
+      this.deviceRelay = new HarmonyDeviceRelay({
+        context: (): common.UIAbilityContext | undefined => this.abilityContext,
+        backing: (): HealthSnapshotBacking | undefined => this.healthStoreBacking,
+        scope: (): string => this.scopeKey || 'default',
+        deviceLocked: (): Promise<boolean> => this.resolveDeviceLocked(),
+        online: (): boolean => this.model?.connected === true
+      });
+    }
+    return this.deviceRelay;
+  }
+
   boundTo(model: ClientModel): boolean { return this.model === model; }
   setVoiceCallSessionHooks(hooks: VoiceCallSessionHooks | undefined): void { this.voiceSessionHooks = hooks; }
 
@@ -441,8 +451,11 @@ export class DeviceFeatures {
       this.voiceBoundMachine === machine && this.voiceBoundSession === session;
   }
   private unregisterPhone(): void {
+    this.deviceRelay?.unregisterHealthChannel();
     this.registeredTransport?.send(JSON.stringify(Wire.payload(['type', 'device_id', 'tools'], ['register_phone', this.registeredDeviceId, []])));
     this.registeredTransport = undefined; this.registeredDeviceId = ''; this.registrationKey = '';
+    this.relayCredentialByScope.delete(this.scopeKey);
+    this.deviceRelay?.detach('scope_changed');
   }
 
   private readonly catalog: DeviceToolDefinition[] = buildPhoneToolsCatalog().map(
@@ -452,6 +465,11 @@ export class DeviceFeatures {
   bind(model: ClientModel, context: common.UIAbilityContext, confirm: ConfirmAction): void {
     const previousModel = this.model;
     const previousScope = this.scopeKey;
+    const nextScope = model.scope();
+    if (previousScope && (previousModel !== model || previousScope !== nextScope)) {
+      // Capture the old backing before this.bind swaps in the new account's LocalStore view.
+      this.deviceRelay?.prepareAccountSwitch(previousScope);
+    }
     if (previousModel && previousModel !== model) {
       previousModel.setDeviceEvents(undefined); this.unregisterPhone(); this.cancelAll('scope_changed');
     }
@@ -459,12 +477,13 @@ export class DeviceFeatures {
     this.healthStoreBacking = this.healthStoreOverride ?? (!model.isDetached() && !model.profile?.debugMock &&
       typeof model.healthSnapshotBacking === 'function' ? model.healthSnapshotBacking() : undefined);
     model.setDeviceEvents((payload: string): void => this.receive(payload, model));
-    const nextScope = model.scope();
     this.scopeKey = nextScope; this.targetKey = model.target();
     if (previousModel && previousModel !== model) {
       this.stopVoice('voice_ready', true).catch(() => undefined);
       this.resetVoiceExtensionState('voice_unavailable');
     } else if (previousScope && previousScope !== nextScope) {
+      this.deviceRelay?.unregisterHealthChannel();
+      this.deviceRelay?.detach('scope_changed');
       this.cancelAll('scope_changed');
       this.stopVoice('voice_ready', true).catch(() => undefined);
       this.resetVoiceExtensionState('voice_unavailable');
@@ -482,6 +501,9 @@ export class DeviceFeatures {
     if (!model) return;
     const nextScope = model.scope(), nextTarget = model.target();
     if (nextScope !== this.scopeKey) {
+      this.deviceRelay?.prepareAccountSwitch(this.scopeKey);
+      this.deviceRelay?.unregisterHealthChannel();
+      this.deviceRelay?.detach('scope_changed');
       this.cancelAll('scope_changed');
       this.stopVoice('voice_ready', true).catch(() => undefined);
       this.resetVoiceExtensionState('voice_unavailable');
@@ -503,7 +525,17 @@ export class DeviceFeatures {
   receive(text: string, source: ClientModel | undefined = this.model): void {
     let data: Record<string, Object>;
     try { data = Wire.parse(text); } catch (_) { return; }
-    if (Wire.text(data, 'type') !== 'tool_call') return;
+    const frameType = Wire.text(data, 'type');
+    if (frameType === 'device_relay_call' || frameType === 'device_relay_cancel') {
+      const relayModel = this.model;
+      if (!relayModel || source !== relayModel || !relayModel.connected || relayModel.demo ||
+        relayModel.profile?.debugMock) return;
+      if (relayModel.scope() !== this.scopeKey) return;
+      // The relay has its own channel/installation checks and never enters tool_call routing.
+      this.deviceRelay?.receive(data);
+      return;
+    }
+    if (frameType !== 'tool_call') return;
     const callId = Wire.text(data, 'call_id'), name = Wire.text(data, 'name');
     if (!callId || !name) return;
     const model = this.model;
@@ -623,6 +655,47 @@ export class DeviceFeatures {
     }
   }
 
+  private stopVoicePlayoutTimer(): void {
+    if (this.voicePlayoutTimer !== -1) clearInterval(this.voicePlayoutTimer);
+    this.voicePlayoutTimer = -1;
+  }
+
+  private resetVoicePlayoutConnection(): void {
+    this.stopVoicePlayoutTimer();
+    this.voicePlayout.reset();
+    this.voicePlayoutFeature = false;
+  }
+
+  private canReportVoicePlayout(): boolean {
+    return this.voiceReady && this.voicePlayout.active && this.voicePlayoutFeature && !this.voiceDemoMode;
+  }
+
+  private reportVoicePlayout(pending: number, force: boolean = false): void {
+    if (!this.canReportVoicePlayout()) return;
+    const frame = this.voicePlayout.report(pending, force);
+    if (frame) this.voiceTransport?.send(JSON.stringify(frame));
+  }
+
+  private watchVoicePlayout(): void {
+    if (this.voicePlayoutTimer !== -1 || this.voiceHeld || !this.voicePlayout.hasAudio || !this.canReportVoicePlayout()) return;
+    const timer = setInterval((): void => {
+      if (this.voicePlayoutTimer !== timer) return;
+      const pending = this.voiceAudio.pendingPlaybackSeconds();
+      this.reportVoicePlayout(pending);
+      // A gap between chunks can drain the queue before reply.end. The next PCM restarts the clock.
+      if (pending <= 0) this.stopVoicePlayoutTimer();
+    }, PLAYOUT_REPORT_MS);
+    this.voicePlayoutTimer = timer;
+  }
+
+  private cutVoicePlayout(): void {
+    // voice.md §3.2: report before interrupt/clear. A focus pause freezes the position; gate.go
+    // still records heard audio for a cut reply without extending its play end.
+    this.reportVoicePlayout(this.voiceAudio.pendingPlaybackSeconds(), true);
+    this.stopVoicePlayoutTimer();
+    this.voicePlayout.reset();
+  }
+
   private acceptVoicePcm(): void {
     if (this.voicePcmCutTimer !== -1) {
       clearTimeout(this.voicePcmCutTimer);
@@ -656,6 +729,7 @@ export class DeviceFeatures {
       this.voiceOutputLevel = 0;
       return;
     }
+    this.cutVoicePlayout();
     if (this.voiceReady) this.voiceTransport?.send(JSON.stringify(Wire.payload(['type'], ['interrupt'])));
     this.cutVoicePlaybackLocal();
   }
@@ -689,8 +763,7 @@ export class DeviceFeatures {
       requiresProtocol2: requiresProtocol2,
       extensionId: this.voiceExtensionId,
       protocol: this.voiceProtocol,
-      voiceStatus: this.voiceStatus,
-      callsOfferPresent: !!this.voiceCallsOffer
+      voiceStatus: this.voiceStatus
     });
     return this.foregrounded && evalResult.canStart;
   }
@@ -782,7 +855,9 @@ export class DeviceFeatures {
       return (row.kind === 'session' || row.kind === 'conversation') && !!(row.session || row.id);
     }
     if (this.canStartVoice()) return true;
-    return this.foregrounded && !!owner.connected && !!this.voiceCallsOffer && !!this.voiceTarget(2);
+    // No voice extension is installed/enabled (or it needs extension-owned setup): the composer
+    // must not surface a call entry or a Core-driven vendor setup offer (#41174).
+    return false;
   }
 
   async startVoiceInChat(model?: ClientModel): Promise<void> {
@@ -799,34 +874,6 @@ export class DeviceFeatures {
     }
     if (!this.canStartVoice()) return;
     await this.startVoice();
-  }
-
-  async submitCallsSpeechSetup(key: string = ''): Promise<void> {
-    const model = this.model;
-    if (!model || !model.connected || model.demo) {
-      throw new HttpFailure(0, 'failed', false);
-    }
-    const headers = speechSetupAcceptLanguageHeader(model.language || 'default', i18n.getSystemLocale());
-    const result = await model.repo().call(
-      speechSetupPostPath('calls'),
-      'POST',
-      buildSpeechSetupPostBody(key),
-      '',
-      () => this.model === model && model.connected && !model.demo,
-      false,
-      undefined,
-      false,
-      undefined,
-      headers,
-      SPEECH_SETUP_TIMEOUT_MS
-    );
-    const parsed = parseSpeechSetup(result);
-    if (parsed) {
-      this.voiceCallsOffer = speechSetupNeedOffer(parsed.calls);
-    } else {
-      this.voiceCallsOffer = undefined;
-    }
-    await this.refreshVoice();
   }
 
   private settleOutboundOutcome(outcome: 'ready' | 'fallback'): void {
@@ -1354,10 +1401,15 @@ export class DeviceFeatures {
     const expected = this.voiceExpectedTarget;
     if (!expected || !this.voiceIdentity) return;
     const stream = this.voiceTransport;
+    const generation = this.voiceCallGeneration, identity = this.voiceIdentity;
+    const connectionGeneration = ++this.voiceConnectionGeneration;
+    this.resetVoicePlayoutConnection();
+    this.voiceReady = false;
     this.voiceTransport = undefined;
     stream?.close();
     await this.voiceAudio.stop(true);
-    await this.openVoiceConnection(this.voiceCallGeneration, this.voiceIdentity, expected, this.voiceResumeAvailable);
+    if (connectionGeneration !== this.voiceConnectionGeneration) return;
+    await this.openVoiceConnection(generation, identity, expected, this.voiceResumeAvailable);
   }
 
   private voiceTarget(protocol: number = this.voiceActive ? this.voiceCallProtocol : this.voiceProtocol): Record<string, Object> | undefined {
@@ -1390,6 +1442,7 @@ export class DeviceFeatures {
     const connectionGeneration = ++this.voiceConnectionGeneration;
     let stream: HubTransport | undefined;
     let socketOpen = false;
+    this.resetVoicePlayoutConnection();
     this.voiceReady = false;
     this.voiceStatus = resume ? 'voice_reconnecting' : 'voice_connecting';
     try {
@@ -1406,8 +1459,14 @@ export class DeviceFeatures {
         }
       }, (payload: ArrayBuffer) => {
         if (this.voiceCurrent(generation, connectionGeneration, identity) && this.voiceReady &&
-          this.voicePcmAccepted === this.voicePcmGen) {
+          this.voicePcmAccepted === this.voicePcmGen && payload.byteLength > 0 && payload.byteLength % 2 === 0) {
+          const queuedBefore = this.voiceAudio.queuedPlaybackSeconds();
           this.voiceAudio.enqueue(payload);
+          if (this.voicePlayout.active) {
+            this.voicePlayout.addAudioBytes(payload.byteLength, this.voiceOutputRate, queuedBefore,
+              this.voiceAudio.queuedPlaybackSeconds());
+            this.watchVoicePlayout();
+          }
         }
       });
       if (!this.voiceCurrent(generation, connectionGeneration, identity)) { stream.close(); return; }
@@ -1454,6 +1513,7 @@ export class DeviceFeatures {
   private async handleVoiceDisconnect(generation: number, connectionGeneration: number, identity: string,
     target: Record<string, Object>, stream: HubTransport | undefined, error: Error | undefined): Promise<void> {
     if (!this.voiceCurrent(generation, connectionGeneration, identity) || this.voiceTransport !== stream) return;
+    this.resetVoicePlayoutConnection();
     if (this.voiceReadyTimer !== -1) clearTimeout(this.voiceReadyTimer);
     if (this.voiceStableTimer !== -1) clearTimeout(this.voiceStableTimer);
     this.voiceReadyTimer = -1;
@@ -1516,6 +1576,7 @@ export class DeviceFeatures {
   }
 
   private async stopVoice(status: string, clearConversation: boolean = false): Promise<void> {
+    this.resetVoicePlayoutConnection();
     if (this.voiceReadyTimer !== -1) clearTimeout(this.voiceReadyTimer);
     if (this.voiceStableTimer !== -1) clearTimeout(this.voiceStableTimer);
     if (this.voiceRetryTimer !== -1) clearTimeout(this.voiceRetryTimer);
@@ -1628,6 +1689,8 @@ export class DeviceFeatures {
       }, VOICE_STABLE_MS);
       this.voiceResumePending = false;
       this.voiceFeatures = protocol === 2 ? Wire.strings(frame, 'features') : [];
+      this.resetVoicePlayoutConnection();
+      this.voicePlayoutFeature = this.voiceFeatures.includes(PLAYOUT_FEATURE);
       this.voiceResumeAvailable = (this.voiceActive ? this.voiceCallProtocol : this.voiceProtocol) === 2 && this.voiceFeatures.includes('resume');
       const readyModel = Wire.text(frame, 'model').trim();
       if (readyModel) this.voiceModel = readyModel;
@@ -1646,9 +1709,12 @@ export class DeviceFeatures {
         }
         this.voiceHeld = held;
         if (held) {
+          this.stopVoicePlayoutTimer();
           this.voiceHearing = false;
           this.voiceInputLevel = 0;
           this.voiceOutputLevel = 0;
+        } else {
+          this.watchVoicePlayout();
         }
       });
       this.voiceAudio.start(inputRate, outputRate, (data: ArrayBuffer) => {
@@ -1678,6 +1744,7 @@ export class DeviceFeatures {
       return;
     }
     if (type === 'clear') {
+      this.cutVoicePlayout();
       this.voiceReplyActive = false;
       this.voiceSpeaking = false;
       this.voiceOutputLevel = 0;
@@ -1704,13 +1771,22 @@ export class DeviceFeatures {
     if (type === 'reply') {
       const stateVal = Wire.text(frame, 'state');
       if (stateVal === 'start') {
+        this.stopVoicePlayoutTimer();
+        // Flush only changed progress under the old id. Its remaining PCM stays ahead of the next reply.
+        if (this.voicePlayout.hasAudio) this.reportVoicePlayout(this.voiceAudio.pendingPlaybackSeconds());
         this.voiceAudio.beginTurn();
         this.acceptVoicePcm();
+        const id = parseVoiceReplyId(frame['id']);
+        this.voicePlayout.begin(this.voicePlayoutFeature && !this.voiceDemoMode ? id : undefined);
         this.voiceReplyActive = true;
         this.voiceSpeaking = true;
       } else if (stateVal === 'end') {
         this.voiceReplyActive = false;
         this.voiceSpeaking = false;
+        if (this.voicePlayout.active && this.voiceAudio.pendingPlaybackSeconds() <= 0) {
+          this.reportVoicePlayout(0);
+          this.stopVoicePlayoutTimer();
+        }
       }
       return;
     }
@@ -1851,6 +1927,7 @@ export class DeviceFeatures {
     if (!model) return;
     const scope = model.scope();
     if (!model.connected || model.demo || model.profile?.debugMock || scope !== this.scopeKey) {
+      this.deviceRelay?.connectionLost();
       this.status = 'offline'; this.toolCount = 0; return;
     }
     let transport: HubTransport;
@@ -1875,7 +1952,20 @@ export class DeviceFeatures {
         ['type', 'device_id', 'platform', 'device_name', 'simulator', 'tools'],
         ['register_phone', id, 'harmony', modelName || deviceInfo.brand || 'HarmonyOS phone', simulator, tools])));
       if (!this.owns(owner)) return;
-      if (sent) { this.registeredTransport = transport; this.registeredDeviceId = id; }
+      if (sent) {
+        this.registeredTransport = transport; this.registeredDeviceId = id;
+        const relay = this.ensureDeviceRelay();
+        const managerId = (model.profile.manager || model.rosterDefaultId || '').trim();
+        const credentialId = this.relayCredentialByScope.get(scope) || '';
+        relay.attach({ send: (text: string): boolean => transport.send(text) },
+          { accountKey: scope, managerId: managerId, deviceId: id,
+            credentialId: credentialId || undefined }, modelName || deviceInfo.brand || 'HarmonyOS phone');
+        // Separate named-channel registration; this never mutates register_phone.tools.
+        relay.registerHealthChannel();
+        if (!credentialId) this.refreshRelayCredential(owner, id, modelName || deviceInfo.brand || 'HarmonyOS phone');
+      } else {
+        this.deviceRelay?.connectionLost();
+      }
       this.registrationKey = JSON.stringify([scope, id]);
       this.toolCount = sent ? selected.length : 0;
       this.status = sent ? 'connected' : 'offline';
@@ -1886,8 +1976,39 @@ export class DeviceFeatures {
     await task;
   }
 
-  private async deviceId(): Promise<string> {
-    const context = this.abilityContext;
+  /**
+   * The hub prefers the authenticated credential id in origin.device_id. Discovery is async so
+   * phone-tool registration is never blocked; until it completes the local registration id is
+   * also accepted as the same device.
+   */
+  private refreshRelayCredential(owner: CallOwner, deviceId: string, deviceName: string): void {
+    const scope = owner.scope;
+    if (this.relayCredentialLoading.has(scope)) return;
+    this.relayCredentialLoading.add(scope);
+    void (async (): Promise<void> => {
+      try {
+        const result = await owner.model.repo().call('/api/v1/auth/tokens', 'GET');
+        const credentialId = Wire.text(result, 'current');
+        if (!credentialId || credentialId.length > 128 || !this.owns(owner) ||
+          this.registeredTransport !== owner.transport || this.registeredDeviceId !== deviceId) return;
+        this.relayCredentialByScope.set(scope, credentialId);
+        const model = owner.model;
+        const managerId = (model.profile.manager || model.rosterDefaultId || '').trim();
+        const relay = this.deviceRelay;
+        if (!relay) return;
+        relay.attach({ send: (text: string): boolean => owner.transport.send(text) },
+          { accountKey: scope, managerId: managerId, deviceId: deviceId,
+            credentialId: credentialId }, deviceName);
+        relay.registerHealthChannel();
+      } catch (_) {
+        // The next sync retries. Relay calls with a credential id fail closed until discovered.
+      } finally {
+        this.relayCredentialLoading.delete(scope);
+      }
+    })();
+  }
+
+  private async deviceId(): Promise<string> {    const context = this.abilityContext;
     if (!context) throw new Error('storage_unavailable');
     const store = await preferences.getPreferences(context, 'persona.device-features');
     const existing = store.getSync('device_id', '') as string;
@@ -1909,14 +2030,13 @@ export class DeviceFeatures {
     this.voiceSpeechGate = true;
   }
 
-  private resetVoiceExtensionState(status: string = 'voice_unavailable', preserveCallsOffer: boolean = false): void {
+  private resetVoiceExtensionState(status: string = 'voice_unavailable'): void {
     this.voiceExtensionId = '';
     this.voiceExtensionManager = '';
     this.voiceFeatures = [];
     this.voiceResumeAvailable = false;
     this.voiceNotice = '';
     this.voiceNoticeCode = '';
-    if (!preserveCallsOffer) this.voiceCallsOffer = undefined;
     this.resetVoiceExtensionCache();
     this.voiceStatus = status;
   }
@@ -1980,28 +2100,11 @@ export class DeviceFeatures {
     try {
       const repo = model.repo();
       const listHeaders = voiceDiscoveryHeaders(model.profile?.manager);
-      const langHeaders = speechSetupAcceptLanguageHeader(model.language || 'default', i18n.getSystemLocale());
-      const setupPromise = repo.call(
-        SPEECH_SETUP_PATH,
-        'GET',
-        {},
-        '',
-        () => discovery === this.voiceDiscoveryGeneration && this.model === model && model.connected && !model.demo &&
-          model.scope() === scope,
-        false,
-        undefined,
-        false,
-        undefined,
-        langHeaders
-      ).catch(() => ({} as Record<string, Object>));
       const response = listHeaders
         ? await repo.call('/api/v1/extensions', 'GET', {}, '', undefined, false, undefined, false, undefined, listHeaders)
         : await repo.call('/api/v1/extensions');
-      const setupRaw = await setupPromise;
       if (this.voiceActive || this.voiceStarting || discovery !== this.voiceDiscoveryGeneration || this.model !== model || !model.connected || model.demo ||
         model.scope() !== scope) return;
-      const parsedSetup = parseSpeechSetup(setupRaw);
-      this.voiceCallsOffer = parsedSetup ? speechSetupNeedOffer(parsedSetup.calls) : undefined;
       const rows = Wire.rows(response, 'extensions');
       const voice = rows.find((row: Record<string, Object>) => Wire.text(row, 'kind') === 'voice' && Wire.text(row, 'status') === 'running');
       const waiting = !voice
@@ -2009,7 +2112,7 @@ export class DeviceFeatures {
         : undefined;
       const picked = voice || waiting;
       if (!picked) {
-        this.resetVoiceExtensionState('voice_unavailable', true);
+        this.resetVoiceExtensionState('voice_unavailable');
         return;
       }
       const id = Wire.text(picked, 'id');

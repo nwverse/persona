@@ -7,9 +7,21 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+type (
+	channelTopicID      = assistantwire.ChannelTopicID
+	channelThread       = assistantwire.ChannelThreadBinding
+	channelTopic        = assistantwire.ChannelTopic
+	channelThreadTopics = assistantwire.ChannelTopics
+)
+
+const channelThreadsKeepFor = channelroute.ThreadsKeepFor
+
+func newChannelTopicID() channelTopicID { return channelTopicID(randomHex(16)) }
 
 // threadBindingRef carries the route selected at admission and the version used for delivery. The channel
 // generation fences unbinds. The topic generation fences resets of that topic and survives a manager restart.
@@ -69,7 +81,7 @@ func (s *Service) resolveThreadBindingLocked(ctx context.Context, id string, m c
 // can then reserve the same queue even while the first delivery is waiting for the node.
 func (s *Service) resolveThreadTopicLocked(ref threadBindingRef, p channelPrefs, keys channelroute.Keys, save func(string, channelPrefs) error) (threadBindingRef, error) {
 	c := &s.chans
-	keys = channelroute.MatchingKeys(p.ThreadTopics, keys)
+	keys = channelroute.ResolveRouteKeys(p.ThreadTopics, keys, c.clock().UTC(), ref.idleTTL)
 	var primary, alias channelTopicID
 	if p.ThreadTopics != nil {
 		primary, alias = p.ThreadTopics.Aliases[keys.Primary()], p.ThreadTopics.Aliases[keys.Alias()]

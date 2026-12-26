@@ -55,7 +55,7 @@ func (c *Config) host() string {
 var (
 	ErrNoMachine   = errors.New("the machine is not one of the hub's")
 	ErrOffline     = errors.New("the machine is offline")
-	ErrNodeTooOld  = errors.New("the machine's jarvisd is too old")
+	ErrNodeTooOld  = errors.New("the machine's personad is too old")
 	ErrNoGh        = errors.New("gh is not installed")
 	ErrNotSignedIn = errors.New("gh is not signed in")
 	// ErrHubTooOld: the hub cannot hand an extension a computer's gh login (no connector.credentials.gh_token).
@@ -165,18 +165,16 @@ func (c *Connector) noteRateFor(gen uint64, h http.Header) {
 		return // an answer from the previous account cannot set the new account's rate state
 	}
 	switch h.Get("X-RateLimit-Resource") {
+	case "", "core":
+		c.rateLow, c.rateReset = low, until
 	case "search":
 		c.searchLow, c.searchReset = low, until
-	default:
-		c.rateLow, c.rateReset = low, until
 	}
 }
 
 // ratesLow says whether to save core requests (only notifications are polled).
 func (c *Connector) ratesLow() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.rateLow && time.Now().Before(c.rateReset)
+	return !c.limitedUntil(time.Now()).IsZero()
 }
 
 // searchQuotaLow says whether the separate Search API quota is nearly gone.
@@ -237,14 +235,26 @@ func (c *Connector) notePauseFor(gen uint64, h http.Header, err error) {
 	}
 }
 
-// limitedUntil returns the active connector-wide pause, or zero.
+// limitedUntil is when the core quota's low state or the connector-wide pause stops holding requests back, zero
+// when neither is active.
 func (c *Connector) limitedUntil(now time.Time) time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.pausedUntil.After(now) {
-		return c.pausedUntil
+	var until time.Time
+	if c.rateLow && now.Before(c.rateReset) {
+		until = c.rateReset
 	}
-	return time.Time{}
+	if c.pausedUntil.After(now) && c.pausedUntil.After(until) {
+		until = c.pausedUntil
+	}
+	return until
+}
+
+// pauseLeft is how long the explicit GitHub-requested pause still holds, independent of the core quota's low state.
+func (c *Connector) pauseLeft() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return max(time.Until(c.pausedUntil), 0)
 }
 
 func (c *Connector) clearRateStateLocked() {
@@ -352,7 +362,7 @@ func (c *Connector) AuthEpoch() uint64 { return c.authGeneration() }
 
 type authEpochContextKey struct{}
 
-// WithAuthEpoch binds one external write to the generation its preview was made under.
+// WithAuthEpoch binds a request to the generation that supplied its inputs.
 func WithAuthEpoch(ctx context.Context, epoch uint64) context.Context {
 	return context.WithValue(ctx, authEpochContextKey{}, epoch)
 }
@@ -561,16 +571,35 @@ func (c *Connector) raw(ctx context.Context, path string) (string, error) {
 // request sends one API request with the extra headers hdr and body (JSON), decoding the answer into out (as Get);
 // it returns the status (304 is not an error: out is left as it is).
 func (c *Connector) request(ctx context.Context, method, path string, hdr http.Header, body []byte, out any) (int, http.Header, error) {
+	return c.requestInSession(ctx, method, path, hdr, body, out, nil)
+}
+
+// A sequence of dependent reads can pin its credential at send time. A
+// normal standalone read still refreshes on a 401. During a comparison the
+// refresh can update sign-in for the next call, but cannot replay a request
+// under another credential.
+type readSession struct{ token string }
+
+func (c *Connector) requestInSession(ctx context.Context, method, path string, hdr http.Header, body []byte, out any, session *readSession) (int, http.Header, error) {
 	tok, err := c.currentToken(ctx, false)
 	if err != nil {
 		return 0, nil, err
 	}
 	gen := c.authGeneration()
-	read := method == http.MethodGet || method == http.MethodHead
-	if expected, ok := ctx.Value(authEpochContextKey{}).(uint64); ok && expected != gen {
-		return 0, nil, ErrAccountChanged
-	}
+	read := method == http.MethodGet || method == http.MethodHead ||
+		(method == http.MethodPost && path == "/graphql" && readOnlyGraphQL(body))
 	for attempt := 0; ; attempt++ {
+		if expected, ok := ctx.Value(authEpochContextKey{}).(uint64); ok && expected != gen {
+			return 0, nil, ErrAccountChanged
+		}
+		if session != nil {
+			if session.token == "" {
+				session.token = tok
+			}
+			if !read || tok == "" || tok != session.token {
+				return 0, nil, ErrAccountChanged
+			}
+		}
 		if !read {
 			c.mu.Lock()
 			allowed := CanWrite(c.scopes, c.scopesKnown)

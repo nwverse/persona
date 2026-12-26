@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -199,19 +199,6 @@ func TestCursorHooksRespectTheOptOut(t *testing.T) {
 	n.ensureCursorHooks()
 	if st, _ := cursor.ECursorHooksState(n.cursorHooksFile(), cursor.ECursorHooksWanted(n.bin, n.dir, n.home)); st != "installed" {
 		t.Fatalf("state = %s", st)
-	}
-}
-
-func TestCursorHookCommandNamesANonDefaultHome(t *testing.T) {
-	home := t.TempDir()
-	if got := cursor.ECursorHookCommand("/bin/personad", filepath.Join(home, "elsewhere"), home, "stop"); !strings.Contains(got, nodeclient.HomeFlag) {
-		t.Fatalf("command = %s", got)
-	}
-	if !cursor.EIsCursorPersonaEntry(json.RawMessage(`{"command":"'/x/personad' hook --persona-home '/d' --cursor stop"}`)) {
-		t.Fatal("a home-flag entry is not recognized as Persona's")
-	}
-	if cursor.EIsCursorPersonaEntry(json.RawMessage(`{"command":"echo --cursor hook"}`)) {
-		t.Fatal("someone else's entry taken for Persona's")
 	}
 }
 

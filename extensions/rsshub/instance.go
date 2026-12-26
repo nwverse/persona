@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/nwverse/persona/sdk/go/ext"
 )
 
 // The RSSHub instance and the sources a user subscribes to: a route of the instance (/github/issue/owner/repo) or the
@@ -18,19 +21,31 @@ const (
 	// sandboxHost is the name the hub's egress proxy connects to the hub machine's 127.0.0.1 (a sandbox has a
 	// loopback of its own, and Go's ProxyFromEnvironment never proxies loopback addresses).
 	sandboxHost = "host.persona.internal"
+	sandboxEnv  = "PERSONA_EXTENSION_SANDBOXED"
 	routeMost   = 1024
+)
+
+var (
+	proxyEnvVariables   = []string{"HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "ALL_PROXY", "all_proxy"}
+	noProxyEnvVariables = []string{"NO_PROXY", "no_proxy"}
 )
 
 var errAddress = errors.New("RSSHub 实例要是 https 网址；同一台机器上的实例（127.0.0.1、localhost、[::1]）可以用 http")
 
 // isLoopbackHost reports whether h names this machine's loopback: 127.0.0.1 (any 127/8), localhost or ::1.
 func isLoopbackHost(h string) bool {
-	h = strings.ToLower(strings.TrimSuffix(strings.Trim(strings.TrimSpace(h), "[]"), "."))
+	h = ext.CanonicalHost(h)
 	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
 		return true
 	}
 	ip := net.ParseIP(h)
 	return ip != nil && ip.IsLoopback()
+}
+
+// isSandboxHost reports whether h is the hub's sandbox egress host, ignoring a
+// trailing root dot.
+func isSandboxHost(h string) bool {
+	return ext.CanonicalHost(h) == sandboxHost
 }
 
 // instance is the RSSHub instance the settings name.
@@ -65,21 +80,48 @@ func parseInstance(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-// proxied reports whether the environment points HTTP at a proxy (the hub's egress proxy in a sandbox).
-func proxied(getenv func(string) string) bool {
-	for _, k := range []string{"HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "ALL_PROXY", "all_proxy"} {
-		if getenv(k) != "" {
-			return true
-		}
+// sandboxed reports whether the process runs in the hub's extension sandbox. The hub sets
+// PERSONA_EXTENSION_SANDBOXED=1 in every sandboxed extension. Older hubs did not set it and pointed every proxy
+// variable at the sandbox's own loopback with NO_PROXY set empty (sandbox.ProxyEnv); only that narrow shape stays
+// recognized. A proxy set on the host, corporate or a local 127.0.0.1 one, is never taken for the sandbox.
+func sandboxed(getenv func(string) (string, bool)) bool {
+	if v, ok := getenv(sandboxEnv); ok {
+		return v == "1"
 	}
-	return false
+	proxies := 0
+	for _, k := range proxyEnvVariables {
+		v, _ := getenv(k)
+		if v == "" {
+			continue
+		}
+		u, err := url.Parse(v)
+		if err != nil || !isLoopbackHost(u.Hostname()) {
+			return false
+		}
+		proxies++
+	}
+	if proxies == 0 {
+		return false
+	}
+	explicitEmptyNoProxy := false
+	for _, k := range noProxyEnvVariables {
+		v, ok := getenv(k)
+		if !ok {
+			continue
+		}
+		if v != "" {
+			return false
+		}
+		explicitEmptyNoProxy = true
+	}
+	return explicitEmptyNoProxy
 }
 
-// dialURL is the address to request for u: with a proxy in the environment, an http loopback host becomes
-// host.persona.internal with the same port, which the proxy connects to the hub machine's loopback. https keeps its
-// host, so the certificate still matches.
-func dialURL(u *url.URL, getenv func(string) string) *url.URL {
-	if u == nil || u.Scheme != "http" || !isLoopbackHost(u.Hostname()) || !proxied(getenv) {
+// dialURL is the address to request for u: in the sandbox an http loopback host becomes host.persona.internal with
+// the same port, which the hub's egress proxy connects to the hub machine's loopback. https keeps its host, so the
+// certificate still matches.
+func dialURL(u *url.URL, getenv func(string) (string, bool)) *url.URL {
+	if u == nil || u.Scheme != "http" || !isLoopbackHost(u.Hostname()) || !sandboxed(getenv) {
 		return u
 	}
 	cp := *u
@@ -89,6 +131,17 @@ func dialURL(u *url.URL, getenv func(string) string) *url.URL {
 		cp.Host = sandboxHost
 	}
 	return &cp
+}
+
+// proxyFor returns the transport's proxy function: outside the sandbox an http loopback request is dialled directly,
+// even when the environment carries a proxy without a matching NO_PROXY; other requests keep Go's environment proxy.
+func proxyFor(getenv func(string) (string, bool)) func(*http.Request) (*url.URL, error) {
+	return func(req *http.Request) (*url.URL, error) {
+		if isLoopbackHost(req.URL.Hostname()) && !sandboxed(getenv) {
+			return nil, nil
+		}
+		return http.ProxyFromEnvironment(req)
+	}
 }
 
 // source is what a subscription or a preview reads: a route of the instance or a feed's own address.
@@ -176,7 +229,7 @@ func feedAddressOK(u *url.URL) error {
 		return fmt.Errorf("订阅源只能是 http(s) 网址")
 	}
 	h := u.Hostname()
-	if isLoopbackHost(h) || strings.EqualFold(h, sandboxHost) {
+	if isLoopbackHost(h) || isSandboxHost(h) {
 		return errors.New("本机的订阅源要通过设置里的「RSSHub 服务地址」来读")
 	}
 	if ip := net.ParseIP(h); ip != nil && blockedIP(ip) {

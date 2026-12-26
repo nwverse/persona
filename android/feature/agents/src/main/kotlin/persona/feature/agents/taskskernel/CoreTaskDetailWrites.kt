@@ -27,6 +27,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
+import persona.core.contracts.GroupKeys
 import persona.core.contracts.Machine
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
@@ -52,18 +53,23 @@ import persona.core.contracts.generated.TodoAskAnswer
 import persona.core.contracts.generated.TodoAskAnswerOutcome
 import persona.core.contracts.generated.TodoAskAnswered
 import persona.core.designsystem.BlockedRoundSection
+import persona.core.designsystem.DecisionVisualEvidenceSection
+import persona.core.designsystem.TodoCardLinks
 import persona.core.designsystem.ExecutionPermissionBox
 import persona.core.designsystem.ExecutionPermissionChoice
+import persona.core.designsystem.ExecutionPermissionSurface
 import persona.core.designsystem.FeedbackStyle
 import persona.core.designsystem.formatExecutionRuntimeLine
 import persona.core.designsystem.GroupPosition
 import persona.core.designsystem.InlineTone
+import persona.core.designsystem.ReadingContent
 import persona.core.designsystem.RecordedAnswerDeliveryBanner
 import persona.core.domain.tasks.ASK_DELIVERY_BLOCKED
 import persona.core.domain.tasks.blockedChoice
 import persona.core.domain.tasks.isExecutionPermissionChanged
 import persona.core.domain.tasks.isRecordedDeliveryRefusal
 import persona.core.domain.tasks.recordedDeliveryRefusalReason
+import persona.core.domain.tasks.structuredQuestion
 import persona.core.designsystem.JButton
 import persona.core.designsystem.JButtonKind
 import persona.core.designsystem.JButtonSize
@@ -138,6 +144,7 @@ internal fun CoreTaskAskCardHost(
     onAnsweredFeedback: (TodoAskAnswered, String, String?) -> Unit,
     onDismissDecision: () -> Unit,
     onOpenTerminal: ((SessionKey) -> Unit)?,
+    machines: List<Machine> = emptyList(),
 ) {
     val scope = rememberCoroutineScope()
     val feedback = LocalAppFeedback.current
@@ -261,6 +268,10 @@ internal fun CoreTaskAskCardHost(
         blockedReason = refusal?.reason ?: deliveryRecord?.reason,
         deliveryRecord = deliveryRecord,
         hasLocalRefusal = refusal != null,
+        todoId = address.id.raw,
+        manager = address.manager.raw.takeIf(String::isNotBlank),
+        loadImageBytes = { _, imageId, _ -> controller.api.image(address, imageId) },
+        machines = machines,
     )
 }
 
@@ -362,6 +373,30 @@ internal fun CoreTaskRecordedDeliveryCard(
     }
 }
 
+@Composable
+private fun FindingDropScope(label: String, ids: List<String>) {
+    ReadingContent {
+        Text(label, style = PersonaTheme.type.bodyStrong, color = PersonaTheme.palette.ink)
+        Text(
+            stringResource(R.string.agents_tasks_kernel_findings_to_drop),
+            style = PersonaTheme.type.callout,
+            color = PersonaTheme.palette.ink,
+        )
+        Text(ids.joinToString("\n"), Modifier.fillMaxWidth(), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink)
+    }
+}
+
+/**
+ * The display name for a machine id in this task-detail scope, falling back to the raw id when no loaded machine
+ * matches (including a hub-group suffixed id matching the group's plain machine id).
+ */
+internal fun coreTaskMachineDisplayName(machines: List<Machine>, machineId: String?): String? {
+    val raw = machineId?.trim()?.takeIf(String::isNotEmpty) ?: return null
+    val match = machines.firstOrNull { it.id == raw }
+        ?: machines.firstOrNull { GroupKeys.raw(it.id) == GroupKeys.raw(raw) }
+    return match?.name?.trim()?.takeIf(String::isNotBlank) ?: raw
+}
+
 /**
  * Interactive pending ask card supporting options, quick responses, free-text reply, explicit decline,
  * and decide-later dismissal.
@@ -383,6 +418,10 @@ internal fun CoreTaskAskCard(
     blockedReason: String? = null,
     deliveryRecord: TodoAnswerDeliveryRecord? = null,
     hasLocalRefusal: Boolean = false,
+    todoId: String? = null,
+    manager: String? = null,
+    loadImageBytes: (suspend (todoId: String, imageId: String, manager: String?) -> ByteArray)? = null,
+    machines: List<Machine> = emptyList(),
 ) {
     val askedAt = ask.askedAt.takeIf(String::isNotBlank) ?: return
     val decisionAskId = CoreTaskDetailFormat.decisionAskId(ask)
@@ -390,8 +429,16 @@ internal fun CoreTaskAskCard(
     val blockedChoice = ask.blockedChoice ?: deliveryRecord?.takeIf { it.status == TodoAnswerDeliveryStatus.RecordedRefused }?.chosen
     val isBlockedOrRefused = blockedChoice != null || hasLocalRefusal || deliveryRecord?.status == TodoAnswerDeliveryStatus.RecordedRefused
     val isPendingOrSettled = deliveryRecord != null && deliveryRecord.status != TodoAnswerDeliveryStatus.RecordedRefused
+    val blockedOption = blockedChoice?.takeIf(String::isNotBlank)?.let { chosen ->
+        ask.options.orEmpty().firstOrNull { it.label == chosen }
+    }
+    val showsScope = when {
+        isPendingOrSettled -> false
+        isBlockedOrRefused -> !blockedOption?.dropsFindings.isNullOrEmpty()
+        else -> canWrite
+    }
     val prompt = ask.headline?.takeIf(String::isNotBlank)
-        ?: ask.question?.takeIf(String::isNotBlank)
+        ?: ask.question?.takeIf(String::isNotBlank)?.let { if (showsScope) ask.structuredQuestion else it }
         ?: ask.verdict.takeIf(String::isNotBlank)
         ?: ask.summary?.takeIf(String::isNotBlank)
         ?: stringResource(R.string.agents_tasks_kernel_waiting_on_you)
@@ -415,6 +462,16 @@ internal fun CoreTaskAskCard(
             ask.detail?.takeIf(String::isNotBlank)?.let { detail ->
                 Text(text = detail, style = PersonaTheme.type.callout, color = PersonaTheme.palette.ink2)
             }
+            TodoCardLinks(links = ask.links, legacy = ask.link)
+            if (!todoId.isNullOrBlank()) {
+                DecisionVisualEvidenceSection(
+                    todoId = todoId,
+                    evidence = ask.visualEvidence,
+                    manager = manager,
+                    loadImageBytes = loadImageBytes,
+                    testTagPrefix = "core-detail-ask-visual-evidence",
+                )
+            }
             if (isPendingOrSettled && deliveryRecord != null) {
                 RecordedAnswerDeliveryBanner(
                     status = deliveryRecord.status,
@@ -423,8 +480,9 @@ internal fun CoreTaskAskCard(
                 )
             } else if (isBlockedOrRefused) {
                 val chosenValue = blockedChoice.orEmpty()
-                val matchesOption = chosenValue.isNotBlank() &&
-                    ask.options.orEmpty().any { it.label == chosenValue }
+                blockedOption?.dropsFindings?.takeIf { it.isNotEmpty() }?.let { ids ->
+                    FindingDropScope(chosenValue, ids)
+                }
                 BlockedRoundSection(
                     chosen = chosenValue,
                     dialog = blockedDialog,
@@ -438,7 +496,7 @@ internal fun CoreTaskAskCard(
                             if (onResendRecorded != null) {
                                 onResendRecorded()
                             } else if (isDecisionAsk && decisionAskId != null && chosenValue.isNotBlank()) {
-                                val answer = if (matchesOption || ask.options.isNullOrEmpty()) {
+                                val answer = if (blockedOption != null || ask.options.isNullOrEmpty()) {
                                     TodoAskAnswer(option = chosenValue)
                                 } else {
                                     TodoAskAnswer(text = chosenValue)
@@ -462,16 +520,22 @@ internal fun CoreTaskAskCard(
                 val options = ask.options.orEmpty()
                 val executionChoices = options.mapIndexed { idx, opt ->
                     opt.executionPermission?.let { ep ->
+                        val machineName = coreTaskMachineDisplayName(machines, ep.machine)
                         ExecutionPermissionChoice(
                             effectiveMode = ep.mode,
                             source = ep.source,
                             roleLabel = ep.roleLabel?.takeIf(String::isNotBlank) ?: ep.roleHandle?.takeIf(String::isNotBlank),
-                            runtimeLine = formatExecutionRuntimeLine(ep.machine, ep.host, ep.agent, ep.launcher),
+                            runtimeLine = formatExecutionRuntimeLine(machineName, ep.host, ep.agent, ep.launcher),
                             workspace = ep.workspace?.takeIf(String::isNotBlank),
                             allowedModes = ep.allowedModes,
                             reason = ep.reason,
                             overrideMode = executionOverrides[idx],
                             revision = ep.revision,
+                            requestedMode = ep.mode,
+                            machineName = machineName,
+                            launcher = ep.launcher?.takeIf(String::isNotBlank),
+                            unverifiedCause = ep.unverifiedCause?.raw,
+                            surface = ExecutionPermissionSurface.Decision,
                         )
                     }
                 }
@@ -497,34 +561,46 @@ internal fun CoreTaskAskCard(
                             val isRecommended = !ask.recommend.isNullOrBlank() && opt.label == ask.recommend
                             val primary = if (ask.recommend.isNullOrBlank()) idx == 0 else isRecommended
                             val exec = executionChoices.getOrNull(idx)
-                            JButton(
-                                text = opt.label,
-                                onClick = {
-                                    if (isDecisionAsk && decisionAskId != null) {
-                                        onAnswerAsk(
-                                            decisionAskId,
-                                            TodoAskAnswer(
-                                                option = opt.label,
-                                                executionMode = exec?.selectedMode,
-                                                executionRevision = exec?.revision,
-                                            ),
-                                        )
-                                    } else {
-                                        onAccept(
-                                            CoreTaskAccept(
-                                                askedAt = askedAt,
-                                                option = opt.id?.raw ?: opt.label,
-                                                executionMode = exec?.selectedMode,
-                                                executionRevision = exec?.revision,
-                                            ),
-                                        )
-                                    }
-                                },
-                                kind = if (primary) JButtonKind.Primary else JButtonKind.Secondary,
-                                size = JButtonSize.Small,
-                                enabled = !busy && !sendingReply && exec?.isBlocked != true,
-                                modifier = Modifier.testTag("core-detail-ask-option-$idx"),
-                            )
+                            val ids = opt.dropsFindings.orEmpty()
+                            val scoped = ids.isNotEmpty()
+                            Column(
+                                modifier = if (scoped) Modifier.fillMaxWidth() else Modifier,
+                                verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+                            ) {
+                                if (scoped) FindingDropScope(opt.label, ids)
+                                JButton(
+                                    text = if (scoped) stringResource(R.string.agents_tasks_kernel_drop_findings) else opt.label,
+                                    onClick = {
+                                        if (isDecisionAsk && decisionAskId != null) {
+                                            onAnswerAsk(
+                                                decisionAskId,
+                                                TodoAskAnswer(
+                                                    option = opt.label,
+                                                    executionMode = exec?.selectedMode,
+                                                    executionRevision = exec?.revision,
+                                                ),
+                                            )
+                                        } else {
+                                            onAccept(
+                                                CoreTaskAccept(
+                                                    askedAt = askedAt,
+                                                    option = opt.id?.raw ?: opt.label,
+                                                    executionMode = exec?.selectedMode,
+                                                    executionRevision = exec?.revision,
+                                                ),
+                                            )
+                                        }
+                                    },
+                                    kind = when {
+                                        scoped -> JButtonKind.Destructive
+                                        primary -> JButtonKind.Primary
+                                        else -> JButtonKind.Secondary
+                                    },
+                                    size = JButtonSize.Small,
+                                    enabled = !busy && !sendingReply && exec?.isBlocked != true,
+                                    modifier = Modifier.testTag("core-detail-ask-option-$idx"),
+                                )
+                            }
                         }
                     } else {
                         JButton(

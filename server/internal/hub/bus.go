@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/memtrim"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -60,6 +61,14 @@ func handleBus(method string, fn busCall) {
 	busMethods[method] = fn
 }
 
+// Only refusals before the device handler runs can certify a skipped node call.
+func busRequestRefusal(method string, err error) error {
+	if method == assistantwire.MethodDevice {
+		return busCodedError(rpc.NotSent(err))
+	}
+	return err
+}
+
 // handleTypedBus binds wire types while preserving each method's invalid-parameter error prefix.
 func handleTypedBus[P, R any](method buswire.Method[P, R], invalidPrefix string, fn func(*Hub, context.Context, *busConn, P) (R, error)) {
 	handleTypedBusWithDecoder(method, func(_ *busConn, params json.RawMessage) (P, error) {
@@ -75,7 +84,7 @@ func handleTypedBusWithDecoder[P, R any](method buswire.Method[P, R], decode fun
 	handleBus(method.Name, func(h *Hub, ctx context.Context, c *busConn, params json.RawMessage) (any, error) {
 		p, err := decode(c, params)
 		if err != nil {
-			return nil, err
+			return nil, busRequestRefusal(method.Name, err)
 		}
 		out, err := fn(h, ctx, c, p)
 		if err != nil {
@@ -146,6 +155,7 @@ type busState struct {
 	epochs         bus.EpochTracker
 	handover       bus.HandoverHold
 	childProbation hubedge.ChildProbationTracker
+	moduleHold     taskcaps.ModuleHold
 }
 
 // busConn is one service connection.
@@ -394,12 +404,12 @@ func (h *Hub) busRequest(ctx context.Context, c *busConn, method string, params 
 		if h.busProbation(c) && (method == bus.MethodPing || method == assistantwire.MethodManagerHandover) {
 			return busMethods[method](h, ctx, c, params)
 		}
-		return nil, &rpc.Error{Code: bus.CodeStaleConnection, Message: "say " + busHello + " on the current connection first"}
+		return nil, busRequestRefusal(method, &rpc.Error{Code: bus.CodeStaleConnection, Message: "say " + busHello + " on the current connection first"})
 	}
 	h.settleBus(c)
 	fn, ok := busMethods[method]
 	if !ok || c.ident.Role == bus.RoleComponent && method != "ping" {
-		return nil, &rpc.Error{Code: bus.CodeUnknownMethod, Message: "unknown method " + clip(method, 80)}
+		return nil, busRequestRefusal(method, &rpc.Error{Code: bus.CodeUnknownMethod, Message: "unknown method " + clip(method, 80)})
 	}
 	return fn(h, ctx, c, params)
 }
@@ -548,9 +558,9 @@ func (h *Hub) managerHello(ctx context.Context, c *busConn, params json.RawMessa
 
 // maxManagerCapabilities bounds how many capabilities the hub keeps from a manager's hello. A capability past it is
 // dropped, so the feature it gates never starts (managerHello logs which). It is a capacity bound (names of at most 64
-// bytes), not a ratchet: the built-in manager alone said 33 on 2026-11-24 and 57 on 2026-12-05, and
+// bytes), not a ratchet: the built-in manager alone said 33 on 2026-11-24, 57 on 2026-12-05 and 91 on 2026-12-23, and
 // TestManagerHelloCapabilitiesFit keeps 8 spare; raise it again when that test says so.
-const maxManagerCapabilities = 96
+const maxManagerCapabilities = 128
 
 // capabilityList bounds distinct nonempty names and returns overflow names for diagnostics.
 func capabilityList(in []string) ([]string, []string) {
@@ -625,8 +635,12 @@ func (h *Hub) swapActiveBusConnLocked(c *busConn, p busPresence, epoch int64) (o
 	}
 	if old == c {
 		p.Since, p.tasksKernel = prev.Since, prev.tasksKernel
+	} else if c.ident.Role == bus.RoleManager {
+		// Bind reports and disconnects to the accepted epoch before exposing the new connection.
+		h.beginDeviceConnection(c.ident.ID, epoch)
 	}
 	putEntry(&h.bus.current, c.ident.ID, c)
+	h.bus.moduleHold.Clear(c.ident.ID)
 	c.presence = p
 	c.busEpoch.Store(epoch)
 	c.fleetListEpoch.Store(new(byte))
@@ -768,6 +782,7 @@ func (h *Hub) busAccept(ctx context.Context, c *busConn, p busPresence) error {
 		return nil
 	}
 	if old == c {
+		h.reported.told.ForgetOlder(toldHost{h}, c.ident.ID, c.listEpoch())
 		if p.Role == bus.RoleManager && !slices.Equal(disabledNodeModules(prevPresence.Features), disabledNodeModules(p.Features)) {
 			go h.pushNodeFeatures(p.ID)
 		}
@@ -784,6 +799,7 @@ func (h *Hub) busAccept(ctx context.Context, c *busConn, p busPresence) error {
 }
 
 func (h *Hub) afterManagerConnected(ctx context.Context, c *busConn, p, prevPresence busPresence) {
+	h.reported.told.ForgetOlder(toldHost{h}, c.ident.ID, c.listEpoch())
 	if p.Role == bus.RoleManager && !slices.Equal(disabledNodeModules(prevPresence.Features), disabledNodeModules(p.Features)) {
 		go h.pushNodeFeatures(p.ID)
 	}
@@ -797,7 +813,7 @@ func (h *Hub) afterManagerConnected(ctx context.Context, c *busConn, p, prevPres
 		h.managerReconnected(c.ident.ID)
 	}
 	if c.ident.Role == bus.RoleManager {
-		h.devicesConnected(c.ident.ID)
+		h.resetDeviceStreams(c.ident.ID, c.busEpoch.Load())
 		if _, ok := h.mutesEvent(); !ok {
 			go h.mutesRetry(c.ident.ID)
 		}
@@ -825,13 +841,14 @@ func (h *Hub) dropProbationConn(id, reason string) {
 		prob.probation.Store(false)
 	}
 	cur := h.bus.current[id]
+	generation := h.deviceGeneration(id)
 	h.bus.mu.Unlock()
 	if prob != nil {
 		prob.close(websocket.StatusNormalClosure, reason)
 	}
 	if reason == "handover hold timed out" && cur == nil {
 		go func() {
-			h.devicesGone(id)
+			h.devicesGone(id, generation)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			h.busSeen(ctx, id, nil)
@@ -983,6 +1000,9 @@ func (h *Hub) busEnded(c *busConn) {
 	}
 	if current {
 		delete(h.bus.current, c.ident.ID)
+		if c.ident.Role == bus.RoleManager && !c.tokenRevoked.Load() {
+			h.bus.moduleHold.Hold(c.ident.ID, c.presence.Features)
+		}
 	}
 	if h.bus.probation[c.ident.ID] == c {
 		delete(h.bus.probation, c.ident.ID)
@@ -1006,12 +1026,13 @@ func (h *Hub) busEnded(c *busConn) {
 			h.busSeen(ctx, c.ident.ID, nil)
 			return
 		}
+		h.reported.told.Forget(toldHost{h}, c.ident.ID, c.listEpoch())
 		if h.bus.handover.IsHolding(c.ident.ID) {
 			return
 		}
 		h.countsViewEnded(c) // the apps hear that its view stopped (counts_view.go); they keep the one they have
 		if c.ident.Role == bus.RoleManager {
-			go h.devicesGone(c.ident.ID) // its machines (devices_reports.go)
+			go h.devicesGone(c.ident.ID, c.busEpoch.Load()) // its machines (devices_reports.go)
 		}
 		h.busSeen(ctx, c.ident.ID, nil)
 		h.busRosterChanged(ctx, nil)
@@ -1043,6 +1064,22 @@ func (h *Hub) busRoster() []busPresence {
 	h.bus.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
+}
+func (h *Hub) clearModuleHold(id string, revoke bool) {
+	h.bus.mu.Lock()
+	if revoke && h.bus.current[id] != nil {
+		h.bus.current[id].tokenRevoked.Store(true)
+	}
+	h.bus.moduleHold.Clear(id)
+	h.bus.mu.Unlock()
+}
+func (h *Hub) defaultManagerFeaturesState(id string) (busPresence, bool, []string) {
+	h.bus.mu.Lock()
+	defer h.bus.mu.Unlock()
+	if c := h.bus.current[id]; c != nil && !c.tokenRevoked.Load() {
+		return c.presence, true, nil
+	}
+	return busPresence{}, false, h.bus.moduleHold.Active(id)
 }
 
 // busManagersList returns the managers the hub has tokens for, and which of them are connected.
@@ -1127,14 +1164,18 @@ func (h *Hub) callBusAsIsDetail(ctx context.Context, id, method string, params, 
 	if method != assistantwire.MethodManagerHandoverAbort {
 		_, release, err := h.bus.handover.WaitTurn(ctx, id)
 		if err != nil {
-			return err
+			return rpc.NotSent(err)
 		}
 		defer release()
 		ctx = rpc.WithAfterDispatched(ctx, release)
 	}
+	// A handover wait can outlive the machine assignment used for send preparation.
+	if route, ok := ctx.Value(sendRouteKey{}).(sendRoute); ok && method == devicewire.MethodCall && h.machineOwner(route.machine) != route.owner {
+		return rpc.NotSent(h.sendOwnerChanged(ctx))
+	}
 	c := h.busConnOf(id)
 	if c == nil {
-		return fmt.Errorf("%s: %w", id, errBusOffline)
+		return rpc.NotSent(fmt.Errorf("%s: %w", id, errBusOffline))
 	}
 	return c.callWithFrameDetail(ctx, method, params, out, detail)
 }
@@ -1271,9 +1312,7 @@ func (h *Hub) revokeBusToken(ctx context.Context, id string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if c := h.busConnOf(id); c != nil {
-		c.tokenRevoked.Store(true)
-	}
+	h.clearModuleHold(id, true)
 	h.todoAnswers.forgetManager(id)
 	h.ownersChanged()      // the roster kept (ownership.go) no longer has it
 	h.extRoster.forget(id) // not in the roster any more, from now on (extensions_proof.go)

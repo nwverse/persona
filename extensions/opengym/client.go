@@ -13,6 +13,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/sdk/go/ext"
 )
 
 // The openGym server's scoped-token routes (openGym api/server.js, docs/API_TOKENS.md):
@@ -50,9 +52,14 @@ func parseServer(raw string) (*url.URL, error) {
 }
 
 // localHost reports whether h stays on this machine or the local network: loopback, private and link-local
-// addresses, a name without a dot, or a name under .local, .lan, .home.arpa or .internal.
+// addresses, a name without a dot, or a name under .localhost, .local, .lan, .home.arpa or .internal. An empty
+// host is not local, and an IP literal that is neither loopback, private nor link-local is returned as-is rather
+// than mistaken for a dotless name.
 func localHost(h string) bool {
-	h = strings.ToLower(strings.TrimSuffix(h, "."))
+	h = ext.CanonicalHost(h)
+	if h == "" {
+		return false
+	}
 	if ip := net.ParseIP(h); ip != nil {
 		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
 	}
@@ -73,23 +80,64 @@ func endpoint(base *url.URL, path string) string {
 	return u.String()
 }
 
-// proxied reports whether requests go through a proxy (the sandbox's egress proxy sets one).
-func proxied(getenv func(string) string) bool {
-	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
-		if getenv(k) != "" {
-			return true
-		}
+const sandboxEnv = "PERSONA_EXTENSION_SANDBOXED"
+
+var (
+	proxyEnvVariables   = []string{"HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "ALL_PROXY", "all_proxy"}
+	noProxyEnvVariables = []string{"NO_PROXY", "no_proxy"}
+)
+
+// isLoopbackHost reports whether h names this machine's loopback: 127.0.0.1 (any 127/8), localhost or ::1.
+func isLoopbackHost(h string) bool {
+	h = ext.CanonicalHost(h)
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
 	}
-	return false
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
 }
 
-// dialURL is the address to request for u: behind a proxy, an http loopback host becomes host.persona.internal with
+// sandboxed reports whether the process runs in the hub's extension sandbox. The hub sets
+// PERSONA_EXTENSION_SANDBOXED=1 in every sandboxed extension. Older hubs did not set it and pointed every proxy
+// variable at the sandbox's own loopback with NO_PROXY set empty (sandbox.ProxyEnv); only that narrow shape stays
+// recognized. A proxy set on the host, corporate or a local 127.0.0.1 one, is never taken for the sandbox.
+func sandboxed(getenv func(string) (string, bool)) bool {
+	if v, ok := getenv(sandboxEnv); ok {
+		return v == "1"
+	}
+	proxies := 0
+	for _, k := range proxyEnvVariables {
+		v, _ := getenv(k)
+		if v == "" {
+			continue
+		}
+		u, err := url.Parse(v)
+		if err != nil || !isLoopbackHost(u.Hostname()) {
+			return false
+		}
+		proxies++
+	}
+	if proxies == 0 {
+		return false
+	}
+	explicitEmptyNoProxy := false
+	for _, k := range noProxyEnvVariables {
+		v, ok := getenv(k)
+		if !ok {
+			continue
+		}
+		if v != "" {
+			return false
+		}
+		explicitEmptyNoProxy = true
+	}
+	return explicitEmptyNoProxy
+}
+
+// dialURL is the address to request for u: in the sandbox an http loopback host becomes host.persona.internal with
 // the same port, which the sandbox's proxy connects to the hub machine's loopback. Other hosts stay as they are.
-func dialURL(u *url.URL, getenv func(string) string) *url.URL {
-	h := strings.Trim(u.Hostname(), "[]")
-	ip := net.ParseIP(h)
-	loop := h == "localhost" || strings.HasSuffix(h, ".localhost") || (ip != nil && ip.IsLoopback())
-	if u.Scheme != "http" || !loop || !proxied(getenv) {
+func dialURL(u *url.URL, getenv func(string) (string, bool)) *url.URL {
+	if u == nil || u.Scheme != "http" || !isLoopbackHost(u.Hostname()) || !sandboxed(getenv) {
 		return u
 	}
 	cp := *u
@@ -101,21 +149,73 @@ func dialURL(u *url.URL, getenv func(string) string) *url.URL {
 	return &cp
 }
 
-func newClient() *http.Client {
+// proxyFor returns the transport's proxy function: outside the sandbox an http loopback request is dialled directly,
+// even when the environment carries a proxy without a matching NO_PROXY; other requests keep Go's environment proxy.
+func proxyFor(getenv func(string) (string, bool)) func(*http.Request) (*url.URL, error) {
+	return func(req *http.Request) (*url.URL, error) {
+		if isLoopbackHost(req.URL.Hostname()) && !sandboxed(getenv) {
+			return nil, nil
+		}
+		return http.ProxyFromEnvironment(req)
+	}
+}
+
+// redirectMaxHops bounds the redirect chain. The standard library already stops at 10; this tighter cap keeps a
+// misconfigured or hostile server from walking the token through many same-origin hops.
+const redirectMaxHops = 3
+
+var (
+	errRedirectEmpty       = errors.New("refused redirect: no previous request")
+	errRedirectTooMany     = errors.New("too many redirects")
+	errRedirectWrite       = errors.New("refused redirect: a write method must not be replayed")
+	errRedirectScheme      = errors.New("refused redirect: target scheme must be http or https")
+	errRedirectUserInfo    = errors.New("refused redirect: target must not embed user info")
+	errRedirectDowngrade   = errors.New("refused redirect: https must not downgrade to http")
+	errRedirectCrossOrigin = errors.New("refused redirect: target is not the same origin as the server")
+)
+
+// openGymRedirectCheck is the shared platform redirect policy configured for the openGym origin. The bearer
+// token belongs to the configured server and must never leave it, so cross-origin targets are refused and the
+// chain stays capped at redirectMaxHops. The shared primitive owns the fail-closed invariants (write-method
+// replay, scheme, userinfo, HTTPS downgrade and origin comparison); its reason is translated back to this
+// extension's sentinel errors so the existing errors.Is contract and Chinese wording stay unchanged.
+var openGymRedirectCheck = ext.NewRedirectCheck(ext.RedirectPolicy{
+	MaxRedirects: redirectMaxHops,
+})
+
+// redirectError maps a shared policy rejection to the matching openGym sentinel. Errors that are not a
+// policy rejection pass through unchanged.
+func redirectError(err error) error {
+	var rejected *ext.RedirectRejectError
+	if !errors.As(err, &rejected) {
+		return err
+	}
+	switch rejected.Reason {
+	case ext.RedirectTooMany:
+		return errRedirectTooMany
+	case ext.RedirectWriteMethod:
+		return errRedirectWrite
+	case ext.RedirectUnsupportedScheme:
+		return errRedirectScheme
+	case ext.RedirectUserInfo:
+		return errRedirectUserInfo
+	case ext.RedirectDowngrade:
+		return errRedirectDowngrade
+	case ext.RedirectCrossOrigin:
+		return errRedirectCrossOrigin
+	case ext.RedirectInvalidChain:
+		fallthrough
+	default:
+		return errRedirectEmpty
+	}
+}
+
+func newClient(getenv func(string) (string, bool)) *http.Client {
 	return &http.Client{
 		Timeout:   requestTimeout,
-		Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, ResponseHeaderTimeout: requestTimeout, MaxIdleConnsPerHost: 2},
+		Transport: &http.Transport{Proxy: proxyFor(getenv), ResponseHeaderTimeout: requestTimeout, MaxIdleConnsPerHost: 2},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) > 0 && via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
-				return errors.New("refused a redirect from https to http")
-			}
-			if len(via) > 0 && req.URL.Host != via[0].URL.Host {
-				return errors.New("refused a redirect to another host") // the token stays with the server
-			}
-			if len(via) >= 3 {
-				return errors.New("too many redirects")
-			}
-			return nil
+			return redirectError(openGymRedirectCheck(req, via))
 		},
 	}
 }
@@ -167,7 +267,7 @@ func (a *app) do(ctx context.Context, method, path string, body, out any) error 
 	}
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
-	target := dialURL(base, a.getenv)
+	target := dialURL(base, a.lookupEnv)
 	req, err := http.NewRequestWithContext(ctx, method, endpoint(target, path), rd)
 	if err != nil {
 		return err

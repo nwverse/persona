@@ -23,6 +23,7 @@ struct AppearanceSection: View {
     @StoredValue(AgentIconPrefs.showEngineBadgeKey) private var agentEngineBadge = true
     #if os(iOS)
     @StoredValue(ReturnSends.enabledKey) private var returnSends = false
+    @StoredValue(PasteboardImages.hiddenKey) private var hideInlinePaste = false
     @StoredValue(ComposerFieldHold.enabledKey) private var holdFieldToTranscribe = ComposerFieldHold.enabledByDefault
     #endif
     @StoredValue(ScreenshotBannerPrefs.enabledKey) private var screenshotBanner = ScreenshotBannerPrefs.enabledByDefault
@@ -130,6 +131,14 @@ struct AppearanceSection: View {
                                   detail: String(localized: "Hold unfocused input box to dictate; release to add to your draft, or slide left to cancel"),
                                   symbol: Theme.Icon.dictate, tint: Theme.Hue.blue,
                                   accessibilityID: "settings-hold-field-to-transcribe", isOn: $holdFieldToTranscribe)
+                SettingsSwitchRow(title: String(localized: "Hide Paste Button in Chat"),
+                                  detail: String(localized: "Hide the Paste button when you tap an empty message field. You can still touch and hold to paste."),
+                                  symbol: Theme.Icon.paste, tint: Theme.Hue.blue,
+                                  accessibilityID: "settings-hide-inline-paste", isOn: $hideInlinePaste)
+                    .onChange(of: hideInlinePaste) { _, hidden in
+                        PasteboardImages.shared.setObserving(!hidden)
+                    }
+                InlinePasteSettingsPreview(hidden: hideInlinePaste)
                 // A chat's screenshots show the assistant's banner where the top bar is (#9508); not offered where the
                 // system has no layer to keep the bar out of a screenshot.
                 if ScreenshotBanner.isAvailable {
@@ -162,7 +171,7 @@ struct SidebarConversationTreeSettingsSection: View {
         Section {
             SettingsSwitchRow(
                 title: title,
-                detail: String(localized: "Show a progress ring while Main chat and unpinned chats are working, and expand their tasks and agents in the sidebar. Off by default. Saved on this device only."),
+                detail: String(localized: "Show a progress ring while Main chat and unpinned chats are working, and expand their tasks and agents in the sidebar. On by default; turn off anytime. Saved on this device only."),
                 symbol: Theme.Icon.sidebar,
                 tint: Theme.Hue.teal,
                 accessibilityID: "settings-sidebar-conversation-tree",

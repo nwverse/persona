@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useState, type RefObject } from "react";
 import { t } from "../../i18n";
+import { countUse } from "../../lib/ui-placement-activation";
 import { hubDictationAvailable, useDictationConfig, warmDictationConfig } from "../../lib/dictation-config";
 import type { InlineDocument, InlineSelection } from "../../lib/inline-mentions";
 import { useChosenManager, useKnownDefault } from "../../lib/manager-choice";
@@ -59,7 +60,7 @@ export function ComposerDictation({ className, draft, onActive, autoStart = fals
   useEffect(() => () => onActive(false), [onActive]);
   if (session) {
     return (
-      <Suspense fallback={<div data-dictation-control className="h-[30px] flex-1" />}>
+      <Suspense fallback={<div data-dictation-control className="h-composer-tool flex-1" />}>
         <Bar draft={draft} doc={session.doc} selection={session.selection} onDone={() => { setSession(null); onActive(false); }} onPhase={onActive} />
       </Suspense>
     );
@@ -76,6 +77,7 @@ export function ComposerDictation({ className, draft, onActive, autoStart = fals
       onPointerDown={() => void load()}
       onMouseDown={e => e.preventDefault()}
       onClick={() => {
+        if (!session) countUse("module/voice/dictation");
         const field = draft.input.current;
         const selection = document.activeElement === field?.element ? field.selection() : null;
         setSession({ doc: draft.docNow.current, selection });

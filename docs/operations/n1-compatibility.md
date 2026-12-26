@@ -22,6 +22,14 @@ a migration is gap-checked when the base ref does not have it, whatever its vers
 "Such a table" is one N-1 may already read. A table is exempt only in the file that creates it: a later migration that
 alters it is checked, because the creating migration may have shipped by then.
 
+A narrow, audited exception applies only when a new `CHECK ... IN (...)` has exactly the value set every N-1 writer
+can produce and the `ADD` action explicitly carries `NOT VALID` after the check expression. Comments and quoted text do
+not satisfy that requirement; without a real `NOT VALID`, even the exact value set fails `add_check_constraint` because
+PostgreSQL would scan the existing table while adding the constraint. The current exception is
+`dispatch_wait_wake_outbox.outcome IN ('hit')`: the outbox insert is reachable only after the open-to-hit CAS, and
+shipped N-1 releases write that same value. The Python and Go checkers keep the exception table exact, so adding
+another value, another column or another table still fails.
+
 **What "shipped" means.** The base is the tip of `CI_BASE_SHA` (else the default branch), not the merge-base: a PR from an
 older main is judged against the current main. Python takes the shipped set from the base's files. Go has no base at test
 time, so it reads `server/internal/db/migration_grandfathered.go`, a generated snapshot of every migration on main when it
@@ -65,8 +73,9 @@ or trigger created outside the migrations (no server code creates one today).
    migrations) and `SettingsPrefix` must read.
 
 Not covered: the previous release's full `server/internal/db` test suite against this schema (its test runner creates its own
-database), the running Hub and Managers, or business writes. Use the opt-in `client-compat` scenario in
-`docs/operations/testing.md`, "Controlled upgrade cutover drill", for the live upgrade and rollback checks.
+database), the running Hub and Managers, or business writes. On a checkout whose Hub still accepts every client, use the opt-in `client-compat` scenario in
+`docs/operations/testing.md`, "Controlled upgrade cutover drill", for the live upgrade and rollback checks. To rehearse raising
+the client minimum from 2 to 3, use `client-protocol-3` in the same section.
 
 ## 3. Settings shapes
 
@@ -103,4 +112,23 @@ Keep old readers stopped until the following query on the manager database retur
 SELECT key FROM settings
 WHERE key IN ('sessions.archived', 'assistant.acceptance', 'assistant.todo_stages')
   AND value = '"setting_map_entries"'::jsonb;
+```
+
+### Relay row cutover
+
+Conversation relay state can be stored one settings row per conversation (`assistant.relay.conv:<conversation id>`),
+with only the cross-conversation sections left in `assistant.relay`, so a message or owner reply writes its own
+conversation's row instead of the whole document (`server/internal/assistant/reconcile/relayrows`).
+
+1. Deploy the reader to both slots with `PERSONA_RELAY_ROW_WRITES` unset. Every such build reads both shapes; an older
+   manager's writes to `assistant.relay` are merged with the rows, and its queue entries follow theirs.
+2. Only after all serving, draining and rollback processes understand rows, set `PERSONA_RELAY_ROW_WRITES=1` on the
+   manager. The first whole-state save moves every conversation section into its row in one transaction.
+
+Before returning to an older reader, restart the manager with the flag unset: it folds the rows back into
+`assistant.relay` in one transaction when it loads the relay state. After a crash, do the same before starting the older
+reader. The older reader may start once the following query on the manager database returns no rows.
+
+```sql
+SELECT key FROM settings WHERE starts_with(key, 'assistant.relay.conv:') AND value <> '{}'::jsonb;
 ```

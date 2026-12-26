@@ -1,11 +1,23 @@
 package sessionlist
 
 import (
+	"context"
 	"maps"
 	"reflect"
 	"sort"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/telemetry"
 )
+
+// QueryContext is Query as the sessions list's collect phase, a span in a traced request (telemetry.ListPhase,
+// #38442).
+func (i *Index) QueryContext(ctx context.Context, options Options) (Page, error) {
+	_, collected := telemetry.ListPhase(ctx, telemetry.ListSessions, telemetry.PhaseCollect)
+	page, err := i.Query(options)
+	collected(len(page.Sessions))
+	return page, err
+}
 
 // Query returns a full list or, with Since, collapsed changes since a retained
 // revision. Continuations are frozen: both their order and revision remain
@@ -56,7 +68,17 @@ func (i *Index) Query(options Options) (Page, error) {
 			if len(i.snapshots) == maxSnapshots {
 				i.dropOldestSnapshot()
 			}
-			i.snapshots[id] = &snapshot{binding: o.binding(), result: r, expires: i.now().Add(snapshotTTL)}
+			var members map[string]*record
+			if o.Since != "" {
+				f := o.filters()
+				members = make(map[string]*record, r.counts.Total)
+				for itemID, rec := range i.items {
+					if f.matches(rec) {
+						members[itemID] = rec
+					}
+				}
+			}
+			i.snapshots[id] = &snapshot{binding: o.binding(), result: r, members: members, expires: i.now().Add(snapshotTTL)}
 			i.snapshotOrder = append(i.snapshotOrder, id)
 		}
 	}
@@ -131,15 +153,22 @@ func (i *Index) Counts(options Options) (Counts, error) {
 
 // CountMatchingState counts distinct items named by ids matching options whose state (under Roots) equals state.
 func (i *Index) CountMatchingState(options Options, state string, ids []string) (int, error) {
+	n, _, err := i.CountMatchingStateWithBotHomes(options, state, ids)
+	return n, err
+}
+
+// CountMatchingStateWithBotHomes counts distinct items named by ids matching options whose state (under Roots) equals
+// state, along with how many of those matched items are bots' open Home Chats (#42034).
+func (i *Index) CountMatchingStateWithBotHomes(options Options, state string, ids []string) (total, botHomes int, err error) {
 	if len(ids) == 0 {
-		return 0, nil
+		return 0, 0, nil
 	}
 	if options.Search != "" {
-		return 0, failure("invalid_query", "search does not support counts")
+		return 0, 0, failure("invalid_query", "search does not support counts")
 	}
 	o, err := validate(options)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -153,23 +182,43 @@ func (i *Index) CountMatchingState(options Options, state string, ids []string) 
 	if o.Cursor != "" {
 		s, _, _, err := i.cursorSnapshot(o)
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
-		n := 0
+		if s.members != nil {
+			for id := range want {
+				if r := s.members[id]; r != nil && stateOf(r.item, f.Roots, f.CrossMachineHierarchy) == state {
+					total++
+					if r.item.botHome() {
+						botHomes++
+					}
+				}
+			}
+			return total, botHomes, nil
+		}
 		for _, e := range s.result.events {
 			if e.value != nil && want[e.value.item.ID] && f.matches(e.value) && stateOf(e.value.item, f.Roots, f.CrossMachineHierarchy) == state {
-				n++
+				total++
+				if e.value.item.botHome() {
+					botHomes++
+				}
 			}
 		}
-		return n, nil
+		return total, botHomes, nil
 	}
-	n := 0
-	for id := range want {
-		if r := i.items[id]; r != nil && f.matches(r) && stateOf(r.item, f.Roots, f.CrossMachineHierarchy) == state {
-			n++
+	if o.Since != "" {
+		if _, err := i.sinceRevision(o.Since); err != nil {
+			return 0, 0, err
 		}
 	}
-	return n, nil
+	for id := range want {
+		if r := i.items[id]; r != nil && f.matches(r) && stateOf(r.item, f.Roots, f.CrossMachineHierarchy) == state {
+			total++
+			if r.item.botHome() {
+				botHomes++
+			}
+		}
+	}
+	return total, botHomes, nil
 }
 
 func copyCounts(c Counts) Counts {
@@ -180,6 +229,10 @@ func copyCounts(c Counts) Counts {
 	c.State = maps.Clone(c.State)
 	c.PaneSource = maps.Clone(c.PaneSource)
 	c.Todo = maps.Clone(c.Todo)
+	if c.BotHomes != nil {
+		bh := copyCounts(*c.BotHomes)
+		c.BotHomes = &bh
+	}
 	return c
 }
 
@@ -209,7 +262,7 @@ func (f filters) matches(r *record) bool {
 	todo := v.todo()
 	paneSource := f.paneSource(v)
 	return (f.ID != "" || f.IncludeHidden || !v.HiddenByDirectory) && (f.ID == "" || f.ID == v.ID) && (!f.NoPrivate || !v.Private) &&
-		(!f.AgentsOnly || ((!v.Assistant || v.listedInAgents()) && !v.Private)) &&
+		(!f.AgentsOnly || ((!v.Assistant || v.listedInAgents()) && !v.hiddenInAgents() && !v.Private)) &&
 		(!f.Roots || !v.hiddenByRoots(f.CrossMachineHierarchy)) &&
 		(f.Under == "" || v.matchesUnder(f.UnderMachine, f.Under)) &&
 		(f.State == "" || f.State == stateOf(v, f.Roots, f.CrossMachineHierarchy)) &&
@@ -319,9 +372,27 @@ func (f filters) paneSource(v Item) string {
 }
 
 func addCount(c *Counts, v Item, f filters, delta int) {
+	addCountFields(c, v, f, delta)
+	if !v.botHome() {
+		return
+	}
+	if c.BotHomes == nil {
+		if delta <= 0 {
+			return
+		}
+		bh := emptyCounts("", f.Roots)
+		c.BotHomes = &bh
+	}
+	addCountFields(c.BotHomes, v, f, delta)
+	if c.BotHomes.Total <= 0 {
+		c.BotHomes = nil
+	}
+}
+
+func addCountFields(c *Counts, v Item, f filters, delta int) {
 	c.Total += delta
 	state := stateOf(v, f.Roots, f.CrossMachineHierarchy)
-	if f.Roots && (!v.Assistant || v.listedInAgents()) && state != "offline" {
+	if f.Roots && (!v.Assistant || v.listedInAgents()) && !v.hiddenInAgents() && state != "offline" {
 		c.ActiveAgentsByMachine[v.Machine] += delta
 		if c.ActiveAgentsByMachine[v.Machine] == 0 {
 			delete(c.ActiveAgentsByMachine, v.Machine)

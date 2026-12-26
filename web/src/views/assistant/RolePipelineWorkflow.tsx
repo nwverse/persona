@@ -9,7 +9,10 @@ import { DisclosureChevron } from "../../ui/Disclosure";
 import { DisclosureSection } from "../../ui/DisclosureSection";
 import { Icon } from "../../ui/icons";
 import type { LinkedAgents } from "../tasks/task-linked-agents";
-import type { StoppedStage } from "./role-pipeline-status";
+import {
+  matchingRolePipelineSummary, rolePipelineAttention, rolePipelineEffectiveState, rolePipelineStateWord, type StoppedStage,
+} from "./role-pipeline-status";
+import { PipelineAttentionSummary, PipelineRecoveryActions, PipelineTechnicalDetails } from "./role-pipeline-recovery";
 import { seatStateLabel } from "./role-pipeline-seats";
 
 export interface TaskWorkflow {
@@ -21,28 +24,20 @@ export interface TaskWorkflow {
 
 // A receipt can be accepted even when it asks for changes, or reports a blocked seat.
 // Only the manager's stage projection can mark a stage complete. Never mix two snapshots.
-function matchingSummary(pipeline: RolePipeline, summary: RolePipelineSummary) {
-  return summary.updated_at === pipeline.updated_at && summary.state === pipeline.state &&
-    summary.current === pipeline.current && summary.rework_rounds === pipeline.rework_rounds &&
-    summary.total === pipeline.stages.length && summary.stages?.length === summary.total &&
-    summary.stages.every((s, i) => {
-      const stage = pipeline.stages[i];
-      return s.id === stage.id && s.role === stage.role && s.kind === stage.kind &&
-        (!s.verify_seats || (s.verify_seats.length === stage.verify_seats?.length &&
-          s.verify_seats.every((seat, j) => seat.role === stage.verify_seats?.[j].role && seat.state === stage.verify_seats[j].state)));
-    }) ? summary : undefined;
-}
 
-// Older projections can retain a done flag after rework or a cancelled retry.
-// Only tally the same unambiguous completion marks the user can see below.
+// The server projection strictly validates the current-round passing receipt; trust its done flag while still
+// rejecting an older manager's stale done marker on an explicitly cancelled retry.
 function canShowDone(summary: RolePipelineSummary, index: number) {
   const stage = summary.stages[index];
-  return !stage.current && !stage.sent_back && (index < summary.current ||
-    (index === summary.current && (summary.state === "completed" || summary.state === "pending_review")));
+  if (!stage.done || stage.current || stage.sent_back) return false;
+  const state = rolePipelineEffectiveState(summary);
+  if (state === "cancelled") return false;
+  if (index < summary.current) return true;
+  return state === "pending_review" || state === "completed" || state === "closed" || state === "task_waiting";
 }
 
 export function WorkflowHeading({ pipeline, workflow }: { pipeline: RolePipeline; workflow: TaskWorkflow }) {
-  const summary = matchingSummary(pipeline, workflow.summary);
+  const summary = matchingRolePipelineSummary(pipeline, workflow.summary);
   const progress = summary && summary.stages.every((s, i) => !s.done || canShowDone(summary, i))
     ? t("role-pipeline.stage_progress", { done: summary.stages.filter((s) => s.done).length, total: summary.total })
     : "";
@@ -67,9 +62,19 @@ type Row = {
   tone: "done" | "active" | "attention" | "error" | "muted";
 };
 
+function workflowSeats(p: RolePipeline, stage: RolePipelineStage, index: number, state: string): RolePipelineVerifySeat[] | undefined {
+  const seats = stage.verify_seats;
+  if (!seats) return seats;
+  const live = (state === "running" || state === "rework") && index === p.current &&
+    ((stage.parallel_roles?.length ?? 0) > 0 || seats.length > 1);
+  return seats.map((seat) => seat.state === "running" && !live ? { ...seat, state: "pending" as const } : seat);
+}
+
 function workflowRows(p: RolePipeline, workflow: TaskWorkflow, currentLabel: string, stopped?: StoppedStage): Row[] {
-  const summary = matchingSummary(p, workflow.summary);
-  return p.stages.flatMap((stage, index) => {
+  const summary = matchingRolePipelineSummary(p, workflow.summary);
+  const state = summary ? rolePipelineEffectiveState(summary)! : (workflow.summary.effective_state ?? p.state);
+  return p.stages.flatMap((rawStage, index) => {
+    const stage: RolePipelineStage = { ...rawStage, verify_seats: workflowSeats(p, rawStage, index, state) };
     const projection = summary?.stages[index];
     const current = index === p.current;
     const seats = stage.verify_seats?.slice(0, 4) ?? [];
@@ -82,20 +87,26 @@ function workflowRows(p: RolePipeline, workflow: TaskWorkflow, currentLabel: str
     if (current && stopped) {
       row.status = stopped.label;
       row.tone = stopped.red ? "error" : "attention";
-    } else if (current && (p.state === "needs_user" || p.personal_turn?.waiting)) {
+    } else if (current && (state === "needs_user" || p.personal_turn?.waiting)) {
       row.status = t("role-pipeline.awaiting_agent");
       row.tone = "attention";
-    } else if (current && (p.state === "running" || p.state === "ready" || p.state === "rework")) {
+    } else if (current && state === "blocked") {
+      row.status = rolePipelineStateWord(state);
+      row.tone = "attention";
+    } else if (current && (state === "running" || state === "ready" || state === "rework")) {
       row.status = currentLabel;
-      row.tone = p.state === "rework" ? "attention" : "active";
+      row.tone = state === "rework" ? "attention" : "active";
+    } else if (current && (state === "receipt_missing" || state === "interrupted" || state === "usage_limit" || state === "failed")) {
+      row.status = rolePipelineStateWord(state);
+      row.tone = state === "interrupted" || state === "failed" ? "error" : "attention";
     } else if (projection?.sent_back) {
       row.status = t("role-pipeline.seat_state_changes");
       row.tone = "attention";
     } else if (summary && projection?.done && canShowDone(summary, index)) {
       row.status = t("role-pipeline.state_completed");
       row.tone = "done";
-    } else if (current && p.state === "cancelled") {
-      row.status = t("role-pipeline.state_cancelled");
+    } else if (current && (state === "cancelled" || state === "task_waiting" || state === "closed")) {
+      row.status = rolePipelineStateWord(state);
     }
     if (!parallel) return [row];
     const branches = seats.map((seat): Row => ({
@@ -210,6 +221,9 @@ function Session({ row, pipeline, workflow }: { row: Row; pipeline: RolePipeline
 
 function RowDetail({ row, pipeline, workflow }: { row: Row; pipeline: RolePipeline; workflow: TaskWorkflow }) {
   const { seat, stage, index } = row;
+  const matched = matchingRolePipelineSummary(pipeline, workflow.summary);
+  const blockedFinding = rolePipelineEffectiveState(matched ?? workflow.summary) === "blocked" && index === pipeline.current
+    ? (matched?.human_reason ?? "") : "";
   const receipts = pipeline.attempts?.filter((a) => a.stage_index === index && (!seat || a.role === seat.role)).reverse() ?? [];
   // Receipts retain the reporting role and round. A retry can be running again
   // before it has a receipt, while stages before the return point remain valid.
@@ -231,6 +245,12 @@ function RowDetail({ row, pipeline, workflow }: { row: Row; pipeline: RolePipeli
       </div>
       {index === pipeline.current && pipeline.personal_turn?.id && !pipeline.personal_turn.session_key &&
         <span className="text-attention">{t("role-pipeline.delivery_unconfirmed")}</span>}
+      {blockedFinding && (
+        <div data-workflow-blocked-finding className="flex min-w-0 flex-col gap-1">
+          <span className="text-label font-medium text-ink-2">{t("role-pipeline.finding_label")}</span>
+          <span className="whitespace-pre-wrap text-attention">{blockedFinding}</span>
+        </div>
+      )}
       {row.parallel ? (
         stage.verify_seats?.slice(0, 4).map((s) => (s.summary || s.findings?.length) ? (
           <div key={s.role} className="flex min-w-0 flex-col gap-1">
@@ -265,11 +285,15 @@ function RowDetail({ row, pipeline, workflow }: { row: Row; pipeline: RolePipeli
   );
 }
 
-export default function RolePipelineWorkflow({ pipeline, workflow, currentLabel, stopped }: {
+export default function RolePipelineWorkflow({ pipeline, workflow, currentLabel, stopped, todoId, manager, revision, onChanged }: {
   stopped?: StoppedStage;
   pipeline: RolePipeline;
   workflow: TaskWorkflow;
   currentLabel: string;
+  todoId?: string;
+  manager?: string;
+  revision?: number;
+  onChanged?: () => void;
 }) {
   const id = useId();
   const [selected, setSelected] = useState<{ stage: string; role?: string } | null>();
@@ -277,10 +301,18 @@ export default function RolePipelineWorkflow({ pipeline, workflow, currentLabel,
   const chosen = rows.find((r) => selected === undefined
     ? r.index === pipeline.current && !r.seat
     : r.stage.id === selected?.stage && r.seat?.role === selected?.role);
+  const summary = workflow.summary;
+  const attention = rolePipelineAttention(summary);
   // One panel follows its trigger in the tab order. Container width, including when the conversation
   // pane opens, determines whether the same panel occupies a second column or unfolds below the row.
   return (
-    <div data-role-pipeline-rail data-role-workflow className="@container/workflow min-w-0 px-2 pb-2 sm:px-3 sm:pb-3">
+    <div data-role-pipeline-rail data-role-workflow data-workflow-attention={attention} className="@container/workflow min-w-0 px-2 pb-2 sm:px-3 sm:pb-3">
+      {(summary.human_reason || attention !== "terminal") && (
+        <div data-workflow-status className="flex min-w-0 flex-col gap-1 px-1 pb-2 text-xs">
+          <PipelineAttentionSummary summary={summary} className="text-xs" />
+          {summary.human_reason && <p data-workflow-human-reason className="m-0 text-ink-2">{summary.human_reason}</p>}
+        </div>
+      )}
       <div className={cx("grid min-w-0 grid-cols-1 items-start gap-x-3",
         chosen && "@xl/workflow:grid-cols-2 @xl/workflow:[grid-template-rows:repeat(var(--workflow-rows),max-content)_auto]")}
         style={{ "--workflow-rows": rows.length } as CSSProperties}>
@@ -343,6 +375,13 @@ export default function RolePipelineWorkflow({ pipeline, workflow, currentLabel,
           );
         })}
       </div>
+      {todoId && (
+        <div className="px-1 pt-1">
+          <PipelineRecoveryActions todoId={todoId} manager={manager} summary={summary}
+            revision={revision ?? summary.revision} onChanged={onChanged} />
+        </div>
+      )}
+      <PipelineTechnicalDetails summary={summary} className="px-1 pt-1" />
     </div>
   );
 }

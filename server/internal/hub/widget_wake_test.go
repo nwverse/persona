@@ -23,11 +23,11 @@ import (
 func TestWidgetWakePace(t *testing.T) {
 	var w widgetWaker
 	t0 := time.Date(2026, 11, 12, 9, 0, 0, 0, time.UTC)
-	c := widgetCounts{needsYou: 1, working: 2}
-	if !w.due("phone", c, t0) {
+	c := widgetCounts{NeedsYou: 1, Working: 2}
+	if !w.Due("phone", c, t0) {
 		t.Fatal("first time: not due")
 	}
-	w.wrote("phone", c, t0)
+	w.Wrote("phone", c, t0)
 	cases := []struct {
 		name  string
 		c     widgetCounts
@@ -35,24 +35,24 @@ func TestWidgetWakePace(t *testing.T) {
 		due   bool
 	}{
 		{"same counts, soon", c, time.Minute, false},
-		{"needs you changed, at once", widgetCounts{needsYou: 2, working: 2}, time.Second, true},
-		{"needs you back to none, at once", widgetCounts{needsYou: 0, working: 2}, time.Second, true},
-		{"working changed, within the gap", widgetCounts{needsYou: 1, working: 3}, widgetGap - time.Second, false},
-		{"working changed, after the gap", widgetCounts{needsYou: 1, working: 3}, widgetGap, true},
-		{"finished changed, after the gap", widgetCounts{needsYou: 1, working: 2, unread: 1}, widgetGap, true},
-		{"intake changed, within the gap", widgetCounts{needsYou: 1, working: 2, intake: 1}, widgetGap - time.Second, false},
-		{"intake changed, at the gap", widgetCounts{needsYou: 1, working: 2, intake: 2}, widgetGap, true},
-		{"needs you with intake, at once", widgetCounts{needsYou: 2, working: 2, intake: 3}, time.Second, true},
+		{"needs you changed, at once", widgetCounts{NeedsYou: 2, Working: 2}, time.Second, true},
+		{"needs you back to none, at once", widgetCounts{NeedsYou: 0, Working: 2}, time.Second, true},
+		{"working changed, within the gap", widgetCounts{NeedsYou: 1, Working: 3}, widgetGap - time.Second, false},
+		{"working changed, after the gap", widgetCounts{NeedsYou: 1, Working: 3}, widgetGap, true},
+		{"finished changed, after the gap", widgetCounts{NeedsYou: 1, Working: 2, Unread: 1}, widgetGap, true},
+		{"intake changed, within the gap", widgetCounts{NeedsYou: 1, Working: 2, Intake: 1}, widgetGap - time.Second, false},
+		{"intake changed, at the gap", widgetCounts{NeedsYou: 1, Working: 2, Intake: 2}, widgetGap, true},
+		{"needs you with intake, at once", widgetCounts{NeedsYou: 2, Working: 2, Intake: 3}, time.Second, true},
 		{"nothing changed, before the heartbeat", c, widgetHeartbeat - time.Second, false},
 		{"nothing changed, the heartbeat", c, widgetHeartbeat, true},
 	}
 	for _, tc := range cases {
-		if got := w.due("phone", tc.c, t0.Add(tc.after)); got != tc.due {
+		if got := w.Due("phone", tc.c, t0.Add(tc.after)); got != tc.due {
 			t.Errorf("%s: due = %v, want %v", tc.name, got, tc.due)
 		}
 	}
-	w.forget("phone")
-	if !w.due("phone", c, t0.Add(time.Second)) {
+	w.Forget("phone")
+	if !w.Due("phone", c, t0.Add(time.Second)) {
 		t.Error("forgotten: not due again")
 	}
 }
@@ -81,7 +81,7 @@ func TestWidgetWakePushes(t *testing.T) {
 			t.Fatal(err)
 		}
 		clock := time.Date(2026, 11, 12, 9, 0, 0, 0, time.UTC)
-		h.live.now = func() time.Time { return clock }
+		h.live.SetClock(func() time.Time { return clock })
 		wakes := func() (phone, other int) {
 			return sink.count("phone"), sink.count("other")
 		}
@@ -99,7 +99,7 @@ func TestWidgetWakePushes(t *testing.T) {
 		h.live.wakeWidgets(FleetState{Phase: "working", Working: 1})
 		h.live.wakeWidgets(FleetState{Phase: "working", Working: 2}) // within widgetGap: held
 		checkWakes(1)
-		if h.live.widgets.due("phone", widgetCounts{working: 2}, clock) {
+		if h.live.WidgetDue("phone", widgetCounts{Working: 2}, clock) {
 			t.Fatal("a second change bypassed the inter-wake gap")
 		}
 		h.live.wakeWidgets(FleetState{Phase: "needsYou", NeedsYou: 1, Working: 2})
@@ -110,22 +110,22 @@ func TestWidgetWakePushes(t *testing.T) {
 		// The app went to the background with these counts: it wrote them, so no wake for them after it.
 		h.live.phoneLeft("phone", true)
 		clock = clock.Add(widgetGap)
-		h.live.wakeWidgets(h.live.shownState)
+		h.live.wakeWidgets(h.live.ShownState())
 		checkWakes(2)
-		if h.live.widgets.due("phone", widgetCountsOf(h.live.shownState), clock) {
+		if h.live.WidgetDue("phone", widgetCountsOf(h.live.ShownState()), clock) {
 			t.Fatal("the counts written when the phone left were sent again")
 		}
 		// Intake moves only a widget revision, not the fleet. A held revision is picked up
 		// by the regular tick even if there are no more drinks after this one.
 		h.live.intakeChanged()
-		h.live.wakeWidgets(h.live.shownState)
+		h.live.wakeWidgets(h.live.ShownState())
 		checkWakes(3)
 		clock = clock.Add(time.Second)
 		h.live.intakeChanged()
-		h.live.wakeWidgets(h.live.shownState)
+		h.live.wakeWidgets(h.live.ShownState())
 		checkWakes(3)
 		clock = clock.Add(widgetGap - time.Second)
-		h.live.wakeWidgets(h.live.shownState)
+		h.live.wakeWidgets(h.live.ShownState())
 		checkWakes(4)
 		// An open phone gets the live invalidation and does not need a silent wake. The change comes the way the hub
 		// gets one (relayBroadcastFrom): the app is sent the event, so it is what the app shows when it leaves.
@@ -137,10 +137,10 @@ func TestWidgetWakePushes(t *testing.T) {
 		if err := h.relayBroadcastFrom(assistantwire.AssistantID, json.RawMessage(`{"type":"health_intake"}`)); err != nil {
 			t.Fatal(err)
 		}
-		h.live.wakeWidgets(h.live.shownState)
+		h.live.wakeWidgets(h.live.ShownState())
 		checkWakes(4)
 		h.live.phoneLeft("phone", true)
-		if h.live.widgets.due("phone", h.live.widgetCounts(h.live.shownState), clock) {
+		if h.live.WidgetDue("phone", h.live.widgetCounts(h.live.ShownState()), clock) {
 			t.Fatal("phone leaving forgot the intake revision it displayed")
 		}
 		h.mu.Lock()
@@ -219,7 +219,7 @@ func TestWidgetWakeIntakeNotSentBeforePhoneLeft(t *testing.T) {
 			t.Fatal(err)
 		}
 		clock := time.Date(2026, 11, 12, 9, 0, 0, 0, time.UTC)
-		h.live.now = func() time.Time { return clock }
+		h.live.SetClock(func() time.Time { return clock })
 		open := func() *client {
 			c := &client{phone: true, pushDevice: "phone", out: make(chan []byte, 8)}
 			h.mu.Lock()
@@ -241,7 +241,7 @@ func TestWidgetWakeIntakeNotSentBeforePhoneLeft(t *testing.T) {
 		}
 		leave(phone)
 		clock = clock.Add(widgetGap)
-		h.live.wakeWidgets(h.live.shownState)
+		h.live.wakeWidgets(h.live.ShownState())
 		synctest.Wait()
 		if got := sink.count("phone"); got != 0 {
 			t.Fatalf("woken %d times for the revision the app was sent", got)
@@ -252,7 +252,7 @@ func TestWidgetWakeIntakeNotSentBeforePhoneLeft(t *testing.T) {
 		h.live.intakeChanged()
 		leave(phone)
 		clock = clock.Add(widgetGap)
-		h.live.wakeWidgets(h.live.shownState)
+		h.live.wakeWidgets(h.live.ShownState())
 		synctest.Wait()
 		if got := sink.count("phone"); got != 1 {
 			t.Fatalf("widgets woken %d times after the app left before the revision was sent, want 1", got)

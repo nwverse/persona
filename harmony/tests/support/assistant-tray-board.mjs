@@ -5,6 +5,7 @@ import { foldRunningTaskIds } from '../../entry/src/main/ets/core/AssistantCardT
 import { parseExecutionPermission, resolveExecutionChoice } from '../../entry/src/main/ets/core/ExecutionPermission.ts';
 import { blockedDecisionChoice, resolveBlockedDecisionControls, resolveBlockedDecisionRound } from '../../entry/src/main/ets/core/CardActions.ts';
 import { DEFAULT_NEEDS_YOU_TIME_STRINGS, formatNeedsYouTimeLine, todoAskNeedsYouTime } from '../../entry/src/main/ets/core/NeedsYouTime.ts';
+import { plainPreview } from '../../entry/src/main/ets/core/AgentRowPreview.ts';
 
 const read = path => readFileSync(new URL(`../../entry/src/main/ets/${path}.ets`, import.meta.url), 'utf8');
 const cards = read('components/AssistantCards');
@@ -81,7 +82,7 @@ export function harness(presentation = null) {
     Tokens: node(), PhoneStyle: node(), Motion: node(), ButtonStyles: node(), Haptics: node(),
     Colors: { danger: 'danger', working: 'working' }, Color: {}, ButtonType: {}, FontWeight: {}, TextAlign: {},
     Alignment: {}, HorizontalAlign: {}, BlurStyle: {}, BarState: {},
-    ForEach, Wire, todoDecisionOptions, todoIsUserCheck, resolveBlockedDecisionRound,
+    ForEach, Wire, plainPreview, todoDecisionOptions, todoIsUserCheck, resolveBlockedDecisionRound,
     TaskTrayStartActions: props => starts.push(props),
     boardRowContent: (row, env, time, tint) => rows.push({ row, text: time().text, tint: tint(time().tone) }),
     trayRowContent: (row, env, state, detail, note, time, expandable, expanded) =>
@@ -91,7 +92,7 @@ export function harness(presentation = null) {
   };
   ui.needsTimeTint = helper(panel, 'needsTimeTint', { Colors: ui.Colors });
   const taskBoard = component(board, ['taskBoard', 'boardBucketsOrder', 'boardSectionTitle'], ui);
-  const tray = component(panel, ['trayList', 'trayEmptyText', 'taskRow', 'trayDetail', 'rowNote',
+  const tray = component(panel, ['trayHeader', 'trayList', 'trayEmptyText', 'taskRow', 'trayDetail', 'rowNote',
     'isTrayRowExpandableInPlace', 'trayTodoExpanded', 'todoIsDecisionInteractive', 'todoHasNeedsUserDecision',
     'trayTodoDecisionBody', 'decisionReceipt', 'decisionRoundSuffix', 'summarySnapshotKey', 'summaryStrip'], ui);
   Object.assign(tray, {

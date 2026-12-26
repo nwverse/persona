@@ -3,6 +3,7 @@ package meetingroom
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/nwverse/persona/server/extensions/recording/livealgo"
 )
@@ -60,6 +61,11 @@ func (s *Service) JustMeSend(ctx context.Context, in justMeInput) (justMeResult,
 		Text:        in.Text,
 	})
 
+	if hp, ok := s.agents.(JustMeHost); ok {
+		if res, handled, err := hp.SendJustMeBound(ctx, in, text, msgID); handled {
+			return res, err
+		}
+	}
 	machine, session, hasMain, err := s.mainChat(ctx)
 	if err != nil {
 		return justMeResult{}, err
@@ -68,7 +74,7 @@ func (s *Service) JustMeSend(ctx context.Context, in justMeInput) (justMeResult,
 	if !hasMain || machine == "" {
 		return s.justMeStart(ctx, in, text, msgID, machine)
 	}
-	return s.justMeExisting(ctx, machine, session, text, in.Images, msgID)
+	return s.justMeExisting(ctx, machine, session, text, in.Images, msgID, in.MeetingID)
 }
 
 const justMeMsgPrefix = "just-me-"
@@ -90,10 +96,35 @@ func (s *Service) mainChat(ctx context.Context) (machine, session string, has bo
 	return mc.Machine, mc.Session, true, nil
 }
 
-// markLease takes a provisional Just-me lease through the PR #37338 interface
-// when the session port implements it, otherwise through the rollback-only
-// Port surface. The returned handle always settles exactly once.
-func (s *Service) markLease(machine, session string) *leaseHandle {
+type justMeCheckedPort interface {
+	SessionJustMeMarkChecked(ctx context.Context, machine, session string) (string, error)
+	SessionJustMeRollbackChecked(ctx context.Context, markID string) error
+	SessionJustMeReleaseChecked(ctx context.Context, markID string) error
+}
+
+const justMeSettleTimeout = 3 * time.Second
+
+// markLease takes a provisional Just-me lease. The checked bridge surface is
+// preferred so a failed mark blocks the send; older in-process fakes retain
+// their best-effort lease behavior. The returned handle settles exactly once.
+func (s *Service) markLease(ctx context.Context, machine, session string) (*leaseHandle, error) {
+	if cp, ok := s.sessions.(justMeCheckedPort); ok {
+		markID, err := cp.SessionJustMeMarkChecked(ctx, machine, session)
+		if err != nil {
+			return nil, err
+		}
+		rollback := func() {
+			settleCtx, cancel := context.WithTimeout(context.Background(), justMeSettleTimeout)
+			defer cancel()
+			_ = cp.SessionJustMeRollbackChecked(settleCtx, markID)
+		}
+		release := func() {
+			settleCtx, cancel := context.WithTimeout(context.Background(), justMeSettleTimeout)
+			defer cancel()
+			_ = cp.SessionJustMeReleaseChecked(settleCtx, markID)
+		}
+		return newLeaseHandle(rollback, release), nil
+	}
 	if lp, ok := s.sessions.(justMeLeasePort); ok {
 		rb, rel := lp.SessionJustMeMarkLease(machine, session)
 		if rb == nil {
@@ -102,7 +133,7 @@ func (s *Service) markLease(machine, session string) *leaseHandle {
 		if rel == nil {
 			rel = func() {}
 		}
-		return newLeaseHandle(rb, rel)
+		return newLeaseHandle(rb, rel), nil
 	}
 	rb := s.sessions.SessionJustMeMark(machine, session)
 	if rb == nil {
@@ -110,7 +141,7 @@ func (s *Service) markLease(machine, session string) *leaseHandle {
 	}
 	// The legacy Port has no release endpoint: release is the local no-op that
 	// still closes the handle for leak accounting.
-	return newLeaseHandle(rb, func() {})
+	return newLeaseHandle(rb, func() {}), nil
 }
 
 // justMeStart handles a meeting with no main chat: the session id is derived
@@ -121,7 +152,11 @@ func (s *Service) justMeStart(ctx context.Context, in justMeInput, text, msgID, 
 	// machine at all the old code skipped the mark until the start answered.
 	var provisional *leaseHandle
 	if cfgMachine != "" {
-		provisional = s.markLease(cfgMachine, want)
+		var markErr error
+		provisional, markErr = s.markLease(ctx, cfgMachine, want)
+		if markErr != nil {
+			return justMeResult{}, markErr
+		}
 	}
 
 	res, err := s.agents.StartAgent(ctx, startRequest{
@@ -131,6 +166,8 @@ func (s *Service) justMeStart(ctx context.Context, in justMeInput, text, msgID, 
 		NewSessionID: want,
 		ClientMsgID:  msgID,
 		Machine:      cfgMachine,
+		Mode:         "main",
+		DomainRef:    in.MeetingID,
 	})
 	if err != nil {
 		if provisional != nil {
@@ -160,7 +197,10 @@ func (s *Service) justMeStart(ctx context.Context, in justMeInput, text, msgID, 
 		if provisional != nil {
 			provisional.Rollback()
 		}
-		actual := s.markLease(actualMachine, actualSession)
+		actual, markErr := s.markLease(ctx, actualMachine, actualSession)
+		if markErr != nil {
+			return justMeResult{Machine: actualMachine, Session: actualSession, ClientMsgID: msgID}, markErr
+		}
 		actual.Release()
 	} else if provisional != nil {
 		provisional.Release()
@@ -171,15 +211,20 @@ func (s *Service) justMeStart(ctx context.Context, in justMeInput, text, msgID, 
 
 // justMeExisting sends into the configured main chat: mark, tell the book the
 // owner spoke, then send. Only a known undelivered failure rolls back.
-func (s *Service) justMeExisting(ctx context.Context, machine, session, text string, images []imageInput, msgID string) (justMeResult, error) {
-	handle := s.markLease(machine, session)
+func (s *Service) justMeExisting(ctx context.Context, machine, session, text string, images []imageInput, msgID, meetingID string) (justMeResult, error) {
+	handle, err := s.markLease(ctx, machine, session)
+	if err != nil {
+		return justMeResult{}, err
+	}
 	s.agents.UserSpoke(machine, session)
-	err := s.agents.SendTurn(ctx, sendRequest{
+	err = s.agents.SendTurn(ctx, sendRequest{
 		Machine:     machine,
 		Session:     session,
 		Text:        text,
 		Images:      images,
 		ClientMsgID: msgID,
+		Mode:        "main",
+		DomainRef:   meetingID,
 	})
 	if err != nil {
 		if sendNotDelivered(err, s.classifyDelivery) {

@@ -46,6 +46,73 @@ public nonisolated struct UsageWindow: Decodable, Hashable, Sendable {
     public var key: String { "\(label):\(windowMinutes):\(model ?? "")" }
 }
 
+/// How an Antigravity account is used now (#34632): active on the named computers, cooling until its
+/// quota recovers, or waiting in standby. Additive and absent from older responses; a state from a newer
+/// response decodes to `State.unknown(raw)` and renders no line rather than failing decoding.
+public nonisolated struct UsageAccountUse: Decodable, Hashable, Sendable {
+    /// The closed set of account-use states (docs/architecture/evolution-guide.md "A strongly typed core").
+    /// A value the hub adds later decodes to `.unknown(raw)`; callers handle it exhaustively.
+    public enum State: Codable, Hashable, Sendable {
+        case active
+        case cooling
+        case standby
+        /// A state this build does not know, preserving the hub's raw wire value.
+        case unknown(String)
+
+        /// The exact wire string this state encodes as.
+        public var rawValue: String {
+            switch self {
+            case .active: return "active"
+            case .cooling: return "cooling"
+            case .standby: return "standby"
+            case .unknown(let raw): return raw
+            }
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            let raw = (try? container.decode(String.self)) ?? ""
+            switch raw {
+            case "active": self = .active
+            case "cooling": self = .cooling
+            case "standby": self = .standby
+            default: self = .unknown(raw)
+            }
+        }
+
+        public func encode(to encoder: Encoder) throws {
+            var container = encoder.singleValueContainer()
+            try container.encode(rawValue)
+        }
+    }
+
+    public var state: State
+    /// Display names of the computers running on this account while active.
+    public var activeOn: [String]
+    /// Earliest recovery time while cooling; nil when the response omits it.
+    public var coolingUntil: Date?
+
+    public enum CodingKeys: String, CodingKey {
+        case state
+        case activeOn = "active_on"
+        case coolingUntil = "cooling_until"
+    }
+
+    public init(state: State, activeOn: [String] = [], coolingUntil: Date? = nil) {
+        self.state = state
+        self.activeOn = activeOn
+        self.coolingUntil = coolingUntil
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        state = (try? c.decodeIfPresent(State.self, forKey: .state)) ?? .unknown("")
+        activeOn = (try? c.decodeIfPresent([String].self, forKey: .activeOn)) ?? []
+        coolingUntil = (try? c.decodeIfPresent(String.self, forKey: .coolingUntil))
+            .flatMap { $0.flatMap(JSON.parseDate) }
+    }
+}
+
 public nonisolated struct UsageAccount: Decodable, Hashable, Sendable, Identifiable {
     public var id: String
     public var provider: String
@@ -56,6 +123,7 @@ public nonisolated struct UsageAccount: Decodable, Hashable, Sendable, Identifia
     public var stale: Bool
     /// When it turns stale if nothing newer comes (#1905): kept numbers are judged again against it (`live`).
     public var staleAt: Date?
+    public var hideStaleWindows: Bool = false
     /// Where the numbers came from (#2595): an agent's files on one of the computers, and/or gateways by name.
     public var local: Bool
     public var sources: [String]
@@ -63,20 +131,23 @@ public nonisolated struct UsageAccount: Decodable, Hashable, Sendable, Identifia
     public var machines: [String]
     /// Per-machine local launcher names whose readings backed this account (e.g. `{"m1": ["agy", "agy-alt"]}`).
     public var machineLaunchers: [String: [String]]
+    /// How an Antigravity account is used now (#34632); absent for other providers and from older responses.
+    public var use: UsageAccountUse?
     /// Why a gateway's numbers are old: "error" (it could not read this account just now) or, when its own last read
     /// failed, "rejected" (the key was turned away), "unreachable" or "failed" (docs/server/usage-windows.md).
     public var problem: String?
 
     public enum CodingKeys: String, CodingKey {
-        case id, provider, name, plan, windows, stale, local, sources, machines, problem
+        case id, provider, name, plan, windows, stale, local, sources, machines, problem, use
         case sampledAt = "sampled_at"
         case staleAt = "stale_at"
+        case hideStaleWindows = "hide_stale_windows"
         case machineLaunchers = "machine_launchers"
     }
 
     public init(id: String, provider: String, name: String, plan: String? = nil, windows: [UsageWindow], sampledAt: Date?,
          stale: Bool = false, staleAt: Date? = nil, local: Bool = false, sources: [String] = [], machines: [String] = [],
-         machineLaunchers: [String: [String]] = [:], problem: String? = nil) {
+         machineLaunchers: [String: [String]] = [:], use: UsageAccountUse? = nil, problem: String? = nil) {
         self.id = id
         self.provider = provider
         self.name = name
@@ -89,6 +160,7 @@ public nonisolated struct UsageAccount: Decodable, Hashable, Sendable, Identifia
         self.sources = sources
         self.machines = machines
         self.machineLaunchers = machineLaunchers
+        self.use = use
         self.problem = problem
     }
 
@@ -101,11 +173,14 @@ public nonisolated struct UsageAccount: Decodable, Hashable, Sendable, Identifia
         windows = try c.decodeIfPresent([UsageWindow].self, forKey: .windows) ?? []
         sampledAt = (try? c.decodeIfPresent(String.self, forKey: .sampledAt)).flatMap { $0.flatMap(JSON.parseDate) }
         stale = try c.decodeIfPresent(Bool.self, forKey: .stale) ?? false
+        hideStaleWindows = try c.decodeIfPresent(Bool.self, forKey: .hideStaleWindows) ?? false
         staleAt = (try? c.decodeIfPresent(String.self, forKey: .staleAt)).flatMap { $0.flatMap(JSON.parseDate) }
         local = try c.decodeIfPresent(Bool.self, forKey: .local) ?? false
         sources = try c.decodeIfPresent([String].self, forKey: .sources) ?? []
         machines = try c.decodeIfPresent([String].self, forKey: .machines) ?? []
         machineLaunchers = try c.decodeIfPresent([String: [String]].self, forKey: .machineLaunchers) ?? [:]
+        // A malformed `use` must not cost the whole account row: older and newer hubs both keep decoding the rest.
+        use = try? c.decodeIfPresent(UsageAccountUse.self, forKey: .use)
         problem = try c.decodeIfPresent(String.self, forKey: .problem)
     }
 }
@@ -224,6 +299,7 @@ public nonisolated enum UsageWindows {
             var a = a
             a.windows = a.windows.filter { $0.resetsAt.map { $0 > now } ?? true }
             if let at = a.staleAt, now >= at { a.stale = true }
+            if a.stale && a.hideStaleWindows { return nil }
             return a.windows.isEmpty ? nil : a
         }
     }
@@ -368,6 +444,55 @@ public nonisolated enum UsageWindows {
         case "failed": String(localized: "Couldn't read the gateway; showing the last numbers")
         case "error": String(localized: "The gateway couldn't read this account; showing the numbers it saved")
         default: ""
+        }
+    }
+
+    /// The semantic dot colour of an account's current-use line, matching the web popover's green / amber / grey dots.
+    public enum UseTone: Equatable, Sendable { case active, cooling, standby }
+
+    /// One account's current-use status line (#34632): its tone (for the dot) and the plain-language text.
+    public struct UseLine: Equatable, Sendable {
+        public var tone: UseTone
+        public var text: String
+
+        public init(tone: UseTone, text: String) {
+            self.tone = tone
+            self.text = text
+        }
+    }
+
+    /// The one line under an Antigravity account saying how it is used now (#34632), matching the web and Android
+    /// wording: where it works, that its used-up quota is cooling down, or that it stands by. `accountsWithUse`
+    /// is how many accounts in the same provider card carry a `use`, so a lone standby account stays quiet.
+    /// An unknown state, an active row without a machine name, or a cooling row without a recovery time says nothing.
+    public static func accountUseLine(_ use: UsageAccountUse?, accountsWithUse: Int, now: Date = .now,
+                                      calendar: Calendar = .current) -> UseLine? {
+        guard let use else { return nil }
+        let reset: String? = {
+            guard let at = use.coolingUntil else { return nil }
+            let label = resetLabel(at, now: now, calendar: calendar)
+            return label.isEmpty ? nil : label
+        }()
+        switch use.state {
+        case .active:
+            let machines = use.activeOn
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: ", ")
+            guard !machines.isEmpty else { return nil }
+            if let reset {
+                return UseLine(tone: .active, text: String(localized: "In use on \(machines) · quota used up · \(reset)"))
+            }
+            return UseLine(tone: .active, text: String(localized: "In use on \(machines)"))
+        case .cooling:
+            guard let reset else { return nil }
+            return UseLine(tone: .cooling, text: String(localized: "Quota used up · \(reset)"))
+        case .standby:
+            guard accountsWithUse > 1 else { return nil }
+            return UseLine(tone: .standby, text: String(localized: "Standby"))
+        case .unknown:
+            // A state this build does not know says nothing rather than guessing.
+            return nil
         }
     }
 

@@ -12,11 +12,17 @@ import (
 	"sync/atomic"
 
 	"github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/exttools"
+	"github.com/nwverse/persona/server/internal/assistant/healthtell"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/collabwire"
 	"github.com/nwverse/persona/server/internal/devices"
+	"github.com/nwverse/persona/server/internal/extension/hostmodule"
 	"github.com/nwverse/persona/server/internal/extmgr"
+	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/recordinghost"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 type LocalBus interface {
@@ -37,7 +43,7 @@ type SecretFill interface {
 
 type Recording interface {
 	ServeSocket(http.ResponseWriter, *http.Request)
-	RecordingCapture() recordinghost.Capture
+	RecordingCapture() recordingwire.Capture
 }
 
 type Assistant interface {
@@ -79,8 +85,57 @@ func (peers *Peers) NewExtensions(opts extmgr.Options, bus LocalBus, assistant A
 	opts.DispatchCollabTurn = assistant.DispatchCollabTurn
 	opts.Ask, opts.AskPrepared = assistant.AskCard, assistant.AskPreparedCard
 	opts.SecretFillReady, opts.ApproveSecretFill = assistant.SecretFillReady, assistant.ApproveSecretFill
-	opts.AssistantSocket, opts.RecordingCapture = assistant.ServeSocket, assistant.RecordingCapture
-	host := extmgr.New(opts)
+	opts.AssistantSocket = assistant.ServeSocket
+	opts.RecordingCapture = func() any { return assistant.RecordingCapture() }
+	if bridge, ok := assistant.(interface{ RecordingBridge() any }); ok {
+		opts.RecordingBridge = bridge.RecordingBridge
+	}
+	if runtime, ok := assistant.(interface {
+		RecordingRuntime() *meetingbook.RecordingRuntime
+	}); ok {
+		opts.RecordingRuntime = runtime.RecordingRuntime()
+	}
+	if opts.ClaimedModule == nil {
+		if store, ok := opts.Store.(healthhost.OwnershipStore); ok {
+			opts.ClaimedModule = healthhost.ClaimedModule(store)
+		}
+	}
+	var healthManager *extmgr.Manager
+	if opts.ClaimedModule != nil {
+		managerID := opts.ManagerID
+		if managerID == "" {
+			managerID = assistantwire.AssistantID
+		}
+		healthSource := &healthMigrationManagerForwarder{current: &healthManager}
+		opts.ClaimMigration = newHealthClaimMigrationService(managerID, opts.Store, healthSource)
+	}
+	// The Health builtin-space policy is composed here; extmgr itself stays domain-neutral. The Manager is created
+	// after the closures, so the policy binds to the live Manager through this forwarder.
+	var healthSpace *healthtell.SpacePolicy
+	opts.HostSpaceBound = healthtell.Bound
+	opts.HostTools = func(extensionID string) []extmgr.HostToolDecl {
+		if extensionID != healthhost.ProviderID {
+			return nil
+		}
+		out := make([]extmgr.HostToolDecl, 0, len(healthhost.DeviceToolNames()))
+		for _, name := range healthhost.DeviceToolNames() {
+			access := "read"
+			if healthhost.DeviceWriteTool(name) {
+				access = "write"
+			}
+			out = append(out, extmgr.HostToolDecl{ID: hostmodule.HostToolID(name), Access: access})
+		}
+		return out
+	}
+	opts.HostSpaceAdmit = func(ctx context.Context, extensionID, toolID string, call exttools.SpaceCall, binding exttools.SpaceBinding) bool {
+		if healthSpace == nil {
+			return false
+		}
+		return healthSpace.Admit(ctx, extensionID, toolID, call, binding)
+	}
+	healthManager = extmgr.New(opts)
+	host := healthManager
+	healthSpace = healthtell.NewSpacePolicy(host)
 	peers.host.Store(&generation{host, host.Run})
 	return host
 }

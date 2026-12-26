@@ -5,6 +5,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"os"
@@ -17,6 +18,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
@@ -114,7 +118,7 @@ func TestCodexStartSettingsWithoutEffortOnSharedDaemon(t *testing.T) {
 				if err := os.WriteFile(n.codexConfigPath(), []byte("developer_instructions = 'Configured policy.'\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				prompt = taskFallback("Review the change.", e.TaskInstructions)
+				prompt = nodekit.TaskFallback("Review the change.", e.TaskInstructions)
 			}
 			s, err := n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", append([]string{"codex"}, tc.flags...), e, prompt, "w1", "", "")
 			if err != nil {
@@ -210,7 +214,7 @@ func TestCodexStartThreadTracksImmediateFileChange(t *testing.T) {
 		return map[string]any{"thread": map[string]any{"id": remoteOther}}, method == "thread/start"
 	}
 	rf.mu.Unlock()
-	prepared, err := n.prepareCodexEffort(t.Context(), n.defaultHost().(host.Launcher), []string{"codex"}, cwd, modelExecution{})
+	prepared, err := n.prepareCodexEffort(t.Context(), n.defaultHost().(host.Launcher), []string{"codex"}, cwd, modelExecution{}, "")
 	if err != nil || prepared == nil || prepared.raw != remoteOther {
 		t.Fatalf("prepare new thread: %+v, %v", prepared, err)
 	}
@@ -1106,4 +1110,109 @@ func TestCodexPreparedBackendLaunchFailureRecoveryAndFailClosed(t *testing.T) {
 			t.Fatalf("adopted pane cleared Launch receipt: %+v", e.RecordedLaunch())
 		}
 	})
+}
+
+// A new thread's first message goes over the connection that made the thread, whatever else happens to the shared
+// app-server's connections meanwhile, and once.
+func TestCodexFirstMessageGoesOverItsOwnConnection(t *testing.T) {
+	const wait = 4 * time.Second
+	for _, tc := range []struct {
+		name          string
+		listed, loses bool          // the other connection lists the thread too; its own is lost
+		back          time.Duration // after which its own is there again (0: never)
+		slow          time.Duration // the terminal takes that long
+		over          string        // the connection that takes the message ("": none does)
+	}{
+		{"another connection lists the thread too", true, false, 0, 0, "local"},
+		{"a busy computer, the message is ten seconds late", false, false, 0, 10 * time.Second, "local"},
+		{"its connection is lost and back", false, true, wait / 2, 0, "local"},
+		{"its connection is lost, another has the thread", true, true, 0, 0, "other"},
+		{"its connection is lost, several have the thread", true, true, 0, 0, "none of them"},
+		{"its connection stays lost", false, true, 0, 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			codexstart.SetFirstSendWaitForTest(t, wait)
+			n, f, cwd, rf, endpoint := codexStartSettingsFixture(t)
+			own := proto.CodexServer{ID: "local", Home: canonicalCodexHome(n.codexHome(), n.home), Endpoint: endpoint}
+			connect := func(id string) *codexRemote { // under another name of the home
+				alias := filepath.Join(n.home, id)
+				if err := os.Symlink(n.codexHome(), alias); err != nil {
+					t.Fatal(err)
+				}
+				return connectFixtureEndpoint(t, n, n.codexHome(), id, codexhome.ControlEndpoint(alias))
+			}
+			other := connect("other")
+			others := []*codexRemote{other}
+			if tc.over == "none of them" {
+				others = append(others, connect("third"))
+			}
+			n.codices.mu.Lock()
+			made := n.codices.remotes[own.ID]
+			n.codices.mu.Unlock()
+			var typed time.Time
+			f.after(func(c herdrCall) { // the thread is made, its terminal not up yet
+				if c.Method != "pane.send_input" || !strings.Contains(str(c.Params["text"]), "codex-start") {
+					return
+				}
+				typed = time.Now()
+				if tc.listed || tc.slow > 0 {
+					rf.mu.Lock()
+					rf.threads = []string{remoteRaw}
+					rf.mu.Unlock()
+				}
+				if tc.slow > 0 {
+					f.setScreen("w1:p2", "")
+					time.AfterFunc(tc.slow, func() { // the other connection found the thread by itself meanwhile
+						if _, _, err := n.codexOwner(remoteRaw); !errors.Is(err, errCodexMultipleOwners) {
+							t.Errorf("the thread has one owner after %v: %v", tc.slow, err)
+						}
+						f.setScreen("w1:p2", cxReady)
+					})
+				}
+				if tc.listed {
+					for _, c := range others {
+						if err := c.refresh(); err != nil {
+							t.Error(err)
+						}
+					}
+					if _, _, err := n.codexOwner(remoteRaw); !errors.Is(err, errCodexMultipleOwners) {
+						t.Errorf("the thread has one owner: %v", err)
+					}
+				}
+				if tc.loses {
+					made.close()
+				}
+				if tc.back > 0 {
+					time.AfterFunc(tc.back, func() {
+						rf.mu.Lock()
+						rf.threads = []string{remoteRaw} // not before: the other connection looks now and then
+						rf.mu.Unlock()
+						n.ensureCodexRemote(t.Context(), own)
+					})
+				}
+			})
+			s, err := n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", []string{"codex"}, modelExecution{Model: "example"}, "Review the change.", "w1", "", "")
+			took, sent := time.Since(typed), 0
+			for _, turn := range rf.sent("turn/start") {
+				if turn["input"].([]any)[0].(map[string]any)["text"] == "Review the change." {
+					sent++
+				}
+			}
+			if tc.over == "" || tc.over == "none of them" { // with several there is nothing to wait for
+				if rpcCode(err) != "codex_read_only" || sent != 0 || (took < wait) != (tc.over != "") {
+					t.Fatalf("refused with %v after %v; the message went in %d times", err, took, sent)
+				}
+				return
+			}
+			if err != nil || s.SessionID != remoteRaw || sent != 1 || took < tc.back+tc.slow {
+				t.Fatalf("started = %+v, %v after %v; the message went in %d times", s, err, took, sent)
+			}
+			other.mu.Lock()
+			joined := other.threads[remoteRaw].joined // a connection joins the thread it sends to
+			other.mu.Unlock()
+			if joined != (tc.over == "other") {
+				t.Fatalf("the message went over the other connection: %v", joined)
+			}
+		})
+	}
 }

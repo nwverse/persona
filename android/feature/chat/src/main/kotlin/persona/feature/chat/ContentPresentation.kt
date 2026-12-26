@@ -61,24 +61,24 @@ internal data class MessageModel(
     val contexts: List<MessageContext> = emptyList(),
     /** The user's answer from an assistant's card: the hub's trailing `<persona-action>` tag, not shown ("From card"). */
     val fromCard: Boolean = false,
-    /** Files sent with it as `<persona-file>` tags (a video, a recording…): cards above the bubble, not tag text. */
+    /** Files sent with it as `<persona-file>` tags (a video, a recording...): cards above the bubble, not tag text. */
     val attached: List<AttachedFile> = emptyList(),
     /** [fromCard]'s tag: the card it answered and the form's values ([CardReplyNote]). */
     val cardTag: persona.core.domain.views.PersonaActionTag? = null,
 ) {
     /** What it says without its contexts: what the long-press menu copies, shares and quotes. */
-    val plain: String get() = parts.mapNotNull {
+    val plain: String get() = stripSupervisionMarkers(parts.mapNotNull {
         when (it) {
             is MessagePart.Text -> it.text
             is MessagePart.Source -> it.text.takeIf(String::isNotBlank)
         }
-    }.joinToString("\n\n")
+    }.joinToString("\n\n"))
 }
 
 private val legacyCompactionRecoveryTitles = setOf(
     "Compaction recovery",
-    "压缩恢复块", // i18n-ignore: canonical persisted prompt title
-    "圧縮後の復元", // i18n-ignore: canonical persisted prompt title
+    "\u538b\u7f29\u6062\u590d\u5757", // i18n-ignore: canonical persisted prompt title
+    "\u5727\u7e2e\u5f8c\u306e\u5fa9\u5143", // i18n-ignore: canonical persisted prompt title
 )
 
 /**
@@ -357,7 +357,7 @@ internal fun patchDiff(patch: String, change: String?): ToolDiff {
 
 /**
  * The lines of a unified diff with their old / new line numbers (the old App's `DiffText.parse`). Hunk headers and
- * notes (`\ No newline at end of file`, `Binary files …`) are kept as quiet lines, signed `@`; file headers are dropped.
+ * notes (`\ No newline at end of file`, `Binary files ...`) are kept as quiet lines, signed `@`; file headers are dropped.
  */
 internal fun unifiedDiffLines(diff: String): List<DiffLine> = buildList {
     var old = 0
@@ -486,7 +486,7 @@ internal data class ToolPresentation(
     /** What a tool no table knows is about, under its name in words ([detail]); the running line says it after them. */
     val about: String? = null,
 ) {
-    /** The running line's words for this call: "Reading x", a named tool's "Operate computer x", "GitHub · Create issue x". */
+    /** The running line's words for this call: "Reading x", a named tool's "Operate computer x", "GitHub - Create issue x". */
     fun running(res: Resources): String = when {
         !named -> res.getString(kind.running, title)
         title == verb -> about?.let { res.getString(R.string.chat_tool_running_named, verb, it) } ?: verb
@@ -529,7 +529,7 @@ internal fun toolPresentation(res: Resources, item: Item, names: ToolNames = Too
     // A few tools say what this call did from its input ("Complete to-do", "Find references"; iOS ToolPresentation.verb(call)).
     val call = if (name.isNotEmpty()) persona.core.domain.callToolVerb(name, item.toolInput)?.resolve(res) else null
     // Persona's own tools, the computer's and the phone's have words of their own (iOS ToolPresentation.verb); any
-    // other reads its name in words, another server's MCP tool as "GitHub · Create issue" (#2986), never "Use". Claude Code's
+    // other reads its name in words, another server's MCP tool as "GitHub - Create issue" (#2986), never "Use". Claude Code's
     // task list, TodoWrite's successor, is the Update kind and has iOS's words for each call ("Add to-do").
     val taskList = persona.core.domain.toolBaseName(name) in setOf("TaskCreate", "TaskUpdate", "TaskList")
     val table = if ((kind == ToolVerb.Use || taskList) && name.isNotEmpty()) call ?: persona.core.domain.namedToolVerb(name)?.resolve(res) else null
@@ -555,7 +555,7 @@ internal fun toolPresentation(res: Resources, item: Item, names: ToolNames = Too
         val command = input?.string("command")?.lineSequence()?.firstOrNull().orEmpty()
         return ToolPresentation(command.ifBlank { res.getString(R.string.chat_tool_command) }, verb, input?.string("description"), mono = true, kind = kind)
     }
-    // A computer_run with steps or a script says what it does (iOS ComputerSteps): "MacBook · Click AC → 6 → ×", the Mac as
+    // A computer_run with steps or a script says what it does (iOS ComputerSteps): "MacBook - Click AC -> 6 -> x", the Mac as
     // the user knows it.
     val subject = ComputerSteps.runSubject(name, input, names::machine)?.resolve(res)
         ?: persona.core.domain.toolSubjectText(item, machine = names::machine).resolve(res).trim()
@@ -578,38 +578,55 @@ internal fun WorkItem.Folded.stepCount(): Int = item.fold?.let { it.tools + it.t
  * what the header says, "Waiting for you", with no time: nothing is at work.
  */
 internal fun workSummary(res: Resources, line: ChatLine.Work, recordedDuration: Long?, now: Instant? = null,
-    waiting: Boolean = false, names: ToolNames = ToolNames(), awaitingSteps: Set<String> = emptySet()): String {
+    waiting: Boolean = false, names: ToolNames = ToolNames(), awaitingSteps: Set<String> = emptySet()): String =
+    workLineLabel(res, line, recordedDuration, now, waiting, names, awaitingSteps).text
+
+/** Keep a measured tail separate from command text, which can itself contain separators and times. */
+internal data class WorkLineLabel(val words: String, val end: String = "") {
+    val text: String get() = if (end.isEmpty()) words else "$words · $end"
+}
+
+internal fun workLineLabel(res: Resources, line: ChatLine.Work, recordedDuration: Long?, now: Instant? = null,
+    waiting: Boolean = false, names: ToolNames = ToolNames(), awaitingSteps: Set<String> = emptySet()): WorkLineLabel {
     val awaitingTools = if (awaitingSteps.isEmpty()) 0 else line.steps.count { it is WorkItem.Tool && it.call.id in awaitingSteps }
-    if (line.live && awaitingTools > 0) return res.getString(R.string.chat_approval_step_waiting)
-    if (line.live && waiting) return res.getString(R.string.chat_chrome_status_needs_you)
-    // As iOS's work line (#4339 C5): while it runs, the step it is on ("Reading a.kt +2 · 39 s"), else "Working 39 s ·
-    // Tools 2 · Thinking 1"; done, "Tools 3 · Thinking 1 · 1m 20s".
-    val counts = workCounts(res, line.steps)
+    if (line.live && awaitingTools > 0) return WorkLineLabel(res.getString(R.string.chat_approval_step_waiting))
+    if (line.live && waiting) return WorkLineLabel(res.getString(R.string.chat_chrome_status_needs_you))
+    // As iOS's work line (#4339 C5): while it runs, the step it is on ("Reading a.kt +2 - 39 s"), else "Working 39 s -
+    // Tools 2 - Thinking 1"; done, "Tools 3 - Thinking 1 - 1m 20s".
     if (line.live) {
-        val elapsed = now?.let { n -> line.start?.let { workDuration(res, java.time.Duration.between(it, n).seconds) } }
-        workNow(res, line.steps, names)?.let { (words, more) ->
-            val lead = if (more > 0) " +$more" else ""
-            return if (elapsed == null) words + lead else "$words$lead · $elapsed"
-        }
-        return (listOf(elapsed?.let { res.getString(R.string.chat_work_working_for, it) } ?: res.getString(R.string.chat_work_working)) + counts)
-            .joinToString(" · ")
+        return runningWorkLabel(res, line.steps, names).at(res, now?.let(line::elapsedSeconds))
     }
-    val parts = counts + listOfNotNull(recordedDuration?.takeIf { it >= 0 }?.let { workDuration(res, it) })
-    var summary = if (parts.isEmpty()) {
-        if (awaitingTools > 0) res.getString(R.string.chat_approval_step_waiting) else res.getString(R.string.chat_work_done)
-    } else parts.joinToString(" · ")
+    val parts = workCounts(res, line.steps) + listOfNotNull(recordedDuration?.takeIf { it >= 0 }?.let { workDuration(res, it) })
+    var end = parts.lastOrNull() ?: res.getString(if (awaitingTools > 0) R.string.chat_approval_step_waiting else R.string.chat_work_done)
     val deniedTools = line.steps.count { it is WorkItem.Tool && it.call.id !in awaitingSteps && it.call.isApprovalDenied() }
     val failedTools = line.steps.count { it is WorkItem.Tool && it.call.id !in awaitingSteps && it.call.failed && !it.call.isApprovalDenied() }
     val unresolvedTools = line.steps.count { it is WorkItem.Tool && it.call.id !in awaitingSteps && it.call.running }
     if (awaitingTools > 0 && parts.isNotEmpty())
-        summary = res.getQuantityString(R.plurals.chat_approval_work_waiting, awaitingTools, summary, awaitingTools)
+        end = res.getQuantityString(R.plurals.chat_approval_work_waiting, awaitingTools, end, awaitingTools)
     if (deniedTools > 0)
-        summary = res.getQuantityString(R.plurals.chat_approval_work_declined, deniedTools, summary, deniedTools)
+        end = res.getQuantityString(R.plurals.chat_approval_work_declined, deniedTools, end, deniedTools)
     if (failedTools > 0)
-        summary = res.getQuantityString(R.plurals.chat_work_failed, failedTools, summary, failedTools)
+        end = res.getQuantityString(R.plurals.chat_work_failed, failedTools, end, failedTools)
     if (unresolvedTools > 0)
-        summary = res.getQuantityString(R.plurals.chat_work_unresolved, unresolvedTools, summary, unresolvedTools)
-    return summary
+        end = res.getQuantityString(R.plurals.chat_work_unresolved, unresolvedTools, end, unresolvedTools)
+    return if (parts.size <= 1) WorkLineLabel(end) else WorkLineLabel(parts.dropLast(1).joinToString(" · "), end)
+}
+
+/** Resolve tool names and count steps only when the work changes. A clock tick only formats the elapsed time. */
+internal class RunningWorkLabel(private val action: String?, private val counts: List<String>) {
+    fun text(res: Resources, seconds: Long?): String = at(res, seconds).text
+
+    fun at(res: Resources, seconds: Long?): WorkLineLabel {
+        val elapsed = seconds?.let { workDuration(res, it) }
+        if (action != null) return WorkLineLabel(action, elapsed.orEmpty())
+        val working = elapsed?.let { res.getString(R.string.chat_work_working_for, it) } ?: res.getString(R.string.chat_work_working)
+        return WorkLineLabel((listOf(working) + counts).joinToString(" · "))
+    }
+}
+
+internal fun runningWorkLabel(res: Resources, steps: List<WorkItem>, names: ToolNames): RunningWorkLabel {
+    val action = workNow(res, steps, names)?.let { (words, more) -> if (more > 0) "$words +$more" else words }
+    return RunningWorkLabel(action, if (action == null) workCounts(res, steps) else emptyList())
 }
 
 /** "Tools 3", "Thinking 1", "Replies 1": what a work line did, a fold counted as what it stands for (iOS `WorkSummary`). */

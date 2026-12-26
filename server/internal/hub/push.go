@@ -3,7 +3,6 @@ package hub
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net"
 	"net/http"
 	"net/url"
@@ -14,18 +13,16 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
-
-// errCredentialRevoked is returned when a push registration, prefs update, or web push subscription
-// races with or follows revocation of its authenticating credential.
-var errCredentialRevoked = errors.New("credential revoked")
 
 // Device is an iPhone, a Mac or a Watch that wants push notifications.
 type Device = db.Device
@@ -151,7 +148,21 @@ type Pusher struct {
 
 	maintenanceWake     chan struct{}
 	maintenanceDeferred bool
-	pendingForgets      []Device
+	regEpochs           pushapp.EpochFence
+	pendingForgets      pushapp.PendingForgets[Device]
+}
+
+func (p *Pusher) writeGate() pushapp.WriteGate {
+	if p == nil {
+		return pushapp.WriteGate{}
+	}
+	return p.quiesce.writeGate()
+}
+
+// settleDelivery finalizes transport outcome tracking and burst-cap settlement together.
+func (p *Pusher) settleDelivery(tracker *pushDeliveryTracker, burstRes pushburst.Reservation, liveDelivered, delivered bool) {
+	tracker.setLiveDelivered(liveDelivered)
+	p.settleBurst(burstRes, delivered)
 }
 
 // deviceStoreTimeout: how long a device row write may take before it gives up (the pool has no statement_timeout).
@@ -269,7 +280,7 @@ func (p *Pusher) registerContext(ctx context.Context, d Device) error {
 	p.saveMu.Lock()
 	defer p.saveMu.Unlock()
 	if p.isRevoked(d.Credential) || p.isRevoked(d.CredentialID) {
-		return errCredentialRevoked
+		return pushapp.ErrCredentialRevoked
 	}
 	d.RelayURL = strings.TrimRight(d.RelayURL, "/")
 	if d.RelayURL != "" && !validRelayURL(d.RelayURL) {
@@ -302,7 +313,7 @@ func (p *Pusher) registerContext(ctx context.Context, d Device) error {
 	// A failed enrollment must not expose an unpersisted APNs target to sends.
 	if err := p.writeDeviceIn(ctx, d); err != nil {
 		if p.isRevoked(d.Credential) || p.isRevoked(d.CredentialID) {
-			return errCredentialRevoked
+			return pushapp.ErrCredentialRevoked
 		}
 		return err
 	}
@@ -316,10 +327,8 @@ func (p *Pusher) registerContext(ctx context.Context, d Device) error {
 				(d.Credential != "" && (existing.Credential == d.Credential || existing.CredentialID == d.Credential)) ||
 				(d.CredentialID != "" && (existing.Credential == d.CredentialID || existing.CredentialID == d.CredentialID))
 			if owned {
-				delete(p.devices, d.DeviceID)
-				delete(p.failed, d.DeviceID)
-				delete(p.replaced, d.DeviceID)
-				delete(p.acceptedDirty, d.DeviceID)
+				p.dropDeviceLocked(d.DeviceID)
+				p.pendingForgets.Prune(func(x Device) bool { return x.DeviceID == d.DeviceID })
 				removed = true
 			}
 		}
@@ -328,7 +337,7 @@ func (p *Pusher) registerContext(ctx context.Context, d Device) error {
 			p.changed()
 		}
 		p.deleteRow(d)
-		return errCredentialRevoked
+		return pushapp.ErrCredentialRevoked
 	}
 	d.Registering = false
 	defer p.changed() // after mu is let go
@@ -339,16 +348,15 @@ func (p *Pusher) registerContext(ctx context.Context, d Device) error {
 	}
 	for id, old := range p.devices {
 		if id != d.DeviceID && db.SamePushInstallation(old, d) {
-			delete(p.devices, id)
-			delete(p.failed, id)
-			delete(p.replaced, id)
-			delete(p.acceptedDirty, id)
+			p.dropDeviceLocked(id)
+			p.pendingForgets.Prune(func(x Device) bool { return x.DeviceID == id })
 		}
 	}
 	if latest := p.devices[d.DeviceID]; latest.LastPushAt.After(d.LastPushAt) {
 		d.LastPushAt = latest.LastPushAt
 	}
 	p.devices[d.DeviceID] = d
+	p.regEpochs.Advance(d.DeviceID)
 	return nil
 }
 
@@ -361,12 +369,11 @@ func (p *Pusher) writeDeviceIn(parent context.Context, d Device) error {
 	if p.store == nil {
 		return nil
 	}
-	if !quiesceHeld(parent) {
-		if !p.quiesce.begin() {
-			return i18n.Err("hub-selfupdate.err_quiesced")
-		}
-		defer p.quiesce.end()
+	release, ok := p.writeGate().Acquire(parent)
+	if !ok {
+		return i18n.Err("hub-selfupdate.err_quiesced")
 	}
+	defer release()
 	ctx, cancel := context.WithTimeout(parent, p.storeTimeout)
 	defer cancel()
 	if err := p.store.UpsertDevice(ctx, d); err != nil {
@@ -417,7 +424,16 @@ func (p *Pusher) routed(id string) bool {
 }
 
 func samePushTarget(a, b Device) bool {
-	return a.APNSToken == b.APNSToken && a.RelayURL == b.RelayURL && a.PushKey == b.PushKey && a.Topic == b.Topic && a.APNSEnv == b.APNSEnv
+	return a.APNSToken == b.APNSToken && a.RelayURL == b.RelayURL && a.PushKey == b.PushKey &&
+		a.Topic == b.Topic && a.APNSEnv == b.APNSEnv &&
+		a.Credential == b.Credential && a.CredentialID == b.CredentialID
+}
+
+func samePushRegistration(cur, expected Device) bool {
+	if !samePushTarget(cur, expected) {
+		return false
+	}
+	return expected.RegisteredAt.IsZero() || cur.RegisteredAt.UTC().Truncate(time.Microsecond).Equal(expected.RegisteredAt.UTC().Truncate(time.Microsecond))
 }
 
 func (p *Pusher) currentPushTarget(d Device) bool {
@@ -430,6 +446,60 @@ func (p *Pusher) device(id string) (Device, bool) {
 	defer p.mu.Unlock()
 	d, ok := p.devices[id]
 	return d, ok
+}
+
+// deviceRegSnapshot atomically reads id's registration snapshot and revocation
+// state under p.mu (calling only leaf p.isRevoked inside p.mu).
+func (p *Pusher) deviceRegSnapshot(id string) (pushapp.RegSnapshot, bool) {
+	if p == nil {
+		return pushapp.RegSnapshot{}, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	d, ok := p.devices[id]
+	if !ok {
+		return pushapp.RegSnapshot{}, false
+	}
+	return pushapp.NewRegSnapshot(d.Credential, d.CredentialID, p.regEpochs.Current(id)),
+		p.isRevoked(d.Credential) || p.isRevoked(d.CredentialID)
+}
+
+// registrationStale atomically checks under p.mu whether snap has been revoked
+// or superseded by a different registration for device.
+func (p *Pusher) registrationStale(device string, snap pushapp.RegSnapshot) bool {
+	if p == nil || !snap.Present() {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	d, ok := p.devices[device]
+	return snap.Stale(p.isRevoked, ok, d.Credential, d.CredentialID, p.regEpochs.Current(device))
+}
+
+// devicesForCredential snapshots devices owned by credential (with their
+// registration snapshots) plus all active device IDs under a single p.mu lock.
+func (p *Pusher) devicesForCredential(credential string) (map[string]Device, map[string]pushapp.RegSnapshot, map[string]struct{}) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	owned := map[string]Device{}
+	snaps := map[string]pushapp.RegSnapshot{}
+	active := make(map[string]struct{}, len(p.devices))
+	for id, d := range p.devices {
+		active[id] = struct{}{}
+		if d.Credential == credential || d.CredentialID == credential {
+			owned[id] = d
+			snaps[id] = pushapp.NewRegSnapshot(d.Credential, d.CredentialID, p.regEpochs.Current(id))
+		}
+	}
+	return owned, snaps, active
+}
+
+func (p *Pusher) dropDeviceLocked(id string) {
+	delete(p.devices, id)
+	delete(p.failed, id)
+	delete(p.replaced, id)
+	delete(p.acceptedDirty, id)
+	p.regEpochs.Advance(id)
 }
 
 // signedOut forgets the devices a revoked credential registered (signing out that Mac, Settings › Devices): an app signed out gets
@@ -446,12 +516,10 @@ func (p *Pusher) signedOut(credential string) {
 	for id, d := range p.devices {
 		if d.Credential == credential || d.CredentialID == credential {
 			gone = append(gone, d)
-			delete(p.devices, id)
-			delete(p.failed, id)
-			delete(p.replaced, id)
-			delete(p.acceptedDirty, id)
+			p.dropDeviceLocked(id)
 		}
 	}
+	p.pendingForgets.Prune(func(x Device) bool { return x.Credential == credential || x.CredentialID == credential })
 	p.mu.Unlock()
 	if len(gone) > 0 {
 		p.changed()
@@ -461,15 +529,15 @@ func (p *Pusher) signedOut(credential string) {
 		}
 	}
 	p.saveMu.Unlock()
-	p.web.signedOut(credential)
+	p.webPusher().SignedOut(credential)
 }
 
-// webPusher is p's Web Push (nil for a nil Pusher).
-func (p *Pusher) webPusher() *webPusher {
-	if p == nil {
+// webPusher is p's Web Push runtime (nil for a nil Pusher or unwired Web Push).
+func (p *Pusher) webPusher() *pushapp.WebPusher {
+	if p == nil || p.web == nil {
 		return nil
 	}
-	return p.web
+	return p.web.WebPusher
 }
 
 // forget drops a device, whatever token it has now (signedOut), with all of its push bookkeeping: a push accepted
@@ -478,10 +546,8 @@ func (p *Pusher) forget(d Device) {
 	p.saveMu.Lock()
 	defer p.saveMu.Unlock()
 	p.mu.Lock()
-	delete(p.devices, d.DeviceID)
-	delete(p.failed, d.DeviceID)
-	delete(p.replaced, d.DeviceID)
-	delete(p.acceptedDirty, d.DeviceID)
+	p.dropDeviceLocked(d.DeviceID)
+	p.pendingForgets.Prune(func(x Device) bool { return x.DeviceID == d.DeviceID })
 	p.mu.Unlock()
 	p.changed()
 	p.deleteRow(d)
@@ -500,24 +566,39 @@ func (p *Pusher) deleteRow(d Device) {
 	}
 }
 
-// forgetIfCurrent drops a device whose token APNs says is dead, only while that token (and relay) is still the one
-// it has: a push's answer can come seconds after the app registered a new token (the relay retries, renews its
-// grant), and that late answer must not delete the new registration and its settings. Under saveMu, so a save of a
-// newer registration is not undone by the delete that follows it, or the other way round.
+// forgetIfCurrent drops a device whose token APNs says is dead, only while that exact registration is still current:
+// a push's answer can come seconds after the app registered a new token or re-paired under a new credential, and that
+// late answer must not delete the new registration and its settings. Under saveMu, so a save of a newer registration
+// is not undone by the delete that follows it, or the other way round.
 func (p *Pusher) forgetIfCurrent(d Device) {
-	if !p.quiesce.beginOrDefer(func() {
-		p.mu.Lock()
-		p.pendingForgets = append(p.pendingForgets, d)
-		p.mu.Unlock()
-	}) {
+	p.mu.Lock()
+	cur, ok := p.devices[d.DeviceID]
+	still := ok && samePushRegistration(cur, d)
+	gen := p.regEpochs.Current(d.DeviceID)
+	p.mu.Unlock()
+	if !still {
+		p.logf("device %s: its old token is gone; kept, it has registered a new one", d.Name)
 		return
 	}
-	defer p.quiesce.end()
+	p.forgetIfCurrentAt(pushapp.NewDeferredForget(d, gen))
+}
+
+func (p *Pusher) forgetIfCurrentAt(f pushapp.DeferredForget[Device]) {
+	d := f.Target()
+	release, ok := p.writeGate().AcquireOrDefer(context.Background(), func() {
+		p.mu.Lock()
+		p.pendingForgets.AddIfCurrent(&p.regEpochs, d.DeviceID, f)
+		p.mu.Unlock()
+	})
+	if !ok {
+		return
+	}
+	defer release()
 	p.saveMu.Lock()
 	defer p.saveMu.Unlock()
 	p.mu.Lock()
-	cur, ok := p.devices[d.DeviceID]
-	still := ok && cur.APNSToken == d.APNSToken && cur.RelayURL == d.RelayURL
+	cur, exists := p.devices[d.DeviceID]
+	still := exists && p.regEpochs.Matches(d.DeviceID, f.Epoch()) && samePushRegistration(cur, d)
 	p.mu.Unlock()
 	if !still {
 		p.logf("device %s: its old token is gone; kept, it has registered a new one", d.Name)
@@ -539,6 +620,7 @@ func (p *Pusher) forgetIfCurrent(d Device) {
 						p.devices[d.DeviceID] = row
 					}
 				}
+				p.regEpochs.Advance(d.DeviceID)
 				p.mu.Unlock()
 				p.changed()
 			} else {
@@ -551,10 +633,7 @@ func (p *Pusher) forgetIfCurrent(d Device) {
 		cancel()
 	}
 	p.mu.Lock()
-	delete(p.devices, d.DeviceID)
-	delete(p.failed, d.DeviceID)
-	delete(p.replaced, d.DeviceID)
-	delete(p.acceptedDirty, d.DeviceID)
+	p.dropDeviceLocked(d.DeviceID)
 	p.mu.Unlock()
 	p.changed()
 }
@@ -624,19 +703,28 @@ func (p *Pusher) notifyPrefs(device, credential string) NotifyPrefs {
 // The row is written under saveMu, not mu: a slow database holds this one save (up to storeTimeout), not every
 // other device's settings and every push. The settings take effect once the row is written.
 func (p *Pusher) setPrefsBy(id, credential string, prefs NotifyPrefs) error {
+	return p.setPrefsByContext(context.Background(), id, credential, prefs)
+}
+
+func (p *Pusher) setPrefsByContext(parent context.Context, id, credential string, prefs NotifyPrefs) error {
 	raw, _ := json.Marshal(prefs)
 	p.saveMu.Lock()
 	defer p.saveMu.Unlock()
 	if p.isRevoked(credential) {
-		return errCredentialRevoked
+		return pushapp.ErrCredentialRevoked
 	}
 	if p.store != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), p.storeTimeout)
+		release, ok := p.writeGate().Acquire(parent)
+		if !ok {
+			return i18n.Err("hub-selfupdate.err_quiesced")
+		}
+		defer release()
+		ctx, cancel := context.WithTimeout(parent, p.storeTimeout)
 		err := p.store.SetDevicePrefs(ctx, id, credential, raw)
 		cancel()
 		if err != nil {
 			if p.isRevoked(credential) {
-				return errCredentialRevoked
+				return pushapp.ErrCredentialRevoked
 			}
 			return err
 		}
@@ -672,7 +760,7 @@ func (p *Pusher) setPrefsBy(id, credential string, prefs NotifyPrefs) error {
 		if deleteDB {
 			p.deleteRow(Device{DeviceID: id, Name: id})
 		}
-		return errCredentialRevoked
+		return pushapp.ErrCredentialRevoked
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -694,6 +782,10 @@ func (p *Pusher) setPrefsBy(id, credential string, prefs NotifyPrefs) error {
 // written over the settings as they were before the earlier was stored. before is the settings as they were; after
 // as stored, normalized as devicePrefs reads them. An error from edit stores nothing.
 func (p *Pusher) editPrefs(id, credential string, edit func(*NotifyPrefs) error) (before, after NotifyPrefs, err error) {
+	return p.editPrefsContext(context.Background(), id, credential, edit)
+}
+
+func (p *Pusher) editPrefsContext(ctx context.Context, id, credential string, edit func(*NotifyPrefs) error) (before, after NotifyPrefs, err error) {
 	p.prefsEdit.Lock()
 	defer p.prefsEdit.Unlock()
 	after = p.prefs(id)
@@ -707,7 +799,7 @@ func (p *Pusher) editPrefs(id, credential string, edit func(*NotifyPrefs) error)
 	}
 	raw, _ := json.Marshal(after)
 	after = devicePrefs(raw) // normalizes an unknown "done"
-	return before, after, p.setPrefsBy(id, credential, after)
+	return before, after, p.setPrefsByContext(ctx, id, credential, after)
 }
 
 // mailTargets are the languages some device wants its mail translated into (Settings › Translation on, mail in scope).
@@ -740,4 +832,200 @@ func (p *Pusher) ready() bool {
 		}
 	}
 	return false
+}
+
+// How this hub's pushes reach a device, and why one does not go (docs/operations/push-relay.md, #5998).
+const (
+	pushDirect      = "direct" // the hub's own APNs key (apns.json)
+	pushRelay       = "relay"  // the relay the phone registered with
+	pushNone        = "none"
+	pushNoToken     = "no_token"     // the device has no APNs token: notifications not allowed, or APNs refused it
+	pushRelayFailed = "relay_failed" // the phone's relay registration failed (Detail: its words)
+	pushNoRelay     = "no_relay"     // no apns.json, and the phone names no relay (a build without one, or an older app)
+	pushFailed      = "push_failed"  // the way is there, but the last push did not go (Detail: APNs' or the relay's words)
+	pushNoKey       = "no_push_key"  // office network mode: the phone registered no push key, so nothing it can open is sent
+	relayErrorMax   = 300            // bounds what a phone may say about its relay registration
+)
+
+// pushRoute and pushDevice are the device push-way wire shapes owned by hub/push.
+type (
+	pushRoute  = push.Route
+	pushDevice = push.Device
+)
+
+// pushFailure is the last push to a device that did not go. Kept in memory: the next push says again.
+type pushFailure struct {
+	text string
+	at   time.Time
+}
+
+// routeOf is d's way now.
+func (p *Pusher) routeOf(d Device) pushRoute {
+	var r pushRoute
+	switch {
+	case d.APNSToken == "":
+		return pushRoute{Route: pushNone, Reason: pushNoToken}
+	case p.directFor(d):
+		r.Route = pushDirect
+	case p.relayed(d):
+		r.Route = pushRelay
+	case d.RelayError != "":
+		detail := d.RelayError
+		if d.RelayURL != "" {
+			detail += " (relay " + d.RelayURL + ")"
+		}
+		return pushRoute{Route: pushNone, Reason: pushRelayFailed, Detail: detail}
+	case d.RelayURL != "" && d.RelayGrant != "":
+		return pushRoute{Route: pushNone, Reason: pushRelayFailed, Detail: "no push key"}
+	default:
+		return pushRoute{Route: pushNone, Reason: pushNoRelay}
+	}
+	p.mu.Lock()
+	f, failed := p.failed[d.DeviceID]
+	p.mu.Unlock()
+	if failed {
+		at := f.at
+		r.Reason, r.Detail, r.FailedAt = pushFailed, f.text, &at
+	}
+	return r
+}
+
+// routeOfID is the way of the device with this id; ok false when the hub has no such device.
+func (p *Pusher) routeOfID(id string) (pushRoute, bool) {
+	d, ok := p.device(id)
+	if !ok {
+		return pushRoute{}, false
+	}
+	return p.routeOf(d), true
+}
+
+// pushed notes how a push to d's own token went, ignoring stale outcomes after target change or removal.
+func (p *Pusher) pushed(d Device, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err != nil {
+		cur, ok := p.devices[d.DeviceID]
+		if !ok || !samePushTarget(cur, d) {
+			return
+		}
+		p.failed[d.DeviceID] = pushFailure{text: clipRelayError(err.Error()), at: p.now().UTC()}
+		return
+	}
+	if p.acceptedLocked(d) {
+		delete(p.failed, d.DeviceID)
+	}
+}
+
+// pushedAs is pushed for pushType; Live Activity pushes use their own token and neither set nor clear push_failed.
+func (p *Pusher) pushedAs(d Device, pushType string, err error) {
+	if pushType != "liveactivity" {
+		p.pushed(d, err)
+		return
+	}
+	if err == nil {
+		p.mu.Lock()
+		p.acceptedLocked(d)
+		p.mu.Unlock()
+	}
+}
+
+// acceptedLocked records LastPushAt when APNs or the relay accepted a push for d's current target. p.mu is held.
+func (p *Pusher) acceptedLocked(d Device) bool {
+	cur, ok := p.devices[d.DeviceID]
+	if !ok || !samePushTarget(cur, d) {
+		return false
+	}
+	cur.LastPushAt = p.now().UTC()
+	p.devices[d.DeviceID] = cur
+	if p.acceptedDirty == nil {
+		p.acceptedDirty = map[string]bool{}
+	}
+	p.acceptedDirty[d.DeviceID] = true
+	return true
+}
+
+// settingsOnly marks a preferences-only row that never registered for APNs (#1911).
+func settingsOnly(d Device) bool { return d.APNSToken == "" && d.Kind == "" }
+
+// routesByCredential returns the latest registered device route per credential, skipping settings-only rows.
+func (p *Pusher) routesByCredential() map[string]pushRoute {
+	out := map[string]pushRoute{}
+	if p == nil {
+		return out
+	}
+	for _, d := range p.list() {
+		if d.Credential != "" && !settingsOnly(d) {
+			if _, seen := out[d.Credential]; !seen {
+				out[d.Credential] = p.routeOf(d)
+			}
+		}
+	}
+	return out
+}
+
+// list is every device, newest registration first.
+func (p *Pusher) list() []Device {
+	p.mu.Lock()
+	out := make([]Device, 0, len(p.devices))
+	for _, d := range p.devices {
+		out = append(out, d)
+	}
+	p.mu.Unlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
+	return out
+}
+
+// pushDeviceDeps binds GET /api/v1/devices/push to the root's device list.
+func (h *Hub) pushDeviceDeps() push.DeviceDeps {
+	return push.DeviceDeps{
+		Direct: func() bool { return h.push != nil && h.push.direct != nil },
+		Devices: func() []push.Device {
+			devices := []push.Device{}
+			if h.push == nil {
+				return devices
+			}
+			for _, d := range h.push.list() {
+				if !settingsOnly(d) {
+					devices = append(devices, push.Device{DeviceID: d.DeviceID, Name: d.Name, Kind: d.Kind, UpdatedAt: d.UpdatedAt, Push: h.push.routeOf(d)})
+				}
+			}
+			return devices
+		},
+		Web: h.webPushList,
+	}
+}
+
+// pushReady reports whether any registered device or current Web Push browser has a usable push route.
+func (h *Hub) pushReady() bool {
+	if h.push == nil {
+		return false
+	}
+	for _, d := range h.push.list() {
+		if r := h.push.routeOf(d).Route; (r == pushRelay || r == pushDirect && (!h.push.privateOnly || d.PushKey != "")) &&
+			!h.push.isRevoked(d.Credential) && !h.push.isRevoked(d.CredentialID) {
+			return true
+		}
+	}
+	w := h.push.webPusher()
+	if key := w.CurrentKey(); key != "" {
+		for _, s := range w.List() {
+			if s.Key == key && !w.IsRevoked(s.Credential) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// clipRelayError keeps what a phone or a failed push says to one line of relayErrorMax bytes.
+func clipRelayError(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) <= relayErrorMax {
+		return s
+	}
+	cut := relayErrorMax
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…"
 }

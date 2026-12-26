@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { beforeAll, describe, expect, it } from "vitest";
-import { initI18n } from "../../../i18n";
-import { getWorkbenchRegion, type WorkbenchManagementLink } from "../interface-layout-catalog";
+import { initI18n, t } from "../../../i18n";
+import { getWorkbenchRegion, limitConfigForScope, type WorkbenchManagementLink } from "../interface-layout-catalog";
 import type { LayoutHistoryEntry } from "../interface-layout-history";
 import {
   formatClients,
@@ -40,6 +40,40 @@ describe("workbenchFormatters", () => {
 
     expect(formatLimitTextFor(header, 0)).not.toBe(formatLimitTextFor(sidebarConv, 0));
     expect(formatLimitTextFor(header, 4)).toContain("4");
+    expect(formatLimitTextFor(header, undefined)).toBe(t("settings-ui-layout.limit_unlimited"));
+    expect(formatLimitTextFor(header, undefined)).not.toBe(formatLimitTextFor(header, 0));
+  });
+
+  it("caps the file preview toolbar stepper at the six runtime-counted header actions", () => {
+    const files = getWorkbenchRegion("core/files.preview-toolbar")!;
+    expect(files.limitConfig?.options).toEqual([0, 1, 2, 3, 4, 5, 6]);
+  });
+
+  it("does not offer truncation limits for cross-surface history and board action groups", () => {
+    for (const id of ["core/agents.history-actions", "core/agents.workspace-board-toolbar"]) {
+      expect(getWorkbenchRegion(id)?.limitConfig, id).toBeUndefined();
+    }
+  });
+
+  it("omits Web limit controls for surfaces without a More menu while keeping Harmony and Agents directory limits", () => {
+    for (const id of [
+      "core/conversation.task-tray",
+      "core/overview.header",
+      "core/inbox.list-toolbar",
+      "core/tasks.board-toolbar",
+    ]) {
+      const region = getWorkbenchRegion(id)!;
+      expect(limitConfigForScope(region, "web:regular"), `${id}@web:regular`).toBeUndefined();
+      expect(limitConfigForScope(region, "web:compact"), `${id}@web:compact`).toBeUndefined();
+    }
+    for (const id of ["core/inbox.list-toolbar", "core/tasks.board-toolbar"]) {
+      const region = getWorkbenchRegion(id)!;
+      expect(limitConfigForScope(region, "harmony:compact"), `${id}@harmony:compact`).toBeDefined();
+      expect(limitConfigForScope(region, "harmony:regular"), `${id}@harmony:regular`).toBeDefined();
+    }
+    const agentsDir = getWorkbenchRegion("core/agents.directory-actions")!;
+    expect(limitConfigForScope(agentsDir, "web:regular")).toBeDefined();
+    expect(limitConfigForScope(agentsDir, "web:compact")).toBeDefined();
   });
 
   it("formats history relative times, reasons, and multi-source summaries", () => {
@@ -66,6 +100,7 @@ describe("workbenchFormatters", () => {
       summary: {
         publicRegions: 0,
         publicOverrides: 0,
+        timelineOverrides: 0,
         regionIds: [],
         hasPrivateOverrides: false,
         hasSidebarCustom: false,
@@ -80,6 +115,7 @@ describe("workbenchFormatters", () => {
       summary: {
         publicRegions: 2,
         publicOverrides: 5,
+        timelineOverrides: 0,
         regionIds: ["core/conversation.header", "core/composer.actions"],
         hasPrivateOverrides: true,
         hasSidebarCustom: true,

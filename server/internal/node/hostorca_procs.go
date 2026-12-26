@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/termhost"
-	"github.com/nwverse/persona/server/internal/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 )
 
 // orcaProc is an agent process in front in one of Orca's terminals. The canonical value lives in the execution
@@ -75,19 +75,6 @@ func agentOfCmd(argv []string) string {
 		if len(argv) > 1 && (progName(argv[1]) == "codex" || strings.Contains(filepath.ToSlash(argv[1]), "/codex/")) {
 			return "codex"
 		}
-	}
-	return ""
-}
-
-// orcaAgentOfCmd is agentOfCmd for Orca's scans on Linux and macOS, which also take the Antigravity CLI. The
-// execution package keeps its own copy for the moved scanner; the node-side close inspection keeps using this one so
-// the Windows program normalization is unchanged.
-func orcaAgentOfCmd(argv []string) string {
-	if k := agentOfCmd(argv); k != "" {
-		return k
-	}
-	if len(argv) > 0 && progName(argv[0]) == agyAgent {
-		return agyAgent
 	}
 	return ""
 }

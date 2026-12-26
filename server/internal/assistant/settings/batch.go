@@ -355,6 +355,10 @@ func PrepareBatch(ctx context.Context, req BatchRequest, l i18n.Lang, hooks Batc
 			}
 		}
 
+		if ManagerKey(c.key) == RetiredCompactSummaryMaxBytesKey {
+			skipped = append(skipped, i18n.T(l, "assistant-settings_tool.retired_compact_summary_max_bytes"))
+			continue
+		}
 		prep, err := hooks.prepareSetting(prepCtx, c.action, c.key, prepVal, l)
 		if err != nil {
 			var itemErr batchItemError
@@ -537,10 +541,13 @@ func RunBatch(
 	}
 	op := approval.Operation{
 		LayoutRestore: plan.layoutRestore,
-		Replacement:   replacement,
-		Denied:        deniedText,
-		Unanswered:    unansweredText,
-		Durable:       durable,
+		NarrowsStanding: !slices.ContainsFunc(plan.entries, func(e BatchCardEntry) bool {
+			return AlwaysOwners(e.key, false) && !AlwaysOwners(e.key, true) && !NarrowsStandingAuthorizations(e.key, e.action, e.value)
+		}),
+		Replacement: replacement,
+		Denied:      deniedText,
+		Unanswered:  unansweredText,
+		Durable:     durable,
 		Apply: func(ctx context.Context, _ proto.Resolution) (string, error) {
 			return ApplyBatch(ctx, req, l, hooks, plan, plan.Summary(), plan.Digest())
 		},
@@ -749,6 +756,8 @@ func BatchConflictGroup(key string) string {
 		return "assistant.agent_card_supervision"
 	case DeliveryGateKey, DoneNeedsDeliveryKey:
 		return DeliveryGateKey
+	case PermissionTierKey, OrchestrationPolicyKey:
+		return PermissionTierKey
 	default:
 		return key
 	}

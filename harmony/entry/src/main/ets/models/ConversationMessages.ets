@@ -36,12 +36,15 @@ import type { SentQuotesSplit } from '../core/SentQuotes';
 import { codexWaitingComputerName, isCodexWaitingSession } from '../core/CodexWaiting';
 import { collectMissingReplyCatalogIds, computeMessageExchangeUsages, fetchCatalogPricesForIds, resolveEffectiveReplyUsage } from './ConversationWave38Support';
 import { Tokens } from '../design/Tokens';
+import { formatCount } from '../core/LocalePluralize';
 import { tr } from '../design/Strings';
 import type { ClientViewLease } from './ClientModel';
 import { Motion } from '../design/Motion';
 import { Haptics } from '../platform/Haptics';
 import { shownSessionCloseout, stripCloseoutBlock } from '../core/Closeout';
 import { ChildCard, ChildRowInput, PlacementMessage, childCardsOf, placeChildCards } from '../core/ChildCards';
+import { isPlainMainChatHiddenFeedKind, shouldKeepPlainMainChatLine } from '../core/NativeTemplates';
+import { nativeTemplateStore } from '../platform/NativeTemplateStore';
 import { parseSessionSubagents, parseSessionWorkflows, shownWorkflows } from '../core/WorkflowCards';
 import type { SubagentItem, WorkflowRun } from '../core/WorkflowCards';
 import { hidesBotmuxSentinel, isBotmuxSessionData, parseBotmuxExternalTrigger } from '../core/BotmuxPresentation';
@@ -228,8 +231,10 @@ export class ConversationMessages {
     const inputs: TimelineMessage[] = displayMessages.map((message: ChatMessage): TimelineMessage => {
       messages.set(message.id, message); return { id: message.id, role: message.role, at: message.at };
     });
+    const plainMain = nativeTemplateStore.plainMainChat && this.host.isAssistantConversationRow() && !view.viewing_history;
     const visibleFeed = displayFeed.filter((item: Record<string, Object>): boolean => {
       const kind = Wire.text(item, 'kind');
+      if (plainMain && isPlainMainChatHiddenFeedKind(kind)) return false;
       return kind !== 'today' &&
         (view.viewing_history || !this.model.feedInBackground(kind, Date.parse(Wire.text(item, 'at'))));
     });
@@ -247,9 +252,26 @@ export class ConversationMessages {
       lines.push(new ConversationLine('persona-question:' + request.id, undefined, undefined, request));
     });
     if ((!plan || this.reading.readingPlan !== 'plan:' + this.model.target()) && this.reading.readingPlan) this.reading.setPlanReading(this.reading.readingPlan, false);
-    const baseVisible = lines.filter((line: ConversationLine): boolean =>
-      (line.message?.id !== this.dismissedNextStep || !!line.message?.nextStep?.selected) &&
-      !onlyPlanUpdates(line.message?.work));
+    const baseVisible = lines.filter((line: ConversationLine): boolean => {
+      if ((line.message?.id === this.dismissedNextStep && !line.message?.nextStep?.selected) ||
+        onlyPlanUpdates(line.message?.work)) {
+        return false;
+      }
+      if (!plainMain) return true;
+      if (line.message?.supervisionActivity) {
+        return shouldKeepPlainMainChatLine({
+          kind: 'supervision',
+          supervisionLive: line.message.supervisionActivity.status === 'running'
+        });
+      }
+      if (line.card) {
+        return shouldKeepPlainMainChatLine({
+          kind: 'feed',
+          feedKind: Wire.text(line.card, 'kind')
+        });
+      }
+      return true;
+    });
     const rawUsageItems = view.viewing_history ? view.visible_items : this.model.transcriptItems();
     this.replyUsageLookup = computeMessageExchangeUsages(rawUsageItems);
     const styled = this.insertModelChangeDividers(this.virtualWorkLines(this.processLines(baseVisible, plan)));
@@ -611,15 +633,14 @@ export class ConversationMessages {
     const result = extractSessionContextDiagnostic(source.data());
     // The composer already owns the context meter. Preserve cache diagnostics without repeating its counts.
     if (!result || this.viewingHistory) return result;
-    return result.cacheHitPercent !== null || result.cacheExpired ? result : null;
+    return result.cacheHitPercent !== null ? result : null;
   }
 
   sessionDiagnosticText(): string {
     const data = this.sessionDiagnostics;
     if (!data) return '';
     const context = this.viewingHistory ? contextMeter(data.contextTokens, data.contextWindow, tr) : '';
-    const cache = data.cacheHitPercent !== null ? tr('context_cache_hit').replace('{rate}', String(data.cacheHitPercent)) :
-      (data.cacheExpired ? tr('context_cache_expired') : '');
+    const cache = data.cacheHitPercent !== null ? tr('context_cache_hit').replace('{rate}', String(data.cacheHitPercent)) : '';
     return [context, cache].filter((part: string): boolean => !!part).join(' · ');
   }
 
@@ -777,12 +798,14 @@ export class ConversationMessages {
     const isAssistant = this.revisions.editConfirmNotice === 'assistant_baseline' ||
       this.isAssistantConversationRow();
     const count = this.revisions.editTurnsAfter;
-    const baseKey = isAssistant
-      ? (count > 0 ? 'edit_notice_assistant_turns' : 'edit_notice_assistant_single')
-      : (count > 0 ? 'edit_notice_agent_turns' : 'edit_notice_agent_single');
-    let text = tr(baseKey).replace('{count}', String(count));
+    let text = tr(isAssistant ? 'edit_notice_assistant_single' : 'edit_notice_agent_single');
+    if (count > 0) {
+      text = isAssistant
+        ? formatCount(tr, 'edit_notice_assistant_turns_one', 'edit_notice_assistant_turns', count)
+        : formatCount(tr, 'edit_notice_agent_turns_one', 'edit_notice_agent_turns', count);
+    }
     if (this.revisions.editHiddenBackgroundTurns > 0) {
-      text += ' ' + tr('edit_notice_hidden_turns').replace('{count}', String(this.revisions.editHiddenBackgroundTurns));
+      text += ' ' + formatCount(tr, 'edit_notice_hidden_turns_one', 'edit_notice_hidden_turns', this.revisions.editHiddenBackgroundTurns);
     }
     return text;
   }
@@ -836,8 +859,15 @@ export class ConversationMessages {
       this.viewingHistory || message.historical
     );
   }
-  offersInlineTranslateButton(message: ChatMessage): boolean {
+  /** Translate is offered on a finished reply, unless the owner switched it off and none is on this one. */
+  offersTranslation(message: ChatMessage): boolean {
     if (!this.isTranslationCandidate(message)) return false;
+    if (!this.translationStore.isSwitchedOff(this.model.scope())) return true;
+    const entry = this.translationEntry(message);
+    return !!entry && (entry.shown || entry.running);
+  }
+  offersInlineTranslateButton(message: ChatMessage): boolean {
+    if (!this.offersTranslation(message)) return false;
     const entry = this.translationEntry(message);
     if (entry && (entry.shown || entry.running || !!entry.error)) return true;
     return offersReplyTranslation(message.textLang, this.model.replyTranslationTarget());

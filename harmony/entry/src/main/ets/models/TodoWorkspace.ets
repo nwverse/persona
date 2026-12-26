@@ -1,7 +1,7 @@
 import type { TaskStartRecovery } from './TaskStartRecovery';
 import { ClientModel } from './ClientModel';
 import { HubRepository, segment } from './HubRepository';
-import { taskAckRow } from './TaskRouteCompat';
+import { taskAckRow, domainDetailRow, readCompleteCursorPages, taskRowToWide } from './TaskRouteCompat';
 import { HttpFailure } from '../platform/HubTransport';
 import { todoDetailPatchAccepted } from './PhoneTodoDetailEditor';
 import { ResourceRow, Wire } from './Wire';
@@ -13,6 +13,7 @@ import {
   calendarDisplayTime,
   calendarSlotInstant,
   formatStoredCivilDay,
+  localTodoDayMs,
   matchesPersonalTodoSearch,
   normalizeRememberedTodoFilter,
   PERSONAL_TODOS_CALENDAR_DAY_STORAGE_KEY,
@@ -188,6 +189,11 @@ const TODO_STATUS_ORDER: string[] = ['needs_you', 'checking', 'working', 'follow
 
 interface TodoSeenChange { id:string; manager:string; stamp:string; otherOpen:boolean; }
 
+interface TodoDraft {
+  readonly title: string;
+  readonly notes: string;
+}
+
 interface TodoOwnerSnapshot extends TodoDetachedOwner {
   revision: number;
   todoId: string;
@@ -208,16 +214,19 @@ function itemWrite(owner: TodoDetachedOwner, method: 'POST' | 'PATCH' | 'DELETE'
     return method === 'POST' ? buildPersonalTodoItemsRequest(owner.managerId, method, body)
       : buildPersonalTodoItemRequest(owner.managerId, id, method, body);
   }
-  // All non-personal item writes stay on the wide /todos prefix. The /tasks/{id} twins share
-  // the handler but answer with the narrow assistantwire.TaskWritten / TaskWriteOK envelope,
-  // which omits due_at/due_date/remind_at/priority/project (and agents/spaces). reschedule()
-  // and updateInlineDetail() validate those fields against the acknowledgement, so routing
-  // them to /tasks reports server-accepted writes as request_updated / todo_detail_unsupported.
-  // DELETE's {ok:true} ack is likewise narrower than the wide todo reply. Move these to /tasks
-  // only after TaskWritten carries the wide fields (or the caller re-reads the wide row).
-  // POST create stays on /todos as well: POST /tasks forces item_type=task and its {task} ack
-  // drops the wide create classification. The repository's strict route-signature retry still
-  // covers N-1 Hubs for callers that use the canonical /tasks sub-resource routes.
+  if (owner.source === 'core_tasks') {
+    // H1 (#34745): Core tasks address the canonical /tasks domain. Create posts to the
+    // collection (the source is already classified Core task); edit/complete/delete address the
+    // item. The repository's strict pre-handler fallback retries the wide /todos twin once on an
+    // N-1 Hub. Write acknowledgement is validated against the tasks_write_ack_v2 receipt (see
+    // itemWriteData / validateCoreTaskAck).
+    return {
+      path: '/api/v1/tasks' + (id ? '/' + pathPart(id) : '') + managerQuery(owner.managerId),
+      method, body
+    };
+  }
+  // legacy source: the manager/hub does not advertise the Core contract, so the wide /todos
+  // prefix remains the direct primary path (no /tasks probe on an old Hub).
   return { path: '/api/v1/todos' + (id ? '/' + pathPart(id) : '') + managerQuery(owner.managerId), method, body };
 }
 
@@ -521,11 +530,12 @@ export class TodoWorkspaceItem implements PrerequisiteTodoInput {
     this.activeBlockers = parseActiveTodoBlockers(data['active_blockers']);
     this.dueAt=Wire.text(data,'due_at'); this.dueDate=Wire.text(data,'due_date');
     this.due=Date.parse(this.dueAt); this.dueBy=this.due;
-    if (!Number.isFinite(this.due) && /^\d{4}-\d{2}-\d{2}$/.test(this.dueDate)) {
-      const parts=this.dueDate.split('-').map((n:string) => Number(n));
-      const day=new Date(0); day.setFullYear(parts[0],parts[1]-1,parts[2]); day.setHours(0,0,0,0);
-      if (day.getFullYear() === parts[0] && day.getMonth() === parts[1]-1 && day.getDate() === parts[2]) {
-        this.due=day.getTime(); day.setDate(day.getDate()+1); this.dueBy=day.getTime()-1000;
+    if (!Number.isFinite(this.due)) {
+      const start = localTodoDayMs(this.dueDate);
+      if (start !== null) {
+        this.due = start;
+        const day = new Date(start);
+        this.dueBy = day.setHours(24, 0, 0, 0) - 1000;
       }
     }
     this.createdAt = Wire.text(data, 'created_at');
@@ -998,6 +1008,7 @@ export class TodoWorkspace {
   private managerId: string = '';
   private draftWrites: Promise<void> = Promise.resolve();
   private draftTimer: number = -1;
+  private editVersion: number = 0;
   private draftDirty: boolean = false;
   private readonly backgroundFlusher: () => Promise<void> = (): Promise<void> => this.flushSelectedDraft();
   private initialRow: ResourceRow | undefined;
@@ -1398,6 +1409,11 @@ export class TodoWorkspace {
       let live: Record<string, Object> | undefined;
       if (owner.source === 'personal_todos') {
         live = await this.readPersonalItem(owner, todo.id);
+      } else if (owner.source === 'core_tasks') {
+        // Core detail carries the rich row (due scalars, ask, agents) under {task}; the strict
+        // transport fallback may answer the legacy wide {todo} on an N-1 Hub.
+        const detail = await owner.repo.call('/api/v1/tasks/' + pathPart(todo.id) + managerQuery(owner.managerId));
+        live = domainDetailRow(detail) || Wire.object(detail, 'todo');
       } else {
         const list = await owner.repo.call('/api/v1/todos'+managerQuery(owner.managerId));
         live = Wire.rows(list,'todos').find((row:Record<string,Object>) =>
@@ -1419,7 +1435,14 @@ export class TodoWorkspace {
         if (current() && (this.writeState==='unknown' || this.writeState==='pending')) await this.refresh();
         return false;
       }
-      const updated=this.itemWriteData(result, owner, todo.id);
+      let updated: Record<string, Object>;
+      if (owner.source === 'core_tasks') {
+        const confirmed = await this.confirmCoreTaskWrite(owner, todo.id, patchBody, result);
+        if (!confirmed || !current()) { this.error='request_updated'; return false; }
+        updated = confirmed;
+      } else {
+        updated = this.itemWriteData(result, owner, todo.id);
+      }
       if (Wire.text(updated,'id')!==todo.id || Wire.text(updated,'manager',owner.managerId)!==owner.managerId) { this.error='request_updated'; return false; }
       const accepted=this.upsert(updated,owner.managerId);
       if (!sameTodoDue(due,{at:accepted.dueAt,day:accepted.dueDate})) { this.error='request_updated'; return false; }
@@ -1677,10 +1700,28 @@ export class TodoWorkspace {
         const personalItems = await this.readPersonalItems(owner, revision);
         if (!personalItems || !this.ownsListRequest(owner, revision)) return;
         items = personalItems;
-      } else {
-        const result = await owner.repo.call('/api/v1/todos' + managerQuery(owner.managerId));
+      } else if (owner.source === 'core_tasks') {
+        // H1 domain cutover: Core tasks read the canonical /tasks collection. Follow next_cursor to the full
+        // list (Core defaults to 50/page) so 50+ tasks are not truncated (#38498 MA P2 #3). Sparse summaries
+        // are folded to the wide vocabulary; the board projection is loaded independently via
+        // refreshBoard() from the task-workspace board endpoint rather than the legacy inline board.
+        const tasksPath = '/api/v1/tasks' + managerQuery(owner.managerId);
+        const pages = await readCompleteCursorPages(tasksPath, (path: string): Promise<Record<string, Object>> =>
+          owner.repo.call(path));
         if (!this.ownsListRequest(owner, revision)) return;
-        items = Wire.rows(result, 'todos').map((item: Record<string, Object>) => new TodoWorkspaceItem(item, owner.managerId));
+        const result = pages.pages[0] || {};
+        items = pages.rows.map((item: Record<string, Object>) =>
+          new TodoWorkspaceItem(taskRowToWide(item), owner.managerId));
+        this.hubCounts = owner.client.features.includes('todo_view') ? TodoHubCounts.read(result) : undefined;
+        this.boardProjection = undefined;
+        this.boardDue = undefined;
+      } else {
+        const widePath = '/api/v1/todos' + managerQuery(owner.managerId);
+        const pages = await readCompleteCursorPages(widePath, (path: string): Promise<Record<string, Object>> =>
+          owner.repo.call(path));
+        if (!this.ownsListRequest(owner, revision)) return;
+        const result = pages.pages[0] || {};
+        items = pages.rows.map((item: Record<string, Object>) => new TodoWorkspaceItem(item, owner.managerId));
         this.hubCounts = owner.client.features.includes('todo_view') ? TodoHubCounts.read(result) : undefined;
         const inlineBoard = Wire.object(result, 'board');
         this.boardProjection = Array.isArray(inlineBoard['status_groups']) ? inlineBoard as Object as TodoBoardProjection : undefined;
@@ -1743,6 +1784,35 @@ export class TodoWorkspace {
     return personalTodoData(parsePersonalTodoItemResponse(result, id));
   }
 
+  /** Canonical Core Task detail ({task} rich row); the strict fallback may answer legacy {todo}. */
+  private async readCoreItem(owner: TodoOwnerSnapshot, id: string): Promise<Record<string, Object>> {
+    const result = await owner.repo.call('/api/v1/tasks/' + pathPart(id) + managerQuery(owner.managerId));
+    return domainDetailRow(result) || Wire.object(result, 'todo');
+  }
+
+  /**
+   * Validate a Core write against the tasks_write_ack_v2 receipt first. The v2 TaskWritten carries
+   * due_at/priority/project/cancelled_at; the day-only due_date and remind_at fields are not part
+   * of the receipt, and an older manager's receipt lacks the v2 scalars. In those cases re-read the
+   * rich canonical detail and validate against it (server-first reconciliation). Returns the row
+   * to upsert, or undefined when the server did not accept the requested fields.
+   */
+  private async confirmCoreTaskWrite(owner: TodoOwnerSnapshot, id: string, body: Record<string, Object>,
+    result: Record<string, Object>): Promise<Record<string, Object> | undefined> {
+    const ack = this.itemWriteData(result, owner, id);
+    if (Wire.text(ack, 'id') === id && todoDetailPatchAccepted(body, ack)) return ack;
+    try {
+      const detail = await this.readCoreItem(owner, id);
+      if (Wire.text(detail, 'id') !== id) return undefined;
+      if (!todoDetailPatchAccepted(body, detail)) return undefined;
+      return detail;
+    } catch (_) {
+      // A confirmation read failure must not turn an accepted write into a false failure; the
+      // normal list refresh reconciles the row. Return the ack when identity is valid.
+      return Wire.text(ack, 'id') === id ? ack : undefined;
+    }
+  }
+
   private async resumeInitialDetail(owner: TodoOwnerSnapshot, revision: number, items: TodoWorkspaceItem[]): Promise<void> {
     const initial = this.initialRow;
     if (this.listMode || !initial || this.editorOpen || !this.ownsListRequest(owner, revision)) return;
@@ -1774,6 +1844,7 @@ export class TodoWorkspace {
     this.targetGone = false;
     this.titleDraft = todo.title;
     this.notesDraft = todo.notes;
+    const edits = ++this.editVersion;
     this.draftReady = false;
     this.error = '';
     const snapshot = this.capture(todo);
@@ -1798,9 +1869,13 @@ export class TodoWorkspace {
     try {
       const saved = Wire.parse(await snapshot.client.loadView(this.draftStorageKey(snapshot, todo)));
       if (!this.owns(snapshot)) return;
+      this.draftReady = true;
+      if (edits !== this.editVersion) {
+        this.persistSelectedDraft();
+        return;
+      }
       this.titleDraft = Wire.text(saved, 'title', detail.title);
       this.notesDraft = Wire.text(saved, 'notes', detail.notes);
-      this.draftReady = true;
     } catch (_) { if (this.owns(snapshot)) { this.draftReady = true; this.error = 'draft_restore_failed'; } }
   }
 
@@ -1818,7 +1893,7 @@ export class TodoWorkspace {
     this.draftReady = true;
     this.editorOpen = true;
     this.writeState = '';
-    this.restoreDraft(snapshot, this.selected).catch(() => undefined);
+    void this.restoreDraft(snapshot, this.selected, ++this.editVersion);
   }
 
   beginEdit(todo: TodoWorkspaceItem): void {
@@ -1827,12 +1902,16 @@ export class TodoWorkspace {
 
   closeEditor(): void { this.flushSelectedDraft().catch(() => undefined); this.editorOpen = false; }
 
-  setTitleDraft(value: string): void { this.titleDraft = value; this.persistSelectedDraft(); }
-  setNotesDraft(value: string): void { this.notesDraft = value; this.persistSelectedDraft(); }
+  setTitleDraft(value: string): void { this.editVersion++; this.titleDraft = value; this.persistSelectedDraft(); }
+  setNotesDraft(value: string): void { this.editVersion++; this.notesDraft = value; this.persistSelectedDraft(); }
 
   applyNlpPrefill(dueDate: string, dueAt: string, location: string, locationPrefix: string = ''): void {
-    let changed = false;
-    if (!this.selected.id && (dueAt || dueDate)) {
+    const updateDue = !this.selected.id && !!(dueAt || dueDate);
+    const loc = (location || '').trim();
+    const appendLocation = !!loc && !this.notesDraft.includes(loc);
+    if (!updateDue && !appendLocation) return;
+    this.editVersion++;
+    if (updateDue) {
       const previous = this.selected;
       const owner = this.capture(undefined);
       this.selected = new TodoWorkspaceItem(
@@ -1840,20 +1919,15 @@ export class TodoWorkspace {
         this.managerId
       );
       if (owner) {
-        this.clearDraft(owner, previous, this.titleDraft, this.notesDraft).catch(() => undefined);
+        this.clearDraft(owner, previous, this.currentDraft()).catch(() => undefined);
       }
-      changed = true;
     }
-    const loc = (location || '').trim();
-    if (loc && !this.notesDraft.includes(loc)) {
+    if (appendLocation) {
       const prefix = this.notesDraft.trim() ? (this.notesDraft.trimEnd() + '\n') : '';
       const label = locationPrefix.trim() ? (locationPrefix.trim() + ' ') : '';
       this.notesDraft = prefix + label + loc;
-      changed = true;
     }
-    if (changed) {
-      this.persistSelectedDraft();
-    }
+    this.persistSelectedDraft();
   }
 
   private cancelSelectedDraftTimer(): void {
@@ -1873,16 +1947,16 @@ export class TodoWorkspace {
     return 'todo:draft:' + JSON.stringify(this.draftIdentity(owner.groupId,owner.managerId,todo));
   }
 
-  private async restoreDraft(owner: TodoOwnerSnapshot, todo: TodoWorkspaceItem): Promise<void> {
+  private async restoreDraft(owner: TodoOwnerSnapshot, todo: TodoWorkspaceItem, edits: number): Promise<void> {
+    const current = (): boolean => this.owns(owner, false) && this.editVersion === edits;
     try {
-      await this.draftWrites.catch(() => undefined);
-      if (!this.owns(owner, false)) return;
+      await this.draftWrites;
+      if (!current()) return;
       const saved = Wire.parse(await owner.client.loadView(this.draftStorageKey(owner, todo)));
-      if (!this.owns(owner, false)) return;
+      if (!current()) return;
       this.titleDraft = Wire.text(saved, 'title', this.titleDraft);
       this.notesDraft = Wire.text(saved, 'notes', this.notesDraft);
-      this.draftReady = true;
-    } catch (_) { if (this.owns(owner, false)) { this.draftReady = true; this.error = 'draft_restore_failed'; } }
+    } catch (_) { if (current()) this.error = 'draft_restore_failed'; }
   }
 
   private persistSelectedDraft(): void {
@@ -1913,12 +1987,19 @@ export class TodoWorkspace {
     return this.draftWrites;
   }
 
-  private async clearDraft(owner: TodoOwnerSnapshot, todo: TodoWorkspaceItem, title: string, notes: string): Promise<void> {
-    if (!this.ownsScope(owner)) return;
-    const key = this.draftStorageKey(owner, todo);
-    const saved = Wire.parse(await owner.client.loadView(key));
-    if (!this.ownsScope(owner)) return;
-    if (Wire.text(saved, 'title') === title && Wire.text(saved, 'notes') === notes) await owner.client.saveView(key, '');
+  private currentDraft(): TodoDraft {
+    return { title: this.titleDraft, notes: this.notesDraft };
+  }
+
+  private async clearDraft(owner: TodoOwnerSnapshot, todo: TodoWorkspaceItem, submitted: TodoDraft, moved?: TodoDraft): Promise<void> {
+    if (!this.owns(owner, false)) return;
+    const lease = owner.client.captureView(this.draftStorageKey(owner, todo));
+    const raw = await lease.read();
+    if (!raw || !this.owns(owner, false)) return;
+    const saved = Wire.parse(raw);
+    const matches = (draft: TodoDraft): boolean =>
+      Wire.text(saved, 'title') === draft.title && Wire.text(saved, 'notes') === draft.notes;
+    if (matches(submitted) || (moved && matches(moved))) await lease.clearIfUnchanged(raw);
   }
 
   private async write(request: TodoWorkspaceRequest, todo: TodoWorkspaceItem | undefined, listRow:boolean=false,
@@ -2055,14 +2136,16 @@ export class TodoWorkspace {
   }
 
   async save(): Promise<boolean> {
-    if (this.selected.scheduleOnly || (this.selected.id && this.rejectGoneTarget(this.selected))) return false;
+    if (this.saving || this.selected.scheduleOnly || (this.selected.id && this.rejectGoneTarget(this.selected))) return false;
     const title = this.titleDraft.trim();
     if (!title) { this.error = 'todo_title_required'; return false; }
     const todo = this.selected, manager = this.managerId;
     const creating = !todo.id;
     const owner = this.capture(creating ? undefined : todo);
     if (!owner) { this.error = 'offline'; return false; }
-    const body = Wire.payload(['title', 'notes'], [title, this.notesDraft]);
+    const edits = ++this.editVersion;
+    const submitted = this.currentDraft();
+    const body = Wire.payload(['title', 'notes'], [title, submitted.notes]);
     if (creating && Number.isFinite(todo.due)) {
       if (todo.dueAt) body['due_at']=todo.dueAt;
       else if (todo.dueDate) body['due_date']=todo.dueDate;
@@ -2074,6 +2157,18 @@ export class TodoWorkspace {
     const updated = this.upsert(data, manager);
     this.recordOutOfScopeIfNeeded(updated);
     this.selected = updated;
+    if (edits !== this.editVersion) {
+      if (creating) {
+        // A later save must edit the created item, even if the new draft already flushed under "new".
+        const moved = this.currentDraft();
+        this.persistSelectedDraft();
+        await this.flushSelectedDraft();
+        if (this.error !== 'draft_save_failed') {
+          try { await this.clearDraft(owner, todo, submitted, moved); } catch (_) { this.error = 'draft_save_failed'; }
+        }
+      }
+      return true;
+    }
     this.editorOpen = false;
     this.titleDraft = updated.title;
     this.notesDraft = updated.notes;
@@ -2081,7 +2176,9 @@ export class TodoWorkspace {
     this.cancelSelectedDraftTimer();
     this.draftDirty = false;
     await this.draftWrites;
-    try { await this.clearDraft(owner, todo, title, this.notesDraft); } catch (_) { this.error = 'draft_save_failed'; }
+    if (edits === this.editVersion) {
+      try { await this.clearDraft(owner, todo, submitted); } catch (_) { this.error = 'draft_save_failed'; }
+    }
     return true;
   }
 
@@ -2122,12 +2219,21 @@ export class TodoWorkspace {
     const result=await this.write(itemWrite(owner, 'PATCH', todo.id, body),todo,false,():boolean => this.detailEditable());
     if (!this.owns(owner)) return false;
     if (!result) { if (this.error==='permission_denied') this.detailReadOnly=true; return false; }
-    const data=this.itemWriteData(result, owner, todo.id);
+    let data: Record<string, Object>;
+    if (owner.source === 'core_tasks') {
+      // Core TaskWritten is narrow for non-v2 managers; confirm the field set via the rich
+      // detail read before accepting the inline edit.
+      const confirmed = await this.confirmCoreTaskWrite(owner, todo.id, body, result);
+      if (!confirmed) { this.error='todo_detail_unsupported'; return false; }
+      data = confirmed;
+    } else {
+      data = this.itemWriteData(result, owner, todo.id);
+    }
     if (Wire.text(data,'id')!==todo.id || Wire.text(data,'manager',owner.managerId)!==owner.managerId) { this.error='request_updated'; return false; }
     const updated=this.upsert(data,owner.managerId);
     this.recordOutOfScopeIfNeeded(updated);
     if (!this.editorOpen && this.titleDraft===todo.title) this.titleDraft=updated.title;
-    if (!todoDetailPatchAccepted(body,data)) { this.error='todo_detail_unsupported'; return false; }
+    if (owner.source !== 'core_tasks' && !todoDetailPatchAccepted(body,data)) { this.error='todo_detail_unsupported'; return false; }
     return true;
   }
 

@@ -66,8 +66,8 @@ func (s *Component) persistedItems(ctx context.Context, st ports.LogicalConversa
 		}}
 	} else if logical.Deleted {
 		return nil, "", db.ErrConversationDeleted
-	} else if logical.MachineID != c.MachineID || logical.SessionID != c.SessionID {
-		// LogicalConversation also resolves physical aliases. Only the public root was authorized.
+	} else if logical.SessionID != c.SessionID || logical.MachineID != c.MachineID && !s.w.PhysicalSameMachine(logical.MachineID, c.MachineID) {
+		// LogicalConversation also resolves private segments. Only the public root was authorized.
 		return nil, "", s.host.Refusal(ctx, "private_segment")
 	}
 	segs := HistorySegments(logical, false)
@@ -164,7 +164,7 @@ func (s *Component) persistedItems(ctx context.Context, st ports.LogicalConversa
 }
 
 func storedPage(ctx context.Context, store durablehistory.PageStore, logical *db.LogicalConversation, seg logwire.Segment, history string, after, through, limit int) ([]proto.Item, int, int, error) {
-	rows, err := store.ConversationItems(ctx, seg.MachineID, seg.SessionID, history, after, through, limit, true)
+	rows, err := store.ConversationItems(logread.WithHistoryPageSource(ctx, logread.HistoryPageSourceConversationRead()), seg.MachineID, seg.SessionID, history, after, through, limit, true)
 	if err != nil {
 		return nil, 0, 0, err
 	}

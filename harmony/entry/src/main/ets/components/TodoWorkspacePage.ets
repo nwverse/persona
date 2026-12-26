@@ -45,6 +45,7 @@ import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
 import { TODO_HUB_SECTIONS, todoHubLabel } from '../models/TodoHubView';
 import { ResourceRow, Wire } from '../models/Wire';
 import { Tokens } from '../design/Tokens';
+import { formatCount, formatCountWith } from '../core/LocalePluralize';
 import { tr, trError } from '../design/Strings';
 import { MarkdownText } from './MarkdownText';
 import { PhoneTodoDetailForm } from './PhoneTodoDetailForm';
@@ -212,12 +213,28 @@ export struct TodoWorkspacePage {
   private queuedRefresh: boolean = false;
   private openSerial: number = 0;
 
+  private resolveDerivedNavEnabled(): boolean {
+    return typeof this.model?.sidebarThreeColumnEnabled === 'function'
+      ? this.model.sidebarThreeColumnEnabled()
+      : isSidebarDerivedNavEnabled();
+  }
+
+  @Monitor('model.publicPlacementRead', 'model.legacySidebarDerivedNavServer')
+  onSidebarLayoutVariantUpdated(): void {
+    const next = this.resolveDerivedNavEnabled();
+    if (this.derivedNavEnabled !== next) {
+      this.derivedNavEnabled = next;
+      this.syncRowBindings();
+    }
+  }
+
   aboutToAppear(): void {
     this.pageAvailable = true;
-    this.derivedNavEnabled = isSidebarDerivedNavEnabled();
-    this.derivedNavUnsub = subscribeSidebarDerivedNav((enabled: boolean) => {
-      if (this.derivedNavEnabled !== enabled) {
-        this.derivedNavEnabled = enabled;
+    this.derivedNavEnabled = this.resolveDerivedNavEnabled();
+    this.derivedNavUnsub = subscribeSidebarDerivedNav(() => {
+      const next = this.resolveDerivedNavEnabled();
+      if (this.derivedNavEnabled !== next) {
+        this.derivedNavEnabled = next;
         this.syncRowBindings();
       }
     });
@@ -226,10 +243,10 @@ export struct TodoWorkspacePage {
       const scope = this.model.scope();
       this.model.captureView(SIDEBAR_DERIVED_NAV_STORAGE_KEY).read().then((raw: string) => {
         if (!this.pageAvailable || !this.model.owns(gen, scope)) return;
-        const enabled = parseSidebarDerivedNavEnabled(raw);
-        setSidebarDerivedNavEnabled(enabled);
-        if (this.derivedNavEnabled !== enabled) {
-          this.derivedNavEnabled = enabled;
+        setSidebarDerivedNavEnabled(parseSidebarDerivedNavEnabled(raw));
+        const next = this.resolveDerivedNavEnabled();
+        if (this.derivedNavEnabled !== next) {
+          this.derivedNavEnabled = next;
           this.syncRowBindings();
         }
       }).catch(() => {});
@@ -444,6 +461,9 @@ export struct TodoWorkspacePage {
     if (!this.list && ((!this.workspaceInitialized && !this.workspaceOpening) ||
       this.workspace.source !== todoWorkspaceSource(this.model, this.row?.manager))) this.applySplitRouteForRow();
     this.reconcileWorkspaceSource();
+  }
+  @Monitor('model.taskChangeRevision') tasksChanged(): void {
+    this.refreshWhenReady(true);
   }
   @Monitor('visible') visibilityChanged(): void {
     const becameVisible = !this.lastVisible && this.visible;
@@ -1482,7 +1502,7 @@ export struct TodoWorkspacePage {
       }
       if (updated > 0) {
         Haptics.success();
-        toastCenter.success(tr('batch_toast_todos_updated').replace('{count}', String(updated)));
+        toastCenter.success(formatCount(tr, 'batch_toast_todos_updated_one', 'batch_toast_todos_updated', updated));
         this.batchSelection = exitBatchSelection();
         this.batchRescheduleOpen = false;
         this.shiftHeld = false;
@@ -1569,8 +1589,9 @@ export struct TodoWorkspacePage {
       const summary = summarizeBatchExecution(applied.length, failedIds.length);
       if (summary.kind === 'all_succeeded') {
         Haptics.success();
-        const msg = (isClear ? tr('todo_batch_rescheduled_cleared_toast') : tr('batch_toast_todos_rescheduled'))
-          .replace('{count}', String(summary.succeeded));
+        const msg = isClear
+          ? formatCount(tr, 'todo_batch_rescheduled_cleared_toast_one', 'todo_batch_rescheduled_cleared_toast', summary.succeeded)
+          : formatCount(tr, 'batch_toast_todos_rescheduled_one', 'batch_toast_todos_rescheduled', summary.succeeded);
         const undoSnapshot = applied.slice();
         toastCenter.success(msg, tr('ks_undo'), () => {
           void this.undoTodoBatchReschedule(undoSnapshot, generation, scope);
@@ -1689,7 +1710,7 @@ export struct TodoWorkspacePage {
       manager: todo.manager || manager
     }));
     this.getUIContext().showAlertDialog({
-      title: tr('todo_batch_delete_confirm_title').replace('{count}', String(targets.length)),
+      title: formatCount(tr, 'todo_batch_delete_confirm_title_one', 'todo_batch_delete_confirm_title', targets.length),
       message: tr('todo_batch_delete_confirm_message'),
       autoCancel: true,
       alignment: DialogAlignment.Center,
@@ -1740,7 +1761,7 @@ export struct TodoWorkspacePage {
     this.workspace.holdBatchDelete(batch);
     Haptics.warning();
     toastCenter.success(
-      tr('todo_batch_deleted_toast').replace('{count}', String(batch.length)),
+      formatCount(tr, 'todo_batch_deleted_toast_one', 'todo_batch_deleted_toast', batch.length),
       tr('ks_undo'),
       () => {
         if (this.batchDeletePendingItems === batch) {
@@ -1786,7 +1807,7 @@ export struct TodoWorkspacePage {
       const detail = lastError ? trError(lastError) : '';
       toastCenter.error(detail && detail !== tr('failed')
         ? detail
-        : tr('todo_batch_delete_failed_toast').replace('{count}', String(summary.failed)));
+        : formatCount(tr, 'todo_batch_delete_failed_toast_one', 'todo_batch_delete_failed_toast', summary.failed));
     } else if (summary.kind === 'all_succeeded' && this.pageAvailable && this.workspace.hasDueBuckets() && this.visible) {
       void this.workspace.refresh().catch(() => undefined);
     }
@@ -3299,7 +3320,7 @@ export struct TodoWorkspacePage {
   }
   private filterCountLabel(key:string):string {
     const count = this.workspace.dueFilterCount(key, this.clock, this.weekStart);
-    return tr('phone_todo_filter_count').replace('{count}',String(count));
+    return formatCount(tr, 'phone_todo_filter_count_one', 'phone_todo_filter_count', count);
   }
   @Builder phoneFilters() {
     Menu() {
@@ -3502,20 +3523,23 @@ export struct TodoWorkspacePage {
         }
         if (!this.phoneList) Button({ type: ButtonType.Circle }) { SymbolGlyph(Symbols.plus).fontSize(Tokens.symbolFont).fontColor([Colors.link]) }.attributeModifier(ButtonStyles.chrome).accessibilityText(tr('add')).onClick(() => { Haptics.impactMedium(); this.workspace.startCreate(); }).id('todos.add')
       }.width('100%').padding({ left: Tokens.inset, right: Tokens.inset, top: Tokens.inset, bottom: Tokens.gap })
-      Search({value:this.workspace.search,placeholder:tr('todo_search')})
-        .textFont({size:Tokens.cappedFontVp('bodyUi', nativeEnvironment.fontScale, this.listCompact())})
-        .placeholderFont({size:Tokens.cappedFontVp('bodyUi', nativeEnvironment.fontScale, this.listCompact())})
-        .minFontScale(Tokens.typeMinScale('bodyUi'))
-        .maxFontScale(Tokens.typeMaxScale('bodyUi')).width('100%').constraintSize({minHeight:Math.max(40,Math.ceil(24*Math.min(nativeEnvironment.fontScale,Tokens.interfaceScaleFor(17)))+8)})
-        .padding({left:Tokens.page,right:Tokens.page})
-        .onFocus(() => this.setTodoSearchFocused(true))
-        .onBlur(() => this.setTodoSearchFocused(false))
-        .onChange((value:string) => this.workspace.setSearch(value)).id('todos.search')
+      Row() {
+        Search({value:this.workspace.search,placeholder:tr('todo_search')})
+          .backgroundColor(Colors.control)
+          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.radiusCapsule })
+          .textFont({size:Tokens.cappedFontVp('bodyUi', nativeEnvironment.fontScale, this.listCompact())})
+          .placeholderFont({size:Tokens.cappedFontVp('bodyUi', nativeEnvironment.fontScale, this.listCompact())})
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi')).width('100%').constraintSize({minHeight:Math.max(40,Math.ceil(24*Math.min(nativeEnvironment.fontScale,Tokens.interfaceScaleFor(17)))+8)})
+          .onFocus(() => this.setTodoSearchFocused(true))
+          .onBlur(() => this.setTodoSearchFocused(false))
+          .onChange((value:string) => this.workspace.setSearch(value)).id('todos.search')
+      }.width('100%').padding({left:Tokens.page,right:Tokens.page})
       if (this.hiddenWaitingCount) Column({space:4}) {
         Row({space:8}) {
           SymbolGlyph(Symbols.inbox).fontSize('16vp').fontColor([Colors.needs])
-          Text(tr('phone_todo_waiting_hidden').replace('{count}',String(this.hiddenWaitingCount))
-            .replace('{filter}',this.dueFilterLabel(this.workspace.dueFilter)))
+          Text(formatCountWith(tr, 'phone_todo_waiting_hidden_one', 'phone_todo_waiting_hidden',
+            this.hiddenWaitingCount, ['filter'], [this.dueFilterLabel(this.workspace.dueFilter)]))
             .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontFeature(Tokens.tabularNumerals).fontColor(Colors.ink).layoutWeight(1)
         }.width('100%')
@@ -3596,7 +3620,8 @@ export struct TodoWorkspacePage {
           }
         }
       }.cachedCount(this.model.listCachedCount('todos', this.env.activePaneCount)).lanes(this.todoColumns(), workspaceGridGutter(this.todoColumns()))
-        .width('100%').height('100%').padding({ left: this.todoSidePadding(), right: this.todoSidePadding(), bottom: this.batchSelection.active ? 156 : Tokens.inset })
+        .scrollBar(BarState.Off).contentEndOffset(this.batchSelection.active ? 156 : 40)
+        .width('100%').height('100%').padding({ left: this.todoSidePadding(), right: this.todoSidePadding(), bottom: 0 })
       }.layoutWeight(1).width('100%').onRefreshing(() => {
         this.refreshing = true;
         this.workspace.refresh().finally(() => { this.refreshing = false; });
@@ -4153,6 +4178,7 @@ export struct TodoWorkspacePage {
             initialTaskId: this.row?.id || '',
             initialTaskManager: this.row?.manager || '',
             directDetailOnly: !this.list,
+            externalAddAvailable: this.phoneList,
             onTitle: (title: string) => {
               if (!this.list && title) {
                 this.onTitle(title);

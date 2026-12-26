@@ -154,10 +154,6 @@ export function actionLabel(id: string): string {
   return id;
 }
 
-/** The hub's own admin page (served by the hub at /admin, its own sign-in): where adding a computer is on a hub where a
- *  signed-in device cannot add one itself (no `machines_add`, 5.3). */
-export const ADMIN_MACHINES = "/admin/machines";
-
 /** Settings › Model providers with the wizard open (`add=1`), or one provider's details (`launcher=`). */
 export function providersPath(launcher?: string): string {
   return launcher ? `/settings?tab=models&launcher=${encodeURIComponent(launcher)}` : "/settings?tab=models&add=1";
@@ -243,11 +239,6 @@ export function codedFailure(e: unknown): CodedFailure {
   return { code, error: e.message, detail: str("detail"), action, machine: str("machine_name"), launcher: str("launcher"), requestId: str("request_id") ?? e.requestId, retryable: RETRYABLE_CODES.has(code) };
 }
 
-/** The assistant restarting or a computer's link reconnecting answers 503 for a few seconds: tried again quietly (4.6, principle 4). */
-export function passesBySelf(e: unknown): boolean {
-  return e instanceof ApiError && (e.code === "assistant_offline" || e.code === "node_reconnecting");
-}
-
 // ── turn errors (turn_error_code) ───────────────────────
 
 /** A turn error's card: its words and what "Fix it" does (runAction; `retry`: the card offers Retry instead). A Persona
@@ -262,6 +253,8 @@ export interface TurnFix {
   label?: string;
   /** Retry stays offered beside the action: the error may pass on another try as well as on another model. */
   retry?: boolean;
+  /** Retry sends the failed message again, not "continue": the refused turn is cut from the conversation. */
+  resend?: boolean;
   onPickModel?: () => boolean;
   back?: { label: string; run: () => void };
   /** Back to the last setup the chat finished a turn on (…/model/restore): a Persona chat whose pick the hub keeps. */
@@ -292,11 +285,16 @@ export function turnErrorFix(code: string | undefined, launcher?: string): TurnF
       return { title: title("lib-readiness.turn_model_route"), detail: t("lib-readiness.turn_model_route_detail"), action: "pick_model", launcher: name };
     case "tool_search_unsupported":
       return { title: t("lib-readiness.turn_tool_search_unsupported"), detail: t("lib-readiness.turn_tool_search_unsupported_detail"), action: "retry" };
-    case "upstream_invalid_argument":
+    case "safeguards":
+    case "upstream_invalid_argument": {
       // The model service refused one request with its bare generic 400: nothing to set up, and no tier continues it by
       // itself. Another model for this chat (its own panel), or simply another try; never model_route's card.
-      return { title: title("lib-readiness.turn_upstream_invalid_argument"), detail: t("lib-readiness.turn_upstream_invalid_argument_detail"),
-        action: "pick_model", launcher: name, label: t("lib-readiness.turn_upstream_invalid_argument_switch"), retry: true };
+      // A safeguards refusal (#38992) is the same choice, but its other try sends the message again. No model is named.
+      const resend = code === "safeguards";
+      return { title: title(resend ? "lib-api-errors.safeguards" : "lib-readiness.turn_upstream_invalid_argument"),
+        detail: t(resend ? "lib-readiness.turn_safeguards_detail" : "lib-readiness.turn_upstream_invalid_argument_detail"),
+        action: "pick_model", launcher: name, label: t("lib-readiness.turn_upstream_invalid_argument_switch"), retry: true, resend };
+    }
   }
   return null;
 }
@@ -525,18 +523,6 @@ export function currentReadiness(): Readiness | null {
   watchScope();
   syncScope();
   return rs.unsupported ? null : rs.readiness;
-}
-
-/** The main conversation already runs: its computer, Claude Code and model all check out (4.3 B.3). */
-export function claudeWorks(r: Readiness | null | undefined): boolean {
-  if (!r) return false;
-  const ok = (id: string) => r.steps.find((s) => s.id === id)?.state === "ok";
-  return ok("computer") && ok("claude") && ok("model");
-}
-
-/** The main conversation's computer has no Claude Code (4.3 B.4): a key alone does not make it answer. */
-export function claudeMissing(r: Readiness | null | undefined): boolean {
-  return !!r?.steps.some((s) => s.id === "claude" && s.code === "claude_missing" && (s.state === "problem" || s.state === "todo"));
 }
 
 /** For tests: forget everything. */

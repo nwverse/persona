@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -43,10 +44,18 @@ func NormalizeAgyPreExecError(isAgy bool, err error, launcher string) error {
 	if !errors.As(err, &re) {
 		return err
 	}
-	// Older companions refused these settings before session/prompt without
-	// attaching a receipt. Leave all explicit delivery evidence untouched.
-	if err == re && len(re.Data) == 0 && (re.Code == proto.CodeOrchestratorOverrideUnsupported || re.Code == "invalid_orchestrator_model") {
-		return &rpc.Error{Code: re.Code, Message: re.Message, Data: json.RawMessage(`{"delivered":"none","retryable":false}`)}
+	// A bare busy code alone says nothing about delivery. Match only the
+	// exact prepareEntry refusals emitted by older Antigravity companions.
+	if err == re && len(re.Data) == 0 {
+		switch {
+		case re.Code == proto.CodeOrchestratorOverrideUnsupported || re.Code == "invalid_orchestrator_model" ||
+			re.Code == proto.CodeAgyChannelRequired || re.Code == proto.CodeAgyChannelMismatch:
+			return &rpc.Error{Code: re.Code, Message: re.Message, Data: json.RawMessage(`{"delivered":"none","retryable":false}`)}
+		case re.Code == assistantwire.CodeConversationBusy && (re.Message == "Wait for the current turn to finish before changing supervision policy" || re.Message == "Antigravity session is busy"),
+			re.Code == "rewind_busy" && re.Message == "The conversation is being rewound",
+			re.Code == "fork_turn_running" && re.Message == "The conversation is being forked":
+			return &rpc.Error{Code: re.Code, Message: re.Message, Data: json.RawMessage(`{"delivered":"none","retryable":true}`)}
+		}
 	}
 	if len(re.Data) > 0 {
 		var meta struct {
@@ -77,4 +86,43 @@ func NormalizeAgyPreExecError(isAgy bool, err error, launcher string) error {
 		Message: msg,
 		Data:    data,
 	}
+}
+
+// CopyStartLaunchParams mirrors shared launch parameters from turn into start before opening a new runtime session.
+func CopyStartLaunchParams(start, turn map[string]any, mode, system string, includePolicy bool) {
+	for _, key := range []string{"env", "channel", "model", "effort", "orchestrator"} {
+		if v, ok := turn[key]; ok {
+			start[key] = v
+		}
+	}
+	if mode != "" {
+		start["permission_mode"] = mode
+	}
+	if includePolicy && system != "" {
+		start["supervision_instructions"] = system
+	}
+}
+
+// IsUndeliveredAgyMCPUnavailable reports whether err is a confirmed-unsent agy_mcp_unavailable refusal.
+func IsUndeliveredAgyMCPUnavailable(err error) bool {
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != proto.CodeAgyMCPUnavailable || len(re.Data) == 0 {
+		return false
+	}
+	var meta struct {
+		Delivered string `json:"delivered"`
+	}
+	return json.Unmarshal(re.Data, &meta) == nil && meta.Delivered == "none"
+}
+
+// ReclaimFailedNewAgySession invokes reclaim(id) when a brand-new Antigravity session failed its first send with an
+// undelivered agy_mcp_unavailable refusal, preventing retries from accumulating orphan empty sessions.
+func ReclaimFailedNewAgySession(freshNewAgy bool, id string, err error, reclaim func(string)) bool {
+	if !freshNewAgy || id == "" || !IsUndeliveredAgyMCPUnavailable(err) {
+		return false
+	}
+	if reclaim != nil {
+		reclaim(id)
+	}
+	return true
 }

@@ -7,11 +7,12 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"slices"
-	"sync"
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/proxyproto"
 )
 
@@ -51,47 +52,7 @@ func setHeartbeatKeepAlive(conn net.Conn, hb heartbeatConfig) error {
 	return nil
 }
 
-// During bootstrap the writer consumes two ordered batches: hello/replay, then
-// the initial snapshots and any interleaved live events. The live channel
-// stays bounded after the constructor publishes the last batch.
-type socketBootstrap struct {
-	mu      sync.Mutex
-	frames  [][]byte
-	batches chan [][]byte
-	sealed  bool
-}
-
-func (s *socketBootstrap) drain(out chan []byte) {
-	n := len(out)
-	s.frames = slices.Grow(s.frames, n)
-	for range n {
-		s.frames = append(s.frames, <-out)
-	}
-}
-
-func (s *socketBootstrap) publish(out chan []byte, last bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.drain(out)
-	s.batches <- s.frames
-	s.frames = nil
-	if last {
-		s.sealed = true
-		close(s.batches)
-	}
-}
-
-func (c *client) makeBootstrapRoom(frame []byte) bool {
-	s := c.bootstrap
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.sealed {
-		return false
-	}
-	s.drain(c.out)
-	s.frames = append(s.frames, frame)
-	return true
-}
+type socketBootstrap = socketflow.Bootstrap
 
 type heartbeatAck struct {
 	Heartbeat heartbeatConfig `json:"heartbeat"`
@@ -162,7 +123,11 @@ func (c *client) writeWS(ctx context.Context, conn wsWriter, keepAlive func(hear
 	out := c.out
 	var batches <-chan [][]byte
 	if c.bootstrap != nil {
-		batches, out = c.bootstrap.batches, nil
+		batches, out = c.bootstrap.Batches(), nil
+	}
+	var terminal <-chan struct{}
+	if c.bootstrap == nil && c.terminal != nil {
+		terminal = c.terminal.Ready()
 	}
 	var pending [][]byte
 	for {
@@ -197,32 +162,48 @@ func (c *client) writeWS(ctx context.Context, conn wsWriter, keepAlive func(hear
 			pending[0] = nil
 			pending = pending[1:]
 		} else {
-			select {
-			case batch, ok := <-batches:
-				if !ok {
-					batches, out = nil, c.out
+			// Control always wins before a terminal frame. The second check in
+			// the terminal case closes the race where control arrives together
+			// with the terminal readiness signal.
+			if out != nil && terminal != nil {
+				b = socketflow.ControlFirst(out, c.terminal)
+			}
+			if b == nil {
+				select {
+				case batch, ok := <-batches:
+					if !ok {
+						batches, out = nil, c.out
+						if c.terminal != nil {
+							terminal = c.terminal.Ready()
+						}
+					}
+					pending = batch
+					continue
+				case now := <-minute:
+					c.rotateSocketTraffic(now, false)
+					tick.Reset(time.Until(time.Now().Truncate(time.Minute).Add(time.Minute)))
+					continue
+				case <-ctx.Done():
+					return ctx.Err()
+				case b = <-out:
+				case <-terminal:
+					b = socketflow.ControlFirst(out, c.terminal)
+					if b == nil {
+						continue
+					}
+				case <-ping.C:
+					if err := startPing(); err != nil {
+						return err
+					}
+					continue
+				case err := <-result:
+					if err := finishPing(err); err != nil {
+						return err
+					}
+					continue
+				case <-pongDeadline:
+					return errDeviceSessionPongTimeout
 				}
-				pending = batch
-				continue
-			case now := <-minute:
-				c.rotateSocketTraffic(now, false)
-				tick.Reset(time.Until(time.Now().Truncate(time.Minute).Add(time.Minute)))
-				continue
-			case <-ctx.Done():
-				return ctx.Err()
-			case b = <-out:
-			case <-ping.C:
-				if err := startPing(); err != nil {
-					return err
-				}
-				continue
-			case err := <-result:
-				if err := finishPing(err); err != nil {
-					return err
-				}
-				continue
-			case <-pongDeadline:
-				return errDeviceSessionPongTimeout
 			}
 		}
 		if len(b) == 1 && &b[0] == &heartbeatMarker[0] {
@@ -255,7 +236,7 @@ func (c *client) writeWS(ctx context.Context, conn wsWriter, keepAlive func(hear
 			// Drain until the slow-client close goes out without advancing a cursor past the lost frame.
 			continue
 		}
-		b = c.boundedSocketFrame(b)
+		b = proto.BoundedSocketFrame(b, c.urlFeatures[proto.FeatureSnapshotPages])
 		c.frameMu.Lock() // rejectClientHello holds it from its error frame through its close
 		writeCtx, stopWrite := context.WithTimeout(ctx, 20*time.Second)
 		err := conn.Write(writeCtx, websocket.MessageText, b)
@@ -264,10 +245,7 @@ func (c *client) writeWS(ctx context.Context, conn wsWriter, keepAlive func(hear
 		if err != nil {
 			return err
 		}
-		if c.meter != nil {
-			c.meter.written.add(int64(len(b)))
-		}
-		c.warnOversizedFrame(b)
+		c.noteWritten(b)
 	}
 }
 

@@ -225,22 +225,68 @@ func TestResolveCommitAcceptsCommitishRefs(t *testing.T) {
 	}
 }
 
-func TestAcceptRunsTheCommandInTheWorktreeWithoutTheHubsEnvironment(t *testing.T) {
-	t.Setenv("PERSONA_EXAMPLE_TOKEN", "not-for-the-command")
+func TestNodeRejectsAcceptanceWithoutExplicitWriteAccess(t *testing.T) {
 	root, repo := newTestRepo(t)
 	w, done := newTestWorker(t, root)
-	if err := w.accept(acceptParams{TaskID: "task_a", Attempt: 1, Command: "true"}); err == nil || !strings.Contains(err.Error(), "worktree_missing") {
+	ws, err := w.prepare(t.Context(), prepareParams{TaskID: "task_a", Attempt: 1, Repo: repo, Readonly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A branch name controlled by the checkout cannot upgrade a read-only grant.
+	runGit(t, ws.Path, "switch", "-c", "ats/task_a-1")
+	if _, err := w.rpc(t.Context(), "accept", []byte(`{"task_id":"task_a","attempt":1,"command":"touch marker"}`)); err == nil {
+		waitResult(t, done)
+		t.Error("accepted a shell command without write access")
+	}
+	if _, err := w.rpc(t.Context(), "accept", []byte(`{"task_id":"task_a","attempt":1,"command":"touch marker","permission_profile":"default"}`)); err == nil {
+		waitResult(t, done)
+		t.Error("accepted a shell command in a read-only checkout")
+	}
+	if _, err := os.Stat(filepath.Join(ws.Path, "marker")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("marker created or inaccessible: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws.Path, "draft"), []byte("draft"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		released, err := w.release(t.Context(), releaseParams{TaskID: "task_a", Attempt: 1, Repo: repo, BaseSHA: ws.BaseSHA, CommitMessage: "unexpected commit"})
+		if err != nil || released.Kept != ws.Path || released.HeadSHA != ws.BaseSHA {
+			t.Fatalf("release %d overrode the read-only grant: %+v, %v", i+1, released, err)
+		}
+	}
+}
+
+func TestLegacyAcceptanceRequiresWritablePreparation(t *testing.T) {
+	root, repo := newTestRepo(t)
+	w, done := newTestWorker(t, root)
+	if _, err := w.prepare(t.Context(), prepareParams{TaskID: "task_a", Attempt: 1, Repo: repo}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.rpc(t.Context(), "accept", []byte(`{"task_id":"task_a","attempt":1,"command":"printf checked"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if result := waitResult(t, done); result.ExitCode != 0 || result.OutputTail != "checked" {
+		t.Fatalf("legacy acceptance: %+v", result)
+	}
+}
+
+func TestAcceptRunsTheCommandInTheWorktreeWithoutTheHubsEnvironment(t *testing.T) {
+	t.Setenv("PERSONA_EXAMPLE_TOKEN", "not-for-the-command")
+	t.Setenv("JARVIS_EXAMPLE_TOKEN", "not-for-the-command")
+	root, repo := newTestRepo(t)
+	w, done := newTestWorker(t, root)
+	if err := w.accept(t.Context(), acceptParams{PermissionProfile: PermissionDefault, TaskID: "task_a", Attempt: 1, Command: "true"}); err == nil || !strings.Contains(err.Error(), "worktree_missing") {
 		t.Fatalf("acceptance without a worktree: %v", err)
 	}
 	res, err := w.prepare(t.Context(), prepareParams{TaskID: "task_a", Attempt: 1, Repo: repo})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := w.accept(acceptParams{TaskID: "task_a", Attempt: 1, Command: " "}); err == nil {
+	if err := w.accept(t.Context(), acceptParams{PermissionProfile: PermissionDefault, TaskID: "task_a", Attempt: 1, Command: " "}); err == nil {
 		t.Fatal("an empty command was taken")
 	}
-	cmd := `echo "token=[${PERSONA_EXAMPLE_TOKEN:-}]"; pwd; echo dirty > note.txt; exit 7`
-	if err := w.accept(acceptParams{TaskID: "task_a", Attempt: 1, Command: cmd}); err != nil {
+	cmd := `echo "token=[${PERSONA_EXAMPLE_TOKEN:-}${JARVIS_EXAMPLE_TOKEN:-}]"; pwd; echo dirty > note.txt; exit 7`
+	if err := w.accept(t.Context(), acceptParams{PermissionProfile: PermissionDefault, TaskID: "task_a", Attempt: 1, Command: cmd}); err != nil {
 		t.Fatal(err)
 	}
 	got := waitResult(t, done)
@@ -274,10 +320,10 @@ func TestAcceptReportsDirtyOnlyAfterInspection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			root, repo := newTestRepo(t)
 			w, done := newTestWorker(t, root)
-			if _, err := w.prepare(t.Context(), prepareParams{TaskID: "task_a", Attempt: 1, Repo: repo, Readonly: true}); err != nil {
+			if _, err := w.prepare(t.Context(), prepareParams{TaskID: "task_a", Attempt: 1, Repo: repo}); err != nil {
 				t.Fatal(err)
 			}
-			if err := w.accept(acceptParams{TaskID: "task_a", Attempt: 1, Command: tc.command}); err != nil {
+			if err := w.accept(t.Context(), acceptParams{PermissionProfile: PermissionDefault, TaskID: "task_a", Attempt: 1, Command: tc.command}); err != nil {
 				t.Fatal(err)
 			}
 			got := waitResult(t, done)
@@ -297,14 +343,14 @@ func TestAcceptReportsDirtyOnlyAfterInspection(t *testing.T) {
 func TestAcceptTimeoutKillsEverythingTheCommandStarted(t *testing.T) {
 	root, repo := newTestRepo(t)
 	w, done := newTestWorker(t, root)
-	res, err := w.prepare(t.Context(), prepareParams{TaskID: "task_a", Attempt: 1, Repo: repo, Readonly: true})
+	res, err := w.prepare(t.Context(), prepareParams{TaskID: "task_a", Attempt: 1, Repo: repo})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// A child that would write a file after the timeout, were it left alive.
 	cmd := `(sleep 3; echo late > late.txt) & echo started; sleep 30`
 	start := time.Now()
-	if err := w.accept(acceptParams{TaskID: "task_a", Attempt: 1, Command: cmd, TimeoutSeconds: 1}); err != nil {
+	if err := w.accept(t.Context(), acceptParams{PermissionProfile: PermissionDefault, TaskID: "task_a", Attempt: 1, Command: cmd, TimeoutSeconds: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if st, err := w.acceptStatus("task_a", 1); err != nil || st.Done {
@@ -709,5 +755,56 @@ func TestProbeLauncherCatalogIsOptional(t *testing.T) {
 	case <-redirects:
 		t.Fatal("the catalog probe followed the redirect")
 	default:
+	}
+}
+
+func TestResolveCommitSerializesConcurrentTargetedFetches(t *testing.T) {
+	_, remote := newTestRepo(t)
+	if err := os.WriteFile(filepath.Join(remote, "a.txt"), []byte("a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, remote, "add", ".")
+	runGit(t, remote, "commit", "-q", "-m", "commit-a")
+	shaA := runGit(t, remote, "rev-parse", "HEAD")
+
+	clone := filepath.Join(t.TempDir(), "clone")
+	runGit(t, t.TempDir(), "clone", "-q", remote, clone)
+
+	runGit(t, remote, "checkout", "-q", "-b", "branch-b", shaA+"~1")
+	if err := os.WriteFile(filepath.Join(remote, "b.txt"), []byte("b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, remote, "add", ".")
+	runGit(t, remote, "commit", "-q", "-m", "commit-b")
+	shaB := runGit(t, remote, "rev-parse", "HEAD")
+
+	runGit(t, remote, "checkout", "-q", "-b", "branch-c", shaA+"~1")
+	if err := os.WriteFile(filepath.Join(remote, "c.txt"), []byte("c\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, remote, "add", ".")
+	runGit(t, remote, "commit", "-q", "-m", "commit-c")
+	shaC := runGit(t, remote, "rev-parse", "HEAD")
+
+	// Resolve two uncached custom refs on the same local clone concurrently; each must receive its own SHA.
+	runGit(t, remote, "update-ref", "refs/custom/b", shaB)
+	runGit(t, remote, "update-ref", "refs/custom/c", shaC)
+
+	type result struct {
+		got, want string
+		err       error
+	}
+	out := make(chan result, 2)
+	for ref, want := range map[string]string{"refs/custom/b": shaB, "refs/custom/c": shaC} {
+		go func(ref, want string) {
+			got, err := resolveCommit(t.Context(), clone, ref)
+			out <- result{got: got, want: want, err: err}
+		}(ref, want)
+	}
+	for range 2 {
+		res := <-out
+		if res.err != nil || res.got != res.want {
+			t.Fatalf("concurrent resolveCommit = (%q, %v), want %q", res.got, res.err, res.want)
+		}
 	}
 }

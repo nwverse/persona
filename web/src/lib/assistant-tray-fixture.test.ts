@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import cases from "../../../spec/fixtures/entries/cases.json";
 import trayCases from "../../../spec/fixtures/entries/tray/cases.json";
-import { assistantEntries, isNotStartedTask, type AssistantEntries, type RunningItem } from "./assistant-entries";
+import { assistantEntries, type AssistantEntries, type RunningItem } from "./assistant-entries";
+import { isNotStartedTask } from "./assistant-entries-tray";
 import { withTrayRunning } from "./conversation-tray";
 import type { ConversationTray, ConversationTrayEntries } from "./conversation-tray-wire";
 import { parkedTaskRoots } from "./parked-task-roots";

@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/todo/state"
 	"github.com/nwverse/persona/server/internal/assistant/todo/state/stateadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestCanWaitOwnerDecisionIsImmediatelyVisibleAndCounted(t *testing.T) {
@@ -41,5 +42,70 @@ func TestCanWaitOwnerDecisionIsImmediatelyVisibleAndCounted(t *testing.T) {
 		if got := Counts([]Facts{f}, Views([]Facts{f}, now)); got.NeedsYou != 0 {
 			t.Fatalf("closed ask stayed counted: %+v", got)
 		}
+	}
+}
+
+func TestRecheckDecisionsStayListedWithoutInflatingAlerts(t *testing.T) {
+	var rows []Facts
+	for i, id := range []string{"one", "two", "three", "four", "five"} {
+		row := Facts{ID: id, Project: "release", CreatedAt: testNow, UpdatedAt: testNow,
+			Ask: &Ask{Outcome: outcomeDecide, Verdict: reviewNeedsUser, AskedAt: testNow, Question: "Which release window?"}}
+		if i >= 2 {
+			row.Freshness = assistantwire.TodoFreshnessRecheck
+		}
+		rows = append(rows, row)
+	}
+	views := Views(rows, testNow.Add(time.Minute))
+	places := Places(rows, views, nil)
+	if c := places.Counts; c.NeedsYou != 2 || c.Sections.NeedsYou != 5 || c.Open != 5 || places.Places[len(places.Places)-1].NeedsYou != 2 {
+		t.Fatalf("expected two alerts and five requests: %+v", places)
+	}
+	rows[0].Quiet = true
+	rows[1].Freshness = assistantwire.TodoFreshnessRecheck
+	if c := Counts(rows, views); c.NeedsYou != 0 || c.Open != 5 {
+		t.Fatalf("quiet and recheck-only requests should not alert: %+v", c)
+	}
+	rows[2].Delivery = &Delivery{Owner: true}
+	views[3].Reason = assistantwire.TodoReasonAgentAsks
+	if c := Counts(rows, views); c.NeedsYou != 2 {
+		t.Fatalf("independent delivery and agent requests should still alert: %+v", c)
+	}
+}
+
+func TestCanonicalCanWaitRespectsBriefingSLAAndLiveWork(t *testing.T) {
+	now := testNow
+	asked := now.Add(-time.Hour)
+	canWait := true
+	var completion state.LegacyCompletion
+	var activity state.LegacyActivity
+	snap, err := stateadapt.Restore(stateadapt.Record{Lifecycle: "open", ExecutionState: "waiting_owner", AskID: DecisionAskID(asked), CanWait: &canWait}, completion, activity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	display := stateadapt.DisplayOf(snap)
+	facts := Facts{ID: "decision", CreatedAt: asked, UpdatedAt: now, Canonical: &display,
+		Ask: &Ask{Outcome: outcomeDecide, Verdict: reviewNeedsUser, AskedAt: asked, Question: "Which release window?", ForBriefing: true}}
+	if v := View(facts, now); v.Reason != assistantwire.TodoReasonCanWait || !v.CanWait || len(v.Asks) != 1 || !v.Asks[0].CanWait ||
+		!v.NextChangeAt.Equal(asked.Add(48*time.Hour)) {
+		t.Fatalf("held canonical decision = %+v, want can_wait with deferred ask waking at the SLA", v)
+	}
+	// The same held facts read at the SLA deadline move to immediate owner_decides.
+	if v := View(facts, asked.Add(48*time.Hour)); v.Reason != assistantwire.TodoReasonOwnerDecides || v.CanWait || len(v.Asks) != 1 || v.Asks[0].CanWait {
+		t.Fatalf("SLA-expired canonical decision = %+v, want immediate owner_decides", v)
+	}
+	// Clearing the briefing hold on the same decision makes it immediate at the earlier time too.
+	facts.Ask.ForBriefing = false
+	if v := View(facts, now); v.Reason != assistantwire.TodoReasonOwnerDecides || v.CanWait || len(v.Asks) != 1 || v.Asks[0].CanWait {
+		t.Fatalf("released canonical decision = %+v, want immediate owner_decides", v)
+	}
+	facts.Ask.ForBriefing = true
+	facts.Agents = []Agent{{MachineID: "computer", SessionID: "worker"}}
+	facts.Sessions = []proto.Session{{MachineID: "computer", SessionID: "worker", State: proto.StateWorking, UpdatedAt: now}}
+	if v := View(facts, now); v.Section != assistantwire.TodoListSectionWorking || v.Reason != assistantwire.TodoReasonAgentRunning || v.CanWait || len(v.Asks) != 0 {
+		t.Fatalf("canonical held decision with live work = %+v, want working without the held ask", v)
+	}
+	facts.Canonical = nil
+	if v := View(facts, now); v.Section != assistantwire.TodoListSectionWorking || v.Reason != assistantwire.TodoReasonAgentRunning || v.CanWait {
+		t.Fatalf("legacy held decision with live work = %+v, want working", v)
 	}
 }

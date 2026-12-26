@@ -16,7 +16,9 @@ type Service struct {
 	store       kbport.Store
 	now         func() time.Time
 	zone        *time.Location
+	zoneFrom    func() *time.Location
 	casAttempts int
+	repairDay   DayRepair
 }
 
 // Option configures a Service.
@@ -43,6 +45,16 @@ func WithZone(zone *time.Location) Option {
 		}
 	}
 }
+
+// WithZoneFrom is WithZone for a zone that changes while the service runs.
+func WithZoneFrom(zone func() *time.Location) Option { return func(s *Service) { s.zoneFrom = zone } }
+
+// DayRepair is what an upload that replaces the text of all-day recording id does to what was made of the old one, in
+// the same save: it may change m, and gives the documents to store and to delete with it.
+type DayRepair func(ctx context.Context, id kbdoc.DomainID, m *Meta, segs []Segment) (docs []kbdoc.DocPart, gone []kbdoc.DocKind, err error)
+
+// WithDayRepair sets it.
+func WithDayRepair(repair DayRepair) Option { return func(s *Service) { s.repairDay = repair } }
 
 // WithCASAttempts overrides the bounded CAS retry budget (minimum 1).
 func WithCASAttempts(n int) Option {
@@ -75,6 +87,9 @@ func (s *Service) zoneFor(m *Meta) *time.Location {
 			return l
 		}
 	}
+	if s.zoneFrom != nil {
+		return s.zoneFrom()
+	}
 	if s.zone != nil {
 		return s.zone
 	}
@@ -88,6 +103,9 @@ func (s *Service) zoneFor(m *Meta) *time.Location {
 func (s *Service) loadMeta(ctx context.Context, id kbdoc.DomainID) (*Meta, int64, bool, error) {
 	snap, err := s.store.ReadSnapshot(ctx, id, kbdoc.DocMeta)
 	if err != nil {
+		if IsRecordingDeleted(err) {
+			return nil, 0, false, ErrRecordingDeleted
+		}
 		if isNotFound(err) {
 			return &Meta{ID: RecordID(id)}, 0, false, nil
 		}

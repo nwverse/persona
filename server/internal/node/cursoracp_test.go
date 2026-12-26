@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,7 +26,7 @@ func TestCursorACPHelperProcess(t *testing.T) {
 		return
 	}
 	runFakeCursorACPServer()
-	os.Exit(0)
+	exitNodeTest(0)
 }
 
 func waitCursorACPCondition(t *testing.T, timeout time.Duration, cond func() bool) {

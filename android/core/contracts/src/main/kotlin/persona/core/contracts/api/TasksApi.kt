@@ -73,6 +73,9 @@ interface TasksApi {
     suspend fun todoHistory(cursor: TodoHistoryCursor): TodoHistoryPage = TodoHistoryPage(emptyList())
     /** A single to-do, including one beyond the default list window. */
     suspend fun todo(id: String): Todo? = null
+
+    /** True when [todo] is a narrow list summary whose detail has not been read at this revision. */
+    fun todoNeedsDetail(todo: Todo): Boolean = false
     suspend fun todoHandoffs(id: String): List<TodoContextHandoff> = emptyList()
     suspend fun requestTodoHandoff(id: String, request: TodoHandoffRequest): TodoContextHandoff =
         throw UnsupportedOperationException("To-do handoffs unavailable")
@@ -102,18 +105,8 @@ interface TasksApi {
     /** Reads a task-private Markdown/text report. Null [manager] sends no ambient manager scope. */
     suspend fun todoReport(todoId: String, reportId: String, manager: String? = null): TodoReportContent =
         throw UnsupportedOperationException("Task reports unavailable")
-    /**
-     * Reads on-demand causal audit events for a to-do (`GET /api/v1/todos/{id}/trace`, #16433) under [manager].
-     * Returns null when the hub does not expose the trace route (older hub 404) or when `todos_v2` is disabled (409).
-     */
-    suspend fun todoCausalTrace(todoId: String, manager: String? = null): persona.core.contracts.TodoCausalTraceResponse? = null
-    /**
-     * Reads the server-owned v2 to-do board projection (`GET /api/v1/todos?closed_limit=50`, #18465).
-     * Returns null on older hubs, when `todos_v2` is disabled, or when the route is unavailable.
-     */
-    suspend fun todoBoard(manager: String? = null): persona.core.contracts.generated.TodoBoardRead? = null
     suspend fun patchTodo(id: String, title: String? = null, notes: String? = null, done: Boolean? = null): Todo = error("patchTodo not implemented")
-    /** Files a Just finished to-do under Done, or removes only that seen mark for Undo (`PUT` / `DELETE …/{id}/seen`). */
+    /** Files a Just finished to-do under Done, or removes only that seen mark for Undo (`PUT` / `DELETE .../{id}/seen`). */
     suspend fun setTodoSeen(id: String, seen: Boolean): Todo = error("setTodoSeen not implemented")
     /** Moves a to-do's due date (`PATCH /api/v1/todos/{id}` with `due_at` or `due_date`, the other cleared; #2045). */
     suspend fun setTodoDue(id: String, due: persona.core.contracts.TodoDue): Todo = error("setTodoDue not implemented")
@@ -174,13 +167,18 @@ interface TasksApi {
         tasks: List<persona.core.contracts.PlanTask>? = null,
     ): persona.core.contracts.generated.PlanPermissionReview =
         throw UnsupportedOperationException("Plan permission preview unavailable")
-    /** Starts a plan (or resumes deferred tasks) with a confirmed permission snapshot. */
+    /**
+     * Starts a plan (or resumes deferred tasks) with a confirmed permission snapshot. [confirmUnverified] names the
+     * indices of owner-confirmable unverified rows the owner explicitly confirmed on this displayed preview revision
+     * (permission-start `confirm_unverified`).
+     */
     suspend fun startPlanWithPermissions(
         id: String,
         remember: Boolean,
         tasks: List<persona.core.contracts.PlanTask>? = null,
         permissions: List<persona.core.contracts.generated.TaskPermissionPreview> = emptyList(),
         startReadyOnly: Boolean = false,
+        confirmUnverified: List<Int> = emptyList(),
     ): TaskPlan = if (tasks == null) startPlan(id, remember) else startPlan(id, remember, tasks)
     suspend fun dismissPlan(id: String): TaskPlan
     /**
@@ -255,7 +253,7 @@ interface TasksApi {
      * the answers again and makes the rule only if they still earn it. 404: not earned any more, or already answered.
      */
     suspend fun ruleAlways(suggestionId: String): persona.core.contracts.RuleSuggestionMade = error("Rule suggestions unavailable")
-    /** "Not now": the line is not shown for its kind and scope for 30 days (`…/rule-suggestions/{id}/not-now`). */
+    /** "Not now": the line is not shown for its kind and scope for 30 days (`.../rule-suggestions/{id}/not-now`). */
     suspend fun ruleNotNow(suggestionId: String): Unit = error("Rule suggestions unavailable")
     /** Sends text straight to a task's agent; the answer is the conversation's new `routed` item. */
     suspend fun route(conversation: String, todoId: String, text: String): FeedItem

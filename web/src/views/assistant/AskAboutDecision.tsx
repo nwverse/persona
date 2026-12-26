@@ -1,3 +1,4 @@
+import { structuredQuestion } from "./FindingDropScope";
 import { useRef, useState } from "react";
 import { t } from "../../i18n";
 import { api, credentialOwner, errorText } from "../../lib/api";
@@ -11,7 +12,8 @@ import { ownerHeaders, sameManager, shownManager } from "../../lib/manager-choic
 import { adoptedConversation, adoptConversation } from "../../lib/outbox";
 import { navigate } from "../../lib/router";
 import { getState } from "../../lib/store";
-import { askOptions, taskReviewDecisionAsk, type Todo, type TodoAsk } from "../../lib/todos";
+import { askOptions, type Todo, type TodoAsk } from "../../lib/todos";
+import { taskReviewDecisionAsk } from "../../lib/todo-lines";
 import type { AssistantInfo } from "../../lib/types";
 import { hasFinePointer } from "../../lib/viewport";
 import { toast } from "../../ui/atoms";
@@ -22,7 +24,7 @@ import { toast } from "../../ui/atoms";
 export function decisionDiscussionText(ask: TodoAsk): string {
   const options = askOptions(ask);
   return [
-    ask.question || ask.verdict,
+    structuredQuestion(ask.question || ask.verdict, options),
     "",
     ...options.map(({ label, leads_to }) => leads_to ? `- ${label}: ${leads_to}` : `- ${label}`),
     "",

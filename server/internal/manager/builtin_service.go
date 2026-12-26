@@ -546,6 +546,9 @@ func cmdUninstallBuiltin(ctx context.Context, e *env, args []string) error {
 	fmt.Fprintf(e.stdout, "Its binding and its data stay (%s). While the hub has assistant.mode service nothing runs the "+
 		"built-in manager now: %s manager install --builtin puts the service back, or the hub starts it itself again "+
 		"after persona-hub manager-mode child and persona-hub switch.\n", managerconf.DefaultDir(dataDir()), e.self())
+	if n := e.builtinNode(); n.file != "" && fileExists(n.file) {
+		fmt.Fprint(e.stdout, i18n.T(e.l(), "manager-cli.node_kept", i18n.Args{"service": n.service}))
+	}
 	return nil
 }
 
@@ -571,6 +574,7 @@ func (e *env) builtinStatus(ctx context.Context, always bool) {
 	}
 	fmt.Fprintf(e.stdout, "Built-in manager (%s)\n  Directory: %s\n  Binding: %s\n  Service: %s\n", id,
 		managerconf.DefaultDir(home), binding, service)
+	fmt.Fprint(e.stdout, i18n.T(e.l(), "manager-cli.status_node", i18n.Args{"state": e.nodeState(ctx, e.builtinNode())}))
 }
 
 // --- a new binary ---------------------------------------------------------------------------------------------------
@@ -707,11 +711,11 @@ func (w *binaryWatch) confirmedReplacement(ctx context.Context) bool {
 	if err != nil || filepath.Dir(w.path) != bin {
 		return true
 	}
-	pending := update.PendingPath(filepath.Join(w.hostDataDir, "update"))
-	if _, err := os.Lstat(pending); !errors.Is(err, os.ErrNotExist) {
+	updateDir := filepath.Join(w.hostDataDir, "update")
+	if update.HasPendingRecovery(updateDir) { // not confirmed, or claimed by the Edge or watchdog that goes back
 		return false
 	}
-	if _, err := os.Lstat(update.DevelopmentAdoptionPath(filepath.Dir(pending))); !errors.Is(err, os.ErrNotExist) {
+	if update.AdoptionUnresolved(updateDir) {
 		return false
 	}
 	control := filepath.Join(w.hostDataDir, "run", "hub-edge.sock")

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
@@ -64,14 +65,14 @@ func (s *Service) toolAskUserWithdraw(ctx context.Context, machine, self string,
 			s.questions.mu.Unlock()
 			return "", err
 		}
-		if out, ended := approvaldurable.EndedAskQuestionResult(id, q.withdrawn, q.withdrawnReason, q.userSpoke, !q.later && len(q.answer) > 0); ended {
+		if out, ended := approvaldurable.EndedAskQuestionResult(id, q.withdrawn, q.withdrawnReason, q.userSpoke, !q.later && q.answered); ended {
 			s.questions.mu.Unlock()
 			return out, nil
 		}
 		q.withdrawn, q.withdrawnReason = true, reason
 		ix, later := q.ix, q.later
 		s.questions.mu.Unlock()
-		return approvaldurable.RunQuestionWithdraw(ctx, ix, safeInteractionSummary(ix), later, reason, errNotPending, s.resolve, s.endedStatus,
+		return approvaldurable.RunQuestionWithdraw(ctx, ix, cardpolicy.SafeInteractionSummary(ix), later, reason, errNotPending, s.resolve, s.endedStatus,
 			func(ended string) {
 				s.questions.mu.Lock()
 				q.withdrawn, q.withdrawnReason = false, ""
@@ -86,10 +87,7 @@ func (s *Service) toolAskUserWithdraw(ctx context.Context, machine, self string,
 			func(cancelRes proto.Resolution) {
 				s.questions.mu.Lock()
 				if !later {
-					select {
-					case q.answer <- cancelRes:
-					default:
-					}
+					q.handLocked(cancelRes)
 				} else {
 					s.questions.cards.End(ix.ID, true, time.Now())
 					delete(s.questions.m, ix.ID)
@@ -112,7 +110,7 @@ func (s *Service) toolAskUserWithdraw(ctx context.Context, machine, self string,
 		if approvaldurable.MessageSendOwnCard(ix) {
 			return s.withdrawMessageSend(ctx, machine, self, id, reason)
 		}
-		return approvaldurable.WithdrawPendingAskCard(ctx, ix, machine, self, safeInteractionSummary(ix), reason, errNotPending, s.resolve, s.endedStatus, s.recordTerminalAsk)
+		return approvaldurable.WithdrawPendingAskCard(ctx, ix, machine, self, cardpolicy.SafeInteractionSummary(ix), reason, errNotPending, s.resolve, s.endedStatus, s.recordTerminalAsk)
 	}
 	out, routeMsg, err := s.approvalDurable().LookupNonLiveWithdraw(ctx, id, machine, self, hasTerm, origin, session, status, why)
 	if routeMsg {
@@ -124,19 +122,17 @@ func (s *Service) toolAskUserWithdraw(ctx context.Context, machine, self string,
 func (s *Service) deliverWithdrawnQuestion(q *question, ix proto.Interaction, cancelRes proto.Resolution, reason string, record, revertOnFull bool) bool {
 	s.questions.mu.Lock()
 	defer s.questions.mu.Unlock()
-	select {
-	case q.answer <- cancelRes:
+	if q.handLocked(cancelRes) {
 		if record {
 			s.autopull.ObserveCard(ix, "cancelled", proto.Resolution{Dismiss: true, Reason: proto.DismissedWithdrawn})
 			s.questions.recordTerminalLocked(ix, "cancelled", reason)
 		}
 		return true
-	default:
-		if revertOnFull {
-			q.withdrawn, q.withdrawnReason = false, ""
-		}
-		return false
 	}
+	if revertOnFull {
+		q.withdrawn, q.withdrawnReason = false, ""
+	}
+	return false
 }
 
 func (s *Service) withdrawOneShotMessageSend(ctx context.Context, machine, self string, qIx proto.Interaction, q *question, reason string) (string, error) {
@@ -145,7 +141,7 @@ func (s *Service) withdrawOneShotMessageSend(ctx context.Context, machine, self 
 		func() (string, string) {
 			s.questions.mu.Lock()
 			defer s.questions.mu.Unlock()
-			st, prev := approvaldurable.ClassifyOneShotClaim(s.questions.m[qIx.ID] == q, q.withdrawn, q.withdrawnReason, len(q.answer) > 0)
+			st, prev := approvaldurable.ClassifyOneShotClaim(s.questions.m[qIx.ID] == q, q.withdrawn, q.withdrawnReason, q.answered)
 			if st == "claimed" {
 				q.withdrawn, q.withdrawnReason = true, reason
 			}
@@ -208,7 +204,11 @@ func (s *Service) withdrawMessageSend(ctx context.Context, machine, self, id, re
 				close(fence.Done)
 				s.fleet.mu.Unlock()
 			}
-	}, s.approvalJournalAborted, func(ix proto.Interaction, r proto.Resolution) { s.notifyInteractionEnded(ix, r, "cancelled") })
+	}, s.approvalJournalAborted, func(ix proto.Interaction, r proto.Resolution) {
+		s.channelsEnded(ix, &r)
+		s.cardBurstTracker().OnResolved(s.cardBurstScope(context.Background(), ix), ix, r, "cancelled")
+		s.interactionResolvedSoon(context.Background(), InteractionResolved{Interaction: ix, Resolution: r, Status: "cancelled"})
+	})
 }
 
 func (s *Service) commitWithdrawnPrepared(p *pending, fence *approvaldurable.ClarifyAttempt, reason string) {
@@ -229,5 +229,5 @@ func (s *Service) commitWithdrawnPrepared(p *pending, fence *approvaldurable.Cla
 	}
 	close(fence.Done)
 	s.fleet.mu.Unlock()
-	_ = s.finishPrepared(p, "cancelled")
+	_ = resolveFlow.FinishPrepared(resolvePortFor(s), p, "cancelled")
 }

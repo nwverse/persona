@@ -1,12 +1,14 @@
 // @vitest-environment jsdom
+import { pinDraftPreview } from "../../test/composer-placements";
 import { act, StrictMode, useRef, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { currentLanguage, t } from "../../i18n";
 import { setToken } from "../../lib/api";
 import { anchorOf, jumpToComment } from "../../lib/comment-marks";
-import { textQuote } from "../../lib/comments";
-import { addQuote, getQuotes, removeQuote, setNote, setQuotes, storedQuotes } from "../../lib/drafts";
+import { textQuote } from "../../lib/comments-code";
+import { addQuote, getQuotes, removeQuote, setQuotes, storedQuotes } from "../../lib/drafts";
+import { setNote } from "../../lib/comment-draft-edits";
 import { SELECTION_AUTOFOCUS_KEY } from "../../lib/labs";
 import * as viewport from "../../lib/viewport";
 import { LinkManager } from "../../lib/manager-choice";
@@ -15,6 +17,7 @@ import { ChatActionsContext, type ChatActions } from "./chat-actions";
 import * as overlay from "./CommentBarOverlay";
 import { CommentMarks } from "./CommentMarks";
 import { landCommentPassage } from "./land-message";
+import { useTranslationOff } from "../../lib/translation-switch";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -80,7 +83,7 @@ function ChatPane({
   text: string;
   version?: string;
   hidden?: boolean;
-  jump?: (words: Range, topOffset: number) => void;
+  jump?: (words: HTMLElement | Range, topOffset: number) => void;
   visitMessage?: ComponentProps<typeof CommentMarks>["visitMessage"];
   lightMessage?: (message: HTMLElement) => void;
   actions?: Partial<ChatActions>;
@@ -521,9 +524,25 @@ describe("selected transcript text actions", () => {
     const fetcher = vi.fn(async () => new Response(JSON.stringify({ purpose: { effective: {} } })));
     vi.stubGlobal("fetch", fetcher);
     await select("Can still copy the selected words.");
-    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(fetcher).toHaveBeenCalledTimes(2); // the chat's read of the translation switch, then the selection's
     expect(button(t("chat-comments.copy_selection"))).not.toBeNull();
     expect(translateButton()).toBeNull();
+  });
+
+  it("reads the translation switch for the chat and offers no translation while it is off", async () => {
+    const fetcher = vi.fn(async (_path: string) => new Response(JSON.stringify({ purpose: { effective: { provider: "sample" }, can_disable: true, disabled: true } })));
+    vi.stubGlobal("fetch", fetcher);
+    const seen: boolean[] = [];
+    function ReplyButton() { seen.push(useTranslationOff("review-manager")); return null; }
+    const extra = document.createElement("div");
+    const root = createRoot(extra);
+    await act(async () => root.render(<ReplyButton />));
+    await select("Nothing here can be translated.");
+    await vi.waitFor(() => expect(seen.at(-1)).toBe(true));
+    expect(button(t("chat-comments.copy_selection"))).not.toBeNull();
+    expect(translateButton()).toBeNull();
+    expect(fetcher.mock.calls.every(([path]) => path.endsWith("/purposes/translate"))).toBe(true);
+    await act(async () => root.unmount());
   });
 
   it("captures a normalized SelectionSnapshot and invokes chat.shareSelection from the floating selection bar (#26108)", async () => {
@@ -558,7 +577,7 @@ describe("selected transcript text actions", () => {
     if (allowed) await vi.waitFor(() => expect(translateButton()).not.toBeNull());
     else {
       expect(translateButton()).toBeNull();
-      expect(fetcher).not.toHaveBeenCalled();
+      expect(fetcher).toHaveBeenCalledTimes(1); // the chat's read of the translation switch; none for the selection
     }
   });
 });
@@ -903,7 +922,8 @@ describe("CommentMarks multi-instance CSS.highlights coordination", () => {
       window.requestAnimationFrame = origRaf;
     }
   });
-  it("hands the focus to the composer, caret at the end, once a comment is saved with a pointer", async () => {
+  it.each(["editor", "preview via Enter", "preview via button"])("places the caret at the draft end after comment save from %s", async (from) => {
+    pinDraftPreview();
     await overlay.preloadCommentBar();
     window.matchMedia = vi.fn().mockImplementation((query: string) => ({
       matches: query === "(any-pointer: fine)",
@@ -919,28 +939,42 @@ describe("CommentMarks multi-instance CSS.highlights coordination", () => {
       cb(0);
       return 1;
     };
-    const dock = document.createElement("div");
-    dock.setAttribute("data-chat-dock", "");
-    const composer = document.createElement("textarea");
-    composer.setAttribute("data-composer-input", "");
-    composer.value = "Words typed before the comment";
-    composer.getClientRects = () => [new DOMRect(0, 700, 600, 40)] as unknown as DOMRectList;
-    dock.append(composer);
-    document.body.append(dock);
     try {
+      const { Composer } = await import("../shell/chat/Composer");
       const key = "test-save-focuses-composer";
-      const entry = mountPane(<ChatPane draftKey={key} itemId="m1" text="A passage to comment on." />);
+      const entry = mountPane(<>
+        <ChatPane draftKey={key} itemId="m1" text="A passage to comment on." />
+        <div data-chat-dock><Composer draftKey={key} draftPreview placeholder="" /></div>
+      </>);
+      const composer = entry.host.querySelector("textarea")!;
+      const text = "Words typed before the comment";
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(composer, text);
+        composer.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      composer.setSelectionRange(2, from === "preview via button" ? 9 : 2);
+      await act(async () => vi.dynamicImportSettled());
+      if (from !== "editor") {
+        const toggle = entry.host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-composeroverlays.message_preview")}"]`)!;
+        await act(async () => toggle.click());
+        expect(document.activeElement?.getAttribute("role")).toBe("region");
+      }
+      const target = entry.host.querySelector<HTMLElement>("[data-chat-dock] [data-composer-input]")!;
+      target.getClientRects = () => [new DOMRect(0, 700, 600, 40)] as unknown as DOMRectList;
       seedComment(key, "m1", "A passage to comment on.", "passage");
-      act(() => entry.host.querySelector<HTMLButtonElement>('[data-comment-pin="1"]')!.click());
-      const save = document.querySelector<HTMLButtonElement>("[data-comment-bar] [data-comment-save]")!;
+      await act(async () => entry.host.querySelector<HTMLButtonElement>('[data-comment-pin="1"]')!.click());
+      const bar = document.querySelector<HTMLElement>("[data-comment-bar]")!;
       expect(document.activeElement).not.toBe(composer);
-      act(() => save.click());
+      act(() => {
+        if (from === "preview via Enter") bar.querySelector("textarea")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+        else bar.querySelector<HTMLButtonElement>("[data-comment-save]")!.click();
+      });
       expect(document.querySelector("[data-comment-bar]")).toBeNull();
       expect(document.activeElement).toBe(composer);
-      expect(composer.selectionStart).toBe(composer.value.length);
+      expect(composer.value).toBe(text);
+      expect([composer.selectionStart, composer.selectionEnd]).toEqual([text.length, text.length]);
     } finally {
       window.requestAnimationFrame = origRaf;
-      dock.remove();
     }
   });
 

@@ -104,7 +104,7 @@ func TestPushReplay(t *testing.T) {
 	lastRaw := map[string][]byte{}
 	for i, r := range recs {
 		if r.typ == "sessions" {
-			h.broadcastSessions(machine(r.machine), r.list)
+			h.broadcastTestSessions(machine(r.machine), r.list)
 			sent := false
 			for len(app.out) > 0 {
 				<-app.out
@@ -184,9 +184,9 @@ func TestPushReplay(t *testing.T) {
 func replayFleet(t *testing.T, recs []recorded, gap time.Duration) (pushes, critical int, worst time.Duration) {
 	h, _ := testLive(t)
 	la := h.live
-	la.minGap = gap
+	la.SetMinGap(gap)
 	var clock time.Time
-	la.now = func() time.Time { return clock }
+	la.SetClock(func() time.Time { return clock })
 	clock = recs[0].at
 	la.update("phone", func(v *db.LiveActivity) { v.ActivityID, v.PushToken, v.StartedAt = "act1", "acttok", clock })
 	if err := h.push.setPrefs("phone", NotifyPrefs{Input: true, Done: DoneLong, LiveActivity: true, LockDetails: true,
@@ -202,9 +202,7 @@ func replayFleet(t *testing.T, recs []recorded, gap time.Duration) (pushes, crit
 	var staleSince time.Time // since when the activity has shown something else than the hub (zero: the same)
 	var lastPush time.Time
 	observe := func() {
-		la.mu.Lock()
-		shown, at := la.sent["phone"], la.sentAt["phone"]
-		la.mu.Unlock()
+		shown, at, _ := la.SentState("phone")
 		if at.Equal(clock) && !at.Equal(lastPush) {
 			pushes++
 			lastPush = at
@@ -247,7 +245,7 @@ func replayFleet(t *testing.T, recs []recorded, gap time.Duration) (pushes, crit
 		}
 		truth = st
 		observe()
-		now, schedule := la.coal.offer(truth)
+		now, schedule := la.OfferState(truth)
 		switch {
 		case now:
 			critical++

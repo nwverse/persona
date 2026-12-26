@@ -1,3 +1,5 @@
+import { formatCount } from '../core/LocalePluralize';
+
 /**
  * App-wide floating toast capsule state matching iOS `Toasts.swift`.
  */
@@ -59,6 +61,11 @@ export class ToastCenter {
     }, delay);
   }
 
+  // Resolve the message when the batch finishes, even if the toast waits for a chat to open.
+  batchHandoffNotice(tr: (key: string) => string, count: number): string {
+    return formatCount(tr, 'batch_toast_handoff_ready_one', 'batch_toast_handoff_ready', count);
+  }
+
   info(message: string, actionTitle: string = '', onAction?: () => void): void {
     this.show(message, 'info', actionTitle, onAction);
   }
@@ -69,6 +76,12 @@ export class ToastCenter {
 
   error(message: string, actionTitle: string = '', onAction?: () => void): void {
     this.show(message, 'error', actionTitle, onAction);
+  }
+
+  // Dismiss only the toast whose action is this exact callback, so an invalidated action never closes a newer toast.
+  dismissAction(onAction: (() => void) | undefined): void {
+    if (!onAction || this.current?.onAction !== onAction) return;
+    this.dismiss();
   }
 
   dismiss(): void {

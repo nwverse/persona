@@ -1,5 +1,82 @@
 # Lessons: extension settings lifecycle
 
+- The GitHub comparison endpoint returns a diff from the common ancestor
+  (#42487). Check that ancestor against the submitted review before using the
+  files. Test a force push with a convincing patch, a renamed path reused by
+  another file and a credential refresh between the review and the comparison.
+
+- Tool text and client views have separate privacy boundaries (#42467). Check the
+  serialized `no_cache` field and the generic fallback on every view with private
+  labels. Test both an explicit request and the same call on a text-only host.
+  For a capped effort page, generate more projects than bars and compare the
+  result to the original tasks. A grouped project must never become a false zero.
+
+- Checking alerts can rewrite the budget file even when nobody edits a limit (#42279).
+  Reject unknown fields and duplicate model and span pairs before selecting reminders.
+  Verify the original bytes survive a failed check and a corrected file works on the next read.
+
+- An archive keyed by ISO week can hold overlapping rolling reviews (#42429).
+  Compare their actual local start dates and end times before taking differences.
+  Test a year with week 53, the same local cutoff across a clock change and a
+  replacement between index reads. Do not match task identities by title alone.
+
+- A new flashcard answered exactly at midnight consumes the next day's
+  allowance (#42613). Stop forecast sessions before that grade. Compare
+  generated traces against the real review queue, including short learning
+  steps, skipped local times, rest days and a nearly finished day.
+
+- A household preview copied through JSON loses the typed relation slices
+  until `Base.Check` restores them (#42513). Check the copy before simulating
+  a write. Test the same approval against a reopened store. A pending purchase
+  can reduce the shopping gap without increasing the stock available to cook.
+
+- An omitted model selects the global budget (#42229). Check tool arguments against the advertised
+  field names before decoding into a struct. A typo or a null value can otherwise look like omission.
+  Test the saved limits after a rejected call and a corrected retry in the same session.
+
+- A saved trip can make an old preview's proposed date equal to the current departure
+  (#42281). Show the stale-preview message before treating it as a new request for
+  the same day. Test a redraw and a second save from the same old page state, and
+  check the write guard again from a separate storage handle.
+
+- A canceled booking can reverse a group balance after a reimbursement (#42547).
+  Preserve the actual receipt when excluding the canceled price. Test recovery,
+  voiding a receipt, and two writers submitting the same preview. Divide refunds
+  by magnitude and negate the result so rounding reverses the original charge.
+
+- A group-wide equal split with an omitted participant list changes meaning when
+  someone joins (#42638). Pin earlier participants before expanding a roster and
+  recheck canceled plans too. Test a renamed schema after deleting the last group.
+  Editable field labels are unsuitable for identifying a previous installation.
+
+- Deriving a plan also copies compatible fields (#42377). A copied calendar link
+  makes the next update ambiguous. Keep the duplicate as an independent plan,
+  then test that an import still finds only the original booking. Validate the
+  reverse label in every field language. It has a shorter limit than a field name.
+
+- Keep hub calls outside the usage store lock (#42218). A pending notification or quota lookup
+  can otherwise block a local card. In tests, have the fake hub wait for a local read before replying.
+
+- A successful first sync does not guarantee continuous coverage (#41996). Token Usage records when
+  the last successful read started for each computer. The hub's 24-hour series includes a partial
+  ten-minute step, so allow for that step when deciding whether to request the week again.
+
+- Check compact token counts against the shared fixtures and a real budget ratio (#41765).
+  Trimming zeros from a formatted number turned 10K out of 100K into 1K out of 1K while the
+  percentage still said 10%. Let the formatter omit unused decimal places.
+
+- Atomic replacement keeps JSON readable but can still lose a budget edit (#40966). The assistant and
+  the running extension open separate handles. Lock a stable file before reading, keep the lock through
+  the rename, and record sent alerts in the same operation that selects them. Test with separate handles.
+
+- A successful budget deletion request can match nothing (#40771). Have the store report whether it
+  removed a budget while holding its lock. Check both the text and structured tool responses on a retry
+  so the assistant can tell the user whether anything changed.
+
+- Test consecutive pulls against the same alert history (#40747). Token Usage warns when a model exceeds
+  five times its hourly average. Alerting at exactly five times consumes the daily reminder, so the next
+  pull stays silent even if usage has since crossed the threshold.
+
 - GitHub settings display a snapshot of Inbox mutes (#32388). Sending it back with an unrelated CI change
   can erase another device’s edits. Keep the writes separate. Applying a mute files open messages, so rolling
   back a connector preference cannot undo an early Inbox write.
@@ -202,6 +279,11 @@
 - A polled bind response replaces the client's entire prompt (#12688). Keep actionable setup diagnostics in the manager's credential-bound state rather than a request-local string. Persist only the safe outcome needed for localization; regenerate the hint and console URL for every pair poll without retrying remote configuration. Clear the outcome on pairing or credential replacement, and discard results from older credentials saves, including a save of the same app and secret. Carry the actual commit receipt out of the locked save instead of looking up the current sealed value afterward: another save can finish during post-save hooks. Check the pairing lifecycle too, since owner can change from empty to paired and back while configuration is pending. Roll back rejected writes before acknowledging them; when clearing setup guidance as part of an owner commit, restore it if that write fails so the redemption transaction can restore its owner and code.
 
 - Cua Driver (0.38) keeps one current snapshot per window, shared by every session (#7560). A `get_window_state` of a window, from any session label, replaces that window's snapshot, so element tokens another session read from it go stale. Never re-read a window an Agent or the assistant is acting in just to check something; `protectedapps` traces a token by reading only System Settings' windows. Older snapshot ids still answer `since`, from any session: a read of window W with `since: <id>` says `other_window` when the id is another window's, which is how a token is traced to its window without the call's pid (a token carries its own; Cua Driver ignores a `pid` given beside it).
+- A Cua Driver session name belongs to the connection that used it, not to the caller (#38687). Each `cua-driver mcp`
+  child is a connection, so reaping an idle child strands its names: in 0.38.0 no later child may `start_session` them
+  while the daemon runs, and a retry under the same name never works. Give the label a fresh name
+  (`docs/extensions/computer-use.md`, "Session"). A test with one shared set of ended names passes with the bug: model
+  who owns each name.
 - The hub's session list is a bounded view of a computer, not its inventory (#10941). A node lists a quiet Claude Code chat only for a week, among its 80 newest and once its transcript holds 2 KB, so a rule that lets an extension act only on listed rows takes away chats it legitimately owns, on a busy computer within two days; a stopped Agent takes no message, so for a resume nothing else brings it back. Decide such a rule where the evidence is: the hub refuses what its list says (a row in the health space) and hands an unlisted id, marked, to a node that announces the check, which knows the transcript, record and directories. Make the node's refusal byte-identical to the hub's own 404 so the extension cannot tell a health chat from no chat, set the mark after every fill so the caller cannot drop it, and keep the hub's refusal for nodes that do not announce the check: an older node starts a new conversation under any id it is given. The node's own evidence is bounded too: an engine runtime (Paseo) runs an Agent under the id Persona named it by, with no transcript under that id and nothing in the node's files once the engine stops listing it, so keep the node's record of every start the check must later recognize, and answer what does not depend on the id (the engine is away) before refusing the id. Trust only evidence no later write moves: a resume writes a terminal record anew with the folder it names, so a record says where a chat started only when nothing but the start writes it (an engine runtime's), and that mark must reach the hub's copy or a node restart loses it. Decide the id-dependent answer after every check that holds for any id, or a request those checks refuse tells the ids apart.
 
 - A display profile can outlive its connection and inherit the built-in Assistant's defaults (#17699). Bind an
@@ -314,13 +396,22 @@ already rang. Do not infer ownership of an old call without a receipt from a mat
   owner's alone, refuse it where the card's class is known, in the manager, for every route that reaches the same answer
   (`resolve`, `/choose` forwarded as a resolve, `/reanswer`), and keep the "no" (decline, dismiss) open so the extension can still
   stop work. Check the answer's shape by what it would do, not by one flag: a deny that also carries field values, keys or an
-  "Always" is not only a deny (`answerOnlyDeclines` in `server/internal/assistant/owner_only_cards.go`). Say it on the install
+  "Always" is not only a deny (`ownercard.AnswerOnlyDeclines`, `server/internal/assistant/ownercard`). Say it on the install
   page too: consent covers the scope's wording, so a scope that cannot do something must say so.
 - Checking the card being answered is not enough: look for what the answer leaves behind and who else holds the scope. An
   "Always allow in this session" on an ordinary card becomes a standing grant that later allows the conversation's owner-only
   cards of the same tool with no owner involved, so a non-owner's `always` is taken as a one-time allow. And every principal
   that can hold the scope (an extension's token and a scoped device credential both hold `agents.control`) goes through the
   same rule; key it on "not the owner", not on one role.
+
+## Credential action names
+
+- `connectorwire.SensitiveWriteName` reads camelCase words (`createApiToken` is create, api, token): hand it the name as
+  it came, never a lowercased or otherwise normalized copy. If the usual split finds no match, the credential check
+  also tries boundaries like the one before `Token` in `createOAuth2Token`. Other callers use the usual
+  `ActionWords` split, which keeps `2FA` together. Test every exit with the same table,
+  `server/internal/connectorwire/testdata/credential_names.json` (snake_case, camelCase, MCP-namespaced names), in the
+  form that exit is given the name.
 
 ## Machine sections that apply to a subset of computers
 

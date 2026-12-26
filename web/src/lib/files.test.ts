@@ -3,21 +3,8 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  below,
-  dirName,
-  fileName,
-  glyphOf,
-  isMachineRef,
-  joinPath,
-  linkLine,
-  parseDiff,
-  resolveRef,
-  toolFile,
-  type FileContent,
-  type GitFile,
-  type GitStatus,
-} from "./files";
+import { dirName, fileName, isMachineRef, joinPath, parseDiff, resolveRef, toolFile, type FileContent, type GitFile, type GitStatus } from "./files";
+import { below, linkLine } from "./file-links";
 import { inlineHTML, markdownChunks, simplifyHTML } from "./markdown-doc";
 import {
   columns,
@@ -350,14 +337,6 @@ describe("viewer", () => {
     expect(viewKind(file("clip.ts", { stream: true, mime: "video/mp2t" }))).toBe("video");
     expect(viewKind(file("Talk.key", { stream: true }))).toBe("office");
     expect(viewKind(file("docs", { is_dir: true, entries: ["icon.png"] }))).toBe("directory");
-    expect(glyphOf("icon.png")).toBe("image");
-    expect(glyphOf("Package.swift")).toBe("code");
-    expect(glyphOf("config.yaml")).toBe("data");
-    expect(glyphOf("export.csv")).toBe("sheet");
-    expect(glyphOf("Budget.xlsx")).toBe("sheet");
-    expect(glyphOf("Report.docx")).toBe("doc");
-    expect(glyphOf("build-log.zip")).toBe("file");
-    expect(glyphOf("App.dmg")).toBe("file");
   });
 
   it("counts columns with wide characters taking two", () => {

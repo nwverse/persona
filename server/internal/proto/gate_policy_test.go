@@ -509,6 +509,36 @@ func TestApprovalInlinePreviewClosedSet(t *testing.T) {
 	}
 }
 
+func TestOutboundComposeModeClosedSetAndWireOmitEmpty(t *testing.T) {
+	for _, tc := range []struct {
+		mode  OutboundComposeMode
+		valid bool
+		wire  string
+	}{
+		{"", false, `{}`},
+		{OutboundComposeModeOff, true, `{}`},
+		{OutboundComposeModeShadow, true, `{"outbound_doc_brief_mode":"shadow"}`},
+		{OutboundComposeModeEnforce, true, `{"outbound_doc_brief_mode":"enforce"}`},
+		{OutboundComposeMode("bogus"), false, `{}`},
+	} {
+		if tc.mode.Valid() != tc.valid {
+			t.Fatalf("OutboundComposeMode(%q).Valid() = %v, want %v", tc.mode, tc.mode.Valid(), tc.valid)
+		}
+		cfg := (AssistantLark{}).WithOutboundDocBriefMode(tc.mode)
+		data, err := json.Marshal(cfg)
+		if err != nil || string(data) != tc.wire {
+			t.Fatalf("mode %q wire = %s err=%v, want %s", tc.mode, data, err, tc.wire)
+		}
+		var back AssistantLark
+		if err := json.Unmarshal(data, &back); err != nil {
+			t.Fatalf("unmarshal %s: %v", data, err)
+		}
+		if back.OutboundDocBriefMode != cfg.OutboundDocBriefMode {
+			t.Fatalf("round trip = %q, want %q", back.OutboundDocBriefMode, cfg.OutboundDocBriefMode)
+		}
+	}
+}
+
 func TestCommandGatePolicyModeUnattendedAndTrustedCLIs(t *testing.T) {
 	// Zero value still omits policy on the wire.
 	zero := CommandGatePolicy{}
@@ -581,5 +611,33 @@ func TestCommandGatePolicyModeUnattendedAndTrustedCLIs(t *testing.T) {
 	}
 	if err := (CommandGatePolicy{TrustedCLIs: make([]string, MaxCommandGateTrustedCLIs+1)}).Validate(); err == nil {
 		t.Fatal("oversized trusted_clis must fail Validate()")
+	}
+}
+
+func TestInboxReadOnlyPolicyWireOmitZero(t *testing.T) {
+	raw, err := json.Marshal(AssistantLark{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != "{}" {
+		t.Fatalf("zero AssistantLark marshaled as %s, want {}", raw)
+	}
+	withSwitch := AssistantLark{
+		Policy: CommandGatePolicy{AllowInboxLocalReadOnlyBash: true},
+	}
+	raw, err = json.Marshal(withSwitch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"policy":{"allow_inbox_local_readonly_bash":true}}`
+	if string(raw) != want {
+		t.Fatalf("AssistantLark marshaled as %s, want %s", raw, want)
+	}
+	var decoded AssistantLark
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !decoded.Policy.AllowInboxLocalReadOnlyBash || decoded.Policy.AllowLocalDownloadPaths || decoded.Policy.RelaxNonGatedBypassScripts {
+		t.Fatalf("unexpected decoded policy: %+v", decoded.Policy)
 	}
 }

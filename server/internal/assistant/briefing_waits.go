@@ -3,9 +3,11 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
+	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -23,7 +25,9 @@ func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lan
 	if !ok { // the briefing module is off: no wait rows to work out
 		return nil, nil
 	}
-	ids, byID := briefingadapt.DirectionIDs(cfg.Main, s.supervisors(ctx).ActiveIDs(ctx))
+	baseIDs := s.supervisors(ctx).ActiveIDs(ctx)
+	extraIDs := s.activeConversationLineIDs(ctx, cfg, baseIDs, s.privateSeats(ctx, cfg.Main), convpins.SnapshotActiveConversationCap)
+	ids, byID := briefingadapt.DirectionIDs(cfg.Main, baseIDs, extraIDs...)
 	if len(ids) == 0 {
 		return nil, s.briefDisabledRoutines(ctx, now, l, nil)
 	}
@@ -90,7 +94,7 @@ func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lan
 	for _, d := range s.devices(ctx) {
 		reachable[d.ID] = d.Reachable
 	}
-	orphanLists, orphanFailed := map[string]map[string]proto.Session{}, map[string]bool{}
+	orphanCache := taskapp.NewOrphanSessionCache()
 	for _, t := range todos {
 		if isAskTodo(t.ID) { // Questions have their own rows, including legacy ones with an origin.
 			continue
@@ -121,7 +125,7 @@ func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lan
 			continue
 		}
 		agents := s.taskAgentsIn(ctx, t, lists)
-		w, stopped := s.briefTaskWait(ctx, t, agents, card, queue, now, waits, reachable, orphanLists, orphanFailed)
+		w, stopped := s.briefTaskWait(ctx, t, agents, card, queue, now, waits, reachable, orphanCache)
 		if !stopped {
 			d.Active++
 			continue
@@ -142,20 +146,25 @@ func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lan
 		w.Line = briefWaitLine(l, w, now, loc)
 		dirs[i].Waits = append(dirs[i].Waits, w)
 	}
+	kept := dirs[:0]
 	for i := range dirs {
 		if s.privateSupervisor(ctx, dirs[i].SpaceSlug) {
 			dirs[i].More = len(dirs[i].Waits)
 			dirs[i].Waits = nil
 			dirs[i].Link = ""
+			kept = append(kept, dirs[i])
 			continue
 		}
 		waits.FoldDirection(&dirs[i])
+		if briefingadapt.KeepBriefDirection(dirs[i], slices.Contains(baseIDs, dirs[i].ID)) {
+			kept = append(kept, dirs[i])
+		}
 	}
-	return dirs, s.briefDisabledRoutines(ctx, now, l, names)
+	return kept, s.briefDisabledRoutines(ctx, now, l, names)
 }
 
 func (s *Service) briefTaskWait(ctx context.Context, t Todo, agents []proto.Session, card *proto.Interaction, queue *TaskQueue,
-	now time.Time, waits briefingadapt.WaitRules, reachable map[string]bool, lists map[string]map[string]proto.Session, failed map[string]bool) (prompts.BriefWait, bool) {
+	now time.Time, waits briefingadapt.WaitRules, reachable map[string]bool, orphanCache *taskapp.OrphanSessionCache) (prompts.BriefWait, bool) {
 	base := prompts.BriefWait{TodoID: t.ID, Title: clip(oneLine(t.Title), 80)}
 	v := t.Supervision
 	if v != nil {
@@ -215,7 +224,7 @@ func (s *Service) briefTaskWait(ctx context.Context, t Todo, agents []proto.Sess
 		}
 	}
 	if len(t.Agents) > 0 {
-		if oa, known := s.orphanAgents(ctx, t, reachable, lists, failed); known {
+		if oa, known := s.orphanAgents(ctx, t, now, reachable, orphanCache); known {
 			if o, orphan := taskOrphan(t, oa, now); orphan {
 				since := now
 				if old, ok := s.orphanOf(t.ID); ok && !old.Since.IsZero() {

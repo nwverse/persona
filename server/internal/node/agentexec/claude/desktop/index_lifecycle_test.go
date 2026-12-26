@@ -1,0 +1,167 @@
+package desktop
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// writeIndexEntryFixture writes one session of the desktop app's index under appDir
+// (extra: more JSON fields, or ""). It is the core-package copy of the node
+// white-box fixture; the node helper stays for the integration tests.
+func writeIndexEntryFixture(t *testing.T, appDir, name, transcript string, archived bool, prior []string, extra string) string {
+	t.Helper()
+	dir := filepath.Join(appDir, "claude-code-sessions", "account", "org")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	priorJSON, _ := json.Marshal(prior)
+	body := fmt.Sprintf(`{"sessionId":"local_%s","cliSessionId":%q,"isArchived":%v,"priorCliSessionIds":%s,"title":"t","cwd":"/src/app"%s}`,
+		name, transcript, archived, priorJSON, extra)
+	p := filepath.Join(dir, "local_"+name+".json")
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// An entry is read again when its file changes: archiving a session in the app takes it off the list, unarchiving
+// brings it back, and a removed entry hides nothing.
+func TestClaudeDesktopIndexFollowsChanges(t *testing.T) {
+	third := t.TempDir()
+	const id = "eeeeeeee-0000-4000-8000-000000000001"
+	present := map[string]bool{id: true}
+	hidden := func() bool { return readIndexDirs([]string{third}).Hidden(id, present) }
+	p := writeIndexEntryFixture(t, third, "s", id, false, nil, "")
+	if hidden() {
+		t.Fatal("an unarchived session is hidden")
+	}
+	writeIndexEntryFixture(t, third, "s", id, true, nil, "")
+	later := time.Now().Add(time.Minute)
+	_ = os.Chtimes(p, later, later)
+	if !hidden() {
+		t.Fatal("an archived session is listed")
+	}
+	os.Remove(p)
+	if hidden() {
+		t.Fatal("without an entry nothing is hidden")
+	}
+}
+
+// Use the real Windows directory depth, including Store redirection. Read no app configuration or credentials.
+func TestClaudeDesktopWindowsIndexLocations(t *testing.T) {
+	home := t.TempDir()
+	store := filepath.Join(home, "AppData", "Local", "Packages", "Claude_example", "LocalCache", "Roaming", "Claude")
+	local := filepath.Join(home, "AppData", "Local", "Claude-3p")
+	roaming := filepath.Join(home, "AppData", "Roaming", "Claude")
+	const current = "eeeeeeee-0000-4000-8000-000000000021"
+	const prior = "eeeeeeee-0000-4000-8000-000000000022"
+	const archived = "eeeeeeee-0000-4000-8000-000000000023"
+	const packaged = "eeeeeeee-0000-4000-8000-000000000024"
+	cwd := filepath.Join(home, "work", "project")
+	extra, _ := json.Marshal(cwd)
+	origin, _ := json.Marshal(filepath.Join(home, "work"))
+	writeIndexEntryFixture(t, local, current, current, false, []string{prior}, `,"cwd":`+string(extra)+`,"originCwd":`+string(origin))
+	writeIndexEntryFixture(t, roaming, archived, archived, true, nil, "")
+	writeIndexEntryFixture(t, store, packaged, packaged, false, nil, "")
+	x := readIndexDirs(claudeDesktopDataDirs(home, "windows", "", ""))
+	if !x.Listed(current) || !x.Listed(packaged) || x.Listed(archived) || !x.Hidden(archived, nil) {
+		t.Fatalf("desktop visibility = %v", x.Visible)
+	}
+	if !x.Hidden(prior, map[string]bool{current: true}) || x.About[current].Cwd != cwd ||
+		x.About[current].OriginCwd != filepath.Join(home, "work") || x.About[current].Local != "local_"+current {
+		t.Fatalf("desktop entry = %+v, prior = %v", x.About[current], x.Earlier[prior])
+	}
+}
+
+func TestDeletedDesktopTranscriptStillOnDisk(t *testing.T) {
+	dir := t.TempDir()
+	const id = "eeeeeeee-0000-4000-8000-000000000042"
+	entry := writeIndexEntryFixture(t, dir, "sample", id, false, nil, "")
+	path := filepath.Join(dir, id+".jsonl")
+	if err := os.WriteFile(path, []byte(`{"entrypoint":"claude-desktop"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(entry), "deleted_"+id), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	index := readIndexDirs([]string{dir})
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !index.DeletedTranscript(id, st.ModTime(), false, false) ||
+		index.DeletedTranscript(id, st.ModTime(), true, false) || index.DeletedTranscript(id, st.ModTime(), false, true) {
+		t.Fatal("a retained file must respect desktop deletion and the kept and forked exceptions")
+	}
+}
+
+func TestDeletedExplicitDesktopWithoutTranscript(t *testing.T) {
+	dir := t.TempDir()
+	const explicitID = "eeeeeeee-0000-4000-8000-000000000051"
+	const assocLocal = "eeeeeeee-0000-4000-8000-000000000052"
+	const assocTranscript = "eeeeeeee-0000-4000-8000-000000000053"
+	const unrelatedID = "eeeeeeee-0000-4000-8000-000000000054"
+	const activeID = "eeeeeeee-0000-4000-8000-000000000055"
+
+	// Observe assocLocal -> assocTranscript before the entry is removed, alongside an unrelated active entry.
+	assocEntry := writeIndexEntryFixture(t, dir, assocLocal, assocTranscript, false, nil, "")
+	writeIndexEntryFixture(t, dir, "active", activeID, false, nil, "")
+	_ = readIndexDirs([]string{dir})
+
+	// Delete assocLocal (local-only tombstone) and explicitID (direct tombstone), leaving no transcript files.
+	if err := os.Remove(assocEntry); err != nil {
+		t.Fatal(err)
+	}
+	leaf := filepath.Dir(assocEntry)
+	for _, name := range []string{"deleted_" + explicitID, "deleted_" + assocLocal, "deleted_" + activeID} {
+		if err := os.WriteFile(filepath.Join(leaf, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	idx := readIndexDirs([]string{dir})
+	if !idx.DeletedExplicit(explicitID, false, false) ||
+		idx.DeletedExplicit(explicitID, true, false) ||
+		idx.DeletedExplicit(explicitID, false, true) {
+		t.Fatal("explicit deleted_<id> must apply without a file and honor kept/forked exceptions")
+	}
+	if !idx.DeletedExplicit(assocTranscript, false, false) ||
+		idx.DeletedExplicit(assocTranscript, true, false) ||
+		idx.DeletedExplicit(assocTranscript, false, true) {
+		t.Fatal("retained entry association must apply without a file and honor kept/forked exceptions")
+	}
+	if idx.DeletedExplicit(unrelatedID, false, false) {
+		t.Fatal("DeletedExplicit must never apply the age fallback when no marker or association exists")
+	}
+	if idx.DeletedExplicit(activeID, false, false) {
+		t.Fatal("an active index entry naming the transcript must not be treated as deleted")
+	}
+}
+
+// The index keeps an unarchived session's local id, only in the app's own form (it goes into a link).
+func TestTheIndexKeepsTheAppsOwnID(t *testing.T) {
+	const (
+		desktopLocal = "eeeeeeee-0000-4000-8000-000000000001"
+		sidA         = "11111111-1111-4111-8111-111111111111"
+		sidB         = "22222222-2222-4222-8222-222222222222"
+	)
+	first, third := t.TempDir(), t.TempDir()
+	restore := OverrideDirsForTest(func(string) []string { return []string{first, third} })
+	t.Cleanup(restore)
+	writeIndexEntryFixture(t, first, desktopLocal, sidA, false, nil, "")
+	writeIndexEntryFixture(t, third, "ffffffff-0000-4000-8000-000000000002", sidB, false, nil, `,"sessionId":"local_x y"`)
+	x := ReadIndex(t.TempDir())
+	if got := x.About[sidA].Local; got != "local_"+desktopLocal {
+		t.Errorf("local id %q", got)
+	}
+	if got := x.About[sidB].Local; got != "" {
+		t.Errorf("a malformed id kept: %q", got)
+	}
+}

@@ -146,9 +146,9 @@ export function partitionPendingForRender<T extends HandoffTrackable>(
       if (claimed.has(p.id)) inQueueIds.add(p.id);
       continue;
     }
-    // An HTTP queue receipt keeps the row visible through the normal grace. Only queue ownership
-    // confirmed by QueuePanel can keep it past that deadline in a quiet session.
-    if (!working && !p.posting && !p.waits) expiringPending.push(p);
+    // Accepted non-queueing bubbles degrade to unconfirmed after SENT_GRACE_MS in both idle and working states;
+    // optimistic queued sends degrade once the session becomes idle without QueuePanel claiming them.
+    if (!p.posting && !p.waits && (!working || !p.queueing)) expiringPending.push(p);
     if (p.queueing && !p.waits && (p.posting || working || p.queued)) {
       optimisticQueue.push(p);
       inQueueIds.add(p.id);
@@ -156,4 +156,29 @@ export function partitionPendingForRender<T extends HandoffTrackable>(
   }
   const shownPending = inQueueIds.size ? pending.filter((p) => !inQueueIds.has(p.id)) : [...pending];
   return { optimisticQueue, shownPending, inQueueIds, expiringPending };
+}
+
+/** The strip of an interactive Claude Code, whose session queue is empty: this page's sends, and what still waits from
+ *  elsewhere or from before a reload (`waiting`, SessionCapabilities.queue_withdraw), in the order they go in. */
+export function withWaitingInputs<T extends QueueEntry & Pick<HandoffTrackable, "posting">>(
+  optimistic: T[],
+  waiting: readonly { client_msg_id: string; text: string }[] | undefined,
+  known: ReadonlySet<string>,
+): (T | WaitingEntry)[] {
+  if (!waiting?.some((w) => !known.has(w.client_msg_id))) return optimistic;
+  const ids = new Set(waiting.map((w) => w.client_msg_id));
+  const local = new Map(optimistic.map((p) => [p.id, p]));
+  return [
+    ...optimistic.filter((p) => !ids.has(p.id) && !p.posting),
+    ...waiting.flatMap(({ client_msg_id: id, text }): (T | WaitingEntry)[] => {
+      const own = local.get(id);
+      return own ? [own] : known.has(id) ? [] : [{ id, raw: text, queued: true, posting: false }];
+    }),
+    ...optimistic.filter((p) => !ids.has(p.id) && p.posting),
+  ];
+}
+
+export interface WaitingEntry extends QueueEntry {
+  queued: true;
+  posting: false;
 }

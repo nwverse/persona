@@ -47,7 +47,7 @@ the contact address and domain the App Store and the OAuth consent screen publis
 hits are also exempt only in the hash-pinned Harmony SSH third-party license bundle; config values, private words,
 banned names and private IPs still scan.
 """
-import ast, hashlib, io, ipaddress, json, os, plistlib, re, stat, subprocess, sys, tempfile
+import ast, concurrent.futures, hashlib, io, ipaddress, json, os, plistlib, re, stat, subprocess, sys, tempfile
 from functools import lru_cache
 from pathlib import PurePosixPath
 from urllib.parse import unquote, urlsplit
@@ -458,8 +458,10 @@ def module_paths():
         if f:
             m = re.search(r"^module\s+(\S+)", open(os.path.join(ROOT, f), encoding="utf-8").read(), re.M)
             if m:
-                out.append(m.group(1).split("/")[0:3])
-    return re.compile("|".join(re.escape("/".join(p)) for p in out), re.I) if out else None
+                out.append("/".join(m.group(1).split("/")[0:3]))
+    # Many modules share a prefix, and re retries every repeated branch at each position. Keep the first-seen order:
+    # the first branch that matches wins.
+    return re.compile("|".join(map(re.escape, dict.fromkeys(out))), re.I) if out else None
 
 
 # Not part of a longer dotted run of digits (a version, an OID): a digit, or a dot with a digit past it, on either side.
@@ -534,6 +536,7 @@ def only_in_camel_joins(text, w):
     return bool(hits) and all(CAMEL_JOIN.search(h) for h in hits)
 
 
+@lru_cache(maxsize=1024)  # asked once per scanned line, always about the file being scanned
 def is_test_or_doc_path(path):
     """Return True for test fixtures, unit test files, and docs where synthetic RFC1918 IPs
     or mock example emails are routine placeholders rather than production leaks."""
@@ -1255,6 +1258,22 @@ def option(name):
     return sys.argv[sys.argv.index(name) + 1]
 
 
+def warm_page_cache(files):
+    """Read files into the OS page cache from several threads and discard them. A checkout nobody has read since it was
+    made sits on the disk, and reading its tens of thousands of files one at a time took minutes."""
+    def read(name):
+        path = os.path.join(ROOT, name)
+        try:
+            if stat.S_ISREG(os.lstat(path).st_mode):
+                with open(path, "rb") as source:
+                    while source.read(1 << 20):
+                        pass
+        except OSError:
+            pass  # the scan reads the file itself and decides what an unreadable one means
+    with concurrent.futures.ThreadPoolExecutor(16) as pool:
+        list(pool.map(read, files))
+
+
 def main():
     staged = "--staged" in sys.argv
     unstaged = "--unstaged" in sys.argv
@@ -1321,6 +1340,8 @@ def main():
         except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
             sys.exit("privacy_check: cannot read Git objects; scan did not complete")
     from_git = set(from_git)
+    if changed is None:
+        warm_page_cache(files)
 
     snapshot_prefix = span[1] + ":" if span and not staged else ":"
     if staged or span:

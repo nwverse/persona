@@ -447,6 +447,28 @@ def ui_placements():
     for case in cases("ui-placements/timeline.json"):
         for key, definition in (("layout", "UIPlacementLayout"), ("recommendation", "UIPlacementRecommendation"), ("patch", "UIPlacementPatch")):
             yield definition, f"{case['name']}.input.{key}", case["input"][key]
+    for case in cases("ui-placements/resolve.json"):
+        yield "UIPlacementHost", f"{case['name']}.input.host", case["input"]["host"]
+        for i, bucket in enumerate(case["expected"]["resolved"]):
+            yield "UIPlacementResolvedBucket", f"{case['name']}.expected.resolved[{i}]", bucket
+    for case in cases("ui-placements/plan.json"):
+        yield "UIPlacementPatch", f"{case['name']}.input.patch", case["input"]["patch"]
+        yield "UIPlacementPlan", f"{case['name']}.expected.plan", case["expected"]["plan"]
+        yield "UIPlacementRejection", f"{case['name']}.expected.rejection", case["expected"]["rejection"]
+    for case in cases("ui-placements/timeline-compat.json"):
+        yield "UIPlacementLayout", f"{case['name']}.input.layout", case["input"]["layout"]
+        yield "UIPlacementPatch", f"{case['name']}.input.patch", case["input"]["patch"]
+        yield "UIPlacementRejection", f"{case['name']}.expected.already_adopted_rejection", case["expected"]["already_adopted_rejection"]
+
+
+def ui_placement_usage():
+    for c in cases("ui-placements/usage.json"):
+        for key, definition in (
+            ("policy", "UIPlacementUsagePolicy"),
+            ("bucket", "UIPlacementUsageBucket"),
+            ("batch", "UIPlacementUsageBatch"),
+        ):
+            yield definition, f"{c['name']}.input.{key}", c["input"][key]
 
 
 SAMPLES = {"agent-engine-switch.schema.json": agent_engine_switch,
@@ -479,6 +501,7 @@ SAMPLES = {"agent-engine-switch.schema.json": agent_engine_switch,
            "todo-external-run.schema.json": todo_external_runs,
            "todo-view.schema.json": todo_views, "todo-wait.schema.json": todo_waits,
            "ui-placements.schema.json": ui_placements,
+           "ui-placement-usage.schema.json": ui_placement_usage,
            "voice-lint.schema.json": voice_lint_values,
            "weekly-review.schema.json": weekly_reviews}
 

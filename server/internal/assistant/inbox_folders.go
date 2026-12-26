@@ -324,30 +324,24 @@ func (s *Service) setInboxFolder(ctx context.Context, id string, folder *string)
 			return InboxItem{}, http.StatusBadRequest, errBadFolder
 		}
 	}
-	b.mu.Lock()
-	it, ok := b.items[id]
-	if !ok {
-		b.mu.Unlock()
-		return InboxItem{}, http.StatusNotFound, errNoInboxItem
+	w, err := b.mutateItem(id, func(it *InboxItem) error {
+		if folder != nil {
+			it.Folder, it.FolderBy = f, FolderByUser
+		} else {
+			it.Folder, it.FolderBy, it.FolderOf = "", "", ""
+		}
+		return nil
+	})
+	if err != nil {
+		return InboxItem{}, http.StatusNotFound, err
 	}
-	w := beginWrite(it)
-	if folder != nil {
-		it.Folder, it.FolderBy = f, FolderByUser
-	} else {
-		it.Folder, it.FolderBy, it.FolderOf = "", "", ""
-	}
-	b.settle(w)
-	b.mu.Unlock()
 	if failed := s.saveWrites(ctx, []*inboxWrite{w}, "its folder"); failed[id] {
 		return InboxItem{}, http.StatusInternalServerError, errInboxNotPersisted
 	}
 	if folder == nil {
 		s.fileFoldersSoon(ctx)
 	}
-	b.mu.Lock()
-	out := it.listed()
-	b.mu.Unlock()
-	return out, http.StatusOK, nil
+	return b.snapshotListedOf(w.it), http.StatusOK, nil
 }
 
 // ---- the assistant's tools: inbox_folders, inbox_move (prompts/mcp/inbox, #3099) ----

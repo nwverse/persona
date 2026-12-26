@@ -56,8 +56,9 @@ type fakeInbox struct {
 	configRaw json.RawMessage
 	// configQueue, when nonempty, supplies successive fresh reads instead of cfg. configHook runs after each config response
 	// is selected and before it is returned, allowing a test to change state during that RPC.
-	configQueue []assistantwire.InboxConfig
-	configHook  func()
+	configQueue    []assistantwire.InboxConfig
+	configHook     func()
+	translateReads int // the translation pass's own reads
 	// model is every inbox purpose's model (nil: none set up), models by purpose over it: manager.json's "ai" and its
 	// triage / judge / kb connections in the hello (models_resolve.go's baselines; translation and drafts are kb's).
 	model   *ai.Client
@@ -201,6 +202,12 @@ func (in *fakeInbox) setModel(m *ai.Client) {
 	in.model = m
 }
 
+func (in *fakeInbox) setPurposeModel(purpose string, m *ai.Client) {
+	in.mu.Lock()
+	in.models[purpose] = m
+	in.mu.Unlock()
+}
+
 // hubModels are the hello's models: model as manager.json's "ai", models' as the connections the purposes' categories
 // fall back to (models.go legacyModelConfig).
 func (in *fakeInbox) hubModels() HubModels {
@@ -250,24 +257,21 @@ func (in *fakeInbox) answer(ctx context.Context, p AppCall) (json.RawMessage, bo
 	case assistantwire.InboxConfigMethod:
 		in.mu.Lock()
 		configHook := in.configHook
-		if in.configRaw != nil {
-			raw := append(json.RawMessage(nil), in.configRaw...)
-			in.mu.Unlock()
-			if configHook != nil {
-				configHook()
-			}
-			return raw, true, nil
+		out, err = in.cfg, in.configErr
+		switch {
+		case strings.Contains(string(p.Params), `"translate":true`): // no hook and no queued answer: it runs beside the test's reads
+			configHook, in.translateReads = nil, in.translateReads+1
+		case in.configRaw != nil:
+			out = append(json.RawMessage(nil), in.configRaw...)
+		case len(in.configQueue) > 0:
+			out, in.configQueue = in.configQueue[0], in.configQueue[1:]
 		}
-		if len(in.configQueue) > 0 {
-			out = in.configQueue[0]
-			in.configQueue = in.configQueue[1:]
-		} else {
-			out = in.cfg
-		}
-		err = in.configErr
 		in.mu.Unlock()
 		if configHook != nil {
 			configHook()
+		}
+		if raw, ok := out.(json.RawMessage); ok {
+			return raw, true, nil
 		}
 	case assistantwire.InboxMailBody:
 		var ref assistantwire.InboxMailRef
@@ -1327,7 +1331,7 @@ func (c *extensionLark) Reply(_ context.Context, r connector.InboxReply) error {
 func admitHub(t *testing.T, model *ai.Client, cs ...connector.Connector) (*inboxHub, *inboxMemStore) {
 	t.Helper()
 	h := newInboxHub(t)
-	h.in.model = model
+	h.in.setModel(model)
 	for _, c := range cs {
 		h.addConnector(c, true)
 	}
@@ -2406,6 +2410,11 @@ func newQuietServiceWithOpts(t testing.TB, st Store, times superviseTimings, opt
 	return newQuietServiceOnHub(t, f, st, times, opts), f
 }
 
+// Set the retry bounds on this service before starting any tasks. Other services may still be retrying.
+func shortAgentReach(s *Service) {
+	s.tasks.reachAttempts, s.tasks.reachBackoff, s.tasks.reachMax = 2, time.Millisecond, 200*time.Millisecond
+}
+
 // newQuietServiceOnHub is newQuietServiceWithOpts on a caller-constructed fakeHub f (for tests that wrap f in opts.Hub).
 func newQuietServiceOnHub(t testing.TB, f *fakeHub, st Store, times superviseTimings, opts Options) *Service {
 	t.Helper()
@@ -2414,15 +2423,9 @@ func newQuietServiceOnHub(t testing.TB, f *fakeHub, st Store, times superviseTim
 		quietNoticeDelay = 30 * time.Millisecond
 		t.Cleanup(func() { quietNoticeDelay = old })
 	}
-	if agentReachAttempts != 2 || agentReachBackoff != time.Millisecond || agentReachMax != 200*time.Millisecond {
-		reachA, reachB, reachM := agentReachAttempts, agentReachBackoff, agentReachMax
-		agentReachAttempts, agentReachBackoff, agentReachMax = 2, time.Millisecond, 200*time.Millisecond
-		t.Cleanup(func() { agentReachAttempts, agentReachBackoff, agentReachMax = reachA, reachB, reachM })
-	}
 	s := newServiceOnOpts(t, f, st, opts)
-	// Cleanups run last registered first: the digest and notice timers below are stopped and drained, then the
-	// answered cards' hooks still running are waited for (they read the reach timings, tasks_follow.go), then the relay
-	// drains all these started, whose retry timers would fire into later tests, and only then are the timings put back.
+	shortAgentReach(s)
+	// Drain timers, answered card hooks and relays before restoring the notice delay.
 	quiesceRelaysBeforeRestore(t, s)
 	t.Cleanup(func() { waitAnsweredCardHooks(t, s) })
 	t.Cleanup(s.stopQuietTimers)

@@ -2,8 +2,15 @@ import type { MessageActionID } from "../shell/chat/message-action-model";
 import type { ShellHost } from "../../core/ui-contracts";
 import { t } from "../../i18n";
 import { onDemand } from "../../lib/on-demand";
+import type { PublicPlacements } from "../../lib/ui-placements-client";
 import { bundledConversationTasks } from "../../lib/ui-placements-legacy-compat";
 import { projectUIPlacements, webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import { releasedConversationHeaderSpec } from "../../lib/ui-placements-released";
+import {
+  findResolvedRegion,
+  resolveRegionPlacements,
+  type ResolvedUIPlacementRegion,
+} from "../../lib/ui-placements-resolve";
 import type { WebUIPlacementEntryID } from "../../lib/ui-placements-registry";
 import type { UIPlacementBucket, UIPlacementLayout, UIPlacementRecommendation, UIPlacementVisibility } from "../../lib/ui-placements-wire";
 import { fixedChatKeys, headerActionsPlacementBinding, headerOverflowPlacementBinding } from "./fixed-chat-placements";
@@ -30,6 +37,7 @@ export const CONVERSATION_NEW_SEGMENT = "core/conversation.new-segment" satisfie
 export const CONVERSATION_CLEAR = "core/conversation.clear" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_NEW_MAIN = "core/conversation.new-main" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_PIN = "core/conversation.pin" satisfies WebUIPlacementEntryID;
+export const CONVERSATION_GROUP = "core/conversation.group" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_MUTE = "core/conversation.mute" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_GIT = "core/conversation.git" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_REVIEW_CHANGES = "core/conversation.review-changes" satisfies WebUIPlacementEntryID;
@@ -38,40 +46,43 @@ export const CONVERSATION_DELETE = "core/conversation.delete" satisfies WebUIPla
 export const CONVERSATION_MOVE_DIRECTION = "core/conversation.move-direction" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_BACKGROUND_ACTIVITY = "core/conversation.background-activity" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_DIRECTION_HANDOFF = "core/conversation.direction-handoff" satisfies WebUIPlacementEntryID;
+export const CONVERSATION_REWIND_LIST = "core/conversation.rewind-list" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_CHAT_WIDTH = "core/conversation.chat-width" satisfies WebUIPlacementEntryID;
 export const chatWidthControl = onDemand(() => import("./ChatWidthToggle"));
 
 export const conversationHeaderPlacementBinding = {
   region: CONVERSATION_HEADER_REGION,
   entries: {
-    [CONVERSATION_TASKS]: { label: () => t("sidepanel.conversation_tasks"), icon: "todo" },
-    [CONVERSATION_LOCATE_IN_SIDEBAR]: { label: () => t("chat-chatview.locate_in_sidebar"), icon: "locate" },
-    [CONVERSATION_SESSION_OVERVIEW]: { label: () => t("chat-chatview.session_overview"), icon: "list" },
-    [CONVERSATION_FILES]: { label: () => t("chat-chatview.files"), icon: "folder" },
-    [CONVERSATION_NEW_CHAT]: { label: () => t("chat-chatview.new_chat"), icon: "compose" },
-    [CONVERSATION_SHARE]: { label: () => t("chat-chatview.share"), icon: "share" },
-    [CONVERSATION_FIND]: { label: () => t("chat-chatview.search_menu"), icon: "search" },
-    [CONVERSATION_KNOWLEDGE]: { label: () => t("assistant-assistantchat.knowledge"), icon: "book" },
-    [CONVERSATION_ASK_ON_SIDE]: { label: () => t("chat-chatview.ask_on_side"), icon: "sideSessions" },
-    [CONVERSATION_RENAME]: { label: () => t("chat-chatview.rename"), icon: "pencil" },
-    [CONVERSATION_AUTO_RENAME]: { label: () => t("chat-chatview.auto_rename"), icon: "sparkles" },
-    [CONVERSATION_EXPORT]: { label: () => t("chat-chatview.export"), icon: "download" },
-    [CONVERSATION_ARCHIVE]: { label: () => t("conversation-menu.archive"), icon: "archive" },
-    [CONVERSATION_TERMINAL]: { label: () => t("lib-terminals.terminal"), icon: "terminal" },
-    [CONVERSATION_COMPACT]: { label: () => t("assistant-assistantchat.compact"), icon: "layers" },
-    [CONVERSATION_NEW_SEGMENT]: { label: () => t("assistant-assistantchat.segment_menu"), icon: "plus" },
-    [CONVERSATION_CLEAR]: { label: () => t("assistant-assistantchat.clear"), icon: "retry" },
-    [CONVERSATION_NEW_MAIN]: { label: () => t("assistant-assistantchat.new_main_ellipsis"), icon: "repeat" },
-    [CONVERSATION_PIN]: { label: () => t("chat-chatview.pin"), icon: "pin" },
-    [CONVERSATION_MUTE]: { label: () => t("chat-chatview.mute"), icon: "bellOff" },
-    [CONVERSATION_GIT]: { label: () => "Git", icon: "git" },
-    [CONVERSATION_REVIEW_CHANGES]: { label: () => t("chat-chatview.review_changes"), icon: "pullRequest" },
-    [CONVERSATION_COPY_SESSION_ID]: { label: () => t("chat-chatview.copy_session_id"), icon: "copy" },
-    [CONVERSATION_DELETE]: { label: () => t("chat-chatview.delete_chat"), icon: "trash" },
-    [CONVERSATION_MOVE_DIRECTION]: { label: () => t("agentmenus.move_to_direction"), icon: "folder" },
-    [CONVERSATION_BACKGROUND_ACTIVITY]: { label: () => t("chat-chatview.background_activity"), icon: "list" },
-    [CONVERSATION_DIRECTION_HANDOFF]: { label: () => t("assistant-assistantchat.direction_handoff_ellipsis"), icon: "arrowLeftRight" },
-    [CONVERSATION_CHAT_WIDTH]: { label: () => chatWidthControl.now()?.chatWidthLabel() ?? t("common.loading"), icon: "columns" },
+    [CONVERSATION_TASKS]: [() => t("sidepanel.conversation_tasks"), "todo"],
+    [CONVERSATION_LOCATE_IN_SIDEBAR]: [() => t("chat-chatview.locate_in_sidebar"), "locate"],
+    [CONVERSATION_SESSION_OVERVIEW]: [() => t("chat-chatview.session_overview"), "list"],
+    [CONVERSATION_FILES]: [() => t("chat-chatview.files"), "folder"],
+    [CONVERSATION_NEW_CHAT]: [() => t("chat-chatview.new_chat"), "compose"],
+    [CONVERSATION_SHARE]: [() => t("chat-chatview.share"), "share"],
+    [CONVERSATION_FIND]: [() => t("chat-chatview.search_menu"), "search"],
+    [CONVERSATION_KNOWLEDGE]: [() => t("assistant-assistantchat.knowledge"), "book"],
+    [CONVERSATION_ASK_ON_SIDE]: [() => t("chat-chatview.ask_on_side"), "sideSessions"],
+    [CONVERSATION_RENAME]: [() => t("chat-chatview.rename"), "pencil"],
+    [CONVERSATION_AUTO_RENAME]: [() => t("chat-chatview.auto_rename"), "sparkles"],
+    [CONVERSATION_EXPORT]: [() => t("chat-chatview.export"), "download"],
+    [CONVERSATION_ARCHIVE]: [() => t("conversation-menu.archive"), "archive"],
+    [CONVERSATION_TERMINAL]: [() => t("lib-terminals.terminal"), "terminal"],
+    [CONVERSATION_COMPACT]: [() => t("assistant-assistantchat.compact"), "layers"],
+    [CONVERSATION_NEW_SEGMENT]: [() => t("assistant-assistantchat.segment_menu"), "plus"],
+    [CONVERSATION_CLEAR]: [() => t("assistant-assistantchat.clear"), "retry"],
+    [CONVERSATION_NEW_MAIN]: [() => t("assistant-assistantchat.new_main_ellipsis"), "repeat"],
+    [CONVERSATION_PIN]: [() => t("chat-chatview.pin"), "pin"],
+    [CONVERSATION_GROUP]: [() => t("chat-chatview.tag_group"), "tag"],
+    [CONVERSATION_MUTE]: [() => t("chat-chatview.mute"), "bellOff"],
+    [CONVERSATION_GIT]: [() => "Git", "git"],
+    [CONVERSATION_REVIEW_CHANGES]: [() => t("chat-chatview.review_changes"), "pullRequest"],
+    [CONVERSATION_COPY_SESSION_ID]: [() => t("chat-chatview.copy_session_id"), "copy"],
+    [CONVERSATION_DELETE]: [() => t("chat-chatview.delete_chat"), "trash"],
+    [CONVERSATION_MOVE_DIRECTION]: [() => t("agentmenus.move_to_direction"), "folder"],
+    [CONVERSATION_BACKGROUND_ACTIVITY]: [() => t("chat-chatview.background_activity"), "list"],
+    [CONVERSATION_DIRECTION_HANDOFF]: [() => t("assistant-assistantchat.direction_handoff_ellipsis"), "arrowLeftRight"],
+    [CONVERSATION_REWIND_LIST]: [() => t("chat-rewind-list.menu"), "undo"],
+    [CONVERSATION_CHAT_WIDTH]: [() => chatWidthControl.now()?.chatWidthLabel() ?? t("common.loading"), "columns"],
   },
 } as const;
 
@@ -93,36 +104,10 @@ export function normalizeConversationHeaderVariant(id: PlacementID, variant?: st
 }
 
 /** Shipped online order when no Hub layout is available or entries are not yet adopted in a frozen baseline. */
-const BUNDLED_HEADER_ORDER: readonly PlacementID[] = [
-  CONVERSATION_LOCATE_IN_SIDEBAR,
-  CONVERSATION_SESSION_OVERVIEW,
-  CONVERSATION_FILES,
-  CONVERSATION_NEW_CHAT,
-  CONVERSATION_TASKS,
-  CONVERSATION_SHARE,
-  CONVERSATION_FIND,
-  CONVERSATION_KNOWLEDGE,
-  CONVERSATION_ASK_ON_SIDE,
-  CONVERSATION_RENAME,
-  CONVERSATION_AUTO_RENAME,
-  CONVERSATION_EXPORT,
-  CONVERSATION_ARCHIVE,
-  CONVERSATION_TERMINAL,
-  CONVERSATION_COMPACT,
-  CONVERSATION_NEW_SEGMENT,
-  CONVERSATION_CLEAR,
-  CONVERSATION_NEW_MAIN,
-  CONVERSATION_PIN,
-  CONVERSATION_MUTE,
-  CONVERSATION_GIT,
-  CONVERSATION_REVIEW_CHANGES,
-  CONVERSATION_COPY_SESSION_ID,
-  CONVERSATION_DELETE,
-  CONVERSATION_MOVE_DIRECTION,
-  CONVERSATION_BACKGROUND_ACTIVITY,
-  CONVERSATION_DIRECTION_HANDOFF,
-  CONVERSATION_CHAT_WIDTH,
-];
+const BUNDLED_HEADER_ORDER: readonly PlacementID[] = (() => {
+  const keys = Object.keys(placements) as PlacementID[];
+  return [...keys.slice(1, 5), keys[0]!, ...keys.slice(5)];
+})();
 
 export function isHeaderPlacementID(id: string): id is PlacementID {
   return Object.prototype.hasOwnProperty.call(placements, id);
@@ -135,8 +120,10 @@ export function isHeaderPlacementID(id: string): id is PlacementID {
  */
 function bundledHeaderVisibility(id: PlacementID, formFactor: UIPlacementFormFactor): UIPlacementVisibility {
   switch (id) {
+    case CONVERSATION_REWIND_LIST:
     case CONVERSATION_DIRECTION_HANDOFF:
     case CONVERSATION_CHAT_WIDTH:
+    case CONVERSATION_GROUP:
     case CONVERSATION_AUTO_RENAME:
       return "hidden";
     case CONVERSATION_TASKS:
@@ -177,7 +164,12 @@ export interface ChatHeaderPlacement {
   onSelect: (id: PlacementID) => void;
 }
 
-export interface ChatHeaderAction {
+interface HeaderMenuTrigger {
+  children?: import("../../ui/menu-model").MenuItem["children"];
+  buttonRef?: React.Ref<HTMLButtonElement>;
+}
+
+export interface ChatHeaderAction extends HeaderMenuTrigger {
   key: PlacementID;
   /** Menu item key used inside ChatView's grouped Agent/Assistant menus (defaults to `key`). */
   menuKey?: string;
@@ -198,6 +190,9 @@ export interface ChatHeaderAction {
   disabled?: boolean;
   danger?: boolean;
   detail?: string;
+  confirm?: string;
+  confirmDetail?: string;
+  inline?: boolean;
   testId?: string;
   tooltip?: { text: string; testId?: string };
   attentionDot?: { title?: string; terminalWaits?: boolean };
@@ -211,7 +206,7 @@ export interface ChatHeaderAction {
   onSelect: () => void;
 }
 
-export interface ChatHeaderOfferedAction {
+export interface ChatHeaderOfferedAction extends HeaderMenuTrigger {
   id: PlacementID;
   menuKey?: string;
   label?: string;
@@ -225,6 +220,9 @@ export interface ChatHeaderOfferedAction {
   disabled?: boolean;
   danger?: boolean;
   detail?: string;
+  confirm?: string;
+  confirmDetail?: string;
+  inline?: boolean;
   testId?: string;
   tooltip?: { text: string; testId?: string };
   attentionDot?: { title?: string; terminalWaits?: boolean };
@@ -247,6 +245,7 @@ export interface ProjectedHeaderEntry {
 export interface ProjectedHeaderFormFactor {
   entries: ProjectedHeaderEntry[];
   limit?: number;
+  resolved?: ResolvedUIPlacementRegion;
 }
 
 export type ProjectedConversationHeader = Record<UIPlacementFormFactor, ProjectedHeaderFormFactor>;
@@ -263,10 +262,24 @@ export function projectHeaderBucket(bucket: UIPlacementBucket | undefined): Proj
   return { entries, limit: bucket?.limit };
 }
 
-function fixedHeader(sheet: readonly UIPlacementBucket[]) {
+function projectResolvedHeaderRegion(resolved: ResolvedUIPlacementRegion): ProjectedHeaderFormFactor {
+  const entries: ProjectedHeaderEntry[] = [];
+  for (const entry of resolved.entries ?? []) {
+    if (entry.source === "released" || !isHeaderPlacementID(entry.id)) continue;
+    const variant = normalizeConversationHeaderVariant(entry.id, entry.variant);
+    entries.push(variant === "icon-label" ? { id: entry.id, visibility: entry.visibility, variant } : { id: entry.id, visibility: entry.visibility });
+  }
+  return { entries, limit: resolved.limit, resolved };
+}
+
+function fixedHeader(
+  sheet: readonly UIPlacementBucket[],
+  resolved?: readonly ResolvedUIPlacementRegion[],
+  formFactor: UIPlacementFormFactor = "regular",
+) {
   return {
-    controls: fixedChatKeys(sheet, headerActionsPlacementBinding),
-    menu: fixedChatKeys(sheet, headerOverflowPlacementBinding),
+    controls: fixedChatKeys(sheet, headerActionsPlacementBinding, resolved, formFactor),
+    menu: fixedChatKeys(sheet, headerOverflowPlacementBinding, resolved, formFactor),
   };
 }
 
@@ -276,13 +289,18 @@ export function projectConversationHeaderPlacements(
   layout: UIPlacementLayout,
   recommendation: UIPlacementRecommendation,
   effective?: readonly UIPlacementBucket[],
+  resolved?: readonly ResolvedUIPlacementRegion[],
 ) {
   const forFormFactor = (formFactor: UIPlacementFormFactor) => {
     const scope = webUIPlacementScope(formFactor);
+    const resolvedRegion = findResolvedRegion(resolved, scope, region);
     const sheet = effective
       ? effective.filter((item) => item.scope === scope)
       : projectUIPlacements(layout, recommendation, scope);
-    return { ...projectHeaderBucket(sheet.find((item) => item.region_id === region)), fixed: fixedHeader(sheet) };
+    const header = resolvedRegion
+      ? projectResolvedHeaderRegion(resolvedRegion)
+      : projectHeaderBucket(sheet.find((item) => item.region_id === region));
+    return { ...header, fixed: fixedHeader(sheet, resolved, formFactor) };
   };
   return { compact: forFormFactor("compact"), regular: forFormFactor("regular") };
 }
@@ -290,24 +308,37 @@ export function projectConversationHeaderPlacements(
 export function projectConversationTasks(
   layout: UIPlacementLayout,
   recommendation: UIPlacementRecommendation,
+  effective?: readonly UIPlacementBucket[],
+  resolved?: readonly ResolvedUIPlacementRegion[],
 ): ConversationTasksPlacements {
-  const projected = projectConversationHeaderPlacements(layout, recommendation);
+  const snapshot: PublicPlacements = {
+    layout,
+    recommendation,
+    ...(effective ? { effective: [...effective] } : {}),
+  };
   const visibilityOf = (formFactor: UIPlacementFormFactor): UIPlacementVisibility => {
-    const bucket = projected[formFactor];
-    const tasks = bucket.entries.find((entry) => entry.id === CONVERSATION_TASKS);
-    if (tasks?.visibility === "pinned" && bucket.limit === 0) return "more";
-    return tasks?.visibility ?? "hidden";
+    const scope = webUIPlacementScope(formFactor);
+    const applied = resolveRegionPlacements(
+      snapshot,
+      formFactor,
+      releasedConversationHeaderSpec(BUNDLED_HEADER_ORDER, bundledHeaderVisibility, formFactor),
+      {
+        resolvedRegion: findResolvedRegion(resolved, scope, region),
+        isAvailable: (id) => id === CONVERSATION_TASKS,
+      },
+    );
+    return applied.visibility[CONVERSATION_TASKS];
   };
   return { compact: visibilityOf("compact"), regular: visibilityOf("regular") };
 }
 
 function toHeaderAction({ id, variant: _variant, ...action }: ChatHeaderOfferedAction): ChatHeaderAction {
-  const meta = placements[id];
+  const [label, icon] = placements[id];
   return {
     ...action,
     key: id,
-    label: action.label ?? meta.label(),
-    icon: action.icon ?? meta.icon,
+    label: action.label ?? label(),
+    icon: action.icon ?? icon,
   };
 }
 
@@ -333,60 +364,29 @@ export function resolveConversationHeaderPlacements(
     if (compact && item.id === CONVERSATION_CHAT_WIDTH) continue;
     offeredById.set(item.id, toHeaderAction(item));
   }
-
   const bucket = projected?.[formFactor];
-  const projectedEntries = bucket?.entries ?? [];
-  const projectedIds = new Set<PlacementID>(projectedEntries.map((entry) => entry.id));
+  const applied = resolveRegionPlacements(
+    undefined,
+    formFactor,
+    releasedConversationHeaderSpec(BUNDLED_HEADER_ORDER, bundledHeaderVisibility, formFactor),
+    {
+      resolvedRegion: bucket?.resolved,
+      bucket: bucket ? { region_id: region, entries: bucket.entries, limit: bucket.limit } : undefined,
+      entriesPreFiltered: true,
+      isAvailable: (id) => offeredById.has(id),
+    },
+  );
 
-  const projectedPinned: ChatHeaderAction[] = [];
-  const projectedMore: ChatHeaderAction[] = [];
-  const hiddenIds = new Set<PlacementID>();
+  const toolbar: ChatHeaderAction[] = applied.pinned.map((id) => {
+    const action = offeredById.get(id)!;
+    const variant = normalizeConversationHeaderVariant(id, applied.byId.get(id)?.variant);
+    return variant === "icon-label" ? { ...action, variant: "icon-label" } : action;
+  });
+  const overflow: ChatHeaderAction[] = applied.more.map((id) => offeredById.get(id)!);
+  const overflowIds = new Set<PlacementID>(applied.more);
+  const hiddenIds = new Set<PlacementID>(applied.hidden);
 
-  for (const entry of projectedEntries) {
-    const action = offeredById.get(entry.id);
-    if (!action) continue;
-    if (entry.visibility === "hidden") {
-      hiddenIds.add(entry.id);
-    } else if (entry.visibility === "pinned") {
-      projectedPinned.push(entry.variant === "icon-label" ? { ...action, variant: "icon-label" } : action);
-    } else {
-      projectedMore.push(action);
-    }
-  }
-
-  const limit = bucket?.limit;
-  const toolbarLimit = limit !== undefined ? Math.max(0, limit) : undefined;
-  const toolbar: ChatHeaderAction[] = toolbarLimit !== undefined
-    ? projectedPinned.slice(0, toolbarLimit)
-    : [...projectedPinned];
-  const spilled = toolbarLimit !== undefined
-    ? projectedPinned.slice(toolbarLimit).map(({ variant: _v, ...rest }) => rest)
-    : [];
-  const overflow: ChatHeaderAction[] = [...spilled, ...projectedMore];
-
-  // Unadopted entries (no Hub layout, old Hub, or frozen pre-Phase-3 baseline) retain their shipped online defaults.
-  const bundledToolbar: ChatHeaderAction[] = [];
-  const bundledOverflow: ChatHeaderAction[] = [];
-  for (const id of BUNDLED_HEADER_ORDER) {
-    if (projectedIds.has(id)) continue;
-    const action = offeredById.get(id);
-    if (!action) continue;
-    const fallback = bundledHeaderVisibility(id, formFactor);
-    if (fallback === "hidden") {
-      hiddenIds.add(id);
-    } else if (fallback === "pinned") {
-      bundledToolbar.push(action);
-    } else {
-      bundledOverflow.push(action);
-    }
-  }
-
-  // Keep bundled defaults in their shipped relative order while preserving projected order for adopted entries.
-  const finalToolbar = [...bundledToolbar, ...toolbar];
-  const finalOverflow = [...overflow, ...bundledOverflow];
-  const overflowIds = new Set<PlacementID>(finalOverflow.map((action) => action.key));
-
-  return { compact, toolbar: finalToolbar, overflow: finalOverflow, overflowIds, hiddenIds };
+  return { compact, toolbar, overflow, overflowIds, hiddenIds };
 }
 
 /** Resolve a single registered action for hosts that only need one header command. */
@@ -408,7 +408,7 @@ export function resolveChatHeaderPlacement(
   const { id } = placement;
   const checked = "checked" in placement ? placement.checked : undefined;
   const onSelect = "open" in placement ? placement.open : placement.onSelect;
-  const { label, icon } = placements[id];
+  const [label, icon] = placements[id];
   const action: ChatHeaderAction = { key: id, label: label(), icon, pressed: checked, checked, onSelect: () => onSelect(id) };
   if ("disabled" in placement) action.disabled = placement.disabled;
   return visibility === "more" ? { compact, overflow: [action] } : { compact, toolbar: action, overflow: [] };

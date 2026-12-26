@@ -55,6 +55,16 @@ const (
 	OverviewLifecycleUnset            OverviewLifecycleState = "unset"
 )
 
+// OverviewNamedClusters reports whether any grouping axis contains a named cluster.
+type OverviewNamedClusters string
+
+const (
+	// OverviewNamedClustersPresent means at least one axis has a named group, including project history.
+	OverviewNamedClustersPresent OverviewNamedClusters = "present"
+	// OverviewNamedClustersNone means every item is ungrouped on all three axes.
+	OverviewNamedClustersNone OverviewNamedClusters = "none"
+)
+
 // OverviewDigest is the whole answer of GET /api/v1/assistant/overview-digest. Every field is omitempty so an
 // older client or a newer manager rolling back keeps parsing the parts it knows.
 type OverviewDigest struct {
@@ -66,6 +76,9 @@ type OverviewDigest struct {
 	TopN []OverviewPriorityItem `json:"top_n,omitempty"`
 	// Clusters are the theme groups on Axis, ordered by urgency then key.
 	Clusters []OverviewCluster `json:"clusters,omitempty"`
+	// NamedClusters reports whether any axis has a group other than Ungrouped, including closed items.
+	// Older managers omit it, leaving the zero value as unknown.
+	NamedClusters OverviewNamedClusters `json:"named_clusters,omitempty"`
 	// Totals are the population counts behind the digest.
 	Totals *OverviewDigestTotals `json:"totals,omitempty"`
 }
@@ -121,9 +134,23 @@ type OverviewPriorityItem struct {
 	BlockedChildren int `json:"blocked_children,omitempty"`
 	// DueAt is the business due clock when set (zero omitted via omitzero).
 	DueAt time.Time `json:"due_at,omitzero"`
+	// Recheck marks an item whose premise may be stale: its lifecycle state is expired or recipient_invalid, its
+	// expires_at has passed, or its owner decision/verification has waited OverviewRecheckAfter or longer. Such
+	// items rank after every current item and clients show them as "check whether still needed"; nothing is closed.
+	// Older managers omit it, and older clients ignore it.
+	Recheck bool `json:"recheck,omitempty"`
+	// DirectionID/DirectionLabel name the direction chat that currently owns the item (its effective direction),
+	// independent of the grouping axis. Empty when the item has no owner direction or is a scheduled task.
+	DirectionID    wireids.ConversationID `json:"direction_id,omitempty"`
+	DirectionLabel string                 `json:"direction_label,omitempty"`
 	// DeepLink carries the ids the clients click through with.
 	DeepLink *OverviewDeepLink `json:"deep_link,omitempty"`
 }
+
+// OverviewRecheckAfter is how long an owner decision or verification may wait before the digest and the
+// server freshness projection mark it Recheck. It matches the web Overview's fallback revalidation age
+// (web/src/lib/home-needs-you.ts DECISION_REVALIDATE_AGE_MS).
+const OverviewRecheckAfter = 7 * 24 * time.Hour
 
 // OverviewReason is one stable scoring signal. Code values are a contract: clients map them to localized labels
 // and must ignore codes they do not know. Params is the typed detail set for the code; nil when the signal carries

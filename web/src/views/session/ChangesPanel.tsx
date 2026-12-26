@@ -3,7 +3,8 @@ import { CHANGES_TREE_INDENT, CHANGES_TREE_INDENT_MAX_SHARE, CHANGES_DIFF_MIN, C
 import { TreePaneSplitter, useResizableTreeWidth } from "../../ui/TreePaneSplitter";
 import { errorText } from "../../lib/api";
 import { relativeTo } from "../../lib/comments";
-import { below, toolFile } from "../../lib/files";
+import { toolFile } from "../../lib/files";
+import { below } from "../../lib/file-links";
 import { openPanel, type Panel } from "../../lib/panel";
 import { REVIEW_FEATURE } from "../../lib/session-review";
 import { hubHas, useStore } from "../../lib/store";
@@ -15,13 +16,15 @@ import { cx, Spinner } from "../../ui/atoms";
 import { HeaderActions, type HeaderAction } from "../../ui/HeaderActions";
 import type { MenuItem } from "../../ui/menu-model";
 import { Icon } from "../../ui/icons";
+import { FileGlyph } from "./files/file-glyph";
 import { PanelHeader } from "../../ui/PanelHeader";
 import { t } from "../../i18n";
 import { useDiffMode } from "../../lib/code-view";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { NARROW, useMedia as useViewportMedia } from "../../lib/viewport";
 import { useMedia } from "../../ui/media-query";
-import { DiffBlocks, diffStats, editDiffs } from "../chat/ActionRow";
+import { diffStats, editDiffs } from "../chat/ActionRow";
+import { DiffBlocks } from "../chat/DiffBlocks";
 import { useSharedTranscript } from "../chat/transcript-share";
 import type { Transcript } from "../chat/useTranscript";
 import {
@@ -101,7 +104,7 @@ function FileTree({ root, collapsed, toggle, select, selected }: {
             <span className="min-w-0 flex-1 overflow-hidden">
               <span className="flex items-center gap-1.5" style={{ paddingLeft: `min(${(depth + 1) * CHANGES_TREE_INDENT}px, ${CHANGES_TREE_INDENT_MAX_SHARE * 100}%)` }}>
                 <ActivityDot activity={file.activity} />
-                <Icon name="file" size={14} className="shrink-0 text-ink-3" />
+                <FileGlyph name={file.path} size={14} />
                 <span className="min-w-0 flex-1 truncate">{file.shown.split(/[\\/]/).pop()}</span>
               </span>
             </span>

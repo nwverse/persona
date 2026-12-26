@@ -181,7 +181,7 @@ func (c *Component) conversationTopicSource(ctx context.Context, resolved Conver
 	if json.Unmarshal(raw, &item) != nil || item.ID != itemID {
 		return "", assistantwire.ConversationTopicSourceMissing
 	}
-	return deeplink.At(deeplink.ConversationOf(resolved.Logical.SessionID, resolved.Logical.MachineID, c.host.AssistantID()), itemID), assistantwire.ConversationTopicSourceAvailable
+	return deeplink.At(c.host.ConversationLink(resolved.Logical.SessionID, resolved.Logical.MachineID), itemID), assistantwire.ConversationTopicSourceAvailable
 }
 
 func (c *Component) conversationTopicsRead(ctx context.Context, resolved ConversationTopicResolved, snapshot *db.AssistantConversationTopicSnapshot) assistantwire.ConversationTopicsRead {
@@ -258,6 +258,7 @@ func WriteError(w http.ResponseWriter, err error) {
 }
 
 func (c *Component) Routes() {
+	c.tensionBriefRoutes()
 	c.host.Handle("GET /api/v1/assistant/conversations/{id}/topics", func(w http.ResponseWriter, r *http.Request) {
 		ctx := c.host.WithRequestDeviceMemo(r.Context())
 		id := r.PathValue("id")
@@ -434,6 +435,7 @@ func (c *Component) Routes() {
 		c.conversationTopicsClearBackoff(resolved.Key)
 		c.conversationTopicsChanged(resolved.Key, snapshot.Board.Version)
 		c.conversationTopicsDirty(resolved.Key)
+		c.forwardResolvedTopic(ctx, resolved, topic, in.Resolution, requestrole.OwnFullDevice(r))
 		apierr.WriteJSON(w, c.conversationTopicsRead(ctx, resolved, snapshot))
 	})
 }

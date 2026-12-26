@@ -4,7 +4,8 @@ import (
 	"context"
 
 	"github.com/nwverse/persona/server/internal/host"
-	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
+	"github.com/nwverse/persona/server/internal/node/secgate"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 )
 
 // A tab a start opens runs the user's shell, and its startup files run before anything the node types: oh-my-zsh's
@@ -37,7 +38,7 @@ var startShellEnv = []string{
 // startShellEnvFor returns startShellEnv plus the node's 1Password CLI guard environment (op_guard.go) for Agent tabs.
 func startShellEnvFor(nodeDir string) []string {
 	env := append([]string(nil), startShellEnv...)
-	return append(env, opGuardEnvList(nodeDir)...)
+	return append(env, secgate.OpGuardEnvList(nodeDir)...)
 }
 
 // startShellEnvAt is startShellEnvFor for a start tab whose shell opens in cwd: plus the ports of the linked worktree

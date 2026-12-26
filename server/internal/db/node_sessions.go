@@ -66,6 +66,7 @@ type NodeSession struct {
 	LaunchTranscript     string          `json:"launch_transcript,omitempty"`
 	StopCause            proto.StopCause `json:"stop_cause,omitempty"`
 	StopCauseAt          int64           `json:"stop_cause_at,omitempty"`
+	ReclaimedHerdr       bool            `json:"reclaimed_herdr,omitempty"`
 	RanAt                int64           `json:"ran_at,omitempty"` // the node's last sighting of it running (node interrupted.go)
 	Tasks                []string        `json:"tasks,omitempty"`  // an assistant conversation's running background tasks
 	// The permission mode / effort on an assistant conversation (node/modes.go); kept with the model.
@@ -155,6 +156,30 @@ type NodeSession struct {
 	RecoveryHookPending bool   `json:"recovery_hook_pending,omitempty"`
 	// ContentTaint records active external content taint provenance persisted across state.put / state.load.
 	ContentTaint *proto.ContentTaint `json:"content_taint,omitzero"`
+	// BoundaryConstraints holds enforceable structured task boundary constraints persisted across state.put / state.load.
+	BoundaryConstraints *proto.BoundaryConstraints `json:"boundary_constraints,omitempty"`
+	// SessionProfile, SystemPrompt, and RouterPreassignedID keep manager-attested router isolation,
+	// custom instructions, and preassigned-ID correlation across node restarts.
+	SessionProfile      string `json:"session_profile,omitempty"`
+	SystemPrompt        string `json:"system_prompt,omitempty"`
+	RouterPreassignedID string `json:"router_preassigned_id,omitempty"`
+	// Visitor marks a private-chat visitor's session. It latches: a node from before it was kept leaves it out of its
+	// writes, and none may take it back. VisitorProcess is the process the session last ran in (nodekit.VisitorProcessRunning).
+	Visitor        bool   `json:"visitor,omitempty"`
+	VisitorProcess string `json:"visitor_process,omitempty"`
+	// What an assistant conversation's rewinds left (node/session_state.go): the one its next message goes on from, the
+	// cuts its transcript does not show by itself, and the messages that go in again. Node-owned, the cuts and messages
+	// opaque here. Every put carries the whole record, so the newest wins and an omission clears.
+	PendingRewindAnchor  string          `json:"pending_rewind_anchor,omitempty"`
+	PendingRewindCutUUID string          `json:"pending_rewind_cut_uuid,omitempty"`
+	PendingRewindReset   bool            `json:"pending_rewind_reset,omitempty"`
+	PendingRewindCut     json.RawMessage `json:"pending_rewind_cut,omitempty"`
+	RewindCuts           json.RawMessage `json:"rewind_cuts,omitempty"`
+	RewindHeld           json.RawMessage `json:"rewind_held,omitempty"`
+	// OpeningFreeze holds the conversation's versioned frozen opening record (fixed instructions,
+	// supervision policy, tone card, router prompt). Opaque to storage except for monotonic
+	// (revision, needs_refresh) conflict merging.
+	OpeningFreeze json.RawMessage `json:"opening_freeze,omitempty"`
 }
 
 // startedAtUnknown is the effective unknown-start projection for a state, including the private override set by
@@ -205,7 +230,11 @@ const putNodeSessionSQL = `WITH saved AS (
 			|| jsonb_build_object('recovery_pending', $59::text, 'recovery_hook_pending', $60::boolean,
 				'segment_retired', $61::boolean) || jsonb_build_object('side_of', $62::text, 'side_promoted', $63::boolean, 'mcp_policy', $64::jsonb,
 				'compact_profile', $65::text, 'compact_instructions', $66::text, 'discussion_ledger', NULLIF($67::text, ''),
-				'discussion_revision', $68::bigint) || jsonb_build_object('pending_model', $69::jsonb, 'desktop_seed_retry', $70::boolean, 'content_taint', $71::jsonb), now() FROM saved
+				'discussion_revision', $68::bigint) || jsonb_build_object('pending_model', $69::jsonb, 'desktop_seed_retry', $70::boolean, 'content_taint', $71::jsonb, 'reclaimed_herdr', $72::boolean,
+				'session_profile', $73::text, 'system_prompt', $74::text, 'router_preassigned_id', $75::text)
+			|| jsonb_build_object('visitor', $76::boolean, 'visitor_process', $77::text, 'boundary_constraints', $78::jsonb)
+			|| jsonb_build_object('pending_rewind_anchor', $79::text, 'pending_rewind_cut_uuid', $80::text, 'pending_rewind_reset', $81::boolean,
+				'pending_rewind_cut', $82::jsonb, 'rewind_cuts', $83::jsonb, 'rewind_held', $84::jsonb, 'opening_freeze', $85::jsonb), now() FROM saved
 		ON CONFLICT (key) DO UPDATE SET value = (CASE
 			WHEN COALESCE((settings.value->>'stop_cause_at')::bigint, 0) > $26
 				OR (COALESCE((settings.value->>'stop_cause_at')::bigint, 0) = $26
@@ -243,6 +272,8 @@ const putNodeSessionSQL = `WITH saved AS (
 					ELSE COALESCE(NULLIF(settings.value->>'revoked_guest_room_id', ''), $57::text, '') END,
 				'remote_agent', COALESCE((settings.value->>'remote_agent')::boolean, false) OR $38::boolean,
 				'runtime_assistant', COALESCE((settings.value->>'runtime_assistant')::boolean, false) OR $41::boolean,
+				'visitor', COALESCE((settings.value->>'visitor')::boolean, false) OR $76::boolean,
+				'boundary_constraints', COALESCE($78::jsonb, settings.value->'boundary_constraints'),
 				'external_resume', COALESCE((settings.value->>'external_resume')::boolean, $43::boolean),
 				'launch_transcript', COALESCE(NULLIF(settings.value->>'launch_transcript', ''), $44::text),
 				'is_subagent', COALESCE((settings.value->>'is_subagent')::boolean, false) OR $47::boolean,
@@ -270,6 +301,13 @@ const putNodeSessionSQL = `WITH saved AS (
 			|| CASE WHEN COALESCE(settings.value->>'start_op_id', '') <> ''
 				THEN jsonb_build_object('start_op_id', settings.value->'start_op_id')
 				ELSE '{}'::jsonb END
+			-- router session isolation, custom prompt, and preassigned correlation latch once recorded.
+			|| jsonb_build_object(
+				'session_profile', CASE
+					WHEN settings.value->>'session_profile' = 'router' OR $73::text = 'router' THEN 'router'
+					ELSE COALESCE(NULLIF(settings.value->>'session_profile', ''), $73::text) END,
+				'system_prompt', COALESCE(NULLIF(settings.value->>'system_prompt', ''), $74::text),
+				'router_preassigned_id', COALESCE(NULLIF(settings.value->>'router_preassigned_id', ''), $75::text))
 			-- segment_inputs are bounded accepted receipts (last 64 kept): merge existing and incoming
 			-- so pre-load or partial puts never wipe persisted receipts.
 			|| CASE WHEN jsonb_typeof(settings.value->'segment_inputs') = 'array'
@@ -293,7 +331,24 @@ const putNodeSessionSQL = `WITH saved AS (
 						) latest
 					) kept
 				))
-				ELSE '{}'::jsonb END,
+				ELSE '{}'::jsonb END
+			-- opening_freeze merges monotonically by (revision, needs_refresh): higher revision wins,
+			-- at equal revision needs_refresh=true wins, and an older node omitting it (NULL) keeps existing.
+			-- tool_list and skill_list survive a same-revision write from a node older than they are (keepOpeningLists).
+			|| jsonb_build_object('opening_freeze', CASE
+				WHEN $85::jsonb IS NULL THEN settings.value->'opening_freeze'
+				WHEN settings.value->'opening_freeze' IS NULL THEN $85::jsonb
+				WHEN COALESCE(($85::jsonb->>'revision')::bigint, 0) > COALESCE((settings.value->'opening_freeze'->>'revision')::bigint, 0)
+					THEN $85::jsonb
+				WHEN COALESCE(($85::jsonb->>'revision')::bigint, 0) < COALESCE((settings.value->'opening_freeze'->>'revision')::bigint, 0)
+					THEN settings.value->'opening_freeze'
+				WHEN COALESCE((settings.value->'opening_freeze'->>'needs_refresh')::boolean, false)
+					AND NOT COALESCE(($85::jsonb->>'needs_refresh')::boolean, false)
+					THEN jsonb_strip_nulls(jsonb_build_object('tool_list', $85::jsonb->'tool_list', 'tool_digest', $85::jsonb->'tool_digest', 'skill_list', $85::jsonb->'skill_list'))
+						|| (settings.value->'opening_freeze')
+				ELSE jsonb_strip_nulls(jsonb_build_object('tool_list', settings.value->'opening_freeze'->'tool_list',
+						'tool_digest', settings.value->'opening_freeze'->'tool_digest',
+						'skill_list', settings.value->'opening_freeze'->'skill_list')) || $85::jsonb END),
 			updated_at = now()`
 
 func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSession) error {
@@ -331,6 +386,27 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 			return err
 		}
 	}
+	rewindHeld, err := sanitizeSettingJSONB("node_model", jsonOrNil(s.RewindHeld)) // messages as they were typed
+	if err != nil {
+		return err
+	}
+	openingFreeze, err := sanitizeSettingJSONB("node_model", jsonOrNil(s.OpeningFreeze))
+	if err != nil {
+		return err
+	}
+	var boundaryConstraints json.RawMessage
+	if s.BoundaryConstraints.Active() {
+		normBC, nerr := s.BoundaryConstraints.Normalize()
+		if nerr != nil {
+			return nerr
+		}
+		if normBC.Active() {
+			boundaryConstraints, err = json.Marshal(normBC)
+			if err != nil {
+				return err
+			}
+		}
+	}
 	_, err = d.pool.Exec(ctx, putNodeSessionSQL,
 		machine, id, s.Pane, s.Launcher, s.Cwd, startedAt, tasks, s.Model, s.ModelFingerprint, s.ModelEffort, s.AppMode, s.AppEffort,
 		s.UltracodeProcess, unknownStart, s.CreationID, s.Incarnation, guest, s.GuestKind, s.ConfigDir, pendingSwitch, engineHistory, pendingHandoff,
@@ -339,7 +415,9 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 		jsonOrNil(segmentInputs), jsonOrNil(s.OrcaTerminal), s.RuntimeAssistant, jsonOrNil(s.AgyIdleUncompactable), s.ExternalResume, s.LaunchTranscript, s.AppModeAt,
 		jsonOrNil(s.AgyIdleCompacted), s.IsSubagent, s.ParentSessionID, s.ParentMachineID, s.SubagentOrigin, s.GuestRoomID, s.SegmentOperation, s.AutomaticCompacts,
 		s.FreshFork, s.InheritedTitle, s.TodoCreationID, s.RevokedGuestRoomID, jsonOrNil(s.CodexGoalPause), s.RecoveryPending,
-		s.RecoveryHookPending, s.SegmentRetired, s.SideOf, s.SidePromoted, jsonOrNil(s.MCPPolicy), s.CompactProfile, s.CompactInstructions, s.DiscussionLedger, discussionRevision(s.DiscussionLedger), jsonOrNil(s.PendingModel), s.DesktopSeedRetry, jsonOrNil(contentTaint))
+		s.RecoveryHookPending, s.SegmentRetired, s.SideOf, s.SidePromoted, jsonOrNil(s.MCPPolicy), s.CompactProfile, s.CompactInstructions, s.DiscussionLedger, discussionRevision(s.DiscussionLedger), jsonOrNil(s.PendingModel), s.DesktopSeedRetry, jsonOrNil(contentTaint), s.ReclaimedHerdr && s.Pane == "",
+		s.SessionProfile, s.SystemPrompt, s.RouterPreassignedID, s.Visitor, s.VisitorProcess, jsonOrNil(boundaryConstraints),
+		s.PendingRewindAnchor, s.PendingRewindCutUUID, s.PendingRewindReset, jsonOrNil(s.PendingRewindCut), jsonOrNil(s.RewindCuts), jsonOrNil(rewindHeld), jsonOrNil(openingFreeze))
 	return err
 }
 
@@ -347,9 +425,9 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 // snapshots. Neither an unrelated session nor the age of this session affects the lookup.
 func (d *DB) NodeSessionStop(ctx context.Context, machine, id string) (NodeSession, bool, error) {
 	var row NodeSession
-	err := d.pool.QueryRow(ctx, `SELECT s.value->>'stop_cause', (s.value->>'stop_cause_at')::bigint
+	err := d.pool.QueryRow(ctx, `SELECT s.value->>'stop_cause', (s.value->>'stop_cause_at')::bigint, s.value->'rewind_held'
 		FROM node_sessions n JOIN settings s ON s.key = 'node_model.' || n.machine_id || '.' || n.session_id
-		WHERE n.machine_id = $1 AND n.session_id = $2`, machine, id).Scan(&row.StopCause, &row.StopCauseAt)
+		WHERE n.machine_id = $1 AND n.session_id = $2`, machine, id).Scan(&row.StopCause, &row.StopCauseAt, &row.RewindHeld)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return NodeSession{}, false, nil
 	}
@@ -418,6 +496,7 @@ type nodeModel struct {
 	FollowsSetting       bool            `json:"follows_setting"`
 	StopCause            proto.StopCause `json:"stop_cause"`
 	StopCauseAt          int64           `json:"stop_cause_at"`
+	ReclaimedHerdr       bool            `json:"reclaimed_herdr"`
 	RanAt                int64           `json:"ran_at"`
 
 	// Kept until the node confirms its first actual message was delivered.
@@ -434,12 +513,26 @@ type nodeModel struct {
 	SegmentRetired   bool            `json:"segment_retired"`
 	OrcaTerminal     json.RawMessage `json:"orca_terminal"`
 	// The pending compaction checkpoint; a row written before it was kept has none (#24652).
-	DiscussionLedger    string              `json:"discussion_ledger"`
-	CompactProfile      string              `json:"compact_profile"`
-	CompactInstructions string              `json:"compact_instructions"`
-	RecoveryPending     string              `json:"recovery_pending"`
-	RecoveryHookPending bool                `json:"recovery_hook_pending"`
-	ContentTaint        *proto.ContentTaint `json:"content_taint"`
+	DiscussionLedger    string                     `json:"discussion_ledger"`
+	CompactProfile      string                     `json:"compact_profile"`
+	CompactInstructions string                     `json:"compact_instructions"`
+	RecoveryPending     string                     `json:"recovery_pending"`
+	RecoveryHookPending bool                       `json:"recovery_hook_pending"`
+	ContentTaint        *proto.ContentTaint        `json:"content_taint"`
+	BoundaryConstraints *proto.BoundaryConstraints `json:"boundary_constraints"`
+	SessionProfile      string                     `json:"session_profile"`
+	SystemPrompt        string                     `json:"system_prompt"`
+	RouterPreassignedID string                     `json:"router_preassigned_id"`
+	Visitor             bool                       `json:"visitor"`
+	VisitorProcess      string                     `json:"visitor_process"`
+
+	PendingRewindAnchor  string          `json:"pending_rewind_anchor"`
+	PendingRewindCutUUID string          `json:"pending_rewind_cut_uuid"`
+	PendingRewindReset   bool            `json:"pending_rewind_reset"`
+	PendingRewindCut     json.RawMessage `json:"pending_rewind_cut"`
+	RewindCuts           json.RawMessage `json:"rewind_cuts"`
+	RewindHeld           json.RawMessage `json:"rewind_held"`
+	OpeningFreeze        json.RawMessage `json:"opening_freeze"`
 }
 
 // jsonOrNil is raw, or nil when it holds nothing (empty, or a JSON null).
@@ -491,6 +584,7 @@ func (d *DB) NodeSessions(ctx context.Context, machine string) (map[string]NodeS
 		s.AgyIdleUncompactable = jsonOrNil(m.AgyIdleUncompactable)
 		s.AgyIdleCompacted = jsonOrNil(m.AgyIdleCompacted)
 		s.IsSubagent = m.IsSubagent
+		s.Visitor, s.VisitorProcess = m.Visitor, m.VisitorProcess
 		s.ParentSessionID = m.ParentSessionID
 		s.ParentMachineID = m.ParentMachineID
 		s.SubagentOrigin = m.SubagentOrigin
@@ -509,8 +603,14 @@ func (d *DB) NodeSessions(ctx context.Context, machine string) (map[string]NodeS
 		s.DiscussionLedger = m.DiscussionLedger
 		s.RecoveryPending, s.RecoveryHookPending = m.RecoveryPending, m.RecoveryHookPending
 		s.ContentTaint = m.ContentTaint.Clone()
+		s.BoundaryConstraints = m.BoundaryConstraints.Clone()
+		s.SessionProfile, s.SystemPrompt, s.RouterPreassignedID = m.SessionProfile, m.SystemPrompt, m.RouterPreassignedID
+		s.PendingRewindAnchor, s.PendingRewindCutUUID, s.PendingRewindReset = m.PendingRewindAnchor, m.PendingRewindCutUUID, m.PendingRewindReset
+		s.PendingRewindCut, s.RewindCuts, s.RewindHeld = jsonOrNil(m.PendingRewindCut), jsonOrNil(m.RewindCuts), jsonOrNil(m.RewindHeld)
+		s.OpeningFreeze = jsonOrNil(m.OpeningFreeze)
 		s.StopCause, s.StopCauseAt = m.StopCause, m.StopCauseAt
 		s.RanAt = m.RanAt
+		s.ReclaimedHerdr = m.ReclaimedHerdr && s.Pane == ""
 		if m.StartedAtUnknown {
 			s.StartedAt = time.Time{}
 		}
@@ -543,4 +643,67 @@ func (d *DB) OlderPersonaStarts(ctx context.Context, machine string) ([]string, 
 		ids = append(ids, id)
 	}
 	return ids, rows.Err()
+}
+
+// personaStartedSessionRows joins launch aliases only after selecting bounded session candidates.
+const personaStartedSessionRows = `SELECT n.machine_id, origin.id, n.started_at,
+			COALESCE((model.value->>'started_at_unknown') = 'true', false)
+		FROM candidates n
+		LEFT JOIN settings model ON model.key = 'node_model.' || n.machine_id || '.' || n.session_id
+		CROSS JOIN LATERAL (VALUES (n.session_id), (model.value->>'launch_transcript')) origin(id)
+		WHERE (model.value->>'external_resume') IS DISTINCT FROM 'true'
+		AND (n.launcher <> '' OR n.cwd <> '' OR (model.value->>'started_at_unknown') IS DISTINCT FROM 'true')
+		AND origin.id <> ''`
+
+const personaStartedSessionsRecentSQL = `WITH candidates AS MATERIALIZED (
+		SELECT machine_id, session_id, started_at, launcher, cwd FROM node_sessions
+		WHERE machine_id = ANY($1) AND started_at >= $3
+		UNION
+		SELECT machine_id, session_id, started_at, launcher, cwd FROM node_sessions
+		WHERE machine_id = ANY($1) AND updated_at >= $3
+		UNION
+		SELECT machine_id, session_id, started_at, launcher, cwd FROM node_sessions
+		WHERE machine_id = ANY($1) AND session_id = ANY($2)
+	) ` + personaStartedSessionRows
+
+const personaStartedSessionsAllSQL = `WITH candidates AS MATERIALIZED (
+		SELECT machine_id, session_id, started_at, launcher, cwd FROM node_sessions
+		WHERE machine_id = ANY($1)
+	) ` + personaStartedSessionRows
+
+// PersonaStartedSessions returns Persona-started sessions and launch aliases on the batch's machines.
+// Recent starts and updates use machine-leading indexes; older rows are read only for session IDs in the batch.
+// A zero cutoff deliberately reads all sessions on those machines. An empty machine scope reads nothing.
+func (d *DB) PersonaStartedSessions(ctx context.Context, since time.Time, machines, sessions []string) (map[[2]string]time.Time, error) {
+	ctx = Background(ctx)
+	if len(machines) == 0 {
+		return map[[2]string]time.Time{}, nil
+	}
+	query, args := personaStartedSessionsRecentSQL, []any{machines, sessions, since}
+	if since.IsZero() {
+		query, args = personaStartedSessionsAllSQL, []any{machines}
+	}
+	rows, err := d.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[[2]string]time.Time{}
+	for rows.Next() {
+		var key [2]string
+		var startedAt time.Time
+		var unknown bool
+		if err := rows.Scan(&key[0], &key[1], &startedAt, &unknown); err != nil {
+			return nil, err
+		}
+		if unknown {
+			startedAt = time.Time{}
+		} else {
+			startedAt = startedAt.UTC()
+		}
+		if prev, ok := out[key]; !ok || (!startedAt.IsZero() && (prev.IsZero() || startedAt.Before(prev))) {
+			out[key] = startedAt
+		}
+	}
+	return out, rows.Err()
 }

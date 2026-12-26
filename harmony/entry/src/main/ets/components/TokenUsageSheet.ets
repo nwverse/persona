@@ -5,6 +5,7 @@ import { Motion } from '../design/Motion';
 import { PersonaSectionLabel, PersonaSheetHeader, PersonaStatusPill } from '../design/NormalizedPrimitives';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { Symbols } from '../design/Symbols';
+import { formatCount } from '../core/LocalePluralize';
 import { tr } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import {
@@ -308,6 +309,10 @@ export struct TokenUsageSheet {
     return tr('token_pace_on_pace');
   }
 
+  private cardSurface(): ResourceColor {
+    return this.embedded ? Colors.surface : Colors.sheetCard;
+  }
+
   private paceDirectionTone(pace: UsagePaceSummary): 'working' | 'unread' | 'neutral' {
     if (pace.direction === 'ahead') return 'working';
     if (pace.direction === 'lighter') return 'unread';
@@ -447,7 +452,7 @@ export struct TokenUsageSheet {
     }
     .width('100%')
     .padding(Tokens.spaceL)
-    .backgroundColor(Colors.sheetCard)
+    .backgroundColor(this.cardSurface())
     .borderRadius(PhoneStyle.cardRadius)
     .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
     .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -543,7 +548,7 @@ export struct TokenUsageSheet {
       }
       .width('100%')
       .padding(Tokens.spaceM)
-      .backgroundColor(Colors.sheetCard)
+      .backgroundColor(this.cardSurface())
       .borderRadius(PhoneStyle.cardRadius)
       .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
       .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -569,7 +574,7 @@ export struct TokenUsageSheet {
         .constraintSize({ minHeight: 32 })
         .responseRegion({ x: 0, y: -6, width: '100%', height: Tokens.controlBar })
         .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
-        .backgroundColor(this.projectRange === key ? Colors.sheetCard : Color.Transparent)
+        .backgroundColor(this.projectRange === key ? (this.env.dark ? Colors.pairSegmentActive : Colors.sheetCard) : Color.Transparent)
         .borderRadius(Tokens.radiusControl - 1)
         .shadow(this.projectRange === key ? PhoneStyle.cardElevation(this.env.dark) : { radius: 0, color: Color.Transparent })
         .accessibilitySelected(this.projectRange === key)
@@ -585,7 +590,7 @@ export struct TokenUsageSheet {
     }
     .width('100%')
     .padding(3)
-    .backgroundColor(Colors.control)
+    .backgroundColor(this.env.dark ? Colors.pairSegmentTrack : Colors.control)
     .borderRadius(Tokens.radiusControl)
   }
 
@@ -649,7 +654,7 @@ export struct TokenUsageSheet {
         }
         .width('100%')
         .padding(Tokens.spaceL)
-        .backgroundColor(Colors.sheetCard)
+        .backgroundColor(this.cardSurface())
         .borderRadius(PhoneStyle.cardRadius)
         .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -741,7 +746,7 @@ export struct TokenUsageSheet {
       .constraintSize({ minHeight: 32 })
       .responseRegion({ x: 0, y: -6, width: '100%', height: Tokens.controlBar })
       .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
-      .backgroundColor(this.splitAxis === 'project' ? Colors.sheetCard : Color.Transparent)
+      .backgroundColor(this.splitAxis === 'project' ? (this.env.dark ? Colors.pairSegmentActive : Colors.sheetCard) : Color.Transparent)
       .borderRadius(Tokens.radiusControl - 1)
       .shadow(this.splitAxis === 'project' ? PhoneStyle.cardElevation(this.env.dark) : { radius: 0, color: Color.Transparent })
       .accessibilitySelected(this.splitAxis === 'project')
@@ -765,7 +770,7 @@ export struct TokenUsageSheet {
       .constraintSize({ minHeight: 32 })
       .responseRegion({ x: 0, y: -6, width: '100%', height: Tokens.controlBar })
       .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
-      .backgroundColor(this.splitAxis === 'model' ? Colors.sheetCard : Color.Transparent)
+      .backgroundColor(this.splitAxis === 'model' ? (this.env.dark ? Colors.pairSegmentActive : Colors.sheetCard) : Color.Transparent)
       .borderRadius(Tokens.radiusControl - 1)
       .shadow(this.splitAxis === 'model' ? PhoneStyle.cardElevation(this.env.dark) : { radius: 0, color: Color.Transparent })
       .accessibilitySelected(this.splitAxis === 'model')
@@ -778,7 +783,7 @@ export struct TokenUsageSheet {
     }
     .width('100%')
     .padding(3)
-    .backgroundColor(Colors.control)
+    .backgroundColor(this.env.dark ? Colors.pairSegmentTrack : Colors.control)
     .borderRadius(Tokens.radiusControl)
   }
 
@@ -931,7 +936,7 @@ export struct TokenUsageSheet {
               Button({ type: ButtonType.Normal }) {
                 Row({ space: Tokens.spaceS }) {
                   Circle().width(8).height(8).fill(Colors.tertiary)
-                  Text(tr('token_usage_other_models').replace('{count}', String(this.modelsSplit()!.otherModels.length)))
+                  Text(formatCount(tr, 'token_usage_other_models_one', 'token_usage_other_models_other', this.modelsSplit()!.otherModels.length))
                     .fontSize(Tokens.typeSize('secondary', this.isCompact))
                     .minFontScale(Tokens.typeMinScale('secondary'))
                     .maxFontScale(Tokens.typeMaxScale('secondary'))
@@ -954,7 +959,7 @@ export struct TokenUsageSheet {
               .width('100%')
               .constraintSize({ minHeight: Tokens.controlBar })
               .backgroundColor(Color.Transparent)
-              .accessibilityText(tr('token_usage_other_models').replace('{count}', String(this.modelsSplit()!.otherModels.length)))
+              .accessibilityText(formatCount(tr, 'token_usage_other_models_one', 'token_usage_other_models_other', this.modelsSplit()!.otherModels.length))
               .onClick(() => {
                 Haptics.selection();
                 this.otherModelsExpanded = !this.otherModelsExpanded;
@@ -1167,7 +1172,7 @@ export struct TokenUsageSheet {
         }
         .width('100%')
         .padding(Tokens.spaceL)
-        .backgroundColor(Colors.sheetCard)
+        .backgroundColor(this.cardSurface())
         .borderRadius(PhoneStyle.cardRadius)
         .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -1209,7 +1214,7 @@ export struct TokenUsageSheet {
         }
         .width('100%')
         .padding(Tokens.spaceL)
-        .backgroundColor(Colors.sheetCard)
+        .backgroundColor(this.cardSurface())
         .borderRadius(PhoneStyle.cardRadius)
         .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -1366,7 +1371,7 @@ export struct TokenUsageSheet {
         }
         .width('100%')
         .padding(Tokens.spaceM)
-        .backgroundColor(Colors.sheetCard)
+        .backgroundColor(this.cardSurface())
         .borderRadius(PhoneStyle.cardRadius)
         .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -1451,7 +1456,7 @@ export struct TokenUsageSheet {
         }
         .width('100%')
         .padding(Tokens.spaceL)
-        .backgroundColor(Colors.sheetCard)
+        .backgroundColor(this.cardSurface())
         .borderRadius(PhoneStyle.cardRadius)
         .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -1527,7 +1532,7 @@ export struct TokenUsageSheet {
     }
     .width('100%')
     .padding(Tokens.spaceL)
-    .backgroundColor(Colors.sheetCard)
+    .backgroundColor(this.cardSurface())
     .borderRadius(PhoneStyle.cardRadius)
     .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
     .shadow(PhoneStyle.cardElevation(this.env.dark))

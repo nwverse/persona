@@ -6,8 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/acceptloop"
-	"github.com/nwverse/persona/server/internal/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 	"io"
@@ -462,6 +463,13 @@ func fakeClaudeHomeBash(t *testing.T, script string) {
 	settleFile(t, bashrc)
 }
 
+// replaceFakeClaude makes script the fake home's claude (claude.exe on Windows, #32726), dated back as one nobody is
+// installing: a kept launcher probe is reused only then, and each check starts a login shell otherwise (#42516).
+func replaceFakeClaude(t *testing.T, script string) {
+	t.Helper()
+	settleFile(t, fakeexe.WriteMode(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+script, 0o700))
+}
+
 func fakeClaudeHomeFiles(t *testing.T, script string) {
 	t.Helper()
 	// Short: tests put the node's data directory at $HOME/.persona, and the runner's socket mirror lives under
@@ -471,49 +479,41 @@ func fakeClaudeHomeFiles(t *testing.T, script string) {
 	if err := os.MkdirAll(bin, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	fakeexe.WriteMode(t, filepath.Join(bin, "claude"), "#!/bin/sh\n"+script, 0o700) // claude.exe on Windows (#32726)
-	_ = os.WriteFile(filepath.Join(home, ".zshrc"), nil, 0o600)
+	t.Setenv("HOME", home)
+	replaceFakeClaude(t, script)
 	// The launcher's zsh is a login shell on macOS (shellFlagFor), and /etc/zprofile's path_helper puts /etc/paths and
 	// /etc/paths.d ahead of the PATH below: Homebrew's /opt/homebrew/bin among them, so a claude installed there would
 	// answer instead of the fake. The shell keeps the PATH it started with, as on Linux, where it is no login shell:
-	// ~/.zshenv, read before /etc/zprofile, keeps it, and ~/.zprofile, read after, puts it back. Both are dated back
+	// ~/.zshenv, read before /etc/zprofile, keeps it, and ~/.zprofile, read after, puts it back. All are dated back
 	// (settleFile), as a profile nobody is editing.
 	for name, text := range map[string]string{
+		".zshrc":    "",
 		".zshenv":   "persona_test_path=$PATH\n",
 		".zprofile": "[[ -n $persona_test_path ]] && PATH=$persona_test_path\n",
 	} {
-		path := filepath.Join(home, name)
-		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		settleFile(t, path)
+		writeFile(t, filepath.Join(home, name), text)
+		settleFile(t, filepath.Join(home, name))
 	}
 	// The fake claude is meant to work, so mark its first-run setup finished: the launcher check's onboarding gate
 	// (claudeonboarding.go) otherwise stops before it ever runs.
-	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(`{"hasCompletedOnboarding":true}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("HOME", home)
+	writeFile(t, filepath.Join(home, ".claude.json"), `{"hasCompletedOnboarding":true}`)
 	t.Setenv("ZDOTDIR", home)
 	path := bin + string(os.PathListSeparator) + "/usr/bin" + string(os.PathListSeparator) + "/bin"
 	if runtime.GOOS == "windows" {
 		path = bin // PowerShell starts claude.exe from here; Windows has no /usr/bin
 	}
 	t.Setenv("PATH", path)
-	// The launcher assertions are about what the launcher declares, not what the developer's own shell exports (a
-	// gateway of its own included: tool search follows it, #10365, and resumeModelOf follows claudeModelVars).
-	for _, k := range append([]string{"CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CLAUDE_CODE_MAX_CONTEXT_TOKENS", "ENABLE_TOOL_SEARCH", "ANTHROPIC_BASE_URL"}, claudeModelVars...) {
+	// Clear shell-inherited gateway/model vars so assertions measure only the launcher's declaration (#10365).
+	for _, k := range append([]string{"CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CLAUDE_CODE_MAX_CONTEXT_TOKENS", "ENABLE_TOOL_SEARCH", "ANTHROPIC_BASE_URL"}, nodeassistant.ClaudeModelVars()...) {
 		t.Setenv(k, "")
 		os.Unsetenv(k)
 	}
 	// Nor the machine's managed Claude Code policy (claudeEndpoint and resumeModelOf read it first).
-	managed := claudeManagedSettingsFiles
-	managedPaths, managedDirs := claudeManagedSettings, claudeManagedSettingsDirs
+	managed, managedPaths, managedDirs := claudeManagedSettingsFiles, claudeManagedSettings, claudeManagedSettingsDirs
 	claudeManagedSettingsFiles = func() []string { return nil }
 	claudeManagedSettings, claudeManagedSettingsDirs = nil, nil
 	t.Cleanup(func() {
-		claudeManagedSettingsFiles = managed
-		claudeManagedSettings, claudeManagedSettingsDirs = managedPaths, managedDirs
+		claudeManagedSettingsFiles, claudeManagedSettings, claudeManagedSettingsDirs = managed, managedPaths, managedDirs
 	})
 }
 
@@ -521,7 +521,7 @@ func fakeClaudeHomeFiles(t *testing.T, script string) {
 // Invoked from TestMain before the test harness unsets CLAUDE_CONFIG_DIR.
 func runFakeClaudeUsageCLI() {
 	if os.Getenv("PERSONA_TEST_REQUIRE_WRAPPER") == "1" && os.Getenv("PERSONA_TEST_CLAUDE_WRAPPER") != "1" {
-		os.Exit(1)
+		exitNodeTest(1)
 	}
 	cfgEnv, set := os.LookupEnv("CLAUDE_CONFIG_DIR")
 	dir := cfgEnv
@@ -599,7 +599,7 @@ func runFakeClaudeUsageCLI() {
 		case "initialize":
 			body, _ := os.ReadFile(filepath.Join(dir, "fixture-control"))
 			if strings.TrimSpace(string(body)) == "init-crash" {
-				os.Exit(1)
+				exitNodeTest(1)
 			}
 			_ = out.Encode(map[string]any{
 				"type": "control_response",
@@ -612,7 +612,7 @@ func runFakeClaudeUsageCLI() {
 		case "get_usage":
 			body, err := os.ReadFile(filepath.Join(dir, "fixture-control"))
 			if err != nil {
-				os.Exit(1)
+				exitNodeTest(1)
 			}
 			switch strings.TrimSpace(string(body)) {
 			case "block":

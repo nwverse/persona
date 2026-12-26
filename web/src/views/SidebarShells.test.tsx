@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act } from "react";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../i18n";
@@ -105,6 +106,7 @@ const flush = async () => {
 
 beforeEach(() => {
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   sessionStorage.clear();
   localStorage.setItem("persona.agentGrouping", "machine");
   // Settings › Show terminals in sidebar: plain shells with no Agent are listed only with it on
@@ -202,6 +204,14 @@ describe("Sidebar unified active shell tabs", () => {
     await flush();
     expect(host.querySelector('a[data-shell-row="term:mac/pane:w1:p2"]')).toBeTruthy();
     expect(host.querySelector('a[data-shell-row="term:mac/pane:w2:p1"]')).toBeTruthy();
+  });
+
+  it("lists only the Agents, no plain shells, with Agents set to running now (#16898)", async () => {
+    setSidebarTerminals(true);
+    localStorage.setItem("persona.look.agents", "active");
+    await mountSidebar();
+    expect(host.querySelector('a[href*="/t/mac/w1/w1%3At1"]')).toBeTruthy();
+    expect(host.querySelector("a[data-shell-row]")).toBeNull();
   });
 
   it("keeps the selected quick filter in place when the last working Agent finishes", async () => {

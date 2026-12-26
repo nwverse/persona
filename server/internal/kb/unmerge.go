@@ -87,7 +87,27 @@ func (e *Engine) ApplyUser(kind, id string, u UserUpdate) (string, error) {
 	if u.OpID != "" {
 		return e.replayUserUpdate(kind, id, u)
 	}
+	if err := e.pinExistingProject(kind, id, &u); err != nil {
+		return "", err
+	}
 	return e.applyUserLocked(kind, id, u)
+}
+
+// Check a new update under applyMu. A replay already has a durable target
+// and must not resolve the name again after a rename or merge.
+func (e *Engine) pinExistingProject(kind, id string, u *UserUpdate) error {
+	if kind != KindProject || u.Create == nil || *u.Create {
+		return nil
+	}
+	project, err := e.findReplayProject(id)
+	if err != nil {
+		return err
+	}
+	if project == nil || !project.Live() {
+		return ErrNotFound
+	}
+	u.projectTarget = &replayProjectTarget{Slug: project.Slug, MustExist: true}
+	return nil
 }
 
 func (e *Engine) applyUserLocked(kind, id string, u UserUpdate) (string, error) {
@@ -326,9 +346,10 @@ func (m *ProjectMerge) joined() []*[]string {
 	return []*[]string{&m.People, &m.Chats, &m.Items, &m.Dirs, &m.Keywords, &m.Moments, &m.Moved}
 }
 
-// unmergeLogs takes drop's lines out of keep's timeline, where mergeLogs put them. A line both had before the merge
-// (same minute, source and text) goes too; drop's timeline keeps it. A line one of others (projects still merged into
-// keep) has too stays.
+// unmergeLogs takes drop's lines out of keep's active log.md, where mergeLogs put them. Historical archive shards
+// under keep/logs/*.md stay untouched so shard entries are neither duplicated into log.md nor lost on unmerge.
+// A line both had in active log.md before the merge (same minute, source and text) goes too; drop's timeline keeps it.
+// A line one of others (projects still merged into keep) has too stays.
 func (e *Engine) unmergeLogs(keepSlug, dropSlug string, others []string) error {
 	theirs := map[string]bool{}
 	for _, l := range e.Store.projectLog(dropSlug, math.MaxInt) {
@@ -342,7 +363,7 @@ func (e *Engine) unmergeLogs(keepSlug, dropSlug string, others []string) error {
 	if len(theirs) == 0 {
 		return nil
 	}
-	lines := e.Store.projectLog(keepSlug, math.MaxInt)
+	lines := e.Store.projectActiveLog(keepSlug)
 	kept := slices.DeleteFunc(slices.Clone(lines), func(l string) bool { return theirs[l] })
 	if len(kept) == len(lines) {
 		return nil

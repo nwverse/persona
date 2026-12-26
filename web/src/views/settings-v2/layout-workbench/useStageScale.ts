@@ -3,8 +3,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { UIPlacementFormFactor } from "../../../lib/ui-placements-projection";
 import { DESKTOP_BASE_H, DESKTOP_BASE_W, PHONE_BASE_H, PHONE_BASE_W } from "./preview/previewShared";
 
-const EMBEDDED_DESKTOP_MAX_SCALE = 0.64;
-const EMBEDDED_PHONE_MAX_SCALE = 0.56;
+const EMBEDDED_DESKTOP_MAX_SCALE = 0.74;
+const EMBEDDED_PHONE_MAX_SCALE = 0.62;
 const FULLSCREEN_MAX_SCALE = 0.88;
 const PAN_EDGE_BREATHING = 64;
 const PAN_MIN_NUDGE = 80;
@@ -167,9 +167,16 @@ export function useStageScale({
   useEffect(() => {
     const el = stageViewportRef.current;
     if (!el) return;
+    let width = -1;
+    let windowHeight = -1;
     const measure = () => {
       const w = el.clientWidth;
       const h = el.clientHeight;
+      // Only the window, the side panel, the device or fullscreen refit the canvas. The panel and the page beside it
+      // change its width; a height change on its own is a neighbouring row, and the zoom must not follow it (#42754).
+      if (w === width && window.innerHeight === windowHeight) return;
+      width = w;
+      windowHeight = window.innerHeight;
       if (w > 0 || h > 0) {
         setStageBox((prev) => {
           const nextW = w > 0 ? w : prev.width;

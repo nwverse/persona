@@ -13,35 +13,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 )
-
-func TestDoctorCommandErrorsSpeakTerminalLanguage(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		env    map[string]string
-		expect string
-	}{
-		{name: "English", env: map[string]string{"PERSONA_LANG": "en"}, expect: "node doctor does not accept positional arguments"},
-		{name: "Chinese", env: map[string]string{"PERSONA_LANG": "zh-Hans"}, expect: "node doctor 不接受位置参数"},
-		{name: "Japanese", env: map[string]string{"PERSONA_LANG": "ja"}, expect: "node doctorは位置引数を受け付けません"},
-		{name: "unknown falls back to English", env: map[string]string{"PERSONA_LANG": "fr"}, expect: "node doctor does not accept positional arguments"},
-		{name: "POSIX locale", env: map[string]string{"LANG": "en_US.UTF-8"}, expect: "node doctor does not accept positional arguments"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			for _, key := range i18n.TerminalEnv {
-				t.Setenv(key, "")
-			}
-			for key, value := range tc.env {
-				t.Setenv(key, value)
-			}
-			var out strings.Builder
-			_, err := DoctorCommand(context.Background(), []string{"extra"}, &out)
-			if err == nil || err.Error() != tc.expect {
-				t.Fatalf("error = %v, want %q", err, tc.expect)
-			}
-		})
-	}
-}
 
 func TestDoctorRPCLocaleIsOptIn(t *testing.T) {
 	e := newDoctorEnv(t)
@@ -117,170 +90,8 @@ func TestDoctorLegacyOutputGolden(t *testing.T) {
 	}
 	var textOut strings.Builder
 	PrintDoctor(&textOut, rep)
-	const wantJSON = `{
-  "ok": false,
-  "dir": "/persona-test/node",
-  "checks": [
-    {
-      "name": "node.sock",
-      "status": "fail",
-      "state": "",
-      "detail": "不存在",
-      "hint": "这台电脑上的 Persona 没在监听：hook 和 MCP 会静默退回终端。确认 Persona 服务器已连上这台电脑；重启这台电脑上的 Persona 会重建",
-      "items": []
-    },
-    {
-      "name": "runtime.sock",
-      "status": "warn",
-      "state": "",
-      "detail": "不存在",
-      "hint": "这台电脑上的 Persona 没在监听：DSH、pi 这类 runtime 连不上；没用到可忽略",
-      "items": []
-    },
-    {
-      "name": "claude-settings.json",
-      "status": "fail",
-      "state": "missing",
-      "detail": "不存在",
-      "hint": "Persona 启动的会话收不到手机上的提问和审批；重启这台电脑上的 Persona 或运行 personad node doctor --fix",
-      "items": [
-        "missing claude-settings.json"
-      ]
-    },
-    {
-      "name": "claude-hooks",
-      "status": "fail",
-      "state": "missing",
-      "detail": "不存在",
-      "hint": "Persona 启动的会话收不到手机上的提问和审批；重启这台电脑上的 Persona 或运行 personad node doctor --fix",
-      "items": [
-        "missing claude-hooks/.claude-plugin/plugin.json",
-        "missing claude-hooks/hooks/hooks.json",
-        "missing claude-live-replies/.claude-plugin/plugin.json",
-        "missing claude-live-replies/hooks/hooks.json"
-      ]
-    },
-    {
-      "name": "assistant-settings.json",
-      "status": "fail",
-      "state": "missing",
-      "detail": "不存在",
-      "hint": "Persona 启动的会话收不到手机上的提问和审批；重启这台电脑上的 Persona 或运行 personad node doctor --fix",
-      "items": [
-        "missing assistant-settings.json"
-      ]
-    },
-    {
-      "name": "assistant-hooks",
-      "status": "fail",
-      "state": "missing",
-      "detail": "不存在",
-      "hint": "Persona 启动的会话收不到手机上的提问和审批；重启这台电脑上的 Persona 或运行 personad node doctor --fix",
-      "items": [
-        "missing assistant-hooks/.claude-plugin/plugin.json",
-        "missing assistant-hooks/hooks/hooks.json"
-      ]
-    },
-    {
-      "name": "mcp.json",
-      "status": "fail",
-      "state": "missing",
-      "detail": "不存在",
-      "hint": "Persona 启动的会话收不到手机上的提问和审批；重启这台电脑上的 Persona 或运行 personad node doctor --fix",
-      "items": [
-        "missing mcp.json"
-      ]
-    },
-    {
-      "name": "agent-plugin",
-      "status": "warn",
-      "state": "missing",
-      "detail": "不存在",
-      "hint": "Persona 启动的 Agent 没有 persona-office 技能；重启这台电脑上的 Persona 或运行 personad node doctor --fix",
-      "items": [
-        "missing"
-      ]
-    },
-    {
-      "name": "command-paths",
-      "status": "warn",
-      "state": "",
-      "detail": "没有可检查的生成文件",
-      "hint": "先让这台电脑上的 Persona 启动一次，或运行 personad node doctor --fix",
-      "items": []
-    },
-    {
-      "name": "claude-version",
-      "status": "warn",
-      "state": "",
-      "detail": "2.0.9（低于 2.1.0，不支持 --plugin-dir）",
-      "hint": "hooks 退回 --settings，persona-office 技能不可用；升级 Claude Code",
-      "items": []
-    },
-    {
-      "name": "herdr",
-      "status": "warn",
-      "state": "",
-      "detail": "找不到 herdr 的 socket 位置",
-      "hint": "设了 HERDR_SOCKET_PATH 的话确认它指向 herdr；这台电脑的引擎不是 herdr 时可忽略",
-      "items": []
-    },
-    {
-      "name": "global-permission-hooks",
-      "status": "ok",
-      "state": "",
-      "detail": "没有全局 settings.json",
-      "hint": "",
-      "items": []
-    },
-    {
-      "name": "agent-sandbox",
-      "status": "ok",
-      "state": "",
-      "detail": "未开启（默认关闭）；工具不可用：bwrap unavailable",
-      "hint": "",
-      "items": []
-    },
-    {
-      "name": "launchd-process-type",
-      "status": "ok",
-      "state": "",
-      "detail": "没有 Persona 后台服务的 LaunchAgent（这台电脑上的 Persona 经 ssh 启动，或者没装）",
-      "hint": "",
-      "items": []
-    },
-    {
-      "name": "path-access",
-      "status": "warn",
-      "state": "",
-      "detail": "读 /persona-test/work 超过 3s 没有返回：在这里启动的 Claude 会停在 Loading commands and agents，等不到 SessionStart",
-      "hint": "检查这个路径的权限，或者它所在的挂载（网络盘、FUSE）是否还有响应；或者把目录挪到别处",
-      "items": [
-        "卡住（3s 没有返回）：/persona-test/work（工作目录）"
-      ]
-    }
-  ],
-  "fixed": []
-}
-`
-	const wantText = `node 自检（/persona-test/node）
-有问题｜node.sock：不存在；这台电脑上的 Persona 没在监听：hook 和 MCP 会静默退回终端。确认 Persona 服务器已连上这台电脑；重启这台电脑上的 Persona 会重建
-注意｜runtime.sock：不存在；这台电脑上的 Persona 没在监听：DSH、pi 这类 runtime 连不上；没用到可忽略
-有问题｜claude-settings.json：不存在；Persona 启动的会话收不到手机上的提问和审批；重启这台电脑上的 Persona 或运行 personad node doctor --fix
-有问题｜claude-hooks：不存在；Persona 启动的会话收不到手机上的提问和审批；重启这台电脑上的 Persona 或运行 personad node doctor --fix
-有问题｜assistant-settings.json：不存在；Persona 启动的会话收不到手机上的提问和审批；重启这台电脑上的 Persona 或运行 personad node doctor --fix
-有问题｜assistant-hooks：不存在；Persona 启动的会话收不到手机上的提问和审批；重启这台电脑上的 Persona 或运行 personad node doctor --fix
-有问题｜mcp.json：不存在；Persona 启动的会话收不到手机上的提问和审批；重启这台电脑上的 Persona 或运行 personad node doctor --fix
-注意｜agent-plugin：不存在；Persona 启动的 Agent 没有 persona-office 技能；重启这台电脑上的 Persona 或运行 personad node doctor --fix
-注意｜command-paths：没有可检查的生成文件；先让这台电脑上的 Persona 启动一次，或运行 personad node doctor --fix
-注意｜claude-version：2.0.9（低于 2.1.0，不支持 --plugin-dir）；hooks 退回 --settings，persona-office 技能不可用；升级 Claude Code
-注意｜herdr：找不到 herdr 的 socket 位置；设了 HERDR_SOCKET_PATH 的话确认它指向 herdr；这台电脑的引擎不是 herdr 时可忽略
-正常｜global-permission-hooks：没有全局 settings.json
-正常｜agent-sandbox：未开启（默认关闭）；工具不可用：bwrap unavailable
-正常｜launchd-process-type：没有 Persona 后台服务的 LaunchAgent（这台电脑上的 Persona 经 ssh 启动，或者没装）
-注意｜path-access：读 /persona-test/work 超过 3s 没有返回：在这里启动的 Claude 会停在 Loading commands and agents，等不到 SessionStart；检查这个路径的权限，或者它所在的挂载（网络盘、FUSE）是否还有响应；或者把目录挪到别处
-共 15 项：3 正常，6 注意，6 有问题
-`
+	wantJSON := readDoctorGolden(t, "doctor_legacy_output.json")
+	wantText := readDoctorGolden(t, "doctor_legacy_output.txt")
 	if jsonOut.String() != wantJSON || textOut.String() != wantText {
 		t.Fatalf("JSON:\n%s\nTEXT:\n%s", jsonOut.String(), textOut.String())
 	}
@@ -288,9 +99,11 @@ func TestDoctorLegacyOutputGolden(t *testing.T) {
 		t.Run("JSON "+locale, func(t *testing.T) {
 			setDoctorTestTerminal(t, locale)
 			var out strings.Builder
-			failed, err := doctorCommand(context.Background(), []string{"--json"}, &out, func() (DoctorOptions, error) {
-				return legacyGoldenDoctorOptions(t), nil
-			})
+			failed, err := doctor.RunCommand(context.Background(), []string{"--json"}, &out, func() (DoctorOptions, error) {
+				opts := legacyGoldenDoctorOptions(t)
+				ensureDoctorPorts(&opts)
+				return opts, nil
+			}, preflightChild)
 			if !failed || err != nil {
 				t.Fatalf("failed %v, error %v", failed, err)
 			}
@@ -299,6 +112,15 @@ func TestDoctorLegacyOutputGolden(t *testing.T) {
 			}
 		})
 	}
+}
+
+func readDoctorGolden(t *testing.T, name string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("testdata", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
 }
 
 func setDoctorTestTerminal(t *testing.T, locale string) {
@@ -335,9 +157,11 @@ func TestDoctorCommandSpeaksEveryTerminalLanguage(t *testing.T) {
 		t.Run(tc.locale, func(t *testing.T) {
 			setDoctorTestTerminal(t, tc.locale)
 			var out strings.Builder
-			failed, err := doctorCommand(context.Background(), nil, &out, func() (DoctorOptions, error) {
-				return legacyGoldenDoctorOptions(t), nil
-			})
+			failed, err := doctor.RunCommand(context.Background(), nil, &out, func() (DoctorOptions, error) {
+				opts := legacyGoldenDoctorOptions(t)
+				ensureDoctorPorts(&opts)
+				return opts, nil
+			}, preflightChild)
 			if !failed || err != nil {
 				t.Fatalf("failed %v, error %v", failed, err)
 			}
@@ -370,7 +194,7 @@ func TestAgentSandboxReasonsSpeakDoctorLanguage(t *testing.T) {
 			probeReason := sandbox.NewStatusReason("extension-status.sandbox_no_bwrap", nil)
 			agentSandboxFakes(t, sandbox.Support{OS: "linux", Why: probeReason.Error(), Reason: probeReason})
 			n := agentNode(t, false)
-			if got := checkAgentSandboxIn(n.dir, tc.lang); !strings.Contains(got.Detail, probeReason.Text(tc.lang)) {
+			if got := doctor.CheckAgentSandbox(n.dir, tc.lang, agentSandboxOn, agentSandboxProbe, sandboxStatusPort); !strings.Contains(got.Detail, probeReason.Text(tc.lang)) {
 				t.Errorf("live probe reason is not localized: %+v; want %q", got, probeReason.Text(tc.lang))
 			}
 
@@ -380,7 +204,7 @@ func TestAgentSandboxReasonsSpeakDoctorLanguage(t *testing.T) {
 			if record.Reason == nil || record.Reason.Key != "node-doctor.sandbox_pane_start" {
 				t.Fatalf("new pane record has no structured reason: %+v", record)
 			}
-			got := checkAgentSandboxIn(n.dir, tc.lang)
+			got := doctor.CheckAgentSandbox(n.dir, tc.lang, agentSandboxOn, agentSandboxProbe, sandboxStatusPort)
 			if want := record.Reason.Text(tc.lang); !strings.Contains(got.Detail, want) {
 				t.Errorf("persisted reason is not localized: %+v; want %q", got, want)
 			}
@@ -396,7 +220,7 @@ func TestAgentSandboxLegacyReasonStaysVerbatim(t *testing.T) {
 	why := i18n.T(i18n.Default, "extension-status.sandbox_no_bwrap")
 	recordAgentSandbox(n.dir, paneStartWhere, sandbox.AgentStatus{State: sandbox.AgentSkipped, Why: why})
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja, i18n.Resolve("fr")} {
-		if got := checkAgentSandboxIn(n.dir, lang); !strings.Contains(got.Detail, why) {
+		if got := doctor.CheckAgentSandbox(n.dir, lang, agentSandboxOn, agentSandboxProbe, sandboxStatusPort); !strings.Contains(got.Detail, why) {
 			t.Errorf("%s changed legacy why %q: %+v", lang, why, got)
 		}
 	}
@@ -485,7 +309,7 @@ func TestAgentSandboxInnerReasonsSpeakDoctorLanguage(t *testing.T) {
 						t.Errorf("legacy codexInner = %q, persisted why = %q", got, record.Why)
 					}
 				}
-				got := checkAgentSandboxIn(dir, language.lang)
+				got := doctor.CheckAgentSandbox(dir, language.lang, agentSandboxOn, agentSandboxProbe, sandboxStatusPort)
 				if want := record.Reason.Text(language.lang); !strings.Contains(got.Detail, want) {
 					t.Errorf("doctor does not contain %q: %+v", want, got)
 				}

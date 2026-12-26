@@ -29,7 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/hub/upgradetest"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram/upgradetest"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -470,18 +470,6 @@ func TestCallHTTPInlineUsesAppendedParams(t *testing.T) {
 	requireThat(t, err == nil && res.Status == http.StatusCreated, "inline fallback: response %+v, error %v", res, err)
 }
 
-// The appended base64 body must remain the final optional request field.
-func TestHTTPRequestBodyIsLast(t *testing.T) {
-	typ := reflect.TypeFor[assistantwire.HTTPRequest]()
-	last := typ.Field(typ.NumField() - 1)
-	if last.Name != "Body" || last.Tag.Get("json") != "body,omitempty" || last.Type != reflect.TypeFor[[]byte]() {
-		t.Fatalf("HTTPRequest's last field is %s %s `%s`", last.Name, last.Type, last.Tag)
-	}
-	if b, _ := json.Marshal(assistantwire.HTTPRequest{}); !bytes.HasPrefix(b, []byte(`{"method":"","path":""`)) {
-		t.Fatalf("an empty HTTPRequest is %s", b)
-	}
-}
-
 // Budget both peak allocations and retained heap for a large inline upload.
 func TestRelayCopiesALargeBodyOnce(t *testing.T) {
 	if raceEnabled {
@@ -852,7 +840,7 @@ func TestChildModeProbationExitHaltsRespawnAndRollsBackImmediately(t *testing.T)
 	h := newTestHub(t)
 	h.cfg, h.bus.idents = &Config{Listen: "127.0.0.1:0"}, &memIdents{}
 	upgradetest.RunChildProbationFailFastScenario(t,
-		func(slot *hubedge.Slot, dir string) { h.slot, h.upd = slot, newUpdater(h); h.upd.dir = dir },
+		func(slot *hubedge.Slot, dir string) { h.slot = slot; h.upd = newUpdater(h); h.upd.dir = dir }, // slot first: without one newUpdater keeps the real exec
 		func(fn func(context.Context) (*exec.Cmd, error)) func() {
 			prev := assistantCommand
 			assistantCommand = fn

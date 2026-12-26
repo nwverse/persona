@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
 )
@@ -38,8 +40,7 @@ func compatibilityHub(t *testing.T) (*Hub, string, func() []string) {
 
 func postCompatibility(t *testing.T, updater *updater, body string, want int) updateView {
 	t.Helper()
-	api := http.NewServeMux()
-	updater.routes(api)
+	api := updateTestMux(updater)
 	response := httptest.NewRecorder()
 	api.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/v1/hub/update", strings.NewReader(body)))
 	var view updateView
@@ -157,7 +158,7 @@ func TestClientCompatibilityConfirmationScope(t *testing.T) {
 	updater.release = &other
 	updater.setPreflightLocked(&other, updater.candidatePreflight(t.Context(), &other, ""))
 	stale()
-	updater.setPreflightLocked(&other, newPreflightResult(append(updater.upgradeStatus.Checks, topologyFinding("upgrade_database"))))
+	updater.setPreflightLocked(&other, updateprogram.NewPreflightResult(append(updater.upgradeStatus.Checks, updateprogram.TopologyFinding("upgrade_database"))))
 	view := postCompatibility(t, updater, fmt.Sprintf(`{"confirm_client_compat":%q}`, token), http.StatusConflict)
 	if view.CanUpdate || view.Upgrade.Risk != proto.HubUpgradeRiskHardBlock || view.ConfirmClientCompat != "" {
 		t.Fatal("hard block was confirmable")
@@ -178,6 +179,32 @@ func TestClientCompatibilityRechecksAtSwitch(t *testing.T) {
 	if view.ConfirmClientCompat == "" || view.ConfirmClientCompat == token || view.Upgrade.NewlyIncompatibleCount != 2 || len(execs()) != 0 || len(updater.settings.History) != 0 {
 		t.Fatalf("new devices were not held: %+v", view.Upgrade)
 	}
+}
+
+// The approval is for one warning, not for its content: after the warning went away, the same one needs a new decision.
+func TestClientCompatibilityAsksAgainWhenAWarningReturns(t *testing.T) {
+	server, _, execs := compatibilityHub(t)
+	updater := server.upd
+	_, err := updater.check(t.Context())
+	requireNoError(t, err)
+	token := postCompatibility(t, updater, `{}`, http.StatusConflict).ConfirmClientCompat
+	warned, switches := server.apps.byCred, make(chan bool, 3)
+	updater.handover = func(context.Context, string, int64) error {
+		switches <- true
+		server.apps.mu.Lock()
+		defer server.apps.mu.Unlock()
+		if server.apps.byCred != nil {
+			server.apps.byCred = nil // compatible at the second check
+		} else {
+			server.apps.byCred = warned // and the same devices again at the third
+		}
+		return hubedge.ErrBusy
+	}
+	postCompatibility(t, updater, fmt.Sprintf(`{"now":true,"confirm_client_compat":%q}`, token), http.StatusOK)
+	waitForUpdate(t, updater, "a new decision", func() bool { return updater.view().State == "available" || len(switches) > 2 })
+	view := updater.view()
+	requireThat(t, len(switches) == 2 && view.ConfirmClientCompat != "" && view.ConfirmClientCompat != token && len(execs()) == 0,
+		"the old approval covered the returned warning: %d switches, %+v", len(switches), view)
 }
 
 func TestClientCompatibilityCannotConvertAutomaticAttempt(t *testing.T) {
@@ -300,7 +327,7 @@ func TestConfirmedClientUpgradeWatchdogRollback(t *testing.T) {
 	}
 	restored := newUpdater(server)
 	restored.dir, restored.target, restored.services = updater.dir, updater.target, updater.services
-	restored.notify = func(string, string) {}
+	restored.notify, restored.exec = func(string, string) {}, updater.exec // recorded: a rollback must not really exec
 	server.upd = restored
 	if bootUpdater(t, restored) {
 		t.Fatal("restored program has a pending confirmation")
@@ -315,5 +342,29 @@ func TestConfirmedClientUpgradeWatchdogRollback(t *testing.T) {
 		if token := postCompatibility(t, restored, body, http.StatusConflict).ConfirmClientCompat; token == "" || token == challenge {
 			t.Fatal("the restored build reused the old confirmation")
 		}
+	}
+}
+
+// The preflight tells new impact from old by the running Hub's own rules, and asks for the build unit the app named.
+func TestOnlinePreflightComparesWithTheRunningRules(t *testing.T) {
+	server, _, _ := compatibilityHub(t)
+	running := hubPolicy{}.WithClientFloors(proto.MinAppBuild, proto.MinClientProtocol).WithBuildFloors(map[string]int64{"ios/beta": 100})
+	server.upd.clientPolicy = &running
+	beta := server.apps.byCred["tablet"] // build 10: only the beta unit is already refused
+	beta.Channel = "beta"
+	server.apps.byCred["beta"] = beta
+	addTestClient(server, &client{device: "live", role: roleFull, meta: clientMeta{Platform: "ios-app", Channel: "beta", ClientProtocol: proto.MinClientProtocol, MinHubProtocol: proto.Protocol}})
+	if _, err := server.upd.check(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if status := server.upd.view().Upgrade; status == nil || status.NewlyIncompatibleCount != 1 || status.PreviouslyIncompatibleCount != 2 {
+		t.Fatalf("impact against the running rules: %+v", status)
+	}
+}
+
+func TestUpgradeRequesterCarriesTheChannel(t *testing.T) {
+	ctx := context.WithValue(t.Context(), requestClientKey{}, requestClient{Platform: "android", Channel: "Beta", Version: "1.0", Build: 7})
+	if by := upgradeRequestedBy(ctx); by != updateprogram.NewRequester("", assistantwire.ClientApp{Platform: "android", Channel: "beta", Version: "1.0", Build: "7"}) {
+		t.Fatalf("requester = %+v", by)
 	}
 }

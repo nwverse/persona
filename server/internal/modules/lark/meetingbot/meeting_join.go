@@ -91,6 +91,29 @@ const (
 	maxPasswordLen = 64
 )
 
+// pickReasons is what each code of bots/join means at the owner's pick: no invite came first, so 121005 is a wrong or
+// expired number, never the invite race.
+var pickReasons = map[int]larkmeetingwire.LarkMeetingJoinReason{
+	121003:   larkmeetingwire.LarkMeetingJoinReasonNoPermission,
+	99991672: larkmeetingwire.LarkMeetingJoinReasonNoPermission,
+	99991676: larkmeetingwire.LarkMeetingJoinReasonNoPermission,
+	121004:   larkmeetingwire.LarkMeetingJoinReasonMeetingUnavailable,
+	121005:   larkmeetingwire.LarkMeetingJoinReasonMeetingNotFound,
+	121006:   larkmeetingwire.LarkMeetingJoinReasonMeetingFull,
+	121007:   larkmeetingwire.LarkMeetingJoinReasonBotBusy,
+	121008:   larkmeetingwire.LarkMeetingJoinReasonMeetingLocked,
+	121009:   larkmeetingwire.LarkMeetingJoinReasonPasswordRequired,
+	121010:   larkmeetingwire.LarkMeetingJoinReasonPasswordWrong,
+	121011:   larkmeetingwire.LarkMeetingJoinReasonPasswordAttempts,
+	121012:   larkmeetingwire.LarkMeetingJoinReasonRateLimited,
+	99991400: larkmeetingwire.LarkMeetingJoinReasonRateLimited,
+	121013:   larkmeetingwire.LarkMeetingJoinReasonNotAllowed,
+	121014:   larkmeetingwire.LarkMeetingJoinReasonNotStarted,
+	121015:   larkmeetingwire.LarkMeetingJoinReasonSecurityBlocked,
+	121016:   larkmeetingwire.LarkMeetingJoinReasonAgentsNotAllowed,
+	121027:   larkmeetingwire.LarkMeetingJoinReasonAiSummaryOff,
+}
+
 // numberJoinClient is a meeting client that joins once by number with a password (feishubot BotJoinByNumber).
 type numberJoinClient interface {
 	BotJoinByNumber(ctx context.Context, meetingNo, password string) (string, error)
@@ -197,6 +220,7 @@ type joinBook struct {
 	events    map[larkmeetingwire.LarkCalendarEventID]larkmeetingwire.CalendarMeeting // the calendar as last read
 	calendar  string                                                                  // the owner's primary calendar id
 	ownerName string
+	calState  string    // last logged calendar access transition
 	noticeOff time.Time // in-meeting line refused until then
 }
 
@@ -235,7 +259,7 @@ func (b *joinBook) forOwnerLocked(owner string) {
 	if b.owner == owner {
 		return
 	}
-	b.owner, b.events, b.calendar, b.ownerName = owner, nil, "", ""
+	b.owner, b.events, b.calendar, b.ownerName, b.calState = owner, nil, "", "", ""
 }
 
 // SetJoinRetry overrides the wait between two tries of a meeting that has not started (tests).
@@ -546,38 +570,10 @@ func newJoinRecordingID() larkmeetingwire.LarkJoinRecordingID {
 	return larkmeetingwire.LarkJoinRecordingID(fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]))
 }
 
-// pickReason is why bots/join refused the owner's pick, by its code as this call site means it: no invite came first,
-// so 121005 is a wrong or expired number, never the invite race.
+// pickReason is why bots/join refused the owner's pick (pickReasons), join_failed for a code not listed there.
 func pickReason(err error) larkmeetingwire.LarkMeetingJoinReason {
-	switch botcard.ErrorCode(err) {
-	case 121003, 99991672, 99991676:
-		return larkmeetingwire.LarkMeetingJoinReasonNoPermission
-	case 121004:
-		return larkmeetingwire.LarkMeetingJoinReasonMeetingUnavailable
-	case 121005:
-		return larkmeetingwire.LarkMeetingJoinReasonMeetingNotFound
-	case 121006:
-		return larkmeetingwire.LarkMeetingJoinReasonMeetingFull
-	case 121007:
-		return larkmeetingwire.LarkMeetingJoinReasonBotBusy
-	case 121008:
-		return larkmeetingwire.LarkMeetingJoinReasonMeetingLocked
-	case 121009:
-		return larkmeetingwire.LarkMeetingJoinReasonPasswordRequired
-	case 121010:
-		return larkmeetingwire.LarkMeetingJoinReasonPasswordWrong
-	case 121011:
-		return larkmeetingwire.LarkMeetingJoinReasonPasswordAttempts
-	case 121012, 99991400:
-		return larkmeetingwire.LarkMeetingJoinReasonRateLimited
-	case 121013:
-		return larkmeetingwire.LarkMeetingJoinReasonNotAllowed
-	case 121014:
-		return larkmeetingwire.LarkMeetingJoinReasonNotStarted
-	case 121015:
-		return larkmeetingwire.LarkMeetingJoinReasonSecurityBlocked
-	case 121016:
-		return larkmeetingwire.LarkMeetingJoinReasonAgentsNotAllowed
+	if reason, ok := pickReasons[botcard.ErrorCode(err)]; ok {
+		return reason
 	}
 	return larkmeetingwire.LarkMeetingJoinReasonJoinFailed
 }
@@ -633,8 +629,11 @@ func reasonMessage(lang i18n.Lang, reason larkmeetingwire.LarkMeetingJoinReason,
 		reason = larkmeetingwire.LarkMeetingJoinReasonJoinFailed
 	}
 	key := "hub-meeting_join.reason_" + string(reason)
-	if organizer && reason == larkmeetingwire.LarkMeetingJoinReasonAgentsNotAllowed {
-		key += "_organizer"
+	if organizer {
+		switch reason {
+		case larkmeetingwire.LarkMeetingJoinReasonAgentsNotAllowed, larkmeetingwire.LarkMeetingJoinReasonAiSummaryOff:
+			key += "_organizer"
+		}
 	}
 	return i18n.T(lang, key)
 }
@@ -1409,11 +1408,12 @@ func (s *Service) Upcoming(ctx context.Context) (larkmeetingwire.LarkUpcomingMee
 	now := s.clock().UTC()
 	meetings, err := s.readOwnerCalendar(ctx, &acc, now.Add(-upcomingWindow), now.Add(upcomingWindow))
 	if errors.Is(err, errCalendarScope) {
-		return s.needsGrant(ctx, acc.grants), nil
+		return s.needsGrant(ctx, acc.grants, "scope denied"), nil
 	}
 	if err != nil {
 		return none, err
 	}
+	s.logCalendarState("ready", "")
 	out := larkmeetingwire.LarkUpcomingMeetings{Calendar: larkmeetingwire.LarkCalendarAccessReady, Events: []larkmeetingwire.LarkUpcomingMeeting{}}
 	events := map[larkmeetingwire.LarkCalendarEventID]larkmeetingwire.CalendarMeeting{}
 	horizon := now.Add(upcomingWindow)
@@ -1478,6 +1478,7 @@ func (s *Service) calendarAccess(ctx context.Context) (ownerCalendarAccess, lark
 	grants, hasGrants := s.host.(calendarGrantHost)
 	if !isCalendarClient || !hasGrants {
 		none.Calendar = larkmeetingwire.LarkCalendarAccessUnavailable
+		s.logCalendarState(string(none.Calendar), "calendar client or grant host missing")
 		return ownerCalendarAccess{}, none, false, nil
 	}
 	token, ok, err := grants.OwnerCalendarToken(ctx, owner, "")
@@ -1485,15 +1486,16 @@ func (s *Service) calendarAccess(ctx context.Context) (ownerCalendarAccess, lark
 		return ownerCalendarAccess{}, none, false, err
 	}
 	if !ok {
-		return ownerCalendarAccess{}, s.needsGrant(ctx, grants), false, nil
+		return ownerCalendarAccess{}, s.needsGrant(ctx, grants, "no grant"), false, nil
 	}
 	return ownerCalendarAccess{cc: cc, grants: grants, owner: owner, token: token}, none, true, nil
 }
 
 // needsGrant is the upcoming answer while the owner's grant does not read the calendar: needs_grant with the open
 // authorization's page when it can be asked for here, else unavailable.
-func (s *Service) needsGrant(ctx context.Context, grants calendarGrantHost) larkmeetingwire.LarkUpcomingMeetings {
+func (s *Service) needsGrant(ctx context.Context, grants calendarGrantHost, cause string) larkmeetingwire.LarkUpcomingMeetings {
 	none := larkmeetingwire.LarkUpcomingMeetings{Calendar: larkmeetingwire.LarkCalendarAccessUnavailable, Events: []larkmeetingwire.LarkUpcomingMeeting{}}
+	detail := cause
 	if grants.CanAskOwnerCalendar(ctx) {
 		none.Calendar = larkmeetingwire.LarkCalendarAccessNeedsGrant
 		// The open authorization's page comes with it, so a reload shows it again without asking for another
@@ -1501,8 +1503,30 @@ func (s *Service) needsGrant(ctx context.Context, grants calendarGrantHost) lark
 		if link, open := grants.OwnerCalendarGrantLink(ctx); open && link != "" {
 			none.GrantPending, none.GrantLink = true, link
 		}
+	} else if r, ok := grants.(interface{ CalendarGrantReason(context.Context) string }); ok {
+		if why := r.CalendarGrantReason(ctx); why != "" {
+			detail += ", " + why
+		}
 	}
+	s.logCalendarState(string(none.Calendar), detail)
 	return none
+}
+
+func (s *Service) logCalendarState(state, detail string) {
+	key := state + ":" + detail
+	s.joins.mu.Lock()
+	prev := s.joins.calState
+	changed := prev != key
+	s.joins.calState = key
+	s.joins.mu.Unlock()
+	if !changed || s.host == nil {
+		return
+	}
+	if detail != "" {
+		s.host.Logf("meetingbot: calendar %s: %s", state, detail)
+	} else if prev != "" {
+		s.host.Logf("meetingbot: calendar %s", state)
+	}
 }
 
 // errCalendarScope: the owner's grant (or the app) does not hold the calendar's scope after all.
@@ -1590,10 +1614,13 @@ func (s *Service) AskCalendarGrant(ctx context.Context) (larkmeetingwire.LarkCal
 		return larkmeetingwire.LarkCalendarGrant{}, larkmeetingwire.ErrCalendarGrantUnavailable
 	}
 	// The authorization is polled for a while after the owner asked, whether or not this request lasts.
-	waitCtx, cancel := context.WithTimeout(s.baseContext(ctx), calendarGrantWait)
+	waitCtx, cancel := context.WithTimeout(meetingwire.WithCalendarGrantRedirect(s.baseContext(ctx), meetingwire.CalendarGrantRedirect(ctx)), calendarGrantWait)
 	link, err := grants.AskOwnerCalendarGrant(waitCtx, cancel)
 	if err != nil {
 		cancel()
+		if errors.Is(err, meetingwire.ErrBadInput) || errors.Is(err, meetingwire.ErrGrantRetry) {
+			return larkmeetingwire.LarkCalendarGrant{}, err
+		}
 		return larkmeetingwire.LarkCalendarGrant{}, fmt.Errorf("%w: %w", larkmeetingwire.ErrCalendarGrantUnavailable, err)
 	}
 	return larkmeetingwire.LarkCalendarGrant{Link: link}, nil

@@ -11,6 +11,7 @@ import { Tabs, type TabItem } from "../../ui/Tabs";
 import { scrollBehavior } from "../../ui/stream/motion";
 import { ConfigurationManager } from "../settings/ConfigurationManager";
 import { Group, RowFailed, SettingsHint, settingsInputClass } from "../settings/SettingsParts";
+import { SETTINGS_TOC_REVEAL_EVENT } from "../settings/SettingsToc";
 import {
   buildValidatedSettings,
   createWindowDraft,
@@ -143,6 +144,14 @@ function defaultProcsForMachine(defaults: AdmissionDefaults, machine?: Admission
   return defaults.max_claude_procs;
 }
 
+function serializeGlobalDraft(global: AdmissionDraft["global"]): string {
+  return serializeDraftForCompare({ global, machines: {} });
+}
+
+function serializeMachineDrafts(machines: AdmissionDraft["machines"]): string {
+  return serializeDraftForCompare({ global: emptyMachineDraft(), machines });
+}
+
 function suggestNextWindow(existing: readonly WindowDraft[]): WindowDraft {
   if (existing.length === 0) {
     return createWindowDraft({ name: "workday", start: "09:00", end: "18:00" });
@@ -159,6 +168,8 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
   const [view, setView] = useState<AdmissionView | null>(null);
   const [draft, setDraft] = useState<AdmissionDraft>(() => settingsToDraft(null));
   const [savedSnapshot, setSavedSnapshot] = useState<string>(() => serializeDraftForCompare(settingsToDraft(null)));
+  const [savedGlobalSnapshot, setSavedGlobalSnapshot] = useState<string>(() => serializeGlobalDraft(emptyMachineDraft()));
+  const [savedMachineSnapshot, setSavedMachineSnapshot] = useState<string>(() => serializeMachineDrafts({}));
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -186,6 +197,8 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
     setView(next);
     setDraft(nextDraft);
     setSavedSnapshot(serializeDraftForCompare(nextDraft));
+    setSavedGlobalSnapshot(serializeGlobalDraft(nextDraft.global));
+    setSavedMachineSnapshot(serializeMachineDrafts(nextDraft.machines));
     setConflict(false);
     setSaveError("");
     setLoadError("");
@@ -233,6 +246,18 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
 
   const validation = useMemo(() => buildValidatedSettings(view?.settings, draft), [view?.settings, draft]);
   const dirty = useMemo(() => serializeDraftForCompare(draft) !== savedSnapshot, [draft, savedSnapshot]);
+  const globalDirty = useMemo(
+    () => serializeGlobalDraft(draft.global) !== savedGlobalSnapshot,
+    [draft.global, savedGlobalSnapshot],
+  );
+  const machineDirty = useMemo(
+    () => serializeMachineDrafts(draft.machines) !== savedMachineSnapshot,
+    [draft.machines, savedMachineSnapshot],
+  );
+  const globalHasOverrides = machineHasOverrides(draft.global);
+  const anyMachineHasOverrides = Object.values(draft.machines).some(machineHasOverrides);
+  const hasGlobalIssues = validation.issues.some((issue) => issue.scope === "global");
+  const hasMachineIssues = validation.issues.some((issue) => issue.scope !== "global");
 
   const machineEntries = useMemo(() => {
     const live = view?.machines ?? [];
@@ -285,6 +310,8 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
     const reset = settingsToDraft(view.settings);
     setDraft(reset);
     setSavedSnapshot(serializeDraftForCompare(reset));
+    setSavedGlobalSnapshot(serializeGlobalDraft(reset.global));
+    setSavedMachineSnapshot(serializeMachineDrafts(reset.machines));
     setSaveError("");
     setConflict(false);
   };
@@ -322,7 +349,12 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
 
   const handleCustomizeMachine = (machineId: string) => {
     setSelectedMachineId(machineId);
-    machineSectionRef.current?.scrollIntoView?.({ behavior: scrollBehavior(), block: "start" });
+    const section = machineSectionRef.current?.querySelector<HTMLElement>('[data-settings-group="admission-per-machine"]');
+    section?.dispatchEvent(new Event(SETTINGS_TOC_REVEAL_EVENT));
+    requestAnimationFrame(() => {
+      machineSectionRef.current?.scrollIntoView?.({ behavior: scrollBehavior(), block: "start" });
+      machineSectionRef.current?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus({ preventScroll: true });
+    });
   };
 
   if (loading && !view) {
@@ -493,6 +525,8 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
         title={t("settings-admission.section_global")}
         anchor="admission-global"
         footer={t("settings-admission.section_global_footer")}
+        collapsible
+        reveal={globalHasOverrides || globalDirty || hasGlobalIssues}
       >
         <ThresholdFieldsGrid
           scope="global"
@@ -537,6 +571,8 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
           title={t("settings-admission.section_machines_override")}
           anchor="admission-per-machine"
           footer={t("settings-admission.section_machines_override_footer")}
+          collapsible
+          reveal={anyMachineHasOverrides || machineDirty || hasMachineIssues}
         >
           {machineEntries.length === 0 ? (
             <SettingsHint>{t("settings-admission.machine_override_empty")}</SettingsHint>

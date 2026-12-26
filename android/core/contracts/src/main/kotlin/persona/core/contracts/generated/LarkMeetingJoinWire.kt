@@ -100,12 +100,13 @@ object LarkMeetingJoinStateSerializer : KSerializer<LarkMeetingJoinState> {
  * is wrong or has expired). bot_busy: the bot is in another meeting; it can be in one at a time. meeting_full,
  * meeting_locked, not_allowed (this meeting does not let the bot in), security_blocked (a security policy forbids
  * it). password_required, password_wrong, password_attempts (too many wrong passwords). agents_not_allowed: the host
- * has not turned on AI Summary and Allow agents to join meetings. no_permission: the bot's app lacks the meeting
- * permission (offer Enable meeting permissions). meeting_unavailable: the meeting cannot be joined in its state
- * (ended or cancelled). rate_limited: Feishu asked to slow down. not_started_timeout: the meeting did not start
- * before the hub stopped waiting. join_failed: anything else (the network, Feishu unavailable, a request Feishu calls
- * invalid). action and retryable on the answer say what to offer, so a client never maps reasons itself. A value this
- * app does not know decodes to Unknown with the raw value, and encodes back as it came.
+ * has not turned on AI Summary and Allow agents to join meetings. ai_summary_off: AI Summary is off in this meeting;
+ * the host can turn it on during the meeting. no_permission: the bot's app lacks the meeting permission (offer Enable
+ * meeting permissions). meeting_unavailable: the meeting cannot be joined in its state (ended or cancelled).
+ * rate_limited: Feishu asked to slow down. not_started_timeout: the meeting did not start before the hub stopped
+ * waiting. join_failed: anything else (the network, Feishu unavailable, a request Feishu calls invalid). action and
+ * retryable on the answer say what to offer, so a client never maps reasons itself. A value this app does not know
+ * decodes to Unknown with the raw value, and encodes back as it came.
  */
 @Serializable(with = LarkMeetingJoinReasonSerializer::class)
 sealed interface LarkMeetingJoinReason {
@@ -122,6 +123,7 @@ sealed interface LarkMeetingJoinReason {
     data object PasswordWrong : LarkMeetingJoinReason { override val raw: String = "password_wrong" }
     data object PasswordAttempts : LarkMeetingJoinReason { override val raw: String = "password_attempts" }
     data object AgentsNotAllowed : LarkMeetingJoinReason { override val raw: String = "agents_not_allowed" }
+    data object AiSummaryOff : LarkMeetingJoinReason { override val raw: String = "ai_summary_off" }
     data object NoPermission : LarkMeetingJoinReason { override val raw: String = "no_permission" }
     data object MeetingUnavailable : LarkMeetingJoinReason { override val raw: String = "meeting_unavailable" }
     data object RateLimited : LarkMeetingJoinReason { override val raw: String = "rate_limited" }
@@ -132,7 +134,7 @@ sealed interface LarkMeetingJoinReason {
     data class Unknown(override val raw: String) : LarkMeetingJoinReason
 
     companion object {
-        val ALL: List<LarkMeetingJoinReason> = listOf(LarkMeetingJoinReason.NotStarted, LarkMeetingJoinReason.MeetingNotFound, LarkMeetingJoinReason.BotBusy, LarkMeetingJoinReason.MeetingFull, LarkMeetingJoinReason.MeetingLocked, LarkMeetingJoinReason.NotAllowed, LarkMeetingJoinReason.SecurityBlocked, LarkMeetingJoinReason.PasswordRequired, LarkMeetingJoinReason.PasswordWrong, LarkMeetingJoinReason.PasswordAttempts, LarkMeetingJoinReason.AgentsNotAllowed, LarkMeetingJoinReason.NoPermission, LarkMeetingJoinReason.MeetingUnavailable, LarkMeetingJoinReason.RateLimited, LarkMeetingJoinReason.NotStartedTimeout, LarkMeetingJoinReason.JoinFailed)
+        val ALL: List<LarkMeetingJoinReason> = listOf(LarkMeetingJoinReason.NotStarted, LarkMeetingJoinReason.MeetingNotFound, LarkMeetingJoinReason.BotBusy, LarkMeetingJoinReason.MeetingFull, LarkMeetingJoinReason.MeetingLocked, LarkMeetingJoinReason.NotAllowed, LarkMeetingJoinReason.SecurityBlocked, LarkMeetingJoinReason.PasswordRequired, LarkMeetingJoinReason.PasswordWrong, LarkMeetingJoinReason.PasswordAttempts, LarkMeetingJoinReason.AgentsNotAllowed, LarkMeetingJoinReason.AiSummaryOff, LarkMeetingJoinReason.NoPermission, LarkMeetingJoinReason.MeetingUnavailable, LarkMeetingJoinReason.RateLimited, LarkMeetingJoinReason.NotStartedTimeout, LarkMeetingJoinReason.JoinFailed)
 
         fun of(raw: String): LarkMeetingJoinReason = when (raw) {
             "not_started" -> LarkMeetingJoinReason.NotStarted
@@ -146,6 +148,7 @@ sealed interface LarkMeetingJoinReason {
             "password_wrong" -> LarkMeetingJoinReason.PasswordWrong
             "password_attempts" -> LarkMeetingJoinReason.PasswordAttempts
             "agents_not_allowed" -> LarkMeetingJoinReason.AgentsNotAllowed
+            "ai_summary_off" -> LarkMeetingJoinReason.AiSummaryOff
             "no_permission" -> LarkMeetingJoinReason.NoPermission
             "meeting_unavailable" -> LarkMeetingJoinReason.MeetingUnavailable
             "rate_limited" -> LarkMeetingJoinReason.RateLimited
@@ -267,10 +270,20 @@ data class LarkUpcomingMeetings(
 )
 
 /**
- * POST /api/v1/meetings/lark/calendar-grant: the Feishu page that lets the bot's app read the owner's calendar in one
- * tap. A client sends it only when the owner taps Allow while GET /api/v1/meetings/lark/upcoming says needs_grant
- * without grant_pending (while one is open its page is grant_link there), opens the page, and reads upcoming again
- * until calendar is no longer needs_grant.
+ * POST /api/v1/meetings/lark/calendar-grant request body (optional; empty body is valid). redirect_uri is the web
+ * client's /lark-oauth return URL when the primary bot's tokens come from an extension and browser OAuth is used;
+ * when omitted, the hub derives public_url + /lark-oauth.
+ */
+@Serializable
+data class LarkCalendarGrantRequest(
+    @SerialName("redirect_uri") val redirectUri: String? = null,
+)
+
+/**
+ * POST /api/v1/meetings/lark/calendar-grant: the Feishu page that lets the bot's app read the owner's calendar
+ * (one-tap device flow, or browser OAuth when tokens come from an extension). A client sends it only when the owner
+ * taps Allow while GET /api/v1/meetings/lark/upcoming says needs_grant without grant_pending (while one is open its
+ * page is grant_link there), opens the page, and reads upcoming again until calendar is no longer needs_grant.
  */
 @Serializable
 data class LarkCalendarGrant(
@@ -323,20 +336,22 @@ object LarkMeetingJoinActionSerializer : KSerializer<LarkMeetingJoinAction> {
 }
 
 /**
- * The code of a refusal of the four routes (LarkMeetingJoinError). invalid_meeting_no (400): meeting_no is not a
- * meeting number or link, the password is too long, or the body is not JSON; forbidden (403): not one of the owner's
- * own signed-in devices; lark_meeting_join_off (409): the bot cannot join meetings on this hub now; join_not_found
- * (404, GET …/join/{id} only): the hub does not follow that join; lark_calendar_failed (502, upcoming only): Feishu's
- * calendar could not be read; lark_calendar_grant_unavailable (503, calendar-grant only): the authorization is not
- * offered here. A client hides the Feishu meeting option on forbidden and lark_meeting_join_off. An unknown code
- * reads as a failure of the request. A value this app does not know decodes to Unknown with the raw value, and
- * encodes back as it came.
+ * The code of a refusal of the four routes (LarkMeetingJoinError). invalid_meeting_no (400, join): meeting_no is not
+ * a meeting number or link, the password is too long, or the body is not JSON; invalid_request (400, calendar-grant):
+ * the request body is not JSON or redirect_uri is not a valid /lark-oauth URL; forbidden (403): not one of the
+ * owner's own signed-in devices; lark_meeting_join_off (409): the bot cannot join meetings on this hub now;
+ * join_not_found (404, GET …/join/{id} only): the hub does not follow that join; lark_calendar_failed (502, upcoming
+ * only): Feishu's calendar could not be read; lark_calendar_grant_unavailable (503, calendar-grant only): the
+ * authorization is not offered here. A client hides the Feishu meeting option on forbidden and lark_meeting_join_off.
+ * An unknown code reads as a failure of the request. A value this app does not know decodes to Unknown with the raw
+ * value, and encodes back as it came.
  */
 @Serializable(with = LarkMeetingJoinErrorCodeSerializer::class)
 sealed interface LarkMeetingJoinErrorCode {
     val raw: String
 
     data object InvalidMeetingNo : LarkMeetingJoinErrorCode { override val raw: String = "invalid_meeting_no" }
+    data object InvalidRequest : LarkMeetingJoinErrorCode { override val raw: String = "invalid_request" }
     data object Forbidden : LarkMeetingJoinErrorCode { override val raw: String = "forbidden" }
     data object LarkMeetingJoinOff : LarkMeetingJoinErrorCode { override val raw: String = "lark_meeting_join_off" }
     data object JoinNotFound : LarkMeetingJoinErrorCode { override val raw: String = "join_not_found" }
@@ -347,10 +362,11 @@ sealed interface LarkMeetingJoinErrorCode {
     data class Unknown(override val raw: String) : LarkMeetingJoinErrorCode
 
     companion object {
-        val ALL: List<LarkMeetingJoinErrorCode> = listOf(LarkMeetingJoinErrorCode.InvalidMeetingNo, LarkMeetingJoinErrorCode.Forbidden, LarkMeetingJoinErrorCode.LarkMeetingJoinOff, LarkMeetingJoinErrorCode.JoinNotFound, LarkMeetingJoinErrorCode.LarkCalendarFailed, LarkMeetingJoinErrorCode.LarkCalendarGrantUnavailable)
+        val ALL: List<LarkMeetingJoinErrorCode> = listOf(LarkMeetingJoinErrorCode.InvalidMeetingNo, LarkMeetingJoinErrorCode.InvalidRequest, LarkMeetingJoinErrorCode.Forbidden, LarkMeetingJoinErrorCode.LarkMeetingJoinOff, LarkMeetingJoinErrorCode.JoinNotFound, LarkMeetingJoinErrorCode.LarkCalendarFailed, LarkMeetingJoinErrorCode.LarkCalendarGrantUnavailable)
 
         fun of(raw: String): LarkMeetingJoinErrorCode = when (raw) {
             "invalid_meeting_no" -> LarkMeetingJoinErrorCode.InvalidMeetingNo
+            "invalid_request" -> LarkMeetingJoinErrorCode.InvalidRequest
             "forbidden" -> LarkMeetingJoinErrorCode.Forbidden
             "lark_meeting_join_off" -> LarkMeetingJoinErrorCode.LarkMeetingJoinOff
             "join_not_found" -> LarkMeetingJoinErrorCode.JoinNotFound
@@ -383,4 +399,24 @@ object LarkMeetingJoinErrorCodeSerializer : KSerializer<LarkMeetingJoinErrorCode
 data class LarkMeetingJoinError(
     val error: String = "",
     val code: LarkMeetingJoinErrorCode = LarkMeetingJoinErrorCode.Unknown(""),
+    /**
+     * True only on a 503 lark_calendar_grant_unavailable refusal when the bot could not register the OAuth redirect
+     * automatically: the owner must add redirect_uri to the app's allowed redirect URLs in console_url before opening
+     * authorize_url. Absent on every other refusal.
+     */
+    val manual: Boolean? = null,
+    /**
+     * The OAuth callback URL the owner must register in the Feishu console when manual is true. Absent otherwise.
+     */
+    @SerialName("redirect_uri") val redirectUri: String? = null,
+    /**
+     * The Feishu developer-console page where redirect_uri is added when manual is true. Absent when the hub knows no
+     * console URL.
+     */
+    @SerialName("console_url") val consoleUrl: String? = null,
+    /**
+     * The browser OAuth URL the owner opens after registering redirect_uri when manual is true; it carries a one-time
+     * OAuth state, and the hub never logs it. Absent otherwise.
+     */
+    @SerialName("authorize_url") val authorizeUrl: String? = null,
 )

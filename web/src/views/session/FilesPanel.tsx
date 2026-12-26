@@ -22,6 +22,7 @@ import { hitFolder, hitName, nameEntries, searchNames, type NameHit } from "../.
 import { bytes, shortPath } from "../../lib/format";
 import { When } from "../../ui/When";
 import { openPanel, useSidePanelBack } from "../../lib/panel";
+import { overlayAbove } from "../../lib/overlay-open";
 import { navigate } from "../../lib/router";
 import { notePlace } from "../../lib/panel-memory";
 import { FILE_MKDIR_FEATURE, FILE_WRITE_FEATURE } from "../../lib/file-ops";
@@ -71,6 +72,7 @@ import { ActivityDot } from "./activity-dot";
 import { DropHint, dragHasFiles, RowCheck, rowClick, RowEnd, rowFrameProps, SelectionBar, useFileOps, type OpTarget, type RowOps } from "./files/FileOps";
 import { FilesTree } from "./files/FilesTree";
 import { Empty, FileGlyph, GitDot, GitBadge, useStoredFlag } from "./files/parts";
+import { filesBreadcrumbChipClass, FilesBreadcrumbSegmentFace, filesPathBarClass } from "./files/FilesAtoms";
 
 type Listed = { at: string; listing?: FsListing; error?: string };
 type OpenFile = { path: string; line?: number; to?: number; markdown?: MarkdownAnchor };
@@ -243,7 +245,7 @@ export function FilesPanel({
   // without, the panel is a narrow one: the tree folds away while a file is open and lays over it when asked for.
   const compact = narrow || (panelWidth !== null && panelWidth < treePane.wanted + FILE_VIEWER_MIN);
   // where it is, kept when the page leaves the session so coming back opens it here again (#5150)
-  useEffect(() => notePlace({ mid, sid, cwd }, { path: dir === cwd ? undefined : dir, file: open.at(-1)?.path }), [mid, sid, cwd, dir, open]);
+  useEffect(() => notePlace({ mid, sid, cwd }, { path: dir === cwd ? undefined : dir, file: open.at(-1)?.path }, file), [mid, sid, cwd, dir, open, file]);
   const newMenu = useMenu();
   const features = useStore((s) => s.features);
   const [newKind, setNewKind] = useState<NewKind | null>(null);
@@ -298,7 +300,7 @@ export function FilesPanel({
     if (!selecting || e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
     const panel = splitContainerRef.current?.closest("[data-side-panel]");
     if (panel && getComputedStyle(panel).display === "none") return;
-    if ([...document.querySelectorAll("[role=dialog],[role=menu],[role=alertdialog]")].some((el) => !el.closest("[data-closing],[inert]"))) return;
+    if (overlayAbove(splitContainerRef.current)) return;
     if (isTextField(e.target)) return;
     e.preventDefault();
     e.stopPropagation();
@@ -446,7 +448,7 @@ export function FilesPanel({
       const target = e.target;
       if (!(target instanceof Node)) return;
       if (headerPopoverRef.current?.contains(target) || headerTriggerRef.current?.contains(target)) return;
-      if (target instanceof Element && target.closest("[data-menu],[role=menu],[role=dialog],[role=alertdialog]")) return;
+      if (overlayAbove(headerPopoverRef.current)) return;
       setHeaderPopoverOpen(false);
     };
     addEventListener("pointerdown", down, true);
@@ -1184,7 +1186,7 @@ function PathBar({ shown, home, session, writable, stacked, history, onBack, onF
     </span>
   );
   return (
-    <div className={cx("flex shrink-0 border-b border-line px-2", stacked ? "flex-col pb-2" : "h-10 items-center gap-1.5")}>
+    <div className={filesPathBarClass(stacked)}>
       <div className={cx("flex shrink-0 items-center gap-0.5", stacked && "min-h-9 flex-wrap")}>
         {/* path history back navigation */}
         <IconButton icon="chevronLeft" label={t("files-nav.back")} onClick={onBack} disabled={!history.back.length} iconSize={16} />
@@ -1207,13 +1209,14 @@ function PathBar({ shown, home, session, writable, stacked, history, onBack, onF
                 aria-current={current ? "location" : undefined}
                 aria-label={s.home ? t("files-nav.home") : undefined}
                 title={s.path}
-                className={cx(
-                  "flex h-6 min-w-0 items-center gap-1 rounded-full px-2 text-xs whitespace-nowrap transition-colors",
-                  current ? "bg-field font-semibold text-ink" : "text-ink-2 hover:bg-hover hover:text-ink",
-                )}
+                className={filesBreadcrumbChipClass(current)}
               >
-                {s.home ? <Icon name="home" size={13} /> : <span className="truncate">{s.title}</span>}
-                {session === s.path && <span className="shrink-0 rounded-full bg-accent/15 px-1.5 text-xs font-medium text-accent">{t("files-nav.session")}</span>}
+                <FilesBreadcrumbSegmentFace
+                  title={s.title}
+                  home={s.home}
+                  isSession={session === s.path}
+                  sessionBadgeLabel={t("files-nav.session")}
+                />
               </button>
             </span>
           );

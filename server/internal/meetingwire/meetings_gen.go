@@ -119,11 +119,14 @@ type MeetingsUpcoming struct {
 	Until     time.Time               `json:"until"`
 }
 
-// MeetingCalendarGrantRequest: POST /api/v1/meetings/calendar-grant: start (or join) the one-tap authorization that
-// lets the hub read the owner's calendar at provider. Send it only when the owner taps Allow while that provider's
-// calendar is needs_grant without grant_pending.
+// MeetingCalendarGrantRequest: POST /api/v1/meetings/calendar-grant: start (or join) the authorization that lets the
+// hub read the owner's calendar at provider (device flow, or browser OAuth when tokens come from an extension). Send
+// it only when the owner taps Allow while that provider's calendar is needs_grant without grant_pending. redirect_uri
+// is optional: the web client's OAuth return URL when browser authorization runs (omitted by native clients; the hub
+// derives public_url + return path).
 type MeetingCalendarGrantRequest struct {
-	Provider MeetingProviderID `json:"provider"`
+	Provider    MeetingProviderID `json:"provider"`
+	RedirectUri string            `json:"redirect_uri,omitempty"`
 }
 
 // MeetingCalendarGrant: the authorization's page: the client renders it as a link the owner taps (a page opened after
@@ -432,6 +435,18 @@ func (v MeetingsErrorCode) Valid() bool {
 type MeetingsError struct {
 	Message string            `json:"error"`
 	Code    MeetingsErrorCode `json:"code"`
+	// True only on a 503 calendar_grant_unavailable refusal when the provider could not register the OAuth redirect
+	// automatically: the owner must add redirect_uri to the app's allowed redirect URLs in console_url before opening
+	// authorize_url. Absent on every other refusal.
+	Manual bool `json:"manual,omitempty"`
+	// The OAuth callback URL the owner must register in the provider console when manual is true. Absent otherwise.
+	RedirectUri string `json:"redirect_uri,omitempty"`
+	// The provider developer-console page where redirect_uri is added when manual is true. Absent when the hub knows no
+	// console URL.
+	ConsoleURL string `json:"console_url,omitempty"`
+	// The browser OAuth URL the owner opens after registering redirect_uri when manual is true; it carries a one-time
+	// OAuth state, and the hub never logs it. Absent otherwise.
+	AuthorizeURL string `json:"authorize_url,omitempty"`
 }
 
 // meetingsDefs makes a value of each definition, for tests that read examples by definition name.

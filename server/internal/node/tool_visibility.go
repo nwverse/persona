@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	mcpDiscoverFlightTimeout = 15 * time.Second
+	mcpDiscoverFlightTimeout = 45 * time.Second
 	mcpPrewarmTimeout        = 10 * time.Second
 	mcpPrewarmMaxFlights     = 16
 )
@@ -64,6 +64,7 @@ func (n *Node) normalizeMCPQuery(params assistantwire.MCPToolsQuery) assistantwi
 	if routine, known := n.assistantRoutineAttestation(params.SessionID.String()); known {
 		params.ModelSourceKnown, params.ModelSourceRoutine = true, routine
 	}
+	n.routerMCPAttestation(params.SessionID.String()).ApplyQuery(&params)
 	return params
 }
 
@@ -78,27 +79,14 @@ func (n *Node) assistantRoutineAttestation(id string) (string, bool) {
 			return st.ModelSource.Routine, true
 		}
 	}
-	read := func(p *assistantProc) (string, bool) {
-		if p == nil {
-			return "", false
-		}
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		if p.model.Source.Role == "routine" && p.model.Source.Routine != "" {
-			return p.model.Source.Routine, true
-		}
+	p := n.localAssistantProc(id)
+	if p == nil {
 		return "", false
 	}
-	if p := n.processes.Session(id); p != nil {
-		return read(p)
-	}
-	if p := n.processes.Provisional(id); p != nil {
-		return read(p)
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if p := n.spare; p != nil && p.id == id {
-		return read(p)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.model.Source.Role == "routine" && p.model.Source.Routine != "" {
+		return p.model.Source.Routine, true
 	}
 	return "", false
 }
@@ -135,7 +123,7 @@ func (n *Node) runMCPDiscoverFlight(ctx context.Context, peer *rpc.Peer, params 
 				if c.Decisions == nil {
 					c.Decisions = make(map[string]assistantwire.ToolVisibilityDecision)
 				}
-				c.Decisions[params.SessionID.String()] = discoveryVisibility(res)
+				c.Decisions[params.SessionID.String()] = localext.DiscoveryVisibility(res)
 			}
 			if localext.Cacheable(res) {
 				c.Snapshots.Put(key, curTransport, current, res, localext.NowTime(c))
@@ -208,7 +196,7 @@ func (n *Node) discoverMCP(ctx context.Context, params assistantwire.MCPToolsQue
 				if c.Decisions == nil {
 					c.Decisions = make(map[string]assistantwire.ToolVisibilityDecision)
 				}
-				c.Decisions[session] = discoveryVisibility(hit)
+				c.Decisions[session] = localext.DiscoveryVisibility(hit)
 			}
 			c.Mu.Unlock()
 			return hit, nil
@@ -257,7 +245,7 @@ func (n *Node) discoverMCP(ctx context.Context, params assistantwire.MCPToolsQue
 		if c.Decisions == nil {
 			c.Decisions = make(map[string]assistantwire.ToolVisibilityDecision)
 		}
-		c.Decisions[session] = discoveryVisibility(res)
+		c.Decisions[session] = localext.DiscoveryVisibility(res)
 	}
 	if params.Revision != "" && session != "" && !res.Unchanged {
 		c.Snapshots.Evict(session)
@@ -274,14 +262,6 @@ func (n *Node) discoverMCP(ctx context.Context, params assistantwire.MCPToolsQue
 		}
 	}
 	return res, nil
-}
-
-func discoveryVisibility(res assistantwire.MCPToolsReply) assistantwire.ToolVisibilityDecision {
-	if res.ToolVisibility == nil {
-		// Older managers do not send a decision and have no visibility policy.
-		return assistantwire.ToolVisibilityDecision{Mode: assistantwire.ToolVisibilityOpen}
-	}
-	return *res.ToolVisibility
 }
 
 func (n *Node) localToolVisible(ctx context.Context, session, name string) bool {
@@ -306,7 +286,7 @@ func (n *Node) localToolVisibleThrough(ctx context.Context, session, name, autho
 	res, err := n.discoverMCP(ctx, assistantwire.MCPToolsQuery{
 		SessionID: wireids.SessionID(session), VisibilityOnly: true,
 	})
-	return err == nil && res.Error == "" && discoveryVisibility(res).AllowsAdapter(name, authority)
+	return err == nil && res.Error == "" && localext.DiscoveryVisibility(res).AllowsAdapter(name, authority)
 }
 
 func toolVisibilityDenied() proto.ToolResult {

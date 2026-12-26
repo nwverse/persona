@@ -251,6 +251,64 @@ struct AssistantModelPanelModelTests {
         #expect(!panel.switching && panel.switchPick == nil && panel.switchError == nil)
     }
 
+    @Test func anAcceptedSwitchKeepsWhatItsFollowerNeeds() async throws {
+        let recorder = Recorder()
+        recorder.canSwitch = true
+        let panel = AssistantModelPanelModel(key: key, machine: machine, deps: deps(recorder))
+        let session = try session()
+        await panel.load()
+        _ = await panel.choose(launcher: "team-api", model: "gpt-standard", session: session)
+        let destination = panel.switchDestination
+        #expect(await panel.confirmSwitch(session: session)?.value == .pending)
+        let accepted = try #require(panel.acceptedSwitch)
+        #expect(accepted.operationID == recorder.switchRequests.first?.operationID)
+        #expect(!destination.isEmpty && accepted.destination == destination && accepted.source.machineID == "box")
+    }
+
+    /// Follows a made-up switch through `phases`, the last of which repeats; each read takes `reading`.
+    private func followed(_ phases: [String], reading: TimeInterval = 0) async -> (ends: [SwitchFollower.End], reads: Int) {
+        let accepted = AssistantModelPanelModel.AcceptedSwitch(operationID: "op", source: key, destination: "Codex")
+        var clock = Date(timeIntervalSince1970: 0), reads = 0, ends: [SwitchFollower.End] = []
+        await SwitchFollower.follow(accepted, status: { _, operationID in
+            let phase = phases[min(reads, phases.count - 1)]
+            reads += 1
+            clock += reading
+            if phase == "away" { throw APIError(status: 502, message: "away") }
+            if phase == "gone" { throw APIError(status: 404, message: "gone") }
+            return .init(operationID: operationID, phase: phase)
+        }, now: { clock }, pause: { clock += TimeInterval($0.components.seconds) }, tell: { ends.append($0) })
+        return (ends, reads)
+    }
+
+    @Test(arguments: [
+        (["preparing", "away", "prepared", "active", "active", "accepted"], [SwitchFollower.End.switched], 6),
+        (["preparing", "rejected"], [.undone], 2),
+        (["active", "rejected"], [.switched, .undone], 2), // the new connection refused the first message
+        (["gone"], [], 1),
+    ])
+    func aSwitchIsFollowedUntilItIsSettled(phases: [String], ends: [SwitchFollower.End], reads: Int) async {
+        let got = await followed(phases)
+        #expect(got.ends == ends && got.reads == reads)
+    }
+
+    @Test func aSwitchIsNotFollowedForEverNorToldLate() async {
+        let endless = await followed(["preparing"])
+        #expect(endless.ends.isEmpty && endless.reads > 60 && endless.reads < 100)
+        let slept = await followed(["accepted"], reading: 7200)
+        #expect(slept.ends.isEmpty && slept.reads == 1)
+    }
+
+    @Test func aLaterSwitchEndsTheFollowOfTheOneBefore() async {
+        func accepted(_ id: String) -> AssistantModelPanelModel.AcceptedSwitch { .init(operationID: id, source: key, destination: id) }
+        var ends: [String] = []
+        await SwitchFollower.follow(accepted("first"), status: { _, id in
+            await SwitchFollower.follow(accepted("second"), status: { _, id in .init(operationID: id, phase: "accepted") },
+                                        pause: { _ in }, tell: { _ in ends.append("second") })
+            return .init(operationID: id, phase: "accepted")
+        }, pause: { _ in }, tell: { _ in ends.append("first") })
+        #expect(ends == ["second"])
+    }
+
     @Test func claudeToAgyConfirmSwitchesAndRefreshesTheFinalPill() async throws {
         let recorder = Recorder()
         recorder.canSwitch = true
@@ -1185,6 +1243,27 @@ struct AssistantModelPanelModelTests {
         #expect(ConversationModelKeep.refused(URLError(.notConnectedToInternet), canSwitch: true) == .failed)
     }
 
+    /// Another local Antigravity command is kept in place, as on the web; only when the hub can't take the conversation
+    /// there does the switch confirmation come up.
+    @Test(arguments: [false, true])
+    func anotherLocalAntigravityCommandIsTriedInPlaceFirst(refused: Bool) async throws {
+        let recorder = Recorder()
+        recorder.canSwitch = true
+        recorder.keepError = refused ? switchRequired() : nil
+        var catalog = response
+        catalog.launchers.append(Launcher(name: "agy-acct-a", agent: "agy", assistant: true, source: "path"))
+        recorder.launcherResponse = catalog
+        let panel = AssistantModelPanelModel(key: key, machine: machine, deps: deps(recorder))
+        await panel.load()
+        let session = try JSON.decoder.decode(Session.self, from: Data(
+            #"{"machine_id":"box","session_id":"s1","launcher":"agy","agent":"agy","source_kind":"runtime","source_instance_id":"agy"}"#.utf8))
+
+        #expect(await panel.choose(launcher: "agy-acct-a", model: nil, session: session) == !refused)
+
+        #expect(recorder.kept?.launcher == "agy-acct-a" && recorder.keepCanSwitch == [true])
+        #expect(panel.switchConfirmationPresented == refused && recorder.switchRequests.isEmpty && recorder.shownErrors.isEmpty)
+    }
+
     @Test(arguments: ["launcher", "route"])
     func anExplicitSwitchRefusalOpensTheSwitchConfirmationWithoutAnError(entrance: String) async throws {
         let recorder = Recorder()
@@ -1258,6 +1337,71 @@ struct AssistantModelPanelModelTests {
         #expect(recorder.shownErrors == ["Switch required"])
         #expect(!panel.switchConfirmationPresented && panel.switchPick == nil)
         #expect(recorder.switchRequests.isEmpty && recorder.segmentReads == 0)
+    }
+
+    @Test func sheetPrioritizesCurrentThenHealthyAndFoldsFailures() async throws {
+        let recorder = Recorder()
+        recorder.launcherResponse = .init(launchers: [
+            Launcher(name: "locked", model: nil),
+            Launcher(name: "work", displayName: "Team gateway", model: nil),
+            Launcher(name: "other", model: nil, agent: "codex"),
+            Launcher(name: "failed", model: nil),
+            Launcher(name: "claude", model: nil),
+            Launcher(name: "agy", model: nil, agent: "agy")
+        ], default: nil, unavailable: nil)
+        recorder.modelLists["locked"] = .init(agent: "claude", models: [
+            AgentModel(id: "default", name: "Default", isDefault: true), AgentModel(id: "hidden", name: "Hidden")
+        ], locked: "Probe detail")
+        recorder.modelErrors["failed"] = APIError(status: 500, message: "Read failed")
+        recorder.modelLists["work"] = .init(agent: "claude", models: [
+            AgentModel(id: "alpha", name: "Quick", resolved: "stable-v2"),
+            AgentModel(id: "beta", name: "Large")
+        ], locked: nil)
+        let panel = AssistantModelPanelModel(key: key, machine: machine, deps: deps(recorder))
+        await panel.load()
+        let list = panel.modelList(session: try session())
+        #expect(list.ready.map(\.id) == ["claude", "work", "agy"])
+        #expect(list.ready.map(\.active) == [true, false, false])
+        #expect(list.ready.last?.accounts == true)
+        #expect(list.attention.map(\.id) == ["locked", "other", "failed"])
+        #expect(list.attention.allSatisfy { !$0.active })
+        #expect(list.attention.first?.rows.map(\.id) == [""])
+        #expect(list.attention.first?.locked == "Probe detail")
+        #expect(list.filtered("Hidden").attention.isEmpty)
+        #expect(list.filtered("Probe detail").attention.isEmpty)
+        for query in [" quick ", "ALPHA", "stable-v2"] {
+            let found = list.filtered(query)
+            #expect(found.searching)
+            #expect(found.ready.map(\.id) == ["work"])
+            #expect(found.ready.first?.rows.map(\.id) == ["alpha"])
+        }
+        for query in ["team GATEWAY", "work"] {
+            #expect(list.filtered(query).ready.first?.rows.map(\.id) == ["alpha", "beta"])
+        }
+        #expect(!list.filtered("  \n").searching)
+        #expect(list.filtered("missing").ready.isEmpty)
+    }
+
+    @Test func currentExecutionRouteOpensFirstAndSupervisionRemainsEnforced() async throws {
+        let recorder = Recorder()
+        recorder.canSwitch = true
+        recorder.switchState = .init(enabled: true, epoch: 8, supervisionRequired: true)
+        recorder.launcherResponse = .init(launchers: [Launcher(name: "claude", model: nil),
+            Launcher(name: "limited", model: nil, agent: "agy", source: "runtime")], default: nil, unavailable: nil)
+        recorder.catalog = claudeRouteCatalog
+        let panel = AssistantModelPanelModel(key: key, machine: machine, deps: deps(recorder))
+        await panel.load()
+        var current = try session()
+        current.modelPick = ModelPick(launcher: "", model: "claude-sonnet-5-5", effort: nil, runtime: "claude", channel: "gw")
+        let list = panel.modelList(session: current)
+        let route = try #require(list.ready.first)
+        #expect(route.route?.channel == "gw")
+        #expect(route.active)
+        #expect(route.rows.first?.selected == true)
+        #expect(list.ready.dropFirst().allSatisfy { !$0.active })
+        #expect(list.filtered("Gateway").ready.first?.id == route.id)
+        #expect(list.filtered("Sonnet").ready.first?.owner == "gw")
+        #expect(list.attention.map(\.id) == ["limited"])
     }
 
     private func session(launcher: String = "claude", agent: String = "claude", effort: String = "high") throws -> Session {

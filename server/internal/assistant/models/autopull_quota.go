@@ -31,7 +31,7 @@ func (c *Component) IsMultiModelQuotaLauncher(ctx context.Context, machine, laun
 	if c.gatewayPoolCanon(ctx, machine, launcher) {
 		return true
 	}
-	if l, ok := c.ManagedNamed(ctx, launcher); ok &&
+	if l, ok := c.ManagedOn(ctx, machine, launcher); ok &&
 		(l.Kind == "api" || l.Channel != "" || strings.TrimSpace(l.BaseURL) != "" || len(l.Models) > 1) {
 		return true
 	}
@@ -319,7 +319,7 @@ func (c *Component) LauncherModelAliases(ctx context.Context, machine, launcher,
 			}
 		}
 	}
-	if l, ok := c.ManagedNamed(ctx, launcher); ok {
+	if l, ok := c.ManagedOn(ctx, machine, launcher); ok {
 		for _, pair := range [][2]string{
 			{"opus", l.OpusModel},
 			{"sonnet", l.SonnetModel},
@@ -360,7 +360,7 @@ func (c *Component) DefaultLauncherModel(ctx context.Context, machine, launcher 
 			}
 		}
 	}
-	if l, ok := c.ManagedNamed(ctx, launcher); ok {
+	if l, ok := c.ManagedOn(ctx, machine, launcher); ok {
 		return strings.TrimSpace(l.Model)
 	}
 	return ""
@@ -525,12 +525,20 @@ func healthMatchesModel(h LauncherHealth, model string, aliases []string) bool {
 	if h.Model != "" && matchesModelAliases(h.Model, model, aliases) {
 		return true
 	}
-	for _, lm := range h.LimitFamilies() {
+	families := h.LimitFamilies()
+	for _, lm := range families {
 		if id, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(lm)), "model:"); ok && matchesModelAliases(id, model, aliases) {
 			return true
 		}
 	}
-	return false
+	// A launcher can retain a named tier limit without a model ID.
+	return matchesLimitFamily(families, aliases)
+}
+
+func matchesLimitFamily(families, aliases []string) bool {
+	return slices.ContainsFunc(aliases, func(id string) bool {
+		return len(limitFamiliesLeft(families, id)) < len(families)
+	})
 }
 
 func multiModelUsageIgnored(multiModel bool, h LauncherHealth, model string, aliases []string) bool {

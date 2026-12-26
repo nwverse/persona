@@ -139,7 +139,7 @@ func negatedBefore(pre string) bool {
 // stageOf reads a reply on its own. A structured closeout may name a PR, and unbound legacy tasks can use a single
 // unambiguous PR from prose.
 func stageOf(text string) (stage, pr string) {
-	if deliveryCloseout(text) != "" {
+	if closeout.DeliveryBlock(text) != "" {
 		pr = prLink.FindString(closeoutPRRef(text))
 		return stageFromReply(text, pr != ""), pr
 	}
@@ -193,7 +193,7 @@ func (s *Service) advanceTaskReplyAt(ctx context.Context, t Todo, machine, sessi
 	structured := t.hasStructuredDelivery(brief)
 	urls := taskRepositoryReportLinks(text)
 	references := linkroles.ReferenceReportLinks(text, urls)
-	block := deliveryCloseout(text)
+	block := closeout.DeliveryBlock(text)
 	var rows []repository.TaskRepository
 	bindingsRead := true
 	if block == "" && !structured && t.PRURL == "" && len(t.PRs) == 0 && (len(urls) != 0 || strings.Contains(text, "#")) {
@@ -396,16 +396,19 @@ type todoStage struct {
 	ReadonlyAt time.Time `json:"readonly_at,omitzero"`
 	// ReadonlyOrigin marks that this to-do ever started read-only. Unlike Readonly, a writable successor does not
 	// clear it, so later replanning cannot forget the owner-approval history.
-	ReadonlyOrigin bool                   `json:"readonly_origin,omitempty"`
-	Change         bool                   `json:"change,omitempty"`
-	PR             string                 `json:"pr,omitempty"`
-	PRs            []string               `json:"prs,omitempty"`      // the PRs named before PR, newest last, at most stagePRsKept (#6507)
-	Delivery       *TodoDelivery          `json:"delivery,omitempty"` // delivery.go
-	Deploy         *deployWatch           `json:"deploy,omitempty"`   // deploy_check.go: held until the running hub has the work
-	Deployments    map[string]deployWatch `json:"deployments,omitempty"`
-	Verified       bool                   `json:"verified,omitempty"`  // explicit acceptance outranks delivery and reply keywords
-	Check          *TodoCheck             `json:"check,omitempty"`     // task_check.go
-	PRStatus       *TodoPRStatus          `json:"pr_status,omitempty"` // Observed forge facts, not a task state.
+	ReadonlyOrigin bool `json:"readonly_origin,omitempty"`
+	// NoReportChannelSessions lists "<machine>/<session>" keys explicitly confirmed at dispatch to lack a verified
+	// scoped reporting entry (neither MCP nor a verified CLI executable). Omitted or unmarked sessions stay fail-closed.
+	NoReportChannelSessions []string               `json:"no_report_channel_sessions,omitempty"`
+	Change                  bool                   `json:"change,omitempty"`
+	PR                      string                 `json:"pr,omitempty"`
+	PRs                     []string               `json:"prs,omitempty"`      // the PRs named before PR, newest last, at most stagePRsKept (#6507)
+	Delivery                *TodoDelivery          `json:"delivery,omitempty"` // delivery.go
+	Deploy                  *deployWatch           `json:"deploy,omitempty"`   // deploy_check.go: held until the running hub has the work
+	Deployments             map[string]deployWatch `json:"deployments,omitempty"`
+	Verified                bool                   `json:"verified,omitempty"`  // explicit acceptance outranks delivery and reply keywords
+	Check                   *TodoCheck             `json:"check,omitempty"`     // task_check.go
+	PRStatus                *TodoPRStatus          `json:"pr_status,omitempty"` // Observed forge facts, not a task state.
 	// EarlierPRStatus: the same facts for the PRs in PRs, by URL (#7935): work that spans several PRs waits for merge
 	// while any of them is open, not only the last one named.
 	EarlierPRStatus map[string]TodoPRStatus      `json:"prs_status,omitempty"`
@@ -442,7 +445,7 @@ func (s *Service) putStages(ctx context.Context, stages map[string]todoStage) er
 
 // empty: st keeps nothing (its row can go).
 func (st todoStage) empty() bool {
-	return st.Stage == "" && st.Kind == "" && !st.Readonly && !st.ReadonlyOrigin && !st.Change && st.PR == "" && len(st.PRs) == 0 && st.Delivery == nil &&
+	return st.Stage == "" && st.Kind == "" && !st.Readonly && !st.ReadonlyOrigin && len(st.NoReportChannelSessions) == 0 && !st.Change && st.PR == "" && len(st.PRs) == 0 && st.Delivery == nil &&
 		st.Deploy == nil && len(st.Deployments) == 0 && !st.Verified && st.Check == nil && st.PRStatus == nil && len(st.EarlierPRStatus) == 0 && st.CreationRun == nil && !st.hasTaskRuntime()
 }
 
@@ -715,7 +718,8 @@ func (s *Service) writeTaskStage(ctx context.Context, id, stage, pr, kind string
 		t.Delivery = cur.Delivery
 		cur.applyRuntime(t)
 	}
-	s.todos.unlockMutated()
+	s.todos.unlockMutated(id)
+	s.syncTaskRuntimeWork(ctx, id, cur)
 	s.todosChanged(ctx)
 	return true
 }
@@ -781,13 +785,20 @@ func (s *Service) loadStagesLocked(ctx context.Context) bool {
 // readonlyStage reads one persisted dispatch flag. A failed load must not
 // silently turn a read-only report into an ordinary one.
 func (s *Service) readonlyStage(ctx context.Context, id string) (bool, error) {
+	st, err := s.readonlyReportStage(ctx, id)
+	return st.Readonly, err
+}
+
+func (s *Service) readonlyReportStage(ctx context.Context, id string) (todoStage, error) {
 	b := &s.reports
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !s.loadStagesLocked(ctx) {
-		return false, fmt.Errorf("could not verify the task mode; retry the report or review")
+		return todoStage{}, fmt.Errorf("could not verify the task mode; retry the report or review")
 	}
-	return b.stages[id].Readonly, nil
+	st := b.stages[id]
+	st.NoReportChannelSessions = slices.Clone(st.NoReportChannelSessions)
+	return st, nil
 }
 
 // todoStages are the kept stages, for the todos as they are read.
@@ -874,19 +885,16 @@ func (s *Service) sendReports() {
 		}
 		keep = append(keep, it)
 	}
+	for _, list := range [][]*reportItem{keep, asks} { // pending is a map: a deferred decision's card keeps its place too
+		sort.SliceStable(list, func(i, j int) bool {
+			a, b := list[i], list[j] // identical timestamps stay in a stable, repost-safe order
+			return cmp.Or(cmp.Compare(reportOrder[a.state], reportOrder[b.state]), a.at.Compare(b.at), cmp.Compare(a.todo, b.todo)) < 0
+		})
+	}
 	if len(keep) == 0 {
 		s.requeueReports(s.postReportAsks(asks), false)
 		return
 	}
-	sort.SliceStable(keep, func(i, j int) bool {
-		if a, b := reportOrder[keep[i].state], reportOrder[keep[j].state]; a != b {
-			return a < b
-		}
-		if !keep[i].at.Equal(keep[j].at) {
-			return keep[i].at.Before(keep[j].at)
-		}
-		return keep[i].todo < keep[j].todo // identical timestamps stay in a stable, repost-safe order
-	})
 	var cards []*botcard.Card
 	var fallbacks []string
 	if f.ReportSteps {

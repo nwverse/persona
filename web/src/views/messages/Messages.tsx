@@ -14,6 +14,7 @@ import { accountTitle, larkAccounts, useLarkAccounts, type LarkAccountsState } f
 import { useLarkDisplayState } from "../../lib/lark-display";
 import { entryOf, type LarkEntry } from "../../lib/lark-history";
 import { lazyPage } from "../../lib/lazy-page";
+import { firstCharacter } from "../../lib/first-character";
 import { machineWithHub } from "../../lib/mesh";
 import {
   messagingAvatarUrl,
@@ -70,6 +71,7 @@ import {
   MESSAGES_SETTINGS,
   projectMessagesWorkspaceToolbar,
 } from "./messages-workspace-placements";
+import { MESSAGES_HEADER_CLASS, messagesRowClass } from "./MessagesAtoms";
 
 const SETTINGS = "/settings?tab=messaging";
 
@@ -455,7 +457,7 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
 
   return (
     <div ref={shellRef} className="@container flex h-full flex-col">
-      <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
+      <header className={MESSAGES_HEADER_CLASS}>
         {/* host-owned sidebar navigation toggle */}
         <IconButton icon="sidebar" label={t("messages.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
         {open && (
@@ -670,7 +672,7 @@ function SourceAvatar({ sourceId, name, row, account, size }: {
       style={{ width: size, height: size }}
       className="flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-field text-submeta font-semibold text-ink-2"
     >
-      {src ? <SignedImg src={src} alt={name} className="size-full object-cover" /> : (name.trim().slice(0, 1).toUpperCase() || "?")}
+      {src ? <SignedImg src={src} alt={name} className="size-full object-cover" /> : (firstCharacter(name).toUpperCase() || "?")}
     </span>
   );
 }
@@ -1145,8 +1147,7 @@ function PinnedShelf({ items, selected, account, mutes, machineMap }: {
 
 /** One conversation from a generic `contributes.messaging` source, with source badge when mixed with other streams. */
 function conversationRowClass(selected: boolean) {
-  return cx("flex scroll-my-3 items-center gap-3 rounded-control px-2.5 py-2.5 -outline-offset-2 transition-colors",
-    selected ? "bg-accent/10" : "hover:bg-hover");
+  return messagesRowClass(selected);
 }
 
 const MessagingRow = memo(function MessagingRow({

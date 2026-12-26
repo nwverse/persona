@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
 	"net/url"
 	"strconv"
@@ -9,11 +8,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/cardreport"
+	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
+	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/todo/boardview"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -93,27 +94,7 @@ type listedTodo struct {
 
 // askEvidenceLink returns raw when it is a valid http(s) URL and not merely the to-do's own /todos/<id> page.
 func askEvidenceLink(raw, web, todoID string) string {
-	u := validWebURL(raw)
-	if u == "" || isSelfTodoLink(u, web, todoID) {
-		return ""
-	}
-	return u
-}
-
-// isSelfTodoLink reports whether u points solely to todoID's own /todos/<id> page.
-func isSelfTodoLink(u, web, todoID string) bool {
-	if todoID == "" {
-		return false
-	}
-	if self := todoLink(web, todoID); self != "" && strings.TrimRight(u, "/") == strings.TrimRight(self, "/") {
-		return true
-	}
-	parsed, err := url.Parse(u)
-	if err != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return false
-	}
-	selfPath := deeplink.Todo(todoID)
-	return strings.TrimRight(parsed.EscapedPath(), "/") == selfPath || strings.TrimRight(parsed.Path, "/") == "/todos/"+todoID
+	return cardreport.AskEvidenceLink(raw, web, todoID)
 }
 
 // verificationDetails takes the owner's summary and deliverable from the current verification round.
@@ -121,34 +102,11 @@ func (w awaitingAccept) verificationDetails(web, verdict string) (summary, link 
 	if w.ask.Conclusion {
 		return "", ""
 	}
-	summary = strings.TrimSpace(w.ask.Reason)
-	var reviewedLink string
+	summaries, links := []string{w.ask.Reason}, []string{w.ask.Link}
 	if r := w.review; r != nil {
-		summary = cmp.Or(summary, strings.TrimSpace(r.Reason), strings.TrimSpace(r.Note))
-		reviewedLink = r.Link
+		summaries, links = append(summaries, r.Reason, r.Note), []string{r.Link, w.ask.Link}
 	}
-	if summary == strings.TrimSpace(verdict) {
-		summary = ""
-	}
-	for _, raw := range []string{reviewedLink, w.ask.Link} {
-		link = askEvidenceLink(raw, web, w.todo)
-		if link == "" {
-			continue
-		}
-		u, _ := url.Parse(link) // askEvidenceLink has validated it.
-		path := strings.TrimRight(u.EscapedPath(), "/")
-		if path == "/todos" && u.Query().Get("id") == w.todo {
-			continue // An older hub linked to a task with a query parameter.
-		}
-		u.RawQuery, u.Fragment, u.ForceQuery = "", "", false
-		target := strings.TrimRight(u.String(), "/")
-		if isSelfTodoLink(target, web, w.todo) || (w.session != "" &&
-			(target == sessionLink(web, w.machine, w.session, false) || (web == "" && path == deeplink.Session(w.machine, w.session)))) {
-			continue
-		}
-		return summary, link
-	}
-	return summary, ""
+	return cardreport.VerificationDetails(summaries, links, verdict, web, w.todo, w.machine, w.session)
 }
 
 // todoAsks are the open asks by to-do id, in the request's language: the ones the briefing lists (not passed, not ended,
@@ -160,141 +118,142 @@ func (s *Service) todoAsks(ctx context.Context) map[string]todoAsk {
 func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids map[string]bool) map[string]todoAsk {
 	out := map[string]todoAsk{}
 	rounds := s.acceptanceRoundsOf(ctx, false, ids, true)
-	if len(rounds) == 0 {
-		s.addExpiredQuestionAsks(ctx, ids, out)
-		return out
-	}
-	l, web := s.botLang(ctx), s.webBase(ctx)
 	for _, w := range rounds {
-		a := todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{
-			Outcome: w.ask.Outcome,
-			Verdict: clip(oneLine(verdictText(l, &w.ask, w.delivery)), decisionSummaryMaxRunes),
-			AskedAt: w.ask.AskedAt,
-		}}
-		if answerBlocked(&w.ask) { // recorded, refused before anything was typed: open until answered again (#25490)
-			a.Delivery, a.Chosen = "blocked", w.ask.Chosen
-		}
-		var agents []TodoAgent
-		if !w.ask.Conclusion {
-			a.Summary, a.Link = w.verificationDetails(web, a.Verdict)
-			a.Links = append([]visualLink(nil), w.ask.Links...)
-			if w.review != nil {
-				a.Links = append([]visualLink(nil), w.review.Links...)
-			}
-		} else {
-			a.Link = askEvidenceLink(w.ask.Link, web, w.todo)
-			a.Links = append([]visualLink(nil), w.ask.Links...)
-		}
-		if decideAsk(&w.ask) {
-			a.Recommend = w.ask.Recommend
-			if w.ask.OutsideID == "" {
-				if task, ok := s.todoNow(w.todo); ok {
-					agents = task.Agents
-					for _, option := range w.ask.Options {
-						if target := decisionTerminal(task, option.Label, w.ask.AskedAt); target != nil {
-							a.ResumeTerminal, a.TerminalOption = boardview.DecisionTerminal(target.MachineID, target.SessionID), option.Label
-							break
-						}
-					}
-					if ref := w.ask.ResumeTerminal; a.ResumeTerminal == nil && ref != nil {
-						if ag, bound := findActiveLinkedAgent(task, ref.MachineID, ref.SessionID); bound && !ag.LinkedAt.After(w.ask.AskedAt) {
-							a.ResumeTerminal = boardview.DecisionTerminal(ref.MachineID, ref.SessionID)
-						}
-					}
-				}
-			}
-			a.Question, a.Responses, a.Response = decisionFullQuestion(&w.ask), ownerResponses, w.ask.Response
-			a.Headline, a.Detail = decisionHeadlineAndDetail(&w.ask)
-			// question goes on with the follow-up preview and the visual evidence, which the parts leave to their own fields.
-			a.FollowUpPreview = formatCompositeFollowUpsSection(l, &w.ask, nil, false)
-			if a.FollowUpPreview != "" {
-				a.Question = strings.TrimPrefix(a.Question+"\n\n"+a.FollowUpPreview, "\n\n")
-			}
-			if w.ask.VisualEvidence.HasAny() {
-				a.VisualEvidence = w.ask.VisualEvidence.ToTodoView()
-				if task, ok := s.todoNow(w.todo); a.VisualEvidence != nil && ok && !s.askPolicyBlocked(ctx, task, &w.ask) {
-					for i := range a.VisualEvidence.Screenshots {
-						shot := &a.VisualEvidence.Screenshots[i]
-						if shot.FileIndex > 0 {
-							shot.ImageURL = "/api/v1/todos/" + url.PathEscape(w.todo) + "/images/decision-" +
-								w.ask.AskedAt.UTC().Format(time.RFC3339Nano) + "-" + strconv.Itoa(shot.FileIndex-1)
-						}
-					}
-				}
-				if plain := formatVisualEvidencePlain(l, w.ask.VisualEvidence); plain != "" {
-					a.Question = strings.TrimPrefix(a.Question+"\n\n"+plain, "\n\n")
-				}
-			}
-			a.ForBriefing = w.ask.ForBriefing
-			a.WhyOwner, a.Options, a.CostOfWaiting = w.ask.WhyOwner, fullDecisionOptions(&w.ask), fullCostOfWaiting(&w.ask)
-			if w.ask.Answer == nil {
-				a.Options = permconfirm.RefreshAskOptionOffers(a.Options, func() *assistantwire.TodoExecutionPermission {
-					task, _ := s.todoNow(w.todo)
-					return s.executionOffer(ctx, task)
-				})
-			}
-			a.From, a.Stands, a.Background = w.ask.From, w.ask.Stands, backgroundText(l, loc, &w.ask)
-			if w.ask.OutsideID != "" { // raised outside a supervisor: who raised it, and its caller's background as where it stands (#23241)
-				a.From, a.Stands, a.Outside = nil, w.ask.OutsideBackground, &assistantwire.TodoDecisionOutside{Kind: outsideKind(&w.ask), Name: w.ask.OutsideSource}
-			}
-			if suggestion := s.askSuggestion(ctx, w.todo, &w.ask, l); suggestion != nil {
-				a.Suggestion = boardview.DecisionSuggestion(*suggestion)
-			}
-			switch {
-			case !w.ask.Deadline.IsZero() && w.ask.Reversible && w.ask.DueAt.IsZero() && a.Recommend != "" && !w.ask.manualTerminalRecommendation(agents) && !answerBlocked(&w.ask):
-				a.Deadline, a.Default = w.ask.Deadline, defaultTaken
-			case w.ask.WhyOwner != "" || !w.ask.Deadline.IsZero():
-				// Never taken: it cannot be undone, others will see it, the owner asked for the background first, its
-				// default did not reach the agent, or its answer is recorded (blocked: no default and no deadline, #25490).
-				a.Default = defaultNever
-				// Kept once handled at or after it (the reminder, a default that failed there): the decision still waits and
-				// its row says by how long (#18758). One handled before it (the owner answered, asked for the background) has
-				// nothing more to happen at it and stays unlisted. By the record, not the clock, so the list stays the same
-				// bytes while nothing changes.
-				if d := w.ask.Deadline; !d.IsZero() && !answerBlocked(&w.ask) && (w.ask.DueAt.IsZero() || !w.ask.DueAt.Before(d)) {
-					a.Deadline = d
-				}
-			}
-		}
-		a.Risk = askRisk(&w.ask, agents)
-		out[w.todo] = a
+		out[w.todo] = s.projectTodoAsk(ctx, loc, w)
 	}
 	s.addExpiredQuestionAsks(ctx, ids, out)
 	return out
 }
 
+// projectTodoAsk is the single owner-facing projection used by both persisted Journey reads and
+// a just-prepared Feishu decision. Keeping the round conversion here prevents their story revisions
+// from diverging on responses, defaults, risk, evidence detail, or unclipped option/cost text.
+func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awaitingAccept) todoAsk {
+	l, web := s.botLang(ctx), s.webBase(ctx)
+	a := todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{
+		Outcome: w.ask.Outcome,
+		Verdict: clip(oneLine(verdictText(l, &w.ask, w.delivery)), decisionSummaryMaxRunes),
+		AskedAt: w.ask.AskedAt,
+	}}
+	if answerBlocked(&w.ask) { // recorded, refused before anything was typed: open until answered again (#25490)
+		a.Delivery, a.Chosen = "blocked", w.ask.Chosen
+	}
+	var agents []TodoAgent
+	if !w.ask.Conclusion {
+		a.Summary, a.Link = w.verificationDetails(web, a.Verdict)
+		a.Links = cardreport.AskEvidenceLinks(w.ask.Links, web, w.todo)
+		if w.review != nil {
+			a.Links = cardreport.AskEvidenceLinks(w.review.Links, web, w.todo)
+		}
+	} else {
+		a.Link = askEvidenceLink(w.ask.Link, web, w.todo)
+		a.Links = cardreport.AskEvidenceLinks(w.ask.Links, web, w.todo)
+	}
+	if decideAsk(&w.ask) {
+		a.Recommend = w.ask.Recommend
+		if w.ask.OutsideID == "" {
+			if task, ok := s.todoNow(w.todo); ok {
+				agents = task.Agents
+				for _, option := range w.ask.Options {
+					if target := decisionTerminal(task, option.Label, w.ask.AskedAt); target != nil {
+						a.ResumeTerminal, a.TerminalOption = boardview.DecisionTerminal(target.MachineID, target.SessionID), option.Label
+						break
+					}
+				}
+				if ref := w.ask.ResumeTerminal; a.ResumeTerminal == nil && ref != nil {
+					if ag, bound := findActiveLinkedAgent(task, ref.MachineID, ref.SessionID); bound && !ag.LinkedAt.After(w.ask.AskedAt) {
+						a.ResumeTerminal = boardview.DecisionTerminal(ref.MachineID, ref.SessionID)
+					}
+				}
+			}
+		}
+		a.Question, a.Responses, a.Response = decisionFullQuestion(&w.ask), ownerResponses, w.ask.Response
+		a.Headline, a.Detail = decisionHeadlineAndDetail(&w.ask)
+		// question goes on with the follow-up preview and the visual evidence, which the parts leave to their own fields.
+		a.FollowUpPreview = formatCompositeFollowUpsSection(l, &w.ask, nil, false)
+		if a.FollowUpPreview != "" {
+			a.Question = strings.TrimPrefix(a.Question+"\n\n"+a.FollowUpPreview, "\n\n")
+		}
+		if w.ask.VisualEvidence.HasAny() {
+			a.VisualEvidence = w.ask.VisualEvidence.ToTodoView()
+			if task, ok := s.todoNow(w.todo); a.VisualEvidence != nil && ok && !s.askPolicyBlocked(ctx, task, &w.ask) {
+				for i := range a.VisualEvidence.Screenshots {
+					shot := &a.VisualEvidence.Screenshots[i]
+					if shot.FileIndex > 0 {
+						shot.ImageURL = "/api/v1/tasks/" + url.PathEscape(w.todo) + "/images/decision-" +
+							w.ask.AskedAt.UTC().Format(time.RFC3339Nano) + "-" + strconv.Itoa(shot.FileIndex-1)
+					}
+				}
+			}
+			if plain := formatVisualEvidencePlain(l, w.ask.VisualEvidence); plain != "" {
+				a.Question = strings.TrimPrefix(a.Question+"\n\n"+plain, "\n\n")
+			}
+		}
+		a.ForBriefing = w.ask.ForBriefing
+		a.WhyOwner, a.Options, a.CostOfWaiting = w.ask.WhyOwner, fullDecisionOptions(&w.ask), fullCostOfWaiting(&w.ask)
+		if hasFindingDropOption(a.Options) {
+			a.Options, a.Question = decisionformat.NoteFindingDrops(l, a.Options, a.Question)
+		}
+		if w.ask.Answer == nil {
+			a.Options = permconfirm.RefreshAskOptionOffers(ctx, w.todo, a.Options, func() *assistantwire.TodoExecutionPermission {
+				task, _ := s.todoNow(w.todo)
+				return s.executionOffer(ctx, task)
+			})
+		}
+		a.From, a.Stands, a.Background = w.ask.From, w.ask.Stands, backgroundText(l, loc, &w.ask)
+		if w.ask.OutsideID != "" { // raised outside a supervisor: who raised it, and its caller's background as where it stands (#23241)
+			a.From, a.Stands, a.Outside = nil, w.ask.OutsideBackground, &assistantwire.TodoDecisionOutside{Kind: outsideKind(&w.ask), Name: w.ask.OutsideSource}
+		}
+		if suggestion := s.askSuggestion(ctx, w.todo, &w.ask, l); suggestion != nil {
+			a.Suggestion = boardview.DecisionSuggestion(*suggestion)
+		}
+		takes := !findingDropCard(w.ask.Reason, w.ask.Options) && !grantsByPress(w.ask.Options, w.ask.Recommend) && w.ask.Reversible && a.Recommend != "" && !w.ask.manualTerminalRecommendation(agents)
+		a.Deadline, a.Default = askround.DecisionDeadline(w.ask.Deadline, w.ask.DueAt, takes, w.ask.WhyOwner != "", answerBlocked(&w.ask))
+	}
+	a.Risk = askRisk(&w.ask, agents)
+	return a
+}
+
 // askRisk is open when answering requires the owner's terminal, cannot be undone, is visible to others,
 // triggers a composite follow-up send, or attaches visual evidence requiring visual inspection.
-// cannotUndo uses the raw deadline, including after the list stops showing it. The list's ask carries it and the view's decision reads it from there (todo/projection), so whatever answers a
+// CannotUndo uses the raw deadline, including after the list stops showing it. The list's ask carries it and the view's decision reads it from there (todo/projection), so whatever answers a
 // decision, a row or a push about it, can keep this one rule.
 func askRisk(a *acceptAsk, agents []TodoAgent) string {
-	if a.manualTerminalRecommendation(agents) || a.OutsideID != "" && !a.Reversible || cannotUndo(a.WhyOwner, a.Deadline, a.Reversible) || hasOptionFollowUps(a) || a.VisualEvidence.HasAny() {
+	if findingDropCard(a.Reason, a.Options) || a.manualTerminalRecommendation(agents) || a.OutsideID != "" && !a.Reversible || directionwake.CannotUndo(a.Deadline, a.Reversible, neverDefault(a.WhyOwner)) || hasOptionFollowUps(a) || a.VisualEvidence.HasAny() {
 		return assistantwire.OwnerAskRiskOpen
 	}
 	return assistantwire.OwnerAskRiskSafe
 }
 
+// briefingHolds is each decision held for a briefing at the current Can wait SLA and when the hold ends (zero when
+// aging is disabled), read once under s.accept.mu: take it before s.todos.mu, never under it (#39237).
+func (s *Service) briefingHolds() func(string) (bool, time.Time) {
+	cfg, _ := s.cachedSettingsRead()
+	s.accept.mu.Lock()
+	defer s.accept.mu.Unlock()
+	return projection.BriefingHolds(s.loadAcceptLocked(context.Background()), s.accept.asks,
+		func(a *acceptAsk) (time.Time, bool) { return a.AskedAt, heldForBriefing(a) }, cfg.todosV2CanWaitSLAHours(), time.Now)
+}
+
 // askChanged: a to-do's ask came up, was taken or ended: the apps read the to-dos again ({"type":"todos"}) and the board
 // follows.
-func (s *Service) askChanged(context.Context) {
+func (s *Service) askChanged(ctx context.Context) {
+	s.todos.workCache.Invalidate()
 	s.trevision.changed()
 	s.todosPushSoon() // with the rest of the write that changed it
 	s.boardChanged()
 	s.directionTreeSoon()
+	if s.todosLoaded() && s.originWorkChanged() {
+		s.publish(context.WithoutCancel(ctx))
+	}
 }
 
-// pushDecision pushes task id's decision that waits for the owner and recommends an option (a "decide" push): what is to
+// pushDecisionErr pushes task id's decision that waits for the owner and recommends an option (a "decide" push): what is to
 // be decided and the option, in the words of its card, what the notification's OK needs to take it (the to-do, the
 // round), and how its push may answer it (the view's ask and lock-screen rule). True when the hub took it. None for a
 // decision without a recommendation (nothing for OK to take), for a task from a conversation of a space that redacts
-// (the lock screen says nothing of those) or a muted one.
-func (s *Service) pushDecision(ctx context.Context, id string) bool {
-	sent, _ := s.pushDecisionErr(ctx, id)
-	return sent
-}
-
-// pushDecisionErr is pushDecision that tells a push the hub did not take (the error: it may take it later) from one
-// that is not due (false, nil).
+// (the lock screen says nothing of those) or a muted one: those are not due (false, nil), and a push the hub did not
+// take is the error (it may take it later).
 func (s *Service) pushDecisionErr(ctx context.Context, id string) (bool, error) {
 	return s.pushDecisionAbout(ctx, id, time.Time{})
 }
@@ -304,7 +263,7 @@ func (s *Service) pushDecisionErr(ctx context.Context, id string) (bool, error) 
 func (s *Service) pushDecisionAbout(ctx context.Context, id string, overdueRound time.Time) (bool, error) {
 	a, ok := s.askCopy(id)
 	t, found := s.todoNow(id)
-	if !ok || !found || !decideAsk(&a) || a.Recommend == "" || !a.AcceptedAt.IsZero() ||
+	if !ok || !found || t.DoneAt != nil || !decideAsk(&a) || a.Recommend == "" || !a.AcceptedAt.IsZero() ||
 		a.OutsideID == "" && t.Origin == "" || !a.RecheckAt.IsZero() || ownerDecisionReturned(t.Supervision) {
 		return false, nil
 	}
@@ -320,7 +279,7 @@ func (s *Service) pushDecisionAbout(ctx context.Context, id string, overdueRound
 	if a.OutsideID != "" && sessionID == "" {
 		sessionID = s.settings(ctx).Main // a standalone decision opens the main chat's Needs you
 	}
-	if s.muted(here, sessionID) || s.selfPolicy(ctx, sessionID).Redact {
+	if s.muted(here, sessionID) || s.selfPolicy(ctx, sessionID).Redacts() {
 		return false, nil
 	}
 	l := s.lang(ctx)
@@ -341,6 +300,12 @@ func (s *Service) pushDecisionAbout(ctx context.Context, id string, overdueRound
 	for _, o := range a.Options {
 		n.Todo.Options = append(n.Todo.Options, o.Label)
 	}
+	if pushLinks := cardreport.DecisionPushLinks(a.Link, a.Links, s.webBase(ctx), id, a.MachineID, a.SessionID); len(pushLinks) > 0 {
+		n.Todo.Link = pushLinks[0].URL
+		for _, lk := range pushLinks {
+			n.Body += "\n" + cardreport.FormatDecisionPushLink(l, lk)
+		}
+	}
 	if d := a.deadlineText(l, s.location(ctx), time.Now(), t.Agents); d != "" && a.AgentReply == nil {
 		n.Body += "\n" + d
 	}
@@ -352,16 +317,20 @@ func (s *Service) pushDecisionAbout(ctx context.Context, id string, overdueRound
 	// there is news, and a tap opens it, with no answer to give from there (exitPolicy; a track that redacts is not
 	// pushed, above). The recommended label stays in the payload for the app, which the lock screen does not show.
 	space, _ := s.selfSpace(ctx, sessionID)
-	if s.exitPolicy(ctx, n.Title+"\n"+n.Body+"\n"+strings.Join(n.Todo.Options, "\n"), sessionID, space).Redact {
+	if s.exitPolicy(ctx, n.Title+"\n"+n.Body+"\n"+strings.Join(n.Todo.Options, "\n"), sessionID, space).Redacts() {
 		n.Title, n.Body = s.redactedNotice(ctx, l, space)
-		n.Todo.Options, n.Todo.Lockscreen = nil, assistantwire.OwnerAskLockscreenOpenOnly
+		n.Todo.Options, n.Todo.Lockscreen, n.Todo.Link = nil, assistantwire.OwnerAskLockscreenOpenOnly, ""
 	}
-	res, err := s.hub.NotifyRequest(ctx, NotifyRequest{Notification: n})
+	cardSource := decisionCardSource(a.WhyOwner)
+	notifyCtx := withCardLedger(ctx, cardSource, n.SessionID)
+	res, err := s.hub.NotifyRequest(notifyCtx, NotifyRequest{Notification: n})
 	if err != nil {
-		s.logf("task %s: decision push: %v", id, err)
+		if s.accept.unsent.Due(id, err, time.Now()) { // the sweep tries again every minute
+			s.logf("task %s: decision push: %v", id, err)
+		}
 		return false, err
 	}
-	s.noteCardResult(ctx, decisionCardSource(a.WhyOwner), n, res)
+	s.noteCardResult(notifyCtx, cardSource, n, res)
 	return true, nil
 }
 

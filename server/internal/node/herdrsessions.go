@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	termherdr "github.com/nwverse/persona/server/internal/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,12 +20,6 @@ import (
 // codec/trimming/filtering are in termhost/herdr/blocked_sessions.go. This file keeps Node state, stream teardown
 // and the herdr.sessions.list RPC; blocked panes are skipped and their IDs remembered so transcripts stay off the
 // offline list; assistant and kept sessions are exempt.
-
-const blockedHerdrSessionsFile = termherdr.BlockedSessionsFile
-
-const maxHerdrBlockedIDs = termherdr.MaxBlockedIDs
-
-type blockedHerdrSessionsDisk = termherdr.BlockedSessionsDisk
 
 // setBlockedHerdrSessions applies the hub's blocked named herdr sessions list.
 func (n *Node) setBlockedHerdrSessions(names []string) {
@@ -53,7 +47,7 @@ func (n *Node) setBlockedHerdrSessions(names []string) {
 				n.herdrBlockedIDs[sid] = sess
 			}
 		}
-		trimHerdrBlockedIDsLocked(n.herdrBlockedIDs)
+		termherdr.TrimBlockedIDs(n.herdrBlockedIDs)
 	}
 	n.herdrSessionsBlocked = clean
 	changed := !slices.Equal(before, clean)
@@ -168,7 +162,7 @@ func (n *Node) noteHerdrSessionID(sid, sess string) {
 		return
 	}
 	n.herdrBlockedIDs[sid] = sess
-	trimHerdrBlockedIDsLocked(n.herdrBlockedIDs)
+	termherdr.TrimBlockedIDs(n.herdrBlockedIDs)
 	n.mu.Unlock()
 	n.saveBlockedHerdrSessions()
 	forgetOfflineScan()
@@ -210,20 +204,18 @@ func (n *Node) claudeProcHerdrSession(c claudeProc) string {
 	return herdr.EnvSession(func(name string) string { return env[name] })
 }
 
-func trimHerdrBlockedIDsLocked(m map[string]string) { termherdr.TrimBlockedIDs(m) }
-
 func (n *Node) loadBlockedHerdrSessions() {
 	if n.dir == "" {
 		return
 	}
-	b, err := os.ReadFile(filepath.Join(n.dir, blockedHerdrSessionsFile))
+	b, err := os.ReadFile(filepath.Join(n.dir, termherdr.BlockedSessionsFile))
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			n.logger.Printf("blocked herdr sessions: %v", err)
 		}
 		return
 	}
-	var disk blockedHerdrSessionsDisk
+	var disk termherdr.BlockedSessionsDisk
 	if err := json.Unmarshal(b, &disk); err != nil {
 		n.logger.Printf("blocked herdr sessions: %v", err)
 		return
@@ -238,7 +230,7 @@ func (n *Node) saveBlockedHerdrSessions() {
 		return
 	}
 	n.mu.Lock()
-	disk := blockedHerdrSessionsDisk{
+	disk := termherdr.BlockedSessionsDisk{
 		Blocked:  slices.Clone(n.herdrSessionsBlocked),
 		Sessions: make(map[string]string, len(n.herdrBlockedIDs)),
 	}
@@ -250,7 +242,7 @@ func (n *Node) saveBlockedHerdrSessions() {
 		disk.Blocked = []string{}
 	}
 	b, _ := json.Marshal(disk)
-	if err := writeFileAtomic(filepath.Join(n.dir, blockedHerdrSessionsFile), b); err != nil {
+	if err := writeFileAtomic(filepath.Join(n.dir, termherdr.BlockedSessionsFile), b); err != nil {
 		n.logger.Printf("blocked herdr sessions: %v", err)
 	}
 }

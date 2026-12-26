@@ -6,12 +6,13 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/sessionexec"
 	"github.com/nwverse/persona/server/internal/sessionhistory"
 	"github.com/nwverse/persona/server/internal/sessionhistory/historyread"
 	"github.com/nwverse/persona/server/internal/sessionhistory/historywire"
@@ -26,7 +27,7 @@ import (
 // caps.history. History rows are only read: they never enter the live list.
 
 // runtimeHistoryTimeout bounds one runtime's answer to one sessions.history page.
-var runtimeHistoryTimeout = 30 * time.Second
+const runtimeHistoryTimeout = 30 * time.Second
 
 // The node names its built-in sources. The hub relays these strings unchanged;
 // the canonical constants live with the history rules in sessionexec.
@@ -35,9 +36,6 @@ const (
 	historySourceOmp    = sessionexec.HistorySourceOmp
 	historySourceCursor = sessionexec.HistorySourceCursor
 )
-
-// historyParams is the node-facing alias of the core request record.
-type historyParams = sessionexec.HistoryParams
 
 func init() { nodeRPC("sessions.history", (*Node).sessionsHistory) } // sessions active in a time window, inactive ones too
 
@@ -71,7 +69,7 @@ func (n *Node) sessionsHistory(ctx context.Context, raw json.RawMessage) (histor
 	if err := n.state.loaded(ctx); err != nil {
 		return historywire.Answer{}, err
 	}
-	linkedCursor := n.cursorPanes.linkedIDs()
+	linkedCursor := n.cursorPanes.LinkedIDs()
 	exclude := func(s *proto.Session) bool {
 		return linkedCursor[s.SessionID] || (ownedOnly && !n.startedByPersona(s)) || n.listBlocked(s.SessionID, s.Cwd)
 	}
@@ -91,15 +89,9 @@ func (n *Node) sessionsHistory(ctx context.Context, raw json.RawMessage) (histor
 		local(historywire.SourceCodex, n.codexHistory(q, ownedOnly))
 	}
 	if wants(historywire.SourceRuntime) && n.runtimes != nil {
-		for _, h := range n.runtimes.ready() {
-			id := h.id()
-			if p.Runtime != "" && p.Runtime != id {
-				continue
-			}
-			part, state := n.runtimeHistory(ctx, h, q, exclude, nil)
-			parts = append(parts, part)
-			sources = append(sources, state)
-		}
+		asked := slices.DeleteFunc(n.runtimes.ready(), func(h *runtimeConn) bool { return p.Runtime != "" && p.Runtime != h.id() })
+		read, states := n.runtimesHistory(ctx, asked, q, exclude, nil)
+		parts, sources = append(parts, read...), append(sources, states...)
 	}
 	// The connected omp extension runs as an omp-<pid> runtime and already serves its full catalog through
 	// listHistory; the built-in omp disk scan covers stopped sessions with no extension connection. Dedup by id so
@@ -138,6 +130,13 @@ func (n *Node) historyItem(r historywire.Row) sessionhistory.Item[historywire.Ro
 // that only had started_at out of its requested window.
 func (n *Node) restoreHistoryOrigin(s *proto.Session) {
 	s.StartedByPersona = n.startedByPersona(s)
+}
+
+// runtimesHistory asks the runtimes for the page side by side, so it waits for the slowest and not for their sum.
+func (n *Node) runtimesHistory(ctx context.Context, asked []*runtimeConn, q historywire.Query, exclude, keep func(*proto.Session) bool) ([]sessionhistory.Part[historywire.Row], []historywire.SourceState) {
+	return historyread.SideBySide(asked, func(h *runtimeConn) (sessionhistory.Part[historywire.Row], historywire.SourceState) {
+		return n.runtimeHistory(ctx, h, q, exclude, keep)
+	})
 }
 
 // runtimeHistory asks one runtime for the page: not at all when it does not declare caps.history. A session the live
@@ -337,6 +336,9 @@ func (n *Node) codexHistory(q historywire.Query, ownedOnly bool) []sessionhistor
 			Cwd: m.cwd, Model: m.model, LastText: snippet(m.lastText), UpdatedAt: updated, Rev: c.st.Size(),
 			AgentSurface: m.surface, Title: threadTitle(c.home, c.thread), AgentName: filepath.Base(c.home),
 			Archived: c.archived, Capabilities: &proto.SessionCapabilities{Read: true},
+		}
+		if m.surface == transcript.SurfaceT3Code {
+			s.AgentName = "T3 Code"
 		}
 		untitled(&s, m)
 		out = append(out, n.historyItem(historywire.Row{Session: s, Source: historywire.SourceCodex, ActiveAt: updated}))

@@ -153,13 +153,15 @@ type backgroundRound struct {
 
 // partitionBackgroundRounds splits items at turn-starting user inputs (the same boundaries SettledTurnMask uses)
 // and classifies each group as a foldable background round or an ordinary/protected round. Leading items before the
-// first boundary form a non-foldable fragment.
+// first boundary form a non-foldable fragment. An automated input taken in while the owner's turn was still running
+// opens no group: that turn goes on, and its final answer stays with it (#38608).
 func partitionBackgroundRounds(items []proto.Item) []backgroundRound {
 	var bounds []int
 	for i := range items {
-		if isBackgroundRoundStart(items[i]) {
-			bounds = append(bounds, i)
+		if !isBackgroundRoundStart(items[i]) || len(bounds) > 0 && continuesOwnerTurn(items, bounds[len(bounds)-1], i) {
+			continue
 		}
+		bounds = append(bounds, i)
 	}
 	if len(bounds) == 0 {
 		return []backgroundRound{{start: 0, end: len(items), foldable: false, tail: true}}
@@ -231,7 +233,7 @@ func isQueuedOwnerInput(it proto.Item) bool {
 
 func isAutomatedBackgroundSourceKind(kind string) bool {
 	switch kind {
-	case proto.SourceSupervision, proto.SourceConversation, proto.SourcePatrol, proto.SourceFollowup,
+	case proto.SourceReaction, proto.SourceSupervision, proto.SourceConversation, proto.SourcePatrol, proto.SourceFollowup,
 		proto.SourceScheduledTask, proto.SourceNotice, proto.SourceExtension:
 		return true
 	}
@@ -303,6 +305,8 @@ func classifyBackgroundSource(group []proto.Item) (proto.FoldBackgroundCategory,
 			return "", false
 		}
 		switch src.Kind {
+		case proto.SourceReaction:
+			return proto.FoldCategoryNotice, silentReactionIndex(group) >= 0
 		case proto.SourceSupervision:
 			return proto.FoldCategorySupervision, true
 		case proto.SourceConversation:
@@ -450,7 +454,7 @@ func roundBoundaryFacts(group []proto.Item, pending, plans map[string]bool) time
 			continue
 		}
 	}
-	silentFinishIdx := -1
+	silentFinishIdx := silentReactionIndex(group)
 	if CompletedSilentSupervisionRound(group) {
 		silentFinishIdx = silentSupervisionFinishIndex(group, pairedToolUses(group))
 	}
@@ -509,10 +513,11 @@ func roundBoundaryFacts(group []proto.Item, pending, plans map[string]bool) time
 			}
 		}
 	}
-	// Plan A (#36137): every non-user round without an active owner-action requirement is background activity,
-	// including a substantive acceptance closeout or dispatch summary. A prose conclusion therefore never splits a
-	// fold run; the genuine hard boundaries above (owner signals, live cards/plans, owner-facing tools, terminal
-	// errors) are the only things that keep a round visible.
+	// A formal reply is written for the owner whoever started the round, so only an explicit quiet close folds it
+	// (#38608). Plan A (#36137) still folds the rounds that end without one.
+	if visibleFormalReply(group) >= 0 {
+		facts.OwnerContent = true
+	}
 	return facts
 }
 
@@ -881,7 +886,8 @@ func FoldNodePage(f *File, page []proto.Item, rawParams json.RawMessage, foldWor
 		if pending != nil {
 			ids = pending()
 		}
-		page = FoldBackground(page, NewBackgroundFoldOptions(ids, TailRoundLive(page)))
+		tailLive := TailRoundLive(page)
+		page = MarkFormalReplies(FoldBackground(page, NewBackgroundFoldOptions(ids, tailLive)), !tailLive && beforeSeq == 0)
 	}
 	if foldWork {
 		return f.FoldPage(page, beforeSeq == 0)

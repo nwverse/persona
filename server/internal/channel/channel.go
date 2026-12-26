@@ -264,6 +264,9 @@ type View struct {
 	Error           string       `json:"error,omitempty"`
 	Account         *Account     `json:"account,omitempty"`
 	Description     string       `json:"description,omitempty"`
+	OwnerReply      bool         `json:"owner_reply,omitempty"`
+	DefaultPurpose  string       `json:"default_purpose,omitempty"`
+	SendTools       []string     `json:"send_tools,omitempty"`
 	Capabilities    Capabilities `json:"capabilities"`
 	Target          *Target      `json:"target,omitempty"` // saved default destination, with the channel default when unset
 	ThreadMode      ThreadMode   `json:"thread_mode,omitempty"`
@@ -365,9 +368,33 @@ type Item struct {
 	Kind      Kind   `json:"kind"`
 	Connector string `json:"connector,omitempty"`
 	// Bind is how its connector signs in, for the app's words: qr, code or fields (the default).
-	Bind         Bind         `json:"bind,omitempty"`
-	Description  string       `json:"description,omitempty"`
-	Capabilities Capabilities `json:"capabilities"`
+	Bind           Bind         `json:"bind,omitempty"`
+	Description    string       `json:"description,omitempty"`
+	OwnerReply     bool         `json:"owner_reply,omitempty"`
+	DefaultPurpose string       `json:"default_purpose,omitempty"`
+	SendTools      []string     `json:"send_tools,omitempty"`
+	Capabilities   Capabilities `json:"capabilities"`
+}
+
+// AllowedChannelPurpose reports whether p is an accepted channel default or per-message purpose.
+func AllowedChannelPurpose(p string) bool {
+	return p == "" || p == "lark.agent" || p == "assistant"
+}
+
+// EffectiveDefaultPurpose returns the model-configuration purpose for newly opened non-main conversations on v.
+func (v View) EffectiveDefaultPurpose() string {
+	if p := strings.TrimSpace(v.DefaultPurpose); p != "" {
+		return p
+	}
+	if v.ID == "larkx" {
+		return "lark.agent"
+	}
+	return ""
+}
+
+// IsOwnerReply reports whether v posts answers back into the source chat as the owner themselves.
+func (v View) IsOwnerReply() bool {
+	return v.OwnerReply || v.ID == "larkx"
 }
 
 // Validate checks a contribution on its own (the ids other plugins use are the registry's).
@@ -387,6 +414,16 @@ func (it Item) Validate() error {
 		return fmt.Errorf("channel %s: bind is qr, code or fields", it.ID)
 	case it.Bind != "" && it.Connector == "":
 		return fmt.Errorf("channel %s: bind without a connector to sign in with", it.ID)
+	case !AllowedChannelPurpose(it.DefaultPurpose):
+		return fmt.Errorf("channel %s: default_purpose %q: lark.agent or assistant", it.ID, it.DefaultPurpose)
+	case len(it.SendTools) > 8:
+		return fmt.Errorf("channel %s: send_tools: at most 8 tools", it.ID)
+	}
+	for _, tool := range it.SendTools {
+		trimmed := strings.TrimSpace(tool)
+		if trimmed == "" || utf8.RuneCountInString(trimmed) > 64 {
+			return fmt.Errorf("channel %s: send_tools: each tool name must be 1 to 64 characters", it.ID)
+		}
 	}
 	return it.Capabilities.Validate()
 }
@@ -443,6 +480,24 @@ const (
 // CodeCannotSend: there is nowhere to send to yet (WeChat before the owner's first message).
 const CodeCannotSend = "cannot_send"
 
+// NormalizedModelOverride is a trimmed copy of o, or nil when o names nothing.
+func NormalizedModelOverride(o *wire.ChannelModelOverride) *wire.ChannelModelOverride {
+	if o == nil {
+		return nil
+	}
+	n := wire.ChannelModelOverride{
+		Launcher: strings.TrimSpace(o.Launcher),
+		Runtime:  strings.TrimSpace(o.Runtime),
+		Model:    strings.TrimSpace(o.Model),
+		Effort:   strings.TrimSpace(o.Effort),
+		Channel:  strings.TrimSpace(o.Channel),
+	}
+	if n == (wire.ChannelModelOverride{}) {
+		return nil
+	}
+	return &n
+}
+
 // Message is the owner's message, as a channel hands it to the hub.
 type Message struct {
 	ID          string   `json:"id"`
@@ -453,22 +508,31 @@ type Message struct {
 	ChatKind    ChatKind `json:"chat_kind,omitempty"`
 	ChatMembers int      `json:"chat_members,omitempty"` // the chat's members, the owner included; 0 unknown
 	TopicID     string   `json:"topic_id,omitempty"`
-	Context     string   `json:"context,omitempty"`
-	Owner       *bool    `json:"owner,omitempty"`
+	// TopicRoot is the verified group-topic root for a visitor request; routing metadata, never owner context.
+	TopicRoot string `json:"topic_root,omitempty"`
+	Context   string `json:"context,omitempty"`
+	Owner     *bool  `json:"owner,omitempty"`
 	// Guest is an opt-in private-DM visitor descriptor. The manager verifies it; it is not owner authority.
-	Guest       *wire.ChannelGuestIdentity `json:"guest,omitempty"`
-	Images      []Blob                     `json:"images,omitempty"`
-	Files       []Blob                     `json:"files,omitempty"`
-	Quote       string                     `json:"quote,omitempty"`
-	Forward     string                     `json:"forward,omitempty"`
-	ReplyTo     string                     `json:"reply_to,omitempty"`
-	Thread      string                     `json:"thread,omitempty"` // the chat app's thread, an opaque key (Capabilities.Threads)
-	DefaultTags []string                   `json:"default_tags,omitempty"`
-	Tier        string                     `json:"tier,omitempty"`
-	Unsupported []string                   `json:"unsupported,omitempty"`
+	Guest          *wire.ChannelGuestIdentity `json:"guest,omitempty"`
+	Images         []Blob                     `json:"images,omitempty"`
+	Files          []Blob                     `json:"files,omitempty"`
+	Quote          string                     `json:"quote,omitempty"`
+	Forward        string                     `json:"forward,omitempty"`
+	ReplyTo        string                     `json:"reply_to,omitempty"`
+	Thread         string                     `json:"thread,omitempty"` // the chat app's thread, an opaque key (Capabilities.Threads)
+	DefaultTags    []string                   `json:"default_tags,omitempty"`
+	Tier           string                     `json:"tier,omitempty"`
+	Purpose        string                     `json:"purpose,omitempty"`
+	ModelOverride  *wire.ChannelModelOverride `json:"model_override,omitempty"`
+	TargetOverride *Target                    `json:"target_override,omitempty"`
+	Unsupported    []string                   `json:"unsupported,omitempty"`
 
 	MachineID         string   `json:"machine_id,omitempty"`
 	CandidateMachines []string `json:"candidate_machines,omitempty"`
+	// GuestWindowRoute is an in-process routing hint set only by the assistant's full-session guest binder. It pairs the
+	// stable private-chat window key with the answer topic so one binding covers both. It never crosses the wire and a
+	// plugin payload cannot set it (json:"-").
+	GuestWindowRoute bool `json:"-"`
 }
 
 // Blob is a picture or a file (Data is base64 on the wire).
@@ -519,6 +583,8 @@ type (
 		ReplyTo string `json:"reply_to,omitempty"`
 		// Images are sent after Text, only to a channel with ImagesOut.
 		Images []Blob `json:"images,omitempty"`
+		// Ask is a question's buttons, only to a channel with asks: buttons.
+		Ask *wire.ChannelAsk `json:"ask,omitempty"`
 	}
 	SendResult struct {
 		MessageID string `json:"message_id,omitempty"`

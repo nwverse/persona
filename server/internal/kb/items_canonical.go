@@ -220,8 +220,8 @@ func linkToken(raw string) string {
 // alias or link token). old keeps its ID, its owner (Source) and its tagging; Sources gains its sources (an item
 // stored before items had sources first gets one for its owner). Its title, link, time, body and keys replace old's
 // only when its revision is newer (larksyncwire.Decide: higher, or the same revision with another body) or old had
-// no body yet; an older revision, arrived late, adds only its sources. The item is tagged again only when its title
-// or body changed.
+// no body yet; an older revision, arrived late, adds only its sources. The item is tagged again when its title or body
+// changes, or when a strong owner signal is added.
 //
 // It returns the item as stored now (old when nothing changed).
 func (e *Engine) mergeCanonical(old, it *Item, source string) (*Item, error) {
@@ -248,6 +248,9 @@ func (e *Engine) mergeCanonical(old, it *Item, source string) (*Item, error) {
 		signals := kbwire.CanonicalSignals(append(slices.Clone(old.Signals), it.Signals...))
 		if !slices.Equal(kbwire.CanonicalSignals(old.Signals), signals) {
 			next.Signals, changed = signals, true
+			if taggingSignalUpgrade(signals, old.Signals) {
+				next.TaggedAt = time.Time{}
+			}
 		}
 	}
 	statusOnly := old.Content == "" && it.Content == "" && it.BodyState != ""
@@ -272,6 +275,9 @@ func (e *Engine) mergeCanonical(old, it *Item, source string) (*Item, error) {
 		}
 		if !it.At.IsZero() {
 			next.At = it.At
+		}
+		if !it.EndAt.IsZero() {
+			next.EndAt = it.EndAt
 		}
 		if owner == source && it.Where != "" {
 			// Where it was seen is the owner's to say: another source's chat would hand the item to that source's
@@ -317,6 +323,9 @@ func keepCanonical(it, old *Item) {
 	it.Revision = max(it.Revision, old.Revision)
 	if it.Content == "" && it.BodyHash == "" && it.BodyState == "" {
 		it.Content, it.BodyHash = old.Content, old.BodyHash
+	}
+	if it.EndAt.IsZero() && !old.EndAt.IsZero() {
+		it.EndAt = old.EndAt
 	}
 }
 

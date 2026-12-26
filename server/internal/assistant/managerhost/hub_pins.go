@@ -20,12 +20,14 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/telemetry"
 )
 
 // ExternalHub resolves the hub URL and optional SPKI pin(s) for an assistant process not bound via manager.json.
@@ -348,15 +350,69 @@ func EntryDeadline(ctx context.Context, err error) error {
 	return &rpc.Error{Code: devicewire.CodeDeadline, Message: err.Error()}
 }
 
-// ServeRelayedHTTP executes a hub-relayed HTTPRequest against handler s and records the HTTPResponse.
+// DispatchError encodes zero-dispatch evidence onto err when err already carries rpc.ErrNotSent/ErrNotWritten,
+// while leaving post-dispatch or ambiguous errors uncertified.
+func DispatchError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	return buswire.EncodeDispatchError(err, EntryDeadline(ctx, err))
+}
+
+// BeforeDeviceDispatch certifies a manager-side refusal before any device call runs,
+// keeping deadline coding while preserving zero-dispatch evidence across the bus.
+func BeforeDeviceDispatch(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	return buswire.EncodeDispatchError(rpc.NotSent(err), EntryDeadline(ctx, err))
+}
+
+// FinishLogicalError certifies a logical-call error as not_dispatched only when
+// neither device dispatch nor any durable side effect occurred. Once a durable
+// or device-level side effect occurred, it strips any not_dispatched/not_sent
+// evidence and explicitly encodes delivered:"unknown" so the hub cannot turn a
+// subsequent transport offline/reconnecting code back into NotSent.
+func FinishLogicalError(err error, dispatched, sideEffect bool) error {
+	if err == nil {
+		return nil
+	}
+	if !dispatched && !sideEffect {
+		if buswire.DeliveredUnknown(err) {
+			return err
+		}
+		return rpc.NotSent(err)
+	}
+	if !sideEffect {
+		return err
+	}
+	var cp rpc.Error
+	if re, ok := errors.AsType[*rpc.Error](err); ok {
+		cp = *re
+	} else {
+		cp = rpc.Error{Message: err.Error()}
+	}
+	data := map[string]json.RawMessage{}
+	if len(cp.Data) != 0 && (json.Unmarshal(cp.Data, &data) != nil || data == nil) {
+		data = map[string]json.RawMessage{}
+	}
+	delete(data, "not_dispatched")
+	data["delivered"] = json.RawMessage(`"unknown"`)
+	cp.Data, _ = json.Marshal(data)
+	return &cp
+}
+
+// ServeRelayedHTTP executes a hub-relayed HTTPRequest against handler s and records the HTTPResponse. In the trace
+// the hub's call carried it is a span (telemetry.Relayed, #38442), named by its route once a route answers it.
 func ServeRelayedHTTP(ctx context.Context, s http.Handler, p assistantwire.HTTPRequest, withLang func(*http.Request) *http.Request, fallback func(context.Context) i18n.Lang) (assistantwire.HTTPResponse, error) {
 	target := p.Path
 	if p.Query != "" {
 		target += "?" + p.Query
 	}
-	ctx = p.WithContext(ctx)
+	ctx, done := telemetry.Relayed(p.WithContext(ctx), rpc.CallerTrace(ctx))
 	r, err := http.NewRequestWithContext(ctx, p.Method, target, bytes.NewReader(p.Body))
 	if err != nil {
+		done(http.StatusBadRequest)
 		return assistantwire.HTTPResponse{}, &rpc.Error{Code: bus.CodeInvalidParams, Message: err.Error()}
 	}
 	r.Header = p.CanonicalHeader()
@@ -380,6 +436,7 @@ func ServeRelayedHTTP(ctx context.Context, s http.Handler, p assistantwire.HTTPR
 	if w.status == 0 {
 		w.status = http.StatusOK
 	}
+	done(w.status)
 	return assistantwire.HTTPResponse{ShareAuthority: w.shareAuthority, AssistantShareAuthority: w.assistantShareAuthority, Status: w.status, Header: w.header, Body: w.body.Bytes()}.WithBodyGzip(p.AcceptBodyGzip), nil
 }
 

@@ -55,10 +55,23 @@ nonisolated extension APIClient {
     }
 
     /// A whole file's bytes (`/file/download`), for what is drawn from memory (images, PDFs); `maxBytes`: a bigger file
-    /// stops downloading there and fails.
-    func fileBytes(machine: String, path: String, cwd: String?, maxBytes: Int? = nil) async throws -> Data {
-        try await request("GET", "/api/v1/machines/\(machine)/file/download", query: ["path": path, "cwd": cwd ?? ""], timeout: 120,
-                          maxResponseBytes: maxBytes)
+    /// stops downloading there and fails. `within`: folders the computer confines the read to (an HTML page's files).
+    func fileBytes(machine: String, path: String, cwd: String?, within: [String] = [], maxBytes: Int? = nil) async throws -> Data {
+        try await request("GET", "/api/v1/machines/\(machine)/file/download", query: ["path": path, "cwd": cwd ?? ""],
+                          repeated: within.map { URLQueryItem(name: "within", value: $0) }, timeout: 120, maxResponseBytes: maxBytes)
+    }
+
+    /// A file beside an HTML page (`HTMLResources`, `HTMLPageServer`): `fileBytes` confined to `within`. On purpose, when the
+    /// computer answers that it cannot confine the read (409 `node_outdated`: an older Persona there), it is read again
+    /// without `within`, as before (docs/apple/ios.md「File viewer」). The app never takes a read as confined either way:
+    /// an older hub drops `within` without a word, so the path rules (`HTMLReadScope`, `HTMLPageSite.file`) still decide
+    /// what is asked for at all.
+    func pageFileBytes(machine: String, path: String, cwd: String?, within: [String], maxBytes: Int) async throws -> Data {
+        do {
+            return try await fileBytes(machine: machine, path: path, cwd: cwd, within: within, maxBytes: maxBytes)
+        } catch let e as APIError where !within.isEmpty && e.status == 409 && e.code == "node_outdated" {
+            return try await fileBytes(machine: machine, path: path, cwd: cwd, maxBytes: maxBytes)
+        }
     }
 }
 
@@ -114,12 +127,13 @@ nonisolated enum FilePaths {
 struct FileChips: View {
     @Environment(AppModel.self) private var model
     @Environment(\.fileScope) private var scope
+    @Environment(\.chatPin) private var pin
     var paths: [String]
     var open: (String) -> Void
 
     private var shown: [String] {
         guard let scope else { return [] }
-        return Array(paths.filter { model.filePresence.linkable($0, in: scope) }.prefix(6))
+        return Array(paths.filter { model.filePresence.shows($0, in: scope, on: pin) }.prefix(6))
     }
 
     var body: some View {
@@ -129,7 +143,7 @@ struct FileChips: View {
                 HStack(spacing: Theme.Space.sm) {
                     ForEach(shown, id: \.self) { p in
                         Button { open(p) } label: {
-                            LinkBadge(symbol: FileViewer.symbol(for: p),
+                            LinkBadge(symbol: FileViewer.symbol(for: p), symbolTint: FileGlyph(p).tint,
                                       text: (p as NSString).lastPathComponent.isEmpty ? p : (p as NSString).lastPathComponent)
                         }
                         .buttonStyle(.plain)
@@ -148,12 +162,13 @@ struct FileChips: View {
 struct LookUpFiles: ViewModifier {
     @Environment(AppModel.self) private var model
     @Environment(\.fileScope) private var scope
+    @Environment(\.chatPin) private var pin
     var paths: [String]
 
     func body(content: Content) -> some View {
         content.task(id: paths) {
             guard !paths.isEmpty, let scope else { return }
-            model.filePresence.ask(paths, in: scope, api: model.api(scope.machine.group))
+            model.filePresence.ask(paths, in: scope, api: model.api(scope.machine.group), on: pin)
         }
     }
 }
@@ -423,14 +438,19 @@ struct FileViewer: View {
                         history.append(ref)
                         ref = FileRef(group: ref.group, machineID: ref.machineID, path: (file.path as NSString).appendingPathComponent(e), cwd: ref.cwd)
                     } label: {
-                        Label(e, systemImage: e.hasSuffix("/") ? Theme.Icon.folder : FileViewer.symbol(for: e))
-                            .foregroundStyle(Color.primary)
+                        Label {
+                            Text(e)
+                        } icon: {
+                            ThemedIcon(FileViewer.symbol(for: e)).foregroundStyle(FileGlyph(e).tint ?? Color.primary)
+                        }
+                        .foregroundStyle(Color.primary)
                     }
                 }
                 .themedPage()
             case .html where !page.showSource:
-                HTMLFileView(html: page.text ?? "", path: file.path, fetch: page.fetch,
-                             scripts: page.htmlScripts, network: page.htmlNetwork, onLink: openLink)
+                HTMLFileView(html: page.text ?? "", path: file.path, fetch: page.fetch(within:), cwd: ref.cwd,
+                             home: model.machine(ref.machineRef)?.home, scripts: page.htmlScripts, network: page.htmlNetwork,
+                             onLink: openLink)
             case .notebook where !page.showSource && page.notebook != nil:
                 if let notebook = page.notebook { NotebookFileView(notebook: notebook) }
             case .table where !page.showSource:
@@ -669,7 +689,7 @@ struct FileViewer: View {
         switch page.kind {
         case .markdown:
             changeMode(page, title: page.showSource ? String(localized: "Render Markdown") : String(localized: "View Source [File Viewer 4731a3]"),
-                       symbol: page.showSource ? "doc.richtext" : Theme.Icon.code)
+                       symbol: page.showSource ? Theme.Icon.rendered : Theme.Icon.code)
         case .html:
             changeMode(page, title: page.showSource ? String(localized: "Preview as Web Page") : String(localized: "View Source [File Viewer 4731a3]"),
                        symbol: page.showSource ? Theme.Icon.document : Theme.Icon.code)
@@ -787,20 +807,8 @@ struct FileViewer: View {
     }
 
     static func symbol(for path: String) -> String {
-        switch (path as NSString).pathExtension.lowercased() {
-        case "md", "markdown", "txt": Theme.Icon.document
-        case "png", "jpg", "jpeg", "gif", "webp", "heic": "photo"
-        case "mp4", "mov", "m4v", "mpeg", "mpg", "webm", "mkv", "avi": Theme.Icon.video
-        case "mp3", "m4a", "aac", "wav", "flac", "aif", "aiff", "caf", "m4b", "ogg", "opus": Theme.Icon.voiceMessage
-        case "pdf": "doc.richtext"
-        case "doc", "docx", "pages", "rtf": Theme.Icon.document
-        case "xls", "xlsx", "numbers", "csv", "tsv": Theme.Icon.sheet
-        case "ppt", "pptx": Theme.Icon.slides
-        case "json", "yml", "yaml", "toml", "plist": "curlybraces"
-        case "zip", "gz", "tgz", "tar", "tbz2", "tbz", "txz", "tzst", "7z", "rar", "xz", "bz2", "zst": Theme.Icon.fileArchive
-        case "": path.hasSuffix("/") ? Theme.Icon.folder : Theme.Icon.file
-        default: Theme.Icon.code
-        }
+        if path.hasSuffix("/") { return Theme.Icon.folder }
+        return FileGlyph(path).symbol
     }
 }
 
@@ -962,13 +970,14 @@ final class FileViewerModel {
     }
 
     var text: String? { text_.isEmpty ? nil : text_.joined() }
-    /// A file on the same machine by its absolute path (an HTML page's pictures and style sheets, `HTMLResources`, and
-    /// what its script asks for, `HTMLPageServer`), up to `HTMLResources.maxFileBytes`.
-    var fetch: HTMLResources.Fetch {
+    /// A file on the same machine by its path (absolute, or `~/…` as `HTMLResources.Fetch` says; an HTML page's pictures and style sheets, `HTMLResources`, and
+    /// what its script asks for, `HTMLPageServer`), up to `HTMLResources.maxFileBytes`; the computer reads it only inside
+    /// `within` when that is not empty, and one that cannot is read as before (`APIClient.pageFileBytes`).
+    func fetch(within: [String]) -> HTMLResources.Fetch {
         let api = api, machine = ref.machineID, cwd = ref.cwd, inArchive = ref.entry != nil
         // A page from an archive: what it refers to is in the archive, not on the computer.
         return { path in
-            inArchive ? nil : try? await api?.fileBytes(machine: machine, path: path, cwd: cwd, maxBytes: HTMLResources.maxFileBytes)
+            inArchive ? nil : try? await api?.pageFileBytes(machine: machine, path: path, cwd: cwd, within: within, maxBytes: HTMLResources.maxFileBytes)
         }
     }
 

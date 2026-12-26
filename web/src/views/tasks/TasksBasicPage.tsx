@@ -12,13 +12,21 @@ import { multiManager, useRoster } from "../../lib/managers";
 import { navigate } from "../../lib/router";
 import { composing } from "../../lib/send-history";
 import { useStore } from "../../lib/store";
+import { recheckDecision } from "../../lib/todo-triage";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { ONE_PANE, useMedia } from "../../lib/viewport";
-import { Button, cx, IconButton, Loading, PageLoading, Spinner, toast } from "../../ui/atoms";
+import { Button, IconButton, Loading, PageLoading, Spinner, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { SearchField } from "../../ui/SearchField";
 import { onSegmentKey, SegmentedTrack } from "../../ui/Segmented";
 import { TreePaneSplitter } from "../../ui/TreePaneSplitter";
+import {
+  TaskListRowContent,
+  TASKS_FILTER_THUMB_CLASS,
+  TASKS_FILTER_TRACK_CLASS,
+  TasksFilterOptionFace,
+  tasksFilterOptionClass,
+} from "./TasksAtoms";
 import {
   createTask,
   filterTaskSummaries,
@@ -36,8 +44,10 @@ import {
   setCachedTaskList,
   shouldContinueTaskPaging,
   subscribeTaskCache,
+  taskActivityTime,
   taskCompositeKey,
   taskListApiFilter,
+  taskScopeLabel,
   taskStatusLabel,
   tasksSearchOnHub,
   taskPhaseTone,
@@ -58,6 +68,8 @@ import "./tasks-core.css";
 export interface TasksBasicPageProps {
   selectedId?: string;
   manager?: string;
+  /** Opened for one specific task (e.g. from a direction in the conversation sidebar): omit the middle task list column. */
+  standalone?: boolean;
   onToggleSidebar?: () => void;
 }
 
@@ -90,7 +102,8 @@ function waitSummary(task: TaskSummary): string {
   return taskWaitWords(task.wait);
 }
 
-export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSidebar }: TasksBasicPageProps) {
+export function TasksBasicPage({ selectedId, manager: routeManager, standalone, onToggleSidebar }: TasksBasicPageProps) {
+  const isStandaloneDetail = Boolean(standalone && selectedId);
   const { TasksPageSlot, useHasTasksSlot, useTasksSlot } = useTasksSlotSurface();
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const rolesOn = useStore((s) => s.assistant?.collaboration_roles === true);
@@ -173,6 +186,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
   const [newNotes, setNewNotes] = useState("");
   const [creating, setCreating] = useState(false);
   const [viewMode, setViewMode] = useState<TasksViewMode>(readTasksViewPref);
+  const [detailRevealTick, setDetailRevealTick] = useState(0);
   const quickInputRef = useRef<HTMLInputElement>(null);
   const quickCreateRetry = useRef<TaskCreateRetry>({});
   const fullCreateRetry = useRef<TaskCreateRetry>({});
@@ -186,9 +200,9 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
   const listPaneId = useId();
 
   const hasWorkspaceSlot = useHasTasksSlot("tasks.page");
-  const workspaceActive = hasWorkspaceSlot && viewMode === "workspace" && !kernelUnavailable;
+  const workspaceActive = !isStandaloneDetail && hasWorkspaceSlot && viewMode === "workspace" && !kernelUnavailable;
   const { fillers: activeWorkspaceFillers, pending: workspacePending } = useTasksSlot("tasks.page", workspaceActive);
-  const showBasic = !workspacePending && activeWorkspaceFillers.length === 0;
+  const showBasic = !isStandaloneDetail && !workspacePending && activeWorkspaceFillers.length === 0;
   const rail = useTasksRailCollapsed({ narrow });
   const isRailCollapsed = rail.collapsed;
   const splitPane = useTasksSplitWidth({
@@ -197,7 +211,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
   });
 
   // the detail and the session pane right of the tree (#30043), from the room the detail's host has
-  const panes = useTaskPaneLayout(detailHostRef, narrow, `${Boolean(selectedId)}:${narrow}`);
+  const panes = useTaskPaneLayout(detailHostRef, narrow, `${Boolean(selectedId)}:${narrow}:${isStandaloneDetail}`);
   // an Agent picked with Show here is kept while the Tasks page is open
   useEffect(() => clearShownTaskAgents, []);
 
@@ -225,6 +239,11 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
     setLoadMoreError(null);
     setEmptyAutoPages(0);
     setContinueEmptyPaging(false);
+
+    if (isStandaloneDetail) {
+      setLoading(false);
+      return;
+    }
 
     const ac = new AbortController();
     const prev = getCachedTaskList(listManager, filter, search);
@@ -289,7 +308,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
       loadMoreAbortRef.current = null;
       loadingMoreRef.current = false;
     };
-  }, [listManager, filter, apiFilter, search, owner, refreshTick, requestScope]);
+  }, [isStandaloneDetail, listManager, filter, apiFilter, search, owner, refreshTick, requestScope]);
 
   const loadMore = useCallback(async () => {
     const current = getCachedTaskList(listManager, filter, search);
@@ -432,7 +451,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
   // or immediately continue when a filtered page returned no matching rows so unchanged list height
   // cannot stall pagination (bounded by MAX_EMPTY_AUTO_PAGES).
   useEffect(() => {
-    if (!canLoadMore || isInitialLoading || loadingMore || loadMoreError) return;
+    if (isStandaloneDetail || !canLoadMore || isInitialLoading || loadingMore || loadMoreError) return;
     if (localWords && visible.length === 0) return;
 
     if ((visible.length === 0 && !localWords) || continueEmptyPaging) {
@@ -455,6 +474,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
     io.observe(sentinel);
     return () => io.disconnect();
   }, [
+    isStandaloneDetail,
     canLoadMore,
     showBasic,
     continueEmptyPaging,
@@ -487,6 +507,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
   );
 
   const selectTask = useCallback((task: TaskSummary) => {
+    setDetailRevealTick((n) => n + 1);
     navigate({
       name: "tasks",
       id: task.id,
@@ -495,6 +516,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
   }, []);
 
   const selectTaskById = useCallback((id: string, manager?: string) => {
+    setDetailRevealTick((n) => n + 1);
     const resolvedManager = manager?.trim() || listManager;
     navigate({
       name: "tasks",
@@ -503,8 +525,28 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
     });
   }, [listManager]);
 
+  const openStandaloneTask = useCallback((id: string, manager?: string) => {
+    setDetailRevealTick((n) => n + 1);
+    const resolvedManager = manager?.trim() || listManager;
+    navigate({
+      name: "tasks",
+      id,
+      ...(resolvedManager ? { manager: resolvedManager } : {}),
+      standalone: true,
+    });
+  }, [listManager]);
+
   const selectedKey = selectedId ? taskCompositeKey(detailManager, selectedId) : undefined;
-  const showListPane = !narrow || !selectedId;
+  const selectedSummary = useMemo(
+    () => (selectedId ? tasks.find((item) => taskCompositeKey(item.manager || detailManager, item.id) === selectedKey) : undefined),
+    [selectedId, tasks, detailManager, selectedKey],
+  );
+  const selectedPreferDetail = Boolean(
+    selectedSummary &&
+    !isTerminalTaskPhase(selectedSummary.phase) &&
+    (selectedSummary.ask_pending || parseCoreTaskPhase(selectedSummary.phase) === "pending_review"),
+  );
+  const showListPane = !isStandaloneDetail && (!narrow || !selectedId);
   const showDetailPane = !narrow || Boolean(selectedId);
   const showBasicSplitter = !narrow && showListPane && showDetailPane && !isRailCollapsed;
 
@@ -599,10 +641,13 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
       onBack={narrow ? () => navigate({ name: "tasks" }) : undefined}
       onMutated={refreshList}
       onDeleted={() => navigate({ name: "tasks" }, true)}
+      onOpenTask={isStandaloneDetail ? openStandaloneTask : undefined}
       onToggleSidebar={onToggleSidebar}
-      railCollapsed={isRailCollapsed}
-      onToggleRail={!narrow ? rail.toggle : undefined}
+      railCollapsed={isStandaloneDetail ? false : isRailCollapsed}
+      onToggleRail={!narrow && !isStandaloneDetail ? rail.toggle : undefined}
       panes={panes}
+      preferDetailWhileLoading={selectedPreferDetail}
+      detailRevealTick={detailRevealTick}
     />
   ) : (
     detailPlaceholderElement
@@ -663,8 +708,8 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
                 <SegmentedTrack
                   role="radiogroup"
                   label={t("tasks-core.filter_label")}
-                  className="tasks-core-filter-track rounded-control bg-inset p-0.5 shadow-hairline"
-                  thumbClassName="rounded-chip bg-surface shadow-btn"
+                  className={TASKS_FILTER_TRACK_CLASS}
+                  thumbClassName={TASKS_FILTER_THUMB_CLASS}
                 >
                   {filters.map((item, i) => {
                     const selected = filter === item.id;
@@ -679,24 +724,14 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
                         data-selected={selected ? "true" : "false"}
                         onClick={() => setFilter(item.id)}
                         onKeyDown={(e) => onSegmentKey(e, i, filters.length, (j) => setFilter(filters[j]!.id))}
-                        className={cx(
-                          "relative z-[1] flex items-center justify-center gap-1.5 rounded-chip px-2 py-1.5 text-label font-medium transition-colors whitespace-nowrap",
-                          selected ? "text-ink" : "text-ink-2 hover:text-ink",
-                        )}
+                        className={tasksFilterOptionClass(selected)}
                       >
-                        <span className="tasks-core-filter-label">{item.label}</span>
-                        <span
-                          className={cx(
-                            "text-submeta tabular-nums",
-                            item.id === "needs_you" && item.count > 0
-                              ? "font-semibold text-attention"
-                              : selected
-                                ? "text-ink-2"
-                                : "text-ink-3",
-                          )}
-                        >
-                          {item.count}
-                        </span>
+                        <TasksFilterOptionFace
+                          label={item.label}
+                          count={item.count}
+                          selected={selected}
+                          highlight={item.id === "needs_you" && !tasks.some(recheckDecision)}
+                        />
                       </button>
                     );
                   })}
@@ -824,10 +859,13 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
                         const key = taskCompositeKey(task.manager, task.id);
                         const isSelected = selectedKey === key;
                         const parsedPhase = parseCoreTaskPhase(task.phase);
-                        const isNeedsYou = parsedPhase === "needs_you";
+                        const recheck = parsedPhase === "needs_you" && recheckDecision(task);
+                        const isNeedsYou = parsedPhase === "needs_you" && !recheck;
                         const isTerminal = isTerminalTaskPhase(task.phase);
-                        const statusTone = isTerminal ? "muted" : taskPhaseTone(task.phase);
-                        const statusText = taskStatusLabel(task);
+                        const statusTone = isTerminal || recheck ? "muted" : taskPhaseTone(task.phase);
+                        const statusText = recheck ? t("tasks-core.recheck") : taskStatusLabel(task);
+                        const scopeLabel = taskScopeLabel(task);
+                        const activityTime = taskActivityTime(task);
                         const rawWaitText = waitSummary(task);
                         const waitText = rawWaitText && rawWaitText !== statusText ? rawWaitText : "";
                         const cachedDetail = getCachedTaskDetail(task.manager, task.id);
@@ -852,47 +890,18 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
                               onClick={() => selectTask(task)}
                               {...taskRowHover({ id: task.id, manager: task.manager, title: task.title })}
                             >
-                              <div className="tasks-core-row-head">
-                                <span
-                                  className={cx(
-                                    "tasks-core-row-title truncate text-meta",
-                                    isTerminal ? "font-normal text-ink-2" : "font-medium text-ink",
-                                  )}
-                                >
-                                  {task.title}
-                                </span>
-                                <span className="tasks-core-row-time shrink-0 text-submeta text-ink-3 tabular-nums">
-                                  {ago(task.updated_at) || formatDate(task.updated_at)}
-                                </span>
-                              </div>
-                              <div className="tasks-core-row-meta text-submeta text-ink-3">
-                                <span className="tasks-core-status" data-tone={statusTone} data-phase={typeof parsedPhase === "string" ? parsedPhase : "unknown"}>
-                                  <span className="tasks-core-status-dot" aria-hidden="true" />
-                                  <span>{statusText}</span>
-                                </span>
-                                {waitText && (
-                                  <>
-                                    <span className="tasks-core-meta-sep" aria-hidden="true">·</span>
-                                    <span className="min-w-0 truncate text-ink-2" title={waitText}>{waitText}</span>
-                                  </>
-                                )}
-                                {agentCount > 0 && (
-                                  <>
-                                    <span className="tasks-core-meta-sep" aria-hidden="true">·</span>
-                                    <span className="shrink-0 tabular-nums text-ink-3">
-                                      {t("tasks-core.agent_count", { count: agentCount })}
-                                    </span>
-                                  </>
-                                )}
-                                {managerLabel && (
-                                  <>
-                                    <span className="tasks-core-meta-sep" aria-hidden="true">·</span>
-                                    <span className="shrink-0 text-ink-3" data-testid="task-row-manager">
-                                      {managerLabel}
-                                    </span>
-                                  </>
-                                )}
-                              </div>
+                              <TaskListRowContent
+                                title={task.title}
+                                timeText={ago(activityTime) || formatDate(activityTime)}
+                                statusText={statusText}
+                                statusTone={statusTone}
+                                phase={typeof parsedPhase === "string" ? parsedPhase : "unknown"}
+                                scopeLabel={scopeLabel}
+                                waitText={waitText || undefined}
+                                agentCountText={agentCount > 0 ? t("tasks-core.agent_count", { count: agentCount }) : undefined}
+                                managerLabel={managerLabel || undefined}
+                                terminal={isTerminal}
+                              />
                             </button>
                             {rolesOn && task.role_pipeline && (
                               <div className="px-3" onClick={(e) => e.stopPropagation()}>
@@ -982,35 +991,38 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
   return (
     <div
       className="tasks-core-shell @container"
-      data-testid={showBasic ? "tasks-basic-page" : undefined}
+      data-testid={isStandaloneDetail ? "tasks-standalone-page" : showBasic ? "tasks-basic-page" : undefined}
+      data-standalone={isStandaloneDetail ? "true" : undefined}
     >
       <div ref={bodyRef} className="tasks-core-body">
-        <TasksPageSlot
-          active={workspaceActive}
-          selectedId={selectedId}
-          manager={listManager}
-          detailManager={detailManager}
-          tasks={tasks}
-          canWrite={canWriteList}
-          narrow={narrow}
-          refreshTick={refreshTick}
-          onSelectTask={selectTaskById}
-          onSwitchToBasic={() => chooseViewMode("basic")}
-          onRefresh={refreshList}
-          onNewTask={canWriteList ? toggleComposer : undefined}
-          onToggleSidebar={onToggleSidebar}
-          composerSlot={composerElement}
-          detailPane={selectedId ? null : detailPlaceholderElement}
-          loadingFallback={showListPane ? <PageLoading className="flex-1" /> : null}
-          fallback={basicFallback}
-        />
+        {!isStandaloneDetail && (
+          <TasksPageSlot
+            active={workspaceActive}
+            selectedId={selectedId}
+            manager={listManager}
+            detailManager={detailManager}
+            tasks={tasks}
+            canWrite={canWriteList}
+            narrow={narrow}
+            refreshTick={refreshTick}
+            onSelectTask={selectTaskById}
+            onSwitchToBasic={() => chooseViewMode("basic")}
+            onRefresh={refreshList}
+            onNewTask={canWriteList ? toggleComposer : undefined}
+            onToggleSidebar={onToggleSidebar}
+            composerSlot={composerElement}
+            detailPane={selectedId ? null : detailPlaceholderElement}
+            loadingFallback={showListPane ? <PageLoading className="flex-1" /> : null}
+            fallback={basicFallback}
+          />
+        )}
 
         {showDetailPane && selectedId && (
           <div key="tasks-shared-detail" ref={detailHostRef} className="tasks-core-detail-host">
             {detailPaneElement}
           </div>
         )}
-        <TaskRowHoverHost />
+        {!isStandaloneDetail && <TaskRowHoverHost />}
       </div>
     </div>
   );

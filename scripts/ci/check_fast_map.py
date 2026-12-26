@@ -271,6 +271,8 @@ TABLE = (
         (("integrations/antigravity/scripts/build.mjs",), ("scripts/test/test_check_antigravity_build_sh.py",)),
         (("scripts/privacy_check.py",),
          ("scripts/release/test_check_bundle_privacy.py", "scripts/test/test_merge_pr_sh.py")),
+        # The release scan's suite reads what the runtime packages' generator writes (#42188).
+        (("server/internal/runtimepkg/runtimepkg.go",), ("scripts/release/test_check_bundle_privacy.py",)),
         (("scripts/ci/web_privacy_check.py",), ("scripts/test/test_privacy_check.py",)),
         (("scripts/operations/pr_watch_merge.py", "scripts/ci/changed_ratchets.py"),
          ("scripts/test/test_merge_pr_sh.py",)),
@@ -314,7 +316,8 @@ TABLE = (
          ("scripts/test/test_check_fast_guards.py", "scripts/test/test_check_fast_inputs.py",
           "scripts/test/test_check_fast_base.py", "scripts/test/test_check_fast_reports.py",
           "scripts/test/test_check_fast_callers.py")),
-        (("scripts/ci/check_fast_compare.py", "scripts/test/go_test_partitioned.py", "scripts/test/go_partitions.py"),
+        (("scripts/ci/check_fast_compare.py", "scripts/ci/base_results.py", "scripts/test/go_test_partitioned.py",
+          "scripts/test/go_partitions.py"),
          ("scripts/test/test_check_fast.py", "scripts/test/test_check_fast_guards.py",
           "scripts/test/test_check_fast_inputs.py", "scripts/test/test_check_fast_base.py",
           "scripts/test/test_check_fast_reports.py", "scripts/test/test_check_fast_callers.py")),

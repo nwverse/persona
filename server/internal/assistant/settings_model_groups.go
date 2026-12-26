@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -16,10 +15,10 @@ import (
 // Provider IDs, effective bindings and revisions come from modelPurpose; no credential field is part of either view.
 func (s *Service) modelGroupOwnSettings() []ownSetting {
 	actions := []string{"get", "set", "test"}
-	out := make([]ownSetting, 0, len(models.BackgroundModelGroupIDs))
-	for _, id := range append(slices.Clone(models.BackgroundModelGroupIDs), models.PurposeLarkAgent, models.PurposeLarkxGuest) {
-		id := id
-		larkStyle := id == models.PurposeLarkAgent || id == models.PurposeLarkxGuest
+	ids := models.SettingsModelGroupIDs()
+	out := make([]ownSetting, 0, len(ids))
+	for _, id := range ids {
+		larkStyle := models.IsConversationModelGroup(id)
 		canFollow := id != "kb"
 		about, value := modelprose.CatalogProse(models.PurposeName(i18n.En, id), larkStyle, canFollow)
 		out = append(out, ownSetting{

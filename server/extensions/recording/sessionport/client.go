@@ -28,6 +28,7 @@ const (
 	pathGuestSetRoom     = "/session/guest/set-room"
 	pathGuestDrop        = "/session/guest/drop"
 	pathIsRoom           = "/session/room/is"
+	pathPolicySnapshot   = "/session/policy-snapshot"
 )
 
 const (
@@ -118,6 +119,7 @@ type Client struct {
 	token      string
 	callWait   time.Duration
 	http       *http.Client
+	model      *http.Client // http without its limit: a model call has its own (AssignedModel)
 }
 
 var _ Port = (*Client)(nil)
@@ -143,6 +145,7 @@ func NewClient(socketPath, token string, opts ...Option) (*Client, error) {
 		token:      token,
 		callWait:   cfg.callTimeout,
 		http:       &http.Client{Transport: transport, Timeout: cfg.callTimeout},
+		model:      &http.Client{Transport: transport},
 	}, nil
 }
 
@@ -153,6 +156,10 @@ func (c *Client) Close() error {
 }
 
 func (c *Client) call(ctx context.Context, path string, request, response any) error {
+	return c.callOn(ctx, c.http, path, request, response)
+}
+
+func (c *Client) callOn(ctx context.Context, client *http.Client, path string, request, response any) error {
 	var body io.Reader
 	if request != nil {
 		raw, err := json.Marshal(request)
@@ -169,7 +176,7 @@ func (c *Client) call(ctx context.Context, path string, request, response any) e
 	if request != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	res, err := c.http.Do(req)
+	res, err := client.Do(req)
 	if err != nil {
 		return &Error{cause: err}
 	}
@@ -342,6 +349,38 @@ func (c *Client) SessionJustMeMark(machine, session string) func() {
 	return rollback
 }
 
+// SessionJustMeMarkChecked asks the Core for a provisional Just-me mark and
+// returns its handle. Unlike the Port compatibility method, it preserves the
+// host's authorization, not-found and availability classification.
+func (c *Client) SessionJustMeMarkChecked(ctx context.Context, machine, session string) (string, error) {
+	var out justMeMarkResponse
+	if err := c.call(ctx, pathJustMeMark, machineRequest{Machine: machine, Session: session}, &out); err != nil {
+		return "", err
+	}
+	if out.MarkID == "" {
+		return "", &Error{code: "invalid_response", message: "host returned an empty mark id"}
+	}
+	return out.MarkID, nil
+}
+
+// SessionJustMeRollbackChecked revokes an undelivered mark. The explicit error
+// lets the caller fail closed instead of leaving a provisional turn behind
+// silently.
+func (c *Client) SessionJustMeRollbackChecked(ctx context.Context, markID string) error {
+	if markID == "" {
+		return &Error{code: "invalid_params", message: "mark id is required"}
+	}
+	return c.call(ctx, pathJustMeRollback, justMeRollbackRequest{MarkID: markID}, nil)
+}
+
+// SessionJustMeReleaseChecked forgets a mark after its message was accepted.
+func (c *Client) SessionJustMeReleaseChecked(ctx context.Context, markID string) error {
+	if markID == "" {
+		return &Error{code: "invalid_params", message: "mark id is required"}
+	}
+	return c.call(ctx, pathJustMeRelease, justMeRollbackRequest{MarkID: markID}, nil)
+}
+
 // SessionJustMeMarkLease asks the Core for a provisional Just-me mark and
 // returns its rollback and release closures. Rollback undoes an undelivered
 // mark; release only forgets the Core's handle after a known successful send.
@@ -350,10 +389,9 @@ func (c *Client) SessionJustMeMark(machine, session string) func() {
 func (c *Client) SessionJustMeMarkLease(machine, session string) (rollback, release func()) {
 	noop := func() {}
 	ctx, cancel := context.WithTimeout(context.Background(), c.callWait)
-	var out justMeMarkResponse
-	err := c.call(ctx, pathJustMeMark, machineRequest{Machine: machine, Session: session}, &out)
+	markID, err := c.SessionJustMeMarkChecked(ctx, machine, session)
 	cancel()
-	if err != nil || out.MarkID == "" {
+	if err != nil {
 		return noop, noop
 	}
 	var once sync.Once
@@ -362,7 +400,12 @@ func (c *Client) SessionJustMeMarkLease(machine, session string) (rollback, rele
 			once.Do(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), justMeRollbackTimeout)
 				defer cancel()
-				_ = c.call(ctx, path, justMeRollbackRequest{MarkID: out.MarkID}, nil)
+				switch path {
+				case pathJustMeRollback:
+					_ = c.SessionJustMeRollbackChecked(ctx, markID)
+				case pathJustMeRelease:
+					_ = c.SessionJustMeReleaseChecked(ctx, markID)
+				}
 			})
 		}
 	}
@@ -410,4 +453,117 @@ func (c *Client) IsRoom(session string) bool {
 		return false
 	}
 	return out.IsRoom
+}
+
+type policyGuardSnapshot struct {
+	QuietSeconds int  `json:"quiet_seconds"`
+	LimitSeconds int  `json:"limit_seconds"`
+	AutoEnd      bool `json:"auto_end"`
+}
+
+type policyDayStagingSnapshot struct {
+	UploadEnabled bool `json:"upload_enabled"`
+	WindowSeconds int  `json:"window_seconds"`
+}
+
+type policySessionRef struct {
+	MachineID string `json:"machine_id"`
+	SessionID string `json:"session_id"`
+}
+
+// OptionalBool is a closed tri-state boolean (unset, false, true) distinguishing
+// an omitted wire field from an explicit JSON false without using *bool.
+type OptionalBool struct {
+	set bool
+	val bool
+}
+
+// OptionalBoolOf encodes a concrete bool as an explicitly set OptionalBool.
+func OptionalBoolOf(v bool) OptionalBool {
+	return OptionalBool{set: true, val: v}
+}
+
+// IsZero reports whether the field was absent on the wire.
+func (b OptionalBool) IsZero() bool { return !b.set }
+
+// Set reports whether an explicit true/false value was provided.
+func (b OptionalBool) Set() bool { return b.set }
+
+// Bool reports whether the value is explicitly true.
+func (b OptionalBool) Bool() bool { return b.set && b.val }
+
+// MarshalJSON encodes set values as JSON true/false and unset as null.
+func (b OptionalBool) MarshalJSON() ([]byte, error) {
+	if !b.set {
+		return []byte("null"), nil
+	}
+	if b.val {
+		return []byte("true"), nil
+	}
+	return []byte("false"), nil
+}
+
+// UnmarshalJSON decodes JSON true/false/null into the closed tri-state value.
+func (b *OptionalBool) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	switch {
+	case bytes.Equal(trimmed, []byte("true")):
+		*b = OptionalBool{set: true, val: true}
+		return nil
+	case bytes.Equal(trimmed, []byte("false")):
+		*b = OptionalBool{set: true, val: false}
+		return nil
+	case bytes.Equal(trimmed, []byte("null")):
+		*b = OptionalBool{}
+		return nil
+	default:
+		return fmt.Errorf("invalid optional bool %q", string(trimmed))
+	}
+}
+
+type policySnapshot struct {
+	Main                   *policySessionRef        `json:"main,omitempty"`
+	Guard                  policyGuardSnapshot      `json:"guard"`
+	DebugSpeakerImport     bool                     `json:"debug_speaker_import"`
+	RoomReadPolicy         bool                     `json:"room_read_policy"`
+	Glossary               []string                 `json:"glossary"`
+	DayStaging             policyDayStagingSnapshot `json:"day_staging"`
+	LiveExplainerSupported bool                     `json:"live_explainer_supported,omitempty"`
+	LiveExplainerEnabled   bool                     `json:"live_explainer_enabled"`
+	LiveExplainerContext   string                   `json:"live_explainer_context,omitempty"`
+	PrivateAskSupported    bool                     `json:"private_ask_supported,omitempty"`
+	PrivateAskEnabled      OptionalBool             `json:"private_ask_enabled,omitzero"`
+	PrivateAskMode         string                   `json:"private_ask_mode,omitempty"`
+	Owner                  policyOwnerSnapshot      `json:"owner"`
+}
+
+// policyOwnerSnapshot is whose times, words and evening the rules go by; empty from an older host.
+type policyOwnerSnapshot struct {
+	Zone     string `json:"zone,omitempty"`     // IANA name, or Local: this computer's
+	Name     string `json:"name,omitempty"`     // as the prompts call the owner
+	Language string `json:"language,omitempty"` // of a recording that says none
+	Evening  string `json:"evening,omitempty"`  // HH:MM, the evening routine's time
+}
+
+// PolicySnapshot is the typed read of the owner policy the recording rules
+// need (fixed model slots, speaker import switch, day staging window, main
+// session and glossary).
+type PolicySnapshot = policySnapshot
+
+// PolicySessionRef is the main chat coordinate reported by the policy snapshot.
+type PolicySessionRef = policySessionRef
+
+// policySnapshotRequest is the bare host DomainRef (recording_id at the top
+// level); the host decoder rejects unknown fields such as a domain_ref wrapper.
+type policySnapshotRequest struct {
+	RecordingID string `json:"recording_id"`
+}
+
+// PolicySnapshot reads one consistent policy snapshot for recording id over
+// the private session UDS.
+func (c *Client) PolicySnapshot(ctx context.Context, id string) (PolicySnapshot, error) {
+	req := policySnapshotRequest{RecordingID: id}
+	var out PolicySnapshot
+	err := c.call(ctx, pathPolicySnapshot, req, &out)
+	return out, err
 }

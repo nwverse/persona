@@ -35,6 +35,7 @@ var (
 	ErrNoTLS           = errNoTLS
 	ErrPeerPin         = errPeerPin
 	ErrPlainNotAllowed = errPlainNotAllowed
+	ErrCenterOffline   = errCenterOffline
 	ErrMeshElection    = errMeshElection
 
 	PeerHelloMethod  = peerHelloMethod
@@ -56,6 +57,7 @@ var (
 	IsLinkTunnelRequest = isLinkTunnelRequest
 	JoinTunnel          = joinTunnel
 	RelayCall           = relayCall
+	LoopbackOnly        = loopbackOnly
 )
 
 // NodePipe exposes the tunnel byte pipe to root.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -159,6 +160,10 @@ type tracker struct {
 	// refused are the runs the hub refused (409) or the user-speech gate did (unprompted, with a task), by id, that
 	// the app may send again (resend).
 	refused map[string]*voiceRun
+	// late is the unprompted run kept for the user's late words (send.go lateWords), under lateMu: the conversation
+	// reads it under its own mu, the tracker sets it.
+	late   lateRun
+	lateMu sync.Mutex
 	// stopAsked is when the voice side last asked the bound conversation to stop (stopTarget, unix ns): a run read as
 	// stopped after that ends quietly, as stopped() ends it: the model already said it was stopped.
 	stopAsked atomic.Int64
@@ -472,6 +477,9 @@ func (t *tracker) finish(r *voiceRun, res *channel.Result, look channel.Look) {
 		}
 	}
 	state, empty, told := runDone, strings.TrimSpace(res.Answer) == "", true
+	if !r.Observed && (res.End == channel.EndError || res.End == channel.EndGaveUp) {
+		t.c.inDoubt() // what it did before that is not known
+	}
 	// The model service failed it: what sort of failure, never its text (docs/assistant/voice.md "Per-round tracking").
 	failed := res.End == channel.EndError && !res.Held && r.failure != ""
 	switch {
@@ -591,7 +599,7 @@ func (t *tracker) send(ctx context.Context, r *voiceRun, message string) error {
 	}
 	if main == "" {
 		began := time.Now()
-		sess, err := hub.startMain(ctx, message)
+		sess, err := hub.startMain(ctx, message, t.c.originDevice())
 		t.c.logf("run %s: started a main conversation on %s: %s in %v", r.ID, machine, hubOutcome(err), logDur(time.Since(began)))
 		if err != nil {
 			return maybeSent(err)
@@ -616,7 +624,7 @@ func (t *tracker) send(ctx context.Context, r *voiceRun, message string) error {
 	sctx, cancel := context.WithTimeout(ctx, sendTimeout(sess))
 	defer cancel()
 	began := time.Now()
-	err = hub.send(sctx, machine, main, message, id)
+	err = hub.send(sctx, machine, main, message, id, sendOpts{OriginDevice: t.c.originDevice()})
 	t.c.logf("run %s: sent to %s/%s as %s: %s in %v", r.ID, machine, main, id, hubOutcome(err), logDur(time.Since(began)))
 	if err != nil {
 		t.link.unwatch(key)

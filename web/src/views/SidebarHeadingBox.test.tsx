@@ -7,10 +7,12 @@
 // jsdom lays nothing out: this checks the box every heading's row takes and the token behind it;
 // web/e2e/sidebar-heading-spacing.mjs measures the gaps in Chrome. iOS did the same in #10561 (SidebarHeadingBox).
 import { readFileSync } from "node:fs";
+import { loadPages } from "../lib/lazy-page";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { join } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../i18n";
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
@@ -89,8 +91,10 @@ const foldAll = async (titles: string[], folded: boolean) => {
   await flush();
 };
 
+beforeAll(loadPages); // the paged list is a chunk of its own (views/agents/paged-list.ts)
 beforeEach(() => {
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   reset();
   FakeSocket.all = [];
   vi.stubGlobal("WebSocket", FakeSocket);
@@ -109,14 +113,20 @@ afterEach(() => {
 });
 
 describe("the sidebar's top-level headings (#10637)", () => {
-  const cases = [
+  const cases: { list: string; features: string[]; titles: string[]; running?: boolean; agentsOnly?: boolean }[] = [
     { list: "the complete Agents list", features: [], titles: ["Persona 对话", "Agents"] },
     { list: "the paged Agents list", features: ["sessions_list", "sessions_lookup", "sessions_todo", "sessions_agents_only"], titles: ["Persona 对话", "Agents"] },
     { list: "Pending in Agents' place", features: ["sessions_dimensions"], titles: ["Persona 对话", "待处理"] },
+    // Agents set to running now (#16898, lib/looks.ts): the list is back in Pending's place
+    { list: "the running Agents in Pending's place", features: ["sessions_dimensions"], titles: ["Persona 对话", "Agents"], running: true },
+    // The Agents sidebar (#16898): no Pages, no Persona chats
+    { list: "the Agents sidebar", features: ["sessions_dimensions"], titles: ["Agents"], running: true, agentsOnly: true },
   ];
-  for (const { list, features, titles } of cases) {
+  for (const { list, features, titles, running, agentsOnly } of cases) {
     it(`share one heading box, folded and unfolded, with ${list}`, async () => {
       if (features.includes("sessions_list")) localStorage.setItem("persona.agentGrouping", "machine");
+      if (running) localStorage.setItem("persona.look.agents", "active");
+      if (agentsOnly) localStorage.setItem("persona.look.sidebar", "agents");
       await render(features);
       expect(Boolean(host.querySelector("[data-paged-sessions]"))).toBe(features.includes("sessions_list"));
       for (const folded of [false, true]) {
@@ -225,12 +235,9 @@ describe("the headings' icon buttons on a touch screen (#11511)", () => {
       expect(newAgent.tagName).toBe("BUTTON");
       expect(newAgent.getAttribute("title")).toBe(t("sidebar.new_agent"));
 
-      // Clicking Agents' "+" opens its menu and triggers onNewAgent from the menu item.
+      // Clicking Agents' "+" goes straight to the New Agent page, with no menu in between (#40162).
       act(() => newAgent.click());
-      const menuItem = [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')]
-        .find((el) => el.textContent?.includes(t("sidebar.new_agent")));
-      expect(menuItem).toBeDefined();
-      act(() => menuItem!.click());
+      expect(document.querySelector('[role="menu"]')).toBeNull();
       expect(onNewAgent).toHaveBeenCalledTimes(1);
 
       // Folding Persona chats keeps its "+" visible outside the folded body.

@@ -2117,4 +2117,6 @@ describe('antigravity transcript and tool mapping', () => {
     assert.deepEqual(thinkAndText.map((it) => [it.kind, it.id.slice(it.id.indexOf('#'))]), [['thinking', '#0'], ['text', '#1'], ['tool_use', '#2']])
     assert.equal(thinkAndText[2].id, thinkOnly[1].id)
   })
+
+
 })

@@ -160,6 +160,7 @@ struct ModelChanges {
     private struct ReplyMark {
         let anchorIndex: Int
         let answered: String
+        let turnModel: String?
         let switched: String?
         let era: Int
         var fallback: Bool
@@ -243,6 +244,7 @@ struct ModelChanges {
 
             var latestItem: Item?
             var answerAnchor: Int?
+            var textAnswerAnchor: Int?
             var workAnchor: Int?
             var modelChangeIndex: Int?
             var exchangeIsLive = false
@@ -279,6 +281,10 @@ struct ModelChanges {
                 case .row(.assistant):
                     hasExchangeContent = true
                     answerAnchor = index
+                    textAnswerAnchor = index
+                case .row(.page):
+                    hasExchangeContent = true
+                    if textAnswerAnchor == nil { answerAnchor = index }
                 case .work(_, _, let live, _, _):
                     hasExchangeContent = true
                     if live { exchangeIsLive = true } else { workAnchor = index }
@@ -323,7 +329,7 @@ struct ModelChanges {
                         eras.append(ReplyEra(marked: false, agent: agent))
                     }
                     if let fb = fallbackTo, !ModelNames.same(fb, answered) { fallbackTo = nil }
-                    marks.append(ReplyMark(anchorIndex: anchor, answered: answered, switched: switched,
+                    marks.append(ReplyMark(anchorIndex: anchor, answered: answered, turnModel: latestItem?.turnModel, switched: switched,
                                            era: eras.count - 1, fallback: fallbackTo != nil))
                     previous = answered
                 } else {
@@ -383,7 +389,7 @@ struct ModelChanges {
 
         for (idx, m) in marks.enumerated() {
             let era = eras[m.era]
-            let pick = era.pick ?? (!era.marked && idx == latestIdx ? (fallbackAsk ?? orchestratorAsk) : nil)
+            let pick = m.turnModel ?? era.pick ?? (!era.marked && idx == latestIdx ? (fallbackAsk ?? orchestratorAsk) : nil)
             let orchestrated = isOrchestrated(era.agent, pick)
             let switched = (m.switched != nil && !orchestrated) ? m.switched : nil
             let off = pick != nil && !ModelNames.same(pick, m.answered)

@@ -43,6 +43,7 @@ func (d *historyDriver) gate(ctx context.Context) (retErr error) {
 		return halt(false, "not_listed")
 	}
 	d.pageOverride = src.PageLimit
+	d.cursorBatchLimit = cursorBatchLimit(src)
 	d.runLast = normalizeRunLast(src.RunLast)
 	d.deferChats = normalizeChatList(src.DeferChats)
 	// Refresh thresholds and page sizes. Keep the active profile, rest, watch window and samples.
@@ -122,6 +123,9 @@ func (d *historyDriver) preparePacer(pc *historyPacer, now time.Time) (time.Time
 	if pc == nil {
 		return now, ""
 	}
+	if pc.notBefore.After(now) && (pc.waiting == "" || pc.waiting == "resting") && d.backoffResetPending() {
+		d.persistPaceStates()
+	}
 	if pc.notBefore.After(now) {
 		state := pc.waiting
 		if state == "" {
@@ -144,7 +148,9 @@ func (d *historyDriver) preparePacer(pc *historyPacer, now time.Time) (time.Time
 		unit, val := historyRestArg(rest)
 		d.log(logLine{Event: "rest", historyReason: NewReason(why, unit, val)})
 		d.persistPaceStates()
-		return end, "resting"
+		if !pc.notBefore.IsZero() {
+			return end, "resting"
+		}
 	}
 	if pc.ready {
 		return now, ""
@@ -190,18 +196,55 @@ func (d *historyDriver) wait(ctx context.Context, pc *historyPacer, dur time.Dur
 			// pace restriction would block newly available work after a restart.
 			pc.notBefore, pc.waiting, pc.notBeforeLogged = end, state, true
 		}
+		resetResting := false
+		pausedResetObserved := false
 		d.setStatus(d.source, func(st *sourceStatus) {
 			st.State = state
 			st.Until = end.UTC()
 			if state == "paused" && why.Code != "" {
 				st.LastPause = &statusEvent{At: d.now().UTC(), historyReason: why}
 			}
-			d.savePaceStates(st)
+			resetObserved := d.savePaceStates(st)
+			if resetObserved && state == "paused" {
+				pausedResetObserved = true
+			}
+			if resetObserved && state == "resting" && (pc == nil || pc.notBefore.IsZero()) {
+				st.State, st.Until = "running", time.Time{}
+				resetResting = true
+			}
 		})
+		if pausedResetObserved {
+			for i := range saved {
+				if saved[i].state == "" || saved[i].state == "resting" {
+					saved[i].until, saved[i].state, saved[i].logged = time.Time{}, "", false
+				}
+			}
+		}
+		if resetResting {
+			return d.gate(ctx)
+		}
 	}
 	for {
 		if err := d.gate(ctx); err != nil {
 			return err
+		}
+		if state == "resting" && d.backoffResetPending() {
+			break // an explicit normal resume ends local rests, never paused or quiet waits
+		}
+		if d.dualTrack && (state == "quiet" || state == "retry_wait") && d.backoffResetPending() {
+			now := d.now()
+			hadResting := (d.remotePacer != nil && (d.remotePacer.waiting == "" || d.remotePacer.waiting == "resting") && d.remotePacer.notBefore.After(now)) ||
+				(d.localPacer != nil && (d.localPacer.waiting == "" || d.localPacer.waiting == "resting") && d.localPacer.notBefore.After(now))
+			d.setStatus(d.source, func(st *sourceStatus) {
+				d.savePaceStates(st)
+				if hadResting {
+					st.State, st.Until = "running", time.Time{}
+				}
+			})
+			if hadResting {
+				// Preserve pc's quiet deadline or per-chat retry_wait untouched and let dual-track recompute.
+				return nil
+			}
 		}
 		if d.pollDeferred != nil && (state != "" || dur >= historyWaitStep) {
 			ready, err := d.pollDeferred(ctx)
@@ -279,17 +322,35 @@ func (d *historyDriver) paced(ctx context.Context, pc *historyPacer, image bool)
 			return err
 		}
 	}
+	for {
+		_, stillHigh, err := d.yieldUnderPressure(ctx)
+		if err != nil {
+			return err
+		}
+		if !stillHigh {
+			break
+		}
+	}
+	level := d.pressureCtrl().level
 	if !pc.ready && pc.nextCall.IsZero() {
 		pc.armNextCall(d.now())
 	}
+	now := d.now()
 	until := pc.nextCall
 	if image {
 		// Images have their own interval and cannot bypass a pending cooldown.
-		if at := d.now().Add(pc.interval(true, d.now())); at.After(until) {
+		if at := now.Add(pc.interval(true, now)); at.After(until) {
 			until = at
 		}
 	}
-	if err := d.wait(ctx, nil, until.Sub(d.now()), "", historyReason{}); err != nil {
+	waitDur := until.Sub(now)
+	if waitDur < 0 {
+		waitDur = 0
+	}
+	if extra := d.pressureExtraDelay(pc, waitDur, level); extra > 0 {
+		waitDur += extra
+	}
+	if err := d.wait(ctx, nil, waitDur, "", historyReason{}); err != nil {
 		return err
 	}
 	pc.nextCall, pc.ready = time.Time{}, true
@@ -400,8 +461,18 @@ func (d *historyDriver) callWithDetails(ctx context.Context, pc *historyPacer, m
 	start := d.now()
 	if pc.slowPending { // kb_history_resume with slow: the two slow hours start with the first call
 		until := start.Add(historySlowStart)
-		d.activateSlowStart(until)
-		d.setStatus(d.source, func(st *sourceStatus) { st.SlowPending, st.SlowUntil = false, until.UTC() })
+		activate := true
+		d.setStatus(d.source, func(st *sourceStatus) {
+			if d.observeBackoffReset(st) && !pc.slowPending {
+				activate = false
+				d.savePaceStates(st)
+				return
+			}
+			st.SlowPending, st.SlowUntil = false, until.UTC()
+		})
+		if activate {
+			d.activateSlowStart(until)
+		}
 	}
 	n, result, pace, err := f(cctx)
 	took := d.now().Sub(start)

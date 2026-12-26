@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/schedule/scheduletest"
@@ -364,11 +366,6 @@ func briefFollowing(t *testing.T, items []InboxItem, now time.Time, loc *time.Lo
 	return briefRunnerForTest(t).Following(toBriefInboxSignals(items), now, loc)
 }
 
-func briefDayBound(t *testing.T, d *prompts.BriefDay) {
-	t.Helper()
-	briefRunnerForTest(t).BoundDay(d)
-}
-
 // briefEnv is a bot and an assistant as the board's tests have them, with helpers for what the briefing lists.
 type briefEnv struct{ *boardEnv }
 
@@ -398,11 +395,10 @@ func (e *briefEnv) nudge(ix proto.Interaction) {
 	keepChatCard(e.s, ix.ID, &botCard{MessageID: "om_" + ix.ID, Ix: ix, At: ix.CreatedAt, NudgedAt: e.clk.Now()})
 }
 
-var needsHealthModule = platformtest.NeedsHealthModule
-
-type intakeTestStore struct {
-	memStore
-	platformtest.HealthIntakeRows
+func newClaimedHealthExt(s *Service) *platformtest.ClaimedHealthCompatExt {
+	ext := platformtest.NewClaimedHealthCompatExt()
+	s.SetExtensions(ext)
+	return ext
 }
 
 func intakeHTTP(s *Service, method, path, body, role string) *httptest.ResponseRecorder {
@@ -423,16 +419,15 @@ func healthTellService(t *testing.T) (*Service, *fakeHub, *healthTellMemStore) {
 	f := healthHub()
 	f.devices[0].Online = true
 	f.answerNode(DeviceAssistantPrepare, func(_ string, raw json.RawMessage) (any, error) {
-		var p struct {
-			Dir string `json:"dir"`
-		}
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, err
-		}
+		var p struct{ Dir string }
+		_ = json.Unmarshal(raw, &p)
 		return map[string]any{"cwd": "/home/me/" + p.Dir}, nil
 	})
 	st := &healthTellMemStore{}
 	s := newServiceOn(t, f, st)
+	ext := newClaimedHealthExt(s)
+	ext.TellMux = http.NewServeMux()
+	s.healthTell().RoutesOn(platformtest.RoutesMux(ext.TellMux))
 	setSettings(t, s, func(v *Settings) { v.MachineID = "server" })
 	return s, f, st
 }
@@ -673,9 +668,8 @@ func depsTask() schedule.Task {
 		Time: "09:00", Enabled: true, CreatedBy: "assistant"}
 }
 
-// round runs task id the way the scheduler does and gives its conversation the turn that round started: what came
-// before (earlier), the prompt the hub sent, written now, then whatever the agent did (extra), ending with the
-// task_plan call being made. It returns the conversation's machine and id.
+// round runs task id the way the scheduler does and gives its conversation the turn that round started: what came before
+// (earlier), the prompt the hub sent, then whatever the agent did (extra), ending with task_plan. It returns the machine and id.
 func (g *grantFixture) round(id string, earlier []proto.Item, extra ...proto.Item) (string, string) {
 	g.t.Helper()
 	return g.roundAs(id, false, earlier, extra...)
@@ -1043,7 +1037,7 @@ func newTaskExecutionWaitService(t *testing.T, f *fakeHub, h Hub, assistantConfi
 		if err := os.WriteFile(file, []byte(raw), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		c, err := readOwnConfig(file)
+		c, err := ownconfig.Read(file, maxSupervisionBatchMinutes)
 		if err != nil {
 			t.Fatal(err)
 		}

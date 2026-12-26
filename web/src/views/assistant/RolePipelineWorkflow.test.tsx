@@ -124,6 +124,14 @@ it("shows pending review without asking for a human response until the task requ
   expect(status()).toBe(t("role-pipeline.awaiting_agent"));
 });
 
+it("shows the server effective_state over the raw document state", async () => {
+  const view = taskView(pipeline);
+  view.summary.effective_state = "receipt_missing";
+  await render(pipeline, view);
+  expect(host.querySelector("[data-role-pipeline]")?.getAttribute("data-role-pipeline")).toBe("receipt_missing");
+  expect(host.querySelector("[data-role-pipeline-state]")?.textContent).toContain(t("role-pipeline.state_receipt_missing"));
+});
+
 it("keeps the whole task workflow absent and makes no read with Labs off", async () => {
   Object.assign(getState(), { assistant: { collaboration_roles: false } });
   await render();
@@ -316,4 +324,32 @@ it.each(["interrupted", "usage_limit", "failed"] as const)("keeps the task's %s 
   expect(status?.textContent).toContain(TODO_STATUS_INFO[stop].label);
   expect(status?.textContent).not.toContain(t("role-pipeline.state_running"));
   expect(stage(1).textContent).toContain(TODO_STATUS_INFO[stop].label);
+});
+
+
+it("shows the human reason, suggested recovery actions and folded technical details in the task workflow", async () => {
+  const live = {
+    state: "running", effective_state: "blocked", revision: 6, current: 1, total: 2, rework_rounds: 0, max_rework_rounds: 2,
+    attention_state: "owner_action_required", owner_action_required: true, visible_in_dock: true,
+    handler: { kind: "owner" }, human_reason: "Stage 2 is blocked and needs your decision.",
+    suggested_actions: ["retry_stage", "unblock", "skip_review"],
+    technical_detail: "state=blocked internal /usr/local/bin/check",
+    stages: [
+      { id: "one", role: "@writer", kind: "implement", done: true },
+      { id: "two", role: "@review", kind: "review", current: true },
+    ],
+    updated_at: pipeline.updated_at,
+  };
+  const view = taskView(pipeline);
+  view.summary = { ...view.summary, ...live } as never;
+  await render(pipeline, view);
+  expect(host.querySelector("[data-role-pipeline]")?.getAttribute("data-role-pipeline-attention")).toBe("owner_action_required");
+  expect(host.querySelector("[data-workflow-human-reason]")?.textContent).toContain("needs your decision");
+  expect(host.querySelector('[data-recovery-action="retry_stage"]')).not.toBeNull();
+  expect(host.querySelector('[data-recovery-action="skip_review"]')).not.toBeNull();
+  expect(host.querySelector("[data-pipeline-technical-detail]")).toBeNull();
+  expect(host.textContent).not.toContain("/usr/local/bin/check");
+  const toggle = host.querySelector<HTMLButtonElement>("[data-pipeline-technical-details] button")!;
+  act(() => toggle.click());
+  expect(host.querySelector("[data-pipeline-technical-detail]")?.textContent).toContain("/usr/local/bin/check");
 });

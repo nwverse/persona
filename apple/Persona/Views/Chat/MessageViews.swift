@@ -63,7 +63,7 @@ extension MarkdownUI.Theme {
                 ReplyQuote(config: config)
             }
             .table { config in FittedTable(config: config).oneBlockInLift() } // fits the width it gets; scrolls only when it cannot
-            .tableCell { config in FittedTableCell(config: config).runFonts().formulaBaselines() }
+            .tableCell { config in FittedTableCell(config: config).runFonts() }
     }
 }
 
@@ -114,22 +114,22 @@ extension MarkdownUI.Theme {
     /// cells' and list items' (paragraphs too) are drawn with their inline formulas on the baseline (`formulaBaselines`).
     @MainActor static func personaParagraph(_ config: BlockConfiguration) -> some View {
         // Words a reading surface makes tappable for lookup (#10977, `textLookupSurface`); as they were elsewhere.
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines().fixedSize(horizontal: false, vertical: true).relativeLineSpacing(.em(ReplyMetrics.lineSpacing))
+        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).fixedSize(horizontal: false, vertical: true).relativeLineSpacing(.em(ReplyMetrics.lineSpacing))
             .markdownMargin(top: 0, bottom: ReplyMetrics.paragraphBottom)
     }
 
     @MainActor static func personaHeading1(_ config: BlockConfiguration) -> some View {
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines().markdownMargin(top: ReplyMetrics.heading1.top, bottom: ReplyMetrics.heading1.bottom)
+        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading1.top, bottom: ReplyMetrics.heading1.bottom)
             .markdownTextStyle { FontWeight(.bold); FontSize(.em(ReplyMetrics.heading1.size)) }
     }
 
     @MainActor static func personaHeading2(_ config: BlockConfiguration) -> some View {
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines().markdownMargin(top: ReplyMetrics.heading2.top, bottom: ReplyMetrics.heading2.bottom)
+        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading2.top, bottom: ReplyMetrics.heading2.bottom)
             .markdownTextStyle { FontWeight(.semibold); FontSize(.em(1)) }
     }
 
     @MainActor static func personaHeading3(_ config: BlockConfiguration) -> some View {
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines().markdownMargin(top: ReplyMetrics.heading3.top, bottom: ReplyMetrics.heading3.bottom)
+        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading3.top, bottom: ReplyMetrics.heading3.bottom)
             .markdownTextStyle { FontWeight(.semibold); FontSize(.em(1)) }
     }
 
@@ -137,7 +137,7 @@ extension MarkdownUI.Theme {
     /// below the third level (the secondary level's size), semibold in the quieter ink, more space above than below.
     /// Its label is built as heading1–3's are: a modifier theirs gains (the style's run fonts, say) belongs here too.
     @MainActor static func minorHeading(_ config: BlockConfiguration) -> some View {
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines().markdownMargin(top: ReplyMetrics.heading4.top, bottom: ReplyMetrics.heading4.bottom)
+        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading4.top, bottom: ReplyMetrics.heading4.bottom)
             .markdownTextStyle {
                 FontWeight(.semibold)
                 FontSize(.em(ReplyMetrics.heading4.size))
@@ -508,7 +508,8 @@ private struct SendingClockTaskKey: Equatable {
 
 /// A message just sent from this phone, before the transcript has it: drawn like a sent bubble right away, with a
 /// quiet delayed clock while sending (hidden once the hub accepts the message), the clock and "Sends when connected"
-/// immediately while waiting for the network (Outbox.swift), and a red "Resend" immediately when it failed. A long
+/// immediately while waiting for the network (Outbox.swift), and a red "Resend" immediately when it failed, with why
+/// under the bubble for as long as it stays. A long
 /// press gives an action bar like a sent message's, with Copy, Select Text and Share (#6427): one that never went out
 /// can be copied rather than typed again. One only on this phone (failed or waiting) ends the bar in Delete / Don't
 /// Send, as its mark's menu does (#4626).
@@ -529,6 +530,14 @@ struct PendingBubble: View {
         phase: ChatSendFeedback.Phase?
     ) -> ChatSendFeedback.Phase? {
         feedbackID == messageID ? phase : nil
+    }
+
+    /// Why a failed one did not go, as its notice said (`PendingMessage.failure`); nil while it is going out or waits, and
+    /// for a failed edit, whose line has it beside its Retry.
+    nonisolated static func shownReason(_ msg: PendingMessage) -> String? {
+        guard msg.state == .failed, msg.editGroupID == nil,
+              let reason = msg.failure?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty else { return nil }
+        return reason
     }
 
     var msg: PendingMessage
@@ -643,6 +652,9 @@ struct PendingBubble: View {
                     .themedButton()
                     .accessibilityIdentifier("chat.editRetrySend")
                 }
+            } else if let reason = Self.shownReason(msg) {
+                Text(reason).font(Theme.Font.label).foregroundStyle(Theme.danger).multilineTextAlignment(.trailing).lineLimit(4)
+                    .accessibilityIdentifier("chat.sendFailure")
             }
             if cardSource != nil {
                 Text("From a card").font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -1137,7 +1149,7 @@ struct AssistantText: View, Equatable {
         // A single line break is one, as in the terminal and Claude's web chat (#2088): not a space.
         .markdownSoftBreakMode(.lineBreak)
         .lookUpFiles(d.asked)
-        .messageActionBar(id: item.id, text: item.text ?? "", isUser: false, date: item.ts, starItem: item)
+        .messageActionBar(id: item.id, text: item.text ?? "", isUser: false, date: item.ts, starItem: item, quiet: quiet)
     }
 
     /// Links in a fresh answer open instantly: their pages load in the background. Only for recent answers — every
@@ -1329,6 +1341,7 @@ nonisolated enum ModeChangeWords {
         default:
             let who = who(c)
             if c.applied == "restart" { return String(localized: "\(who) picked “\(to)”: the session restarts in it once this turn ends") }
+            if c.applied == "resume" { return String(localized: "\(who) saved “\(to)” for next start") }
             let from = mode(c.from, session: session)
             return from.isEmpty || from == to ? String(localized: "\(who) changed the permission mode to “\(to)”")
                 : String(localized: "\(who) changed the permission mode from “\(from)” to “\(to)”")
@@ -1670,7 +1683,7 @@ struct RecapDrawer: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: Theme.Space.l) {
+                LazyVStack(alignment: .leading, spacing: Theme.Space.l) {
                     ForEach(Array(items.reversed().enumerated()), id: \.element.id) { n, item in
                         if n > 0 { Divider() }
                         VStack(alignment: .leading, spacing: Theme.Space.m) {
@@ -1678,7 +1691,7 @@ struct RecapDrawer: View {
                                 Text(Self.written(ts, latest: n == 0 && items.count > 1))
                                     .font(Theme.Font.caption).foregroundStyle(.secondary)
                             }
-                            Markdown(SingleTildeEscape.apply(Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(item.text ?? ""))))))))
+                            Markdown(MarkdownContent(lines: Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(item.text ?? ""))))))))
                                 .markdownTheme(.persona)
                                 .readingContent()
                                 .markdownSoftBreakMode(.lineBreak)
@@ -1856,7 +1869,7 @@ nonisolated enum StreamTail {
         memo(tail) { tail in
             var shown = StreamRepair.repair(StreamRepair.plainOpenFence(tail) { RenderedFence.kind($0) != nil })
             if StreamRepair.end(of: tail) == .text { shown += " ▍" }
-            return MarkdownContent(SingleTildeEscape.apply(Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(shown))))))))
+            return MarkdownContent(lines: Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(shown)))))))
         }
     }
 }
@@ -1870,9 +1883,9 @@ private struct StreamChunk: View, Equatable {
         // A finished block: its paths are written whole, so they are asked about and linked (the block still being
         // written is not: its last word may be half a path).
         let paths = MarkdownMemo.paths(text)
-        LinkedMarkdown(plain: MarkdownMemo.content(text), paths: paths, key: RowMemo.key(scope, text))
+        LinkedMarkdown(plain: MarkdownMemo.lines(text), paths: paths, key: RowMemo.key(scope, text))
             .markdownTheme(.persona)
-            .lookUpFiles(paths.paths)
+            .lookUpFiles(paths.asked)
     }
 }
 
@@ -1894,10 +1907,20 @@ nonisolated enum WebLinks {
 }
 
 
+extension MarkdownContent {
+    /// Markdown for a page that draws a line break as one (`markdownSoftBreakMode(.lineBreak)`), every chat and what reads
+    /// like one: the space behind what starts a line stays (`LineStartSpaces`).
+    nonisolated init(lines source: String) { self.init(LineStartSpaces.apply(SingleTildeEscape.apply(source))) }
+}
+
 /// Parsed Markdown per text: MarkdownUI parses (cmark) in `Markdown.init`, on every redraw of the row.
 nonisolated enum MarkdownMemo {
     private static let memo = TextMemo<MarkdownContent>(limit: 128)
     static func content(_ text: String) -> MarkdownContent { memo(text) { MarkdownContent(SingleTildeEscape.apply(Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply($0)))))))) } }
+
+    private static let linesMemo = TextMemo<MarkdownContent>(limit: 128)
+    /// The same for a page that draws a line break as one.
+    static func lines(_ text: String) -> MarkdownContent { linesMemo(text) { MarkdownContent(lines: Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply($0))))))) } }
 
     private static let pathsMemo = TextMemo<PathMarkdown>(limit: 128)
     /// Where the paths are in the same Markdown (`content`).
@@ -1906,11 +1929,14 @@ nonisolated enum MarkdownMemo {
 
 /// Markdown with the paths that are there on the conversation's machine as links (docs/apple/ios.md「File viewer」), the code
 /// spans that are a whole path too; tapping one opens it in the file viewer at its line (`PathLinkURL`, the chat's
-/// `openURL`). Until the machine answers, and outside a chat, the plain Markdown: the same words in the same place, only
-/// their color changes when the answer comes (a link is the text's size, so the row does not grow).
+/// `openURL`), a file as its name with its icon (#40074). Until the machine answers, and outside a chat, the plain
+/// Markdown; when it does while the reader is above the chat's newest end, only the words' color changes
+/// (`FilePresence.settled`).
 struct LinkedMarkdown: View {
     @Environment(AppModel.self) private var model: AppModel?
     @Environment(\.fileScope) private var scope
+    @Environment(\.chatPin) private var pin
+    @Environment(\.answerFiles) private var answerFiles
     var plain: MarkdownContent
     var paths: PathMarkdown
     /// The message's memo key: with the paths linked, the key of the linked Markdown.
@@ -1922,18 +1948,44 @@ struct LinkedMarkdown: View {
     /// reads the presence (and is drawn again when an answer comes). Also how its words are laid out to select them
     /// in place (`SelectableInLift`): a path written as code that is linked is drawn as words.
     static func linkable(_ paths: PathMarkdown, model: AppModel?, scope: FileScope?) -> [String] {
-        guard !paths.paths.isEmpty, let model, let scope else { return [] }
-        return paths.paths.filter { model.filePresence.linkable($0, in: scope) }
+        let all = paths.asked
+        guard !all.isEmpty, let model, let scope else { return [] }
+        return all.filter { model.filePresence.linkable($0, in: scope) }
+    }
+
+    /// The ones of them drawn as their names with an icon; the others are links as they were written, until that moves no
+    /// line the reader looks at (`FilePresence.settled`).
+    static func settled(_ there: [String], model: AppModel?, scope: FileScope?, pin: ChatPin?) -> Set<String> {
+        guard !there.isEmpty, let model, let scope else { return [] }
+        return Set(there.filter { model.filePresence.settled($0, in: scope, on: pin) })
+    }
+
+    private static let namesMemo = TextMemo<[String: String]>(limit: 256)
+
+    /// What each file reads as: its name, with the folders that tell it from the other paths of the answer that end alike
+    /// (`among`: those of its other parts). Whether those are there does not count, so that a name never changes when an
+    /// answer comes.
+    static func names(_ paths: PathMarkdown, among: [String]) -> [String: String] {
+        let all = PathRefs.unique(paths.nameable + among, limit: 80)
+        return all.isEmpty ? [:] : namesMemo(all.joined(separator: "\n")) { _ in PathMarkdown.names(of: all) }
     }
 
     var body: some View {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("LinkedMarkdown")
         #endif
-        Markdown(content)
+        let there = Self.linkable(paths, model: model, scope: scope)
+        let drawn = Self.settled(there, model: model, scope: scope, pin: pin)
+        Markdown(content(there, drawn: drawn))
+            .environment(\.fileIconFolders, drawn.isEmpty ? nil : folders(in: drawn))
+            .transformEnvironment(\.pressesLinks) { $0 = $0 || !paths.asked.isEmpty } // a long press on one shows its whole path
     }
 
-    private var content: MarkdownContent {
+    private func kind(_ path: String) -> FilePresence.Kind? { scope.flatMap { model?.filePresence.kind(path, in: $0) } }
+
+    private func folders(in drawn: Set<String>) -> Set<String> { drawn.filter { kind($0) == .dir } }
+
+    private func content(_ there: [String], drawn: Set<String>) -> MarkdownContent {
         // In a chat on the iPhone and iPad a tap on inline code copies it (#2984): its spans are links the chat's
         // `openURL` answers (`CodeCopyMarkdown`), the ones linked to a file first.
         #if os(iOS)
@@ -1942,13 +1994,16 @@ struct LinkedMarkdown: View {
         let copies = false
         #endif
         let paths = paths
-        let there = Self.linkable(paths, model: model, scope: scope)
         guard !there.isEmpty else {
-            return copies ? Self.memo(key + "\u{1}") { _ in MarkdownContent(SingleTildeEscape.apply(CodeCopyMarkdown.linked(paths.source))) } : plain
+            return copies ? Self.memo(key + "\u{1}") { _ in MarkdownContent(lines: CodeCopyMarkdown.linked(paths.source)) } : plain
         }
-        return Self.memo(key + "\u{0}" + there.joined(separator: "\n")) { _ in
-            let linked = paths.linked(plainCode: copies) { there.contains($0) }.markdown
-            return MarkdownContent(SingleTildeEscape.apply(copies ? CodeCopyMarkdown.linked(linked) : linked))
+        // A file reads as its name with its icon (#40074); a folder keeps its path. What each reads as is part of the key: the
+        // answers may change.
+        let names = Self.names(paths, among: answerFiles).filter { drawn.contains($0.key) && kind($0.key) == .file }
+        let reads = there.map { $0 + "\u{1}" + (drawn.contains($0) ? "+" : "") + (names[$0] ?? "") }
+        return Self.memo(key + "\u{0}" + reads.joined(separator: "\n")) { _ in
+            let linked = paths.linked(plainCode: copies, names: names, marks: drawn.contains, asCode: { !drawn.contains($0) }) { there.contains($0) }.markdown
+            return MarkdownContent(lines: copies ? CodeCopyMarkdown.linked(linked) : linked)
         }
     }
 }
@@ -2009,6 +2064,19 @@ nonisolated enum RowMemo {
             if it.role == "user" { _ = user(message) { _ in UserRowText(text) } }
         }
     }
+
+    /// The paths the messages of `items` ask about, the newest message's first, from what `prewarm` kept (`askAhead`).
+    static func asked(_ items: [Item], scope: String, limit: Int) -> [String] {
+        var seen: Set<String> = [], out: [String] = []
+        for it in items.reversed() where it.kind == .text && !it.isWithdrawn {
+            if Task.isCancelled || out.count >= limit { break }
+            guard let text = it.text, !text.isEmpty else { continue }
+            let key = renderKey(scope, it)
+            let paths = it.role == "user" ? user(key) { _ in UserRowText(text) }.asked : assistant(key) { _ in AssistantRowText(text) }.asked
+            for path in paths where seen.insert(path).inserted { out.append(path) }
+        }
+        return Array(out.prefix(limit))
+    }
 }
 
 extension EnvironmentValues {
@@ -2036,12 +2104,12 @@ nonisolated struct AssistantRowText {
         // closes (`CJKEmphasis`, #3863); links end where `Links` says, not at the next space; formulas as pictures.
         let source = Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(text))))))
         drawsFormulas = source.contains("](\(MathMarkdown.scheme):")
-        markdown = MarkdownContent(SingleTildeEscape.apply(source))
+        markdown = MarkdownContent(lines: source)
         let paths = PathMarkdown(source)
         self.paths = paths
         let files = FilePaths.find(in: text)
         self.files = files
-        asked = PathRefs.unique(paths.paths + files, limit: 40)
+        asked = PathRefs.unique(paths.asked + files, limit: 40)
         let inline = Set(paths.paths)
         // A picture the reply draws (`ReplyImages`, #9474) is not a chip too: a path found inside its address is its.
         let pictures = ReplyImages.all(in: text).map(\.url)

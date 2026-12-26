@@ -136,6 +136,11 @@ func TestInvestigationGuardSupervisorMessages(t *testing.T) {
 				if tc.label != "" && !strings.Contains(text, tc.label) {
 					t.Errorf("%s message = %q, want supervisor %q", guard.key, text, tc.label)
 				}
+				for _, want := range []string{"task_get", "task_review", "findings_review", "version", "IDs"} {
+					if !strings.Contains(text, want) {
+						t.Errorf("%s message = %q, missing actionable review hint %q", guard.key, text, want)
+					}
+				}
 				if tc.label == "" && tc.supervisor != "" && strings.Contains(text, tc.supervisor) {
 					t.Errorf("unnamed message exposed supervisor reference: %q", text)
 				}
@@ -2083,5 +2088,137 @@ func TestPieceFindingAutoBindTargetsRequestRoot(t *testing.T) {
 		"follow_up_todo_id": followUp.ID,
 	}); err != nil {
 		t.Fatalf("piece closeout after sibling root bind failed: %v", err)
+	}
+}
+
+func TestReviewInvestigationFindingsCoalescesBoundCriteriaFeed(t *testing.T) {
+	ctx := t.Context()
+	s, todo := findingTask(t, nil)
+	report := reportFindings(t, s, todo, []investigationFinding{
+		{ID: "f1", Summary: "Log 1", Next: "Check log 1", Source: "report#f1"},
+		{ID: "f2", Summary: "Log 2", Next: "Check log 2", Source: "report#f2"},
+		{ID: "f3", Summary: "Log 3", Next: "Check log 3", Source: "report#f3"},
+	})
+	if _, err := confirmTestFindings(s, todo.ID, report.Version,
+		findingDisposition{ID: "f1", Done: "Checked 1"},
+		findingDisposition{ID: "f2", Done: "Checked 2"},
+		findingDisposition{ID: "f3", Done: "Checked 3"},
+	); err != nil {
+		t.Fatalf("confirm findings: %v", err)
+	}
+	items, _, err := s.feed(ctx, todo.Origin, time.Time{})
+	if err != nil {
+		t.Fatalf("feed: %v", err)
+	}
+	var closeoutRouted []FeedItem
+	for _, it := range items {
+		if it.Ref == todo.ID && it.Kind == feedRouted {
+			closeoutRouted = append(closeoutRouted, it)
+		}
+	}
+	if len(closeoutRouted) != 1 {
+		t.Fatalf("expected 1 coalesced feedRouted item for 3 bound criteria, got %d: %+v", len(closeoutRouted), closeoutRouted)
+	}
+	body := string(closeoutRouted[0].Body)
+	for _, want := range []string{"Check log 1", "Check log 2", "Check log 3"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("coalesced feedRouted body %q missing %q", body, want)
+		}
+	}
+}
+
+func TestCloseoutAutoBindRootWithChildrenSkipsPartOfAndBindsNote(t *testing.T) {
+	ctx := t.Context()
+	s, parent := findingTask(t, nil)
+	next := "Inspect missing logs"
+	report := reportFindings(t, s, parent, []investigationFinding{{ID: "f_root", Summary: "Log gap", Next: next, Source: "report#f_root"}})
+
+	rootTarget, err := s.newTodo(ctx, "Existing root task", "generic notes", "conv1", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.superviseTodo(ctx, rootTarget.ID, "conv1", []string{"Finish root work"}, 0, "plan"); err != nil {
+		t.Fatal(err)
+	}
+	child, err := s.newTodo(ctx, "Child piece", "", "conv1", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.editTodo(ctx, child.ID, db.TodoEdit{PartOf: &rootTarget.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := confirmTestFindings(s, parent.ID, report.Version, findingDisposition{ID: "f_root", FollowUp: rootTarget.ID}); err != nil {
+		t.Fatalf("review findings targeting root with children failed: %v", err)
+	}
+	updatedRoot := todoNow(s, rootTarget.ID)
+	if updatedRoot.PartOf != "" {
+		t.Fatalf("root target PartOf = %q, want empty (must remain independent root)", updatedRoot.PartOf)
+	}
+	if !strings.Contains(updatedRoot.Notes, "Finding: "+next) {
+		t.Fatalf("root target Notes = %q, want fallback finding note %q", updatedRoot.Notes, next)
+	}
+	if !followUpFact(s, todoNow(s, parent.ID), updatedRoot).HandoffBound(next) {
+		t.Fatal("root target with fallback note must satisfy HandoffBound")
+	}
+	if _, err := reviewErr(s, parent.ID, map[string]any{
+		"verdict": reviewAccepted,
+		"note":    "Handed off to existing root task",
+	}); err != nil {
+		t.Fatalf("parent closeout with root-with-children follow-up failed: %v", err)
+	}
+}
+
+func TestCloseoutAutoBindConcurrentChildFallbackWritesNote(t *testing.T) {
+	ctx := t.Context()
+	s, parent := findingTask(t, nil)
+	next := "Audit retry backoff"
+	report := reportFindings(t, s, parent, []investigationFinding{{ID: "f_race", Summary: "Retry gap", Next: next, Source: "report#f_race"}})
+
+	target, err := s.newTodo(ctx, "Initially childless root", "initial notes", "conv1", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.superviseTodo(ctx, target.ID, "conv1", []string{"Fix retries"}, 0, "plan"); err != nil {
+		t.Fatal(err)
+	}
+	concurrentChild, err := s.newTodo(ctx, "Concurrently attached child", "", "conv1", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hookFired := false
+	s.pieceWriteHook = func(id string) {
+		if id != target.ID {
+			return
+		}
+		hookFired = true
+		s.pieceWriteHook = nil
+		if _, err := s.editTodo(ctx, concurrentChild.ID, db.TodoEdit{PartOf: &target.ID}); err != nil {
+			t.Errorf("attach concurrent child: %v", err)
+		}
+	}
+
+	if _, err := confirmTestFindings(s, parent.ID, report.Version, findingDisposition{ID: "f_race", FollowUp: target.ID}); err != nil {
+		t.Fatalf("review findings should fall back to note bind after concurrent part_of rejection: %v", err)
+	}
+	if !hookFired {
+		t.Fatal("expected pieceWriteHook to fire on auto-bind PartOf attempt")
+	}
+	updatedTarget := todoNow(s, target.ID)
+	if updatedTarget.PartOf != "" {
+		t.Fatalf("target PartOf = %q, want empty after concurrent child rejection", updatedTarget.PartOf)
+	}
+	if !strings.Contains(updatedTarget.Notes, "Finding: "+next) {
+		t.Fatalf("target Notes = %q, want fallback finding note %q after PartOf rejection", updatedTarget.Notes, next)
+	}
+	if !followUpFact(s, todoNow(s, parent.ID), updatedTarget).HandoffBound(next) {
+		t.Fatal("target must satisfy HandoffBound via fallback note after concurrent PartOf rejection")
+	}
+	if _, err := reviewErr(s, parent.ID, map[string]any{
+		"verdict": reviewAccepted,
+		"note":    "Handed off via fallback note",
+	}); err != nil {
+		t.Fatalf("parent closeout after concurrent PartOf rejection fallback failed: %v", err)
 	}
 }

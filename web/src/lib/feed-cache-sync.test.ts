@@ -8,8 +8,8 @@ const item = (seq: number, role: Item["role"] = "assistant", patch: Partial<Item
 
 const latest: Item[] = [item(10, "user"), item(11)];
 
-const reconcile = (page: ItemsPage, clearFloor: number | undefined = 0, seed: Item[] = latest, covered = 11) =>
-  runFeedCacheSync(6, { history: "h1", covered }, page, clearFloor, seed, false);
+const reconcile = (page: ItemsPage, clearFloor: number | undefined = 0, seed: Item[] = latest, covered = 11, more = false) =>
+  runFeedCacheSync(6, { history: "h1", covered }, page, clearFloor, seed, more);
 
 describe("cached delta reconciliation verdict", () => {
   it("merges a contiguous growth page and keeps the delta's trusted top cursor", async () => {
@@ -18,6 +18,16 @@ describe("cached delta reconciliation verdict", () => {
     const page = (verdict as { page: ItemsPage }).page;
     expect(page.items.map((row) => row.seq)).toEqual([10, 11, 12]);
     expect(page.to_seq).toBe(12);
+  });
+
+  it("leaves a line from before the cached tail to its own page while older ones are not loaded", async () => {
+    const again = (): ItemsPage => ({ history: "h1", items: [item(4), item(11, "assistant", { text: "done" }), item(12)], to_seq: 13, from_seq: 11 });
+    const partial = (await reconcile(again(), 0, latest, 11, true) as { page: ItemsPage }).page;
+    expect(partial.items.map((row) => row.seq)).toEqual([10, 11, 12]);
+    expect(partial.items[1].text).toBe("done");
+    expect(partial).toMatchObject({ to_seq: 13, has_more: true });
+    const whole = (await reconcile(again()) as { page: ItemsPage }).page;
+    expect(whole.items.map((row) => row.seq)).toEqual([4, 10, 11, 12]);
   });
 
   it("accepts an empty no-op delta whose cursor equals the covered cursor", async () => {
@@ -37,6 +47,21 @@ describe("cached delta reconciliation verdict", () => {
   it("flags an untrusted range that jumps past the covered cursor as authoritative", async () => {
     const verdict = await reconcile({ history: "h1", items: [item(14)], to_seq: 14, from_seq: 13 });
     expect(verdict).toEqual({ status: "authoritative", reason: "range" });
+  });
+
+  it("goes by the line the hub says it answers from: lines that are no messages count", async () => {
+    // Lines 12 and 13 of the record are no messages.
+    const verdict = await reconcile({ history: "h1", items: [item(14, "user"), item(15)], to_seq: 15, from_seq: 11 });
+    expect(verdict).toMatchObject({ status: "merged", page: { to_seq: 15 } });
+    expect((verdict as { page: ItemsPage }).page.items.map((row) => row.seq)).toEqual([10, 11, 14, 15]);
+  });
+
+  it("needs the very next line when the hub does not say, or its answer is cut short", async () => {
+    const range = { status: "authoritative", reason: "range" };
+    expect(await reconcile({ history: "h1", items: [item(14)], to_seq: 14 })).toEqual(range);
+    expect(await reconcile({ history: "h1", items: [item(14)], to_seq: 14, from_seq: 11, more_after: true })).toEqual(range);
+    expect(await reconcile({ history: "h1", items: [item(12)], to_seq: 12 })).toMatchObject({ status: "merged" });
+    expect(await reconcile({ history: "h1", items: [item(12)], to_seq: 12, from_seq: 11, more_after: true })).toMatchObject({ status: "merged" });
   });
 
   it("flags a declared to_seq below an included item as an untrusted range", async () => {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistant/spacework"
 	"github.com/nwverse/persona/server/internal/assistant/spacework/spaceretain"
 	"github.com/nwverse/persona/server/internal/db"
@@ -50,11 +51,27 @@ func (b *convSpaceBook) learnLocked(id, space string) {
 	}
 }
 
+// conversationTopicNoteSpace notes the space machine's conversation id runs in: an assistant conversation's run space,
+// from its row as its machine lists it (listed), or the main conversation's. False when it is neither, and nothing
+// was noted.
+func (s *Service) conversationTopicNoteSpace(ctx context.Context, machine, id string, row proto.Session, listed bool) bool {
+	if listed && !row.LogicalPlaceholder && s.isAssistantRow(row) {
+		s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: machine, SessionID: id, Space: runSpace(row)}})
+		return true
+	}
+	cfg := s.settings(ctx)
+	if id == cfg.Main && machine == cfg.mainRouteMachine() {
+		s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: machine, SessionID: id, Space: ""}})
+		return true
+	}
+	return false
+}
+
 func (s *Service) noteConversationSpaces(ctx context.Context, rows []db.ConversationSpace) {
 	rows = slices.DeleteFunc(slices.Clone(rows), func(r db.ConversationSpace) bool {
 		return r.SessionID == "" || r.MachineID == "" || !s.trackKnown(ctx, r.Space)
 	})
-	rank := func(space string) int { return s.trackPolicy(ctx, space).strictness() }
+	rank := func(space string) int { return s.trackPolicy(ctx, space).Strictness() }
 	slices.SortStableFunc(rows, func(a, b db.ConversationSpace) int { return rank(b.Space) - rank(a.Space) })
 	b := &s.convSpaces
 	b.mu.Lock()
@@ -96,6 +113,7 @@ func (s *Service) noteConversationSpaces(ctx context.Context, rows []db.Conversa
 		}
 	}
 	b.mu.Unlock()
+	s.fleet.told.Noted(toldHost{s}, fresh)
 	if written && durable {
 		s.invalidateSpaceCatalog()
 		s.adoptSpaceConversations(ctx, st, fresh)
@@ -238,7 +256,7 @@ func (s *Service) conversationSpacesListed(machine string, list []proto.Session)
 	if !trustedMachine {
 		var needOrigin []string
 		for _, e := range entries {
-			if s.trackPolicy(ctx, e.space) != strictPolicy {
+			if s.trackPolicy(ctx, e.space) != sceneuse.StrictPolicy() {
 				needOrigin = append(needOrigin, e.sess.SessionID)
 			}
 		}
@@ -248,7 +266,7 @@ func (s *Service) conversationSpacesListed(machine string, list []proto.Session)
 	}
 	accepted := make([]listedEntry, 0, len(entries))
 	for _, e := range entries {
-		if trustedMachine || s.trackPolicy(ctx, e.space) == strictPolicy || s.sameMachine(machine, far[e.sess.SessionID]) {
+		if trustedMachine || s.trackPolicy(ctx, e.space) == sceneuse.StrictPolicy() || s.sameMachine(machine, far[e.sess.SessionID]) {
 			accepted = append(accepted, e)
 		}
 	}
@@ -297,6 +315,7 @@ func (s *Service) conversationSpacesListed(machine string, list []proto.Session)
 	start := !b.writing
 	b.writing = true
 	b.mu.Unlock()
+	s.fleet.told.Learned(toldHost{s}, rows)
 	if start {
 		go s.writeListedSpaces()
 	}

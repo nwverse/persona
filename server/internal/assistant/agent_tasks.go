@@ -48,7 +48,11 @@ func (s *Service) ordinarySideEligible(ctx context.Context, id string) bool {
 		return false // a side chat never supervises anything (aside_policy.go)
 	}
 	c, ok := s.session(ctx, machine, id)
-	if !ok || !c.Assistant || c.IsDeleted() || c.Archived || runtimeSessionLacksSupervisionPolicy(c) {
+	if !ok || !c.Assistant || c.IsDeleted() || c.Archived || c.Origin == OriginMeeting || isMeetingRoomCwd(c.Cwd) ||
+		runtimeSessionLacksSupervisionPolicy(c) || isRouterSessionRestricted(ctx, s, id) {
+		return false
+	}
+	if _, worker := s.taskOf(ctx, machine, id); worker {
 		return false
 	}
 	if _, guest, err := s.guestOf(ctx, machine, id); err != nil || guest {
@@ -173,23 +177,4 @@ func (s *Service) assistantsConversation(ctx context.Context, machine string, c 
 		return true
 	}
 	return s.originNoted(ctx, machine, c.SessionID)
-}
-
-// workTools are the tools that edit files, run commands or hand work to subagents, by the names Claude Code and
-// Codex write them: a turn that calls one did work (turnDidWork).
-var workTools = map[string]bool{
-	"Edit": true, "MultiEdit": true, "Write": true, "NotebookEdit": true, "apply_patch": true,
-	"Bash": true, "shell": true, "exec_command": true, "local_shell": true, "shell_command": true,
-	"Task": true, "Agent": true,
-}
-
-// turnDidWork: the turn's items have an edit, a command or a subagent (workTools). A turn that only read, searched
-// and answered is a question and its answer.
-func turnDidWork(items []proto.Item) bool {
-	for _, it := range items {
-		if it.Kind == proto.KindToolUse && workTools[it.ToolName] {
-			return true
-		}
-	}
-	return false
 }

@@ -19,6 +19,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -81,12 +82,10 @@ func FilterMainSpace(tools []proto.Tool, owner any, callerSpace string) []proto.
 	if callerSpace == "" {
 		return tools
 	}
-	offered := ownerOffered(owner)
-	if offered == nil {
-		return tools
-	}
+	lookup := offerLookup(owner)
 	return slices.DeleteFunc(tools, func(t proto.Tool) bool {
-		return offered.ExtensionAssistantTool(t.Name)
+		_, offered := lookup(t.Name)
+		return offered
 	})
 }
 
@@ -128,6 +127,20 @@ func BeforeCall(owner any, assistant bool, name, callerSpace string) (extTool bo
 		return true, NotOfferedResult(name), true
 	}
 	return extTool, proto.ToolResult{}, false
+}
+
+// SpaceBinding is the installation generation pinned to an isolated space. The manager verifies it; a non-empty
+// value here is only the host's claim.
+type SpaceBinding = connector.SpaceBinding
+
+// NewSpaceBinding builds the host's durable claim for one space.
+func NewSpaceBinding(space, kind, extension, installation string) SpaceBinding {
+	return connector.NewSpaceBinding(space, kind, extension, installation)
+}
+
+// SpaceBinder verifies a pinned space installation for host session actions.
+type SpaceBinder interface {
+	VerifySpaceExtension(ctx context.Context, binding SpaceBinding) bool
 }
 
 // ExternalDataReason is the external-data-turn reason a call of an extension tool declaring external_data leaves on

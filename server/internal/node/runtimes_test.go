@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
@@ -97,7 +98,6 @@ func TestRuntimeBotmuxSentinelPreviews(t *testing.T) {
 		t.Errorf("empty update: got %q / %q", s.LastText, s.Subagents[1].LastText)
 	}
 }
-
 func TestRuntimeBotmuxSentinelNewOwner(t *testing.T) {
 	rh, h, _ := runtimePush(t, 0)
 	rh.event(h, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"sample","last_text":"first owner's words","subagents":[{"id":"child","last_text":"earlier child"}]}]}`))
@@ -109,7 +109,6 @@ func TestRuntimeBotmuxSentinelNewOwner(t *testing.T) {
 		t.Errorf("new owner's preview: got owner %q, text %q, children %+v", s.SourceInstanceID, s.LastText, s.Subagents)
 	}
 }
-
 func TestRuntimeBotmuxSentinelPaneMerges(t *testing.T) {
 	for name, merge := range map[string]func(*Node, *proto.Session){"opencode": (*Node).mergeOpencodeRow, "pi": (*Node).mergePiRow} {
 		t.Run(name, func(t *testing.T) {
@@ -132,7 +131,6 @@ func TestRuntimeBotmuxSentinelPaneMerges(t *testing.T) {
 		})
 	}
 }
-
 func TestRuntimeSessionsAreListedAndPushed(t *testing.T) {
 	n, hub := runtimeNode(t)
 	host := dialRuntime(t, n, dshHello())
@@ -340,7 +338,7 @@ func TestRuntimeModesCapability(t *testing.T) {
 		{true, "orca", "", "session-1" + subagentSep + "a1", "claude", false},
 		{false, "dsh", "dsh", "session-1", "dsh", false},
 	} {
-		if got := runtimeModes(c.declared, c.rt, c.rtAgent, proto.Session{SessionID: c.id, Agent: c.agent}); got != c.want {
+		if got := runtimereg.Modes(c.declared, c.rt, c.rtAgent, proto.Session{SessionID: c.id, Agent: c.agent}, subagentSep, paseoRuntimeID); got != c.want {
 			t.Errorf("%+v: modes %v", c, got)
 		}
 	}
@@ -359,12 +357,12 @@ func TestRuntimeModesCapability(t *testing.T) {
 func TestRuntimeRowNarrowsModesAndModel(t *testing.T) {
 	n, _ := runtimeNode(t)
 	hello := paseoHello()
-	hello["caps"].(map[string]any)["modes"] = true
-	hello["caps"].(map[string]any)["model"] = true
+	hello["caps"].(map[string]any)["modes"], hello["caps"].(map[string]any)["model"] = true, true
+	hello["caps"].(map[string]any)["queue_edit"], hello["caps"].(map[string]any)["queue_send_now"] = true, true
 	h := dialRuntime(t, n, hello)
-	archived := map[string]any{"rewind": false, "rewind_code": false, "modes": false, "model": false, "model_queue": true}
+	archived := map[string]any{"rewind": false, "rewind_code": false, "modes": false, "model": false, "model_queue": true, "queue_edit": false, "queue_send_now": false}
 	_ = h.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{
-		{"session_id": "live-claude", "status": "idle", "agent": "claude", "capabilities": map[string]any{"rewind": true, "model_queue": true}},
+		{"session_id": "live-claude", "status": "idle", "agent": "claude", "capabilities": map[string]any{"rewind": true, "model_queue": true, "queue_edit": false}},
 		{"session_id": "archived-claude", "status": "offline", "agent": "claude", "capabilities": archived},
 		{"session_id": "live-grok", "status": "idle", "agent": "paseo", "efforts": []string{"low", "high"}},
 		{"session_id": "archived-grok", "status": "offline", "agent": "paseo", "efforts": []string{"low"}, "capabilities": archived},
@@ -372,25 +370,25 @@ func TestRuntimeRowNarrowsModesAndModel(t *testing.T) {
 	}})
 	waitFor(t, "rows listed", func() bool { _, ok := listed(t, n)["older-bridge"]; return ok })
 	rows := listed(t, n)
-	caps := func(id string) (modes, model bool) {
+	caps := func(id string) (modes, model, edits, sends bool) {
 		c := rows[id].Capabilities
-		if c == nil || c.Modes == nil || c.Model == nil {
-			t.Fatalf("%s: modes and model said: %+v", id, c)
+		if c == nil || c.Modes == nil || c.Model == nil || c.QueueEdit == nil || c.QueueSendNow == nil {
+			t.Fatalf("%s: modes, model and the queue's actions said: %+v", id, c)
 		}
-		return *c.Modes, *c.Model
+		return *c.Modes, *c.Model, *c.QueueEdit, *c.QueueSendNow
 	}
 	for _, c := range []struct {
-		id                  string
-		modes, model, queue bool // queue: the row's own model_queue (#38181), kept only where the model can switch
-		efforts             []string
+		id                                string
+		modes, model, queue, edits, sends bool // queue: the row's own model_queue (#38181), kept only where the model can switch; edits, sends: queue_edit, queue_send_now (#41192)
+		efforts                           []string
 	}{
-		{"live-claude", true, true, true, nil},
-		{"archived-claude", false, false, false, nil},
-		{"live-grok", false, true, false, []string{"low", "high"}}, // Paseo's catch-all takes no Claude modes, its efforts all the same
-		{"archived-grok", false, false, false, nil},
-		{"older-bridge", true, true, false, nil},
+		{"live-claude", true, true, true, false, true, nil},
+		{"archived-claude", false, false, false, false, false, nil},
+		{"live-grok", false, true, false, true, true, []string{"low", "high"}}, // Paseo's catch-all takes no Claude modes, its efforts all the same
+		{"archived-grok", false, false, false, false, false, nil},
+		{"older-bridge", true, true, false, true, true, nil},
 	} {
-		if modes, model := caps(c.id); modes != c.modes || model != c.model || rows[c.id].Capabilities.ModelQueue != c.queue || !slices.Equal(rows[c.id].Efforts, c.efforts) {
+		if modes, model, edits, sends := caps(c.id); modes != c.modes || model != c.model || edits != c.edits || sends != c.sends || rows[c.id].Capabilities.ModelQueue != c.queue || !slices.Equal(rows[c.id].Efforts, c.efforts) {
 			t.Errorf("%s: modes %v model %v queue %v efforts %v, want %v %v %v %v", c.id, modes, model, rows[c.id].Capabilities.ModelQueue, rows[c.id].Efforts, c.modes, c.model, c.queue, c.efforts)
 		}
 	}

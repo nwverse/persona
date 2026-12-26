@@ -478,3 +478,20 @@ the same cause. Recheck scrolling, folding and layout separately with synthetic 
   arguments and environment with spaces, so a value parsed out of its line runs into the environment when its option is the last argument
   (`psMCPConfigs`); argv from `kern.procargs2` has no such edge.
 
+## Swift command-line audio helpers: no input device, and the main queue off the main thread (`desktop/native/`)
+
+- **`AVAudioEngine.inputNode` can report a plausible format on a Mac with no input device** (2 channels, 44.1 kHz), so checking
+  `sampleRate` and `channelCount` is not enough: `installTap` then raises an Objective-C exception, Swift cannot catch it, and the helper
+  aborts before it reports an error. Ask CoreAudio for the default input device and its input channels before touching `inputNode`.
+- **After `dispatchMain()`, `Thread.isMainThread` is false inside main-queue blocks**: the main thread is parked and worker threads drain the
+  queue. An "if on the main thread run it, else `DispatchQueue.main.sync`" helper therefore syncs onto its own queue and libdispatch traps
+  (SIGTRAP, "dispatch_sync called on queue already owned by current thread"). Recognize the queue with `DispatchQueue.getSpecific`.
+
+
+## Retained Electron Hub views (#42486)
+
+- A `BaseWindow` is absent from `BrowserWindow.getAllWindows()` and does not emit `browser-window-created`.
+  Observe `web-contents-created` for view responsiveness and test-only IPC instrumentation. Explicitly close
+  retained WebContents on host destruction; BaseWindow does not own their lifetime.
+- Detached HTML sandbox views are siblings of Hub views. Hide them when their Hub goes into the background,
+  while retaining the page-requested visibility independently so a round trip cannot reveal a hidden sandbox.

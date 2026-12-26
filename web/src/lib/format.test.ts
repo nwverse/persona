@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ago, attentionReason, baseName, bytes, externalLink, failureReason, failureText, sessionPreview, sessionTitle } from "./format";
+import { ago, attentionReason, baseName, bytes, externalLink, failureReason, failureText, sessionPreview, sessionTitle, sourceSubtitle } from "./format";
 import { formatRelative } from "../i18n";
 import type { Session } from "./types";
 
@@ -27,6 +27,14 @@ describe("sessionTitle", () => {
     const s = session({ ...tab, title: "CLI session name" });
     expect(sessionTitle(s)).toBe(s.title);
     expect(sessionTitle(s, true)).toBe(tab.slot_name);
+  });
+  it("adds an Agent's own title outside its tab's first pane, so one tab's Agents differ (#42321)", () => {
+    const at = (pane_index: number | undefined, title: string) => session({ ...tab, pane_index, title });
+    for (const first of [at(0, "Fix export"), at(undefined, "Fix export")]) expect(sessionTitle(first, true)).toBe(tab.slot_name);
+    expect(sessionTitle(at(1, "Fix export"), true)).toBe(`${tab.slot_name} · Fix export`);
+    for (const title of ["", "  ", tab.slot_name, "user@host:~/workspace"]) expect(sessionTitle(at(1, title), true)).toBe(tab.slot_name);
+    expect(sessionTitle(at(1, "Fix export"))).toBe("Fix export");
+    expect(sessionTitle(session({ ...tab, pane_index: 1, title: "Fix export", space_kind: "orca" }), true)).toBe("Fix export");
   });
   it("uses a tab in place of an empty or shell prompt title with the setting off", () => {
     for (const title of ["", "  ", "user@host: /workspace", "user@host:~/workspace", "user@host: path"]) {
@@ -189,5 +197,15 @@ describe("bytes", () => {
     expect(bytes(10 * 1024 ** 2)).toBe("10.0 MB");
     expect(bytes(250 * 1024 ** 2)).toBe("250 MB");
     expect(bytes(3 * 1024 ** 5)).toBe("3072 TB");
+  });
+});
+
+describe("sourceSubtitle", () => {
+  it("labels Antigravity runtimes and T3 Code Codex history without regressing explicit labels", () => {
+    const canSend = { read: true, send: true };
+    expect(sourceSubtitle(session({ source_kind: "runtime", source_instance_id: "agy", agent: "agy", capabilities: canSend }))).toBe("Antigravity CLI");
+    expect(sourceSubtitle(session({ source_kind: "runtime", source_instance_id: "agy", agent: "agy", agent_label: "Antigravity", capabilities: canSend }))).toBe("Antigravity");
+    expect(sourceSubtitle(session({ source_kind: "runtime", source_instance_id: "antigravity-desktop", agent: "antigravity-desktop", capabilities: canSend }))).toBe("Antigravity Desktop");
+    expect(sourceSubtitle(session({ source_kind: "codex_history", agent: "codex", agent_name: "T3 Code", agent_surface: "t3code", capabilities: { read: true } }))).toContain("T3 Code");
   });
 });

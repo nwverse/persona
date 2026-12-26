@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -49,7 +50,7 @@ func (r *ResidentReload) enter() (func(), error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.paused {
-		return nil, &rpc.Error{Code: nodeproto.CodeRestarting, Message: nodeproto.CodeRestarting}
+		return nil, &rpc.Error{Code: nodeproto.CodeRestarting, Message: nodeproto.CodeRestarting, Data: json.RawMessage(`{"delivered":"none"}`)}
 	}
 	if r.active == 0 {
 		r.idle = make(chan struct{})
@@ -72,7 +73,7 @@ func (r *ResidentReload) enterHeadless() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.paused || r.headlessPaused || r.prepareHeadlessPaused {
-		return &rpc.Error{Code: nodeproto.CodeRestarting, Message: nodeproto.CodeRestarting}
+		return &rpc.Error{Code: nodeproto.CodeRestarting, Message: nodeproto.CodeRestarting, Data: json.RawMessage(`{"delivered":"none"}`)}
 	}
 	return nil
 }
@@ -350,9 +351,11 @@ func (r *ResidentReload) Prepare(ctx context.Context) error {
 	var procs []*assistantProc
 	liveAssistants.Range(func(key, _ any) bool {
 		p := key.(*assistantProc)
-		if p.handoverCapable() && p.registered() {
+		registered := p.registered()
+		if registered && p.handoverCapable() {
 			return true // handed to the next node process at the exit (assistantKeeper.stopAll)
 		}
+		p.stopOwned(registered)
 		procs = append(procs, p)
 		return true
 	})

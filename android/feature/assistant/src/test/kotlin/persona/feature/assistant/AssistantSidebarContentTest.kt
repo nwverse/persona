@@ -347,7 +347,7 @@ class AssistantSidebarContentTest {
             }
         }
         var active by mutableStateOf(first.key)
-        rule.setContent {
+        rule.setFlatSidebarContent {
             PersonaTheme(style = AppStyle.Brief, reduceMotion = true) {
                 CompositionLocalProvider(LocalAssistantHost provides testBindings(management, repository)) {
                     Box(Modifier.width(400.dp).height(1200.dp)) {
@@ -398,7 +398,7 @@ class AssistantSidebarContentTest {
         val management = object : AssistantManagement by testManagement(emptyList()) {
             override fun forManager(manager: String?): AssistantManagement = this
         }
-        rule.setContent {
+        rule.setFlatSidebarContent {
             PersonaTheme(style = AppStyle.Brief, reduceMotion = true) {
                 Box(Modifier.width(400.dp).height(1200.dp)) {
                     AssistantSidebarContent(snapshot, repository, first.key, operations, demo = false,
@@ -560,7 +560,7 @@ class AssistantSidebarContentTest {
         // Ordinary chat: Pin takes effect immediately with no confirmation dialog.
         rule.onNodeWithText("周末出行").performTouchInput { longClick() }
         rule.waitForIdle()
-        rule.onNode(hasText("置顶") and hasClickAction()).performClick()
+        rule.onNode(hasText("置顶") and hasClickAction() and hasTestTag("sidebar-pinned-heading").not()).performClick()
         rule.waitUntil(5_000) { pinnedCalls == listOf(ordinary.key) }
         rule.waitForIdle()
         assertEquals(listOf(ordinary.key), pinnedCalls)
@@ -752,7 +752,7 @@ class AssistantSidebarContentTest {
         // Unpinned direction in Recent can be pinned immediately.
         rule.onNodeWithText("增长实验").performTouchInput { longClick() }
         rule.waitForIdle()
-        rule.onNode(hasText("置顶") and hasClickAction()).performClick()
+        rule.onNode(hasText("置顶") and hasClickAction() and hasTestTag("sidebar-pinned-heading").not()).performClick()
         rule.waitUntil(5_000) { pinnedCalls == listOf(unpinnedDir.key) }
 
         // Ordinary chat menu consolidates into Pin + unified "方向归属…" 3-state sheet; filing under dir-1 works.

@@ -286,6 +286,13 @@ func tierNames(models []proto.AgentModel, lang i18n.Lang) {
 // Opus model (1M context)", "Custom Sonnet model (claude-opus-5-5)"): the tier and what follows it.
 var tierSlotDescription = lazyre.New(`(?i)^custom\s+(opus|sonnet|haiku|fable)\s+model(?:\s*\((.*)\))?$`)
 
+// customModelDescription matches Claude Code's generic custom-model boilerplate ("Custom model",
+// "Custom model (1M context)") as well as its tier-slot variants ("Custom Opus model (...)").
+var customModelDescription = lazyre.New(`(?i)^custom(?:\s+(?:opus|sonnet|haiku|fable))?\s+model(?:\s*\((.*)\))?$`)
+
+// fromGatewayDescription matches the node's generic fallback description for discovered gateway rows.
+var fromGatewayDescription = lazyre.New(`(?i)^from\s+(?:the\s+)?gateway\.?$`)
+
 // tierDescriptions says of each tier alias row Claude Code describes by its tier ("Custom Opus model (…)") what the
 // alias runs instead: a Claude model's own family ("Custom Sonnet model (…)" for the Opus tier set to Sonnet), else
 // nothing of a family ("Custom model (…)"). A gateway's model in the Opus tier is not Opus; it said so in every picker
@@ -315,23 +322,69 @@ func tierDescriptions(models []proto.AgentModel) {
 	}
 }
 
+// gatewayTierDescriptions replaces Claude Code's generic custom tier-slot boilerplate ("Custom Opus model (...)",
+// "Custom model"), generic gateway fallback ("From gateway"), or empty description on a managed non-Anthropic gateway
+// launcher with the launcher's display name (matching the sibling rows appended by withProviderModels). Synthetic
+// default rows, user-typed custom rows, and specific non-boilerplate descriptions stay untouched.
+func gatewayTierDescriptions(models []proto.AgentModel, label string, declared []proto.ProviderModel) {
+	label = strings.TrimSpace(label)
+	if label == "" {
+		return
+	}
+	declaredIDs := map[string]bool{}
+	for _, d := range declared {
+		if d.ID != "" {
+			declaredIDs[d.ID] = true
+			declaredIDs[strings.TrimSuffix(d.ID, "[1m]")] = true
+		}
+	}
+	isDeclared := func(m proto.AgentModel) bool {
+		if len(declaredIDs) == 0 {
+			return false
+		}
+		for _, id := range []string{m.ID, m.Resolved, strings.TrimSuffix(m.ID, "[1m]"), strings.TrimSuffix(m.Resolved, "[1m]")} {
+			if id != "" && declaredIDs[id] {
+				return true
+			}
+		}
+		return false
+	}
+	for i, m := range models {
+		if m.Default || m.Custom {
+			continue
+		}
+		desc := strings.TrimSpace(m.Description)
+		if customModelDescription.MatchString(desc) || fromGatewayDescription.MatchString(desc) || (desc == "" && isDeclared(m)) {
+			models[i].Description = label
+		}
+	}
+}
+
 // oneRowPerModel is res's list with Claude Code's tier aliases named and described by their model (tierNames,
-// tierDescriptions), folded (foldModels) and told apart (routeNames) for launcher name.
+// tierDescriptions, gatewayTierDescriptions), folded (foldModels) and told apart (routeNames) for launcher name.
 func (c *Component) oneRowPerModel(ctx context.Context, name string, res proto.LauncherModels) proto.LauncherModels {
-	if res.Agent == "" || res.Agent == "claude" {
-		tierNames(res.Models, c.RequestCtxLang(ctx))
-		tierDescriptions(res.Models)
-	}
-	if len(res.Models) < 2 {
-		return res
-	}
 	var declared []proto.ProviderModel
 	concrete := false
+	gatewayLabel := ""
 	// A Messages API provider (kind api) is started as Claude Code too (with its address and key, as for the main
 	// chat), so its /model list carries the same tier alias rows.
 	if l, ok := c.ManagedNamed(ctx, name); ok && (l.Kind != "api" || MessagesAPI(l.API)) {
 		declared = l.Models
 		concrete = !proto.AnthropicAPI(c.effectiveBaseURL(l))
+		if concrete {
+			gatewayLabel = cmp.Or(l.DisplayName, l.Name)
+		}
+	}
+	if res.Agent == "" || res.Agent == "claude" {
+		tierNames(res.Models, c.RequestCtxLang(ctx))
+		if gatewayLabel != "" {
+			gatewayTierDescriptions(res.Models, gatewayLabel, declared)
+		} else {
+			tierDescriptions(res.Models)
+		}
+	}
+	if len(res.Models) < 2 {
+		return res
 	}
 	res.Models = foldModels(res.Models, concrete, declared)
 	if res.Agent != "agy" { // Antigravity picks its effort variants itself (node agyEffortModel)

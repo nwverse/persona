@@ -7,6 +7,9 @@
       "status": "native",
       "screen": "agent-list"
     },
+    "agent-new": {
+      "status": "web"
+    },
     "agents": {
       "status": "web",
       "note": "Agent profiles."
@@ -168,6 +171,10 @@
   "modules": {
     "execution-pools": {
       "status": "web"
+    },
+    "external-review": {
+      "status": "web",
+      "note": "Opt-in external reviews module (Review Center and snapshot sharing); no Mac screen."
     },
     "health": {
       "status": "web"

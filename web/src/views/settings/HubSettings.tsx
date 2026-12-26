@@ -12,14 +12,18 @@ import {
 } from "../../lib/hub-update";
 import {
   applyHubUpdateBackup, canCheckHubUpdate, cancelHubUpdate, channelTitle, checkHubUpdate, dockerSteps, hubUpdateBackups, hubUpdateHistory,
-  latestWarning, recordTitle, recordTone, runningChannelOf, shouldAutoCheckAfterSourceSwitch, startLatestHubUpdate, updateFinished,
+  latestWarning, recordTitle, recordTone, runningChannelOf, shouldAutoCheckAfterSourceSwitch, shouldAutoCheckOnOpen, startLatestHubUpdate, updateFinished,
   updateGuidance, updateView, updateWorking, type UpdateGuidance,
 } from "../../lib/hub-update-settings";
+import { pausedByUpdate, type PausedFeature } from "../../lib/update-pauses";
 import { machineDeployment } from "../../lib/machine-deploy";
+import { BUILTIN_MANAGER } from "../../lib/manager-choice";
 import { managerOf, multiManager, useRoster } from "../../lib/managers";
 import { navigate } from "../../lib/router";
 import { isResumed } from "../../lib/reconnect";
+import { ownedAssistant } from "../../lib/scoped-assistant-api";
 import { onHubEvent, useStore } from "../../lib/store";
+import { useScopedAssistant } from "../../lib/useScopedAssistant";
 import { Button, copyText, cx, Dialog, IconButton, Loading, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { scrollBehavior } from "../../ui/stream/motion";
@@ -29,6 +33,7 @@ import { SettingsChapter } from "./SettingsToc";
 import { RecoveryEntry } from "./RecoverySettings";
 import { SharingSiteSettings } from "./SharingSiteSettings";
 import { HubUpdatePipeline, observeHubUpdate } from "./HubUpdatePipeline";
+import { HandoffReview, HandoffReviewCard, PausedFeatures, useHandoffReview } from "./HandoffReviewCard";
 import { ClientCompatConfirmDialog, HubUpgradeStatusPanel, hubUpgradeGateReason, isRecoveryBlocked } from "./HubUpgradeStatus";
 import { HubChangelogPreference, WhatsNewButton } from "./HubChangelogSettings";
 import { HUB_CHANGELOG_FEATURE } from "./hub-changelog";
@@ -53,7 +58,21 @@ function updateDate(value?: string): string {
 }
 
 function datedCommit(commit?: string, date?: string): string {
-  return commit ? `${updateDate(date)} · ${commit.slice(0, 12)}` : t("settings-hubsettings.unknown");
+  if (!commit) return t("settings-hubsettings.unknown");
+  const short = commit.slice(0, 12);
+  return date ? `${updateDate(date)} · ${short}` : short;
+}
+
+const CHECK_INTERVAL_PRESETS = [15, 30, 60, 360, 720, 1440];
+
+function checkIntervalLabel(minutes: number): string {
+  if (minutes % 60 === 0) {
+    const hours = minutes / 60;
+    return hours === 1
+      ? t("settings-hubsettings.check_interval_hour")
+      : t("settings-hubsettings.check_interval_hours", { count: hours });
+  }
+  return t("settings-hubsettings.check_interval_minutes", { count: minutes });
 }
 
 export function HubSettings({ onOpenRecovery }: { onOpenRecovery?: () => void }) {
@@ -80,6 +99,7 @@ function HubUpdates() {
   const [starting, setStarting] = useState(false);
   const [savingSource, setSavingSource] = useState(false);
   const [savingAuto, setSavingAuto] = useState(false);
+  const [savingInterval, setSavingInterval] = useState(false);
   const [savingHideNotice, setSavingHideNotice] = useState(false);
   const [confirmNow, setConfirmNow] = useState(false);
   const [compatConfirm, setCompatConfirm] = useState<{
@@ -87,6 +107,12 @@ function HubUpdates() {
     loadingDetails?: boolean;
     notice?: string;
   } | null>(null);
+  // An update replaces the built-in assistant's program too: the features it carries now, and the ones it will not.
+  const { client: marketClient } = useScopedAssistant(ownedAssistant(BUILTIN_MANAGER), "extension-market", "update");
+  const handoffs = useHandoffReview(marketClient, Boolean(status?.can_update));
+  const [reviewing, setReviewing] = useState(false);
+  const [pauses, setPauses] = useState<PausedFeature[]>([]);
+  const [confirmPauses, setConfirmPauses] = useState(false);
   const [backups, setBackups] = useState<HubUpdateBackup[]>([]);
   const [backupError, setBackupError] = useState("");
   const [loadingBackups, setLoadingBackups] = useState(false);
@@ -217,7 +243,7 @@ function HubUpdates() {
   useEffect(() => {
     if (!status || opened.current) return;
     opened.current = true;
-    if (status.source !== "web-dev" || !status.supports_preview || status.state === "checking" || updateWorking(status)) return;
+    if (!shouldAutoCheckOnOpen(status)) return;
     void runCheck(true, "web-dev");
   }, [runCheck, status]);
 
@@ -274,9 +300,19 @@ function HubUpdates() {
     if (needsDetails) void refreshCompatDetails();
   }, [refreshCompatDetails]);
 
-  const update = async (now: boolean, confirmToken?: string) => {
+  const update = async (now: boolean, confirmToken?: string, pausesSeen = false) => {
     const gate = now ? (isHardBlockedUpgrade(status?.upgrade) ? hubUpgradeGateReason(status?.upgrade) : undefined) : hubUpgradeGateReason(status?.upgrade);
     if (gate) return;
+    if (!confirmToken && !pausesSeen && !updateWorking(status ?? { state: "idle" })) {
+      setStarting(true);
+      const paused = await pausedByUpdate(status?.latest?.newer ? status.latest.builtin_extensions : undefined, marketClient);
+      setStarting(false);
+      setPauses(paused);
+      if (paused.length > 0 && !isClientCompatWarning(status?.upgrade)) {
+        setConfirmPauses(true);
+        return;
+      }
+    }
     if (!confirmToken && !updateWorking(status ?? { state: "idle" }) && isClientCompatWarning(status?.upgrade)) {
       openCompatConfirm(now, status);
       return;
@@ -297,12 +333,14 @@ function HubUpdates() {
       }
       if (revision.current === before) apply(next);
       setConfirmNow(false);
+      setConfirmPauses(false);
       setCompatConfirm(null);
     } catch (e) {
       const conflict = extractConflictUpdateStatus(e);
       if (conflict) {
         apply(conflict);
         setConfirmNow(false);
+        setConfirmPauses(false);
         if (isHardBlockedUpgrade(conflict.upgrade)) {
           setCompatConfirm(null);
           toast(t("settings-hubsettings.start_failed", { error: conflict.error || errorText(e) }), "error");
@@ -376,6 +414,14 @@ function HubUpdates() {
     } catch (e) {
       toast(t("settings-hubsettings.save_failed", { error: errorText(e) }), "error");
     } finally { setSavingHideNotice(false); }
+  };
+  const setCheckInterval = async (minutes: number) => {
+    setSavingInterval(true);
+    try {
+      apply(await setHubUpdateSettings({ check_interval_minutes: minutes }));
+    } catch (e) {
+      toast(t("settings-hubsettings.save_failed", { error: errorText(e) }), "error");
+    } finally { setSavingInterval(false); }
   };
   const setSource = async (nextSource: "release" | "beta" | "web-dev") => {
     const seq = ++checkSeq.current;
@@ -476,29 +522,6 @@ function HubUpdates() {
         <HubVersionRow version={status.version} showChangelog={showChangelog} />
         {showChangelog && <HubChangelogPreference />}
         {showChannel && <Row label={t("settings-hubsettings.channel")} anchor="hub-channel">{channelTitle(runningChannel)}</Row>}
-        {status.development && <>
-          <Row label={t("settings-hubsettings.source")} anchor={showChannel ? undefined : "hub-channel"} stackOnNarrow>
-            <select aria-label={t("settings-hubsettings.source")} className={settingsInputClass}
-              value={source} disabled={working || starting || savingSource || savingAuto}
-              onChange={(e) => void setSource(e.target.value as "release" | "beta" | "web-dev")}>
-              <option value="release">{t("lib-hub-update.channel_release")}</option>
-              <option value="beta">{t("settings-hubsettings.beta_channel")}</option>
-              <option value="web-dev" disabled={!status.development.configured}>{t("settings-hubsettings.web_dev")}</option>
-            </select>
-          </Row>
-          {!status.development.configured && <SettingsHint>{status.development.why || t("settings-hubsettings.dev_setup")}</SettingsHint>}
-        </>}
-        {status.source === "beta" && <SettingsHint>{t("settings-hubsettings.beta_scope")}</SettingsHint>}
-        {status.source === "web-dev" && <>
-          <SettingsHint>{t("settings-hubsettings.dev_scope")}</SettingsHint>
-          <Row label={t("settings-hubsettings.branch")} wrapValue>{status.development?.branch}</Row>
-          <Row label={t("settings-hubsettings.current_commit")} mono wrapValue>
-            <span className="break-normal tabular-nums">{datedCommit(status.development?.current_commit, status.development?.current_updated_at)}</span>
-          </Row>
-          <Row label={t("settings-hubsettings.latest_commit")} mono wrapValue>
-            <span className="break-normal tabular-nums">{status.latest?.backup_id ? t("settings-hubsettings.unknown") : datedCommit(status.latest?.commit, status.latest?.updated_at)}</span>
-          </Row>
-        </>}
         {status.last_check && <Row label={t("settings-hubsettings.last_check")}>{ago(status.last_check)}</Row>}
         <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-2 px-4 py-2.5">
           {checkUnavailable && (
@@ -513,6 +536,47 @@ function HubUpdates() {
           </Button>
         </div>
       </Group>
+
+      {status.development && (
+        <Group
+          title={t("settings-hubsettings.source")}
+          collapsible
+          reveal={source !== "release" || savingSource || savingInterval || (status.check_interval_minutes !== undefined && status.check_interval_minutes !== 60)}
+        >
+          <Row label={t("settings-hubsettings.source")} anchor={showChannel ? undefined : "hub-channel"} stackOnNarrow>
+            <select aria-label={t("settings-hubsettings.source")} className={settingsInputClass}
+              value={source} disabled={working || starting || savingSource || savingAuto}
+              onChange={(e) => void setSource(e.target.value as "release" | "beta" | "web-dev")}>
+              <option value="release">{t("lib-hub-update.channel_release")}</option>
+              <option value="beta">{t("settings-hubsettings.beta_channel")}</option>
+              <option value="web-dev" disabled={!status.development.configured}>{t("settings-hubsettings.web_dev")}</option>
+            </select>
+          </Row>
+          {!status.development.configured && <SettingsHint>{status.development.why || t("settings-hubsettings.dev_setup")}</SettingsHint>}
+          {status.source === "beta" && <SettingsHint>{t("settings-hubsettings.beta_scope")}</SettingsHint>}
+          {status.source === "web-dev" && <>
+            <SettingsHint>{t("settings-hubsettings.dev_scope")}</SettingsHint>
+            <Row label={t("settings-hubsettings.branch")} wrapValue>{status.development.branch}</Row>
+            <Row label={t("settings-hubsettings.current_commit")} mono wrapValue>
+              <span className="break-normal tabular-nums">{datedCommit(status.development.current_commit, status.development.current_commit_at)}</span>
+            </Row>
+            <Row label={t("settings-hubsettings.latest_commit")} mono wrapValue>
+              <span className="break-normal tabular-nums">{status.latest?.backup_id ? t("settings-hubsettings.unknown") : datedCommit(status.latest?.commit, status.latest?.updated_at)}</span>
+            </Row>
+          </>}
+          {status.check_interval_minutes !== undefined && <Row label={t("settings-hubsettings.check_interval")} anchor="hub-check-interval">
+            <select aria-label={t("settings-hubsettings.check_interval")} className={cx(settingsInputClass, "pointer-coarse:min-h-11")}
+              value={String(status.check_interval_minutes)} disabled={savingInterval}
+              onChange={(e) => void setCheckInterval(Number(e.target.value))}>
+              {[...new Set([...CHECK_INTERVAL_PRESETS, status.check_interval_minutes])].sort((a, b) => a - b).map(minutes =>
+                <option key={minutes} value={minutes}>{checkIntervalLabel(minutes)}</option>)}
+            </select>
+          </Row>}
+        </Group>
+      )}
+
+      <HandoffReviewCard items={handoffs.items} onReview={() => setReviewing(true)} />
+      <HandoffReview open={reviewing} items={handoffs.items} client={marketClient} onReload={handoffs.reload} onClose={() => setReviewing(false)} />
 
       <Group title={t("settings-hubsettings.update")} right={<SettingMetaBadge kind="server" />} anchor="hub-update" footer={status.can_update ? t("settings-hubsettings.update_footer") : undefined}>
         {showUpdateVersion && <>
@@ -679,7 +743,30 @@ function HubUpdates() {
         </p>
       </Dialog>
 
+      <Dialog
+        open={confirmPauses && !hardBlocked && !working}
+        onClose={() => setConfirmPauses(false)}
+        title={t("settings-handoffreview.pauses_dialog")}
+        width={440}
+        footer={
+          <>
+            {handoffs.items.length > 0 && (
+              <Button tone="quiet" className="mr-auto whitespace-nowrap pointer-coarse:min-h-11" disabled={starting} onClick={() => { setConfirmPauses(false); setReviewing(true); }}>
+                {t("settings-handoffreview.review")}
+              </Button>
+            )}
+            <Button tone="quiet" className="whitespace-nowrap pointer-coarse:min-h-11" onClick={() => setConfirmPauses(false)}>{t("common.cancel")}</Button>
+            <Button tone="primary" className="whitespace-nowrap pointer-coarse:min-h-11" busy={starting} disabled={starting} onClick={() => void update(false, undefined, true)}>
+              {t("settings-handoffreview.pauses_proceed")}
+            </Button>
+          </>
+        }
+      >
+        <PausedFeatures features={pauses} />
+      </Dialog>
+
       <ClientCompatConfirmDialog
+        pauses={pauses}
         open={Boolean(compatConfirm) && !hardBlocked && !working}
         upgrade={status.upgrade}
         canConfirm={Boolean(status.confirm_client_compat)}
@@ -741,7 +828,7 @@ function UpdateHistory({ records }: { records: HubUpdateRecord[] }) {
   const title = t("settings-hubsettings.history");
   return (
     <SettingsChapter id="hub-history" title={title} showHeading={false}>
-    <Group title={title}>
+    <Group title={title} anchor="hub-history" collapsible reveal={records[0] ? ["red", "orange"].includes(recordTone(records[0].result)) : false}>
       {records.slice(start, start + HISTORY_PAGE_SIZE).map((record, index) => {
         const time = record.ended || record.started;
         const commit = record.commit?.slice(0, 12);
@@ -992,10 +1079,15 @@ function Nodes({ development }: { development: boolean }) {
   const roster = useRoster();
   if (!machines.length) return null;
   const showOwners = multiManager(roster);
+  const revealNodes = machines.some((m) => {
+    const deployment = machineDeployment(m);
+    return !m.online || Boolean(m.node_mismatch) || deployment.busy || Boolean(deployment.error);
+  });
   return (
     <SettingsChapter id="hub-nodes" title={t("settings-hubsettings.nodes")} showHeading={false}>
     <Group title={t("settings-hubsettings.nodes")} anchor="hub-nodes"
-      footer={t(development ? "settings-hubsettings.dev_nodes_footer" : "settings-hubsettings.nodes_footer")}>
+      footer={t(development ? "settings-hubsettings.dev_nodes_footer" : "settings-hubsettings.nodes_footer")}
+      collapsible reveal={revealNodes}>
       {machines.map((m) => {
         const deployment = machineDeployment(m);
         const owner = showOwners && m.manager ? managerOf(roster, m.manager) : null;

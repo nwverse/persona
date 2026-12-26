@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/notifylog"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -26,18 +27,9 @@ func (s *Service) noteExternalWatchWake(machine, session string, watchID w.Exter
 	if session == "" || watchID == "" {
 		return
 	}
-	if at.IsZero() {
-		at = time.Now().UTC()
-	}
-	if triggeredAt.IsZero() {
-		triggeredAt = at
-	}
-	s.inbox.watchWakes.Store(session, externalWatchWakeMark{
-		machine:     machine,
-		watchID:     watchID,
-		at:          at.UTC(),
-		triggeredAt: triggeredAt.UTC(),
-	})
+	at = cmp.Or(at, time.Now().UTC())
+	triggeredAt = cmp.Or(triggeredAt, at)
+	s.inbox.watchWakes.Store(session, externalWatchWakeMark{machine: machine, watchID: watchID, at: at.UTC(), triggeredAt: triggeredAt.UTC()})
 }
 
 func (s *Service) clearExternalWatchWake(session string) {
@@ -84,12 +76,13 @@ func (s *Service) ownerSubscribedExternalWatch(ctx context.Context, machine, ses
 func (s *Service) deliverExternalWatches(ctx context.Context, store externalInboxStore, now time.Time, work w.ExternalInboxWork, watches []w.ExternalWatch) error {
 	var failures []error
 	for _, watch := range watches {
-		claimedWatch, claimed, err := store.ClaimExternalWatchHit(ctx, watch.ID, work.Key, now)
-		if err != nil {
+		if ok, err := s.schedule().CheckExternalWatchWithReceipt(ctx, watch, work.Key, store.HasExternalWatchHit); err != nil || !ok {
 			failures = append(failures, err)
 			continue
 		}
-		if !claimed {
+		claimedWatch, claimed, err := store.ClaimExternalWatchHit(ctx, watch.ID, work.Key, now)
+		if err != nil || !claimed {
+			failures = append(failures, err)
 			continue
 		}
 		s.broadcastWatchesChanged(ctx)
@@ -126,7 +119,7 @@ func (s *Service) deliverExternalWatchNotify(ctx context.Context, watch w.Extern
 
 	machineID := string(watch.MachineID)
 	sessionID := string(watch.SessionID)
-	if watch.Space != "" && s.exitPolicy(ctx, title+"\n"+body, sessionID, watch.Space).Redact {
+	if watch.Space != "" && s.exitPolicy(ctx, title+"\n"+body, sessionID, watch.Space).Redacts() {
 		title, body = s.redactedNotice(ctx, l, watch.Space)
 	}
 
@@ -168,24 +161,7 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 	if triggeredAt.IsZero() {
 		triggeredAt = now
 	}
-	l := s.lang(ctx)
-	source := inboxview.WatchSourceLabel(l, work.Ref)
-	sender := inboxview.WatchSender(work.Senders)
-	message := prompts.ExternalWatchWake{
-		Language:    answerLanguage(s.hello(ctx).Locale),
-		Event:       work.Key,
-		WatchTitle:  watch.Title,
-		Instruction: watch.Instruction,
-		Source:      source,
-		Sender:      sender,
-		Title:       work.Title,
-		Summary:     work.Summary,
-		URL:         work.URL,
-	}
-	msgSource := &proto.MessageSource{
-		Kind:  proto.SourceFollowup,
-		Title: firstNonEmpty(watch.Title, work.Title, source),
-	}
+	message, msgSource := inboxview.WatchWakeMessage(s.lang(ctx), answerLanguage(s.hello(ctx).Locale), watch, work)
 	machine := string(watch.MachineID)
 	if machine == "" {
 		machine = s.settings(ctx).MachineID
@@ -204,8 +180,20 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 			"resume_only":   true,
 			"client_msg_id": key,
 		}
-		s.noteExternalWatchWake(machine, string(watch.SessionID), watch.ID, now, triggeredAt)
-		err = s.call(ctx, machine, DeviceAssistantSend, params, nil)
+		err = safetyrefusal.ErrWaits
+		if !s.refusalStops(ctx, machine, string(watch.SessionID)) {
+			s.noteExternalWatchWake(machine, string(watch.SessionID), watch.ID, now, triggeredAt)
+			err = s.call(safetyrefusal.Automatic(ctx), machine, DeviceAssistantSend, params, nil)
+		}
+		if errors.Is(err, safetyrefusal.ErrWaits) {
+			s.clearExternalWatchWake(string(watch.SessionID))
+			if s.queueRelay(string(watch.SessionID), relayMsg{From: string(watch.ID), FromTitle: firstNonEmpty(watch.Title, work.Title), Tool: noticeTool, Text: prompts.RenderExternalWatchWake(delivery),
+				At: now.UTC(), ContentTaint: &proto.ContentTaint{SourceClass: proto.TaintSourceInbox}}) == 0 {
+				return errors.New("the watch's message could not be queued")
+			}
+			s.publish(ctx)
+			return nil
+		}
 		if err == nil {
 			return nil
 		}
@@ -228,6 +216,8 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 				OriginRef: string(watch.ID),
 				MachineID: machine,
 				Space:     watch.Space,
+				Visitor:   watch.CreatorVisitor,
+				DMVisitor: watch.CreatorDMVisitor,
 			})
 		})
 	if sess.SessionID != "" {

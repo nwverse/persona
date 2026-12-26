@@ -13,6 +13,7 @@ import (
 	"errors"
 	"hash"
 	"hash/fnv"
+	"log"
 	"regexp"
 	"slices"
 	"sort"
@@ -986,6 +987,17 @@ type Params struct {
 	Query    string   `json:"query,omitempty"`
 	Projects []string `json:"projects,omitempty"`
 	Layers   []string `json:"layers,omitempty"`
+	// Unified recall scene parameters (all omitempty). They are
+	// part of the scene fingerprint so pagination cursors never leak across
+	// task/tool/error/kinds scenes.
+	TaskType   string   `json:"task_type,omitempty"`
+	ToolScopes []string `json:"tool_scopes,omitempty"`
+	ErrorSig   string   `json:"error_sig,omitempty"`
+	Kinds      []string `json:"kinds,omitempty"`
+	// RecallCatalog supplies the value-free Seg 4 catalog summary for the
+	// nucleus4k standing prefix. Wire-invisible: the Hub never sends it; the
+	// extension builds it from its bounded hot index after Publish.
+	RecallCatalog *RecallCatalogData `json:"-"`
 	// ResidentBytes is the room the standing set is chosen for (the resident_bytes setting; 0: ResidentBytes).
 	ResidentBytes int `json:"-"`
 	// AsOfDay (YYYY-MM-DD) is the explicit evaluation day for time-dependent standing/decay rules
@@ -1060,7 +1072,8 @@ type Params struct {
 	ActiveSources map[string]bool `json:"-"`
 	// SceneScanCap optionally overrides the per-page base-item scan cap when scene
 	// filtering is active (0 uses max(limit*20, 400)). Wire-invisible (json:"-").
-	SceneScanCap int `json:"-"`
+	SceneScanCap   int                   `json:"-"`
+	ExitQuarantine *entry.ExitQuarantine `json:"-"`
 }
 
 // Result is one page (wire.MemoryEntriesResult).
@@ -2867,6 +2880,17 @@ func HubPageWithContext(ctx context.Context, st *store.State, sum *profile.Summa
 // pagination truncation; entry order, text, subjects, and wire applicability
 // fields match the Standing==true entries of PageWith byte-for-byte.
 func StandingEntriesWith(st *store.State, sum *profile.Summary, extras []Extra, p Params) ([]Entry, error) {
+	return StandingEntriesWithContext(context.Background(), st, sum, extras, p)
+}
+
+// StandingEntriesWithContext is StandingEntriesWith honoring ctx cancellation
+// while waiting on an in-flight standing-set build.
+func StandingEntriesWithContext(ctx context.Context, st *store.State, sum *profile.Summary, extras []Extra, p Params) ([]Entry, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if st == nil {
 		return nil, nil
 	}
@@ -2928,7 +2952,13 @@ func StandingEntriesWith(st *store.State, sum *profile.Summary, extras []Extra, 
 		}
 	}
 
-	standingItems, _, _, preAudit := buildStandingItems(st, extras, nil, room, false, asOfDay, profileName, effectiveUnified, nonMainVerified, p.UnifiedLineSession, effSrc, wireBacking, wireAppKey, standWireOpts, p.ActiveSources)
+	standingItems, _, _, preAudit, err := buildStandingItems(ctx, st, extras, nil, room, false, asOfDay, profileName, effectiveUnified, nonMainVerified, p.UnifiedLineSession, effSrc, wireBacking, wireAppKey, standWireOpts, p.ActiveSources, p.ExitQuarantine)
+	if err != nil {
+		return nil, err
+	}
+	if profileName == StandingProfileNucleus4K {
+		standingItems = appendRecallCatalogSegment(standingItems, p.RecallCatalog)
+	}
 	if len(standingItems) == 0 {
 		if wireOpts != nil && p.WireAudit != nil {
 			if preAudit != nil {
@@ -3049,7 +3079,7 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 			}
 		}
 	}
-	base, view, built, err := pagePoolViewCtx(ctx, st, sum, extras, room, hub, asOfDay, p.ExtrasGen, from != nil, profile, effectiveUnified, nonMainVerified, p.UnifiedLineSession, p.ClaimsSource, wireBacking, wireAppKey, poolWireOpts, selfCardSurfaceActive || p.SkipUnifiedMeta, p.ActiveSources)
+	base, view, built, err := pagePoolViewCtxWithQuarantine(ctx, st, sum, extras, room, hub, asOfDay, p.ExtrasGen, from != nil, profile, effectiveUnified, nonMainVerified, p.UnifiedLineSession, p.ClaimsSource, wireBacking, wireAppKey, poolWireOpts, selfCardSurfaceActive || p.SkipUnifiedMeta, p.ActiveSources, p.RecallCatalog, p.ExitQuarantine)
 	if err != nil {
 		return Result{}, Counts{}, err
 	}
@@ -3198,7 +3228,7 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 				}
 			}
 			ci := base.items[i]
-			if len(view.promotedIDs) > 0 && view.promotedIDs[ci.id()] {
+			if (len(view.promotedIDs) > 0 && view.promotedIDs[ci.id()]) || p.ExitQuarantine.Has(ci.id()) {
 				continue
 			}
 			if hasScene {
@@ -3565,6 +3595,8 @@ type poolRoomView struct {
 	unifiedKey        string // "" for legacy formatting; non-empty when UnifiedLine is enabled
 	wireAppKey        string // "" when wire applicability is off; non-empty when enabled
 	activeSrcKey      string // "" when no explicitly retired sources are configured
+	catalogKey        string // RecallCatalogFingerprint of the Seg 4 data (cache invalidation)
+	quarantineKey     string // "" when exit quarantine is inactive; immutable hash when active
 	standing          []item
 	promotedIDs       map[string]bool
 	baseEnd           int
@@ -3650,8 +3682,21 @@ func (be *poolBaseEntry) addFastKey(fk poolFastKey) {
 }
 
 const (
-	maxPoolCache     = 2
-	maxPoolBaseCache = 2
+	// maxPoolCache bounds per-base room views.
+	maxPoolCache = 2
+	// maxPoolBaseCache keeps a single live pool base per active snapshot. The
+	// 4K/16K views share that base; switching snapshots atomically drops the
+	// previous base and state pointers instead of keeping two large bases.
+	maxPoolBaseCache = 1
+	// maxStandingCacheSlots keeps up to 4 distinct standing-set slots per active
+	// snapshot (e.g. 4K, 16K, applicability, core15) so concurrent rooms or
+	// profiles never evict each other.
+	maxStandingCacheSlots = 4
+
+	// DefaultSlowWaitLogThreshold logs poolViewSF / standingSF waits at or above this duration.
+	DefaultSlowWaitLogThreshold = 2 * time.Second
+	// DefaultSlowBuildLogThreshold logs pool / standing builds at or above this duration.
+	DefaultSlowBuildLogThreshold = 500 * time.Millisecond
 )
 
 // pagePoolCache caches the shared compact non-standing base pool and per-room standing views for the active
@@ -3669,7 +3714,58 @@ var (
 	poolFastPathHits atomic.Int64
 	poolHashComputes atomic.Int64
 	poolBaseBuilds   atomic.Int64
+
+	cacheDiag struct {
+		mu              sync.RWMutex
+		slowWait        time.Duration
+		slowBuild       time.Duration
+		logf            func(string, ...any)
+		onBuild         func()
+		onBeforeInstall func()
+	}
 )
+
+func diagThresholds() (wait, build time.Duration) {
+	cacheDiag.mu.RLock()
+	wait = cacheDiag.slowWait
+	build = cacheDiag.slowBuild
+	cacheDiag.mu.RUnlock()
+	if wait <= 0 {
+		wait = DefaultSlowWaitLogThreshold
+	}
+	if build <= 0 {
+		build = DefaultSlowBuildLogThreshold
+	}
+	return wait, build
+}
+
+func diagLogf(format string, args ...any) {
+	cacheDiag.mu.RLock()
+	fn := cacheDiag.logf
+	cacheDiag.mu.RUnlock()
+	if fn == nil {
+		fn = log.Printf
+	}
+	fn(format, args...)
+}
+
+// SetStandingBuildHooksForTest installs optional hooks invoked inside standingSF
+// builds (during computation and immediately before cache install) and returns a
+// restore function.
+func SetStandingBuildHooksForTest(onBuild, onBeforeInstall func()) func() {
+	cacheDiag.mu.Lock()
+	prevBuild := cacheDiag.onBuild
+	prevInstall := cacheDiag.onBeforeInstall
+	cacheDiag.onBuild = onBuild
+	cacheDiag.onBeforeInstall = onBeforeInstall
+	cacheDiag.mu.Unlock()
+	return func() {
+		cacheDiag.mu.Lock()
+		cacheDiag.onBuild = prevBuild
+		cacheDiag.onBeforeInstall = prevInstall
+		cacheDiag.mu.Unlock()
+	}
+}
 
 // PagePoolCacheStats returns monotonic diagnostic counters for pagePoolView fast-path hits,
 // full FNV-128a hash computations, and cold poolBase builds.
@@ -3778,6 +3874,8 @@ type poolViewBuildKey struct {
 	wireAppKey      string
 	activeSrcKey    string
 	wantUnifiedMeta bool
+	catalogKey      string
+	quarantineKey   string
 }
 
 type poolPair struct {
@@ -3809,12 +3907,11 @@ func ClearPagePoolCache() {
 	backfillTagsCache.strIntern = nil
 	backfillTagsCache.mu.Unlock()
 
-	standingCache.Lock()
+	standingCache.mu.Lock()
+	standingCache.gen++
 	standingCache.st = nil
-	standingCache.key = ""
-	standingCache.set = nil
-	standingCache.preAudit = nil
-	standingCache.Unlock()
+	standingCache.slots = nil
+	standingCache.mu.Unlock()
 
 	projectSlugRegistry.Lock()
 	projectSlugRegistry.clearGen++
@@ -3838,9 +3935,9 @@ func CacheRetained() (poolState, standingState, skeletonGraph bool) {
 	}
 	backfillTagsCache.mu.RUnlock()
 
-	standingCache.Lock()
-	standingState = standingCache.st != nil || len(standingCache.set) > 0 || standingCache.preAudit != nil
-	standingCache.Unlock()
+	standingCache.mu.RLock()
+	standingState = standingCache.st != nil || len(standingCache.slots) > 0
+	standingCache.mu.RUnlock()
 
 	projectSlugRegistry.RLock()
 	if projectSlugRegistry.st != nil || projectSlugRegistry.idx != nil {
@@ -3850,6 +3947,51 @@ func CacheRetained() (poolState, standingState, skeletonGraph bool) {
 
 	skeletonGraph = recall.SkeletonCacheRetained()
 	return poolState, standingState, skeletonGraph
+}
+
+func buildBackgroundReadCacheRetainer(claimsSrc *exitline.ClaimsSource, wireOpts *WireFoldOptions) func() func() {
+	var rcs []*exitline.ClaimsReadCache
+	if claimsSrc != nil && claimsSrc.Active() && claimsSrc.ReadCache != nil {
+		rcs = append(rcs, claimsSrc.ReadCache)
+	}
+	if wireOpts != nil && wireOpts.Source != nil && wireOpts.Source != claimsSrc && wireOpts.Source.Active() && wireOpts.Source.ReadCache != nil && !slices.Contains(rcs, wireOpts.Source.ReadCache) {
+		rcs = append(rcs, wireOpts.Source.ReadCache)
+	}
+	if len(rcs) == 0 {
+		return nil
+	}
+	return func() func() {
+		rels := make([]func(), len(rcs))
+		for i, rc := range rcs {
+			rels[i] = rc.Retain()
+		}
+		return func() {
+			for i := len(rels) - 1; i >= 0; i-- {
+				rels[i]()
+			}
+		}
+	}
+}
+
+func detachBackgroundReadSources(st *store.State, claimsSrc *exitline.ClaimsSource, wireOpts *WireFoldOptions, needColdLookup bool) (*exitline.ClaimsSource, *WireFoldOptions, func()) {
+	bgEffSrc, bgCleanup := withScopedReadCachesForMode(st, detachScopedLookupForBackground(st, claimsSrc), needColdLookup)
+	var wCleanup func()
+	var bgWireOpts *WireFoldOptions
+	if wireOpts != nil {
+		wo := *wireOpts
+		if wo.Source == nil || wo.Source == claimsSrc {
+			wo.Source = bgEffSrc
+		} else {
+			wo.Source, wCleanup = withScopedReadCachesForMode(st, detachScopedLookupForBackground(st, wo.Source), needColdLookup)
+		}
+		bgWireOpts = &wo
+	}
+	return bgEffSrc, bgWireOpts, func() {
+		if wCleanup != nil {
+			wCleanup()
+		}
+		bgCleanup()
+	}
 }
 
 func unifiedLineCacheKey(unifiedLine bool, session *settle.SessionFacts) string {
@@ -3863,14 +4005,18 @@ func unifiedLineCacheKey(unifiedLine bool, session *settle.SessionFacts) string 
 }
 
 func pagePoolView(st *store.State, sum *profile.Summary, extras []Extra, room int, hub bool, asOfDay string, extrasGen uint64, continuation bool, profile string, unifiedLine bool, nonMainVerified bool, session *settle.SessionFacts, claimsSrc *exitline.ClaimsSource, wireBacking bool, wireAppKey string, wireOpts *WireFoldOptions, skipUnifiedMeta bool) (*poolBase, *poolRoomView) {
-	base, view, built, _ := pagePoolViewCtx(context.Background(), st, sum, extras, room, hub, asOfDay, extrasGen, continuation, profile, unifiedLine, nonMainVerified, session, claimsSrc, wireBacking, wireAppKey, wireOpts, skipUnifiedMeta, nil)
+	base, view, built, _ := pagePoolViewCtx(context.Background(), st, sum, extras, room, hub, asOfDay, extrasGen, continuation, profile, unifiedLine, nonMainVerified, session, claimsSrc, wireBacking, wireAppKey, wireOpts, skipUnifiedMeta, nil, nil)
 	if built {
 		memguard.SchedulePostBuildScavenge("pool_build")
 	}
 	return base, view
 }
 
-func pagePoolViewCtx(ctx context.Context, st *store.State, sum *profile.Summary, extras []Extra, room int, hub bool, asOfDay string, extrasGen uint64, continuation bool, profile string, unifiedLine bool, nonMainVerified bool, session *settle.SessionFacts, claimsSrc *exitline.ClaimsSource, wireBacking bool, wireAppKey string, wireOpts *WireFoldOptions, skipUnifiedMeta bool, activeSources map[string]bool) (*poolBase, *poolRoomView, bool, error) {
+func pagePoolViewCtx(ctx context.Context, st *store.State, sum *profile.Summary, extras []Extra, room int, hub bool, asOfDay string, extrasGen uint64, continuation bool, profile string, unifiedLine bool, nonMainVerified bool, session *settle.SessionFacts, claimsSrc *exitline.ClaimsSource, wireBacking bool, wireAppKey string, wireOpts *WireFoldOptions, skipUnifiedMeta bool, activeSources map[string]bool, recallCatalog *RecallCatalogData) (*poolBase, *poolRoomView, bool, error) {
+	return pagePoolViewCtxWithQuarantine(ctx, st, sum, extras, room, hub, asOfDay, extrasGen, continuation, profile, unifiedLine, nonMainVerified, session, claimsSrc, wireBacking, wireAppKey, wireOpts, skipUnifiedMeta, activeSources, recallCatalog, nil)
+}
+
+func pagePoolViewCtxWithQuarantine(ctx context.Context, st *store.State, sum *profile.Summary, extras []Extra, room int, hub bool, asOfDay string, extrasGen uint64, continuation bool, profile string, unifiedLine bool, nonMainVerified bool, session *settle.SessionFacts, claimsSrc *exitline.ClaimsSource, wireBacking bool, wireAppKey string, wireOpts *WireFoldOptions, skipUnifiedMeta bool, activeSources map[string]bool, recallCatalog *RecallCatalogData, q *entry.ExitQuarantine) (*poolBase, *poolRoomView, bool, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, false, err
@@ -3879,6 +4025,8 @@ func pagePoolViewCtx(ctx context.Context, st *store.State, sum *profile.Summary,
 	profile = NormalizeStandingProfile(profile)
 	unifiedKey := unifiedAndClaimsCacheKey(unifiedLine, session, claimsSrc)
 	activeSrcKey := activeSourcesFingerprint(activeSources)
+	catalogKey := RecallCatalogFingerprint(recallCatalog)
+	qKey := q.Fingerprint()
 	wantUnifiedMeta := unifiedLine && !skipUnifiedMeta
 	// For large immutable snapshots (> 64 entries):
 	//   - Continuation pages (After != "") and callers passing an immutable ExtrasGen take the O(1)
@@ -3898,7 +4046,7 @@ func pagePoolViewCtx(ctx context.Context, st *store.State, sum *profile.Summary,
 				be := &pagePoolCache.bases[i]
 				if be.hasFastKey(fkey) {
 					for _, v := range be.views {
-						if v.room == room && v.profile == profile && v.nonMainVerified == nonMainVerified && v.unifiedKey == unifiedKey && v.wireAppKey == wireAppKey && v.activeSrcKey == activeSrcKey && (!wantUnifiedMeta || v.unifiedMeta != nil) {
+						if v.room == room && v.profile == profile && v.nonMainVerified == nonMainVerified && v.unifiedKey == unifiedKey && v.wireAppKey == wireAppKey && v.activeSrcKey == activeSrcKey && v.catalogKey == catalogKey && v.quarantineKey == qKey && (!wantUnifiedMeta || v.unifiedMeta != nil) {
 							base, view := be.base, v
 							pagePoolCache.mu.RUnlock()
 							poolFastPathHits.Add(1)
@@ -3929,7 +4077,7 @@ func pagePoolViewCtx(ctx context.Context, st *store.State, sum *profile.Summary,
 			be := &pagePoolCache.bases[i]
 			if be.base.key == bkey {
 				for _, v := range be.views {
-					if v.room == room && v.profile == profile && v.nonMainVerified == nonMainVerified && v.unifiedKey == unifiedKey && v.wireAppKey == wireAppKey && v.activeSrcKey == activeSrcKey && (!wantUnifiedMeta || v.unifiedMeta != nil) {
+					if v.room == room && v.profile == profile && v.nonMainVerified == nonMainVerified && v.unifiedKey == unifiedKey && v.wireAppKey == wireAppKey && v.activeSrcKey == activeSrcKey && v.catalogKey == catalogKey && v.quarantineKey == qKey && (!wantUnifiedMeta || v.unifiedMeta != nil) {
 						base, view := be.base, v
 						needRecordFast := recordFast && !be.hasFastKey(fkey)
 						pagePoolCache.mu.RUnlock()
@@ -3959,34 +4107,9 @@ func pagePoolViewCtx(ctx context.Context, st *store.State, sum *profile.Summary,
 	// caller-owned LookupScoped cold-FD leases (acquiring its own paired lease) while
 	// retaining a ref-counted lease on the caller's bounded ClaimsReadCache so all cold-build
 	// phases share one bounded read/member cache and still release cleanly on early ctx cancel.
-	var retainReadCaches func() func()
-	var callerRC, wireRC *exitline.ClaimsReadCache
-	if claimsSrc != nil && claimsSrc.Active() && claimsSrc.ReadCache != nil {
-		callerRC = claimsSrc.ReadCache
-	}
-	if wireOpts != nil && wireOpts.Source != nil && wireOpts.Source != claimsSrc && wireOpts.Source.Active() && wireOpts.Source.ReadCache != nil && wireOpts.Source.ReadCache != callerRC {
-		wireRC = wireOpts.Source.ReadCache
-	}
-	if callerRC != nil || wireRC != nil {
-		retainReadCaches = func() func() {
-			var rel1, rel2 func()
-			if callerRC != nil {
-				rel1 = callerRC.Retain()
-			}
-			if wireRC != nil {
-				rel2 = wireRC.Retain()
-			}
-			return func() {
-				if rel2 != nil {
-					rel2()
-				}
-				if rel1 != nil {
-					rel1()
-				}
-			}
-		}
-	}
-	pair, err := poolViewSF.DoCtxRetained(ctx, poolViewBuildKey{st: st, key: bkey, room: room, profile: profile, nonMainVerified: nonMainVerified, unifiedKey: unifiedKey, wireAppKey: wireAppKey, activeSrcKey: activeSrcKey, wantUnifiedMeta: wantUnifiedMeta}, retainReadCaches, func() poolPair {
+	retainReadCaches := buildBackgroundReadCacheRetainer(claimsSrc, wireOpts)
+	waitStart := time.Now()
+	pair, err := poolViewSF.DoCtxRetained(ctx, poolViewBuildKey{st: st, key: bkey, room: room, profile: profile, nonMainVerified: nonMainVerified, unifiedKey: unifiedKey, wireAppKey: wireAppKey, activeSrcKey: activeSrcKey, wantUnifiedMeta: wantUnifiedMeta, catalogKey: catalogKey, quarantineKey: qKey}, retainReadCaches, func() poolPair {
 		// Re-check cache in case another singleflight build just installed it.
 		pagePoolCache.mu.RLock()
 		curGen := pagePoolCache.gen
@@ -3997,7 +4120,7 @@ func pagePoolViewCtx(ctx context.Context, st *store.State, sum *profile.Summary,
 				if be.base.key == bkey {
 					existingBase = be.base
 					for _, v := range be.views {
-						if v.room == room && v.profile == profile && v.nonMainVerified == nonMainVerified && v.unifiedKey == unifiedKey && v.wireAppKey == wireAppKey && v.activeSrcKey == activeSrcKey && (!wantUnifiedMeta || v.unifiedMeta != nil) {
+						if v.room == room && v.profile == profile && v.nonMainVerified == nonMainVerified && v.unifiedKey == unifiedKey && v.wireAppKey == wireAppKey && v.activeSrcKey == activeSrcKey && v.catalogKey == catalogKey && v.quarantineKey == qKey && (!wantUnifiedMeta || v.unifiedMeta != nil) {
 							base, view := be.base, v
 							pagePoolCache.mu.RUnlock()
 							return poolPair{base: base, view: view}
@@ -4009,23 +4132,13 @@ func pagePoolViewCtx(ctx context.Context, st *store.State, sum *profile.Summary,
 		}
 		pagePoolCache.mu.RUnlock()
 
-		bgClaimsSrc := detachScopedLookupForBackground(st, claimsSrc)
-		needColdLookup := unifiedLine || wireBacking
-		bgEffSrc, bgCleanup := withScopedReadCachesForMode(st, bgClaimsSrc, needColdLookup)
-		defer bgCleanup()
+		buildStarted := time.Now()
+		evReadsBefore := st.EvidenceDiskReads()
+		rcBefore := st.ServeReadCacheStats()
+		coldBuild := existingBase == nil
 
-		var bgWireOpts *WireFoldOptions
-		if wireOpts != nil {
-			wo := *wireOpts
-			if wo.Source == nil || wo.Source == claimsSrc {
-				wo.Source = bgEffSrc
-			} else {
-				wSrc, wCleanup := withScopedReadCachesForMode(st, detachScopedLookupForBackground(st, wo.Source), needColdLookup)
-				defer wCleanup()
-				wo.Source = wSrc
-			}
-			bgWireOpts = &wo
-		}
+		bgEffSrc, bgWireOpts, bgCleanup := detachBackgroundReadSources(st, claimsSrc, wireOpts, unifiedLine || wireBacking)
+		defer bgCleanup()
 
 		base := existingBase
 		if base == nil {
@@ -4049,7 +4162,16 @@ func pagePoolViewCtx(ctx context.Context, st *store.State, sum *profile.Summary,
 			})
 		}
 
-		view := buildPoolRoomView(st, base, sum, extras, room, hub, asOfDay, profile, unifiedLine, nonMainVerified, session, bgEffSrc, wireBacking, wireAppKey, bgWireOpts, wantUnifiedMeta, activeSources)
+		view := buildPoolRoomView(st, base, sum, extras, room, hub, asOfDay, profile, unifiedLine, nonMainVerified, session, bgEffSrc, wireBacking, wireAppKey, bgWireOpts, wantUnifiedMeta, activeSources, recallCatalog, q)
+
+		buildElapsed := time.Since(buildStarted)
+		if _, slowBuild := diagThresholds(); coldBuild || buildElapsed >= slowBuild {
+			evReadsDelta := st.EvidenceDiskReads() - evReadsBefore
+			rcAfter := st.ServeReadCacheStats()
+			diagLogf("memsrc: pool build: cold=%t elapsed_ms=%d room=%d profile=%s hub=%t entries=%d standing=%d ev_reads=%d read_cache_hits=%d read_cache_misses=%d read_cache_evictions=%d read_cache_bytes=%d read_cache_entries=%d",
+				coldBuild, buildElapsed.Milliseconds(), room, profile, hub, view.counts.Entries, view.counts.Standing, evReadsDelta,
+				rcAfter.Hits-rcBefore.Hits, rcAfter.Misses-rcBefore.Misses, rcAfter.Evictions-rcBefore.Evictions, rcAfter.Bytes, rcAfter.Entries)
+		}
 
 		pagePoolCache.mu.Lock()
 		if pagePoolCache.gen == curGen {
@@ -4083,7 +4205,7 @@ func pagePoolViewCtx(ctx context.Context, st *store.State, sum *profile.Summary,
 			be := &pagePoolCache.bases[baseIdx]
 			foundView := false
 			for i, v := range be.views {
-				if v.room == room && v.profile == profile && v.nonMainVerified == nonMainVerified && v.unifiedKey == unifiedKey && v.wireAppKey == wireAppKey && v.activeSrcKey == activeSrcKey {
+				if v.room == room && v.profile == profile && v.nonMainVerified == nonMainVerified && v.unifiedKey == unifiedKey && v.wireAppKey == wireAppKey && v.activeSrcKey == activeSrcKey && v.catalogKey == catalogKey && v.quarantineKey == qKey {
 					if v.unifiedMeta == nil && view.unifiedMeta != nil {
 						be.views[i] = view
 					}
@@ -4103,6 +4225,14 @@ func pagePoolViewCtx(ctx context.Context, st *store.State, sum *profile.Summary,
 		pagePoolCache.mu.Unlock()
 		return poolPair{base: base, view: view, built: recordFast}
 	})
+	if slowWait, _ := diagThresholds(); time.Since(waitStart) >= slowWait {
+		outcome := "rebuilt"
+		if err != nil {
+			outcome = "canceled"
+		}
+		diagLogf("memsrc: poolViewSF wait: wait_ms=%d room=%d profile=%s hub=%t outcome=%s",
+			time.Since(waitStart).Milliseconds(), room, profile, hub, outcome)
+	}
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -4341,6 +4471,7 @@ func normalizeExtraEntry(st *store.State, x Extra, seenIDs map[string]bool) (Ent
 }
 
 func buildStandingItems(
+	ctx context.Context,
 	st *store.State,
 	extras []Extra,
 	profileIDs []string,
@@ -4355,11 +4486,15 @@ func buildStandingItems(
 	wireAppKey string,
 	wireOpts *WireFoldOptions,
 	activeSources map[string]bool,
-) ([]item, map[string]bool, int, *WireApplicabilityAudit) {
+	q *entry.ExitQuarantine,
+) ([]item, map[string]bool, int, *WireApplicabilityAudit, error) {
 	profile = NormalizeStandingProfile(profile)
 	views := collectV05Views(extras)
 	tombstones := collectRejectedLineages(extras)
-	stand, preAudit := standingSet(st, extras, room, asOfDay, profile, unifiedLine, nonMainVerified, session, effSrc, wireBacking, wireAppKey, wireOpts, activeSources)
+	stand, preAudit, err := standingSet(ctx, st, extras, room, asOfDay, profile, unifiedLine, nonMainVerified, session, effSrc, wireBacking, wireAppKey, wireOpts, activeSources, q)
+	if err != nil {
+		return nil, nil, 0, nil, err
+	}
 
 	var standingItems []item
 	var promotedIDs map[string]bool
@@ -4503,11 +4638,11 @@ func buildStandingItems(
 
 		sort.Slice(standingItems, func(i, j int) bool { return before(standingItems[i].key(), standingItems[j].key()) })
 	}
-	return standingItems, promotedIDs, promotedWithheld, preAudit
+	return standingItems, promotedIDs, promotedWithheld, preAudit, nil
 }
 
 // buildPoolRoomView computes the small room-specific standing overlay and exact Counts over a shared poolBase.
-func buildPoolRoomView(st *store.State, base *poolBase, sum *profile.Summary, extras []Extra, room int, hub bool, asOfDay, profile string, unifiedLine bool, nonMainVerified bool, session *settle.SessionFacts, claimsSrc *exitline.ClaimsSource, wireBacking bool, wireAppKey string, wireOpts *WireFoldOptions, buildUnifiedMeta bool, activeSources map[string]bool) *poolRoomView {
+func buildPoolRoomView(st *store.State, base *poolBase, sum *profile.Summary, extras []Extra, room int, hub bool, asOfDay, profile string, unifiedLine bool, nonMainVerified bool, session *settle.SessionFacts, claimsSrc *exitline.ClaimsSource, wireBacking bool, wireAppKey string, wireOpts *WireFoldOptions, buildUnifiedMeta bool, activeSources map[string]bool, recallCatalog *RecallCatalogData, q *entry.ExitQuarantine) *poolRoomView {
 	profile = NormalizeStandingProfile(profile)
 	unifiedKey := unifiedAndClaimsCacheKey(unifiedLine, session, claimsSrc)
 	activeSrcKey := activeSourcesFingerprint(activeSources)
@@ -4527,7 +4662,10 @@ func buildPoolRoomView(st *store.State, base *poolBase, sum *profile.Summary, ex
 		fusedWireOpts = &wOpts
 	}
 
-	standingItems, promotedIDs, promotedWithheld, _ := buildStandingItems(st, extras, base.profileIDs, room, hub, asOfDay, profile, unifiedLine, nonMainVerified, session, effSrc, wireBacking, wireAppKey, fusedWireOpts, activeSources)
+	standingItems, promotedIDs, promotedWithheld, _, _ := buildStandingItems(context.Background(), st, extras, base.profileIDs, room, hub, asOfDay, profile, unifiedLine, nonMainVerified, session, effSrc, wireBacking, wireAppKey, fusedWireOpts, activeSources, q)
+	if profile == StandingProfileNucleus4K && recallCatalog != nil {
+		standingItems = appendRecallCatalogSegment(standingItems, recallCatalog)
+	}
 
 	var n Counts
 	if hub {
@@ -4596,6 +4734,8 @@ func buildPoolRoomView(st *store.State, base *poolBase, sum *profile.Summary, ex
 		unifiedKey:      unifiedKey,
 		wireAppKey:      wireAppKey,
 		activeSrcKey:    activeSrcKey,
+		catalogKey:      RecallCatalogFingerprint(recallCatalog),
+		quarantineKey:   q.Fingerprint(),
 		standing:        standingItems,
 		promotedIDs:     promotedIDs,
 		baseEnd:         baseEnd,
@@ -7401,19 +7541,48 @@ type standing struct {
 	text string
 }
 
-// standingCache keeps the last standing set: the hub reads memory.entries a page at a time (a hundred pages and
-// more), all of one snapshot; the set is worked out once per snapshot and its extras. A new snapshot (after a run, a
-// mark, a delete: the light refresh) is a new state and works it out again.
-var standingCache struct {
-	sync.Mutex
-	st       *store.State
+type standingCacheEntry struct {
 	key      string
 	set      map[string]standing
 	preAudit *WireApplicabilityAudit
 }
 
-// standingSet is the standing set of st and the overview/v0.5 extras (Resident), by id.
-func standingSet(st *store.State, extras []Extra, room int, asOfDay string, profile string, unifiedLine bool, nonMainVerified bool, session *settle.SessionFacts, claimsSrc *exitline.ClaimsSource, wireBacking bool, wireAppKey string, wireOpts *WireFoldOptions, activeSources map[string]bool) (map[string]standing, *WireApplicabilityAudit) {
+type standingBuildKey struct {
+	gen uint64
+	st  *store.State
+	key string
+}
+
+// standingCache keeps up to maxStandingCacheSlots standing sets for the active
+// *store.State; misses compute outside standingCache.mu via standingSF with ctx
+// cancellation. Snapshot switches drop old slots; clear during build skips install.
+var standingCache struct {
+	mu    sync.RWMutex
+	gen   uint64
+	st    *store.State
+	slots []standingCacheEntry
+}
+
+var (
+	standingSF     poolSFGroup[standingBuildKey, standingCacheEntry]
+	standingBuilds atomic.Int64
+)
+
+func lookupStandingSlotLocked(st *store.State, key string) (standingCacheEntry, bool) {
+	if standingCache.st == st {
+		if idx := slices.IndexFunc(standingCache.slots, func(e standingCacheEntry) bool { return e.key == key }); idx >= 0 {
+			return standingCache.slots[idx], true
+		}
+	}
+	return standingCacheEntry{}, false
+}
+
+// standingSet returns the standing set of st and extras by id, honoring ctx
+// cancellation while waiting on an in-flight standingSF build.
+func standingSet(ctx context.Context, st *store.State, extras []Extra, room int, asOfDay string, profile string, unifiedLine bool, nonMainVerified bool, session *settle.SessionFacts, claimsSrc *exitline.ClaimsSource, wireBacking bool, wireAppKey string, wireOpts *WireFoldOptions, activeSources map[string]bool, q *entry.ExitQuarantine) (map[string]standing, *WireApplicabilityAudit, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
 	profile = NormalizeStandingProfile(profile)
 	asOf, _ := resolveAsOf(asOfDay)
 	unifiedKey := unifiedAndClaimsCacheKey(unifiedLine, session, claimsSrc)
@@ -7462,15 +7631,86 @@ func standingSet(st *store.State, extras []Extra, room int, asOfDay string, prof
 			kb.Write(pph[:])
 		}
 	}
-	key := kb.String()
-	standingCache.Lock()
-	defer standingCache.Unlock()
-	if standingCache.st == st && standingCache.key == key {
-		return standingCache.set, standingCache.preAudit
+	if qKey := q.Fingerprint(); qKey != "" {
+		kb.WriteString("|eq:")
+		kb.WriteString(qKey)
 	}
-	set, preAudit := workStandingSet(st, extras, room, asOf, profile, unifiedLine, nonMainVerified, session, claimsSrc, wireBacking, wireOpts, activeSources)
-	standingCache.st, standingCache.key, standingCache.set, standingCache.preAudit = st, key, set, preAudit
-	return set, preAudit
+	key := kb.String()
+
+	standingCache.mu.RLock()
+	startGen := standingCache.gen
+	if hit, ok := lookupStandingSlotLocked(st, key); ok {
+		standingCache.mu.RUnlock()
+		return hit.set, hit.preAudit, nil
+	}
+	standingCache.mu.RUnlock()
+
+	retainReadCaches := buildBackgroundReadCacheRetainer(claimsSrc, wireOpts)
+	waitStart := time.Now()
+	res, err := standingSF.DoCtxRetained(ctx, standingBuildKey{gen: startGen, st: st, key: key}, retainReadCaches, func() standingCacheEntry {
+		standingCache.mu.RLock()
+		coldBuild := standingCache.st != st || len(standingCache.slots) == 0
+		if standingCache.gen == startGen {
+			if hit, ok := lookupStandingSlotLocked(st, key); ok {
+				standingCache.mu.RUnlock()
+				return hit
+			}
+		}
+		standingCache.mu.RUnlock()
+
+		bgEffSrc, bgWireOpts, bgCleanup := detachBackgroundReadSources(st, claimsSrc, wireOpts, unifiedLine || wireBacking)
+		defer bgCleanup()
+
+		cacheDiag.mu.RLock()
+		onBuild, onBeforeInstall := cacheDiag.onBuild, cacheDiag.onBeforeInstall
+		cacheDiag.mu.RUnlock()
+		if onBuild != nil {
+			onBuild()
+		}
+
+		buildStarted := time.Now()
+		standingBuilds.Add(1)
+		set, preAudit := workStandingSet(st, extras, room, asOf, profile, unifiedLine, nonMainVerified, session, bgEffSrc, wireBacking, bgWireOpts, activeSources, q)
+		if _, slowBuild := diagThresholds(); coldBuild || time.Since(buildStarted) >= slowBuild {
+			diagLogf("memsrc: standing build: cold=%t elapsed_ms=%d room=%d profile=%s standing=%d",
+				coldBuild, time.Since(buildStarted).Milliseconds(), room, profile, len(set))
+		}
+		if onBeforeInstall != nil {
+			onBeforeInstall()
+		}
+
+		entry := standingCacheEntry{key: key, set: set, preAudit: preAudit}
+		standingCache.mu.Lock()
+		if standingCache.gen == startGen {
+			if standingCache.st != st {
+				standingCache.st = st
+				standingCache.slots = nil
+			}
+			idx := slices.IndexFunc(standingCache.slots, func(e standingCacheEntry) bool { return e.key == key })
+			if idx >= 0 {
+				standingCache.slots[idx] = entry
+			} else if len(standingCache.slots) >= maxStandingCacheSlots {
+				copy(standingCache.slots, standingCache.slots[1:])
+				standingCache.slots[len(standingCache.slots)-1] = entry
+			} else {
+				standingCache.slots = append(standingCache.slots, entry)
+			}
+		}
+		standingCache.mu.Unlock()
+		return entry
+	})
+	if slowWait, _ := diagThresholds(); time.Since(waitStart) >= slowWait {
+		outcome := "ready"
+		if err != nil {
+			outcome = "canceled"
+		}
+		diagLogf("memsrc: standingSF wait: wait_ms=%d room=%d profile=%s outcome=%s",
+			time.Since(waitStart).Milliseconds(), room, profile, outcome)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return res.set, res.preAudit, nil
 }
 
 // ResidentMostFor is how many lines a room holds: ResidentMost for the default, one more per 120 bytes beyond it.
@@ -7481,10 +7721,10 @@ func ResidentMostFor(room int) int {
 	return ResidentMost + (room-ResidentBytes)/120
 }
 
-func workStandingSet(st *store.State, extras []Extra, room int, asOfDay, profile string, unifiedLine bool, nonMainVerified bool, session *settle.SessionFacts, claimsSrc *exitline.ClaimsSource, wireBacking bool, wireOpts *WireFoldOptions, activeSources map[string]bool) (map[string]standing, *WireApplicabilityAudit) {
+func workStandingSet(st *store.State, extras []Extra, room int, asOfDay, profile string, unifiedLine bool, nonMainVerified bool, session *settle.SessionFacts, claimsSrc *exitline.ClaimsSource, wireBacking bool, wireOpts *WireFoldOptions, activeSources map[string]bool, q *entry.ExitQuarantine) (map[string]standing, *WireApplicabilityAudit) {
 	profile = NormalizeStandingProfile(profile)
 	var preAuditBuf WireApplicabilityAudit
-	opts := CompileOptions{AsOfDay: asOfDay, UnifiedLine: unifiedLine, ClaimsSource: claimsSrc, WireApplicabilityActive: wireBacking, WireFoldOptions: wireOpts, NonMainEntityRecallVerified: nonMainVerified, ActiveSources: activeSources}
+	opts := CompileOptions{AsOfDay: asOfDay, UnifiedLine: unifiedLine, ClaimsSource: claimsSrc, WireApplicabilityActive: wireBacking, WireFoldOptions: wireOpts, NonMainEntityRecallVerified: nonMainVerified, ActiveSources: activeSources, ExitQuarantine: q}
 	if wireBacking && wireOpts != nil && (profile == StandingProfileApplicability || profile == StandingProfileNucleus4K) {
 		opts.wirePreExcludeAudit = &preAuditBuf
 	}

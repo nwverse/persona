@@ -258,10 +258,14 @@ func TestClassifyRecoverySafetyFailClosed(t *testing.T) {
 			wantReason: "unsafe_runtime_queue_stuck",
 		},
 		{
-			name:       "unsafe_runtime_queued_unconfirmed_in_doubt",
-			snap:       mkSnap("c1", proto.Session{SessionID: "c1", Status: proto.StatusIdle, Queued: []string{pureSupervise}, Hierarchy: &proto.SessionHierarchy{QueuedUnconfirmed: []int{0}}}, false, 0, true, time.Time{}, time.Time{}, false, false, false, false, false, false, false),
-			wantSafe:   false,
-			wantReason: "in_doubt_delivery",
+			name:     "safe_a_wake_behind_an_unconfirmed_message",
+			snap:     mkSnap("c1", proto.Session{SessionID: "c1", Status: proto.StatusIdle, Queued: []string{pureSupervise, pureSupervise}, Hierarchy: &proto.SessionHierarchy{QueuedUnconfirmed: []int{0}}}, false, 0, true, time.Time{}, time.Time{}, false, false, false, false, false, false, false),
+			wantSafe: true,
+		},
+		{
+			name:     "safe_only_an_unconfirmed_message",
+			snap:     mkSnap("c1", proto.Session{SessionID: "c1", Status: proto.StatusIdle, Queued: []string{"user prompt"}, Hierarchy: &proto.SessionHierarchy{QueuedUnconfirmed: []int{0}}}, false, 0, true, time.Time{}, time.Time{}, false, false, false, false, false, false, false),
+			wantSafe: true,
 		},
 		{
 			name:       "unsafe_offline_session",
@@ -361,6 +365,13 @@ func TestClassifyRecoverySafetyAtSupervisionHolds(t *testing.T) {
 		wantSafe   bool
 		wantReason string
 	}{
+		{
+			name:       "hold_after_a_safety_refusal",
+			snap:       mkIdle(proto.Session{Queued: []string{pureSupervise}, TurnError: "The model's safeguards flagged this request."}),
+			at:         now,
+			wantSafe:   false,
+			wantReason: "refused_turn",
+		},
 		{
 			name:       "hold_supervision_context_stalled",
 			snap:       mkIdle(proto.Session{Queued: []string{pureSupervise}, TurnErrorCode: proto.TurnErrorContextStalled}),
@@ -867,5 +878,28 @@ func TestConversationPatrolEnforceHoldsManagerSupervisionOnlyQueue(t *testing.T)
 	}
 	if src.drainCnt["mgr-sup-stalled"] != 1 || src.drainCnt["mgr-sup-limit"] != 1 {
 		t.Fatalf("post-hold drain counts = %v", src.drainCnt)
+	}
+}
+
+// An unconfirmed message can stay for good. It is no stuck queue: the patrol sends nothing for it and blocks nothing
+// (#41339).
+func TestConversationPatrolLeavesAnUnconfirmedMessageAlone(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	row := func(id string, queued ...string) reconcile.ConversationPatrolSnapshot {
+		return mkSnap(id, proto.Session{SessionID: id, Status: proto.StatusIdle, State: proto.StateIdle, Queued: queued,
+			Hierarchy: &proto.SessionHierarchy{QueuedUnconfirmed: []int{0}}}, false, 0, true, time.Time{}, time.Time{}, false, false, false, false, false, false, false)
+	}
+	src := newFakePatrolSource(row("in-doubt", "user prompt"), row("one-waits", "user prompt", "another prompt"))
+	patrol := reconcile.NewConversationPatrol(src).Configure(reconcile.PatrolEnforce, 5*time.Minute, 2*time.Minute)
+	patrol.Sweep(t.Context(), t0)
+	report := patrol.Sweep(t.Context(), t0.Add(6*time.Minute))
+	if n := report.AnomalyCount(reconcile.AnomalyStuckRuntimeQueue); n != 1 {
+		t.Errorf("%d stuck runtime queues, want only the one with a waiting message", n)
+	}
+	if _, blocked := patrol.Status("in-doubt"); blocked != "" || len(src.sendNowCnt) != 0 {
+		t.Errorf("in-doubt: blocked = %q, sent = %v", blocked, src.sendNowCnt)
+	}
+	if _, blocked := patrol.Status("one-waits"); blocked != "unsafe_runtime_queue_stuck" {
+		t.Errorf("one-waits: blocked = %q", blocked)
 	}
 }

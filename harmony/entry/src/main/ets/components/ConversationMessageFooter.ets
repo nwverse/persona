@@ -76,6 +76,7 @@ export struct ConversationMessageFooter {
     if (!trimmed) return tr('reply_translate_failed');
     if (!/^[a-z0-9_]+$/.test(trimmed)) return trimmed;
     if (trimmed === 'model_busy') return tr('reply_translate_busy');
+    if (trimmed === 'model_switched_off') return tr('reply_translate_switched_off');
     if (trimmed === 'model_quota') return tr('reply_translate_quota');
     if (trimmed === 'model_refused') return tr('reply_translate_refused');
     if (trimmed === 'translation_gone') return tr('reply_translate_gone');
@@ -159,7 +160,7 @@ export struct ConversationMessageFooter {
                 .fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
                 .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXxs, bottom: Tokens.spaceXxs })
                 .backgroundColor(Colors.control).borderRadius(Tokens.radiusCapsule).maxLines(1)
-            }.constraintSize({ minHeight: Tokens.controlBar }).responseRegion(ButtonStyles.touchRegion(Tokens.touch))
+            }.constraintSize({ minHeight: 28 }).responseRegion(ButtonStyles.barTouchRegion(28))
               .backgroundColor(Color.Transparent).padding(0).accessibilityText(this.usageLabel + ' · ' + tr('reply_cost_title'))
               .onClick(() => this.onActivate(row.action.id)).id('chat.reply.usage.' + this.messageID)
           } else {
@@ -196,6 +197,6 @@ export struct ConversationMessageFooter {
             .id('chat.translate.retry.' + this.messageID)
         }.width('100%').alignItems(VerticalAlign.Center).id('chat.translate.error.' + this.messageID)
       }
-    }.width('100%').alignItems(HorizontalAlign.Start).padding({ top: Tokens.spaceM })
+    }.width('100%').alignItems(HorizontalAlign.Start).padding({ top: Tokens.spaceXs })
   }
 }

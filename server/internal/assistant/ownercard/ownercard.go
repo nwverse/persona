@@ -70,6 +70,19 @@ func Screen(ix proto.Interaction) string {
 	return ScreenForTrusted(ix, false)
 }
 
+// StartupFolderTrusted reports whether folder trust entries cover a startup screen for a session.
+// Writable folder trust covers any session; read-only folder trust applies only when session
+// metadata is present and its effective permission mode is proto.ModePlan.
+func StartupFolderTrusted(hasSession bool, permissionMode string, covered func(readonly bool) bool) bool {
+	if covered == nil {
+		return false
+	}
+	if covered(false) {
+		return true
+	}
+	return hasSession && permissionMode == proto.ModePlan && covered(true)
+}
+
 // ScreenForTrusted is Screen with hub-verified startup trust (session running in a tasks.trust
 // directory or with bypassPermissions enabled). Routine CLI startup dialogs ("Yes, I trust this
 // folder", "Yes, allow external imports", and "Yes, I accept" on "Bypass Permissions mode") stay
@@ -322,6 +335,7 @@ func stripShellComments(cmd string) string {
 
 // bashCommandFromInput extracts the executable command from a structured Bash ToolInput JSON object,
 // excluding metadata prose fields such as "description" and stripping unquoted shell comments.
+// Returns the raw command (with comments intact for AST parsing) alongside the comment-stripped fallback.
 func bashCommandFromInput(raw json.RawMessage) (string, bool) {
 	if len(raw) == 0 {
 		return "", false
@@ -338,7 +352,25 @@ func bashCommandFromInput(raw json.RawMessage) (string, bool) {
 	if err := json.Unmarshal(rawCmd, &cmd); err != nil || strings.TrimSpace(cmd) == "" {
 		return "", false
 	}
-	return stripShellComments(cmd), true
+	return cmd, true
+}
+
+// bashRiskTextOrFallback parses cmd with mvdan.cc/sh/v3/syntax to avoid scanning natural-language
+// payloads of ordinary local development commands (such as git commit -m messages or read-only
+// search/test arguments) while preserving all destructive/outward redlines. Any unparseable or
+// dynamic shell construct fails closed to the full comment-stripped command text (appending any
+// explicit Git redline markers found in the AST so destructive flags like `-D` / `-f` / `--hard`
+// are never lost when a prefix assignment, redirect, or sibling command forces fallback).
+func bashRiskTextOrFallback(cmd string) string {
+	astText, ok := bashRiskText(cmd)
+	if ok {
+		return astText
+	}
+	fallback := stripShellComments(cmd)
+	if astText != "" {
+		return astText + "\n" + fallback
+	}
+	return fallback
 }
 
 // structuredNonShellTool reports whether ix invokes a structured MCP or reversible internal tool
@@ -350,7 +382,7 @@ func structuredNonShellTool(toolName string) bool {
 		return true
 	}
 	switch lower {
-	case "todo_complete", "todo_reopen", "todo_update", "kb_search", "kb_agent_search", "persona_tools_search", "persona_settings":
+	case "todo_complete", "todo_reopen", LegacyTodoUpdateTool, TaskUpdateTool, "kb_search", "kb_agent_search", "persona_tools_search", "persona_settings":
 		return true
 	}
 	return false
@@ -365,7 +397,7 @@ func structuredNonShellTool(toolName string) bool {
 func permissionRiskTextContext(ix proto.Interaction) (text string, allowSourceFilename bool) {
 	if ix.ToolName == "Bash" {
 		if cmd, ok := bashCommandFromInput(ix.ToolInput); ok {
-			return cmd, false
+			return bashRiskTextOrFallback(cmd), false
 		}
 	}
 	parts := []string{stripLocalTerminalInputPrompt(ix.ToolTitle), stripLocalTerminalInputPrompt(ix.Summary),
@@ -384,7 +416,11 @@ func screenRiskTextContext(d *screen.Dialog) (text string, allowSourceFilename b
 	if d.Command != "" && shellread.Command(d.Command) {
 		return strings.Join([]string{d.Question, d.Description}, "\n"), true
 	}
-	return strings.Join([]string{d.Question, d.Command, d.Description}, "\n"), d.Command == ""
+	cmd := d.Command
+	if cmd != "" {
+		cmd = bashRiskTextOrFallback(cmd)
+	}
+	return strings.Join([]string{d.Question, cmd, d.Description}, "\n"), d.Command == ""
 }
 
 func asciiLowerByte(b byte) bool { return b >= 'a' && b <= 'z' }
@@ -626,6 +662,9 @@ func Approval(ix proto.Interaction) string {
 		if reason, _ := WatchAutoReplyOwnerOnly(ix); reason != "" {
 			return reason
 		}
+		if reason, _ := WatchRunIfOwnerOnly(ix); reason != "" {
+			return reason
+		}
 	}
 	if ix.Kind == proto.IxPermission && (ix.ToolName == "Skill" || localFileEditPermission(ix) || readOnlyShellPermission(ix)) {
 		// Skill only loads instructions and read-only shell inspections cannot write, spend, delete or act outward.
@@ -673,6 +712,44 @@ func WatchAutoReplyOwnerOnly(ix proto.Interaction) (string, bool) {
 		return "sets up a fixed reply sent in the user's name whenever the watch matches", false
 	}
 	return "", false
+}
+
+// WatchRunIfOwnerOnly reports whether a watch_source confirmation card carries a local run_if command
+// (or an unparseable/smuggled payload) that must stay with the owner rather than a supervisor or autonomous mode.
+func WatchRunIfOwnerOnly(ix proto.Interaction) (string, bool) {
+	raw := strings.TrimSpace(string(ix.ToolInput))
+	if raw == "" {
+		return "", false
+	}
+	const unreadable = "has watch rule details the server cannot read"
+	var card struct {
+		Watch json.RawMessage `json:"watch"`
+		RunIf json.RawMessage `json:"run_if"`
+	}
+	if raw[0] != '{' || connector.HasRepeatedField(json.RawMessage(raw)) || json.Unmarshal([]byte(raw), &card) != nil {
+		return unreadable, true
+	}
+	if topRunIf := strings.TrimSpace(string(card.RunIf)); topRunIf != "" && topRunIf != "null" {
+		return unreadable, true
+	}
+	watch := strings.TrimSpace(string(card.Watch))
+	var fields struct {
+		RunIf json.RawMessage `json:"run_if"`
+	}
+	if watch == "" || watch[0] != '{' || connector.HasRepeatedField(json.RawMessage(watch)) || json.Unmarshal([]byte(watch), &fields) != nil {
+		return unreadable, true
+	}
+	runIfRaw := strings.TrimSpace(string(fields.RunIf))
+	if runIfRaw == "" || runIfRaw == "null" {
+		return "", false
+	}
+	var check struct {
+		Command string `json:"command"`
+	}
+	if runIfRaw[0] != '{' || connector.HasRepeatedField(json.RawMessage(runIfRaw)) || json.Unmarshal([]byte(runIfRaw), &check) != nil {
+		return unreadable, true
+	}
+	return "sets up a local shell command that runs whenever the watch matches", false
 }
 
 // PermissionClass classifies a node- or Codex-originated permission card that Approval

@@ -172,13 +172,13 @@ func (h *Manager) integrationModuleProvider(ctx context.Context, p *extension.Ex
 	}
 	switch row.Source {
 	case extension.SourceBuiltin:
+		// A module may own several of the computers' built-in programs; the composition root says which.
+		if owner, ok := builtinProgramModule(row.ID); ok {
+			return assistantwire.IntegrationModuleProvider{Module: assistantwire.CapabilityModuleID(owner)}
+		}
 		switch {
 		case h.extensions.isVoice(p):
 			return assistantwire.IntegrationModuleProvider{Module: "voice"}
-		case row.ID == imessageExtensionID:
-			return assistantwire.IntegrationModuleProvider{Module: "imessage"}
-		case row.ID == iphoneExtensionID:
-			return assistantwire.IntegrationModuleProvider{Module: "phone-extra"}
 		case row.UsesPublicRuntime():
 			for _, module := range modapi.ExtensionModules() {
 				if string(module.ID) == row.ID {
@@ -394,7 +394,7 @@ func (h *Manager) IntegrationServiceRegistrations(ctx context.Context) []assista
 	if !h.ready(ctx) {
 		return services
 	}
-	if gateway := h.extensions.apiPrefix("lark"); gateway != nil {
+	if gateway := h.extensions.apiServiceProvider("lark", "lark", http.MethodGet, "/api/v1/lark/status"); gateway != nil {
 		services = append(services, assistantwire.IntegrationServiceRegistration{
 			IntegrationServiceRead: assistantwire.IntegrationServiceRead{ID: "lark", Name: i18n.T(l, "hub-self_settings.title_lark"), Connector: "lark",
 				Capability: assistantwire.IntegrationFilterCapabilityData, InboxAndSync: true, ExternalSources: true, LegacyConnectorAlias: true},

@@ -3,6 +3,13 @@ import { timeMs } from "./times";
 import type { TriageResult } from "./todo-triage";
 import type { Todo } from "./todos";
 
+/** A row of the Core Task reads (lib/todo-domain-wire.ts): the manager's phase and no To-dos view. Its wait is the short
+ *  one — a kind, a reason and its clocks (including optional `since` when known) — so what it leaves out (a sent request,
+ *  or an unrecorded start) is not known to be missing. */
+export function fromCoreSummary(todo: Todo): boolean {
+  return !todo.view && todo.phase !== undefined;
+}
+
 /** Rendering a source never turns an unchecked URL into an executable link. */
 export function waitSource(raw?: string): string | undefined {
   if (!raw) return undefined;

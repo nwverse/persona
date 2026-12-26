@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/cardreport"
 	"slices"
 	"strings"
 	"time"
@@ -14,20 +15,16 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-// askAcceptance keeps task t's "Please verify" ask once (reply: what its agent said last, on machine/session) and posts its
-// card when the bot can. The ask is a fact of the hub, not of the card: with no card due it is kept all the same (NoCard),
-// and the briefing, the board and the snapshot list it. A card that did not go out (the bot's status unreadable, the send
-// failed) is kept as an ask without one yet, listed the same, and retryAcceptance posts it.
+// askAcceptance keeps task t's "Please verify" ask once (reply: what its agent said last, on machine/session) and posts its card when the bot can. The ask is a fact of the hub, not of the card: with no card due it is kept all the same (NoCard), and the briefing, the board and the snapshot list it. A card that did not go out (the bot's status unreadable, the send failed) is kept as an ask without one yet, listed the same, and retryAcceptance posts it.
 func (s *Service) askAcceptance(ctx context.Context, t Todo, machine, session, reply string) {
 	s.askAcceptanceRound(ctx, t, machine, session, reply, false)
 }
 
-// askAcceptanceRound is askAcceptance; again: the owner is to look after all (task_review user_check), so an ask of this
-// round already passed (by the assistant or the supervisor) gives way to a new one, its cards dead from then on. It
-// outlasts its caller, never the stop: the model is not asked, nor the ask kept, once stopped for good (stopTasks).
+// askAcceptanceRound is askAcceptance; again: the owner is to look after all (task_review user_check), so an ask of this round already passed (by the assistant or the supervisor) gives way to a new one, its cards dead from then on. It outlasts its caller, never the stop: the model is not asked, nor the ask kept, once stopped for good (stopTasks).
 func (s *Service) askAcceptanceRound(ctx context.Context, t Todo, machine, session, reply string, again bool) {
 	ctx, cancel := s.tasks.turns.judging.Detach(ctx, 2*time.Minute)
 	defer cancel()
+	t = s.withReviewsNow(t)
 	b := &s.accept
 	b.mu.Lock()
 	if !s.loadAcceptLocked(ctx) {
@@ -35,8 +32,8 @@ func (s *Service) askAcceptanceRound(ctx context.Context, t Todo, machine, sessi
 		return
 	}
 	var earlier []string
-	if old := b.asks[t.ID]; old != nil && (old.AskedAt.IsZero() || !old.Conclusion) && !acceptAskStale(old, t) &&
-		!(again && !old.AskedAt.IsZero() && !old.AcceptedAt.IsZero()) {
+	if old := b.asks[t.ID]; old != nil && !acceptAskStale(old, t) && (old.Answer.HandbackPending() ||
+		(old.AskedAt.IsZero() || !old.Conclusion) && !(again && !old.AskedAt.IsZero() && !old.AcceptedAt.IsZero())) {
 		b.mu.Unlock()
 		return
 	} else if old != nil && decisionOpen(old, t) {
@@ -80,9 +77,7 @@ func (s *Service) askAcceptanceRound(ctx context.Context, t Todo, machine, sessi
 	s.postAsk(ctx, t, a)
 }
 
-// ownerVerifies: deployed task t is the owner's to try (a big feature: a high-priority todo). Any other deployed task
-// is checked and accepted by the supervising assistant (assistantAccepts), so the owner is not asked for each one
-// (#3205): its "Please verify" card is not posted, and nothing waits for the owner.
+// ownerVerifies: deployed task t is the owner's to try (a big feature: a high-priority todo). Any other deployed task is checked and accepted by the supervising assistant (assistantAccepts), so the owner is not asked for each one (#3205): its "Please verify" card is not posted, and nothing waits for the owner.
 func (s *Service) ownerVerifies(t Todo) bool {
 	return t.Priority == "high" || s.ownerVerifiesAll || userCheckAsked(t)
 }
@@ -97,17 +92,17 @@ func userCheckAsked(t Todo) bool {
 	return r.Verdict == reviewAccepted && r.UserCheck
 }
 
-// assistantAccepts keeps ask a, which task t claimed in the book, card-less and accepted by the supervising assistant
-// (ByAssistant): its stage moves to verified as when the owner passes it.
+// assistantAccepts keeps ask a, which task t claimed in the book, card-less and accepted by the supervising assistant (ByAssistant): its stage moves to verified as when the owner passes it.
 func (s *Service) assistantAccepts(ctx context.Context, t Todo, a acceptAsk) {
 	a.NoCard, a.ByAssistant = true, true
+	t = s.withReviewsNow(t)
 	b := &s.accept
 	b.mu.Lock()
-	if c := b.asks[t.ID]; c != nil && c.AskedAt.IsZero() {
-		a.Earlier = c.Earlier
-	} else if c != nil && decisionOpen(c, t) {
-		b.mu.Unlock() // a decision was asked while this one was being written: it stands (#3804)
+	if c := b.asks[t.ID]; questionStands(c, t) {
+		b.mu.Unlock()
 		return
+	} else if c != nil && c.AskedAt.IsZero() {
+		a.Earlier = c.Earlier
 	}
 	// Accepted as it is kept, in one write: a decision asked a moment later must not be what a second look at the book
 	// accepts (acceptTry takes a decision's recommendation).
@@ -127,22 +122,24 @@ func (s *Service) assistantAccepts(ctx context.Context, t Todo, a acceptAsk) {
 	s.logf("task %s: deployed, accepted by the supervising assistant (not a big feature: the owner is not asked)", t.ID)
 }
 
-// postAsk posts the card of ask a, which task t claimed in the book, when the bot can, and keeps a in the claim's place;
-// true when its card went out. No card is due when the bot is off or not paired, or its task reports are off. A status
-// that cannot be read (the manager away) is not that: the card is for later, and the ask waits for it without one (not
-// NoCard), for retryAcceptance.
+// postAsk posts the card of ask a, which task t claimed in the book, when the bot can, and keeps a in the claim's place; true when its card went out. No card is due when the bot is off or not paired, or its task reports are off. A status that cannot be read (the manager away) is not that: the card is for later, and the ask waits for it without one (not NoCard), for retryAcceptance.
 func (s *Service) postAsk(ctx context.Context, t Todo, a acceptAsk) bool {
 	b := &s.accept
 	if !a.ForBriefing && (a.Conclusion || t.Supervision.state(t) == reviewUserCheck) {
 		// Keep the complete ask and its key before a provider call so a restart can retry the same card (#10393).
+		now := s.withReviewsNow(t)
 		b.mu.Lock()
-		if c := b.asks[t.ID]; c != nil && c.AskedAt.IsZero() {
+		c := b.asks[t.ID]
+		if !a.Conclusion && questionStands(c, now) {
+			b.mu.Unlock()
+			return false
+		} else if claimOf(c, &a) {
 			a.Earlier = c.Earlier
 			prepared := copyAcceptAsk(&a)
 			c.prepared = &prepared
 		}
 		err := s.saveAcceptErrLocked(ctx)
-		if err != nil {
+		if err != nil && (c == nil || claimOf(c, &a)) {
 			b.asks[t.ID] = &a // release the claim for a later sweep; it must save before sending too
 		}
 		b.mu.Unlock()
@@ -153,6 +150,7 @@ func (s *Service) postAsk(ctx context.Context, t Todo, a acceptAsk) bool {
 	}
 	var st FeishuStatus
 	var stErr error
+	prepareFailed := false
 	if !a.ForBriefing && !a.NoCard {
 		st, stErr = s.chat().Status(ctx)
 	}
@@ -165,8 +163,11 @@ func (s *Service) postAsk(ctx context.Context, t Todo, a acceptAsk) bool {
 	case stErr != nil:
 		s.logf("task %s: acceptance: %v (its card is tried again later)", t.ID, stErr)
 	case st.Ready && st.Features.Reports:
-		s.prepareDecisionTodoImages(t, &a)
-		s.prepareVisualEvidence(ctx, t, &a)
+		if _, err := s.prepareAskCard(ctx, t, &a); err != nil {
+			prepareFailed = true
+			s.logf("task %s: acceptance story preparation: %v", t.ID, err)
+			break // keep the complete ask pending without a card so the next tick retries it
+		}
 		mid, err := s.chat().Post(ctx, larkhost.Target{}, "", s.acceptCard(ctx, t, a, false), askSummary(s.botLang(ctx), &a), acceptCardKey(t.ID, a.AskedAt))
 		if err != nil {
 			s.logf("task %s: acceptance: %v (its card is tried again later)", t.ID, err)
@@ -176,7 +177,7 @@ func (s *Service) postAsk(ctx context.Context, t Todo, a acceptAsk) bool {
 	default:
 		a.NoCard = true
 	}
-	if a.MessageID == "" && a.VisualEvidence != nil {
+	if a.MessageID == "" && a.VisualEvidence != nil && !prepareFailed {
 		// Non-card branches skip preparation; classify paths so the view marks rejects unavailable (#28548).
 		s.classifyUnresolvedVisualEvidence(ctx, t, a.VisualEvidence, a.AskedAt)
 	}
@@ -185,17 +186,30 @@ func (s *Service) postAsk(ctx context.Context, t Todo, a acceptAsk) bool {
 	// must not leave it in memory only, gone with the next restart (#3804).
 	sctx, cancel := s.tasks.turns.judging.Detach(ctx, 30*time.Second)
 	defer cancel()
+	t = s.withReviewsNow(t)
 	b.mu.Lock()
-	if c := b.asks[t.ID]; c != nil && c.AskedAt.IsZero() {
-		a.Earlier = c.Earlier // the claim's: it also has a card of the round before that a retry posted meanwhile
-	} else if c != nil && !a.Conclusion && decisionOpen(c, t) {
-		// A decision was asked while this "Please verify" was being written: it stands, and this card is dead (#3804).
-		if a.MessageID != "" {
+	if c := b.asks[t.ID]; !a.Conclusion && questionStands(c, t) {
+		if a.MessageID != "" { // its card is dead
 			c.Earlier = lastOf(append(slices.Clone(c.Earlier), a.MessageID), acceptEarlierMost)
 			s.saveAcceptLocked(sctx)
 		}
 		b.mu.Unlock()
 		return false
+	} else if c != nil && c.AskedAt.IsZero() {
+		a.Earlier = c.Earlier // the claim's: it also has a card of the round before that a retry posted meanwhile
+	}
+	if decideAsk(&a) && s.currentStore() != nil {
+		c := b.asks[t.ID]
+		own := c == nil || claimOf(c, &a) // never left behind, though t is closed or reopened: it holds back every "Please verify"
+		current := sameDecisionState(c, &a) && decisionOpen(c, t)
+		if !own && !current {
+			if a.MessageID != "" { // the card landed, but a newer state owns the task now
+				c.Earlier = lastOf(append(slices.Clone(c.Earlier), a.MessageID), acceptEarlierMost)
+				s.saveAcceptLocked(sctx)
+			}
+			b.mu.Unlock()
+			return false
+		}
 	}
 	b.asks[t.ID] = &a
 	if err := s.saveAcceptErrLocked(sctx); err != nil {
@@ -209,8 +223,7 @@ func (s *Service) postAsk(ctx context.Context, t Todo, a acceptAsk) bool {
 	return posted
 }
 
-// acceptLines are the card's three lines: the small model reads the task and the reply; without it (or when it
-// answers nothing usable) the task's title, its page and a plain check.
+// acceptLines are the card's three lines: the small model reads the task and the reply; without it (or when it answers nothing usable) the task's title, its page and a plain check.
 func (s *Service) acceptLines(ctx context.Context, t Todo, machine, session, reply string) acceptAsk {
 	l := s.botLang(ctx)
 	web := s.webBase(ctx)
@@ -248,8 +261,7 @@ func (s *Service) acceptLines(ctx context.Context, t Todo, machine, session, rep
 	return a
 }
 
-// acceptCard is the "Please verify" card (again: the morning's reminder), or how it ended (accepted): the verdict line on
-// top, then the three lines. A conclusion has its own card (conclusionCard).
+// acceptCard is the "Please verify" card (again: the morning's reminder), or how it ended (accepted): the verdict line on top, then the three lines. A conclusion has its own card (conclusionCard).
 func (s *Service) acceptCard(ctx context.Context, t Todo, a acceptAsk, again bool) *botcard.Card {
 	if a.Conclusion {
 		return s.conclusionCard(ctx, t, a)
@@ -279,7 +291,7 @@ func (s *Service) acceptCard(ctx context.Context, t Todo, a acceptAsk, again boo
 	if notice := acceptedDeliveryNotice(l, t); notice != "" {
 		c.Markdown(botcard.EscapeMarkdown(strings.TrimSpace(notice)))
 	}
-	for _, item := range normalizedCardLinks(a.Link, a.Links) {
+	for _, item := range cardreport.NormalizeWithLegacy(a.Link, a.Links) {
 		if item.URL != a.Link {
 			c.Markdown("[" + botcard.EscapeMarkdown(item.Label) + "](" + item.URL + ")")
 		}
@@ -288,7 +300,7 @@ func (s *Service) acceptCard(ctx context.Context, t Todo, a acceptAsk, again boo
 		return c.Note(acceptedNote(l, &a))
 	}
 	bs := []botcard.Button{botcard.Btn(i18n.T(l, "assistant-reports.accept_pass"), botcard.Primary, map[string]any{"a": "accept", "id": t.ID})}
-	for _, item := range normalizedCardLinks(a.Link, a.Links) {
+	for _, item := range cardreport.NormalizeWithLegacy(a.Link, a.Links) {
 		label := item.Label
 		if len(a.Links) == 0 {
 			label = i18n.T(l, "assistant-reports.accept_open")

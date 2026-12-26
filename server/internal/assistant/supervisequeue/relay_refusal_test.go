@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -84,7 +85,7 @@ func TestRelayFailureClassification(t *testing.T) {
 	}
 	for _, code := range []string{proto.CodeClaudeMissing, proto.CodeLauncherMissing, proto.CodeNodeOutdated, "no_device",
 		"adapter_credentials_missing", "adapter_disabled", "adapter_config_conflict", "launcher_out_of_scope", "launcher_own_service",
-		"launcher_other_kind", "assistant_launcher_profile_switch", "assistant_model_unresolved"} {
+		"launcher_other_kind", "assistant_launcher_profile_switch", "assistant_model_unresolved", "codex_default_model_unavailable"} {
 		cases = append(cases, row{code, coded(code), FailureSetup})
 	}
 	for _, code := range RelaySetupCodes {
@@ -429,5 +430,16 @@ func TestRelayOriginRefusalOverRPC(t *testing.T) {
 		if classifyRelayTestError(err) != FailureInDoubt {
 			t.Fatal("origin refusal overrode uncertain delivery evidence")
 		}
+	}
+}
+
+// A setup that works again says nothing about a refusal: the owner is not told of it a second time.
+func TestClearSetupNoticeKeepsTheRefusal(t *testing.T) {
+	notified, _ := safetyrefusal.MarkTold(map[string][]string{"conv": {"launcher_missing"}}, "conv")
+	for key := range notified {
+		notified, _ = ClearSetupNotice(notified, key)
+	}
+	if _, newly := safetyrefusal.MarkTold(notified, "conv"); newly || len(notified) != 1 {
+		t.Fatalf("left %v", notified)
 	}
 }

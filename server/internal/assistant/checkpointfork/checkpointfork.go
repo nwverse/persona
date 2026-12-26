@@ -27,6 +27,7 @@ import (
 type Host interface {
 	platform.Base
 	platform.Routes
+	platform.ModelSource
 
 	LabsOn(ctx context.Context) (rewind, roles bool)
 	ResolveRoleLaunch(ctx context.Context, machine, role string) (RoleLaunch, error)
@@ -51,13 +52,27 @@ type Store interface {
 	ReleaseCheckpointForkClaim(ctx context.Context, id, token string, expectedRevision int64) error
 }
 
+// StopLossChecker gates candidate session starts against the stop-loss budget.
+type StopLossChecker interface {
+	CheckStopLossStart(ctx context.Context, todoID, machine, launcher, model string) error
+}
+
+// Option configures explicit collaborator ports on a Component.
+type Option func(*Component)
+
+// WithStopLoss wires the stop-loss start gate checked before launching a fork candidate session.
+func WithStopLoss(checker StopLossChecker) Option {
+	return func(c *Component) { c.stopLoss = checker }
+}
+
 // Component is the checkpoint fork component. New makes one for tests; Shared returns the one bound to host for a
 // manager process, so REST and tool calls share storeless state too.
 type Component struct {
-	host   Host
-	mu     sync.Mutex
-	book   map[string]assistantwire.CheckpointFork
-	claims map[string]forkResolutionClaim
+	host     Host
+	mu       sync.Mutex
+	stopLoss StopLossChecker
+	book     map[string]assistantwire.CheckpointFork
+	claims   map[string]forkResolutionClaim
 }
 
 // forkResolutionClaim is one in-memory fallback resolution claim; durable stores keep the claim columns in
@@ -69,22 +84,49 @@ type forkResolutionClaim struct {
 
 var sharedComponents sync.Map
 
-// New makes a component over host with its own in-memory fallback book.
-func New(host Host) *Component {
-	return &Component{
+// New makes a component over host with its own in-memory fallback book and any explicit collaborator options.
+func New(host Host, opts ...Option) *Component {
+	c := &Component{
 		host:   host,
 		book:   map[string]assistantwire.CheckpointFork{},
 		claims: map[string]forkResolutionClaim{},
 	}
+	c.apply(opts)
+	return c
 }
 
 // Shared returns the component bound to host. host must be comparable (the assistant's *Service is a pointer).
-func Shared(host Host) *Component {
+func Shared(host Host, opts ...Option) *Component {
 	if existing, ok := sharedComponents.Load(host); ok {
-		return existing.(*Component)
+		c := existing.(*Component)
+		c.apply(opts)
+		return c
 	}
-	created, _ := sharedComponents.LoadOrStore(host, New(host))
-	return created.(*Component)
+	created, loaded := sharedComponents.LoadOrStore(host, New(host, opts...))
+	c := created.(*Component)
+	if loaded {
+		c.apply(opts)
+	}
+	return c
+}
+
+func (c *Component) apply(opts []Option) {
+	if len(opts) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+}
+
+func (c *Component) stopLossChecker() StopLossChecker {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.stopLoss
 }
 
 // ToolName is the conditional workspace_fork MCP tool name.

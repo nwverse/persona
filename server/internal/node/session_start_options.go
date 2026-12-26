@@ -1,10 +1,12 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,7 +28,7 @@ type workStartOptions struct {
 
 func (n *Node) workSessionOptions(ctx context.Context, name, configuredAgent, host string, configured, readCatalog bool) (workStartOptions, error) {
 	opts := workStartOptions{ModelMode: "default"}
-	if !validNodeLauncherName(name) {
+	if !validNodeLauncherName(name) && n.runtimeOf(name) == nil {
 		return opts, workStartRefused("work_launcher_unavailable", "Choose an available launcher on this computer.")
 	}
 	ctx = withStartHost(ctx, host)
@@ -106,7 +108,11 @@ func (n *Node) workSessionOptions(ctx context.Context, name, configuredAgent, ho
 	if isManaged {
 		command = opts.AgentType
 	}
-	if err := loginShell(ctx, localCallableCommand(command)).Run(); err != nil {
+	check := hostproc.LocalCallableCommand(command)
+	if isManaged && managed.Local {
+		check = hostproc.LocalProgramCommand(proto.ExpandHome(cmp.Or(managed.Program, "claude"), n.home))
+	}
+	if err := loginShell(ctx, check).Run(); err != nil {
 		return opts, workStartRefused("work_launcher_unavailable", "The launcher command is missing on this computer.")
 	}
 	// A Codex in a terminal starts with no first message too: it waits in its box for one (codex_waiting.go).

@@ -12,13 +12,14 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-// Memory-extension source (#13586): extmgr reads memory_sources, memoryExtensionBatchOf maps pages, and the cache serves standing, dispatch, Inbox and recall assemblies.
+// Memory-extension source (#13586): extmgr reads memory_sources, memoryapp validates and merges the pages, and the cache serves standing, dispatch, Inbox and recall assemblies.
 
 // memorySourceReader is the extensions' manager as the memory source reads it.
 type memorySourceReader interface {
@@ -34,6 +35,19 @@ const (
 	// memoryRecallMax is the most bytes of the memory extension's entries one recall returns, the most important first; memoryInboxMax the most the Inbox's helper is given, as much as an extension's Inbox context was.
 	memoryRecallMax = 3072
 	memoryInboxMax  = 1 << 10
+)
+
+// Bounds of reading one complete memory_sources contribution into the shared cache. Entry validation,
+// applicability and ordering live in memoryapp; these are this manager's read limits for extmgr.
+const (
+	memoryExtensionPageLimit = 200
+	memoryExtensionMaxPages  = 250
+	// Time and byte limits fail the read rather than caching a prefix that hides later targeted-recall entries.
+	memoryExtensionReadTimeout = 2 * time.Minute
+	memoryExtensionTotalMost   = 128 << 20
+	memoryExtensionCallTimeout = 10 * time.Second
+	// Answer bytes; limit only caps entries, and the extension ends a page early to stay within it.
+	memoryExtensionAnswerMost = 1 << 20
 )
 
 // memoryExtensionCache is the memoryExtensionSource of the extensions' manager, delegating stale-while-revalidate caching and bounded retry backoff (10s -> 20s -> 30s, 15m stale cap) to memrecall.BatchCache.
@@ -90,7 +104,7 @@ func (c *memoryExtensionCache) CachedMemoryExtensionEntries(ctx context.Context)
 	return c.cache().Cached(ctx)
 }
 
-// memoryReadBounds are the bounds of memory_extension_wire.go, for the extensions' manager.
+// memoryReadBounds gives the extensions' manager this manager's limits for one memory_sources read.
 func memoryReadBounds() extmgr.MemoryReadBounds {
 	return extmgr.MemoryReadBounds{PageLimit: memoryExtensionPageLimit, MaxPages: memoryExtensionMaxPages,
 		ReadTimeout: memoryExtensionReadTimeout, TotalMost: memoryExtensionTotalMost,
@@ -187,12 +201,50 @@ func (s *Service) sceneBatch(ctx context.Context, scene memoryapp.Scene, auto bo
 	b.Entries = memoryapp.Combine(b.Entries, pool.Entries)
 	b.StandingBytes = max(b.StandingBytes, pool.StandingBytes)
 	b.Drops = memoryapp.MergeDrops(b.Drops, pool.Drops)
-	for _, name := range pool.Names {
-		if !slices.Contains(b.Names, name) {
-			b.Names = append(b.Names, name)
+	b.Names = memoryapp.MergeIDs(b.Names, pool.Names)
+	return b
+}
+
+func (s *Service) memoryRecallCaller() memrecall.RecallCaller {
+	if c, ok := s.memoryExtension.(memrecall.RecallCaller); ok {
+		return c
+	}
+	if cache, ok := s.memoryExtension.(*memoryExtensionCache); ok {
+		if c, ok := cache.r.(memrecall.RecallCaller); ok {
+			return c
 		}
 	}
-	return b
+	return nil
+}
+
+func (s *Service) recallOwnership(ctx context.Context, machine, session string, f assembleFor) memrecall.SpaceOwnership {
+	return memrecall.NewSpaceOwnership(f.Space, f.Scene.Domain()).
+		WithOwnerPersonal(s.ownersPersonal(ctx, machine, session)).
+		WithSpaceKnown(f.SpaceKnown).
+		WithRole(f.MemoryRole).
+		WithVisitor(s.visitor(ctx, machine, session) != "").
+		WithBackground(s.isBackgroundSession(ctx, session) || s.isInboxSession(ctx, session)).
+		WithScheduled(s.runsScheduledTask(ctx, session) || s.schedule().CleanRoundSession(session)).
+		WithOutward(isOutwardReader(ctx) || s.outwardReader(ctx, machine, session))
+}
+
+func (s *Service) unifiedRecallForTurn(ctx context.Context, machine, session, query string, f assembleFor, dedup *memrecall.TurnDedup) memrecall.UnifiedRecallOutcome {
+	own, turnQuery := memoryapp.ApplyTurnProvenance(s.recallOwnership(ctx, machine, session, f), query)
+	in := memrecall.NewUnifiedRecallInput(memrecall.MemoryRecallEnabled(os.Getenv), wire.MemoryBriefSessionID(session), turnQuery, own).
+		WithProjects(f.Scene.Projects())
+	return memrecall.ExecuteUnifiedRecall(ctx, s.memoryRecallCaller(), &s.live.turnRecall, dedup, in, func(err error) bool {
+		return errors.Is(err, extmgr.ErrMemoryMethodUndeclared) || errors.Is(err, extmgr.ErrMemoryMethodUnknown)
+	}, normalizeMemoryLine)
+}
+
+func (s *Service) handleToolErrorRecall(ctx context.Context, machine string, q assistantwire.ToolErrorRecallQuery) assistantwire.ToolErrorRecallReply {
+	if !memrecall.MemoryRecallEnabled(os.Getenv) || q.SessionID == "" || !s.canReadPersonalMemory(ctx, machine, string(q.SessionID)) {
+		return assistantwire.ToolErrorRecallReply{}
+	}
+	f := s.assembleForConversation(ctx, string(q.SessionID), memoryapp.RoleRecall)
+	in := memrecall.NewToolErrorInput(true, wire.MemoryBriefSessionID(q.SessionID), q.ToolScope, q.ErrorSig, s.recallOwnership(ctx, machine, string(q.SessionID), f)).
+		WithProjects(f.Scene.Projects())
+	return memrecall.ExecuteToolErrorRecall(ctx, s.memoryRecallCaller(), &s.live.turnRecall, in)
 }
 
 // ownersPersonal says whether session on machine is the owner's own non-guest conversation.
@@ -245,7 +297,7 @@ func (s *Service) withStandingMemoryWith(ctx context.Context, machine, session, 
 	snapshot = appendSnapshotSection(snapshot, s.standingMemorySectionWith(ctx, machine, session, dedup))
 	// Space contexts return before the direction snapshot adds its rulebooks.
 	if seat, _ := s.activeSupervisor(ctx, session); seat.IsSpace() {
-		snapshot = appendSnapshotSection(snapshot, s.leaderRulebooksSectionWith(ctx, machine, session, dedup))
+		snapshot = appendSnapshotSection(snapshot, s.rulebooks().LeaderSection(ctx, machine, session, dedup, s.ownersPersonal, normalizeMemoryLine))
 	}
 	return snapshot
 }

@@ -225,7 +225,13 @@ func (e *Engine) judgeDuplicate(ctx context.Context, c dedupeCandidate) (same, k
 		return prompts.KBDedupeProject{Language: owner.Language, Key: key, Name: p.Name, Aliases: p.Aliases, OneLine: p.OneLine, Goal: p.Goal,
 			Summary: clip(e.Store.Summary(KindProject, p.Slug), 1500), Chats: chats, People: len(p.People)}
 	}
-	in := prompts.RenderKBDedupeInput(prompts.KBDedupeInput{Language: owner.Language, A: side("A", c.a), B: side("B", c.b), Shared: c.shared})
+	// A side lists the aliases the other side mentions, whole, before its latest ones: they are what says the two are one.
+	text := func(p prompts.KBDedupeProject) string {
+		return foldText(strings.Join(slices.Concat([]string{p.Name, p.OneLine, p.Goal, p.Summary}, p.Aliases, p.Chats), "\n"))
+	}
+	a, b := side("A", c.a), side("B", c.b)
+	a.Aliases, b.Aliases = promptAliases(c.a, text(b)), promptAliases(c.b, text(a))
+	in := prompts.RenderKBDedupeInput(prompts.KBDedupeInput{Language: owner.Language, A: a, B: b, Shared: c.shared})
 	var d struct {
 		Same   bool   `json:"same"`
 		Sure   bool   `json:"sure"`
@@ -618,21 +624,36 @@ func rank(p string) int {
 	return 4
 }
 
-// mergeLogs rewrites keep's timeline with drop's lines in it, by time (the lines start with "- 2006-01-02 15:04").
+// mergeLogs rewrites keep's active log.md with drop's lines not already present in keep's archive shards or active
+// log.md, by time (the lines start with "- 2006-01-02 15:04"). Archive shards under keep/logs/*.md stay untouched so
+// historical entries are never duplicated into log.md.
 func (e *Engine) mergeLogs(keepSlug, dropSlug string) error {
-	lines := e.Store.projectLog(keepSlug, math.MaxInt) // both in the archive's zone
-	other := e.Store.projectLog(dropSlug, math.MaxInt)
+	other := e.Store.projectLog(dropSlug, math.MaxInt) // both in the archive's zone
 	if len(other) == 0 {
 		return nil
 	}
-	seen := map[string]bool{}
+	shards, err := e.Store.projectShardLog(keepSlug)
+	if err != nil {
+		return err
+	}
+	lines := e.Store.projectActiveLog(keepSlug)
+	seen := make(map[string]bool, len(shards)+len(lines))
+	for _, l := range shards {
+		seen[l] = true
+	}
 	for _, l := range lines {
 		seen[l] = true
 	}
+	added := false
 	for _, l := range other {
 		if !seen[l] {
+			seen[l] = true
 			lines = append(lines, l)
+			added = true
 		}
+	}
+	if !added {
+		return nil
 	}
 	sort.SliceStable(lines, func(i, j int) bool { return logTime(lines[i]) < logTime(lines[j]) })
 	return e.Store.WriteLog(keepSlug, lines)

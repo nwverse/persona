@@ -44,13 +44,17 @@ var startWrappers = map[string]string{
 	// startResolved with only the custody's origin (start_host.go, #23574), which the models component reaches as
 	// Host.StartResolvedFrom: its caller, the launcher repair, is the entry.
 	"startResolvedFrom": "the resolved launch executor named by its origin (start_host.go), called by the models' launcher repair",
+	// The A2A ports constructor carries the Host's StartResolved forward to startResolved; it only builds function
+	// values. The engine's A2ALaunch is the start entry and already says whose session starts it.
+	"newA2AHopPorts": "the A2A engine's StartResolved port forward (a2ahop_delegators.go), called by A2ALaunch",
 	// A scheduled task's run opens its conversation through the root (schedule_wire.go, #23799), which the schedule
 	// component reaches as Host.StartTaskConversation: its caller, runTaskOnce, is the entry.
 	"startTaskConversation": "a scheduled task's conversation start (schedule_wire.go), called by the schedule's runTaskOnce",
 	// runTaskOnce opens its conversation through these two since #29249 (scheduled briefing pushes): its own start, and
 	// a briefing's start in the node's native session that it then resumes with the prompt.
-	"startScheduledConversation":   "a scheduled task's run start (schedule/schedule_execution_dispatch.go), called by runTaskOnce",
-	"startBriefingInNativeSession": "a scheduled briefing's start in a native session (schedule/schedule_execution_dispatch.go), called by startScheduledConversation",
+	"startScheduledConversation":     "a scheduled task's run start (schedule/schedule_execution_dispatch.go), called by runTaskOnce",
+	"startBriefingInNativeSession":   "a scheduled briefing's start in a native session (schedule/schedule_execution_dispatch.go), called by startScheduledConversation",
+	"launchWorkTurn1PlanReplacement": "a planned task's Turn-1 zero-progress 503/529 failover replacement start (agents_work_turns.go), called only by tryWorkTurn1Failover",
 }
 
 // supervisedStarts are the entry points that give their work a ledger, and the function that does it: it must call
@@ -74,6 +78,8 @@ var supervisedStarts = map[string]string{
 	// Stage handoffs and read-only verification seats share the task ledger created by
 	// runPlanTaskStart or prepareAgentTask. Neither replaces or closes its supervision.
 	"startRoleWorker": "startPlanWithReleaseOptions",
+	// Turn-1 zero-progress 503/529 auto-failover replaces the failed worker on the same existing to-do and keeps its ledger.
+	"tryWorkTurn1Failover": "tryWorkTurn1Failover",
 }
 
 // hubStartWrappers are the hub's own starts on a node (a node start method named as a string) that pass a start on:
@@ -114,12 +120,11 @@ var startOptOuts = map[string]string{
 	"StartGuest":                "an allowlisted private-chat visitor's conversation (isolated guest, bounded read-only research session, or opt-in full Persona session): the larkxdm component book tracks each request, budgets and revocation, and the reply tool handles review and owner confirmation (assistant/larkxdm)",
 	"startBackground":           "the background supervisor's own conversation: it is the supervisor of the tasks no leader supervises (supervise_background.go)",
 	"startReviewConversation":   "the weekly review meeting's call conversation: the owner talks to it on the call they booked, and the call and the review's meeting record follow it (extensions.go)",
-	"deliverExternalWatchWake":  "an external watch rule's own wake conversation: hits are claimed by the watch store (OriginTask / watch ID) and its turns report through notify_user (inbox_external_watch.go)",
+	"deliverExternalWatchWake":  "an external watch rule's own wake conversation: hits are claimed by the watch store (OriginTask / watch ID) and its turns report through notify_user; the rule's stored creator mark carries non-owner provenance for tool-created rules (and a private-DM visitor root when stored directly) (inbox_external_watch.go)",
 	// Found once the start paths were scanned for in every package rather than four named ones.
 	"Fork":                                "a checkpoint fork's candidate: the owner forks a turn from the app or with workspace_fork in a Main or Direction conversation, and adopts or discards it (checkpointfork)",
 	"StartReplacement":                    "the owner's direction handoff in the app opens the direction's replacement conversation, which leads the direction from then on (convpins/handoff.go)",
 	"assistant/ownerwords/progress.begin": "the owner's progress run's own conversation: the run serves its tools and ends it, and its card shows what it found (ownerwords/progress)",
-	"followupSend":                        "a follow-up question the owner asks on a meeting recording: the user's own conversation (modules/recording)",
 	// The hub's own routes, which call the node themselves (internal/hub).
 	"startSession":       "the apps' POST /api/v1/sessions: the user started the Agent by hand (an extension's or a scoped token's start has its origin recorded by the manager)",
 	"busReplayHeldStart": "a start the owner made in the app while its computer was away, played again once it is back: the user's own Agent",
@@ -127,7 +132,7 @@ var startOptOuts = map[string]string{
 	"forkSession":        "the owner's branch or side chat of a session in the app, or its promotion: their own, carrying one the manager says may be carried (forks)",
 	"clearSession":       "the owner's Clear of their own Agent in the app: a fresh session in its place, carrying none of its conversation, once the manager says it may (forks)",
 	"sessionModes":       "the owner's launcher switch of their own Agent in the app: its conversation goes on, in the other engine's session once a message carries it out",
-	"sendMessageOnce":    "the owner's message carrying out the launcher switch they picked for their own Agent: its conversation goes on, in the other engine's session",
+	"sendMessageOnce":    "the owner's message carrying out the launcher switch they picked for their own Agent: its conversation goes on, in the other engine's session; or the owner's first message to the Codex they opened without one: its thread is that Agent",
 }
 
 // supervisionCalls make or keep a ledger.

@@ -6,9 +6,6 @@ import SwiftUI
     var height: CGFloat = 0
     /// The footer's own height (the cards, the composer and what is between them): the conversation has the rest.
     var footer: CGFloat = 0
-    /// The composer's own height at the footer's foot, 0 while it is not shown: over a floating composer the fog lies
-    /// only behind what the footer holds above it (`ChatView.footerFog`, #28095).
-    var composer: CGFloat = 0
     /// How short the conversation's list may get besides what the header covers (its margin and the hairline).
     var listFloor: CGFloat = 0
     /// The header over the list: its height now (the Agents header folds to a slim bar), read only while the keyboard is
@@ -65,6 +62,9 @@ extension EnvironmentValues {
     /// The card takes only the answers that send its Agent nothing (`Interaction.isLocalChoice`, the dismiss): a manager
     /// work card whose Agent has stopped (#6839). Every other choice and the typed answer are disabled.
     @Entry var cardLocalOnly = false
+    /// The card cannot be answered from here (`!card.enabled`, #41220): answer controls are disabled while reading
+    /// controls (full plan, full command, diffs, Details, question paging, text selection) remain usable.
+    @Entry var cardLocked = false
 }
 
 /// The agent's pending cards (questions, permissions) above the composer. Where they fit they are laid out as they
@@ -88,6 +88,10 @@ struct PendingCards: View {
 
     var cards: [Card]
     var room: FooterRoom
+
+    /// How many of `cards` 「N 个待处理」 counts: a card its task's supervisor holds is listed but not counted, it is not
+    /// the user's yet (#38758).
+    static func owed(_ cards: [Card]) -> Int { cards.filter(\.interaction.answerableHere).count }
     @State private var contentHeight: CGFloat = 0
     /// The height the cards' area has now (what `height(over:cap:)` gave it last).
     @State private var shown: CGFloat = 0
@@ -117,15 +121,17 @@ struct PendingCards: View {
         // growing as it takes the focus), and the count that came with it was more of what the footer holds besides the
         // cards: the cap fell, the card shrank, the count went and the cap rose again, every frame (#6277).
         let over = cap > 0 && (keyboard || (!growsAlone && contentHeight > cap + 1))
+        let owed = Self.owed(cards)
         VStack(alignment: .leading, spacing: Theme.Space.s) {
             // Not over a lone card with the keyboard up: it says nothing there, and the room is the card's.
-            if over, !(keyboard && cards.count == 1) {
-                Text("\(cards.count) pending")
+            if over, owed > 0, !(keyboard && cards.count == 1) {
+                Text("\(owed) pending")
                     .font(Theme.Font.sectionHeader).foregroundStyle(.secondary).lineLimit(1)
                     .padding(.horizontal, Theme.Space.xs)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
                         if h > 0, abs(h - countHeight) >= 1 { countHeight = h } // the last one stays: the cap in a call counts it
                     }
+                    .background(Theme.pageBackground)
                     .accessibilityIdentifier("pending-cards-count")
             }
             // One scroll view whether or not they fit: a card keeps what is typed into it in its own state.
@@ -133,7 +139,7 @@ struct PendingCards: View {
                 VStack(spacing: Theme.Space.m) {
                     ForEach(over ? Self.urgentFirst(cards) : cards) { card in
                         VStack(alignment: .leading, spacing: Theme.Space.s) {
-                            InteractionPanel(interaction: card.interaction, from: card.from).disabled(!card.enabled)
+                            InteractionPanel(interaction: card.interaction, from: card.from, locked: !card.enabled)
                                 .environment(\.cardLocalOnly, card.localOnly)
                                 .chatMark("chat.card." + card.interaction.id)
                             if let blocked = card.blocked {
@@ -316,9 +322,15 @@ struct CardBlockedLine: View {
 
     var body: some View {
         // The interface stops at xxxLarge (RootView): there the words wrap beside the button.
-        HStack(spacing: Theme.Space.s) {
+        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
+            if block.isAnswerInApp {
+                ThemedIcon(Theme.Icon.machine)
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(.secondary)
+            }
             Text(block.message)
-                .font(Theme.Font.caption).foregroundStyle(Theme.cautionText)
+                .font(Theme.Font.caption)
+                .foregroundStyle(block.isAnswerInApp ? AnyShapeStyle(.secondary) : AnyShapeStyle(Theme.cautionText))
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if block == .attach {
@@ -337,6 +349,7 @@ struct CardBlockedLine: View {
                 .accessibilityIdentifier("chat.card.attach")
             }
         }
+        .background(Theme.pageBackground)
         .padding(.horizontal, Theme.Space.l)
         .background { GeometryReader { Color.clear.preference(key: Height.self, value: $0.size.height) } }
         .accessibilityElement(children: .contain)

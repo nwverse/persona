@@ -2,12 +2,13 @@ package assistant
 
 import (
 	"encoding/json"
-	"slices"
 	"strconv"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistant/inboxoffer/inboxofferadapt"
+	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -53,6 +54,9 @@ const (
 	TierNoise  = "noise"  // "Noise"
 )
 
+// InboxTranslation is one translated field of an inbox item, in the wire's shape.
+type InboxTranslation = assistantwire.InboxTranslation
+
 type InboxItem struct {
 	ID           string                          `json:"id"`
 	Source       string                          `json:"source"` // lark | mail
@@ -82,7 +86,7 @@ type InboxItem struct {
 	Conversation *wire.MessagingConversationRef `json:"conversation,omitempty"`
 	Mail         *InboxMail                     `json:"mail,omitempty"`
 	Doc          *InboxDoc                      `json:"doc,omitempty"` // a Feishu document's @me / comment (inbox_blocks.go)
-	// Translations by target language: new foreign mail, translated before it is opened (inboxtranslate_wire.go).
+	// Translations by target language: new foreign mail, translated before it is opened (inbox_collect.go).
 	Translations map[string]*InboxTranslation `json:"translations,omitempty"`
 	Moment       *InboxMoment                 `json:"moment,omitempty"` // a Moments (company feed) post's comments / @me (inbox_blocks.go)
 	// Connector: a thread of a connector's (GitHub…), Source being its id (inbox_connectors.go).
@@ -90,10 +94,12 @@ type InboxItem struct {
 	// ExternalPath names the source object and its parents in lookup order.
 	ExternalPath []assistantwire.ExternalRef `json:"external_path,omitempty"`
 	// ExternalRouteOf is the Inbox version which belongs to scoped routing.
-	ExternalAsked    string `json:"external_asked,omitempty"`
-	ExternalRouteOf  string `json:"external_route_of,omitempty"`
-	externalMoves    []assistantwire.ExternalInboxEvent
-	externalChecking bool
+	ExternalAsked     string               `json:"external_asked,omitempty"`
+	ExternalRouteOf   string               `json:"external_route_of,omitempty"`
+	ExternalReview    *InboxExternalReview `json:"external_review,omitempty"`
+	ExternalReviewGen uint64               `json:"external_review_gen,omitempty"`
+	externalMoves     []assistantwire.ExternalInboxEvent
+	externalChecking  bool
 	// lastText is the newest message's full text (InboxThing.LastText, cleaned) for that message's external Inbox event,
 	// lastTextOf the Last it belongs to; noteReceived drops both, so they are never stored or listed.
 	lastText, lastTextOf string
@@ -314,15 +320,10 @@ func (it *InboxItem) shown() InboxItem {
 	return c
 }
 
-// sourceCopy is a copy of it whose source fields (Lark, Mail with its UIDs, Doc, Moment, Connector) are its own, for a
-// reply to read while collection rewrites them. Under b.mu.
+// sourceCopy is a read-only deep copy of it for a reply or sender check to read while collection mutates the live item.
+// Under b.mu.
 func (it *InboxItem) sourceCopy() InboxItem {
-	c := *it
-	c.Lark, c.Doc, c.Moment, c.Connector = ownCopy(it.Lark), ownCopy(it.Doc), ownCopy(it.Moment), ownCopy(it.Connector)
-	if c.Mail = ownCopy(it.Mail); c.Mail != nil {
-		c.Mail.UIDs = slices.Clone(it.Mail.UIDs)
-	}
-	return c
+	return inboxread.Clone(*it)
 }
 
 // ownCopy is a copy of *p of its own; nil for nil.
@@ -334,7 +335,7 @@ func ownCopy[T any](p *T) *T {
 	return &c
 }
 
-// listed is the item as the list shows it (no context).
+// listed is the item as the list shows it (no context), returned as an independent read-only clone via inboxread.Clone.
 func (it *InboxItem) listed() InboxItem {
 	c := *it
 	c.SuggestionAttempts = listedSuggestionAttempts(it.SuggestionAttempts)
@@ -343,22 +344,13 @@ func (it *InboxItem) listed() InboxItem {
 	c.TriageRev, c.SettledOf, c.TaskEventMarks, c.RuleOf, c.RepliedOf = 0, "", nil, "", ""
 	c.GroupSummaryPending = false
 	c.OwnerResponse = nil
-	c.ReplyContentSources, c.ReplyContextTruncated = nil, false
 	c.VisibilityContentRefs = nil
-	c.ReplyInstruction, c.RejectedReplyDraft = nil, ""
-	c.RejectedReplyDrafts = nil
 	c.ArrivedAt, c.timing = time.Time{}, inboxreconcile.Stages{}
 	c.Meta, c.Group, c.MailReceipts = nil, nil, nil
-	if c.Connector != nil && c.Connector.OwnerPromise != nil {
-		connector := *c.Connector
-		connector.OwnerPromise = nil // scoped source receipt for server actions, not a client target
-		c.Connector = &connector
-	}
-	c.ExternalPath = slices.Clone(it.ExternalPath)
+	c.ExternalReview, c.ExternalReviewGen = nil, 0
 	c.ExternalAsked, c.ExternalRouteOf, c.externalMoves, c.externalChecking = "", "", nil, false
 	c.ChainSeq, c.SuggestSeq = 0, 0
-	c.ReplyApproval = nil
-	c.ReplyPolicy = nil
+	c.ReplyApproval, c.ReplyPolicy = nil, nil
 	c.ReplyContentSources, c.ReplyContextTruncated, c.MailBodyTruncated = nil, false, nil
 	c.ReplyInstruction, c.RejectedReplyDraft, c.RejectedReplyDrafts, c.HandedDrafts, c.HandedCards = nil, "", nil, nil, nil
 	c.Status = it.status()
@@ -369,25 +361,12 @@ func (it *InboxItem) listed() InboxItem {
 		c.done(*it.DoneAt, "source_replied")
 	}
 	c.PreMergeTitle, c.PreMergeTitleBy, c.MergeTitle = "", "", ""
-	if it.Follow != nil {
-		f := *it.Follow
-		c.Follow = &f
-	}
 	c.Chain, c.Preview = listedChain(it), it.sourcePreview()
-	c.Related = slices.Clone(it.Related)
-	c.Handoffs = listedHandoffs(it.Handoffs)
-	if it.Handling != nil {
-		h := *it.Handling
-		c.Handling = &h
-	}
+	c.Handoffs = inboxreconcile.ListedHandoffs(it.Handoffs)
 	if g := currentSuggestion(it); g != nil {
 		g := *g
-		if g.AutoStartAt != nil {
-			t := *g.AutoStartAt
-			g.AutoStartAt = &t
-		}
 		g.TargetStale = !g.Handback && it.Mail == nil && g.MailTarget == nil && replySuggestionTargetChanged(it, &g)
-		g.Mentions, g.Changes, g.Links, g.Cwd = slices.Clone(g.Mentions), slices.Clone(g.Changes), slices.Clone(g.Links), ""
+		g.Cwd = ""
 		g.MailTarget = nil // the reply's internal conflict check, not a client's target to choose
 		g.Owner, g.SourceOf, g.ReplyInstruction, g.ToneCard, g.DraftSeq, g.DraftSeqKnown = nil, "", "", proto.ToneCardRef{}, 0, false
 		g.OnDemand, g.ReplyPublicationPending, g.ReplyPublicationFailed, g.ComposeAnnotated = false, false, false, false
@@ -405,7 +384,7 @@ func (it *InboxItem) listed() InboxItem {
 	if it.Source == "lark" && it.Lark != nil {
 		c.AvatarURL = extwire.LarkAvatarURL(it.Avatar, it.Lark.AccountID)
 	}
-	if it.Agent != nil { // the copy is encoded after the lock is released
+	if it.Agent != nil {
 		a := *it.Agent
 		a.TaskMatchOf, a.TaskMatchHigh = "", false
 		if g := currentSuggestion(it); g != nil && suggestionAttempt(it, g.Version) != nil {
@@ -429,15 +408,6 @@ func (it *InboxItem) listed() InboxItem {
 		tf.Last = ""
 		c.TodoForward = &tf
 	}
-	if it.Mail != nil {
-		m := *it.Mail
-		m.UIDs = slices.Clone(m.UIDs)
-		c.Mail = &m
-	}
-	if it.Doc != nil {
-		d := *it.Doc
-		c.Doc = &d
-	}
 	if len(it.Translations) > 0 { // the list shows subject and preview; the body is fetched when the mail opens
 		c.Translations = map[string]*InboxTranslation{}
 		for k, t := range it.Translations {
@@ -446,18 +416,14 @@ func (it *InboxItem) listed() InboxItem {
 			}
 		}
 	}
-	if it.Moment != nil {
-		m := *it.Moment
-		m.Notices = append([]string(nil), it.Moment.Notices...)
-		c.Moment = &m
-	}
 	if it.Connector != nil {
 		k := *it.Connector
+		k.OwnerPromise = nil // scoped source receipt for server actions, not a client target
 		// The apps get the picture's hub path, never the source's value (docs/protocol/protocol.md "Avatars").
 		k.AvatarURL, k.Avatar = extwire.AvatarURL(it.Source, k.Avatar), ""
 		c.Connector = &k
 	}
-	return c
+	return inboxread.Clone(c)
 }
 
 // Listed is the item as GET /api/v1/inbox lists it (the hub's wire fixtures are made from it).
@@ -477,13 +443,75 @@ func (it *InboxItem) arrivedAfter(asOf time.Time) bool {
 }
 
 func (it *InboxItem) done(at time.Time, by string) {
+	if it.DoneAt == nil {
+		it.invalidateExternalReview()
+	}
 	t := at
 	it.DoneAt, it.DoneBy = &t, by
 }
 
 func (it *InboxItem) reopen() {
 	if it.DoneAt != nil {
+		it.invalidateExternalReview()
 		it.retireTurn(true)
 	}
 	it.DoneAt, it.DoneBy = nil, ""
+}
+
+// What an Inbox item offers the user now, decided here once for every client (#19151, docs/assistant/inbox.md "Item
+// actions"; the rules are internal/assistant/inboxoffer's): can_reply and can_draft on every listed item, actions on its
+// suggestion, and on the item's own page the hand-off presets and targets. The list's kept bytes depend on the item
+// alone (inbox_list_memo.go), so the item's offers read only the item: the live reply policy, the visibility settings
+// and the hub's module flags are still applied when the user acts (POST …/draft re-checks the policy; a client hides a
+// mail's reply while the hub's mail module is off, as for every mail surface).
+
+// itemOffers are what listed() writes as the item's can_reply and can_draft.
+func itemOffers(it *InboxItem) assistantwire.InboxItemOffers {
+	var r inboxofferadapt.Reply
+	// The order the reply route tries (replyInboxDoFull): a connector's thread, the extension that took Lark over, mail.
+	switch {
+	case it.Connector != nil:
+		r.Connector(it.Connector.CanReply)
+	case migratedThread(it) != "":
+		r.Thread()
+	case it.Mail != nil:
+		r.Mail()
+	}
+	if it.DoneAt != nil {
+		r.Done()
+	}
+	if g := currentSuggestion(it); g != nil {
+		r.Suggestion(g.Kind, g.Handback)
+	}
+	if it.VisibilityExcluded {
+		r.Quarantined()
+	}
+	if route := listedReplyRoute(it); route != "" {
+		r.Policy(route)
+	}
+	return r.Offers()
+}
+
+// listedReplyRoute is the reply policy's route for exactly what the item holds now: the compiled snapshot's, else the
+// legacy classification's, and "" when neither was made for its current content (new messages since, or never
+// classified: the draft route classifies it then).
+func listedReplyRoute(it *InboxItem) string {
+	if snap := it.ReplyPolicy; snap != nil && snap.Route != "" {
+		if snap.ContentVersion == replyPolicyContentVersion(it) {
+			return snap.Route
+		}
+		return ""
+	}
+	if it.ReplyMode != "" && it.ReplyClassifiedOf == replyPolicyContentVersion(it) {
+		return it.ReplyMode
+	}
+	return ""
+}
+
+// suggestionOffers are what listed() writes as the suggestion's actions.
+func suggestionOffers(g *InboxSuggestion) assistantwire.InboxSuggestionOffers {
+	if g.TargetStale {
+		return assistantwire.InboxSuggestionOffers{Actions: []assistantwire.InboxSuggestionAction{assistantwire.InboxSuggestionActionReject}}
+	}
+	return inboxofferadapt.Suggestion(g.Kind, g.Handback)
 }

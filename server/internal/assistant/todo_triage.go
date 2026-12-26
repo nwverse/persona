@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
@@ -86,21 +87,6 @@ func triageAgents(t Todo) []TodoAgent {
 	return out
 }
 
-// triageStateOf is a session's state as the apps read it (the web's stateOf).
-func triageStateOf(s proto.Session) string {
-	switch {
-	case s.State != "":
-		return s.State
-	case s.Status == proto.StatusOffline:
-		return "offline"
-	case s.Status == proto.StatusWorking:
-		return proto.StateWorking
-	case s.Status == proto.StatusBlocked || s.PendingInteractions > 0:
-		return proto.StateNeedsYou
-	}
-	return proto.StateIdle
-}
-
 // triageStopped: stopped the way an interrupted turn is, unread or idle (the web's usage-limit.ts stopped).
 func triageStopped(s proto.Session) bool {
 	if s.State == proto.StateUnread || s.State == proto.StateIdle {
@@ -130,20 +116,8 @@ func triageInterrupted(s proto.Session, now time.Time) bool {
 	if s.TurnError == "" || (s.Work != nil && s.Work.Deferred) || triageUsageLimit(s, now) {
 		return false
 	}
-	st := triageStateOf(s)
+	st := todoruntime.ShownState(s)
 	return st == proto.StateUnread || st == proto.StateIdle
-}
-
-// triageAgentWaits: its turn ended and something brings it back (the web's agentWaits, the hub's agentWaits with the
-// apps' reading of the state).
-func triageAgentWaits(s proto.Session) bool {
-	st := triageStateOf(s)
-	if st == proto.StateWorking {
-		return s.BackgroundWorking
-	}
-	w := s.Work
-	return st != proto.StateNeedsYou && st != proto.StateUnread && w != nil && w.Phase == proto.WorkBlocked &&
-		(w.On == proto.WaitAgent || w.On == proto.WaitExternal || w.On == proto.WaitTransient)
 }
 
 // triageStatus is the to-do's status as the apps work it out (the web's todoStatus): failed, done, needs_you,
@@ -179,24 +153,26 @@ func triageStatus(t Todo, look triageLookup, now time.Time) string {
 		}
 		st := "offline"
 		if found {
-			st = triageStateOf(s)
+			st = todoruntime.ShownState(s)
 		}
 		if st == proto.StateNeedsYou {
 			return "needs_you"
 		}
+		waits := found && todoruntime.AgentWaits(s) && !(s.Work != nil &&
+			agentdelivery.IsZombieRuntimeExternalWait(*s.Work, t.Phase == assistantwire.TaskPhaseWaiting && t.WaitState != nil))
 		switch {
 		case found && triageUsageLimit(s, now):
 			limited = true
 		case found && triageInterrupted(s, now) && (proto.UnrecoverableTurnErrorCode(s.TurnError) != "" ||
 			s.TurnErrorKind == proto.TurnErrorUnrecoverable || s.TurnErrorCode == proto.TurnErrorCompactionSealed):
 			interrupted = true
-		case len(active) > 1 && st != proto.StateWorking && found && triageAgentWaits(s):
+		case len(active) > 1 && st != proto.StateWorking && waits:
 			waiting = true
 		case found && triageInterrupted(s, now):
 			interrupted = true
 		case st == proto.StateUnread:
 			unread = true
-		case found && triageAgentWaits(s):
+		case waits:
 			waiting = true
 		case st == proto.StateWorking || found && s.Starting:
 			working = true
@@ -599,27 +575,33 @@ func triageRelatedRoots(list []listedTodo) func(string) string {
 	return find
 }
 
+func projectionAgents(agents []TodoAgent) []projection.Agent {
+	return projection.MapAgents(agents, func(a TodoAgent) projection.Agent {
+		return projection.Agent{MachineID: a.MachineID, SessionID: a.SessionID, LinkedAt: &a.LinkedAt, ReleasedAt: a.ReleasedAt, Title: a.Title, StartError: a.StartError, DismissedAt: a.DismissedAt}
+	})
+}
+
 func supersededFacts(t Todo) projection.Facts {
 	return projection.Facts{
 		ID: t.ID, Title: t.Title, PRURL: t.PRURL, PlanID: t.PlanID, Kind: t.Kind,
 		DoneAt: t.DoneAt, UpdatedAt: t.UpdatedAt, StartError: t.StartError, SomedayUntil: t.SomedayUntil,
-		CancelledAt: t.CancelledAt, DoneBy: cond(t.Cancelled(), db.DoneByCancelled, t.DoneBy),
+		CancelledAt: t.CancelledAt, DoneBy: cond(t.Cancelled(), db.DoneByCancelled, t.DoneBy), Agents: projectionAgents(t.Agents),
 	}
 }
 
 // triageSupersededFailedStarts delegates to projection.SupersededAt (#3713, #21809).
-func triageSupersededFailedStarts(list []listedTodo, now time.Time) map[string]bool {
+func triageSupersededFailedStarts(list []listedTodo, now time.Time, look ...func(string, string) (proto.Session, bool)) map[string]bool {
 	facts := make([]projection.Facts, len(list))
 	for i, t := range list {
 		facts[i] = supersededFacts(t.Todo)
 	}
-	return projection.SupersededAt(facts, now)
+	return projection.SupersededWithSessionsAt(facts, now, look...)
 }
 
 // triagePlace places each to-do of list by id, as triageTodos does (a failed start superseded by its row's finished
 // work included); the direction tree reads the same places (direction_tree.go).
 func triagePlace(list []listedTodo, look triageLookup, now time.Time, loc *time.Location) map[string]todoTriage {
-	superseded := triageSupersededFailedStarts(list, now)
+	superseded := triageSupersededFailedStarts(list, now, look)
 	placed := make(map[string]todoTriage, len(list))
 	for _, t := range list {
 		placed[t.ID] = triageTodo(t, look, now, time.Time{}, loc, superseded[t.ID])

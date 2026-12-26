@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -499,4 +500,54 @@ func TrackClosedTurnLog[T comparable](logs *[]T, entry T, capSize int) bool {
 	}
 	*logs = append(s, entry)
 	return true
+}
+
+// SentinelEscalationDetail is the sanitized owner-facing cause. It contains only the fixed sentinel name and the
+// attempt count — never transcript tails, paths or errors. Repository-facing supervision detail is English (the
+// existing Chinese verdict words are legacy prompt data); this string is rendered through the supervision signal line.
+func SentinelEscalationDetail(attempts int) string {
+	return "The agent's turn ended with the runtime sentinel \"No response requested.\" (often after an interrupted tool " +
+		"call or a node OOM cascade); " + strconv.Itoa(attempts) + " automatic resume nudge(s) did not produce completed " +
+		"work, so the task needs an owner check of the task or node state."
+}
+
+// SentinelRecoveryMarker tags the hub's automatic resume instruction, so that logs and tests can identify it.
+const SentinelRecoveryMarker = "[sentinel-recovery]"
+
+// SentinelRecoveryMsgID is the id of the attempt-th resume instruction of a to-do's episode: one id, sent once.
+func SentinelRecoveryMsgID(todoID, episodeKey string, attempt int) string {
+	return "sentinel-recovery:" + todoID + ":" + episodeKey + ":" + strconv.Itoa(attempt)
+}
+
+// SessionInDir reports whether sess runs in cwd on the target machine,
+// folding symlinked home spellings through dirKey.
+func SessionInDir(dirKey func(string) string, sess proto.Session, cwd string) bool {
+	if cwd == "" {
+		return false
+	}
+	want := dirKey(cwd)
+	if want == "" {
+		return false
+	}
+	if sess.Cwd != "" && dirKey(sess.Cwd) == want {
+		return true
+	}
+	return sess.WorkspaceCwd != "" && dirKey(sess.WorkspaceCwd) == want
+}
+
+// RepoPathKey names the directory dir of machine, for telling whether two tasks work in the same one ("": no directory).
+func RepoPathKey(machine, dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return ""
+	}
+	cleaned := proto.NodeClean(dir)
+	if cleaned == "" || cleaned == "." {
+		return ""
+	}
+	machine = strings.ToLower(strings.TrimSpace(machine))
+	if machine == "" {
+		return cleaned
+	}
+	return machine + ":" + cleaned
 }

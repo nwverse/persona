@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { PublicPlacements } from "../../lib/ui-placements-client";
+import { releasedSpecFromDefaults, resolveRegionPlacements } from "../../lib/ui-placements-resolve";
 import {
   uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope,
   type UIPlacementBucket,
@@ -11,8 +12,15 @@ import {
 } from "../sidebar-placements";
 import { messageMorePlacementBinding } from "../chat/message-footer-placements";
 import { tasksDetailToolbarPlacementBinding } from "../tasks/tasks-detail-toolbar-placements";
+import { tasksDirectionOkrPlacementBinding } from "../tasks/tasks-direction-okr-placements";
+import { agentsLaunchBarPlacementBinding } from "../agents/agents-launch-bar-placements";
 import { WORKBENCH_REGIONS } from "./interface-layout-catalog";
-import { buildAdoptAndReorderOps, resolveWorkbenchRegion } from "./interface-layout-model";
+import {
+  applyOptimisticPlacementEdits,
+  buildAdoptAndReorderOps,
+  buildLimitOps,
+  resolveWorkbenchRegion,
+} from "./interface-layout-model";
 import { reorderableOrderOf } from "./layout-workbench/projection";
 
 function resolve(regionId: string, live: string[]) {
@@ -33,6 +41,38 @@ function resolve(regionId: string, live: string[]) {
   const resolved = resolveWorkbenchRegion(region, snapshot, scope, "regular");
   return { snapshot, resolved, ids: resolved.items.map(({ item }) => item.id) };
 }
+
+describe("limit writes", () => {
+  it("bootstraps an untouched new region once, but keeps existing regions and clear-to-unlimited single-leaf", () => {
+    const regionId = "core/message.footer";
+    const { snapshot, resolved } = resolve(regionId, []);
+    const ops = buildLimitOps(snapshot, resolved, 2, uIPlacementScope("web:regular"));
+    expect(ops[0]).toMatchObject({ op: "adopt_recommendation" });
+    // The test recommendation already matches the displayed visibility, so no redundant writes.
+    expect(ops.filter((op) => op.op === "set_visibility")).toHaveLength(0);
+    expect(ops.at(-1)).toEqual({
+      op: "set_limit", target: { region_id: uIPlacementRegionID(regionId) }, limit: 2,
+    });
+
+    // A second write on the now-live region never re-adopts.
+    const live = resolveWorkbenchRegion(
+      WORKBENCH_REGIONS.find(({ id }) => id === regionId)!,
+      snapshot, uIPlacementScope("web:regular"), "regular",
+    );
+    const afterFirst = { ...live, limit: 2, items: live.items.map((row) => ({ ...row, source: "live" as const })) };
+    expect(buildLimitOps(snapshot, afterFirst, 3, uIPlacementScope("web:regular"))).toEqual([
+      { op: "set_limit", target: { region_id: uIPlacementRegionID(regionId) }, limit: 3 },
+    ]);
+    expect(buildLimitOps(snapshot, afterFirst, "unlimited", uIPlacementScope("web:regular"))).toEqual([
+      { op: "clear_override", target: { region_id: uIPlacementRegionID(regionId) }, leaf: "limit" },
+    ]);
+
+    const existing = resolve(SIDEBAR_CONVERSATIONS_REGION, []);
+    expect(buildLimitOps(existing.snapshot, existing.resolved, 3, uIPlacementScope("web:regular"))).toEqual([
+      { op: "set_limit", target: { region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION) }, limit: 3 },
+    ]);
+  });
+});
 
 describe("workbench catalog order", () => {
   it("anchors ordinary unadopted and protected entries through a local move", () => {
@@ -118,5 +158,104 @@ describe("released action bindings in Interface layout", () => {
       { op: "adopt_recommendation", confirmed: [{ target: { id: tool } }] },
       { op: "set_visibility", target: { id: tool }, visibility: "more" },
     ]);
+  });
+
+  it("exposes core/agents.launch-bar in WORKBENCH_REGIONS aligned with agentsLaunchBarPlacementBinding", () => {
+    const region = WORKBENCH_REGIONS.find((r) => r.id === agentsLaunchBarPlacementBinding.region);
+    expect(region).toBeDefined();
+    expect(region?.scene).toBe("new_agent");
+    expect(region?.clients).toEqual(["web"]);
+    const catalogDefaults = Object.fromEntries(region!.items.map((item) => [item.id, item.defaultVisibility]));
+    expect(catalogDefaults).toEqual(agentsLaunchBarPlacementBinding.entries);
+  });
+
+  it("exposes core/tasks.direction-okr in WORKBENCH_REGIONS aligned with tasksDirectionOkrPlacementBinding", () => {
+    const region = WORKBENCH_REGIONS.find((r) => r.id === tasksDirectionOkrPlacementBinding.region);
+    expect(region).toBeDefined();
+    expect(region?.scene).toBe("tasks");
+    expect(region?.clients).toEqual(["web"]);
+    const catalogDefaults = Object.fromEntries(region!.items.map((item) => [item.id, item.defaultVisibility]));
+    expect(catalogDefaults).toEqual(
+      Object.fromEntries(
+        Object.entries(tasksDirectionOkrPlacementBinding.entries).map(([id, b]) => [id, b.defaultVisibility]),
+      ),
+    );
+  });
+
+  it("drops stale server resolved during optimistic preview so edits appear immediately, then switches back on reread", () => {
+    const scope = uIPlacementScope("web:regular");
+    const regionId = uIPlacementRegionID("core/conversation.header");
+    const tasksId = uIPlacementID("core/conversation.tasks");
+    const filesId = uIPlacementID("core/conversation.files");
+    const baseEntries = [
+      { id: tasksId, visibility: "pinned" as const, binding: { hosts: ["web"] } },
+      { id: filesId, visibility: "more" as const, binding: { hosts: ["web"] } },
+    ];
+    const spec = releasedSpecFromDefaults(regionId, "overflow", [tasksId, filesId], {
+      [tasksId]: "pinned",
+      [filesId]: "more",
+    });
+
+    const beforeWrite: PublicPlacements = {
+      layout: {
+        owner: { kind: "hub_public", hub_scope: "test", manager_id: uIPlacementManagerID("owner") },
+        revision: uIPlacementRevision("r1"),
+        baseline: [{ scope: uIPlacementScope("global"), region_id: regionId, entries: baseEntries }],
+        overrides: [],
+      },
+      recommendation: {
+        digest: "d1",
+        baseline: [{ scope: uIPlacementScope("global"), region_id: regionId, entries: baseEntries }],
+      },
+      effective: [{ scope, region_id: regionId, entries: baseEntries }],
+      resolved: [
+        {
+          scope,
+          region_id: regionId,
+          count_rule: "overflow",
+          entries: [
+            { id: tasksId, visibility: "pinned", source: "adopted" },
+            { id: filesId, visibility: "more", source: "adopted" },
+          ],
+        },
+      ],
+    };
+
+    // Before write: resolveRegionPlacements consumes the authoritative server resolved bucket.
+    expect(resolveRegionPlacements(beforeWrite, "regular", spec)).toMatchObject({
+      fromServerResolved: true,
+      visibility: { [tasksId]: "pinned", [filesId]: "more" },
+    });
+
+    // Optimistic preview strips stale `resolved` so the user's hide edit is visible immediately via local merge.
+    const preview = applyOptimisticPlacementEdits(beforeWrite, scope, [
+      { op: "set_visibility", target: { region_id: regionId, id: tasksId }, visibility: "hidden" },
+    ]);
+    expect(preview.resolved).toBeUndefined();
+    expect(resolveRegionPlacements(preview, "regular", spec)).toMatchObject({
+      fromServerResolved: false,
+      visibility: { [tasksId]: "hidden", [filesId]: "more" },
+    });
+
+    // After canonical GET reread returns fresh server `resolved`, resolveRegionPlacements switches back to the server result.
+    const afterReread: PublicPlacements = {
+      ...preview,
+      layout: { ...preview.layout, revision: uIPlacementRevision("r2") },
+      resolved: [
+        {
+          scope,
+          region_id: regionId,
+          count_rule: "overflow",
+          entries: [
+            { id: tasksId, visibility: "hidden", source: "override" },
+            { id: filesId, visibility: "more", source: "adopted" },
+          ],
+        },
+      ],
+    };
+    expect(resolveRegionPlacements(afterReread, "regular", spec)).toMatchObject({
+      fromServerResolved: true,
+      visibility: { [tasksId]: "hidden", [filesId]: "more" },
+    });
   });
 });

@@ -449,10 +449,12 @@ def ui_registry_failures(change, before, changed):
             registry.categories({path: placement.source_without_comments(data.decode()) for path, data in files.items()})
         if placement.parity.WEB in changed:
             registry.navigation(changed[placement.parity.WEB].decode())
-        if registry.PROJECTIONS in change.touched or any(placement.parity.catalog_source(p) for p in change.touched):
+        projections = {registry.PROJECTIONS, registry.NEW_PROJECTIONS}
+        if projections.intersection(change.touched) or any(placement.parity.catalog_source(p) for p in change.touched):
             catalog = change.repo.files_in(change.base, [placement.parity.CATALOG.rstrip("/")])
             paths = {p for p in catalog + change.touched if placement.parity.catalog_source(p)}
-            files = ui_merged(change, paths | {registry.PROJECTIONS})
+            paths.add(placement.parity.CATALOG_GEN)
+            files = ui_merged(change, paths | projections)
             registry.placements({path: data.decode() for path, data in files.items() if data is not None})
     except (ValueError, re.error) as error:
         failures.append(f"UI governance registry: {error}")
@@ -682,6 +684,11 @@ def ui_governance_failures(change):
         placement_errors, notes = ui_placement_failures(change, migrating=bool(moves))
         failures.extend(placement_errors)
 
+        # Newly ledger-retired source paths are skipped by the base-catalog host comparison below:
+        # the trusted base catalog still pins their slots, while the merge tree has deleted the source
+        # and the retirement record (validated by Catalog.losses) accounts for every locked slot.
+        retired_paths = set()
+
         # Only new registrations and edited hosts need a lookup in the merged tree.
         touched = set(change.touched)
         paths = catalogs[-1].source_paths
@@ -707,6 +714,12 @@ def ui_governance_failures(change):
             if retired_paths:
                 before.update(change.repo.blobs(change.base, sorted(retired_paths)))
                 changed.update(ui_merged(change, sorted(retired_paths)))
+            removed_paths = {entry[3] for entry in catalogs[0].entries - catalogs[1].entries
+                             if len(entry) == 6 and entry[4] in slots.ROLES}
+            missing_snapshots = removed_paths - before.keys()
+            if missing_snapshots:
+                before.update(change.repo.blobs(change.base, sorted(missing_snapshots)))
+                changed.update(ui_merged(change, sorted(missing_snapshots)))
             failures.extend(catalogs[0].losses(catalogs[1], before=before, after=changed))
             failures.extend(ui_move_failures(change, moves, owners))
             if moves and failures:
@@ -741,8 +754,12 @@ def ui_governance_failures(change):
                 scripts.update(p for p in exempt & web if p in clients)
             exact = catalog.web and web_host_guard.relevant(before, changed, catalog.web)
             if scripts or exact:
+                # Only the trusted base catalog still pins a ledger-retired path; the candidate
+                # catalog has already dropped its slots, so pass the ledger to the base pass alone.
+                pass_retired = retired_paths if i == 0 else set()
                 failures.extend(web_host_guard.check(change, catalog.web or {}, scripts, owners, catalog,
-                                                     exact=exact, extended=bool(i), moves=moves, canon=canon))
+                                                     exact=exact, extended=bool(i), moves=moves, canon=canon,
+                                                     retired_paths=pass_retired))
         for path in sorted(core):
             if path.endswith((".html", ".xml", ".json")):
                 source = moved[path][0] if path in moved else before.get(path, b"")
@@ -762,7 +779,7 @@ def ui_parity_failures(change, migrating):
     tree = change.repo.run(["ls-tree", "-r", "--name-only", "-z", change.base, "--", parity.WEB_VIEWS, parity.CATALOG])
     candidates = tree.decode("utf-8", "surrogateescape").split("\0") + change.touched
     bindings = {path for path in candidates if parity.web_binding(path) or parity.catalog_source(path)}
-    paths = parity.SOURCES | bindings | {budgets.PATH}
+    paths = parity.SOURCES | bindings | {parity.CATALOG_GEN, budgets.PATH}
     merged = ui_merged(change, paths)
     base = change.repo.blobs(change.base, paths)
     missing = parity.SOURCES - base.keys()
@@ -770,6 +787,8 @@ def ui_parity_failures(change, migrating):
         raise CheckError(f"{min(missing)}: missing base UI placement registry; restore it and retry")
     removed = [f"{path}: the merge removes a required UI placement registry" for path in sorted(parity.SOURCES)
                if merged[path] is None]
+    if parity.CATALOG_GEN in base and merged[parity.CATALOG_GEN] is None:
+        removed.append(f"{parity.CATALOG_GEN}: the merge removes the generated UI placement catalog")
     if removed:
         return removed
 
@@ -786,8 +805,10 @@ def ui_parity_failures(change, migrating):
     # trusted base features.yaml / opt-in module list (gates.py). A graduation transition is reported separately.
     gate_context = gates.context_from_change(change)
     gate_evaluation = gates.evaluate(*gate_context)
-    failures = list(problems.elements()) + policy.failures(before.defaults, after.defaults, gate_evaluation,
-                                                           base_budgets)
+    failures = (list(problems.elements())
+                + policy.failures(before.defaults, after.defaults, gate_evaluation, base_budgets)
+                + policy.released_failures(before.released, after.released, gate_evaluation, base_budgets,
+                                           before.released_meta, after.released_meta))
     failures.extend(gate_evaluation.problems)
     # Graduation is exempt only by a fitting trusted-base pinned budget; the caller passes the base copy.
     failures.extend(gates.graduation_failures(gate_evaluation.graduations, after.defaults, base_budgets))
@@ -800,6 +821,10 @@ def ui_parity_failures(change, migrating):
         for key in sorted(before.defaults.keys() | after.defaults.keys()):
             if before.defaults.get(key) != after.defaults.get(key):
                 failures.append(f"{key}: migration changes placement support, default or protection")
+        if before.released is not None and after.released is not None:
+            for key in sorted(before.released.keys() | after.released.keys()):
+                if before.released.get(key) != after.released.get(key):
+                    failures.append(f"{key}: migration changes released placement support, default or protection")
     return failures
 
 

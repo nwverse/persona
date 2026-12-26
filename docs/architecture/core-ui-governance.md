@@ -232,6 +232,13 @@ extension commands use their host's existing registration and enablement mechani
 project a placement, require explicit enablement before exposing a new optional entry. Do not add a
 parallel preferences store, protocol or client state machine.
 
+One existing entry's default follows the user's computers instead of the catalog (#42489, an explicit default change under
+super rule 7). `core/agents.directory-bots`, the Bots section of the Agents list on Android, stays hidden in the catalog,
+and the server shows it to an owner who chose nothing for it while one of their computers lists a bot's chat
+([Optional UI placements](../protocol/protocol.md#optional-ui-placements)). It is content with a place of its own: it takes
+none of the toolbar places that its region's budget counts, and it draws nothing without a bot. This gives new entries no
+other start than hidden, and no control may use it.
+
 ### Parent gates
 
 A managed region, or one entry in a region, may declare the feature or optional module that currently keeps it
@@ -369,6 +376,28 @@ same identifier, and the editor is a component of the same file that draws exact
 or a `key` (`web_ast.mjs` `inPlaceTitleEditor`). An editor that draws anything more, edits other
 text, sits beside the title instead of in its place, or comes from another file is an ordinary row
 mark, and so is every other new control on the row.
+
+Drawing a registered Web row again is not a new entry either (#39098): a list should reuse the row the
+sidebar has, not keep a copy of it that falls behind. `reused_row()` in `web_host_guard.py` accepts two
+forms and names no component:
+
+- A registered row component as the whole content of each option in a registered container's list, once
+  per container. The option is a plain `<div>` or `<li>` with `role="option"`, mapped over data and keyed
+  by a member of the mapped item (`key={s.id}`). It may follow the pointer with `onMouseMove` and carries
+  no other handler.
+- A text-only part that a registered row already draws, used outside a conversation row. Text-only means
+  one returned tree of plain `<span>`s holding text, with no handler, role, link, placement, component or
+  call in its content, both before and after the change.
+
+In both forms the component is imported from the row's own file, and the call is self-closing with every
+prop written out: no spread, `on…` handler, action, menu, `leading` or `trailing` slot, role, link, placement,
+element or inline function. The registered rows and containers, and the parts a row draws, are read from
+the trusted base, so a change cannot register or invent what it reuses. The row's own definition stays
+governed where it lives. Anything else is still counted, including every new control beside a reused row,
+a second list of rows in the same container and a row in a list that is not registered.
+
+The check cannot follow the values of the props: that a reused row's `go` and `to` open the conversation it
+shows is for the reviewer.
 
 The catalog requires a nonempty `slots` array. Each record must specify the client,
 surface, adapter and binding. This example registers a watchOS supplier.

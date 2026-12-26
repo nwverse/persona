@@ -3,6 +3,7 @@ package extension
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"slices"
 )
 
@@ -14,8 +15,9 @@ import (
 // in place (adoptDormant). A registered built-in can also be held and restored live.
 
 type moduleHold struct {
-	off     bool
-	builtin *Extension // the registered built-in while held, including its identity and preferences
+	off      bool
+	compiled bool       // this build has the built-in, though it was held before it registered (HoldBuiltin)
+	builtin  *Extension // the registered built-in while held, including its identity and preferences
 }
 
 // HoldModule records the module switch for id. It reports whether a registered built-in was withdrawn or restored.
@@ -41,6 +43,10 @@ func (r *Registry) HoldModule(id string, off bool) bool {
 		} else {
 			if row.Source == SourceBuiltin {
 				r.loadBuiltinRow(hold.builtin, row)
+			} else if row.InstalledAt.IsZero() && hold.builtin.Record.InstalledAt.IsZero() {
+				// The module was off during Load, so no row was read for this fresh slot and the startup pass
+				// could not mark it. It still has no persisted owner when the module is switched back on.
+				r.markMemoryOnlyLocked(hold.builtin)
 			}
 			r.extensions[id] = hold.builtin
 		}
@@ -55,6 +61,32 @@ func (r *Registry) HoldModule(id string, off bool) bool {
 	return changed
 }
 
+// HoldBuiltin holds id's switched-off module as HoldModule does, for a built-in this build has but does not register
+// while its module is off.
+func (r *Registry) HoldBuiltin(id string) {
+	r.HoldModule(id, true)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	hold := r.moduleHolds[id]
+	hold.compiled = true
+	r.moduleHolds[id] = hold
+}
+
+// HeldBuiltins are the ids of the built-ins a switched-off module withdrew, in order: no list shows them. One whose
+// place an installed package already took is not among them.
+func (r *Registry) HeldBuiltins() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var ids []string
+	for _, id := range slices.Sorted(maps.Keys(r.moduleHolds)) {
+		hold := r.moduleHolds[id]
+		if hold.off && (hold.compiled || hold.builtin != nil) && r.extensions[id] == nil && r.dormant[id].Source != SourceInstalled {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
 // ModuleHeld reports whether the module switch is holding this extension's identity dormant.
 func (r *Registry) ModuleHeld(id string) bool {
 	r.mu.Lock()
@@ -62,14 +94,27 @@ func (r *Registry) ModuleHeld(id string) bool {
 	return r.moduleHolds[id].off
 }
 
-// holdsDormant: Load sets row aside. Its id is a held module's, and either the module is switched off or the row is a
-// built-in's that no registered built-in (cur) serves. Called with r.mu held.
+// holdsDormant: Load sets row aside when its module is switched off, or when it is a built-in's row that no
+// registered built-in (cur) serves. The second case does not require a moduleHolds entry: retiring a built-in's
+// registration must not turn its persisted row into an apparently free slot. Called with r.mu held.
 func (r *Registry) holdsDormant(row Record, cur *Extension) bool {
-	hold, held := r.moduleHolds[row.ID]
-	if !held {
-		return false
+	if r.moduleHolds[row.ID].off {
+		return true
 	}
-	return hold.off || row.Source == SourceBuiltin && (cur == nil || cur.Record.Source != SourceBuiltin)
+	return row.Source == SourceBuiltin && (cur == nil || cur.Record.Source != SourceBuiltin)
+}
+
+// dormantFor finds a held row by its public id, stable storage key or one of its aliases. Called with r.mu held.
+func (r *Registry) dormantFor(id string) (Record, bool) {
+	if row, ok := r.dormant[id]; ok {
+		return row, true
+	}
+	for _, row := range r.dormant {
+		if row.ID == id || row.StorageKey() == id || slices.Contains(row.Aliases, id) {
+			return row, true
+		}
+	}
+	return Record{}, false
 }
 
 // adoptDormant lets the new install row of preview pv take over the dormant row held of the same id, or refuses it

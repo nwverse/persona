@@ -21,7 +21,7 @@ import (
 	"text/template/parse"
 )
 
-//go:embed agents assistant bot channel inbox kb tools shared mcp voice todo meeting subscriptions tone
+//go:embed agents assistant bot channel inbox kb tools shared mcp voice todo meeting subscriptions tone outbound
 var files embed.FS
 
 // templates is every template parsed so far, in one text/template set so {{template}} finds the ones it includes.
@@ -120,6 +120,8 @@ var funcs = template.FuncMap{
 	"hasPrefix": strings.HasPrefix,
 	// ctx is text for inside a context block, unable to close it (ContextBody).
 	"ctx": ContextBody,
+	// acpInterruptedBody escapes tags used inside <persona-acp-interrupted> blocks losslessly.
+	"acpInterruptedBody": EscapeCursorACPInterruptedBody,
 	// guestBody is the block-outer visitor question: ctx escaping plus neutralization of client-parsed tags
 	// such as <attached_images> that a typed guest could otherwise forge (GuestQuestionBody).
 	"guestBody": GuestQuestionBody,

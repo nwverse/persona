@@ -3,15 +3,18 @@ package supervisequeue_test
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"pgregory.net/rapid"
 )
 
 func TestSetupDelayExponentialAndCapped(t *testing.T) {
@@ -327,6 +330,17 @@ func TestClassifyUncodedUnavailableSetupRefusals(t *testing.T) {
 			wantNotTake: true,
 		},
 		{
+			name: "explicit codex_default_model_unavailable code",
+			err: &rpc.Error{
+				Code:    "codex_default_model_unavailable",
+				Message: "launcher has no usable default model",
+				Data:    json.RawMessage(`{"launcher":"relay-codex","retryable":false,"delivered":"none"}`),
+			},
+			wantCode:    "codex_default_model_unavailable",
+			wantClass:   supervisequeue.FailureSetup,
+			wantNotTake: true,
+		},
+		{
 			name:        "internal signed out",
 			err:         &rpc.Error{Code: "internal", Message: "Account signed out; authenticate again"},
 			wantCode:    "assistant_auth_required",
@@ -452,4 +466,142 @@ func TestBroadResumeKeepsToolSetupBackoff(t *testing.T) {
 	if convs, machines := tr.ClearMatching("agy-chat", func(conv, _ string) bool { return conv == "agy-chat" }); !slices.Equal(convs, []string{"agy-chat"}) || machines[0] != "box" || tr.Len() != 0 {
 		t.Fatalf("a resume naming the conversation = (%v, %v), %d left", convs, machines, tr.Len())
 	}
+}
+
+func TestUnsentSupervisionModelSetup(t *testing.T) {
+	const code = "supervision_model_incompatible"
+	err := rpc.NotSent(&rpc.Error{Code: code})
+	failure := supervisequeue.ClassifyRelayFailure(err, code, true, "", "", "")
+	if !supervisequeue.UsesSetupBackoff(failure, err) || supervisequeue.SetupErrorCode(err) != code || !supervisequeue.SetupNoticeDue(code, 1) {
+		t.Fatalf("unsent mismatch did not trigger immediate setup reporting (class %d)", failure)
+	}
+	if supervisequeue.UsesSetupBackoff(failure, rpc.NotSent(errors.New("supervision model is incompatible with this conversation"))) {
+		t.Fatal("uncoded pre-write failure was treated as a configuration error")
+	}
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		n := supervisequeue.SetupHeldNotice(lang, "server", "chat", "Research", code, "active-launcher")
+		if !strings.Contains(n.Body, "Research") || !strings.Contains(n.Body, "assistant.supervise") || strings.Contains(n.Body, "active-launcher") {
+			t.Errorf("%s: expected supervision settings guidance, got %q", lang, n.Body)
+		}
+	}
+}
+
+func TestOrdinaryDeliveryPreservesPersistedSupervisionNotice(t *testing.T) {
+	const code = "supervision_model_incompatible"
+	var tracker supervisequeue.SetupTracker // The manager restarted with only the durable notices.
+	notified := map[string][]string{"chat": {code, proto.CodeLauncherMissing}}
+	next, changed := tracker.Delivered(notified, "chat", false)
+	if !changed || !slices.Equal(next["chat"], []string{code}) || len(notified["chat"]) != 2 {
+		t.Fatalf("ordinary delivery cleared the wrong notices: before=%v after=%v", notified, next)
+	}
+}
+
+// Minimized by rapid with the old unconditional clear on delivery.
+func TestOrdinaryDeliveryKeepsSupervisionBackoff(t *testing.T) {
+	checkSupervisionSetup(t, []string{"mismatch", "ordinary"})
+}
+
+func TestSupervisionSetupTransitions(t *testing.T) {
+	event := rapid.SampledFrom([]string{"mismatch", "ordinary", "supervised", "profile", "reload", "tick"})
+	rapid.Check(t, func(t *rapid.T) {
+		checkSupervisionSetup(t, rapid.SliceOfN(event, 1, 60).Draw(t, "events"))
+	})
+}
+
+// A profile refresh or manager reload forgets the timer. Only a successful
+// supervision delivery proves the owner can be notified of a new mismatch.
+func checkSupervisionSetup(t rapid.TB, events []string) {
+	const code = "supervision_model_incompatible"
+	now := time.Unix(0, 0)
+	var tracker supervisequeue.SetupTracker
+	var notices map[string][]string
+	var notified bool
+	var delay, remaining time.Duration
+	for i, event := range events {
+		switch event {
+		case "mismatch", "supervised":
+			now = now.Add(remaining) // The next eligible supervision attempt.
+			if event == "supervised" {
+				notices, _ = tracker.Delivered(notices, "chat", true)
+				notified, delay, remaining = false, 0, 0
+				break
+			}
+			tracker.Record("chat", "server", code, 30*time.Second, time.Hour, now)
+			delay = min(time.Hour, max(30*time.Second, 2*delay))
+			remaining = delay
+			var added bool
+			if supervisequeue.SetupNoticeDue(code, tracker.Fails("chat")) {
+				notices, added = supervisequeue.MarkSetupNotice(notices, "chat", code)
+			}
+			if added == notified {
+				t.Fatalf("step %d: new notice = %t, previously notified = %t", i, added, notified)
+			}
+			notified = true
+		case "ordinary":
+			notices, _ = tracker.Delivered(notices, "chat", false)
+		case "profile":
+			tracker.ClearMatching("", func(string, string) bool { return true })
+			delay, remaining = 0, 0
+		case "reload":
+			tracker = supervisequeue.SetupTracker{}
+			delay, remaining = 0, 0
+		case "tick":
+			now = now.Add(15 * time.Second)
+			remaining = max(0, remaining-15*time.Second)
+		}
+		ordinary := tracker.RemainingForRelay("chat", now, false)
+		supervised := tracker.RemainingForRelay("chat", now, true)
+		if ordinary != 0 || supervised != remaining || supervisequeue.SetupNoticeRecorded(notices, "chat", code) != notified {
+			t.Fatalf("step %d (%s): ordinary=%v supervised=%v notices=%v, want 0, %v, notified=%t",
+				i, event, ordinary, supervised, notices, remaining, notified)
+		}
+	}
+}
+
+// Whatever is queued and however often it is tried, each conversation that sent a message is told once for each reason until
+// one goes in, with a message of its own that is certain not to have arrived; Persona's notices, and a conversation that
+// writes to itself, have nobody to tell, and a supervisor's model that does not fit holds no such message. The owner's own
+// notice is not touched.
+func TestHeldSenders(t *testing.T) {
+	type message struct {
+		from, tool, text string
+		mayBeThere       bool
+	}
+	rapid.Check(t, func(rt *rapid.T) {
+		codes := []string{proto.CodeLauncherMissing, proto.CodeNodeOutdated, assistantwire.CodeSupervisionModelIncompatible}
+		var notified map[string][]string
+		var queue []message
+		told := map[[2]string]bool{}
+		for step := range rapid.IntRange(1, 25).Draw(rt, "steps") {
+			switch rapid.SampledFrom([]string{"send", "try", "try", "deliver"}).Draw(rt, "step") {
+			case "send":
+				queue = append(queue, message{rapid.SampledFrom([]string{"", "chat", "lead", "other"}).Draw(rt, "from"),
+					rapid.SampledFrom([]string{"conversation_send", "conversation_new", "supervise", "notice"}).Draw(rt, "tool"), fmt.Sprint(step), rapid.IntRange(0, 3).Draw(rt, "in doubt") == 0})
+			case "deliver":
+				if notified, _ = supervisequeue.ClearSetupNotice(notified, "chat"); len(queue) > 0 {
+					queue = queue[1:]
+				}
+				clear(told)
+			case "try":
+				code := rapid.SampledFrom(codes).Draw(rt, "code")
+				want := map[string]bool{}
+				for _, m := range queue {
+					if m.from != "" && m.from != "chat" && !m.mayBeThere && code != assistantwire.CodeSupervisionModelIncompatible && strings.HasPrefix(m.tool, "conversation_") && !told[[2]string{m.from, code}] {
+						want[m.from], told[[2]string{m.from, code}] = true, true
+					}
+				}
+				next, tell := supervisequeue.HeldSenders(notified, "chat", code, queue, func(m message) (string, string, bool) { return m.from, m.tool, m.mayBeThere })
+				for _, m := range tell {
+					if !want[m.from] || !slices.Contains(queue, m) {
+						rt.Fatalf("told %+v of %s, want one message each of %v in %+v", m, code, want, queue)
+					}
+					delete(want, m.from)
+				}
+				if len(want) > 0 || supervisequeue.SetupNoticeRecorded(next, "chat", code) {
+					rt.Fatalf("not told: %v; the owner's notice counts as sent: %v", want, supervisequeue.SetupNoticeRecorded(next, "chat", code))
+				}
+				notified = next
+			}
+		}
+	})
 }

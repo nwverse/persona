@@ -16,6 +16,7 @@ import (
 // Request is the decoded payload of one node "mcp.call" RPC. All fields are unexported to stay compliant with the
 // library layer's no-exported-record ratchet.
 type Request struct {
+	codeWriteHash             string
 	name                      string
 	args                      json.RawMessage
 	sessionID                 string
@@ -29,6 +30,7 @@ type Request struct {
 	via                       assistantwire.MCPCallVia
 	sourcePermission          proto.SourcePermission
 	visibilitySessionID       wireids.SessionID
+	readScopeSessionID        wireids.SessionID
 	visibilityUnattributed    bool
 	verifiedEventCaller       bool
 	verifiedLaneCaller        bool
@@ -37,6 +39,9 @@ type Request struct {
 	clientSchemaSOTA          bool
 	clientSchemaCompact       bool
 	compactScheduleOnce       bool
+	sessionProfile            assistantwire.SessionProfile
+	routerStartOpID           proto.StartOpID
+	routerPreassignedSession  wireids.SessionID
 	// external is what Do learned of the result it handed back for this call (ExternalData); copies share it.
 	external *atomic.Bool
 }
@@ -44,27 +49,32 @@ type Request struct {
 // DecodeRequest decodes the JSON params of a node "mcp.call" RPC.
 func DecodeRequest(params json.RawMessage) (Request, error) {
 	var wire struct {
-		Name                      string                   `json:"name"`
-		Args                      json.RawMessage          `json:"args"`
-		SessionID                 string                   `json:"session_id"`
-		CallerCwd                 string                   `json:"caller_cwd"`
-		Origin                    string                   `json:"origin"`
-		Assistant                 bool                     `json:"assistant"`
-		Guest                     bool                     `json:"guest"`
-		WaitUpdates               bool                     `json:"wait_updates"`
-		CallID                    json.RawMessage          `json:"call_id"`
-		OpID                      string                   `json:"op_id"`
-		Via                       assistantwire.MCPCallVia `json:"via,omitempty"`
-		SourcePermission          proto.SourcePermission   `json:"source_permission"`
-		VisibilitySessionID       wireids.SessionID        `json:"visibility_session_id"`
-		VisibilityUnattributed    bool                     `json:"visibility_unattributed"`
-		VerifiedEventCaller       bool                     `json:"verified_event_caller"`
-		VerifiedLaneCaller        bool                     `json:"verified_lane_caller"`
-		VerifiedSecretStoreCaller bool                     `json:"verified_secret_store_caller"`
-		ClientSchemaHash          string                   `json:"client_schema_hash"`
-		ClientSchemaSOTA          bool                     `json:"client_schema_sota"`
-		ClientSchemaCompact       bool                     `json:"client_schema_compact"`
-		CompactScheduleOnce       bool                     `json:"compact_schedule_once"`
+		Name                      string                       `json:"name"`
+		Args                      json.RawMessage              `json:"args"`
+		SessionID                 string                       `json:"session_id"`
+		CallerCwd                 string                       `json:"caller_cwd"`
+		Origin                    string                       `json:"origin"`
+		Assistant                 bool                         `json:"assistant"`
+		Guest                     bool                         `json:"guest"`
+		WaitUpdates               bool                         `json:"wait_updates"`
+		CallID                    json.RawMessage              `json:"call_id"`
+		OpID                      string                       `json:"op_id"`
+		CodeWriteHash             string                       `json:"code_write_hash,omitempty"`
+		Via                       assistantwire.MCPCallVia     `json:"via,omitempty"`
+		SourcePermission          proto.SourcePermission       `json:"source_permission"`
+		VisibilitySessionID       wireids.SessionID            `json:"visibility_session_id"`
+		ReadScopeSessionID        wireids.SessionID            `json:"read_scope_session_id"`
+		VisibilityUnattributed    bool                         `json:"visibility_unattributed"`
+		VerifiedEventCaller       bool                         `json:"verified_event_caller"`
+		VerifiedLaneCaller        bool                         `json:"verified_lane_caller"`
+		VerifiedSecretStoreCaller bool                         `json:"verified_secret_store_caller"`
+		ClientSchemaHash          string                       `json:"client_schema_hash"`
+		ClientSchemaSOTA          bool                         `json:"client_schema_sota"`
+		ClientSchemaCompact       bool                         `json:"client_schema_compact"`
+		CompactScheduleOnce       bool                         `json:"compact_schedule_once"`
+		SessionProfile            assistantwire.SessionProfile `json:"session_profile"`
+		RouterStartOpID           proto.StartOpID              `json:"router_start_op_id"`
+		RouterPreassignedSession  wireids.SessionID            `json:"router_preassigned_session"`
 	}
 	if err := json.Unmarshal(params, &wire); err != nil {
 		return Request{}, err
@@ -80,9 +90,11 @@ func DecodeRequest(params json.RawMessage) (Request, error) {
 		waitUpdates:               wire.WaitUpdates,
 		callID:                    wire.CallID,
 		opID:                      wire.OpID,
+		codeWriteHash:             wire.CodeWriteHash,
 		via:                       wire.Via,
 		sourcePermission:          wire.SourcePermission,
 		visibilitySessionID:       wire.VisibilitySessionID,
+		readScopeSessionID:        wire.ReadScopeSessionID,
 		visibilityUnattributed:    wire.VisibilityUnattributed,
 		verifiedEventCaller:       wire.VerifiedEventCaller,
 		verifiedLaneCaller:        wire.VerifiedLaneCaller,
@@ -91,6 +103,9 @@ func DecodeRequest(params json.RawMessage) (Request, error) {
 		clientSchemaSOTA:          wire.ClientSchemaSOTA,
 		clientSchemaCompact:       wire.ClientSchemaCompact,
 		compactScheduleOnce:       wire.CompactScheduleOnce,
+		sessionProfile:            wire.SessionProfile,
+		routerStartOpID:           wire.RouterStartOpID,
+		routerPreassignedSession:  wire.RouterPreassignedSession,
 		external:                  new(atomic.Bool),
 	}, nil
 }
@@ -106,21 +121,26 @@ func NewRequest(sessionID, opID, name string, args json.RawMessage) Request {
 	}
 }
 
-func (r Request) Name() string                             { return r.name }
-func (r Request) Args() json.RawMessage                    { return r.args }
-func (r Request) SessionID() string                        { return r.sessionID }
-func (r Request) CallerCwd() string                        { return r.callerCwd }
-func (r Request) Origin() string                           { return r.origin }
-func (r Request) Assistant() bool                          { return r.assistant }
-func (r Request) Guest() bool                              { return r.guest }
-func (r Request) WaitUpdates() bool                        { return r.waitUpdates }
-func (r Request) OpID() string                             { return r.opID }
-func (r Request) Via() assistantwire.MCPCallVia            { return r.via }
-func (r Request) SourcePermission() proto.SourcePermission { return r.sourcePermission }
-func (r Request) VisibilitySessionID() wireids.SessionID   { return r.visibilitySessionID }
-func (r Request) VisibilityUnattributed() bool             { return r.visibilityUnattributed }
-func (r Request) VerifiedEventCaller() bool                { return r.verifiedEventCaller }
-func (r Request) CompactScheduleOnce() bool                { return r.compactScheduleOnce }
+func (r Request) Name() string                                 { return r.name }
+func (r Request) Args() json.RawMessage                        { return r.args }
+func (r Request) SessionID() string                            { return r.sessionID }
+func (r Request) CallerCwd() string                            { return r.callerCwd }
+func (r Request) Origin() string                               { return r.origin }
+func (r Request) Assistant() bool                              { return r.assistant }
+func (r Request) Guest() bool                                  { return r.guest }
+func (r Request) WaitUpdates() bool                            { return r.waitUpdates }
+func (r Request) OpID() string                                 { return r.opID }
+func (r Request) CodeWriteHash() string                        { return r.codeWriteHash }
+func (r Request) Via() assistantwire.MCPCallVia                { return r.via }
+func (r Request) SourcePermission() proto.SourcePermission     { return r.sourcePermission }
+func (r Request) VisibilitySessionID() wireids.SessionID       { return r.visibilitySessionID }
+func (r Request) ReadScopeSessionID() wireids.SessionID        { return r.readScopeSessionID }
+func (r Request) VisibilityUnattributed() bool                 { return r.visibilityUnattributed }
+func (r Request) VerifiedEventCaller() bool                    { return r.verifiedEventCaller }
+func (r Request) CompactScheduleOnce() bool                    { return r.compactScheduleOnce }
+func (r Request) SessionProfile() assistantwire.SessionProfile { return r.sessionProfile }
+func (r Request) RouterStartOpID() string                      { return r.routerStartOpID.String() }
+func (r Request) RouterPreassignedSession() string             { return r.routerPreassignedSession.String() }
 
 // VerifiedLaneCaller binds the node attestation to one role before a receipt
 // can be read. The manager supplies the current main-conversation decision.
@@ -155,6 +175,12 @@ func (r Request) CallIDString() string {
 	var id string
 	_ = json.Unmarshal(r.callID, &id)
 	return id
+}
+
+// WithReadScopeSession binds the request to its node-attested worker after the manager verifies the grant.
+func (r Request) WithReadScopeSession() Request {
+	r.sessionID = r.readScopeSessionID.String()
+	return r
 }
 
 // WithName returns a copy of r with its canonicalized tool name updated.

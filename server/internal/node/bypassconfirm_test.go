@@ -3,11 +3,12 @@ package node
 import (
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -24,27 +25,7 @@ func withFirstAfterDialog(t *testing.T, wait, poll time.Duration) {
 	t.Cleanup(func() { firstAfterDialogWait, firstAfterDialogPoll = w, p })
 }
 
-// Only Claude Code's Bypass Permissions confirmation gets keys, and they choose "Yes, I accept" wherever the cursor
-// is. A permission, the trust dialog (whose other choice is "No, exit" too), a picker or a bare "Yes, I accept"
-// without the warning get none.
-func TestBypassConfirmKeys(t *testing.T) {
-	if got := bypassConfirmKeys(bypassConfirm(t)); !slices.Equal(got, []string{"down", "enter"}) {
-		t.Errorf("cursor on No: %v", got)
-	}
-	onYes := strings.Replace(strings.Replace(bypassConfirm(t), "❯ No, exit", "  No, exit", 1), "    Yes, I accept", "  ❯ Yes, I accept", 1)
-	if got := bypassConfirmKeys(onYes); !slices.Equal(got, []string{"enter"}) {
-		t.Errorf("cursor on Yes: %v", got)
-	}
-	for _, name := range []string{"claude-2.1.312-trust-162.txt", "claude-2.1.316-danger-placeholder-100.txt",
-		"claude-2.1.312-model-picker-162.txt", "claude-2.1.312-empty-162.txt"} {
-		if got := bypassConfirmKeys(screenFixture(t, name)); got != nil {
-			t.Errorf("%s: %v", name, got)
-		}
-	}
-	if got := bypassConfirmKeys("Do you want to proceed?\n❯ No, exit\n  Yes, I accept\nEnter to confirm · Esc to cancel"); got != nil {
-		t.Errorf("no warning: %v", got)
-	}
-}
+// Pure BypassConfirmKeys classifier tests live in agentexec/claude/readyscreen_test.go.
 
 // startInBypassPane makes herdr open pane w1:p2 for a start into workspace w1, with a claude whose screen is first
 // the Bypass Permissions confirmation and, after any keys, its empty input box.
@@ -112,7 +93,7 @@ func TestBypassConfirmationThatStaysIsReported(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "stayed on screen") {
 		t.Fatalf("err %v", err)
 	}
-	if got := len(f.trace("pane.send_keys")); got != bypassConfirmTries {
+	if got := len(f.trace("pane.send_keys")); got != claude.BypassConfirmTries {
 		t.Errorf("chose Yes %d times", got)
 	}
 	if got := f.trace("agent.prompt"); len(got) != 0 {
@@ -250,6 +231,59 @@ func TestHeldFirstMessageRechecksTheBoxUnderTheTypingLock(t *testing.T) {
 	n.dialogWait.Wait()
 	if got := f.trace("agent.prompt"); len(got) != 0 {
 		t.Errorf("held first message typed after another one: %v", got)
+	}
+}
+
+// A herdr-core that cannot stream a terminal to a watcher (0.1.16) gives its screen without colors only. The held
+// first message still goes in, once, when the trust dialog is answered: every look asked for a colored screen, was
+// refused, and the session stayed listed as blocked by a dialog no longer there. A draft keeps it out as with colors.
+func TestHeldFirstMessageGoesInWithoutColoredReads(t *testing.T) {
+	withFirstAfterDialog(t, 10*time.Second, 20*time.Millisecond)
+	n, _, hc, home := hcNode(t)
+	writeClaudePID(t, home, 4242, sidA)
+	hc.handle("terminal.send", func(p map[string]any) any {
+		writeUserLine(t, home, hcCwd, sidA, str(p["text"])) // a new session's transcript starts with it
+		return map[string]any{}
+	})
+	polls := func(method string) {
+		t.Helper()
+		from := len(hc.trace(method))
+		for deadline := time.Now().Add(5 * time.Second); len(hc.trace(method)) < from+3; runtime.Gosched() {
+			if time.Now().After(deadline) {
+				t.Fatalf("the held first message made no %s calls", method)
+			}
+		}
+	}
+	show := func(state, fixture string) {
+		hc.setScreen("t1", screenFixture(t, fixture))
+		hc.setTerminals(hcTerminal("t1", "claude-code", state, 4242, "claude", hcCwd, "", "", ""))
+	}
+
+	show("blocked", "claude-2.1.312-trust-162.txt")
+	blocked := &host.Agent{Agent: "claude", AgentStatus: proto.StatusBlocked}
+	if err := n.firstPrompt(t.Context(), "herdr-core:t1", sidA, "fix the build", blocked, ""); err != nil {
+		t.Fatal(err)
+	}
+	polls("terminal.get")
+	show("idle", "claude-2.1.312-typed-162.txt") // answered, and a draft typed at the computer
+	polls("terminal.read")
+	if got := hc.trace("terminal.send", "terminal.keys"); len(got) != 0 {
+		t.Fatalf("typed or pressed over the dialog or the draft: %v", got)
+	}
+	if l := byID(listSessions(t, n))[sidA]; l.Status != proto.StatusBlocked || l.AttentionReason != lostDialogHeld {
+		t.Fatalf("held session listed as %s: %s", l.Status, l.AttentionReason)
+	}
+
+	show("idle", "claude-2.1.312-empty-162.txt") // the box shows the new-session tip only
+	n.dialogWait.Wait()
+	assertTrace(t, hc.trace("terminal.send", "terminal.keys"), []string{
+		call("terminal.send", map[string]any{"terminal": "t1", "text": "fix the build"}),
+	})
+	if p, ok := n.lostFirst.get(sidA); ok {
+		t.Errorf("still marked lost: %s", p.why)
+	}
+	if l := byID(listSessions(t, n))[sidA]; l.Status == proto.StatusBlocked {
+		t.Errorf("still listed as blocked: %s", l.AttentionReason)
 	}
 }
 

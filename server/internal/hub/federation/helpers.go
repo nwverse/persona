@@ -40,6 +40,13 @@ func itoa(n int) string { return strconv.Itoa(n) }
 
 func isPlainEndpoint(e string) bool { return strings.HasPrefix(e, "http://") }
 
+// A loopback-only listener cannot accept the connections its LAN advertisement would invite.
+func loopbackOnly(listen string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(listen))
+	ip, _ := netip.ParseAddr(host)
+	return err == nil && (strings.EqualFold(host, "localhost") || ip.Unmap().IsLoopback())
+}
+
 func nonNilSlice[T any](s []T) []T {
 	if s == nil {
 		return []T{}
@@ -47,9 +54,12 @@ func nonNilSlice[T any](s []T) []T {
 	return s
 }
 
-// writeErr/writeJSON are the thin apierr wrappers the root uses.
+// writeErr/writeErrCode/writeJSON are the thin apierr wrappers the root uses.
 func writeErr(w http.ResponseWriter, status int, err error) { apierr.Write(w, status, err) }
-func writeJSON(w http.ResponseWriter, v any)                { apierr.WriteJSON(w, v) }
+func writeErrCode(w http.ResponseWriter, status int, code string, err error) {
+	apierr.WriteCode(w, status, code, err)
+}
+func writeJSON(w http.ResponseWriter, v any) { apierr.WriteJSON(w, v) }
 
 func clip(s string, n int) string { return textfmt.Clip(s, n) }
 func oneLine(s string) string     { return textfmt.OneLine(s) }

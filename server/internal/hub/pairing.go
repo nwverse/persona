@@ -1,13 +1,10 @@
 package hub
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -19,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -26,7 +24,6 @@ import (
 
 const (
 	pairLifetime     = 10 * time.Minute
-	pairGrace        = 2 * time.Minute
 	pairViaPerMember = 2
 	pairViaMaxTotal  = 4
 )
@@ -90,109 +87,77 @@ func newQRImage(text string) (*qrImage, error) {
 	return &qrImage{Size: size, Rows: rows}, nil
 }
 
-// webSignInBase checks the page address a device sends for the browser sign-in link: an absolute http(s) URL
-// without a fragment, since the token goes in one (`#token=`, which never reaches a server; web/src/lib/auth.ts).
-func webSignInBase(raw string) (string, error) { return httpauth.WebSignInBase(raw) }
-
-// pairRoutes are the pairing endpoints: short-lived pairing tokens for `personad hub pair`
-// (docs/archive/redesign/hub-changes.md 1.3), and for a signed-in device pairing another one (#2731).
-// Also a computer's code (machines_add.go): for a link computer there is, or one added now, from the master token over
-// loopback or a signed-in full device.
+// pairRoutes mounts the pairing endpoint through hub/httpauth, which owns registration, parsing,
+// validation, typed wire records and error mapping (H13, #34788). The Hub keeps the pairing code
+// core and computer-code orchestration and supplies them as narrow function ports.
 func (h *Hub) pairRoutes(api *http.ServeMux) {
-	api.HandleFunc("POST /api/v1/auth/pair-codes", func(w http.ResponseWriter, r *http.Request) {
-		who := principalOf(r.Context())
-		fromDevice := who.ID != ""
-		source := h.sourceOf(r)
-		if fromDevice {
-			// A device with full access can already add devices (POST /api/v1/auth/tokens); this code is safer to
-			// hand over: it expires in ten minutes and is traded once. Not from a pairing code itself (no chain of
-			// codes), the watch, a link, a peer or an extension.
-			if !mayTrust(who) {
-				writeErr(w, http.StatusForbidden, errors.New("this device may not pair other devices"))
-				return
+	httpauth.RegisterPairCodeRoute(api, h.pairCodeDeps())
+}
+
+func (h *Hub) pairCodeDeps() httpauth.PairCodeDeps {
+	return httpauth.PairCodeDeps{
+		Caller: func(r *http.Request) httpauth.PairCaller {
+			who := principalOf(r.Context())
+			return httpauth.PairCaller{
+				ID:       who.ID,
+				Name:     who.Name,
+				Trusted:  mayTrust(who),
+				Loopback: h.sourceOf(r) == sourceLoopback,
 			}
-		} else if source != sourceLoopback {
-			writeErr(w, http.StatusForbidden, errors.New("pairing codes require the master token over loopback"))
-			return
-		}
-		if h.store == nil {
-			writeErr(w, http.StatusServiceUnavailable, errors.New("no database"))
-			return
-		}
-		// {"machine": id} makes a code for that link machine's persona-link (link.go), {"add": {…}} adds the computer
-		// first (machines_add.go); no body, one for an app.
-		var req struct {
-			Machine string             `json:"machine"`
-			Add     *machineAddRequest `json:"add"`
-			Web     string             `json:"web"`
-		}
-		b, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<10))
-		if readErr != nil {
-			writeBodyErr(w, readErr, readErr)
-			return
-		}
-		if len(bytes.TrimSpace(b)) > 0 {
-			if err := json.Unmarshal(b, &req); err != nil {
-				writeErr(w, http.StatusBadRequest, err)
-				return
+		},
+		StoreAvailable: func() bool { return h.store != nil },
+		ServeComputerCode: func(w http.ResponseWriter, r *http.Request, fromDevice bool, machine string, add *httpauth.MachineAddRequest) {
+			who := principalOf(r.Context())
+			var rootAdd *machineAddRequest
+			if add != nil {
+				rootAdd = &machineAddRequest{ID: add.ID, Name: add.Name, OS: add.OS, Icon: add.Icon, Manager: add.Manager}
 			}
-		}
-		if req.Machine != "" || req.Add != nil {
-			if req.Web != "" {
-				writeErr(w, http.StatusBadRequest, errors.New("web is for a code that pairs an app or a browser"))
-				return
+			h.serveComputerCode(w, r, who, fromDevice, machine, rootAdd)
+		},
+		IsMember:     h.isMember,
+		MeshPairCode: h.meshPairCode,
+		NewAppPairCode: func(ctx context.Context, primary string) (*httpauth.PairCode, error) {
+			p, err := h.newPairCodeAt(ctx, "", primary)
+			if err != nil {
+				return nil, err
 			}
-			if req.Machine != "" && req.Add != nil {
-				writeErr(w, http.StatusBadRequest, errors.New("machine or add, not both (add.id names the computer to add)"))
-				return
-			}
-			h.serveComputerCode(w, r, who, fromDevice, req.Machine, req.Add)
-			return
-		}
-		web := ""
-		if req.Web != "" {
-			var err error
-			if web, err = webSignInBase(req.Web); err != nil {
-				writeErr(w, http.StatusBadRequest, err)
-				return
-			}
-		}
-		var p *pairCode
-		var err error
-		member := h.isMember()
-		if member {
-			// An app pairs with the center: devices are the center's (plan-hub-center.md 3).
-			p = &pairCode{}
-			err = h.meshCall(r.Context(), h.centerID(), "pair.code", map[string]any{}, p)
-		} else {
-			primary := h.cfg.PublicURL
-			if source == sourceLoopback {
-				primary = h.appPairURL()
-			}
-			p, err = h.newPairCodeAt(r.Context(), "", primary)
-		}
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
-			return
-		}
-		reply := pairCodeReply{pairCode: p}
-		if reply.QR, err = newQRImage(p.PairURL); err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
-			return
-		}
-		if web != "" {
-			reply.WebURL = web + "#token=" + url.QueryEscape(p.Token)
-			if reply.WebQR, err = newQRImage(reply.WebURL); err != nil {
-				writeErr(w, http.StatusInternalServerError, err)
-				return
-			}
-		}
-		if fromDevice {
-			h.logf("pairing code made by device %q (%s)", who.Name, who.ID)
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, reply)
-	})
+			return pairCodeToHTTP(p), nil
+		},
+		AppPairURL: h.appPairURL,
+		PublicURL:  func() string { return h.cfg.PublicURL },
+		Logf:       h.logf,
+	}
+}
+
+// meshPairCode asks the center for the app pairing code on a member hub.
+func (h *Hub) meshPairCode(ctx context.Context) (*httpauth.PairCode, error) {
+	p := &pairCode{}
+	if err := h.peerComponent().MeshCall(ctx, h.centerID(), "pair.code", map[string]any{}, p); err != nil {
+		return nil, err
+	}
+	return pairCodeToHTTP(p), nil
+}
+
+// pairCodeToHTTP maps the root pairing code core to the httpauth wire record across the port boundary.
+func pairCodeToHTTP(p *pairCode) *httpauth.PairCode {
+	if p == nil {
+		return nil
+	}
+	return &httpauth.PairCode{
+		Token:     p.Token,
+		ExpiresAt: p.ExpiresAt,
+		URL:       p.URL,
+		HubID:     p.HubID,
+		FP:        p.FP,
+		FPNext:    p.FPNext,
+		TLSPort:   p.TLSPort,
+		Alt:       p.Alt,
+		Via:       p.Via,
+		ViaFP:     p.ViaFP,
+		ViaFPNext: p.ViaFPNext,
+		Machine:   p.Machine,
+		PairURL:   p.PairURL,
+	}
 }
 
 // appPairURL replaces the default bare hostname for local app pairing on an IPv6 LAN.
@@ -261,7 +226,7 @@ func (h *Hub) newPairCodeAt(ctx context.Context, machine, primary string) (*pair
 	default:
 		p.Alt = append(p.Alt, h.pairCandidates()...)
 	}
-	if machine != "" && p.FP != "" && h.hasMeshMembers() {
+	if machine != "" && p.FP != "" && h.peerComponent().HasMeshMembers() {
 		if tunnelURL := h.linkTunnelURL(); tunnelURL != "" {
 			if tunnelURL != p.URL && !slices.Contains(p.Alt, tunnelURL) {
 				p.Alt = append(p.Alt, tunnelURL)
@@ -341,33 +306,29 @@ func localPairMDNSHost(ctx context.Context) string {
 // pairViaCandidates collects public HTTPS endpoints and aligned per-member SPKI pins from online mesh members
 // that recognize this hub as center.
 func (h *Hub) pairViaCandidates() ([]string, []string, []string) {
-	v := h.meshView()
+	v := h.topologyView()
 	if v == nil || !h.isCenter() {
 		return nil, nil, nil
 	}
 	self := h.hubID()
 	var members []httpauth.PairViaMember
-	for _, id := range v.reachableIDs() {
+	for _, id := range v.ReachableIDs() {
 		if id == self {
 			continue
 		}
-		vh := v.hubs[id]
-		if vh == nil || !vh.reachable || vh.rec == nil || vh.rec.Center != self {
+		vh := v.Hub(id)
+		if vh == nil || !vh.Reachable || vh.Rec == nil || vh.Rec.Center != self {
 			continue
 		}
 		p, paired := h.pairedWith(id)
-		fp, fpNext := federation.ResolvedMemberPins(p, paired, vh.rec.FP, vh.rec.FPNext)
-		members = append(members, httpauth.NewPairViaMember(vh.rec.Endpoints, vh.rec.TLSPort, fp).WithFPNext(fpNext))
+		fp, fpNext := federation.ResolvedMemberPins(p, paired, vh.Rec.FP, vh.Rec.FPNext)
+		members = append(members, httpauth.NewPairViaMember(vh.Rec.Endpoints, vh.Rec.TLSPort, fp).WithFPNext(fpNext))
 	}
 	return httpauth.SelectPairViaWithNext(members, pairViaPerMember, pairViaMaxTotal)
 }
 
 func pairExpires(p *db.PairToken) time.Time {
-	until := p.ExpiresAt
-	if p.UsedAt != nil && p.UsedAt.Add(pairGrace).Before(until) {
-		until = p.UsedAt.Add(pairGrace)
-	}
-	return until
+	return httpauth.PairExpires(p)
 }
 
 // expiringContext returns a context canceled when until is reached (or immediately when already elapsed).
@@ -420,7 +381,7 @@ func (h *Hub) notifyPairing(name, credential string) {
 		return
 	}
 	h.push.sendLocalized(func(l i18n.Lang) map[string]any {
-		return devicePairedPayload(l, name, credential)
+		return pushburst.DevicePairedPayload(l, name, credential)
 	}, "", nil)
 }
 

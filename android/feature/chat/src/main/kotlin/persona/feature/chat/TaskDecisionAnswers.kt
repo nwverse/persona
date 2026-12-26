@@ -42,6 +42,8 @@ import persona.core.domain.tasks.blockedChoice
 import persona.core.domain.tasks.blockedDecisionChoice
 import persona.core.domain.tasks.blockedDecisionTerminal
 import persona.core.domain.tasks.confirmsOptions
+import persona.core.domain.tasks.decisionEffect
+import persona.core.domain.tasks.structuredQuestion
 import persona.core.domain.tasks.decisionOptions
 import persona.core.domain.tasks.fallback
 import persona.core.domain.tasks.fixedResponses
@@ -73,7 +75,7 @@ private data class BlockedRefusalState(
  * A decision answered on its row (#3804, docs/assistant/todos.md "Decisions the owner can answer"; the web's DecisionRow):
  * what is to be decided, where the task came from and stands in one line, each option with what it leads to (the
  * recommended one first and marked, and each option row directly clickable to choose or confirm it), what happens when
- * nobody answers, then the options as buttons, "Other…" (opens the task to answer in words) and a menu with the options
+ * nobody answers, then the options as buttons, "Other..." (opens the task to answer in words) and a menu with the options
  * that do not fit and the fixed answers. An option of a step that cannot be undone or that others will see takes two
  * presses: the first arms it ("Confirm: <option>" on the action bar and "Tap again to confirm" on the option row). Every
  * answer goes through the accept route with the round the owner read.
@@ -292,6 +294,10 @@ internal fun TaskDecisionAnswers(
             reason = ep.reason,
             overrideMode = executionOverrides[index],
             revision = ep.revision,
+            requestedMode = ep.mode,
+            machineName = ep.machine?.takeIf(String::isNotBlank)?.let(host.machineName),
+            launcher = ep.launcher?.takeIf(String::isNotBlank),
+            unverifiedCause = ep.unverifiedCause?.raw, surface = ExecutionPermissionSurface.Decision,
         )
     }
     fun choose(index: Int) {
@@ -348,7 +354,10 @@ internal fun TaskDecisionAnswers(
         ) {
             if (onOpen != null) Text(todo.title, style = type.caption, color = palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
-                cardLinkAnnotatedString(ask.asked, inlineCodeStyle = true),
+                cardLinkAnnotatedString(
+                    if (isBlockedOrRefused) ask.asked else ask.structuredQuestion,
+                    inlineCodeStyle = true,
+                ),
                 Modifier.testTag("decision-question"),
                 style = type.bodyStrong,
                 color = palette.ink,
@@ -369,6 +378,13 @@ internal fun TaskDecisionAnswers(
             }
             if (ask.forBriefing) ForBriefingMark()
             TodoCardLinks(ask.links, ask.link)
+            DecisionVisualEvidenceSection(
+                todoId = todo.id,
+                evidence = ask.visualEvidence,
+                manager = todo.manager ?: host.manager,
+                todoImages = host.tasks,
+                testTagPrefix = "decision-visual-evidence-${todo.id}",
+            )
             if (!isBlockedOrRefused) {
                 Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.sm)) {
                     options.forEachIndexed { index, option ->
@@ -397,14 +413,14 @@ internal fun TaskDecisionAnswers(
                                         Modifier.weight(1f, fill = false),
                                         style = type.callout,
                                         color = palette.ink,
-                                        maxLines = if (expanded) Int.MAX_VALUE else 2,
+                                        maxLines = if (expanded || !option.dropsFindings.isNullOrEmpty()) Int.MAX_VALUE else 2,
                                         overflow = TextOverflow.Ellipsis,
                                         onTextLayout = { result -> if (!expanded) optionOverflow[index * 2] = result.hasVisualOverflow },
                                     )
                                 }
                                 if (index == 0) JTag(stringResource(R.string.chat_decision_recommended))
                             }
-                            option.leadsTo?.takeIf { it.isNotBlank() && option.executionPermission == null }?.let {
+                            option.decisionEffect.takeIf { it.isNotBlank() && option.executionPermission == null }?.let {
                                 ExactLinkTouchBounds {
                                     Text(
                                         cardLinkAnnotatedString(it),
@@ -415,6 +431,15 @@ internal fun TaskDecisionAnswers(
                                         onTextLayout = { result -> if (!expanded) optionOverflow[index * 2 + 1] = result.hasVisualOverflow },
                                     )
                                 }
+                            }
+                            option.dropsFindings?.takeIf { it.isNotEmpty() }?.let { ids ->
+                                Text(stringResource(R.string.chat_decision_findings_to_drop), style = type.callout, color = palette.ink)
+                                Text(
+                                    ids.joinToString("\n"),
+                                    Modifier.fillMaxWidth().testTag("decision-drops-$index"),
+                                    style = type.caption,
+                                    color = palette.ink,
+                                )
                             }
                             executionChoiceFor(index)?.let { execChoice ->
                                 ExecutionPermissionBox(
@@ -513,7 +538,7 @@ internal fun TaskDecisionAnswers(
                                 val exec = executionChoiceFor(index)
                                 JAction(
                                     if (armed == index) stringResource(R.string.chat_decision_confirm, option.label) else option.label,
-                                    subtitle = if (option.executionPermission == null) option.leadsTo?.takeIf(String::isNotBlank) else null,
+                                    subtitle = if (option.executionPermission == null) option.decisionEffect.takeIf(String::isNotBlank) else null,
                                     enabled = enabled && exec?.isBlocked != true,
                                 ) { choose(index) }
                             },

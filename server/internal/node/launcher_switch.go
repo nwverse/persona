@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +14,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -447,7 +449,7 @@ func (n *Node) checkSwitchConfigDir(id, launcher, dir string, known bool) error 
 // shell answered: what a launcher that sets no directory of its own runs claude with in a terminal. A variable so tests
 // stay shell-free.
 var loginShellConfigDir = func(ctx context.Context) (string, bool) {
-	ctx, cancel := context.WithTimeout(ctx, onboardingShellEnvTimeout)
+	ctx, cancel := context.WithTimeout(ctx, claude.OnboardingShellEnvTimeout)
 	defer cancel()
 	out, err := loginShell(ctx, localEnvironmentRead("CLAUDE_CONFIG_DIR", "__PERSONA_CONFIG_DIR__")).Output()
 	if err != nil {
@@ -478,7 +480,7 @@ func (n *Node) launcherClaudeDir(ctx context.Context, launcher string) (string, 
 		in.SessionScopeDir, in.SessionScopeOK = n.sessionScope.claude, true
 	}
 	if l, managed := n.managedLauncher(launcher); managed {
-		in.Managed = true
+		in.Managed, in.Local = true, l.Local
 		if d, set := providerEnv(l, "", "", false)["CLAUDE_CONFIG_DIR"]; set {
 			in.ManagedConfigDir, in.ManagedConfigSet = d, true
 		}
@@ -498,12 +500,12 @@ func (n *Node) launcherClaudeDir(ctx context.Context, launcher string) (string, 
 func (n *Node) switchModel(launcher, cwd, dir string, dirKnown bool) (string, bool) {
 	if l, managed := n.managedLauncher(launcher); managed {
 		env := providerEnv(l, "", "", false)
-		for _, k := range claudeModelVars {
+		for _, k := range nodeassistant.ClaudeModelVars() {
 			if env[k] != "" {
 				return "", true
 			}
 		}
-		return "", false
+		return "", modelswitch.LocalNamesModel(l)
 	}
 	if !dirKnown {
 		dir = n.defaultClaudeDir()
@@ -556,6 +558,12 @@ func (n *Node) switchNowElsewhere(method, id string, params json.RawMessage) err
 // drops the switch; so does a failed switch, as for a message. A session that is not running, with launcher given
 // (from: the one the caller saw it on), has its record pointed at that launcher instead (retargetStopped).
 func (n *Node) switchIdle(ctx context.Context, id, launcher, from, model string) error {
+	if err := n.awaitStateLoaded(ctx); err != nil {
+		return err
+	}
+	if n.isVisitorSession(id) {
+		return refusal(proto.CodeSwitchUnsupported, "visitor sessions cannot switch launchers", nil)
+	}
 	unlock, err := n.inputTurn(ctx, id)
 	if err != nil {
 		return err

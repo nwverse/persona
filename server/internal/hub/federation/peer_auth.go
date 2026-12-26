@@ -219,10 +219,9 @@ func (h *peer) sendRevocations(to []string) {
 
 // recordOf is the newest record of a hub (nil when none is held).
 func (h *peer) recordOf(id string) *Record {
-	ms := h.Mesh
-	ms.Mu.Lock()
-	defer ms.Mu.Unlock()
-	return (*ms.Records)[id]
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.records[id]
 }
 
 // The durable delete and revocation identify a single pairing generation.

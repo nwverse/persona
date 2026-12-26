@@ -598,7 +598,7 @@ test('Wave 73: form_config.json 2*2 AgentsPulse, 4-locale i18n parity & UI gover
   const clientSrc = readText('ets/models/ClientModel.ets');
   assert.match(clientSrc, /if \(sourceScope !== currentScope \|\| sourceEpoch !== this\.widgetMeetingsEpoch\) return;/);
   const connectionSrc = readText('ets/models/ClientConnectionController.ets');
-  const demo = clientSrc.match(/  useDemo\(\): void \{[\s\S]*?\n  \}/)[0];
+  const demo = clientSrc.match(/  private async activateDemo\(\): Promise<void> \{[\s\S]*?\n  \}/)[0];
   assert.equal((demo.match(/this\.resetWidgetMeetings\(\)/g) || []).length, 1);
   assert.equal((connectionSrc.match(/this\.host\.resetWidgetMeetings\(\)/g) || []).length, 3);
   const overviewSrc = readText('ets/models/OverviewModel.ets');
@@ -696,7 +696,7 @@ test('Wave 73: runtime async meeting race, dispatchXiaoYiRoute owner-scoping & A
   const dispatchFn = new Function(
     'Wire', 'deviceFeatures', 'formatSharedDraftText', 'tr',
     stripTypeScriptTypes(rhSrc.slice(dStart, dEnd).replace(/^export\s+/, ''), { mode: 'strip' }) + '\nreturn dispatchXiaoYiRoute;'
-  )(wireMock, { canStartVoice: () => true, voiceCallsOffer: false }, () => '', (k) => k);
+  )(wireMock, { canStartVoice: () => true }, () => '', (k) => k);
 
   const runDispatch = async (routeObj, currentProfile, switchOk) => {
     const spaces = [];
@@ -722,7 +722,6 @@ test('Wave 73: runtime async meeting race, dispatchXiaoYiRoute owner-scoping & A
       newConversation: () => {},
       routeOverview: () => {},
       openLinkedResource: () => {},
-      openSpeechSetup: () => {},
       openSettings: () => {},
       openPhoneSettingsPage: () => {},
       openInboxHistory: () => {},

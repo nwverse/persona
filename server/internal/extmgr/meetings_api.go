@@ -6,12 +6,14 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/meetings"
@@ -125,8 +127,36 @@ func (h *Manager) meetingsCaller(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+// manualGrantMessage renders the manual-setup sentence in the request's language, using the same localization
+// apierr.CodeBody applies to the error body.
+func manualGrantMessage(w http.ResponseWriter, code string, manual *meetingwire.ManualRedirectError) string {
+	msg := i18n.Err("hub-meetings.err_grant_manual_no_console", i18n.Args{"redirect_uri": manual.RedirectURI})
+	if manual.ConsoleURL != "" {
+		msg = i18n.Err("hub-meetings.err_grant_manual", i18n.Args{"redirect_uri": manual.RedirectURI, "console_url": manual.ConsoleURL})
+	}
+	body := apierr.CodeBody(w, http.StatusServiceUnavailable, code, msg)
+	message, _ := body["error"].(string)
+	return message
+}
+
+// writeMeetingsManualGrantErr answers calendar_grant_unavailable with the generated MeetingsError carrying the manual
+// redirect fields; optional fields the provider did not return stay omitted by omitempty.
+func writeMeetingsManualGrantErr(w http.ResponseWriter, manual *meetingwire.ManualRedirectError) {
+	const code = codeMeetingsGrantUnavailable
+	message := manualGrantMessage(w, code, manual)
+	writeWireError(w, http.StatusServiceUnavailable, code, message, meetingwire.MeetingsError{
+		Message:      message,
+		Code:         meetingwire.MeetingsErrorCode(code),
+		Manual:       true,
+		RedirectUri:  manual.RedirectURI,
+		ConsoleURL:   manual.ConsoleURL,
+		AuthorizeURL: manual.AuthorizeURL,
+	})
+}
+
 // writeMeetingsErr answers err of the meetings layer as its refusal.
 func writeMeetingsErr(w http.ResponseWriter, err error) {
+	var manual *meetingwire.ManualRedirectError
 	switch {
 	case errors.Is(err, meetingwire.ErrOff):
 		writeErrCode(w, http.StatusConflict, codeMeetingsOff, i18n.Err("hub-meetings.err_off"))
@@ -134,6 +164,10 @@ func writeMeetingsErr(w http.ResponseWriter, err error) {
 		writeErrCode(w, http.StatusBadRequest, codeMeetingsInvalid, i18n.Err("hub-meetings.err_input"))
 	case errors.Is(err, meetingwire.ErrNotFound):
 		writeErrCode(w, http.StatusNotFound, codeMeetingsNotFound, i18n.Err("hub-meetings.err_not_found"))
+	case errors.As(err, &manual):
+		writeMeetingsManualGrantErr(w, manual)
+	case errors.Is(err, meetingwire.ErrGrantRetry):
+		writeErrCode(w, http.StatusServiceUnavailable, codeMeetingsUnavailable, i18n.Err("hub-meetings.err_grant_retry"))
 	case errors.Is(err, meetingwire.ErrGrantUnavailable):
 		writeErrCode(w, http.StatusServiceUnavailable, codeMeetingsGrantUnavailable, i18n.Err("hub-meetings.err_grant_unavailable"))
 	case errors.Is(err, meetingwire.ErrNotReady), errors.Is(err, meetingwire.ErrAccountChanged):
@@ -215,6 +249,14 @@ func (h *Manager) getMeetingsUpcoming(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, out)
 }
 
+// validGrantRedirectURL reports whether raw is an absolute http(s) URL without credentials, query, fragment or "..".
+// Provider-specific return paths (such as Feishu's /lark-oauth) are enforced by the provider layer.
+func validGrantRedirectURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" &&
+		!strings.Contains(u.Path, "..") && u.User == nil && u.Fragment == "" && u.RawQuery == ""
+}
+
 // postMeetingsCalendarGrant is POST /api/v1/meetings/calendar-grant.
 func (h *Manager) postMeetingsCalendarGrant(w http.ResponseWriter, r *http.Request) {
 	if !h.meetingsCaller(w, r) {
@@ -224,7 +266,12 @@ func (h *Manager) postMeetingsCalendarGrant(w http.ResponseWriter, r *http.Reque
 	if !readMeetingsBody(w, r, &req) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), meetingsRequestTimeout)
+	req.RedirectUri = strings.TrimSpace(req.RedirectUri)
+	if req.RedirectUri != "" && !validGrantRedirectURL(req.RedirectUri) {
+		writeMeetingsErr(w, meetingwire.ErrBadInput)
+		return
+	}
+	ctx, cancel := context.WithTimeout(meetingwire.WithCalendarGrantRedirect(r.Context(), req.RedirectUri), meetingsRequestTimeout)
 	defer cancel()
 	out, err := h.meetings().AskCalendarGrant(ctx, req.Provider)
 	if err != nil {

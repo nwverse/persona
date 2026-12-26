@@ -39,6 +39,11 @@ export function cx(...c: (string | false | null | undefined)[]) {
   return c.filter(Boolean).join(" ");
 }
 
+/** The light that passes over a `chat-shimmer` label (styles.css): last in the label, with the label's own words. */
+export function ShimmerBand({ text }: { text: string }) {
+  return <span aria-hidden className="chat-shimmer-band" data-text={text} />;
+}
+
 // A light sweep across a label: work in progress.
 export function Shimmer({ children, className = "" }: { children: React.ReactNode; className?: string }) {
   return (
@@ -352,7 +357,7 @@ export function Pill({ children, tone, animated, wrap, size, className, title, .
  *  that needs its grayed state drawn more clearly); without it the switch is as before. */
 /** The one on/off switch, iOS-style (#3675): a green or grey track and a white knob with a soft shadow and no ring
  *  (`--switch-on`, `--switch-off`, `--shadow-knob`). The `switch` class gives it a pill-shaped ring on keyboard focus only. */
-export function Switch({ on, onChange, disabled, label, className, describedBy, title, "data-ui-placement": dataUiPlacement }: { on: boolean; onChange: (on: boolean) => void; disabled?: boolean; label: string; className?: string; describedBy?: string; title?: string; "data-ui-placement"?: string }) {
+export function Switch({ on, onChange, disabled, label, className, describedBy, title, testId, "data-ui-placement": dataUiPlacement }: { on: boolean; onChange: (on: boolean) => void; disabled?: boolean; label: string; className?: string; describedBy?: string; title?: string; testId?: string; "data-ui-placement"?: string }) {
   return (
     <button
       type="button"
@@ -361,6 +366,7 @@ export function Switch({ on, onChange, disabled, label, className, describedBy, 
       aria-label={label}
       aria-describedby={describedBy}
       title={title}
+      data-testid={testId}
       disabled={disabled}
       {...(dataUiPlacement ? { "data-ui-placement": dataUiPlacement } : {})}
       onClick={() => onChange(!on)}
@@ -480,8 +486,10 @@ export function Menu({
   align = "left",
   side = "bottom",
   width = 208,
+  maxHeight,
   header,
   search,
+  topSlot,
   embedded,
   headerAsWritten = false,
   focusScoped = false,
@@ -496,8 +504,12 @@ export function Menu({
   align?: "left" | "right";
   side?: "top" | "bottom";
   width?: number;
+  /** Caps the menu's height in px; the list scrolls inside it and placement bounds it further by the room on its side. */
+  maxHeight?: number;
   header?: string;
   search?: React.ReactNode;
+  /** Optional interactive content shown above menu rows without suppressing menu focus. */
+  topSlot?: React.ReactNode;
   /** Accessible name for a flat radio group. Its containing sheet owns placement, dismissal and focus. */
   embedded?: string;
   /** The header is or holds a name (a space's, a tab's, a worktree's): drawn as written. A label header is drawn in
@@ -522,6 +534,7 @@ export function Menu({
   const asking = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const loads = useRef(0);
   const rows = useRef<(HTMLElement | null)[][]>([]);
+  const panelEls = useRef<(HTMLDivElement | null)[]>([]);
   // The highlight last moved by a key, not the pointer: a row it lands on past a cut edge is scrolled into view
   const keyed = useRef(false);
   // What had the focus as the menu opened (its button, a row's ⋯), read on the first render, before a row can take it.
@@ -566,6 +579,19 @@ export function Menu({
   });
   const live = useRef({ levels, actives, subs, confirming, renaming, busy, embedded });
   live.current = { levels, actives, subs, confirming, renaming, busy, embedded };
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const closedDetachedAnchor = useRef<HTMLElement | null>(null);
+  const closeForDetachedAnchor = () => {
+    if (embedded || point || !anchor || anchor.isConnected) return;
+    if (closedDetachedAnchor.current === anchor) return;
+    closedDetachedAnchor.current = anchor;
+    onCloseRef.current();
+  };
+  useLayoutEffect(() => {
+    if (anchor?.isConnected) closedDetachedAnchor.current = null;
+    else closeForDetachedAnchor();
+  });
 
   const setActive = (depth: number, index: number) => {
     const it = live.current.levels[depth]?.[index];
@@ -707,11 +733,12 @@ export function Menu({
     const key = (e: KeyboardEvent) => {
       const { levels: ls, actives: act, subs: open, renaming: renamed } = live.current;
       if (composing(e) || renamed) return; // an input in the menu takes its own keys
-      const t = e.target as HTMLElement | null;
+      const t = e.target;
+      const el = t instanceof Element ? t : null;
       if (live.current.embedded) {
         // Leave Tab, activation, typing and dismissal to the surrounding form.
-        if (!t || t.closest("[data-menu]")?.getAttribute("data-menu") !== id) return;
-        const index = rows.current[0]?.indexOf(t) ?? -1;
+        if (!el || el.closest("[data-menu]")?.getAttribute("data-menu") !== id) return;
+        const index = rows.current[0]?.indexOf(el as HTMLElement) ?? -1;
         const move = keyIntent(e, ls[0], index, 0);
         if (move.type === "move") {
           e.preventDefault();
@@ -719,12 +746,14 @@ export function Menu({
         }
         return;
       }
-      if (focusScoped && t !== anchor && t?.closest("[data-menu]")?.getAttribute("data-menu") !== id) return;
-      const typing = Boolean(t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable));
+      if (focusScoped && t !== anchor && el?.closest("[data-menu]")?.getAttribute("data-menu") !== id) return;
+      const typing = Boolean(el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || (el as HTMLElement).isContentEditable));
       // a field elsewhere on the page keeps its letters and its Backspace
       if (typing && (e.key.length === 1 || e.key === "Backspace" || e.key === "Delete")) return;
       if (t instanceof HTMLInputElement && t.closest("[data-menu-search]") &&
           (e.key === "Home" || e.key === "End" || (e.key === "Escape" && t.value))) return;
+      const inTopSlot = Boolean(el?.closest("[data-menu-top-slot]"));
+      if (inTopSlot && (e.key === "Enter" || e.key === " ")) return;
       const depth = open.length;
       const intent = keyIntent(e, ls[depth], act[depth] ?? -1, depth);
       if (intent.type === "none") return;
@@ -740,9 +769,13 @@ export function Menu({
       if (intent.type === "close") {
         handBack(); // a row the pointer chose to confirm may have it
         onClose();
-      } else if (intent.type === "back") closeSubsTo(depth - 1);
-      else if (intent.type === "move") setActive(depth, intent.index);
-      else choose(depth, intent.index, true);
+      } else if (intent.type === "back") {
+        if (inTopSlot) focusKeepingSelection(panelEls.current[depth] ?? null);
+        closeSubsTo(depth - 1);
+      } else if (intent.type === "move") {
+        if (inTopSlot) focusKeepingSelection(panelEls.current[depth] ?? null);
+        setActive(depth, intent.index);
+      } else choose(depth, intent.index, true);
     };
     addEventListener("pointerdown", down);
     addEventListener("keydown", key, true);
@@ -767,6 +800,10 @@ export function Menu({
     rows: (list: (HTMLElement | null)[]) => {
       rows.current[depth] = list;
     },
+    onPanel: (el: HTMLDivElement | null) => {
+      panelEls.current[depth] = el;
+    },
+    onTopSlotFocus: () => setActive(depth, -1),
     keyed,
     onHover: (i: number) => hover(depth, i),
     onEnter: () => clearTimeout(timer.current),
@@ -787,7 +824,7 @@ export function Menu({
 
   const panels = (
     <>
-      <MenuPanel {...panelProps(0)} embedded={embedded} takeFocus={!embedded && !search && !keepsTyping && subs.length === 0} place={{ anchor, point, align, side, width }} header={header} search={search} headerAsWritten={headerAsWritten} />
+      <MenuPanel {...panelProps(0)} embedded={embedded} takeFocus={!embedded && !search && !keepsTyping && subs.length === 0} place={{ anchor, point, align, side, width, maxHeight }} onAnchorLost={closeForDetachedAnchor} header={header} search={search} topSlot={topSlot} headerAsWritten={headerAsWritten} />
       {subs.map((s, i) => (
         <MenuPanel key={`${s.from}-${i}`} {...panelProps(i + 1)} takeFocus={!keepsTyping && i === subs.length - 1} place={{ rect: s.rect, width }} loading={s.loading} loadError={s.error} />
       ))}
@@ -818,8 +855,8 @@ function reveal(box: HTMLElement, row: HTMLElement) {
 }
 
 type Place =
-  | { anchor: HTMLElement | null; point?: { x: number; y: number }; align: "left" | "right"; side: "top" | "bottom"; width: number; rect?: undefined }
-  | { rect: { left: number; right: number; top: number; bottom: number }; width: number };
+  | { anchor: HTMLElement | null; point?: { x: number; y: number }; align: "left" | "right"; side: "top" | "bottom"; width: number; maxHeight?: number; rect?: undefined }
+  | { rect: { left: number; right: number; top: number; bottom: number }; width: number; maxHeight?: number };
 
 /** The trigger keeps the DOM focus only when it takes the typing: an input, a textarea, an editable, or a field that says
  *  it is a combobox, a textbox or a searchbox. All of those carry an implicit or explicit role (textbox, searchbox,
@@ -850,9 +887,28 @@ function focusKeepingSelection(panel: HTMLElement | null) {
   for (const r of kept) sel.addRange(r);
 }
 
+function isZeroRect(r: DOMRect): boolean {
+  return r.left === 0 && r.right === 0 && r.top === 0 && r.bottom === 0 && r.width === 0 && r.height === 0;
+}
+
+/** True when `el` can no longer supply a real viewport rect (detached, hidden, non-finite, or collapsed to origin). */
+function hasInvalidAnchor(el: HTMLElement, r: DOMRect, hadValidRect: boolean): boolean {
+  if (!el.isConnected) return true;
+  if (!Number.isFinite(r.left) || !Number.isFinite(r.right) || !Number.isFinite(r.top) || !Number.isFinite(r.bottom)) return true;
+  for (let cur: HTMLElement | null = el; cur; cur = cur.parentElement) {
+    if (cur.hidden || cur.style.display === "none") return true;
+  }
+  if (typeof getComputedStyle === "function" && getComputedStyle(el).display === "none") return true;
+  if (!isZeroRect(r)) return false;
+  if (hadValidRect) return true;
+  // In a real layout engine (unlike jsdom's unmocked 0×0 elements), zero rect + no client rects means not rendered.
+  if (typeof document !== "undefined" && document.body?.getClientRects().length > 0 && el.getClientRects().length === 0) return true;
+  return false;
+}
+
 /** One level of a menu: the rows, the highlight gliding under them, a rename input or a failure where they call for it. */
 function MenuPanel({
-  id, depth, inSidePanel, items, active, confirming, renaming, busy, failure, rows: report, keyed, place, header, search, embedded, headerAsWritten, loading, loadError,
+  id, depth, inSidePanel, items, active, confirming, renaming, busy, failure, rows: report, onPanel, onTopSlotFocus, keyed, place, onAnchorLost, header, search, topSlot, embedded, headerAsWritten, loading, loadError,
   onHover, onEnter, onLeave, onChoose, onRename, onCancelRename, takeFocus,
 }: {
   id: string;
@@ -865,11 +921,15 @@ function MenuPanel({
   busy: string | null;
   failure?: string;
   rows: (list: (HTMLElement | null)[]) => void;
+  onPanel?: (el: HTMLDivElement | null) => void;
+  onTopSlotFocus?: () => void;
   /** The highlight last moved by a key (Menu's): then a row past a cut edge scrolls into view. */
   keyed: { readonly current: boolean };
   place: Place;
+  onAnchorLost?: () => void;
   header?: string;
   search?: React.ReactNode;
+  topSlot?: React.ReactNode;
   embedded?: string;
   headerAsWritten?: boolean;
   loading?: boolean;
@@ -884,6 +944,7 @@ function MenuPanel({
   takeFocus?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const topSlotRef = useRef<HTMLDivElement>(null);
   const els = useRef<(HTMLElement | null)[]>([]);
   const [box, setBox] = useState<{ top: number; height: number } | null>(null);
   const [pos, setPos] = useState<React.CSSProperties>({ visibility: "hidden" });
@@ -899,8 +960,19 @@ function MenuPanel({
     if (takeFocus && pos.visibility !== "hidden") focusKeepingSelection(ref.current);
   }, [takeFocus, pos.visibility]);
   // only lines to read (#4054): a popover that explains something, not a menu to choose from
-  const reading = !search && items.length > 0 && items.every((it) => it.note);
+  const reading = !search && !topSlot && items.length > 0 && items.every((it) => it.note);
   const root = place.rect === undefined;
+  const liveAnchor = !place.rect && !place.point ? place.anchor : null;
+  const anchorRef = useRef<HTMLElement | null>(liveAnchor);
+  const hadValidAnchorRect = useRef(false);
+  const anchorValidRef = useRef(true);
+  if (anchorRef.current !== liveAnchor) {
+    anchorRef.current = liveAnchor;
+    hadValidAnchorRect.current = false;
+    anchorValidRef.current = true;
+  }
+  const onAnchorLostRef = useRef(onAnchorLost);
+  onAnchorLostRef.current = onAnchorLost;
   // It grows from the edge next to what opened it, on the side it ended up (#23823): a menu with no room below its
   // button opens above it and comes up from its bottom edge, one with no room on the right grows from its right edge
   // (set with its place, before it is first painted)
@@ -909,9 +981,18 @@ function MenuPanel({
   useLayoutEffect(() => {
     const panel = ref.current;
     return () => {
-      if (panel && !embedded) leaveAsCopy(panel);
+      const anchor = anchorRef.current;
+      if (panel && !embedded && anchorValidRef.current && (!anchor || anchor.isConnected)) leaveAsCopy(panel);
     };
   }, [embedded]);
+
+  const measureMore = () => {
+    const el = ref.current;
+    if (!el) return;
+    const up = el.scrollTop > 0;
+    const down = el.scrollTop + el.clientHeight < el.scrollHeight - 1;
+    setMore((m) => (m.up === up && m.down === down ? m : { up, down }));
+  };
 
   useLayoutEffect(() => {
     if (embedded) return;
@@ -942,11 +1023,18 @@ function MenuPanel({
         const { x, y } = place.point;
         opener = { left: x, right: x, top: y };
         const right = x + Math.min(place.width, innerWidth - 16) + 8 > innerWidth; // no room on the right: it opens leftwards
-        at = placeMenu({ left: x, right: x, top: y, bottom: y }, h, { width: place.width, align: right ? "right" : "left", side: "bottom", screenW: innerWidth, screenH: innerHeight, view, gap: 0, beside: !narrow });
+        at = placeMenu({ left: x, right: x, top: y, bottom: y }, h, { width: place.width, align: right ? "right" : "left", side: "bottom", screenW: innerWidth, screenH: innerHeight, view, gap: 0, beside: !narrow, maxHeight: place.maxHeight });
       } else if (place.anchor) {
         const r = place.anchor.getBoundingClientRect();
+        if (hasInvalidAnchor(place.anchor, r, hadValidAnchorRect.current)) {
+          anchorValidRef.current = false;
+          if (!place.anchor.isConnected) onAnchorLostRef.current?.();
+          return;
+        }
+        if (!isZeroRect(r)) hadValidAnchorRect.current = true;
+        anchorValidRef.current = true;
         opener = r;
-        at = placeMenu(r, h, { width: place.width, align: place.align, side: place.side, screenW: innerWidth, screenH: innerHeight, view, beside: !narrow });
+        at = placeMenu(r, h, { width: place.width, align: place.align, side: place.side, screenW: innerWidth, screenH: innerHeight, view, beside: !narrow, maxHeight: place.maxHeight });
       } else return;
       const grow = growFrom(at, Math.min(h, at.maxHeight ?? h), opener, Boolean(place.rect));
       setFrom((was) => (was.origin === grow.origin && was.dy === grow.dy ? was : grow));
@@ -955,16 +1043,26 @@ function MenuPanel({
       setPos(maxHeight === undefined ? rest : { ...rest, maxHeight: `${maxHeight}px` });
     };
     reposition();
+    const onTopSlotResize = () => {
+      reposition();
+      measureMore();
+    };
+    let topSlotObserver: ResizeObserver | undefined;
+    if (topSlot && topSlotRef.current && typeof ResizeObserver === "function") {
+      topSlotObserver = new ResizeObserver(onTopSlotResize);
+      topSlotObserver.observe(topSlotRef.current);
+    }
     // An open menu keeps to where it belongs when the window or the visual viewport (a phone keyboard) resizes.
     const vv = window.visualViewport;
     window.addEventListener("resize", reposition);
     vv?.addEventListener("resize", reposition);
     return () => {
+      topSlotObserver?.disconnect();
       window.removeEventListener("resize", reposition);
       vv?.removeEventListener("resize", reposition);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- placed again when what decides its place or height changes
-  }, [embedded, place.rect, root ? place.anchor : null, root ? place.point?.x : 0, root ? place.point?.y : 0, place.width, items.length, narrow, loading, loadError]);
+  }, [embedded, place.rect, root ? place.anchor : null, root ? place.point?.x : 0, root ? place.point?.y : 0, place.width, place.maxHeight, items.length, narrow, loading, loadError, Boolean(topSlot)]);
 
   useLayoutEffect(() => {
     const el = els.current[active];
@@ -980,19 +1078,15 @@ function MenuPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `keyed` is a ref
   }, [active, renaming]);
 
-  const measureMore = () => {
-    const el = ref.current;
-    if (!el) return;
-    const up = el.scrollTop > 0;
-    const down = el.scrollTop + el.clientHeight < el.scrollHeight - 1;
-    setMore((m) => (m.up === up && m.down === down ? m : { up, down }));
-  };
   // eslint-disable-next-line react-hooks/exhaustive-deps -- measured again once placed, and when its rows change height
   useLayoutEffect(measureMore, [pos, items.length, renaming, failure, loading, loadError]);
 
   return (
     <div
-      ref={ref}
+      ref={(el) => {
+        ref.current = el;
+        onPanel?.(el);
+      }}
       role={embedded ? "radiogroup" : reading ? "dialog" : "menu"}
       tabIndex={-1}
       aria-label={embedded ?? (reading ? (header ?? items[0].label) : undefined)}
@@ -1006,6 +1100,7 @@ function MenuPanel({
     >
       {more.up && <div aria-hidden data-menu-more="up" className="pointer-events-none sticky top-0 z-20 -mb-6 h-6 bg-linear-to-b from-surface to-transparent" />}
       {search && <div data-menu-search className="sticky top-0 z-20 bg-surface p-1">{search}</div>}
+      {topSlot && <div ref={topSlotRef} data-menu-top-slot className="p-1" onFocusCapture={onTopSlotFocus}>{topSlot}</div>}
       {header && <div className={cx("px-2 pt-1.5 pb-1 text-[10.5px] font-medium tracking-[0.06em] text-ink-3", !headerAsWritten && "uppercase")}>{header}</div>}
       <div className="relative">
         {/* the highlight and the rows: the menu's 14 px corner less its 4 px padding (10 px), so a lit end row's
@@ -1108,7 +1203,9 @@ function MenuRow({ item: it, embedded, asking, working, refCb, onHover, onChoose
       onMouseEnter={onHover}
       onClick={onChoose}
       className={cx(
-        "relative z-10 flex w-full items-center gap-2 rounded-[10px] px-2 pointer-coarse:min-h-11 text-left text-[12.5px] disabled:opacity-40",
+        "relative z-10 flex w-full items-center gap-2 rounded-[10px] px-2 pointer-coarse:min-h-11 text-left text-[12.5px]",
+        // a greyed row's explanation is often why it is greyed: only what surrounds it fades
+        detail ? "menu-why" : "disabled:opacity-40",
         embedded ? "min-h-11 py-1.5 text-meta" : it.wrap || detail ? "min-h-8 py-1.5" : "h-8",
         embedded && it.submenu && "sticky bottom-0 bg-surface",
         dangerNow ? "text-red" : accentNow ? "text-mode-acts" : it.dim ? "text-ink-2" : "text-ink",
@@ -1298,7 +1395,7 @@ export const MENU_OUT_MS = 140;
  *  ids, roles or menu markers (`data-menu…`), so nothing that looks for a menu finds it; it keeps the panel's scroll and
  *  is removed when its animation ends. Where exits do not play (`exitsPlay`) the panel goes at once, as before. */
 function leaveAsCopy(panel: HTMLElement) {
-  if (!exitsPlay() || !panel.isConnected) return;
+  if (!exitsPlay() || !panel.isConnected || panel.style.visibility === "hidden") return;
   const parent = panel.parentNode;
   const next = panel.nextSibling;
   const scroll = panel.scrollTop;
@@ -1459,7 +1556,7 @@ export function Dialog({
 /** A button on a toast ("Undo"): it runs, and the toast goes. */
 /** `sticky`: stays until it is closed or its button is used (a new version waiting, lib/new-version.ts). */
 /** `second`: one more button before it (e.g. View beside Undo, #25811), the same look. */
-export type ToastAction = { label: string; run: () => void; sticky?: boolean; durationMs?: number; second?: { label: string; run: () => void } };
+export type ToastAction = { label: string; run: () => void; sticky?: boolean; durationMs?: number; second?: { label: string; run: () => void }; /** Called once when this toast is closed, evicted or removed. */ onClose?: () => void };
 /** `leaving`: timed out or closed, playing its exit before it is gone (the stack removes it when that ends). */
 type Toast = { id: number; text: string; tone: "info" | "error" | "ok"; action?: ToastAction; leaving?: boolean };
 let toasts: Toast[] = [];
@@ -1472,8 +1569,10 @@ let toastsPaused = false;
 const toastsChanged = () => toastListeners.forEach((l) => l());
 
 function removeToast(id: number) {
-  if (!toasts.some((t) => t.id === id)) return;
+  const item = toasts.find((t) => t.id === id);
+  if (!item) return;
   toasts = toasts.filter((t) => t.id !== id);
+  item.action?.onClose?.();
   toastsChanged();
 }
 
@@ -1525,7 +1624,15 @@ export function toast(text: string, tone: Toast["tone"] = "info", action?: Toast
   const shown = action ? { text, tone } : gate.pass(text, tone, offlineNow(), Date.now());
   if (!shown) return;
   const id = ++toastId;
-  toasts.filter((t) => !t.leaving).slice(0, -2).forEach((t) => dropToast(t.id));
+  // Make room without evicting a sticky recovery notice: ordinary errors yield first, even when the notice is oldest.
+  const active = toasts.filter((t) => !t.leaving);
+  let excess = Math.max(0, active.length - 2);
+  for (const item of active) {
+    if (excess <= 0) break;
+    if (item.action?.sticky) continue;
+    dropToast(item.id);
+    excess--;
+  }
   toasts = [...toasts, { id, text: shown.text, tone: shown.tone, action }];
   // One with a button stays long enough to reach it.
   const ms = action ? Math.max(UNDO_TOAST_MS, action.durationMs ?? 0) : shown.tone === "error" ? 5200 : 2800;
@@ -1659,6 +1766,7 @@ export async function writeClipboard(text: string): Promise<boolean> {
     return true;
   } catch {
     // http (not a secure context) has no async clipboard
+    const focused = document.activeElement as HTMLElement | null;
     const ta = document.createElement("textarea");
     ta.value = text;
     ta.style.position = "fixed";
@@ -1671,6 +1779,8 @@ export async function writeClipboard(text: string): Promise<boolean> {
       return false;
     } finally {
       ta.remove();
+      // selecting took the focus from the button pressed: a dialog's keyboard user stays where they were
+      focused?.focus({ preventScroll: true });
     }
   }
 }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -35,7 +36,7 @@ const firstPromptTries = 3
 // message typed again cannot mix with them. goal, when set, is typed as /goal once the transcript has the message,
 // still under the lock (startgoal.go). An error: the host refused the first message (nothing went in).
 func (n *Node) firstPrompt(ctx context.Context, pane, id, prompt string, a *host.Agent, goal string) error {
-	prompt = claudeMessageText(inertControls(keepImagePaths(prompt))) // the same image-path/paste form as other Claude sends
+	prompt = claude.EscapeMessageText(inertControls(keepImagePaths(prompt))) // the same image-path/paste form as other Claude sends
 	since := time.Now()
 	if a != nil && a.AgentStatus == proto.StatusBlocked {
 		// A dialog of Claude's own has the keyboard: the message would answer it. Held until the dialog is answered
@@ -203,7 +204,13 @@ func (n *Node) boxFreeAfterDialog(ctx context.Context, pane string) (ready, gone
 	if err != nil || a.AgentStatus == proto.StatusBlocked || a.AgentStatus == proto.StatusWorking {
 		return false, false
 	}
-	s, err := n.readPaneANSI(ctx, pane, "visible", 60)
+	// A host without colors (host.PlainScreen) refuses every colored read, which kept the message held for good after
+	// the dialog was answered. Its plain screen decides then: any text in the box but the new-session tip is a draft.
+	read := n.readPaneANSI
+	if n.plainScreen(pane) {
+		read = n.readPane
+	}
+	s, err := read(ctx, pane, "visible", 60)
 	if err != nil {
 		return false, false
 	}

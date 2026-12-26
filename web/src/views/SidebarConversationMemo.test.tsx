@@ -3,6 +3,7 @@
 // their conversation as it was: the menu they share is one function for the sidebar's life. The menu still opens on
 // the conversation as it is now.
 import { act } from "react";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.hoisted(() => {
@@ -51,7 +52,7 @@ const flush = async () => {
   for (let i = 0; i < 5; i++) await act(async () => { await Promise.resolve(); });
 };
 const reads = (key: string) => draftReads.get(key) ?? 0;
-const mainRow = () => host.querySelector<HTMLAnchorElement>(`a[aria-description="${t("sidebar.persona_main")}"]`)!;
+const mainRow = () => host.querySelector<HTMLAnchorElement>("[data-main-chat-row]")!;
 const row = (sid: string) => host.querySelector<HTMLAnchorElement>(`a[href="/persona/${sid}"]`)!;
 const menu = () => document.querySelector('[role="menu"]');
 const push = (mid: string, sid: string, change: Partial<Session>) => {
@@ -88,6 +89,7 @@ const hubPush = (msg: Record<string, unknown>) => {
 
 beforeEach(() => {
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   draftReads.clear();
   vi.stubGlobal("WebSocket", FakeSocket);
   vi.stubGlobal("fetch", vi.fn((url: string) => Promise.resolve(new Response(JSON.stringify(answers[new URL(url, "http://x").pathname] ?? {}), { headers: { "Content-Type": "application/json" } }))));
@@ -141,7 +143,7 @@ describe("the Persona conversation rows", () => {
 
     push("hub", "main", { status: "working", state: "working" });
     await flush();
-    expect(mainRow().querySelector('[data-state="working"]')).not.toBeNull();
+    expect(mainRow().querySelector("[data-persona-orbit]")).not.toBeNull();
     expect(reads("hub/main")).toBeGreaterThan(0);
     expect(reads("hub/pinned")).toBe(0);
   });

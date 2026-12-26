@@ -2,8 +2,9 @@
 // Aligns strictly with server/internal/assistant/uiplacements/uiplacementshttp/recommendation.go.
 // Falls back to legacy behavior when no snapshot is available or the region has not been adopted yet.
 import type { PublicPlacements } from "../../lib/ui-placements-client";
-import { effectiveUIPlacements, orderPlacementGroup } from "../../lib/ui-placements-effective";
-import { webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import type { UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import { releasedMessageFooterSpec, releasedMessageMoreSpec, type MessageMoreMount } from "../../lib/ui-placements-released";
+import { resolveRegionPlacements } from "../../lib/ui-placements-resolve";
 import type { MessageActionID, MessageActionRegion } from "../shell/chat/message-action-model";
 import { uIPlacementRegionID, type UIPlacementVisibility } from "../../lib/ui-placements-wire";
 
@@ -14,6 +15,7 @@ export function normalizeTurnUsageVariant(variant?: string): TurnUsageVariant {
 }
 
 export const MESSAGE_FOOTER_REGION = uIPlacementRegionID("core/message.footer" satisfies MessageActionRegion);
+export const MESSAGE_TURN_USAGE: MessageFooterEntryID = "core/message.turn-usage";
 
 export type MessageFooterEntryID = MessageActionID<"core/message.footer">;
 
@@ -36,6 +38,8 @@ export const MESSAGE_FOOTER_DEFAULTS: Readonly<Record<MessageFooterEntryID, UIPl
   "core/message.rewind-conversation": "more",
   "core/message.rewind-code": "more",
   "core/message.rewind-fork": "hidden",
+  "core/message.add-to-outline": "hidden",
+  "core/message.react": "hidden",
   "core/message.delete": "more",
 };
 
@@ -66,8 +70,10 @@ type MessageMoreID = keyof typeof messageMorePlacementBinding.entries;
 export function messageMoreVisibility(
   placements: ResolvedMessageFooterPlacements | undefined,
   id: MessageMoreID,
-  surface: "desktop" | "context" | "side",
+  surface: MessageMoreMount,
 ): UIPlacementVisibility {
+  const mounted = placements?.overflowByMount?.[surface]?.get(id);
+  if (mounted) return mounted;
   const choice = placements?.overflow.get(id);
   if (choice) return choice;
   switch (id) {
@@ -84,6 +90,8 @@ export interface ResolvedMessageFooterPlacements {
   /** True when `core/message.footer` has live adopted Web placements; false preserves legacy defaults 1:1. */
   live: boolean;
   overflow: ReadonlyMap<MessageMoreID, UIPlacementVisibility>;
+  /** Mount-resolved visibilities for `core/message.more` (populated from shared resolver). */
+  overflowByMount?: Readonly<Record<MessageMoreMount, ReadonlyMap<MessageMoreID, UIPlacementVisibility>>>;
   /** Entry IDs explicitly adopted in the projected Web bucket (absent entries keep bundled pre-Phase-4 defaults). */
   adopted: ReadonlySet<MessageFooterEntryID>;
   visibility: Readonly<Record<MessageFooterEntryID, UIPlacementVisibility>>;
@@ -106,66 +114,87 @@ const BUNDLED_FALLBACK: ResolvedMessageFooterPlacements = {
   turnUsageVariant: "summary",
 };
 
+const MESSAGE_MORE_MOUNTS: readonly MessageMoreMount[] = ["desktop", "context", "side"];
+
 /** Resolve `core/message.footer` for the active Web form factor (`web:regular` / `web:compact`). */
 export function resolveMessageFooterPlacements(
   placements: PublicPlacements | undefined,
   formFactor: UIPlacementFormFactor,
 ): ResolvedMessageFooterPlacements {
   if (!placements) return BUNDLED_FALLBACK;
-  const buckets = effectiveUIPlacements(placements, webUIPlacementScope(formFactor));
-  const menu = buckets.find(item => item.region_id === messageMorePlacementBinding.region);
+
   const overflow = new Map<MessageMoreID, UIPlacementVisibility>();
-  for (const entry of menu?.entries ?? []) {
-    if (entry.binding?.hosts.includes("web") && entry.visibility && entry.id in messageMorePlacementBinding.entries) {
-      overflow.set(entry.id as MessageMoreID, entry.visibility);
-    }
-  }
-  const bucket = buckets.find(item => item.region_id === MESSAGE_FOOTER_REGION);
-  const liveById = new Map<MessageFooterEntryID, UIPlacementVisibility>();
-  let turnUsageVariant: TurnUsageVariant = "summary";
-  for (const entry of bucket?.entries ?? []) {
-    if (!entry.binding?.hosts.includes("web") || !entry.visibility) continue;
-    if (!Object.hasOwn(MESSAGE_FOOTER_DEFAULTS, entry.id)) continue;
-    const id = entry.id as MessageFooterEntryID;
-    liveById.set(id, entry.visibility);
-    if (id === "core/message.turn-usage") turnUsageVariant = normalizeTurnUsageVariant(entry.variant);
-  }
-  if (!liveById.size) return overflow.size ? { ...BUNDLED_FALLBACK, overflow } : BUNDLED_FALLBACK;
-
-  const order = orderPlacementGroup(MESSAGE_FOOTER_ENTRY_IDS, liveById);
-  const visibility = { ...MESSAGE_FOOTER_DEFAULTS };
-  for (const [id, vis] of liveById) visibility[id] = vis;
-
-  const adopted = new Set(liveById.keys());
-  const limit = bucket?.limit !== undefined && bucket.limit >= 0 ? bucket.limit : undefined;
-  const pinned: MessageFooterEntryID[] = [];
-  const overflowedPinned: MessageFooterEntryID[] = [];
-  const explicitMore: MessageFooterEntryID[] = [];
-  let adoptedPinnedCount = 0;
-
-  for (const id of order) {
-    const vis = visibility[id];
-    if (vis === "pinned") {
-      if (!adopted.has(id) || limit === undefined || adoptedPinnedCount < limit) {
-        pinned.push(id);
-        if (adopted.has(id)) adoptedPinnedCount += 1;
-      } else {
-        visibility[id] = "more";
-        overflowedPinned.push(id);
+  const overflowByMount = {} as Record<MessageMoreMount, Map<MessageMoreID, UIPlacementVisibility>>;
+  for (const mount of MESSAGE_MORE_MOUNTS) {
+    const resolvedMore = resolveRegionPlacements(placements, formFactor, releasedMessageMoreSpec(mount));
+    const mountMap = new Map<MessageMoreID, UIPlacementVisibility>();
+    for (const entry of resolvedMore.entries) {
+      mountMap.set(entry.id, resolvedMore.visibility[entry.id]);
+      if (entry.source !== "released" && !overflow.has(entry.id)) {
+        overflow.set(entry.id, resolvedMore.visibility[entry.id]);
       }
-    } else if (vis === "more") {
-      explicitMore.push(id);
     }
+    overflowByMount[mount] = mountMap;
+  }
+
+  const resolved = resolveRegionPlacements(placements, formFactor, releasedMessageFooterSpec());
+  if (!resolved.live) {
+    return overflow.size || resolved.fromServerResolved
+      ? { ...BUNDLED_FALLBACK, overflow, overflowByMount }
+      : { ...BUNDLED_FALLBACK, overflowByMount };
+  }
+
+  const limit = resolved.limit !== undefined && resolved.limit >= 0 ? resolved.limit : undefined;
+  let visibility: Readonly<Record<MessageFooterEntryID, UIPlacementVisibility>> = resolved.visibility;
+  let pinned: readonly MessageFooterEntryID[] = resolved.pinned;
+  let more: readonly MessageFooterEntryID[] = resolved.more;
+
+  if (limit !== undefined && resolved.countRule === "overflow") {
+    // ReplyBar renders TurnUsage as a readout only when pinned (never in More),
+    // so it neither spills to more nor spends a numeric limit slot.
+    const nextVisibility = {} as Record<MessageFooterEntryID, UIPlacementVisibility>;
+    const nextPinned: MessageFooterEntryID[] = [];
+    const spilled: MessageFooterEntryID[] = [];
+    const explicitMore: MessageFooterEntryID[] = [];
+    let kept = 0;
+    for (const entry of resolved.entries) {
+      const vis = entry.visibility;
+      if (entry.id === MESSAGE_TURN_USAGE) {
+        nextVisibility[entry.id] = vis;
+        if (vis === "pinned") nextPinned.push(entry.id);
+        else if (vis === "more") explicitMore.push(entry.id);
+        continue;
+      }
+      if (vis === "pinned") {
+        if (kept < limit) {
+          nextVisibility[entry.id] = "pinned";
+          nextPinned.push(entry.id);
+          kept++;
+        } else {
+          nextVisibility[entry.id] = "more";
+          spilled.push(entry.id);
+        }
+      } else if (vis === "more") {
+        nextVisibility[entry.id] = "more";
+        explicitMore.push(entry.id);
+      } else {
+        nextVisibility[entry.id] = "hidden";
+      }
+    }
+    visibility = nextVisibility;
+    pinned = nextPinned;
+    more = [...spilled, ...explicitMore];
   }
 
   return {
     live: true,
     overflow,
-    adopted,
+    overflowByMount,
+    adopted: resolved.adopted,
     visibility,
-    order,
+    order: resolved.order,
     pinned,
-    more: [...overflowedPinned, ...explicitMore],
-    turnUsageVariant,
+    more,
+    turnUsageVariant: normalizeTurnUsageVariant(resolved.byId.get(MESSAGE_TURN_USAGE)?.variant),
   };
 }

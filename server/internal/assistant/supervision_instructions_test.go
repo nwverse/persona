@@ -5,7 +5,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"os"
 	"strings"
@@ -16,15 +15,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
-
-func TestGoldenSupervisionInstructions(t *testing.T) {
-	golden(t, "supervision_instructions", prompts.RenderSupervisionInstructions())
-}
 
 func TestSupervisionPolicyUsesTaskKernelWithSavedOptOut(t *testing.T) {
 	const kernelRule = "Use bare `task_review(verdict=\"accepted\")` after absorbing `audience: autonomous` research or review findings, or independently verifying merged engineering PRs (including Web/UI). " +
@@ -107,12 +101,12 @@ func TestSupervisionInstructionsDispatchIsolation(t *testing.T) {
 	s.todos.mu.Lock()
 	s.todos.todos[todo.ID].Supervision.Supervisor = "side"
 	s.todos.mu.Unlock()
-	failSupervisionIf(t, mustSupervisionInstructions(t, s, ctx, "server", "lead1") != "", "former direction without tasks retained policy")
+	failSupervisionIf(t, mustSupervisionInstructions(t, s, ctx, "server", "lead1") != prompts.RenderSupervisionSafety(), "a former direction without tasks lost the fixed side safety instruction")
 	now := time.Now()
 	s.todos.mu.Lock()
 	s.todos.todos[todo.ID].DoneAt = &now
 	s.todos.mu.Unlock()
-	failSupervisionIf(t, mustSupervisionInstructions(t, s, ctx, "server", "side") != "", "side chat retained policy after its last task closed")
+	failSupervisionIf(t, mustSupervisionInstructions(t, s, ctx, "server", "side") != prompts.RenderSupervisionSafety(), "side chat policy changed when its last task closed")
 }
 
 func TestSupervisionRoleKeyIsJSONSafeAndUnambiguous(t *testing.T) {
@@ -183,14 +177,14 @@ func TestSupervisionInstructionsFirstStartAndWarm(t *testing.T) {
 	ctx := context.Background()
 	yes := true
 	setSettings(t, s, func(v *Settings) { v.MainSupervisesOwnTasks = &yes })
-	policy := mustSupervisionRole(t, supervisionrole.RoleMain())
+	policy, safety := mustSupervisionRole(t, supervisionrole.RoleMain()), prompts.RenderSupervisionSafety()
 	for _, tc := range []struct {
-		name, purpose string
-		main, want    bool
+		name, purpose, want string
+		main                bool
 	}{
-		{"main", "", true, true},
-		{"side", "", false, false},
-		{"purpose alone is not authority", models.PurposeSupervise, false, false},
+		{"main", "", policy, true},
+		{"side", "", safety, false},
+		{"purpose alone is not authority", models.PurposeSupervise, safety, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := s.startOn(ctx, "server", StartParams{Text: "Hello", Purpose: tc.purpose}, tc.main); err != nil {
@@ -199,7 +193,7 @@ func TestSupervisionInstructionsFirstStartAndWarm(t *testing.T) {
 			f.mu.Lock()
 			got := f.sends[len(f.sends)-1]["supervision_instructions"]
 			f.mu.Unlock()
-			failSupervisionIf(t, (got == policy) != tc.want || !tc.want && got != "", "first start has the wrong policy")
+			failSupervisionIf(t, got != tc.want, "first start has the wrong policy")
 		})
 	}
 	// This existing main conversation has not accepted a compact baseline. A policy-only lookup therefore retains the
@@ -314,31 +308,32 @@ func TestRelayAcknowledgementAndSilentSupervisionInstructions(t *testing.T) {
 	}
 }
 
-type supervisionUnavailableStore struct {
-	Store
-	todoStore
-}
-
-func (supervisionUnavailableStore) ListTodos(context.Context) ([]db.TodoRow, error) {
-	return nil, errors.New("task ownership unavailable")
-}
-
-func TestSupervisionInstructionsUnknownOwnershipDoesNotDemote(t *testing.T) {
+// #41245 removed the open-task count from policy selection once a side role is registered: an empty todo ledger must
+// neither block a send nor change the fixed conditional safety instruction a former side supervisor carries.
+func TestSupervisionInstructionsRegisteredSideWithoutTasksCarriesSafety(t *testing.T) {
+	ctx := context.Background()
 	f := newFakeHub().withMachine()
-	s := newServiceOn(t, f, supervisionUnavailableStore{Store: &memStore{}})
-	f.setSessions("server", proto.Session{SessionID: "side", Assistant: true})
+	s := newServiceOn(t, f, &memStore{})
+	f.setSessions("server", proto.Session{SessionID: "side", Assistant: true, Status: proto.StatusIdle})
+	if err := s.recordAcceptedSupervisionRole(ctx, "server", "side", supervisionrole.RoleSide()); err != nil {
+		t.Fatalf("register side role: %v", err)
+	}
 	s.todos.mu.Lock()
 	s.todos.loaded = false
 	s.todos.mu.Unlock()
 	p := map[string]any{"session_id": "side", "text": "New facts"}
-	f.mu.Lock()
-	before := len(f.sends)
-	f.mu.Unlock()
-	err := s.call(context.Background(), "server", DeviceAssistantSend, p, nil)
-	failSupervisionIf(t, err == nil || !strings.Contains(err.Error(), "task ownership unavailable"), "unknown ownership dispatched without supervisor policy: %v", err)
+	requireSupervisionOK(t, s.call(ctx, "server", DeviceAssistantSend, p, nil))
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	failSupervisionIf(t, len(f.sends) != before, "an ownership lookup failure reached the node")
+	failSupervisionIf(t, len(f.sends) == 0, "a send was blocked while the todo ledger was empty")
+	send := f.sends[len(f.sends)-1]
+	got, _ := send["supervision_instructions"].(string)
+	if got != prompts.RenderSupervisionSafety() {
+		t.Fatalf("side send lost the fixed safety instruction with no open tasks (%d bytes)", len(got))
+	}
+	if role, _ := send["supervision_role"].(string); role != string(assistantwire.SupervisionRoleSide) {
+		t.Fatalf("side send role = %q, want %q", role, assistantwire.SupervisionRoleSide)
+	}
 }
 
 func TestSupervisionInstructionsGuestsNeverBecomeSupervisors(t *testing.T) {
@@ -368,7 +363,8 @@ func TestSupervisionPolicySizeBudget(t *testing.T) {
 	var baseline map[string]int
 	requireSupervisionOK(t, json.Unmarshal(raw, &baseline))
 	pieces := promptSizePieces(t)
-	failSupervisionIf(t, pieces["supervision_instructions"] != len(prompts.RenderSupervisionInstructions()), "the new static fragment is not covered by the size ratchet")
+	failSupervisionIf(t, pieces["supervision_instructions"] != len(prompts.RenderSupervisionInstructions()), "the supervision manual golden must match the rendered manual")
+	failSupervisionIf(t, pieces["supervision_safety"] != len(prompts.RenderSupervisionSafety()), "the fixed side safety instruction is not covered by the size ratchet")
 	verdict := testkit.DecidePromptSizeUpdate(baseline, pieces)
 	t.Logf("instruction budget: %d -> %d bytes including the static fragment", verdict.BaselineTotal, verdict.CurrentTotal)
 	failSupervisionIf(t, !verdict.Accept, "moving the policy raised the total instruction budget")
@@ -615,7 +611,7 @@ func TestGuidedSlimPreparesMainPolicyWithoutChangingAuthority(t *testing.T) {
 		}
 		params := f.prepared[len(f.prepared)-1]
 		ref, ok := params["supervision_reference"].(string)
-		if ok != slim || slim && ref != full || params["prompt_profile"] != nil {
+		if !ok || ref != full || params["prompt_profile"] != map[bool]any{false: "standard"}[slim] {
 			t.Fatalf("guided slim %v: reference %d bytes, profile %v", slim, len(ref), params["prompt_profile"])
 		}
 		requireSupervisionOK(t, s.call(t.Context(), "server", DeviceAssistantSend, map[string]any{"session_id": "conv1", "text": "status check"}, nil))

@@ -30,6 +30,9 @@ const (
 	// (#34745, Wave 2 strict domain separation). The hub lists tasks_summary_v2 only while every manager whose tasks it
 	// merges names it; absent fields stay omitted, so older managers keep their narrower summaries.
 	CapabilityTaskSummaryV2 = "tasks_summary_v2"
+	// CapabilityTaskConversationFilter: the manager filters GET /api/v1/tasks by related_conversation_id before
+	// pagination and counts. The hub publishes it only when every manager asked supports the query.
+	CapabilityTaskConversationFilter = "tasks_conversation_filter_v1"
 
 	RouteTaskList     = "GET /api/v1/tasks"
 	RouteTaskRevision = "GET /api/v1/tasks/revision"
@@ -43,6 +46,9 @@ const (
 	// (an N-1 hub) returns 200 without this header, so a cross-domain reader can tell an incomplete answer from a
 	// complete one and fall back to the full /todos ledger.
 	TaskOwnerRowsHeader = "X-Persona-Tasks-Owner-Rows"
+	// TaskCloseGuardHeader marks a GET /api/v1/tasks answer whose summaries authoritatively carry close_guard
+	// (omitting close_guard means no server close blocker). Older hubs aggregating /tasks omit this header.
+	TaskCloseGuardHeader = "X-Persona-Tasks-Close-Guard"
 	// TaskIncludeOwnerRows is the closed value of the `include` query parameter that adds owner-only interaction rows
 	// (standalone concerns and expired ask questions) to the Core Task list. The default list stays pure.
 	TaskIncludeOwnerRows = "owner_rows"
@@ -53,6 +59,8 @@ const (
 	// CodeTaskSearchUnavailable: the hub refused a list read with `q` because a manager it would ask does not search
 	// (#24893); its rows would come back unfiltered. The client searches the rows it has loaded instead.
 	CodeTaskSearchUnavailable = "task_search_unavailable"
+	// CodeTaskConversationUnavailable reports a mixed fleet whose manager cannot scope a conversation read.
+	CodeTaskConversationUnavailable = "task_conversation_filter_unavailable"
 )
 
 func init() {
@@ -126,19 +134,67 @@ type TaskPage struct {
 	filter TaskListFilter
 	// words is the search, trimmed and lowercased; "" is none.
 	words string
+	// conversation restricts the list to tasks related to this conversation; "" is no restriction.
+	conversation string
 	// ownerRows is the include=owner_rows opt-in for standalone concern/ask rows.
 	ownerRows bool
+	// cards is the cards=waiting opt-in (TaskCardsQuery). It adds to the answer and never changes the page's rows, so a
+	// cursor does not name it.
+	cards bool
+	// snapshot is an opaque server-side pagination snapshot token carried into the next cursor.
+	snapshot string
 }
+
+// Cards reports whether the reader asked for the cards of the tasks that wait on the owner.
+func (p TaskPage) Cards() bool { return p.cards }
 
 // OwnerRows reports whether the page explicitly opts into owner-only interaction rows.
 func (p TaskPage) OwnerRows() bool { return p.ownerRows }
 
-// CacheKey separates cached snapshots of the default and owner-row projections.
-func (p TaskPage) CacheKey() string {
-	if p.ownerRows {
-		return TaskIncludeOwnerRows
+// HasCursor reports whether the page continues from a caller-supplied cursor.
+func (p TaskPage) HasCursor() bool { return p.after != nil }
+
+// CursorSnapshot returns the opaque snapshot token carried by the caller's cursor, if any.
+func (p TaskPage) CursorSnapshot() string {
+	if p.after == nil {
+		return ""
 	}
-	return ""
+	return p.after.Snapshot
+}
+
+// WithSnapshot returns a copy of p that embeds token into any NextCursor emitted by Slice.
+func (p TaskPage) WithSnapshot(token string) TaskPage {
+	p.snapshot = token
+	return p
+}
+
+// RelatedConversationID reports the requested related-conversation scope.
+func (p TaskPage) RelatedConversationID() string { return p.conversation }
+
+// BaseCacheKey separates cached snapshots of conversation scopes and owner-row projections
+// without splitting search queries that can share a full-notes snapshot.
+func (p TaskPage) BaseCacheKey() string {
+	keys := make([]string, 0, 2)
+	if p.conversation != "" {
+		keys = append(keys, "conversation:"+taskSearchKey(p.conversation))
+	}
+	if p.ownerRows {
+		keys = append(keys, TaskIncludeOwnerRows)
+	}
+	return strings.Join(keys, "/")
+}
+
+// CacheKey separates cached snapshots of conversation scopes, projections, and search reads. Whether the page asks for
+// cards is not in it: non-card reads reuse carded snapshots and leave cards out.
+func (p TaskPage) CacheKey() string {
+	base := p.BaseCacheKey()
+	if p.words == "" {
+		return base
+	}
+	if base == "" {
+		return "search"
+	}
+	return base + "/search"
 }
 
 // ownerKey is the cursor discriminator for the owner-row opt-in.
@@ -147,6 +203,15 @@ func (p TaskPage) ownerKey() string {
 		return TaskIncludeOwnerRows
 	}
 	return ""
+}
+
+// HasSearch reports whether the request includes a non-empty search query (?q=).
+func (p TaskPage) HasSearch() bool { return p.words != "" }
+
+// NeedsColdDetails reports whether a search query can return closed tasks and therefore
+// requires cold closed task notes to be hydrated from TodoDetailsByID.
+func (p TaskPage) NeedsColdDetails() bool {
+	return p.words != "" && (p.Matches(CoreTaskPhaseDone) || p.Matches(CoreTaskPhaseCancelled))
 }
 
 type ownerRowsCtxKey struct{}
@@ -176,8 +241,25 @@ type taskPageKey struct {
 	// Search names the words of the read that made the cursor (taskSearchKey); absent without a search. A cursor goes
 	// on only with the same words, so pages of one search never mix with another's.
 	Search string `json:"q,omitempty"`
-	// OwnerRows records the include=owner_rows projection the cursor was made from; pages never mix the two sets.
+	// RelatedConversation binds the cursor to the same related-conversation scope.
+	RelatedConversation string `json:"related_conversation,omitempty"`
+	// OwnerRows records the include=owner_rows projection the cursor was made from; pages never mix the two set.
 	OwnerRows string `json:"owner,omitempty"`
+	// Snapshot binds continuation pages to a short-lived server-side pagination snapshot; absent on legacy cursors.
+	Snapshot string `json:"snap,omitempty"`
+}
+
+// CursorSnapshotToken extracts the opaque snapshot token from an encoded cursor, or empty when absent or invalid.
+func CursorSnapshotToken(cursor TaskPageCursor) string {
+	raw, err := base64.RawURLEncoding.DecodeString(string(cursor))
+	if err != nil {
+		return ""
+	}
+	var key taskPageKey
+	if json.Unmarshal(raw, &key) != nil || len(key.Snapshot) > 64 {
+		return ""
+	}
+	return key.Snapshot
 }
 
 // taskSearchKey is the words' short digest for a cursor, which must stay small whatever was searched.
@@ -223,7 +305,9 @@ func ReadTaskPage(q url.Values) (TaskPage, error) {
 			}
 		}
 	}
+	page.cards = strings.TrimSpace(q.Get(TaskCardsQuery)) == TaskCardsWaiting
 	page.words = strings.ToLower(strings.TrimSpace(q.Get("q")))
+	page.conversation = strings.TrimSpace(q.Get("related_conversation_id"))
 	if utf8.RuneCountInString(page.words) > taskSearchMax {
 		return TaskPage{}, errTaskSearch
 	}
@@ -242,7 +326,9 @@ func ReadTaskPage(q url.Values) (TaskPage, error) {
 		raw, err := base64.RawURLEncoding.DecodeString(cursor)
 		var key taskPageKey
 		if err != nil || json.Unmarshal(raw, &key) != nil || key.ID == "" || key.Manager == "" || key.UpdatedAt.IsZero() ||
-			key.Search != taskSearchKey(page.words) || key.OwnerRows != page.ownerKey() {
+			len(key.Snapshot) > 64 ||
+			key.Search != taskSearchKey(page.words) || key.RelatedConversation != taskSearchKey(page.conversation) ||
+			key.OwnerRows != page.ownerKey() {
 			return TaskPage{}, errTaskCursor
 		}
 		page.after = &key
@@ -289,11 +375,34 @@ func (p TaskPage) Slice(rows []TaskSummary, more bool) ([]TaskSummary, TaskPageC
 	if more && len(rows) != 0 {
 		last := taskKey(rows[len(rows)-1])
 		last.Search = taskSearchKey(p.words)
+		last.RelatedConversation = taskSearchKey(p.conversation)
 		last.OwnerRows = p.ownerKey()
+		last.Snapshot = p.snapshot
 		key, _ := json.Marshal(last)
 		return rows, TaskPageCursor(base64.RawURLEncoding.EncodeToString(key))
 	}
 	return rows, ""
+}
+
+// AttachCursorSnapshot returns cursor with its opaque snapshot token set to token.
+func AttachCursorSnapshot(cursor TaskPageCursor, token string) TaskPageCursor {
+	if cursor == "" || token == "" || len(token) > 64 {
+		return cursor
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(string(cursor))
+	if err != nil {
+		return cursor
+	}
+	var key taskPageKey
+	if json.Unmarshal(raw, &key) != nil {
+		return cursor
+	}
+	key.Snapshot = token
+	updated, err := json.Marshal(key)
+	if err != nil {
+		return cursor
+	}
+	return TaskPageCursor(base64.RawURLEncoding.EncodeToString(updated))
 }
 
 // SliceFiltered advances the cursor over the merged page window before filtering it.

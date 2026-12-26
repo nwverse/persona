@@ -246,6 +246,8 @@ func (b *inboxBook) applyMigrated(id string, things []connector.InboxThing, now 
 				fillMigrated(open, t)
 				b.setConnectorExternalPath(open, t)
 				rc.index.Note(open.ID)
+				// Capture against this move's read state. The read pass below applies its receipt.
+				open.Read = t.Read
 				b.noteReceived(open, prev, nil)
 				if t.Tier != "" {
 					b.noteTriaged(open)
@@ -263,7 +265,7 @@ func (b *inboxBook) applyMigrated(id string, things []connector.InboxThing, now 
 				}
 				changed = append(changed, open)
 			}
-			if t.Tier != "" && (open.Tier != string(t.Tier) || open.Reason != t.Why) {
+			if t.Tier != "" && !open.keepExternalDecision() && (open.Tier != string(t.Tier) || open.Reason != t.Why) {
 				// The connector's rules decide this one (a new move, or the rules changed since it was tiered): it is
 				// tiered here, not by the model, as a generic connector item is (fillMigrated, applyConnector).
 				if !wrote {
@@ -283,7 +285,7 @@ func (b *inboxBook) applyMigrated(id string, things []connector.InboxThing, now 
 			if t.Read && !open.Read {
 				b.roundWrite(open)
 				open.Read, open.Count = true, t.Extra.Count
-				if open.Tier != "" && open.Tier != TierAction { // untriaged ones are settled by triage
+				if open.canFileOnRead() {
 					b.file(open, now, "read")
 				}
 				if !containsItem(changed, open) {
@@ -424,10 +426,7 @@ func (s *Service) migratedDocStatus(ctx context.Context, it *InboxItem, ch DocCh
 		Changes: []connector.StatusChange{{Ref: ch.Ref, Field: ch.Field, Value: ch.Value}}}, ""); err != nil {
 		return InboxItem{}, err
 	}
-	b.mu.Lock()
-	out := it.listed()
-	b.mu.Unlock()
-	return out, nil
+	return b.snapshotListedOf(it), nil
 }
 
 // The client ids a Feishu reply goes with (the same the plugin, and the hub before it, derive): the Lark gateway drops a

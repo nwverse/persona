@@ -20,7 +20,7 @@ test('the composer keeps the requested id, even after a gateway answers with ano
   assert.equal(sessionDisplayModel({model:'old'}), 'old');
 });
 
-import {catalogModelName, modelDisplayName, modelContextSize, sameModelId} from '../entry/src/main/ets/core/ModelDisplay.ts';
+import {catalogModelName, modelCompactDisplayName, modelDisplayName, modelContextSize, sameModelId} from '../entry/src/main/ets/core/ModelDisplay.ts';
 
 test('shared display, context and equivalence fixture', () => {
   for (const [id, name, size] of fixture.display) {
@@ -30,6 +30,10 @@ test('shared display, context and equivalence fixture', () => {
   for (const [a, b, same] of fixture.same) {
     assert.equal(sameModelId(a, b), same, a + ' / ' + b);
     assert.equal(sameModelId(b, a), same, b + ' / ' + a);
+  }
+  assert.ok(Array.isArray(fixture.compact) && fixture.compact.length > 0);
+  for (const [input, compact] of fixture.compact) {
+    assert.equal(modelCompactDisplayName(input), compact, input);
   }
   assert.equal(catalogModelName('gateway/model-a', 'Custom name (200K context)'), 'Custom name');
   assert.equal(catalogModelName('gateway/gpt-5.5', 'gpt-5.5'), 'GPT-5.5');
@@ -181,4 +185,11 @@ test('a stable row can change from a switch to a mismatch and back without stale
   const ordinary=render(source,{requested_model:'seed-lite'},false,memory);
   assert.deepEqual([switched,rerouted,ordinary].map(v=>[v.rows[1].id,v.labels[0].switched,v.labels[0].mismatch]),
     [['visible-u1',true,false],['visible-u1',false,true],['visible-u1',false,false]]);
+});
+
+test('a supervision request applies only to its reply even if the next answer uses the same model', () => {
+  const helium = 'gemini-helium-medium', neon = 'gemini-4-neon-high';
+  const {labels} = render([ask(1), {...say(2, helium), turn_model: helium}, ask(3), say(4, helium)],
+    {agent: 'agy', requested_model: neon});
+  assert.deepEqual(labels.map(label => [label.picked, label.mismatch]), [[helium, false], [neon, true]]);
 });

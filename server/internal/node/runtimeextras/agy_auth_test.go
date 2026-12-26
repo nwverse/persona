@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/sessionexec"
 )
 
 func TestNormalizeAgyOrchestratorRefusal(t *testing.T) {
@@ -141,4 +141,112 @@ func TestNormalizeAgyAuthError(t *testing.T) {
 			t.Fatalf("BackendStartGrace(false) = %v, want 0", got)
 		}
 	})
+}
+
+func TestReclaimFailedNewAgySessionAndCopyStartLaunchParams(t *testing.T) {
+	t.Run("CopyStartLaunchParams copies shared keys and optional mode/policy", func(t *testing.T) {
+		turn := map[string]any{
+			"env":          map[string]string{"K": "V"},
+			"channel":      "default",
+			"model":        "m1",
+			"effort":       "high",
+			"orchestrator": "orch-1",
+			"extra":        "ignored",
+		}
+		start := map[string]any{}
+		CopyStartLaunchParams(start, turn, "bypass", "policy text", true)
+		for _, key := range []string{"env", "channel", "model", "effort", "orchestrator"} {
+			if _, ok := start[key]; !ok {
+				t.Fatalf("missing copied key %q in %v", key, start)
+			}
+		}
+		if start["permission_mode"] != "bypass" || start["supervision_instructions"] != "policy text" {
+			t.Fatalf("mode/policy = %v", start)
+		}
+		if _, leaked := start["extra"]; leaked {
+			t.Fatalf("unexpected non-launch key copied: %v", start)
+		}
+		noPolicy := map[string]any{}
+		CopyStartLaunchParams(noPolicy, map[string]any{}, "", "policy text", false)
+		if _, has := noPolicy["supervision_instructions"]; has {
+			t.Fatalf("supervision_instructions must be omitted when includePolicy=false: %v", noPolicy)
+		}
+	})
+
+	t.Run("ReclaimFailedNewAgySession reclaims only fresh undelivered agy_mcp_unavailable", func(t *testing.T) {
+		undelivered := &rpc.Error{
+			Code:    proto.CodeAgyMCPUnavailable,
+			Message: "Antigravity could not load Persona tools.",
+			Data:    json.RawMessage(`{"delivered":"none","retryable":true,"reason":"preload_timeout"}`),
+		}
+		var reclaimed []string
+		if !ReclaimFailedNewAgySession(true, "agy-new-1", undelivered, func(id string) { reclaimed = append(reclaimed, id) }) {
+			t.Fatal("expected fresh undelivered agy_mcp_unavailable to be reclaimed")
+		}
+		if len(reclaimed) != 1 || reclaimed[0] != "agy-new-1" {
+			t.Fatalf("reclaimed = %v, want [agy-new-1]", reclaimed)
+		}
+
+		for _, tc := range []struct {
+			name  string
+			fresh bool
+			id    string
+			err   error
+		}{
+			{"existing session", false, "agy-1", undelivered},
+			{"empty id", true, "", undelivered},
+			{"delivered unknown", true, "agy-2", &rpc.Error{Code: proto.CodeAgyMCPUnavailable, Data: json.RawMessage(`{"delivered":"unknown"}`)}},
+			{"missing data", true, "agy-3", &rpc.Error{Code: proto.CodeAgyMCPUnavailable}},
+			{"other rpc code", true, "agy-4", &rpc.Error{Code: "busy", Data: json.RawMessage(`{"delivered":"none"}`)}},
+			{"plain error", true, "agy-5", io.EOF},
+		} {
+			called := false
+			if ReclaimFailedNewAgySession(tc.fresh, tc.id, tc.err, func(string) { called = true }) || called {
+				t.Errorf("%s: must not reclaim", tc.name)
+			}
+		}
+	})
+}
+
+func TestNormalizeAgyBusyBeforePrompt(t *testing.T) {
+	for code, messages := range map[string][]string{
+		"busy":              {"Wait for the current turn to finish before changing supervision policy", "Antigravity session is busy"},
+		"rewind_busy":       {"The conversation is being rewound"},
+		"fork_turn_running": {"The conversation is being forked"},
+	} {
+		for _, msg := range messages {
+			legacy := &rpc.Error{Code: code, Message: msg}
+			var receipts sessionexec.Deliveries
+			var calls int
+			send := func() (sessionexec.QueueReceipt, error) {
+				calls++
+				if calls == 1 {
+					return sessionexec.QueueReceipt{}, NormalizeAgyPreExecError(true, legacy, "agy")
+				}
+				return sessionexec.QueueReceipt{}, nil
+			}
+			_, err := receipts.OnceQueued("same-id", send)
+			var re *rpc.Error
+			var data struct{ Retryable bool }
+			if !errors.As(err, &re) || re.Code != code || re.Message != msg || !sessionexec.ConfirmedNotDelivered(err) || json.Unmarshal(re.Data, &data) != nil || !data.Retryable {
+				t.Errorf("missing retryable refusal for %q: %+v", msg, re)
+			}
+			if q, err := receipts.OnceQueued("same-id", send); err != nil || q.Replayed() || calls != 2 {
+				t.Errorf("idle retry hit cached %q: calls=%d err=%v", msg, calls, err)
+			}
+			if NormalizeAgyPreExecError(false, legacy, "other") != legacy || len(legacy.Data) != 0 {
+				t.Fatal("changed the original or another runtime's error")
+			}
+			for _, raw := range []string{`{"delivered":"yes"}`, `{"delivered":"unknown"}`, `{"reason":"other"}`} {
+				e := &rpc.Error{Code: code, Message: msg, Data: json.RawMessage(raw)}
+				if NormalizeAgyPreExecError(true, e, "agy") != e {
+					t.Fatalf("overrode %s", raw)
+				}
+			}
+		}
+		e := &rpc.Error{Code: code, Message: "busy after prompt"}
+		if NormalizeAgyPreExecError(true, e, "agy") != e {
+			t.Fatalf("guessed delivery from code %q", code)
+		}
+	}
 }

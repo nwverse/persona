@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -46,8 +47,8 @@ func (ps *extensions) apiRoute(method, path string) (*hubExtension, extension.AP
 	return nil, extension.APIItem{}
 }
 
-// apiPrefix is the running extension serving prefix, independently of any one route. Internal probes and avatar
-// cache ownership use it when their fixed synthetic path need not be part of the public route allowlist.
+// apiPrefix is the running extension serving prefix, independently of any one route. Avatar cache ownership
+// uses it when an external URL needs the prefix's namespace rather than a concrete allowlisted route.
 func (ps *extensions) apiPrefix(prefix string) *hubExtension {
 	if ps == nil {
 		return nil
@@ -66,11 +67,46 @@ func (ps *extensions) apiPrefix(prefix string) *hubExtension {
 	return nil
 }
 
+// apiServiceProvider returns the running extension whose API contribution serves (method, path) under prefix as
+// the primary service for feature. Narrowed route allowlists must explicitly match (method, path). Contributions
+// that declare a non-empty feature list must include feature, while an empty feature list retains compatibility
+// with legacy whole-prefix manifests.
+func (ps *extensions) apiServiceProvider(prefix, feature, method, path string) *hubExtension {
+	if ps == nil {
+		return nil
+	}
+	for _, p := range ps.reg.Snapshots() {
+		if !p.Record.Enabled || p.Problem != "" {
+			continue
+		}
+		if !slices.ContainsFunc(p.Manifest.APIs(), func(a extension.APIItem) bool {
+			if a.Prefix != prefix {
+				return false
+			}
+			if !(extwire.APIPrefix{Prefix: a.Prefix, Routes: a.Routes}).MatchesRoute(method, path) {
+				return false
+			}
+			return feature == "" || len(a.Features) == 0 || slices.Contains(a.Features, feature)
+		}) {
+			continue
+		}
+		if hp := ps.get(p.Record.ID); hp != nil && hp.proc != nil && hp.proxy != nil {
+			return hp
+		}
+	}
+	return nil
+}
+
 // extensionAPIs serves the requests for a plugin's part of the API; the rest goes to next (the hub's own routes, mux).
 func (h *Manager) extensionAPIs(next http.Handler, mux *http.ServeMux) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.EscapedPath()
+		recordingRoute := assistantwire.MigratableRecordingRoute(r.Method, path)
 		hp, item := h.extensions.apiRoute(r.Method, path)
+		if recordingRoute && h.recordingRoutesControlled() && (hp == nil || hp.id != recordingExtensionID) {
+			writeErr(w, http.StatusServiceUnavailable, meetingbook.ErrRecordingWriterUnavailable)
+			return
+		}
 		if hp == nil {
 			next.ServeHTTP(w, r)
 			return
@@ -82,6 +118,26 @@ func (h *Manager) extensionAPIs(next http.Handler, mux *http.ServeMux) http.Hand
 			return
 		}
 		if item.Prefix == "lark" && refuseMessagingWrite(w, r) { // the old Lark API's sends: the user's own device only
+			return
+		}
+		if unlock, locked := lockUploadForRequest(r); locked {
+			defer unlock()
+		}
+		if h.recordingCandidateSelected() && hp.id == recordingExtensionID {
+			run, release, ok := h.admitRecordingRequest(w, r, hp)
+			if !ok {
+				return
+			}
+			defer release()
+			r = run
+		}
+		owner, body, classifyErr := h.classifyUploadOwnership(r, hp)
+		if classifyErr != nil {
+			writeUploadClassificationError(w, classifyErr)
+			return
+		}
+		if owner == meetingbook.UploadSpace {
+			h.forwardRecordingUploadToAssistant(w, r, recordingUploadID(r.URL.EscapedPath()), body)
 			return
 		}
 		h.proxyExtensionAPI(w, r, hp, item)
@@ -97,8 +153,30 @@ func (h *Manager) serveMigratableExtensionSocket(w http.ResponseWriter, r *http.
 		return false
 	}
 	hp, item := h.extensions.apiRoute(r.Method, path)
+	if h.recordingRoutesControlled() && (hp == nil || hp.id != recordingExtensionID) {
+		http.Error(w, "recording candidate unavailable", http.StatusServiceUnavailable)
+		return true
+	}
 	if hp == nil {
 		return false
+	}
+	if h.recordingCandidateSelected() {
+		run, release, ok := h.admitRecordingRequest(w, r, hp)
+		if !ok {
+			return true
+		}
+		defer release()
+		r = run
+	}
+	if extwire.MatchRoutePatterns([]string{assistantwire.RecordingAudioSocketRoute}, r.Method, r.URL.EscapedPath()) &&
+		h.opts.AudioStreamAdmission != nil {
+		release, ok := h.opts.AudioStreamAdmission()
+		if !ok {
+			w.Header().Set("Retry-After", "5")
+			http.Error(w, "manager handover in progress", http.StatusServiceUnavailable)
+			return true
+		}
+		defer release()
 	}
 	h.proxyExtensionAPI(w, r, hp, item)
 	return true
@@ -107,6 +185,12 @@ func (h *Manager) serveMigratableExtensionSocket(w http.ResponseWriter, r *http.
 // proxyExtensionAPI counts the running request, replaces caller-supplied Persona headers with the authenticated
 // principal, and streams the request to the extension.
 func (h *Manager) proxyExtensionAPI(w http.ResponseWriter, r *http.Request, hp *hubExtension, item extension.APIItem) {
+	if h.recordingCandidateSelected() && hp.id == recordingExtensionID {
+		if _, ok := recordingProxyRunFrom(r); !ok {
+			writeErr(w, http.StatusServiceUnavailable, meetingbook.ErrRecordingWriterUnavailable)
+			return
+		}
+	}
 	end, err := hp.proc.BeginHTTP(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err)
@@ -126,6 +210,7 @@ func (h *Manager) proxyExtensionAPI(w http.ResponseWriter, r *http.Request, hp *
 	if item.Prefix == "lark" && p.Role == roleFull && p.Extension == "" {
 		r = withLarkAvatars(r, hp)
 	}
+	r = h.issueRecordingHandoffRef(r, hp)
 	hp.serveExtensionHTTP(w, r)
 }
 

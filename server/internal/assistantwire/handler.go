@@ -293,7 +293,7 @@ type ContextResult struct {
 	RecoveryID string `json:"recovery_id,omitempty"`
 	Recovery   string `json:"recovery,omitempty"`
 	// CompactInstructions is non-nil whenever the hub intentionally supplies an instruction, including the empty
-	// string of "none" mode. Recovery-only answers leave it nil so an older node keeps its cached instruction (#32648).
+	// string of "default" and "none" modes. Recovery-only answers leave it nil so an older node keeps its cached instruction (#32648, #42266).
 	CompactProfile      CompactionProfile  `json:"compact_profile,omitzero"`
 	CompactInstructions *string            `json:"compact_instructions,omitempty"`
 	Text                string             `json:"text"`
@@ -396,6 +396,17 @@ var unsupportedAccountModel = sync.OnceValue(func() *regexp.Regexp {
 // conclusion, #1516): an interrupted task's receipt, the push.
 const InterruptedSummary = "模型服务出错，中断了"
 
+// BareNotFound matches only the complete upstream status. A model name, reason
+// or second error must keep a 404 permanent.
+func BareNotFound(text string) bool {
+	const status = "NOT_FOUND (code 404): Requested entity was not found"
+	switch strings.TrimSuffix(strings.TrimSpace(text), ".") {
+	case status, "⚠ " + status, "API Error: " + status:
+		return true
+	}
+	return false
+}
+
 // CutOff: an agent's answer is the model API error that ended its turn (it starts with one, APIErrorMarkers or
 // refusalMarkers, is Claude Code's usage-limit line, or is the anchored canonical "Prompt is too long" line with
 // its optional compaction-failed suffix).
@@ -407,8 +418,9 @@ func CutOff(answer string) bool {
 		return true
 	}
 	return startsWithAny(answer, APIErrorMarkers) || startsWithAny(answer, refusalMarkers) ||
+		strings.HasPrefix(answer, "⚠ ") && BareNotFound(answer) ||
 		UsageLimitText(answer) || ContextTooLongCanonicalLine(answer) || InlineMediaBudgetCanonicalLine(answer) ||
-		unsupportedAccountModel().MatchString(answer)
+		strings.HasPrefix(answer, "The '") && unsupportedAccountModel().MatchString(answer)
 }
 
 func startsWithAny(s string, prefixes []string) bool {

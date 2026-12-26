@@ -10,6 +10,7 @@ import persona.core.contracts.generated.AgentView
 import persona.core.contracts.generated.VoiceLintEditReason
 import persona.core.contracts.generated.VoiceLintReport
 import kotlinx.serialization.SerialName
+import kotlinx.serialization.Transient
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.KeepGeneratedSerializer
 import kotlinx.serialization.json.Json
@@ -736,6 +737,11 @@ data class Session(
     @SerialName("requested_model") val requestedModel: String? = null,
     @SerialName("permission_mode") val permissionMode: String? = null,
     /**
+     * Queued permission mode change waiting for a safe boundary (docs/protocol/protocol.md "Session mode changes"):
+     * carried separately from [permissionMode] (the effective mode). Never implies a grant; omitted once resolved.
+     */
+    @SerialName("pending_permission_mode") val pendingPermissionMode: String? = null,
+    /**
      * The agent's process can take Allow Everything while it runs (its start flags put the mode in its cycle, read off the
      * process by the node; #1379, #3957). False while unknown and from older hubs: then Allow Everything is a start's choice.
      */
@@ -754,6 +760,8 @@ data class Session(
     @SerialName("assistant") val assistant: Boolean = false,
     /** The hub says the session matches an Agent directory hide rule. Older hubs leave this out. */
     @SerialName("hidden_by_directory") val hiddenByDirectory: Boolean = false,
+    /** Conversation-dispatched Agent hidden from the Agents list while remaining under its owning conversation (#40686). */
+    @SerialName("hidden_in_agents") val hiddenInAgents: Boolean = false,
     /** A conversation put away in the archive (kept, not listed in active history). */
     @SerialName("archived") val archived: Boolean = false,
     /** When archive state last changed; absent on older hubs. */
@@ -988,6 +996,12 @@ data class Session(
     @SerialName("execution_machine_id") val executionMachineId: String? = null,
     /** Optional driver capability descriptor for this session's family; omitted by older hubs. */
     @SerialName("driver") val driver: DriverDescriptorWire? = null,
+    /** The Orca bot that owns this session, when the hub stamps it (#42034); null for every other session and older hubs. */
+    @SerialName("bot") val bot: SessionBot? = null,
+    /** The runtime explicitly marked this turn unread again, even if the phone saw it before. */
+    @SerialName("runtime_marked_unread") val runtimeMarkedUnread: Boolean = false,
+    /** Read-only history returned by /info. Local to an open page, never a list row or a wire flag. */
+    @Transient val unlisted: Boolean = false,
 ) {
     val key: SessionKey get() = SessionKey(machineId, sessionId)
     /** True for an archived non-assistant Agent session kept outside the active list. */
@@ -1160,7 +1174,7 @@ data class Session(
      * "Delete conversation" is offered: not running (offline, finished, seen or unknown), not still starting, not the assistant's (those
      * archive). The hub accepts and then hides exactly these (server/internal/hub/deleted_sessions.go `stillDeleted`).
      */
-    val canDelete: Boolean get() = !assistant && !starting && status in setOf("offline", "done", "idle", "unknown", "interrupted")
+    val canDelete: Boolean get() = !unlisted && !assistant && !starting && status in setOf("offline", "done", "idle", "unknown", "interrupted")
     val updated: Instant? get() = parseTime(updatedAt)
     /**
      * Its workflows still running, newest first. On a summary row (`summary=1`, one with [waiting]) its [workflowProgress],
@@ -1292,7 +1306,7 @@ data class Item(
     @SerialName("seq") val seq: Int = 0,
     @WireTime @SerialName("ts") val ts: String? = null,
     @SerialName("role") val role: String = "",
-    @WireEnum("text", "thinking", "tool_use", "tool_result", "notice", "recap", "image", "fold", "turn_duration", "unknown")
+    @WireEnum("text", "thinking", "tool_use", "tool_result", "notice", "recap", "image", "fold", "turn_duration", "visualization", "unknown")
     @SerialName("kind") val kind: String = "unknown",
     @SerialName("text") val text: String? = null,
     @SerialName("tool_use_id") val toolUseId: String? = null,
@@ -1340,6 +1354,7 @@ data class Item(
      * Folded onto the following reply's model label rather than drawn as a standalone row. Absent on older hubs.
      */
     @SerialName("model_switch") val modelSwitch: String? = null,
+    @SerialName("turn_model") val turnModel: String? = null,
     /** What the model requests this item stands for used (#5426). Older hubs omit it. */
     val usage: List<TokenUsage> = emptyList(),
     /**
@@ -1363,7 +1378,29 @@ data class Item(
     @SerialName("branch_group") val branchGroup: BranchGroup? = null,
     /** Durable-copy completeness marker for an oversized/truncated history row (#36137); absent when complete. */
     @SerialName("stored") val stored: StoredItem? = null,
+    /** On a `visualization` item: the HTML page the reply shows there. */
+    val visualization: Visualization? = null,
 )
+
+/** The `client_hello` / `X-Persona-Features` feature that says this app draws a reply's HTML pages ([Visualization]). */
+const val VisualizationsFeature = "visualizations"
+
+/**
+ * An HTML page a reply shows (`proto.Visualization`, docs/android/android.md "Pages in a reply (#41216)"): the page's
+ * file on the session's computer. The page itself is read when it is drawn (`ChatRepository.loadVisualization`).
+ * [mode] is the room it was made for, `regular` when the wire names none; the chat gives every page its own width.
+ */
+@Serializable
+data class Visualization(
+    val path: String = "",
+    @WireEnum("regular", "wide", "unknown") val mode: String = "regular",
+    val title: String? = null,
+) {
+    /** What the page is called: its title on one line, else its file name. */
+    val name: String get() = title.orEmpty().trim().replace(blankRuns, " ").ifEmpty { path.substringAfterLast('/').substringAfterLast('\\') }
+}
+
+private val blankRuns = Regex("\\s+")
 
 /**
  * Wire `proto.StoredItem`: [complete] is false when the persisted row is truncated, so its arguments cannot prove an
@@ -1556,6 +1593,7 @@ data class MessageSource(
     val title: String? = null,
     @SerialName("owner_subscribed") val ownerSubscribed: Boolean = false,
     @SerialName("owner_quoted") val ownerQuoted: Boolean = false,
+    @SerialName("reaction_id") val reactionId: String? = null,
 ) {
     val ownerVisible: Boolean get() = ownerSubscribed || ownerQuoted
 }
@@ -1805,6 +1843,10 @@ data class Interaction(
     @SerialName("delegate") val delegate: Delegate? = null,
     /** True when the card has no interactive computer terminal or UI to hand back to; absent/false keeps "Leave to computer". */
     @SerialName("no_hand_back") val noHandBack: Boolean = false,
+    /** Card to read: only the place that asked takes its answer; hub refuses /resolve (#41220). */
+    @SerialName("terminal_only") val terminalOnly: Boolean? = null,
+    /** Optional app id with [terminalOnly] (e.g. `"orca"`), omitted when the agent's own terminal takes the answer (#41220). */
+    @SerialName("answer_in") val answerIn: String? = null,
     /** The authoritative interaction whose display-only copy this is; absent on the authoritative card. */
     @SerialName("mirror_of") val mirrorOf: String? = null,
     /** The hub sets this for terminal Codex questions whose answers can be queued. */
@@ -1859,6 +1901,10 @@ data class Interaction(
     val isDelegating: Boolean get() = kind == "question" && delegating
     /** A non-question card held by a task's supervisor (`delegating: true`): not the owner's until escalated (#17453). */
     val isSupervisorHeld: Boolean get() = delegating && kind != "question"
+    /** True when only the terminal or another app takes the answer (#41220). */
+    val isTerminalOnly: Boolean get() = terminalOnly == true
+    /** Normalized lowercase app id when [isTerminalOnly] names a specific app (e.g. `"orca"`), null otherwise (#41220). */
+    val answerInApp: String? get() = if (isTerminalOnly) answerIn?.trim()?.lowercase()?.takeIf(String::isNotEmpty) else null
     /** A supported following mode; absent, plan and unknown values keep the legacy approval choices (#3784). */
     val recordedPlanThen: String?
         get() = when (planThen) {
@@ -2086,7 +2132,25 @@ object WorkflowSerializer : WireSerializer<Workflow>(Workflow.generatedSerialize
 object WorkflowAgentSerializer : WireSerializer<WorkflowAgent>(WorkflowAgent.generatedSerializer())
 object WorkflowPhaseStatsSerializer : WireSerializer<WorkflowPhaseStats>(WorkflowPhaseStats.generatedSerializer())
 object WorkflowToolSerializer : WireSerializer<WorkflowTool>(WorkflowTool.generatedSerializer())
-object SessionSerializer : WireSerializer<Session>(Session.generatedSerializer())
+/** The Orca bot that owns a session, when the hub stamps it (`Session.bot`, #42034). [home] marks the bot's open Home Chat. */
+@KeepGeneratedSerializer
+@Serializable(with = SessionBotSerializer::class)
+data class SessionBot(
+    val id: String = "",
+    val name: String = "",
+    val home: Boolean = false,
+)
+object SessionBotSerializer : WireSerializer<SessionBot>(SessionBot.generatedSerializer())
+object SessionSerializer : WireSerializer<Session>(Session.generatedSerializer()) {
+    override fun deserialize(decoder: kotlinx.serialization.encoding.Decoder): Session {
+        val session = super.deserialize(decoder)
+        val raw = session.bot ?: return session
+        val id = raw.id.trim()
+        val name = raw.name.trim()
+        val normalized = if (id.isEmpty() && name.isEmpty()) null else SessionBot(id = id, name = name, home = raw.home)
+        return if (normalized == raw) session else session.copy(bot = normalized)
+    }
+}
 object WorkStateSerializer : WireSerializer<WorkState>(WorkState.generatedSerializer())
 object WorkAgentSerializer : WireSerializer<WorkAgent>(WorkAgent.generatedSerializer())
 object ImagePayloadSerializer : WireSerializer<ImagePayload>(ImagePayload.generatedSerializer())

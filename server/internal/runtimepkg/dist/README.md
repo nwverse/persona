@@ -1,5 +1,5 @@
 Generated: the runtime packages personad carries (`go generate ./internal/runtimepkg`, which the Dockerfile and the
 deploy / publish scripts run before building), the files a runtime's loader imports (docs/integrations/runtimes.md
-"Auto-update"). `index.json` names each package's parts; a part is a gzipped tar of a package's files under one
-directory of integrations/ (`<directory>-<hash>.tar.gz`), stored once however many packages take it. Only this README
-is committed.
+"Auto-update"): one zstd tar of all of them, and `index.json` with each package's directories in it. The archive's name
+is `packages-<hash>.tar.gz` all the same: released programs look for such a name in a new program before they install
+it. Only this README is committed.

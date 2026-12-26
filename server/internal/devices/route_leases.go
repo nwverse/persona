@@ -582,9 +582,13 @@ func (d *Devices) SetSessionRoutePin(ctx context.Context, machineID, sessionID s
 			}
 		}
 		m.sessions = updated
+		if changed {
+			m.recordDeltaLocked(SessionDelta{full: true})
+		}
 	}
 	complete := m.currentConnectionListCompleteLocked(time.Now())
 	m.mu.Unlock()
+	d.bumpSessionsSeq()
 	m.lanes.observeSessions(updated)
 	m.sendRouteFences(fences)
 	if changed {
@@ -630,7 +634,7 @@ func isSessionWriteMethod(method string) bool {
 	switch method {
 	case "session.send", proto.MethodSessionSendUnseen, "session.send_once", "session.a2a.send", "session.send.a2a_idle",
 		"session.a2a.wake", "session.interrupt", "session.attach", "session.modes", "session.focus", "session.speed", "session.ultracode",
-		"session.rewind", "codex.answer", "session.keys", "session.queue.edit", "session.queue.send_now",
+		"session.rewind", "codex.answer", "session.keys", "session.queue.edit", proto.MethodSessionQueueWithdraw, "session.queue.send_now",
 		"session.rename", "session.close", nodeproto.MethodSessionClear, "session.archive", "session.archive_guarded", "session.unarchive",
 		"session.retire", "session.retire_guarded", "session.stop", nodeproto.StopIfIdle:
 		return true

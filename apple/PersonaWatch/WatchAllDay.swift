@@ -143,7 +143,7 @@ final class WatchAllDay {
     /// The phone's `recordingDay` as last stored, read when a start is asked for.
     private static var storedPhoneDay: Int? { UserDefaults.standard.object(forKey: WatchSync.phoneDayKey) as? Int }
 
-    /// The phone's word on its hub's recording module as last stored (#15214); allowed until a phone says otherwise.
+    /// The phone's word on its hub's recording module as last stored (#15214); off until explicitly allowed.
     private static var storedRecording: PhoneRecordingAllowance { .stored() }
 
     /// UserDefaults Data: the last gap said (`AllDayAlertPolicy.Gap`), so a later launch that finds the same day still
@@ -275,7 +275,7 @@ final class WatchAllDay {
     /// start, which stands for its consent (`AllDayAlertPolicy.mayStart`).
     @discardableResult func requestStart(byPhone: Bool = false) -> Bool {
         let access = access(phoneDay: Self.storedPhoneDay, recording: Self.storedRecording)
-        guard AllDayAlertPolicy.mayStart(access, askedByPhone: byPhone) else { return false }
+        guard Self.storedRecording.offersWrites, AllDayAlertPolicy.mayStart(access, askedByPhone: byPhone) else { return false }
         bringToRecording()
         return true
     }
@@ -284,6 +284,45 @@ final class WatchAllDay {
         guard state == .recording else { return }
         capture.togglePause()
         handle(.pausedByUser)
+    }
+
+    /// The phone's word on its hub's recording module changed (`WatchSync.onRecordingAllowance`): refresh the
+    /// complication so a stopped day flips to one-tap Continue as soon as the server re-enables recording.
+    func recordingAllowanceChanged() {
+        refreshOffer(force: true)
+    }
+
+    /// The hub explicitly turned off the recording module: stop any running all-day capture without clearing the user's
+    /// all-day recording intent (`RecordingCapture.allDayIntentKey`), so once the server re-enables recording the watch
+    /// surfaces one-tap Continue on the page, home card, and complication (#41329).
+    func stopByServer() {
+        let was = state
+        let underWay = startTask != nil
+        if underWay {
+            startTask?.cancel()
+            if capture.state == .starting { capture.cancelStarting() }
+        }
+        switch was {
+        case .off:
+            if underWay {
+                refreshWish()
+                handle(.stoppedByUser)
+            } else {
+                handle(.startTakenBack)
+            }
+        case .recording, .paused, .interrupted:
+            stopping = true
+            defer { stopping = false }
+            capture.stop(reason: .system)
+            refreshWish()
+            handle(.halted(.moduleOff, now: state))
+            let library = RecordingLibrary.shared
+            let day = capture.dayRecordingID.flatMap { library.entry($0) }
+                ?? library.openDays(source: .watch).max { $0.createdAt < $1.createdAt }
+            if let mark = day.flatMap(AllDayAlertPolicy.haltMark(of:)) { Self.reportedGap = mark }
+        case .stopped:
+            refreshOffer(force: true)
+        }
     }
 
     /// Stop for Today: the microphone goes off and stays off until the user starts again. The day stays open (a start
@@ -345,7 +384,7 @@ final class WatchAllDay {
     /// just said can be taken back after a stop too. The page asks first; this confirms only an erase that was saved,
     /// since one that wasn't deletes nothing and the audio still goes to the phone.
     func eraseRecent() {
-        guard capture.allDay || capture.state == .idle else { return }
+        guard Self.storedRecording.offersWrites, capture.allDay || capture.state == .idle else { return }
         if capture.eraseRecent() { show(.erased) } else { show(.notErased) }
     }
 

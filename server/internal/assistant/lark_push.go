@@ -63,9 +63,9 @@ func (s *Service) larkReminder(ctx context.Context, to assistantwire.SessionRef,
 	reminder := assistantwire.LarkReminder{
 		Todo: todo.ID,
 		Copy: func(ctx context.Context) (string, string, bool) {
-			if !private && todo.Origin != "" {
-				space, known = s.selfSpace(ctx, todo.Origin)
-				private = !known || s.trackPolicy(ctx, space).Redact
+			if !private {
+				space, known = s.todoSourceSpace(ctx, todo)
+				private = !known || s.todoPolicy(ctx, todo).Redacts()
 			}
 			if !private {
 				return title, body, false
@@ -93,7 +93,7 @@ func (s *Service) feishuMirror(ctx context.Context, machine, session string) {
 	s.feishuMirrorChecked(ctx, machine, session, false)
 }
 func (s *Service) feishuMirrorChecked(ctx context.Context, machine, session string, quietCleared bool) {
-	if s.justMeNow(machine, session) {
+	if s.meetingHooks().JustMeNow(machine, session) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -118,7 +118,7 @@ func (s *Service) feishuMirrorChecked(ctx context.Context, machine, session stri
 		return
 	}
 	sess, ok := s.session(ctx, machine, session)
-	if !ok || sess.WokeByTask && !main || s.trackPolicy(ctx, spaceOf(sess)).Redact || s.transientRetryTurn(ctx, sess) {
+	if !ok || sess.WokeByTask && !main || s.trackPolicy(ctx, spaceOf(sess)).Redacts() || s.transientRetryTurn(ctx, sess) {
 		return
 	}
 	asked, answer, turn, ok := channelpace.LastTurnMatching(ctx, channelPorts{s}, machine, session, schedule.DeliveryTurnFilter(delivery))
@@ -195,9 +195,16 @@ func (s *Service) feishuAgentDone(machine string, sess proto.Session, head, text
 			head = strings.Replace(head, donealert.Title(sess), clip(oneLine(tab), 70), 1)
 		}
 		failed, blocked := doneAlertState(sess)
+		var storyText, taskLink string
+		if task, found := s.taskOf(ctx, s.canonical(machine), session); found {
+			story := taskWorkspaceOf(s).TaskStoryNotice(ctx, journeyTodo{t: s.withBrief(task)})
+			if story != nil && !s.askPolicyBlocked(ctx, task, &acceptAsk{Reason: text, Story: story}) {
+				storyText, taskLink = story.Text(s.botLang(ctx)), todoLink(s.webBase(ctx), task.ID)
+			}
+		}
 		return assistantwire.LarkAgentDone{
 			Head: s.agentDoneHead(ctx, machine, session, head, failed, blocked), Text: text, Place: place,
-			Secondary: secondary, ThreadTitle: label + " · " + s.machineName(machine),
+			Secondary: secondary, ThreadTitle: label + " · " + s.machineName(machine), StoryText: storyText, TaskLink: taskLink,
 			AwaitsReply: sess.AwaitsReply, Failed: failed, Blocked: blocked,
 		}, true
 	})

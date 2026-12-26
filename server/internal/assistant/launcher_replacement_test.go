@@ -272,14 +272,14 @@ func TestTierPickAutoSwitchAndMetadataAlignment(t *testing.T) {
 			t.Fatalf("rework switch from claude = %+v (%v), want switched to agy", pick, err)
 		}
 
-		// Previous agy hit rework limit -> switches to claude (not codex, even though codex has more headroom).
+		// agy is the top candidate: rework keeps it instead of moving backwards to claude/codex.
 		keepAgy := &models.TierKeep{
 			Prev:   models.TaskDispatch{Tier: "dev", Candidate: 2, Of: 3, Launcher: "agy", Model: "agy-default"},
 			Rework: models.KeepReworkRounds,
 		}
 		pick, err = s.models().PickTierCandidate(ctx, "dev", models.TierFacts{Machine: "server", Keep: keepAgy})
-		if err != nil || pick.Reason != models.DispatchSwitched || pick.Tier.Launcher != "claude" {
-			t.Fatalf("rework switch from agy = %+v (%v), want switched to claude", pick, err)
+		if err != nil || pick.Reason != models.DispatchKept || pick.Tier.Launcher != "agy" || pick.Args["no_higher_candidate"] != true {
+			t.Fatalf("rework at top = %+v (%v), want kept agy with no_higher_candidate", pick, err)
 		}
 
 		// Previous claude hit failed starts while agy is unhealthy -> falls back to codex.
@@ -411,20 +411,20 @@ func TestMachineFallbackLauncherOrder(t *testing.T) {
 	ctx := context.Background()
 
 	// When the primary launcher is unavailable on backup, auto-discovered candidates pick agy first.
-	got, _ := s.machineFallbackLauncher(ctx, "backup", "primary", Settings{})
+	got, _ := s.machineFallbackLauncher(ctx, "backup", "primary", Settings{}, nil)
 	if got != "agy" {
 		t.Fatalf("auto-discovered machineFallbackLauncher = %q, want agy", got)
 	}
 
 	// With agy unhealthy, falls back to claude (not codex even though codex is listed first).
 	s.models().RecordHealth(ctx, "backup", "agy", models.HealthResult{Err: "API Error: Individual quota reached. Resets in 12h.", Source: models.HealthSourceCheck})
-	got, _ = s.machineFallbackLauncher(ctx, "backup", "primary", Settings{})
+	got, _ = s.machineFallbackLauncher(ctx, "backup", "primary", Settings{}, nil)
 	if got != "claude" {
 		t.Fatalf("agy-unhealthy machineFallbackLauncher = %q, want claude", got)
 	}
 
 	// Explicit user limit_fallbacks remain respected ahead of auto-discovered launchers.
-	got, _ = s.machineFallbackLauncher(ctx, "backup", "primary", Settings{LimitFallbacks: []string{"codex"}})
+	got, _ = s.machineFallbackLauncher(ctx, "backup", "primary", Settings{LimitFallbacks: []string{"codex"}}, nil)
 	if got != "codex" {
 		t.Fatalf("explicit limit_fallbacks machineFallbackLauncher = %q, want codex", got)
 	}

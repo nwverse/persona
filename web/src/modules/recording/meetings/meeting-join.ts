@@ -11,6 +11,8 @@
 import { api, ApiError } from "../../../lib/api";
 import { formatDate, t } from "../../../i18n";
 import { safeWebURL } from "../../../lib/format";
+import { calendarGrantRedirect, parseManualGrant, readKeptJoin, refusalWords, writeKeptJoin, type ManualGrant } from "./meeting-parts";
+export { refusalWords, type ManualGrant };
 import {
   parseMeetingCalendarAccess, parseMeetingJoinAction, parseMeetingJoinState, parseMeetingsErrorCode,
   type MeetingBooking, type MeetingBookingID, type MeetingBookingRepeat, type MeetingBookingRequest, type MeetingBookings, type MeetingCalendarAccess,
@@ -84,9 +86,11 @@ export interface MeetingsState {
   /** What a request in flight acts on (bookKey, a booking's id, grantKey): its button shows busy, and the same request
    *  is not sent again until it is answered. */
   busy: Record<string, true>;
+  /** Providers whose calendar grant needs a manual callback URL setup before authorizing. */
+  manualGrants: Record<string, ManualGrant>;
 }
 
-const fresh = (): MeetingsState => ({ off: false, upcoming: { state: "loading" }, bookings: null, bookingsFailed: false, join: restore(), busy: {} });
+const fresh = (): MeetingsState => ({ off: false, upcoming: { state: "loading" }, bookings: null, bookingsFailed: false, join: restore(), busy: {}, manualGrants: {} });
 
 let state: MeetingsState = fresh();
 const listeners = new Set<() => void>();
@@ -140,30 +144,22 @@ export const grantKey = (provider: string) => `grant:${provider}`;
 
 /** A waiting join outlives a reload: until its meeting starts the hub lists no recording for it. */
 function keep(join: JoinView | null) {
-  try {
-    if (join?.phase === "waiting" && join.joinId) {
-      const { passcode: _passcode, ...request } = join.request;
-      localStorage.setItem(KEPT_KEY, JSON.stringify({ request, title: join.title, provider: join.provider, join_id: join.joinId, give_up_at: join.giveUpAt }));
-    } else {
-      localStorage.removeItem(KEPT_KEY);
-    }
-  } catch {
-    // no storage: the wait shows in this page only
+  if (join?.phase === "waiting" && join.joinId) {
+    const { passcode: _passcode, ...request } = join.request;
+    writeKeptJoin(KEPT_KEY, { request, title: join.title, provider: join.provider, join_id: join.joinId, give_up_at: join.giveUpAt });
+  } else {
+    writeKeptJoin(KEPT_KEY, null);
   }
 }
 
 function restore(): JoinView | null {
-  try {
-    const raw = JSON.parse(localStorage.getItem(KEPT_KEY) ?? "null") as Record<string, unknown> | null;
-    if (!raw || typeof raw.join_id !== "string" || !raw.join_id || typeof raw.request !== "object" || !raw.request) return null;
-    return {
-      phase: "waiting", request: raw.request as MeetingJoinRequest, title: typeof raw.title === "string" ? raw.title : "",
-      provider: typeof raw.provider === "string" ? raw.provider : "", joinId: raw.join_id, message: "", retryable: false, offer: "none",
-      giveUpAt: typeof raw.give_up_at === "string" ? raw.give_up_at : undefined, readAt: 0,
-    };
-  } catch {
-    return null;
-  }
+  const raw = readKeptJoin(KEPT_KEY);
+  if (!raw || typeof raw.join_id !== "string" || !raw.join_id || typeof raw.request !== "object" || !raw.request) return null;
+  return {
+    phase: "waiting", request: raw.request as MeetingJoinRequest, title: typeof raw.title === "string" ? raw.title : "",
+    provider: typeof raw.provider === "string" ? raw.provider : "", joinId: raw.join_id, message: "", retryable: false, offer: "none",
+    giveUpAt: typeof raw.give_up_at === "string" ? raw.give_up_at : undefined, readAt: 0,
+  };
 }
 
 /** A refusal's code (MeetingsError), when the hub gave one this app knows. */
@@ -171,11 +167,6 @@ export function refusal(e: unknown): MeetingsErrorCode | null {
   if (!(e instanceof ApiError) || typeof e.body?.code !== "string") return null;
   const code = parseMeetingsErrorCode(e.body.code);
   return typeof code === "string" ? code : null;
-}
-
-/** A refusal's words, as the hub put them (its error, in the request's language). */
-export function refusalWords(e: unknown): string {
-  return e instanceof ApiError && typeof e.body?.error === "string" ? e.body.error.trim() : "";
 }
 
 /** The refusals after which the section goes: no provider can join meetings here now, or not for this device. */
@@ -248,7 +239,17 @@ export async function readUpcoming(quiet = false): Promise<void> {
   if (!quiet || cur.state !== "ready") set({ upcoming: { state: "loading" } });
   try {
     const got = await readPages(pages);
-    if (mine === readGen) set({ upcoming: { state: "ready", ...got, pages, more: false } });
+    if (mine === readGen) {
+      const now = Date.now();
+      const manualGrants = { ...state.manualGrants };
+      for (const p of got.providers) {
+        if (p.calendar === "ready" || p.grant_pending) delete manualGrants[p.provider];
+      }
+      for (const [k, m] of Object.entries(manualGrants)) {
+        if (m.expiresAt <= now) delete manualGrants[k];
+      }
+      set({ upcoming: { state: "ready", ...got, pages, more: false }, manualGrants });
+    }
   } catch (e) {
     if (mine !== readGen || goneOff(e)) return;
     const now = state.upcoming;
@@ -280,17 +281,26 @@ export async function readMore(): Promise<void> {
 /** POST …/calendar-grant: the provider's page that lets the assistant read the owner's calendar, shown as a link the
  *  owner taps (a tab opened after the answer comes is one Safari blocks). "unavailable": the hub doesn't offer it;
  *  null: meetings went off, or one is being asked for already (nothing is sent). Throws otherwise. */
-export function askCalendarGrant(provider: string): Promise<string | "unavailable" | null> {
-  return once(grantKey(provider), async (): Promise<string | "unavailable" | null> => {
+export function askCalendarGrant(provider: string): Promise<string | "manual" | "unavailable" | null> {
+  return once(grantKey(provider), async (): Promise<string | "manual" | "unavailable" | null> => {
     try {
-      const r = await api<MeetingCalendarGrant>("/meetings/calendar-grant", { method: "POST", json: { provider } });
+      const redirect_uri = calendarGrantRedirect(provider);
+      const r = await api<MeetingCalendarGrant>("/meetings/calendar-grant", { method: "POST", json: redirect_uri ? { provider, redirect_uri } : { provider } });
       const link = safeWebURL(r?.link, true);
       if (!link) throw new Error("no link");
       // the hub has one open now; its next read says so too, with the same page
+      const manualGrants = { ...state.manualGrants };
+      delete manualGrants[provider];
+      set({ manualGrants });
       patchProvider(provider, { grant_pending: true, grant_link: link });
       return link;
     } catch (e) {
       if (goneOff(e)) return null;
+      const manual = parseManualGrant(e);
+      if (manual) {
+        set({ manualGrants: { ...state.manualGrants, [provider]: manual } });
+        return "manual";
+      }
       if (refusal(e) === "calendar_grant_unavailable") {
         patchProvider(provider, { calendar: "unavailable", grant_pending: undefined, grant_link: undefined });
         return "unavailable";
@@ -298,6 +308,14 @@ export function askCalendarGrant(provider: string): Promise<string | "unavailabl
       throw e;
     }
   });
+}
+
+/** Drops a stored manual-grant state for `provider` (for example once its authorization link has expired). */
+export function clearManualGrant(provider: string) {
+  if (!(provider in state.manualGrants)) return;
+  const manualGrants = { ...state.manualGrants };
+  delete manualGrants[provider];
+  set({ manualGrants });
 }
 
 function patchProvider(provider: string, patch: Partial<MeetingProviderStatus>) {

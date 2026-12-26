@@ -44,7 +44,7 @@ const DeviceSessionItems = assistantwire.DeviceSessionItems
 // settingsView is the slice of manager settings the engine reads.
 type settingsView struct {
 	Main                      string
-	OrchestrationPolicy       string
+	RelayMaxHops              int
 	RelayNoInterruptOwnerTurn *bool
 }
 
@@ -128,8 +128,9 @@ type CustodyMeta = custodyMeta
 type HopVerifier func(hp Hop, lastReset string) (itemID string, short bool, proven bool)
 
 // Deps is the composition of every root capability the stateful engine needs.
-// The root assistant package supplies one adapter over *Service; the engine
-// depends only on this port, never on the root package.
+// kernel/assembly supplies the adapter over platform ports and typed function
+// ports answered by the root; the engine depends only on this interface, never
+// on the root assistant package.
 type Deps interface {
 	Host
 
@@ -188,6 +189,7 @@ type Deps interface {
 
 	// Relay book (the root-owned shared queue/hop state).
 	OwnerTurnActive(sessionID string, now time.Time) bool
+	RefusalStops(ctx context.Context, machine, sessionID string) bool
 	CheckHop(ctx context.Context, from, to Ref, now time.Time, fromMain bool, maxHops int, verify HopVerifier) (hop int, answer bool, err error)
 	ConsumeHopAnswer(ctx context.Context, fromSession string)
 	RecordDeliveredHop(ctx context.Context, t *Task, e Event)
@@ -215,8 +217,10 @@ type Deps interface {
 	CallerCwd(ctx context.Context, machine, session string) string
 	CallerCapabilityCeiling(ctx context.Context, machine, sessionID string, assistantEntry ...bool) (string, string)
 	CheckDispatchCapacity(ctx context.Context, from Ref, now time.Time, surface string) error
-	DispatchAdmitLock()
-	DispatchAdmitUnlock()
+	AdmitA2ALaunchBudget(ctx context.Context, from Ref, taskID string) error
+	AdmitA2AStopLoss(ctx context.Context, from, to Ref, launcher, model string) error
+	PropagateA2ATaint(ctx context.Context, from Ref, extra *proto.ContentTaint, text string, sessionScoped bool) *proto.ContentTaint
+	RecordSessionContentTaint(machine, session string, ct *proto.ContentTaint)
 	AgentStartListTimeout() time.Duration
 	StartResultUnknown(err error) bool
 	SendUnknown(err error) bool

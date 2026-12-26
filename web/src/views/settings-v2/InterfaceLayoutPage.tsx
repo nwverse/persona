@@ -1,24 +1,21 @@
 // Settings v2 › Interface Layout Workbench (#28869 Phase 10-5 / 12-2 / 12-3 / 12-6).
 // Thin lazy-loaded composition shell backed by layout-workbench controller hooks, modular views,
 // scene-lazy preview canvas, unified canvas drag context, single-edit undo toast, and modular stylesheets.
-import { Suspense, useCallback } from "react";
+import { Suspense, useCallback, useState } from "react";
 import { createPortal } from "react-dom";
-import { t } from "../../i18n";
 import { lazyPage } from "../../lib/lazy-page";
-import { COMPACT_FOCUS_PRESET_ID } from "../../lib/ui-placements-edits";
-import { Icon } from "../../ui/icons";
 import { useTheme } from "../theme";
 import { ControlFloatBar } from "./layout-workbench/ControlFloatBar";
+import type { LayoutTransferMode } from "./layout-workbench/LayoutTransferDialog";
 import { RegionQuickPopover } from "./layout-workbench/RegionQuickPopover";
 import { UndoToast } from "./layout-workbench/UndoToast";
 import { useStageScale } from "./layout-workbench/useStageScale";
 import { useWorkbenchController } from "./layout-workbench/useWorkbenchController";
-import { scopeLabelFor, type InterfaceLayoutPageProps } from "./layout-workbench/useWorkbenchNavigation";
+import type { InterfaceLayoutPageProps } from "./layout-workbench/useWorkbenchNavigation";
 import { HistoryRestoreContext } from "./layout-workbench/useWorkbenchRestore";
 import { WorkbenchFeed } from "./layout-workbench/WorkbenchFeed";
 import { WorkbenchInspector } from "./layout-workbench/WorkbenchInspector";
 import { WorkbenchStage } from "./layout-workbench/WorkbenchStage";
-import { WorkbenchStatusBanner } from "./layout-workbench/WorkbenchStatusBanner";
 import { WorkbenchToolbar } from "./layout-workbench/WorkbenchToolbar";
 import "./interface-layout.css";
 
@@ -34,11 +31,20 @@ const PresetApplyDialog = lazyPage(() =>
   import("./layout-workbench/PresetApplyDialog").then((m) => m.PresetApplyDialog),
 );
 
+const LayoutTransferDialog = lazyPage(() =>
+  import("./layout-workbench/LayoutTransferDialog").then((m) => m.LayoutTransferDialog),
+);
+
+const TimelineWorkbenchScene = lazyPage(() =>
+  import("./layout-workbench/BackgroundScene").then((m) => m.TimelineWorkbenchScene),
+);
+
 export type { InterfaceLayoutPageProps } from "./layout-workbench/useWorkbenchNavigation";
 
 export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
   const controller = useWorkbenchController({ onNavigate });
-  const { navigation, layout, sidebar, restore, status, undo, protectedUndo, adoption, overallAdoption, preset, edits } = controller;
+  const [transferMode, setTransferMode] = useState<LayoutTransferMode | null>(null);
+  const { navigation, layout, sidebar, restore, status, undo, adoption, overallAdoption, preset, edits } = controller;
   const {
     formFactor,
     scene,
@@ -53,9 +59,9 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
     handleSelectZone,
     handleSelectItem,
   } = navigation;
-  const { assistantName, readOnlyReason, regionsById, previewPinnedSavedPrompts } = layout;
+  const { assistantName, regionsById, previewPinnedSavedPrompts } = layout;
   const { navArrangement } = sidebar;
-  const { canWritePlacements, conflictNotice, dismissConflict } = status;
+  const { canWritePlacements } = status;
 
   const liveTheme = useTheme();
   const previewDark =
@@ -92,146 +98,17 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
     onInteractStart: handleCanvasInteractStart,
   });
 
-  const handleRestore = useCallback(() => {
-    void protectedUndo.execute();
-  }, [protectedUndo]);
-
   const handleStageSelectItem = useCallback(
     (regionId: string, itemId: string, anchor: HTMLElement | null) => {
       if (regionId === "core/message.process-blocks" && itemId === "core/message.background-activity") {
-        edits.handleToggleBackgroundActivity(anchor);
+        setFloatBar(null);
+        setRegionPopover(null);
+        navigation.setScene("timeline");
         return;
       }
       handleSelectItem(regionId, itemId, anchor);
     },
-    [edits, handleSelectItem],
-  );
-
-  const statusBannerEl = (
-    <>
-      <WorkbenchStatusBanner
-        readOnlyReason={readOnlyReason}
-        conflictNotice={conflictNotice}
-        onDismissConflict={dismissConflict}
-      />
-      {!readOnlyReason && protectedUndo.available && (() => {
-        const presetId = protectedUndo.available.preset_id;
-        const isPresetUndo = Boolean(presetId);
-        const hintKey =
-          presetId === COMPACT_FOCUS_PRESET_ID
-            ? "settings-ui-layout.protected_undo_preset_compact_focus_hint"
-            : isPresetUndo
-              ? "settings-ui-layout.protected_undo_preset_generic_hint"
-              : "settings-ui-layout.protected_undo_hint";
-        const btnKey = isPresetUndo
-          ? "settings-ui-layout.protected_undo_preset_btn"
-          : "settings-ui-layout.protected_undo_btn";
-        return (
-          <div
-            className="uil-status-banner uil-protected-undo-banner"
-            role="status"
-            data-testid="uil-protected-undo-banner"
-            data-protected-undo-revision={protectedUndo.available.revision}
-            data-protected-undo-preset={presetId ?? undefined}
-          >
-            <Icon name="undo" size={14} className="shrink-0 text-accent-ink" />
-            <span className="uil-protected-undo-copy">
-              <span>{t(hintKey)}</span>
-              {protectedUndo.available.scopes && protectedUndo.available.scopes.length > 0 && (
-                <span className="uil-protected-undo-scopes">
-                  {protectedUndo.available.scopes.map((scope) => (
-                    <span key={scope} className="uil-pop-scope-pill" data-protected-undo-scope={scope}>
-                      {scopeLabelFor(scope)}
-                    </span>
-                  ))}
-                </span>
-              )}
-            </span>
-            <button
-              type="button"
-              className="uil-protected-undo-btn ml-auto"
-              data-testid="uil-protected-undo-btn"
-              disabled={!canWritePlacements || protectedUndo.undoing}
-              onClick={handleRestore}
-            >
-              <Icon name="undo" size={12} stroke={2} />
-              <span>
-                {protectedUndo.undoing
-                  ? t("settings-ui-layout.undo_in_progress")
-                  : t(btnKey)}
-              </span>
-            </button>
-          </div>
-        );
-      })()}
-      {overallAdoption.canShowBanner && (
-        <div
-          className="uil-status-banner uil-overall-adopt-banner"
-          role="status"
-          data-testid="uil-overall-adopt-banner"
-          data-overall-adopt-digest={overallAdoption.plan.recommendationDigest}
-          data-overall-adopt-scope={overallAdoption.plan.scope}
-          data-overall-adopt-total={overallAdoption.plan.totalChanges}
-        >
-          <Icon name="spark" size={14} className="shrink-0 text-accent-ink" />
-          <div className="uil-overall-adopt-copy">
-            <span className="uil-overall-adopt-title">
-              {t("settings-ui-layout.overall_adopt_banner_title", {
-                count: overallAdoption.plan.totalChanges,
-              })}
-            </span>
-            <span className="uil-overall-adopt-meta">
-              <span>
-                {t("settings-ui-layout.overall_adopt_banner_regions", {
-                  count: overallAdoption.plan.regions.length,
-                })}
-              </span>
-              {overallAdoption.plan.safeCount > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    {t("settings-ui-layout.adopt_banner_safe", {
-                      count: overallAdoption.plan.safeCount,
-                    })}
-                  </span>
-                </>
-              )}
-              {overallAdoption.plan.overrideCount > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    {t("settings-ui-layout.adopt_banner_custom_kept", {
-                      count: overallAdoption.plan.overrideCount,
-                    })}
-                  </span>
-                </>
-              )}
-            </span>
-          </div>
-          <div className="uil-overall-adopt-actions ml-auto">
-            <button
-              type="button"
-              className="uil-adopt-review-btn"
-              data-testid="uil-overall-adopt-trigger"
-              disabled={!canWritePlacements || status.busy}
-              aria-haspopup="dialog"
-              onClick={overallAdoption.expand}
-            >
-              {t("settings-ui-layout.overall_adopt_review_btn")}
-            </button>
-            <button
-              type="button"
-              className="uil-subtle-btn uil-overall-adopt-dismiss-btn"
-              data-testid="uil-overall-adopt-dismiss"
-              disabled={status.busy}
-              onClick={overallAdoption.dismiss}
-            >
-              {t("settings-ui-layout.overall_adopt_dismiss_btn")}
-            </button>
-          </div>
-        </div>
-      )}
-    </>
+    [handleSelectItem, navigation, setFloatBar, setRegionPopover],
   );
 
   const topbarEl = (
@@ -243,6 +120,7 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
       isViewModified={isViewModified}
       onStepZoom={stepZoom}
       onResetView={resetView}
+      onOpenTransfer={setTransferMode}
     />
   );
 
@@ -291,24 +169,41 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
         {fullscreen ? (
           <div className="uil-fs-shell">
             {topbarEl}
-            {statusBannerEl}
-            <div className="uil-fs-body">
-              <div className="uil-fs-stage-col">{stageEl}</div>
-              {inspectorOpen && (
-                <aside className="uil-fs-inspector-col">
-                  <WorkbenchInspector controller={controller} />
-                </aside>
-              )}
-            </div>
+            {scene === "timeline" ? (
+              <div className="uil-fs-body">
+                <Suspense fallback={null}>
+                  <TimelineWorkbenchScene
+                    controller={controller}
+                    previewDark={previewDark}
+                    fullscreen
+                    inspectorOpen={inspectorOpen}
+                  />
+                </Suspense>
+              </div>
+            ) : (
+              <div className="uil-fs-body">
+                <div className="uil-fs-stage-col">{stageEl}</div>
+                {inspectorOpen && (
+                  <aside className="uil-fs-inspector-col">
+                    <WorkbenchInspector controller={controller} />
+                  </aside>
+                )}
+              </div>
+            )}
           </div>
         ) : (
           <>
-            {statusBannerEl}
             <div className="uil-workbench">
               {topbarEl}
-              {stageEl}
+              {scene === "timeline" ? (
+                <Suspense fallback={null}>
+                  <TimelineWorkbenchScene controller={controller} previewDark={previewDark} />
+                </Suspense>
+              ) : (
+                stageEl
+              )}
             </div>
-            <WorkbenchFeed controller={controller} />
+            {scene !== "timeline" && <WorkbenchFeed controller={controller} />}
           </>
         )}
       </div>
@@ -334,6 +229,7 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
             busy={status.busy}
             onConfirm={(plan, selectedKeys) => void adoption.confirmAdoption(plan, selectedKeys)}
             onCancel={adoption.closePreview}
+            onDismiss={overallAdoption.dismiss}
           />
         </Suspense>
       )}
@@ -362,6 +258,17 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
           />
         </Suspense>
       )}
+      {transferMode && typeof document !== "undefined" &&
+        createPortal(
+          <Suspense fallback={null}>
+            <LayoutTransferDialog
+              mode={transferMode}
+              controller={controller}
+              onClose={() => setTransferMode(null)}
+            />
+          </Suspense>,
+          document.body,
+        )}
     </>
   );
 

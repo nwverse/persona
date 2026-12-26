@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
+	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -218,12 +220,45 @@ func IsLateNativeAbortAfterTurnEnd(items []proto.Item) bool {
 	return false
 }
 
+const nativeArchivePendingState = "pending"
+
+// archivedUnknownHasWork reports work or interactive state that an archived unknown row must not hide.
+func archivedUnknownHasWork(c proto.Session) bool {
+	if todoruntime.SessionActive(c) || logicalrow.HasPendingInput(&c) || c.ExternalTurn() {
+		return true
+	}
+	if c.Work != nil && (c.Work.Running > 0 || c.Work.NeedsYou > 0 || !c.Work.ResetsAt.IsZero()) {
+		return true
+	}
+	if c.Children().NeedsYou > 0 || c.TurnErrorResetsAt != nil && !c.TurnErrorResetsAt.IsZero() {
+		return true
+	}
+	if c.NativeArchive != nil && c.NativeArchive.State == nativeArchivePendingState {
+		return true
+	}
+	for _, w := range c.Workflows {
+		if w.Running || w.Status == proto.WorkflowRunning {
+			return true
+		}
+	}
+	caps := c.Capabilities
+	return caps != nil && (caps.Attach || caps.PluginInput || caps.A2AWakeOnSend ||
+		caps.Takeover != nil && caps.Takeover.Running ||
+		caps.ClaudeTakeover != nil && caps.ClaudeTakeover.Running)
+}
+
 // ProvenStoppedRow reports whether c carries positive node/runtime evidence that the session is
 // stopped, history-only, or archived and not running, waiting, or stopped for a recoverable cause.
+// An archived row may report unknown after its terminal is gone; the archive mark supplies the missing
+// stopped evidence only when no active or recoverable-work signal remains.
+// In the next sentence, "unknown" means an unarchived row.
 // Bare offline, unknown, working, blocked, pane-attached, compacting, queued, or background-active
 // rows return false. Callers still verify that its last transcript turn closed cleanly.
 func ProvenStoppedRow(c proto.Session) bool {
-	if c.Status != proto.StatusOffline || SessionSettleVeto(c, time.Time{}) || SessionPendingWorkVeto(c) ||
+	archivedUnknown := c.Archived && c.Status == proto.StatusUnknown
+	if (c.Status != proto.StatusOffline && !archivedUnknown) ||
+		archivedUnknown && archivedUnknownHasWork(c) ||
+		SessionSettleVeto(c, time.Time{}) || SessionPendingWorkVeto(c) ||
 		c.TurnErrorResumes || (c.Capabilities != nil && RecoverableStopCause(c.Capabilities.StopCause)) ||
 		c.AwaitsReply || c.Loop != nil || c.PaneID != "" ||
 		c.BackgroundWorking || c.BackgroundWaiting || todoruntime.BackgroundRunning(c) {
@@ -416,39 +451,74 @@ func FormatResumedAcceptWaitWithState(
 	count int,
 	agentAt func(i int) (machine, sessionID, title string, listed, unreachable, settled, activeWork bool, stateOverride string, row proto.Session),
 ) string {
-	return FormatResumedAcceptWaitForRound(count, agentAt, false)
+	return FormatResumedAcceptWaitForRound(count, agentAt, nil)
 }
 
 // FormatResumedAcceptWaitForRound is FormatResumedAcceptWaitWithState, also accounting for a latest
-// round whose ledger outcome was interrupted so acceptance refusal never promises a judgment that
-// will not run.
+// round that refuses (RoundStop: interrupted, unfinished, or its workers unread) so acceptance refusal never promises
+// a judgment that will not run.
 func FormatResumedAcceptWaitForRound(
 	count int,
 	agentAt func(i int) (machine, sessionID, title string, listed, unreachable, settled, activeWork bool, stateOverride string, row proto.Session),
-	lastRoundInterrupted bool,
+	stop func() RoundStop,
 ) string {
-	unconfirmed := false
+	hasUnreachable, hasMissing := false, false
 	for i := range count {
 		_, _, _, listed, unreachable, _, activeWork, _, _ := agentAt(i)
 		if listed && !unreachable && activeWork {
 			return ""
 		}
-		if unreachable || !listed {
-			unconfirmed = true
+		if unreachable {
+			hasUnreachable = true
+		} else if !listed {
+			hasMissing = true
 		}
 	}
 	holders := FormatSettleHoldersWithState(count, func(i int) (string, string, string, bool, bool, bool, string, proto.Session) {
 		machine, sid, title, listed, unreachable, settled, _, override, row := agentAt(i)
 		return machine, sid, title, listed, unreachable, settled, override, row
 	})
-	if holders != "" {
-		if unconfirmed {
-			return "waiting to confirm agent status; settle held by " + holders
-		}
-		return "all agents have stopped; waiting on settle held by " + holders
+	// How the round ended is read only now, past the workers still at work (stop is read lazily: transcripts). An
+	// interrupted round is run again or left to the owner, whatever holds its settle (named, so the supervisor knows
+	// whose round it is). So is one whose stopped worker cannot show that it finished (RoundStop.unsure): waiting for
+	// that one changes nothing, only for a worker whose computer is away. A round otherwise unfinished or unread keeps
+	// the holders' own advice when it has holders (reconnect, check the transcript): its workers may still finish it,
+	// and a rerun would duplicate the work.
+	var round RoundStop
+	if stop != nil {
+		round = stop()
 	}
-	if lastRoundInterrupted {
-		return "the latest round was interrupted; continue or re-dispatch work"
+	if round.interrupted {
+		reason := round.reason()
+		if holders != "" {
+			reason += "; settle held by " + holders
+		}
+		return reason + "; run this round again, or ask the owner to decide"
+	}
+	if round.unsure != "" {
+		reason := round.reason()
+		if holders != "" {
+			reason += "; settle held by " + holders
+		}
+		if hasUnreachable {
+			reason += "; wait for the unreachable machine to reconnect: its worker may still finish the round. Otherwise"
+		} else {
+			reason += ";"
+		}
+		return reason + " run this round again, or ask the owner to check the result and mark the task done in the app"
+	}
+	if holders == "" && round.reason() != "" {
+		return round.reason() + "; run this round again, or ask the owner to decide"
+	}
+	if holders != "" {
+		switch {
+		case hasUnreachable:
+			return "waiting to confirm agent status; settle held by " + holders + "; wait for the machine to reconnect or re-dispatch work"
+		case hasMissing:
+			return "waiting to confirm agent status; settle held by " + holders + "; check the unlisted session's transcript or re-dispatch work to a new agent"
+		default:
+			return "all agents have stopped; waiting on settle held by " + holders + "; check the agent's transcript or re-dispatch work"
+		}
 	}
 	return "all agents have stopped; waiting for completion judgment on the latest round"
 }
@@ -634,31 +704,72 @@ func SupersededAgents(
 	agentAt func(i int) (machine, session string, active bool, linkedAt time.Time),
 	sessions []proto.Session,
 ) map[[2]string]bool {
+	return SupersededAgentsWith(agentCount, func(i int) (string, string, bool, bool, time.Time) {
+		m, s, active, linkedAt := agentAt(i)
+		return m, s, active, false, linkedAt
+	}, sessions, nil, nil)
+}
+
+// SupersededAgentsWith identifies active links taken over by a later live or proven clean-in-round
+// worker. When fresh is non-nil, rows from non-fresh machines are ignored as live candidates so a
+// stale cached row on an unreachable computer cannot block takeover by a newer reachable main
+// worker, and a spawned sub-agent never supersedes a main predecessor on an unreachable computer.
+// cleanTakeover, when non-nil, also accepts a stopped non-subagent main session whose last turn
+// was proven to close cleanly within the current round.
+func SupersededAgentsWith(
+	agentCount int,
+	agentAt func(i int) (machine, session string, active, sub bool, linkedAt time.Time),
+	sessions []proto.Session,
+	fresh func(machine string) bool,
+	cleanTakeover func(proto.Session) bool,
+) map[[2]string]bool {
 	listed := make(map[[2]string]proto.Session, len(sessions))
 	for _, c := range sessions {
+		if fresh != nil && !fresh(c.MachineID) {
+			continue
+		}
 		listed[[2]string{c.MachineID, c.SessionID}] = c
 	}
-	var latest time.Time
+	var latestMain, latestAny time.Time
 	for i := range agentCount {
-		machine, session, active, linkedAt := agentAt(i)
-		if !active || !linkedAt.After(latest) {
+		machine, session, active, sub, linkedAt := agentAt(i)
+		if !active {
 			continue
 		}
 		c, ok := listed[[2]string{machine, session}]
-		if ok && c.Status != proto.StatusOffline && c.State != proto.StateOffline && !StaleUnknownSession(c) {
-			latest = linkedAt
+		if !ok {
+			continue
 		}
+		stoppedUnknown := c.Status == proto.StatusUnknown && ProvenStoppedRow(c)
+		live := c.Status != proto.StatusOffline && c.State != proto.StateOffline && !StaleUnknownSession(c) && !stoppedUnknown
+		isMain := !sub && !c.IsSubagent
+		if !live && (!isMain || cleanTakeover == nil || !cleanTakeover(c)) {
+			continue
+		}
+		if linkedAt.After(latestAny) {
+			latestAny = linkedAt
+		}
+		if isMain && linkedAt.After(latestMain) {
+			latestMain = linkedAt
+		}
+	}
+	if latestAny.IsZero() {
+		return nil
 	}
 	var gone map[[2]string]bool
 	for i := range agentCount {
-		machine, session, active, linkedAt := agentAt(i)
-		if !active || !linkedAt.Before(latest) {
+		machine, session, active, sub, linkedAt := agentAt(i)
+		if !active || !linkedAt.Before(latestAny) {
 			continue
 		}
 		key := [2]string{machine, session}
 		c, ok := listed[key]
-		if !ok || c.Status == proto.StatusOffline || c.State == proto.StateOffline ||
-			StaleUnknownSession(c) && !c.UpdatedAt.After(latest) {
+		if !ok && fresh != nil && !fresh(machine) && !sub && !linkedAt.Before(latestMain) {
+			continue
+		}
+		archivedStopped := ok && c.Archived && ProvenStoppedRow(c) && !c.UpdatedAt.After(latestAny)
+		if !ok || c.Status == proto.StatusOffline || c.State == proto.StateOffline || archivedStopped ||
+			StaleUnknownSession(c) && !c.UpdatedAt.After(latestAny) {
 			if gone == nil {
 				gone = map[[2]string]bool{}
 			}
@@ -666,6 +777,128 @@ func SupersededAgents(
 		}
 	}
 	return gone
+}
+
+// CurrentAgentsReached reports whether every active unsuperseded link was reached: either reached
+// is already true, or at least one unsuperseded active link exists and every such link is on a
+// fresh machine and present in cur.
+func CurrentAgentsReached(
+	reached bool,
+	agentCount int,
+	agentAt func(i int) (machine, sid string, active bool),
+	cur []proto.Session,
+	gone map[[2]string]bool,
+	fresh func(machine string) bool,
+) bool {
+	if reached {
+		return true
+	}
+	expected := 0
+	for i := range agentCount {
+		m, sid, active := agentAt(i)
+		if !active || gone[[2]string{m, sid}] {
+			continue
+		}
+		expected++
+		if fresh != nil && !fresh(m) {
+			return false
+		}
+		if _, ok := FindListedMachineSession(cur, m, sid); !ok {
+			return false
+		}
+	}
+	return expected > 0
+}
+
+// ReplacedRoundAgents returns indices of earlier active links that are no longer responsible for
+// the round once last closes it cleanly: older links superseded in gone, or older links proven
+// interrupted that last is permitted to replace. A spawned sub-agent never releases an earlier
+// non-subagent main link unless it is already superseded in gone.
+func ReplacedRoundAgents(
+	agentCount int,
+	agentAt func(i int) (machine, session string, active, sub bool, linkedAt time.Time),
+	last proto.Session,
+	gone map[[2]string]bool,
+	interrupted func(machine, session string) bool,
+) []int {
+	var lastAt time.Time
+	var lastSub, found bool
+	for i := range agentCount {
+		m, sid, active, sub, linkedAt := agentAt(i)
+		if active && m == last.MachineID && proto.SessionNamesID(last, sid) {
+			lastAt, lastSub, found = linkedAt, sub || last.IsSubagent, true
+			break
+		}
+	}
+	if !found {
+		return nil
+	}
+	var out []int
+	for i := range agentCount {
+		m, sid, active, sub, linkedAt := agentAt(i)
+		if !active || (m == last.MachineID && proto.SessionNamesID(last, sid)) || !linkedAt.Before(lastAt) {
+			continue
+		}
+		if gone[[2]string{m, sid}] || interrupted != nil && interrupted(m, sid) && (!lastSub || sub) {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// WatchFallbackCandidates returns the sweep recovery candidate list for a task's fallback path.
+// Normally only last is inspected; when the round's prior turn or selected representative is
+// interrupted, other settled peers are appended so a newer worker's unread clean end is not
+// shadowed by an already-looked interrupted session.
+func WatchFallbackCandidates(last proto.Session, agents []proto.Session, interrupted bool) []proto.Session {
+	candidates := []proto.Session{last}
+	if !interrupted || len(agents) <= 1 {
+		return candidates
+	}
+	for _, c := range agents {
+		if c.MachineID == last.MachineID && c.SessionID == last.SessionID {
+			continue
+		}
+		candidates = append(candidates, c)
+	}
+	return candidates
+}
+
+// WithPersonWait attaches persisted triage work state to any background-running session in agents
+// whose current turn stopped on a person before the next list publish.
+func WithPersonWait(
+	agents []proto.Session,
+	stoppedOnPerson func(proto.Session) bool,
+	sameTurn func(proto.Session, time.Time) bool,
+	workEntry func(string, string) (proto.WorkState, time.Time, bool),
+) []proto.Session {
+	for i, c := range agents {
+		if !todoruntime.BackgroundRunning(c) || stoppedOnPerson(c) {
+			continue
+		}
+		if w, turnAt, ok := workEntry(c.MachineID, c.SessionID); ok && sameTurn(c, turnAt) {
+			if w.TurnAt.IsZero() {
+				w.TurnAt = turnAt
+			}
+			if c.Work = &w; stoppedOnPerson(c) {
+				agents[i] = c
+			}
+		}
+	}
+	return agents
+}
+
+// OwnTaskInput reports whether a message with a conversation source (#26538) is the task's own
+// input rather than another conversation's: its start prompt, words from the conversation that
+// handed it out or supervises it, or words matching the task's notes.
+func OwnTaskInput(startIDPrefix, origin, supervisor, notes string, it proto.Item, source *proto.MessageSource) bool {
+	switch id := source.ConversationID; {
+	case strings.HasPrefix(it.ClientMsgID, startIDPrefix):
+		return true
+	case id != "" && (id == origin || supervisor != "" && id == supervisor):
+		return true
+	}
+	return notes != "" && SameTaskRequest(it.Text, notes)
 }
 
 // CurrentTaskAgents filters out superseded sessions listed in gone.
@@ -680,6 +913,61 @@ func CurrentTaskAgents(agents []proto.Session, gone map[[2]string]bool) []proto.
 		}
 	}
 	return out
+}
+
+// TaskAgentsSettledCurrent reports whether every active unsuperseded agent link is accounted for in
+// agents and passes settledIn.
+func TaskAgentsSettledCurrent(
+	agentCount int,
+	agentAt func(int) (machine, sid string, active bool),
+	agents []proto.Session,
+	gone map[[2]string]bool,
+	settledIn func([]proto.Session, proto.Session) bool,
+) bool {
+	expected := 0
+	for i := range agentCount {
+		m, sid, active := agentAt(i)
+		if active && !gone[[2]string{m, sid}] {
+			expected++
+		}
+	}
+	agents = CurrentTaskAgents(agents, gone)
+	if expected == 0 || len(agents) != expected {
+		return false
+	}
+	for _, c := range agents {
+		if !settledIn(agents, c) {
+			return false
+		}
+	}
+	return true
+}
+
+// FormatTaskSettleHolders formats the settle holders for active unsuperseded agents using proven
+// stopped-row promotion and unreachable-machine status.
+func FormatTaskSettleHolders(
+	activeCount int,
+	activeAt func(int) (machine, sid, title string),
+	cur []proto.Session,
+	proven map[[2]string]bool,
+	unreachable map[string]bool,
+	settledIn func([]proto.Session, proto.Session) bool,
+) string {
+	return FormatSettleHolders(activeCount, func(i int) (string, string, string, bool, bool, bool, proto.Session) {
+		m, sid, title := activeAt(i)
+		if unreachable[m] {
+			return m, sid, title, false, true, false, proto.Session{}
+		}
+		c, ok := FindListedMachineSession(cur, m, sid)
+		if !ok {
+			return m, sid, title, false, false, false, proto.Session{}
+		}
+		check := c
+		if proven[[2]string{c.MachineID, c.SessionID}] && (check.Status == proto.StatusUnknown || ProvenStoppedRow(check)) {
+			check.Status = proto.StatusIdle
+		}
+		return m, sid, title, true, false, settledIn(cur, check), c
+	})
 }
 
 // DistinctActiveAgentCount counts distinct active (non-released, non-dismissed) task agents
@@ -798,7 +1086,7 @@ func TaskTurnSource(
 	ownInput func(proto.Item, *proto.MessageSource) bool,
 ) (from, source string) {
 	for _, it := range items {
-		if it.Kind != proto.KindText && it.Kind != proto.KindNotice {
+		if it.Kind != proto.KindText && it.Kind != proto.KindNotice && !(it.Kind == proto.KindImage && it.ToolUseID == "") {
 			continue
 		}
 		if it.Role != "user" && !(it.Role == "system" && it.Kind == proto.KindNotice) {
@@ -995,7 +1283,7 @@ func SameUnnamedTurn(
 	endKey string,
 	endAt time.Time,
 ) bool {
-	if entryKey != "" || endKey == "" || entryState == "before" || entryMachine != c.MachineID || entrySession != c.SessionID {
+	if entryKey != "" || endKey == "" || entryState == "before" || entryMachine != c.MachineID || !proto.SessionNamesID(c, entrySession) {
 		return false
 	}
 	if open := TurnOpenItemID(items); entryOpen != "" && open != "" {
@@ -1009,6 +1297,13 @@ func SameUnnamedTurn(
 		began = items[0].TS
 	}
 	return !began.IsZero() && !entrySeen.IsZero() && !began.After(entrySeen)
+}
+
+// AnswerStands reports whether the answer a ledger entry was taken up with is still session c's latest: every turn
+// since, the one of items too, ended with nothing to say (proto.Session.QuietEnd). That end is then the entry's own: it
+// has no answer to receipt, judge or tell the supervisor of.
+func AnswerStands(entryMachine, entrySession string, entrySeen time.Time, c proto.Session, items []proto.Item) bool {
+	return turnread.Quiet(items) && entryMachine == c.MachineID && proto.SessionNamesID(c, entrySession) && !entrySeen.Before(c.SaidAt())
 }
 
 // TurnReceiptID computes the deterministic feed ID for a named turn receipt.
@@ -1061,7 +1356,14 @@ func TurnSignalMatches(sigKind, sigKey, sigRecipient, gKind, gKey, gRecipient, g
 		return false
 	}
 	at, err := time.Parse(time.RFC3339Nano, raw)
-	return err == nil && "review@"+at.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano) == stored
+	return err == nil && OrdinaryReviewKey(at) == stored
+}
+
+// OrdinaryReviewKey names the review a task waits for since at. updated_at is a PostgreSQL timestamptz. A review raised
+// before restarting must have the same identity as the watch obtains after reading that timestamp back at microsecond
+// precision.
+func OrdinaryReviewKey(at time.Time) string {
+	return "review@" + at.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
 }
 
 // NormalJSON marshals raw as a canonical sorted-key JSON object string when possible.
@@ -1386,19 +1688,6 @@ func ComputeDoneSignals(
 		}
 	}
 	return mergedPR, build
-}
-
-// AllCriteriaEvidenced reports whether criteria is non-empty and every criterion is "met".
-func AllCriteriaEvidenced(count int, stateAt func(i int) string) bool {
-	if count == 0 {
-		return false
-	}
-	for i := range count {
-		if stateAt(i) != "met" {
-			return false
-		}
-	}
-	return true
 }
 
 // ApplyRuntimeDoneRules enforces structured runtime delivery and owner-action verdict overrides.

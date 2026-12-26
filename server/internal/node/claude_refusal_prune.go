@@ -1,10 +1,10 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 )
 
-// The pure transcript-pruning core lives in agentexec/claude; this file keeps
+// The pure transcript-pruning core lives in node/agentexec/claude; this file keeps
 // the Node heal orchestration (cache invalidation, open-elsewhere guard).
 
 // transcriptHasTrailingClaudeRefusal reports whether conversation id's transcript ends on a terminal synthetic refusal.
@@ -44,6 +44,7 @@ func (n *Node) healClaudeRefusalTranscript(id string) (pruned bool, hasCleanTurn
 	}
 	n.mu.Lock()
 	delete(n.metas, path)
+	delete(n.files, id) // read again from the start, with the rewinds the file no longer shows
 	if !hasCleanTurns { // the file is gone: no path to resume or list
 		delete(n.paths, id)
 		delete(n.pathsAt, id)

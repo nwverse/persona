@@ -20,16 +20,21 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/decisioncard"
 )
 
 type compositeDecisionStore struct {
 	*outboundMemoryStore
-	todoStore // nil: only decision methods are invoked on the in-memory fixture
+	todoStore // nil: only decision methods and GetTodo are invoked on the in-memory fixture
 	decMu     sync.Mutex
 	decisions []db.TodoDecisionRow
 }
 
 var _ todoStore = (*compositeDecisionStore)(nil)
+
+func (st *compositeDecisionStore) GetTodo(context.Context, string) (*db.TodoRow, error) {
+	return nil, nil
+}
 
 func (st *compositeDecisionStore) InsertTodoDecision(_ context.Context, row db.TodoDecisionRow) (bool, error) {
 	st.decMu.Lock()
@@ -59,8 +64,7 @@ func (st *compositeDecisionStore) lastDecisionID() string {
 	return st.decisions[len(st.decisions)-1].ID
 }
 
-// compositeTestConnector implements CapOutboundSend returning a verified
-// group ChatScope for larkcli/bot sends, recording every dispatched send safely under mu.
+// compositeTestConnector implements CapOutboundSend returning a verified group ChatScope for larkcli/bot sends, recording every dispatched send safely under mu.
 type compositeTestConnector struct {
 	mu   sync.Mutex
 	sent []connector.OutboundSend
@@ -94,8 +98,7 @@ func (c *compositeTestConnector) SendOutbound(_ context.Context, req connector.O
 	}, nil
 }
 
-// legacyOnlyCompositeConnector implements only legacy CapInbox Reply (no CapOutboundSend),
-// used to verify fail-closed fallback when prepareOutboundOptions returns empty options.
+// legacyOnlyCompositeConnector implements only legacy CapInbox Reply (no CapOutboundSend), used to verify fail-closed fallback when prepareOutboundOptions returns empty options.
 type legacyOnlyCompositeConnector struct {
 	mu  sync.Mutex
 	got []connector.InboxReply
@@ -218,48 +221,7 @@ func (e *compositeTestEnv) assertMessageSendPopsCard(t *testing.T, machine, sess
 	return card
 }
 
-func parseCollapsiblePanels(t *testing.T, rawCard string) (renderedCard, []string, string) {
-	t.Helper()
-	var card renderedCard
-	if err := json.Unmarshal([]byte(rawCard), &card); err != nil {
-		t.Fatalf("unmarshal card: %v", err)
-	}
-	var panelTitles []string
-	var panelBodies []string
-	for _, el := range card.Body.Elements {
-		if el["tag"] != "collapsible_panel" {
-			continue
-		}
-		if hdr, ok := el["header"].(map[string]any); ok {
-			if title, ok := hdr["title"].(map[string]any); ok {
-				if content, ok := title["content"].(string); ok {
-					panelTitles = append(panelTitles, content)
-				}
-			}
-		}
-		if children, ok := el["elements"].([]any); ok {
-			for _, ch := range children {
-				if m, ok := ch.(map[string]any); ok {
-					if content, ok := m["content"].(string); ok {
-						panelBodies = append(panelBodies, content)
-					}
-				}
-			}
-		}
-	}
-	return card, panelTitles, strings.Join(panelBodies, "\n")
-}
-
-// TestCompositeOneShotHappyPathCardPreviewAndSingleUse verifies the complete end-to-end
-// lifecycle across both recommended and non-recommended options:
-//  1. task_review(needs_user) with follow_up_message reorders recommend to index 0 in lockstep.
-//  2. Feishu decision card and Web/App todoAsks transparently preview channel, bot identity,
-//     exact oc_ target, and exact message text BEFORE the owner approves.
-//  3. Before approval, message_send still pops a confirmation card.
-//  4. After manual owner approval, downstream message_send with exact parameters sends
-//     WITHOUT popping a second card, writes a SentAsUser composite_one_shot audit row,
-//     and records 0 owner_message_send streak events for M3a rule suggestion.
-//  5. A second identical send MUST pop a confirmation card (single-use atomically consumed).
+// TestCompositeOneShotHappyPathCardPreviewAndSingleUse covers both recommendation layouts and the never-default notice: task_review reorders the recommendation; Feishu and Web/App preview the exact channel, bot, target and text before approval. The approved exact send writes its audit with a zero rule streak; a second identical send asks again (single-use).
 func TestCompositeOneShotHappyPathCardPreviewAndSingleUse(t *testing.T) {
 	needsLarkLayer(t)
 	const (
@@ -304,7 +266,7 @@ func TestCompositeOneShotHappyPathCardPreviewAndSingleUse(t *testing.T) {
 			t.Fatal("expected a decision card to be posted")
 		}
 		cardJSON := cards[len(cards)-1]
-		card, panelTitles, panelBody := parseCollapsiblePanels(t, cardJSON)
+		card, panelTitles, panelBody := decisioncard.ParseCollapsiblePanels(t, cardJSON)
 		if len(panelTitles) == 0 {
 			t.Fatalf("expected collapsible preview panel on decision card: %s", cardJSON)
 		}
@@ -318,7 +280,7 @@ func TestCompositeOneShotHappyPathCardPreviewAndSingleUse(t *testing.T) {
 			}
 		}
 		// Verify M3b preview collapsible panel carries visible border + chevron icon and valid overflow actions.
-		assertStyledDecisionPanelAndCardLimits(t, cardJSON, true)
+		decisioncard.AssertStyledDecisionPanelAndCardLimits(t, cardJSON, true)
 		// Pre-button markdown stays within the decoupled first-screen budget.
 		preButtonRunes := 0
 		for _, el := range card.Body.Elements {
@@ -327,7 +289,7 @@ func TestCompositeOneShotHappyPathCardPreviewAndSingleUse(t *testing.T) {
 			}
 			if el["tag"] == "markdown" {
 				if content, ok := el["content"].(string); ok {
-					preButtonRunes += visibleCardMarkdownRunes(content)
+					preButtonRunes += decisioncard.VisibleCardMarkdownRunes(content)
 				}
 			}
 		}
@@ -525,10 +487,7 @@ func TestCompositeOneShotHappyPathCardPreviewAndSingleUse(t *testing.T) {
 	})
 }
 
-// TestCompositeOneShotPreparedOutboundGroupAndDMGuard verifies strict fail-closed ChatScope
-// enforcement: ONLY verified OutboundChatScopeGroup via CapOutboundSend auto-sends; empty/unknown/DM
-// scopes, PrepareOutbound failures, legacy connectors with empty prepOptions, disabled bot options,
-// and legacy connectorReply calls ALL fail closed.
+// TestCompositeOneShotPreparedOutboundGroupAndDMGuard verifies strict fail-closed ChatScope enforcement: ONLY verified OutboundChatScopeGroup via CapOutboundSend auto-sends; empty/unknown/DM scopes, PrepareOutbound failures, legacy connectors with empty prepOptions, disabled bot options, and legacy connectorReply calls ALL fail closed.
 func TestCompositeOneShotPreparedOutboundGroupAndDMGuard(t *testing.T) {
 	needsLarkLayer(t)
 	const (
@@ -763,8 +722,7 @@ func TestCompositeOneShotPreparedOutboundGroupAndDMGuard(t *testing.T) {
 	})
 }
 
-// TestCompositeOneShotP0SecurityRejections verifies unbreakable P0 invariants at schema
-// validation (including duplicate labels), grant issuance, and message_send consumption.
+// TestCompositeOneShotP0SecurityRejections verifies unbreakable P0 invariants at schema validation (including duplicate labels), grant issuance, and message_send consumption.
 func TestCompositeOneShotP0SecurityRejections(t *testing.T) {
 	needsLarkLayer(t)
 
@@ -916,9 +874,7 @@ func TestCompositeOneShotP0SecurityRejections(t *testing.T) {
 	})
 }
 
-// TestCompositeOneShotParameterAndScopeMismatch verifies that mismatched text, target,
-// unpreviewed mentions, unrelated sessions, empty machine when HubMachine is set, or
-// released/detached workers do not auto-send or burn the valid grant.
+// TestCompositeOneShotParameterAndScopeMismatch verifies that mismatched text, target, unpreviewed mentions, unrelated sessions, empty machine when HubMachine is set, or released/detached workers do not auto-send or burn the valid grant.
 func TestCompositeOneShotParameterAndScopeMismatch(t *testing.T) {
 	needsLarkLayer(t)
 	const (
@@ -1007,9 +963,7 @@ func TestCompositeOneShotParameterAndScopeMismatch(t *testing.T) {
 	}
 }
 
-// TestCompositeOneShotPrivacyReviewBlocksAutoSend verifies that outbound_privacy screening
-// still runs on composite one-shot grants and forces an explicit Private confirmation card
-// whenever sensitive content is flagged.
+// TestCompositeOneShotPrivacyReviewBlocksAutoSend verifies that outbound_privacy screening still runs on composite one-shot grants and forces an explicit Private confirmation card whenever sensitive content is flagged.
 func TestCompositeOneShotPrivacyReviewBlocksAutoSend(t *testing.T) {
 	needsLarkLayer(t)
 	const (
@@ -1058,10 +1012,7 @@ func TestCompositeOneShotPrivacyReviewBlocksAutoSend(t *testing.T) {
 	}
 }
 
-// TestCompositeOneShotNonHumanPathsNeverIssueGrant ensures timeout auto-take defaults,
-// AI task_decided calls, chat-text acceptReply (pass words & option text), Web/App Brief
-// 1-click accept (without explicit option), batch decisions, briefing buttons, and
-// extension requests (including whitespace-padded header) never mint composite grants.
+// TestCompositeOneShotNonHumanPathsNeverIssueGrant ensures timeout auto-take defaults, AI task_decided calls, chat-text acceptReply (pass words & option text), Web/App Brief 1-click accept (without explicit option), batch decisions, briefing buttons, and extension requests (including whitespace-padded header) never mint composite grants.
 func TestCompositeOneShotNonHumanPathsNeverIssueGrant(t *testing.T) {
 	needsLarkLayer(t)
 	const (
@@ -1268,9 +1219,7 @@ func TestCompositeOneShotNonHumanPathsNeverIssueGrant(t *testing.T) {
 	})
 }
 
-// TestCompositeOneShotRevocationLifecycleAndConcurrentRace tests grant TTL expiration,
-// Round 2 askConclusion revocation, deleteTodo revocation, manual Todo.Cancelled()
-// revocation, released/detached worker rejection, and strict atomic single-use under races.
+// TestCompositeOneShotRevocationLifecycleAndConcurrentRace tests grant TTL expiration, Round 2 askConclusion revocation, deleteTodo revocation, manual Todo.Cancelled() revocation, released/detached worker rejection, and strict atomic single-use under races.
 func TestCompositeOneShotRevocationLifecycleAndConcurrentRace(t *testing.T) {
 	needsLarkLayer(t)
 	const (
@@ -1306,11 +1255,11 @@ func TestCompositeOneShotRevocationLifecycleAndConcurrentRace(t *testing.T) {
 		e := newCompositeTestEnv(t, i18n.En)
 		now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 		var clockMu sync.Mutex
-		e.s.oneShot.clock = func() time.Time {
+		e.s.oneShot.SetClock(func() time.Time {
 			clockMu.Lock()
 			defer clockMu.Unlock()
 			return now
-		}
+		})
 		seedApproved(t, e)
 		clockMu.Lock()
 		now = now.Add(compositeOneShotTTL + time.Second)

@@ -130,7 +130,7 @@ nonisolated extension SDKTelemetry {
     /// At launch: whether the last hello offered the SDK. It does not start here: its start holds the main thread for
     /// some 150 ms (#35649), which would hold back the first frame. It starts right after it (`firstFrameShown`); until
     /// then the app's own uncaught-exception handler and MetricKit cover a crash, and the SDK gets those reports when it
-    /// starts (`forwardKept`, `MetricKitReporter.keep`).
+    /// starts (`forwardKept`, `MetricKitReportWriter.writeUnlessReported`).
     @MainActor static func launch() {
         let on = UserDefaults.standard.bool(forKey: onKey) && !testHost
         wanted = on
@@ -173,6 +173,7 @@ nonisolated extension SDKTelemetry {
         lastScreen.withLock { $0 = nil }
         SDKLink.started()
         SDKRequests.started()
+        SDKOperations.started()
         recordLaunch()
         let pid = getpid()
         Task.detached(priority: .utility) {
@@ -212,6 +213,7 @@ nonisolated extension SDKTelemetry {
     @MainActor private static func stop() {
         SDKLink.stopped()
         SDKRequests.stopped()
+        SDKOperations.stopped()
         ErrorReports.handOff.take = nil
         RequestClientMetadata.traceparent = nil
         SentrySDK.close()
@@ -232,13 +234,16 @@ nonisolated extension SDKTelemetry {
         // the newer handler), app hangs (2 s, the SDK's default, fully blocking or not) and watchdog terminations, every
         // thread's stack on an event, Swift async stacks, sessions, every screen load (to its first frame: not to its
         // full display, which no screen reports, so the SDK held every load open to its 30 s deadline, #36930),
-        // taps on UIKit controls, every request (`http.client`: its method, route template and status; SDKEnvelope
+        // every request (`http.client`: its method, route template and status; SDKEnvelope
         // keeps nothing else of it) with a breadcrumb (its sizes) and, for a 5xx, an event, file and Core Data access,
         // profiles of each trace, and MetricKit's hang, CPU, disk-write, memory and slow-launch diagnostics (its hang
         // reports also cover a hang before the SDK started, which its own tracker cannot; one it caught may show up
         // twice). SDKLink adds the network path and the socket's drops, SDKRequests a span for every request to the hub.
+        // Not the SDK's gesture transactions (#40918): each was named after the first gesture and stayed open for about
+        // 26 s, so the scrolling, typing and switching after it were all counted under it; SDKOperations records those
+        // operations itself, as the web app does, and the hub data landing on the main thread.
         o.tracesSampleRate = NSNumber(value: tracesSampleRate)
-        o.enableUserInteractionTracing = true
+        o.enableUserInteractionTracing = false
         o.enableNetworkTracking = true
         o.enableNetworkBreadcrumbs = true
         o.enableCaptureFailedRequests = true
@@ -262,14 +267,17 @@ nonisolated extension SDKTelemetry {
         o.experimental.enableUnhandledCPPExceptionsV2 = true
         // Frames are counted from the display's updates, not a CADisplayLink that wakes the main thread every frame.
         o.experimental.enableUIUpdateLinkFramesTracking = true
-        // Session replay (#36584), as the web app's: the whole session, every text and every image masked. The SDK masks
+        // Session replay (#36584) is off: each frame it took held the main thread for about 42 ms on the phone (TestFlight
+        // profiles, 2026-12-23), about a sixth of the main thread's time in late frames where profiled. Its masking stays
+        // set for when it returns.
+        // When on, as the web app's: the whole session, every text and every image masked. The SDK masks
         // UIKit's and SwiftUI's text and images and always web, PDF and video views; the views that draw their own text
         // are named here. Of a request to the app's own API it keeps the method, status, sizes and the headers
         // SDKEnvelope lists, never a body, and of any other request its timing. Each segment goes as one MessagePack
         // item (its event, its recording, its video) that SDKEnvelope rewrites; the recording's breadcrumbs come from
         // the scope, so they are scrubbed before the SDK keeps them (`beforeBreadcrumb`).
-        o.sessionReplay.sessionSampleRate = 1
-        o.sessionReplay.onErrorSampleRate = 1
+        o.sessionReplay.sessionSampleRate = 0
+        o.sessionReplay.onErrorSampleRate = 0
         o.sessionReplay.maskAllText = true
         o.sessionReplay.maskAllImages = true
         o.sessionReplay.maskedViewClasses = maskedViews
@@ -428,6 +436,7 @@ nonisolated extension SDKTelemetry {
     /// The screen in front changed (`DevMode`, a code-chosen name): a navigation breadcrumb, and the `screen` tag every
     /// later event carries.
     static func screen(_ name: String) {
+        SDKOperations.screen(name)
         guard SentrySDK.isEnabled, lastScreen.withLock({ last in
             defer { last = name }
             return last != name

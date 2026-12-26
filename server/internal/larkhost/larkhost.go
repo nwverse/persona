@@ -151,13 +151,16 @@ type Asks interface {
 	// AskEnded: ix is over (answered anywhere, withdrawn, expired) and how says how; inChat: it was taken back
 	// because the user wrote in the conversation, so their next words are no late answer to it.
 	AskEnded(ix proto.Interaction, how string, inChat bool)
-	// AskDetached: the interactions ids are about to end because their node went away; AskBack: ix is back after its
-	// node reconnected. grace is how long a card outlives its node (the core's resumeGrace).
-	AskDetached(ids []string, grace time.Duration)
-	AskBack(ix proto.Interaction, grace time.Duration)
+	// AskDetached: the interactions ids are about to end because their node went away (reason ""), or are put away while
+	// their terminal cannot be read (proto.DismissedUnreadable); AskBack: ix is back. grace is how long a card outlives
+	// that (for a node the core's resumeGrace).
+	AskDetached(ids []string, grace time.Duration, reason string)
+	AskBack(ix proto.Interaction)
 	// AsksCatchUp closes the cards whose interaction is over for good, as the hub's history says; pending are the
 	// interactions up now (after a reconnection).
 	AsksCatchUp(ctx context.Context, pending map[string]proto.Interaction)
+	// AskSessionVerified notifies the asks layer that sessionIDs on machine have new provenance evidence.
+	AskSessionVerified(machine string, sessionIDs []string)
 }
 
 // Workbench is the Lark workbench (/home, /today, /inbox and their buttons, the home card).
@@ -276,6 +279,22 @@ type Chat interface {
 	Book(ctx context.Context, f func(assistantwire.ChatBook))
 }
 
+type start struct {
+	Logf func(format string, args ...any)
+	// Timings are the module's times over its defaults: a test and tuning knob of the core's
+	// (assistant.Options.LarkTimings), never a user setting.
+	Timings func() (one map[string]time.Duration, lists map[string][]time.Duration)
+	// The clocks of the runs, the chat and the topic lines (with their timer): the time now, except in tests.
+	Now, ChatNow, PostNow func() time.Time
+	PostLater             func(d time.Duration, f func())
+	// ErrOffline is the error of a call made while the hub is not connected.
+	ErrOffline error
+}
+
+// Start is what the core gives the module once, when it makes the layer. It never changes afterwards, so it is no
+// part of Host. The module declares the same fields.
+type Start = start
+
 // Host is what the lark module asks of the core: the transport the outbound port forwards to, and what the module's
 // code (the turns, the workbench, the chat's inbound path and its state) reads of the core and asks it to do. The
 // module declares the same methods (internal/modules/lark's Host); each move takes code into the module and drops the
@@ -287,21 +306,13 @@ type Host interface {
 	UpdateCard(ctx context.Context, messageID string, card *botcard.Card) error
 
 	// What a to-do's topic lines (thread_posts.go) read of the core: the Feishu thread the to-do is bound to (ok
-	// false: none, or one of another channel), the to-do's web link, and the clock and timer the lines wait on.
+	// false: none, or one of another channel).
 	ThreadOf(todoID string) (chatID, threadID string, ok bool)
 	// DeliverTopicLine records any outward commitment around the module's send.
 	DeliverTopicLine(ctx context.Context, todoID, chatID, threadID, anchor, key, text string, send func() error) error
-	TodoLink(web, todoID string) string
-	PostNow() time.Time
-	PostLater(d time.Duration, f func())
 
 	// What the turn rendering (turn.go, cot.go, cot_worker.go, stream.go) needs of the core.
-	Logf(format string, args ...any)
 	RunCtx() context.Context
-	// Timings are the module's times over its defaults (timings.go): a test and tuning knob of the core's
-	// (assistant.Options.LarkTimings), never a user setting.
-	Timings() (one map[string]time.Duration, lists map[string][]time.Duration)
-	Lang(ctx context.Context) i18n.Lang
 	// SendAs labels the cards posted within ctx for the log line of each card that lands.
 	SendAs(ctx context.Context, kind, machine, session string) context.Context
 	// Call is a call of the hub's feishu.* transport (assistantwire.Feishu*); CallApp one of another of its apps.
@@ -310,18 +321,12 @@ type Host interface {
 	PostContent(ctx context.Context, to assistantwire.ChannelTarget, replyTo, content, fallback, key string) (string, error)
 	LinkNamer(ctx context.Context) func(*url.URL) string
 	OpenButton(ctx context.Context, machine, session string) botcard.Button
-	// Unreachable: the call did not reach the hub or did not come back; Offline: the hub is not connected.
-	Unreachable(err error) bool
 	AnswerDefinitelyRejected(err error) bool
-	Offline(err error) bool
-	// Answered reports a definitive hub refusal, so a status failure does not consume a push retry.
-	Answered(err error) bool
 	StepParts(l i18n.Lang, it proto.Item) (verb, detail string)
 	// RunProgress is what run r's progress card shows besides its steps (the channels' live state of it).
 	RunProgress(r *channel.Run) assistantwire.RunProgress
 
 	// The channels' runs, under their lock.
-	Now() time.Time
 	RunExt(r *channel.Run, key string) string
 	RunExts(r *channel.Run, keys ...string) map[string]string
 	SetRunExt(r *channel.Run, key, value string)
@@ -338,9 +343,7 @@ type Host interface {
 	SaveRuns()
 
 	// What the workbench (workbench.go) reads of the core and asks it to do.
-	WebBase(ctx context.Context) string
 	Location(ctx context.Context) *time.Location
-	ClipFallback(text string) string
 	WorkbenchAgents(ctx context.Context, now time.Time) (assistantwire.WorkbenchCounts, []assistantwire.WorkbenchAgent)
 	// WorkbenchInbox returns the open non-noise Inbox in workbench order; projectLimit controls read-time
 	// task status projection (0 skips projection, >0 projects the first projectLimit items, <0 projects all).
@@ -356,7 +359,6 @@ type Host interface {
 	BoardCard(ctx context.Context, now time.Time) (card *botcard.Card, fallback, said string)
 	// OverviewDigest exposes the server-owned read-only projection; no module imports its builder.
 	OverviewDigest(ctx context.Context, axis string, limit int) (assistantwire.OverviewDigest, error)
-	FeishuCardChartsEnabled(ctx context.Context) bool
 	// SecondOpinion returns the card client for the installed review extension.
 	SecondOpinion() assistantwire.CardReview
 	FleetReady() bool
@@ -368,12 +370,11 @@ type Host interface {
 	// filed: the item was filed meanwhile and nothing was sent.
 	ReplyInbox(ctx context.Context, id, text, clientID string, expectedVersion int) (filed bool, err error)
 
-	// The chat's state (chat_state.go): the settings row it is kept in, the chat's clock, and what the core does when
+	// The chat's state (chat_state.go): the settings row it is kept in, and what the core does when
 	// the chat starts afresh (it forgets the bot's runs) or the owner recalls a message (its run stops). WorkbenchOn
 	// tells the core what the posts' workbench button follows; WorkbenchActive is whether it is shown.
 	Setting(ctx context.Context, key string, out any) (bool, error)
 	PutSetting(ctx context.Context, key string, value any) error
-	ChatNow() time.Time
 	ForgetTurns()
 	RecallRun(messageID string)
 
@@ -389,8 +390,6 @@ type Host interface {
 	// PVactKey is the derived HMAC key signing pvact reply envelopes (see modules/lark.Host).
 	PVactKey(ctx context.Context) []byte
 	Hello(ctx context.Context) assistantwire.Hello
-	// AnswerLanguage is the language a prompt asks the answer in, for the owner's locale ("" for the default).
-	AnswerLanguage(locale string) string
 	// ReminderTodo is the to-do a reply to its reminder carries (nil: gone, unreadable or kept private).
 	ReminderTodo(ctx context.Context, todoID string) *prompts.BotTodo
 	// ReportTodoRecipientInvalid records a permanent recipient failure attributed to this bound todo; it never closes it.
@@ -425,8 +424,6 @@ type Host interface {
 	Sessions(ctx context.Context, machine string) ([]proto.Session, error)
 	UseHerdrTabName(ctx context.Context) bool
 	SessionNamesAs(sess proto.Session, preferTab bool) (primary, secondary string)
-	OpenLinkButton(ctx context.Context, web string) botcard.Button
-	SessionLink(web, machine, session string, assistant bool) string
 	FeishuRuns() int
 	VisiblePending() []proto.Interaction
 	PendingQuestion(ix proto.Interaction) string
@@ -440,15 +437,12 @@ type Host interface {
 	// an agent started.
 	EndedText(l i18n.Lang, status, fallback string) string
 	ResolutionText(l i18n.Lang, ix proto.Interaction, r proto.Resolution) string
-	ResolveInteraction(ctx context.Context, id string, r proto.Resolution, action string) (bool, error)
 	ResolveInteractionAt(ctx context.Context, id string, r proto.Resolution, action string, expected *time.Time) (assistantwire.InteractionResolveReceipt, error)
 	ValidateClarifyQuestion(text string) error
-	ClarifyInteraction(ctx context.Context, id, question, clientMsgID, action, chatID, messageID string) (bool, error)
 	ClarifyInteractionAt(ctx context.Context, id, question, clientMsgID, action, chatID, messageID string, expected *time.Time) (bool, error)
 	AcceptAction(ctx context.Context, a *botcard.CardAction) (kind, text string)
 	BatchDecisionAction(ctx context.Context, a *botcard.CardAction) *botcard.CardResponse
 	LaterHandled(ctx context.Context, id string) (bool, error)
-	TabName(ctx context.Context, prompt string) string
 	ApplyModel(ctx context.Context, kind string, params map[string]any) error
 	// StartAgent starts a coding agent on machine from the /start card (the owner's own start: unsupervised, as the
 	// core's start paths list it).
@@ -465,20 +459,20 @@ type Host interface {
 	AskSensitive(ctx context.Context, ix proto.Interaction) bool
 	// AskDirect admits an eligible owner-decision Assistant write approval independently of all_cards.
 	AskDirect(ctx context.Context, ix proto.Interaction) bool
-	AskState(id string) (ended, pending bool)
+	// AskPersonaStarted reports whether ix's session is verified as started by Persona (fail-closed).
+	AskPersonaStarted(ctx context.Context, ix proto.Interaction) bool
+	// SameMachine reports whether two machine IDs refer to the same canonical computer.
+	SameMachine(a, b string) bool
 	// AskStateFor binds the terminal marker and announcement to ix's exact occurrence.
 	AskStateFor(ix proto.Interaction) (ended, pending bool)
 	AskPending(id string) (proto.Interaction, bool)
 
-	// The nudges (nudge.go): a card's agent gone, a prepared card's deadline, the standing board told a card was
-	// nudged, the tool a permission asks about.
+	// The nudges (nudge.go): a card's agent gone, a prepared card's deadline.
 	AgentGone(ix proto.Interaction) bool
 	ApprovalNudgeDeadline(ix proto.Interaction) (time.Time, bool)
-	IxToolName(ix proto.Interaction) string
 
 	// The to-dos of topics and of requests from elsewhere (thread.go, thread_open.go, elsewhere.go): the core's
 	// to-do, decision and question ledgers.
-	SourceChannels() []string
 	EnsureTodosLoaded(ctx context.Context) error
 	TodoOfThread(chatID, threadID string) (assistantwire.ChatTodo, bool)
 	ThreadNoReply(ctx context.Context, messageID, todoID string, to assistantwire.ChannelTarget)
@@ -558,9 +552,10 @@ func (None) AskAnnounced(proto.Interaction)                            {}
 func (None) AskPost(context.Context, proto.Interaction) error          { return nil }
 func (None) AskWanted(context.Context, proto.Interaction) bool         { return false }
 func (None) AskEnded(proto.Interaction, string, bool)                  {}
-func (None) AskDetached([]string, time.Duration)                       {}
-func (None) AskBack(proto.Interaction, time.Duration)                  {}
+func (None) AskDetached([]string, time.Duration, string)               {}
+func (None) AskBack(proto.Interaction)                                 {}
 func (None) AsksCatchUp(context.Context, map[string]proto.Interaction) {}
+func (None) AskSessionVerified(string, []string)                       {}
 
 // The chat without a channel: a bot switched off. Nothing is taken or answered, nothing waits, no target is set, and
 // its records are empty: what is kept in them is dropped.
@@ -651,22 +646,22 @@ func (None) HomeCard(context.Context, assistantwire.FeishuFeatures) (*botcard.Ca
 	return botcard.NewCard("", "", ""), "", ""
 }
 
-var port = moduleswitch.NewPort[func(Host) Layer]("larkhost")
+var port = moduleswitch.NewPort[func(Host, Start) Layer]("larkhost")
 
 // Provide provides the module under its id: new makes its layer for one manager's host (init only; twice panics).
-func Provide(module string, new func(Host) Layer) { port.Provide(module, new) }
+func Provide(module string, new func(Host, Start) Layer) { port.Provide(module, new) }
 
 // InBuild says whether the lark module is in this build and s has it on.
 func InBuild(s moduleswitch.Set) bool { return port.On(s) }
 
 // New is the module's layer for h; false when the module is not in this build or s switched it off (the `modules`
 // setting the manager started with), so it is absent exactly as one built out.
-func New(s moduleswitch.Set, h Host) (Layer, bool) {
+func New(s moduleswitch.Set, h Host, given Start) (Layer, bool) {
 	newLayer, ok := port.Get(s)
 	if !ok {
 		return nil, false
 	}
-	return newLayer(h), true
+	return newLayer(h, given), true
 }
 
 type layerKey struct{}

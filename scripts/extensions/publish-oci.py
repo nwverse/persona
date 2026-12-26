@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Two-phase OCI publication: push packages, then anonymously verify a saved plan for signing.
 
-The read-only audit can run before cutover. All publication commands require the final repository identity.
+The read-only audit reads the distribution repository. Publication commands require the monorepo
+source identity; OCI and Release distribution remain on nwverse/persona-extensions.
 """
 import argparse
 import copy
@@ -26,24 +27,50 @@ import index
 import manifest as manifests
 import oci
 
-FINAL_REPOSITORY = catalog.FINAL_REPOSITORY
-CLEANED_REPOSITORY_ID = catalog.CLEANED_REPOSITORY_ID
+SOURCE_REPOSITORY = catalog.SOURCE_REPOSITORY
+SOURCE_REPOSITORY_ID = catalog.SOURCE_REPOSITORY_ID
+DISTRIBUTION_REPOSITORY = catalog.DISTRIBUTION_REPOSITORY
+DISTRIBUTION_REPOSITORY_ID = catalog.DISTRIBUTION_REPOSITORY_ID
+# Historical alias for the OCI/Release distribution identity.
+FINAL_REPOSITORY = DISTRIBUTION_REPOSITORY
+CLEANED_REPOSITORY_ID = DISTRIBUTION_REPOSITORY_ID
 TRUSTED_BRANCHES = {"main"}
+PUBLISH_WORKFLOW = ".github/workflows/extensions-publish.yml"
+# The Actions REST jobs API returns the job's display name, not its YAML key.
+PACKAGES_JOB_NAME = "Build and push OCI packages"
 
 
 def gh(*args):
-    result = subprocess.run(["gh", *map(str, args)], capture_output=True, timeout=180)
+    try:
+        result = subprocess.run(["gh", *map(str, args)], capture_output=True, timeout=180)
+    except (OSError, subprocess.TimeoutExpired):
+        # A missing binary or a timeout must fail closed without exposing the subprocess diagnostic.
+        raise ValueError("GitHub read operation failed: " + str(args[0])) from None
     if result.returncode:
-        raise ValueError("GitHub read operation failed: " + args[0])
+        raise ValueError("GitHub read operation failed: " + str(args[0]))
     return result.stdout
 
 
 def identity(repository, repository_id, ref):
-    # Name alone is insufficient: the former repository must never publish to the new package namespace.
-    if repository != FINAL_REPOSITORY or str(repository_id) != str(CLEANED_REPOSITORY_ID):
-        raise ValueError("publication blocked until cleaned repository cutover is complete")
+    # The source checkout is the monorepo. Name alone is insufficient: a fork or the former
+    # distribution repository must never publish with this trusted provenance.
+    if not isinstance(repository, str) or repository != SOURCE_REPOSITORY:
+        raise ValueError("publication cutover requires the nwverse/persona monorepo identity")
+    # bool is a subclass of int and must be rejected explicitly; only a real integer or a
+    # pure decimal id string is accepted (GitHub emits both forms across CLI and API).
+    if isinstance(repository_id, bool) or not isinstance(repository_id, (int, str)):
+        raise ValueError("publication cutover requires the nwverse/persona monorepo identity")
+    if isinstance(repository_id, str):
+        # GitHub sends the CLI id as a decimal string; compare against the canonical digits so
+        # whitespace, signs, leading zeros and non-numeric input never coerce into a match.
+        if not re.fullmatch(r"[0-9]+", repository_id) or \
+                repository_id != str(SOURCE_REPOSITORY_ID):
+            raise ValueError("publication cutover requires the nwverse/persona monorepo identity")
+    elif repository_id != SOURCE_REPOSITORY_ID:
+        raise ValueError("publication cutover requires the nwverse/persona monorepo identity")
     # A tag named main has the same short name: only the full branch ref is trusted.
-    if not ref.startswith("refs/heads/") or ref[len("refs/heads/"):] not in TRUSTED_BRANCHES:
+    if not isinstance(ref, str) or not ref.startswith("refs/heads/") or \
+            ref[len("refs/heads/"):] not in TRUSTED_BRANCHES:
         raise ValueError("publication requires trusted main")
 
 
@@ -56,7 +83,7 @@ def cutover_gate(args):
     identity(remote["full_name"], remote["id"], args.ref)
     if index.git("rev-parse", "HEAD").decode().strip() != index.full_sha(args.head_sha):
         raise ValueError("checkout differs from trusted Actions SHA")
-    index.git("diff", "--exit-code", "HEAD", "--", "extensions", "persona-extensions.json")
+    index.git("diff", "--exit-code", "HEAD", "--", "extensions", "catalog/l10n.json")
     inventory = source_inventory()
     if inventory != index.tree_inventory(args.head_sha):
         raise ValueError("checkout inventory differs from trusted source commit")
@@ -83,8 +110,15 @@ class ScanBudget:
     def __init__(self, stream):
         self.stream, self.left = stream, MAX_TAR_BYTES
 
-    def read(self, size):
-        data = self.stream.read(min(size, self.left + 1))
+    def read(self, size=-1):
+        # A missing or negative size means "read until EOF" for an unbounded stream. Never pass that
+        # sentinel to the underlying stream: cap every call to the remaining budget plus the one
+        # byte used to detect overflow, so a caller cannot trigger an unbounded decompressed read.
+        if size is None or size < 0:
+            want = self.left + 1
+        else:
+            want = min(size, self.left + 1)
+        data = self.stream.read(want)
         self.left -= len(data)
         if self.left < 0:
             raise ValueError("archive exceeds decompressed scan budget")
@@ -103,6 +137,8 @@ class BoundedTarInfo(tarfile.TarInfo):
 
 
 def scan_archive(data, extension_id, capture=(), image_capture=()):
+    if not isinstance(data, (bytes, bytearray)):
+        raise ValueError("archive input must be bytes")
     if len(data) > PACKAGE_MOST:
         raise ValueError("archive exceeds compressed byte limit")
     files, saved, names = {}, {}, set()
@@ -142,7 +178,15 @@ def scan_archive(data, extension_id, capture=(), image_capture=()):
                         if ((rel.endswith(".json") and member.size <= MANIFEST_MOST) or
                                 (rel in capture and member.size <= MANIFEST_MOST) or
                                 (rel in image_capture and member.size <= icons.MAX_BYTES)):
-                            saved[rel] = archive.extractfile(member).read()
+                            extracted = archive.extractfile(member)
+                            if extracted is None:
+                                raise ValueError("archive member could not be extracted")
+                            # Read at most the declared size plus one byte and require exactly the
+                            # declared length: a short read means truncation, a long one a mismatch.
+                            raw = extracted.read(member.size + 1)
+                            if len(raw) != member.size:
+                                raise ValueError("archive member size mismatch or truncated data")
+                            saved[rel] = raw
                     else:
                         raise ValueError("archive member is not an ordinary file or directory")
                     # Streaming tarfile still caches TarInfo objects on older Python versions.
@@ -168,6 +212,33 @@ def archive_manifest(data, extension_id):
     return scan_archive(data, extension_id)[0]
 
 
+def normalized_runtime(manifest):
+    """Runtime comparison view that omits the rebuilt Deno bundle digest.
+
+    An automatic version override inlines the new version into the source bundle, so its digest is a
+    build output rather than the tracked reference-bundle digest. check_archive still verifies the
+    shipped bytes against the archive manifest's own digest; only equality with the catalog manifest
+    relaxes this one derived field.
+    """
+    runtime = manifest.get("runtime") if isinstance(manifest, dict) else None
+    if not isinstance(runtime, dict):
+        return runtime
+    source = runtime.get("source")
+    if not isinstance(source, dict) or "sha256" not in source:
+        return runtime
+    normalized = dict(runtime)
+    normalized["source"] = {key: value for key, value in source.items() if key != "sha256"}
+    return normalized
+
+
+def normalized_manifest(manifest):
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("runtime"), dict):
+        return manifest
+    result = dict(manifest)
+    result["runtime"] = normalized_runtime(manifest)
+    return result
+
+
 def check_archive(data, expected, strict=False, platform="any"):
     actual, files, saved = scan_archive(data, expected["id"])
     gates = {a["gate"] for m in (actual, expected) for a in m.get("contributes", {}).get("assistant", []) if a.get("gate")}
@@ -177,14 +248,14 @@ def check_archive(data, expected, strict=False, platform="any"):
         _, _, saved = scan_archive(data, expected["id"], capture=gates)
     if actual.get("id") != expected["id"] or actual.get("version") != expected["version"]:
         raise ValueError("archive extension identity differs from catalog")
-    if strict and actual != expected:
+    if strict and normalized_manifest(actual) != normalized_manifest(expected):
         raise ValueError("new-version archive manifest differs from source")
     commands = expected.get("runtime", {}).get("command", {})
     if not isinstance(commands, (dict, str)):
         raise ValueError("archive runtime command is not a string or platform map")
     if actual.get("runtime", {}).get("command", {}) != commands:
         raise ValueError("archive runtime platform mapping differs from catalog")
-    if actual.get("runtime", {}) != expected.get("runtime", {}):
+    if normalized_runtime(actual) != normalized_runtime(expected):
         raise ValueError("archive source runtime differs from catalog")
     oci.version_tag(expected["version"], platform)
     if isinstance(commands, dict) and commands and platform != "any" and platform not in commands:
@@ -244,7 +315,10 @@ def check_archive(data, expected, strict=False, platform="any"):
             if len(matching) != 1:
                 raise ValueError("archive gate script is not in a unique declared skill")
             required(posixpath.dirname(matching[0]) + "/" + script)
-    return sorted(k for k in actual.keys() | expected.keys() if actual.get(k) != expected.get(k))
+    actual_normalized = normalized_manifest(actual)
+    expected_normalized = normalized_manifest(expected)
+    return sorted(k for k in actual_normalized.keys() | expected_normalized.keys()
+                  if actual_normalized.get(k) != expected_normalized.get(k))
 
 
 def check_entry_archive(data, entry, strict=False, platform="any"):
@@ -291,19 +365,22 @@ def cleaned_archive(repository, entry, package, destination):
 
 
 def audit(args):
-    remote = catalog.loads(gh("api", "repos/" + args.repository))
-    if remote["id"] != CLEANED_REPOSITORY_ID:
-        raise ValueError("audit source is not the approved cleaned repository")
+    repository = args.repository
+    if repository == SOURCE_REPOSITORY:
+        repository = getattr(args, "distribution_repository", DISTRIBUTION_REPOSITORY)
+    remote = catalog.loads(gh("api", "repos/" + repository))
+    if remote["full_name"] != DISTRIBUTION_REPOSITORY or remote["id"] != DISTRIBUTION_REPOSITORY_ID:
+        raise ValueError("audit source is not the approved distribution repository")
     _, body = catalog.verified(args.catalog)
     destination = pathlib.Path(args.output)
     destination.mkdir(parents=True, exist_ok=False)
-    release_lines = gh("api", "--paginate", f"repos/{args.repository}/releases?per_page=100", "--jq",
+    release_lines = gh("api", "--paginate", f"repos/{repository}/releases?per_page=100", "--jq",
                        '.[] | {id, tag_name, assets: [.assets[] | {id, name, size, digest}]}')
     releases = [catalog.loads(line) for line in release_lines.splitlines()]
     results = []
     for entry in body["extensions"]:
         for package in entry["packages"]:
-            _, receipt = cleaned_archive(remote["full_name"], entry, package, destination)
+            _, receipt = cleaned_archive(repository, entry, package, destination)
             receipt["id"] = entry["manifest"]["id"]
             receipt["platform"] = catalog.package_platform(package)
             results.append(receipt)
@@ -331,34 +408,65 @@ def source_inventory():
     return catalog.validate_entry_identities(inventory)
 
 
-def desired_entries(body, mode):
+def change_ids_for(body, head_sha):
+    """Publishable ids changed since the signed catalog, honoring each extension's deferred baseline.
+
+    Returns None when git history is unavailable or the head is not a trusted full SHA.
+    """
+    generation = body.get("generation") if isinstance(body.get("generation"), dict) else {}
+    if not head_sha or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+        return None
+    return index.effective_changed_ids(generation, head_sha)
+
+
+def resolve_plan(body, mode, head_sha=None):
+    """Resolve the healthy entries for one publication run.
+
+    Returns `(entries, failures)`. Bootstrap is the frozen global migration and keeps fail-closed
+    semantics; versions mode isolates per-extension validation failures so one bad extension never
+    blocks the others.
+    """
     if mode == "bootstrap":
         # Do not derive already published versions from a new build or from the former repository.
         if len(body["extensions"]) != catalog.BOOTSTRAP_ENTRY_COUNT or any(
                 "releases" in e or len(e["packages"]) != 1 or catalog.package_platform(e["packages"][0]) != "any"
                 for e in body["extensions"]):
             raise ValueError("bootstrap expects the frozen 14 any-platform packages")
-        return copy.deepcopy(body["extensions"])
+        return copy.deepcopy(body["extensions"]), []
     prior = {e["manifest"]["id"]: e for e in body["extensions"]}
-    result = []
+    changed_ids = change_ids_for(body, head_sha)
+    entries, failures = [], []
     for owned in source_inventory():
-        m = owned["manifest"]
-        previous = prior.get(m["id"])
-        catalog.check_source_release(m, previous)
-        old = catalog.current_release(previous) if previous else None
-        if old is not None and old["manifest"]["version"] == m["version"]:
-            if catalog.canonical_json(old["manifest"]) != catalog.canonical_json(m):
-                raise ValueError("same-version manifest changed; bump version before publishing")
-            if catalog.entry_inventory(previous) != owned or len(previous.get("releases", ())) > 1:
-                update = dict(copy.deepcopy(owned), packages=copy.deepcopy(old["packages"]))
-                if "l10n" in old:
-                    update["l10n"] = copy.deepcopy(old["l10n"])
-                result.append(update)
+        extension_id = owned["manifest"]["id"]
+        previous = prior.get(extension_id)
+        tree_changed = None if changed_ids is None else extension_id in changed_ids
+        try:
+            resolved = catalog.resolve_release(owned, previous, tree_changed)
+            if resolved is None:
+                # Unchanged: still validate the tracked source against the signed baseline.
+                catalog.check_source_release(owned["manifest"], previous)
+                continue
+            kind, target_manifest = resolved
+            catalog.check_source_release(target_manifest, previous)
+        except (ValueError, TypeError, KeyError, OSError) as error:
+            failures.append({"id": extension_id, "stage": "validate", "error": str(error)})
             continue
-        result.append(dict(owned, packages=[]))
-    if result and any(not p["url"].startswith("oci:") for e in body["extensions"] for p in e["packages"]):
+        entry = dict(copy.deepcopy(owned), manifest=target_manifest)
+        if kind == "metadata":
+            old = catalog.current_release(previous)
+            entry["packages"] = copy.deepcopy(old["packages"])
+            if "l10n" in old:
+                entry["l10n"] = copy.deepcopy(old["l10n"])
+        else:
+            entry["packages"] = []
+        entries.append(entry)
+    if entries and any(not p["url"].startswith("oci:") for e in body["extensions"] for p in e["packages"]):
         raise ValueError("complete frozen Release bootstrap before publishing new versions")
-    return result
+    return entries, failures
+
+
+def desired_entries(body, mode, head_sha=None):
+    return resolve_plan(body, mode, head_sha)[0]
 
 
 def reuse_version(registry, entry):
@@ -381,79 +489,196 @@ def reuse_version(registry, entry):
     return {"url": oci.package_url(m["id"], ref), "sha256": layer["digest"].removeprefix("sha256:"), "size": layer["size"]}
 
 
+def safe_failure_detail(error):
+    # Subprocess diagnostics and registry responses must not leak credentials; callers record only
+    # a bounded, generic message for external failures.
+    if isinstance(error, subprocess.SubprocessError):
+        return "external operation failed"
+    detail = str(error) or type(error).__name__
+    return detail[:500]
+
+
+def package_settings_url(extension_id):
+    return ("https://github.com/orgs/nwverse/packages/container/persona-extensions%2F" +
+            extension_id + "/settings")
+
+
+def first_release_ids(entries, body):
+    """Planned ids the signed catalog has never listed, neither by id nor by the id they replace."""
+    listed = {entry["manifest"]["id"] for entry in body["extensions"]}
+    return {entry["manifest"]["id"] for entry in entries
+            if entry["manifest"]["id"] not in listed and entry.get("replaces") not in listed}
+
+
+def defer_not_public(plan, not_public, l10n_changed):
+    """Move first releases whose package is still private from the plan's entries to its failures.
+
+    They stay out of the catalog like any other failed first release, and the next publication run
+    picks them up again.
+    """
+    plan["entries"] = [entry for entry in plan["entries"] if entry["manifest"]["id"] not in not_public]
+    for extension_id in not_public:
+        error = ("new package is not public yet, so it was left out of the catalog. Make it public at " +
+                 package_settings_url(extension_id) + " (Danger Zone > Change visibility > Public), then run "
+                 "Extensions Publish on main with phase=packages, mode=versions, confirm_cutover=true and "
+                 "mirror_to_distribution_repo=true; the next extension push to main also retries it.")
+        plan["failed_extensions"].append({"id": extension_id, "stage": "visibility", "error": error})
+        print(f"{extension_id}: publication skipped (visibility): {error}", file=sys.stderr)
+    # The same signal push() wrote and validate_plan recomputes, without the skipped packages.
+    plan["catalog_update_required"] = bool(plan["entries"] or plan["removed_ids"] or l10n_changed)
+
+
 def push(args):
     cutover_gate(args)
     token, username = os.environ.get("GHCR_TOKEN", ""), os.environ.get("GITHUB_ACTOR", "")
     if not token or not username:
         raise ValueError("GHCR_TOKEN and GITHUB_ACTOR are required")
     original, body = catalog.verified(args.catalog)
-    entries = desired_entries(body, args.mode)
+    entries, validation_failures = resolve_plan(body, args.mode, args.head_sha)
     output = pathlib.Path(args.output)
     output.mkdir(parents=True, exist_ok=False)
     removed = sorted({e["manifest"]["id"] for e in body["extensions"]} - set(manifests.ids())) if args.mode == "versions" else []
     # A catalog-l10n.json-only copy change has no version entries, but it still must regenerate and
     # re-sign the catalog; the same drift recomputation in validate_plan keeps the plan signal honest.
     l10n_changed = bool(catalog_l10n.catalog_diff_ids(catalog_l10n.load_registry(), body))
-    plan = {"repository_id": CLEANED_REPOSITORY_ID, "head_sha": args.head_sha, "mode": args.mode,
+    failed_extensions = list(validation_failures)
+    plan = {"repository_id": SOURCE_REPOSITORY_ID, "head_sha": args.head_sha, "mode": args.mode,
             "base_payload_sha256": oci.digest(original), "entries": [], "release_receipts": [],
-            "removed_ids": removed,
-            "catalog_update_required": bool(entries or removed or l10n_changed)}
-    for entry in entries:
-        m = entry["manifest"]
-        registry = oci.Registry(oci.repository(m["id"]), token, username)
-        if args.mode == "bootstrap":
+            "removed_ids": removed, "failed_extensions": failed_extensions,
+            "catalog_update_required": False}
+
+    def save_plan():
+        (output / "plan.json").write_bytes(catalog.encode(plan))
+
+    if args.mode == "bootstrap":
+        for entry in entries:
+            m = entry["manifest"]
+            registry = oci.Registry(oci.repository(m["id"]), token, username)
             packages = []
             for package in entry["packages"]:
-                archive, receipt = cleaned_archive(args.repository, entry, package, output)
+                archive, receipt = cleaned_archive(
+                    getattr(args, "distribution_repository", None) or args.repository,
+                    entry, package, output)
                 ref = registry.push_once(m["id"], m["version"], archive, catalog.package_platform(package))
                 packages.append(dict(package, url=oci.package_url(m["id"], ref)))
                 plan["release_receipts"].append(receipt)
             entry["packages"] = packages
-        elif entry["packages"]:
-            # Catalog-only tags updates reuse all immutable package descriptors, including platform.
-            pass
-        else:
-            package = reuse_version(registry, entry)
-            if package is None:
-                subprocess.run([str(catalog.ROOT / "scripts/extensions/package.sh"), m["id"]], check=True, timeout=900,
-                               env={k: v for k, v in os.environ.items() if k not in ("GHCR_TOKEN", "GH_TOKEN", "EXTENSION_MARKET_SIGNING_KEY")})
-                archive = (catalog.ROOT / "dist" / oci.filename(m["id"], m["version"])).read_bytes()
-                check_entry_archive(archive, entry, strict=True)
-                ref = registry.push_once(m["id"], m["version"], archive)
-                package = {"url": oci.package_url(m["id"], ref), "sha256": oci.digest(archive)[7:], "size": len(archive)}
-            entry["packages"] = [package]
-        plan["entries"].append(entry)
-        # Save after every version; a failed run's partial plan is evidence, never a signable catalog.
-        (output / "plan.json").write_bytes(catalog.encode(plan))
-    (output / "plan.json").write_bytes(catalog.encode(plan))
+            plan["entries"].append(entry)
+            save_plan()
+    else:
+        for entry in entries:
+            m = entry["manifest"]
+            extension_id = m["id"]
+            stage = "package"
+            try:
+                registry = oci.Registry(oci.repository(extension_id), token, username)
+                if entry["packages"]:
+                    # Catalog-only tags updates reuse all immutable package descriptors, including platform.
+                    pass
+                else:
+                    stage = "verify"
+                    package = reuse_version(registry, entry)
+                    if package is None:
+                        stage = "package"
+                        env = {k: v for k, v in os.environ.items() if k not in (
+                            "GHCR_TOKEN", "EXTENSION_GHCR_TOKEN", "GH_TOKEN", "EXTENSION_MARKET_SIGNING_KEY")}
+                        env["PERSONA_PACKAGE_VERSION"] = m["version"]
+                        try:
+                            subprocess.run([str(catalog.ROOT / "scripts/extensions/package.sh"), extension_id],
+                                           check=True, timeout=900, env=env)
+                            archive = (catalog.ROOT / "dist" / oci.filename(m["id"], m["version"])).read_bytes()
+                            check_entry_archive(archive, entry, strict=True)
+                        except (subprocess.SubprocessError, OSError, ValueError) as error:
+                            raise ValueError("package build or archive verification failed: "
+                                             + safe_failure_detail(error)) from None
+                        stage = "push"
+                        try:
+                            ref = registry.push_once(m["id"], m["version"], archive)
+                        except (ValueError, OSError) as error:
+                            raise ValueError("OCI push failed: " + safe_failure_detail(error)) from None
+                        package = {"url": oci.package_url(m["id"], ref),
+                                  "sha256": oci.digest(archive)[7:], "size": len(archive)}
+                    entry["packages"] = [package]
+                plan["entries"].append(entry)
+                # Save after every version; a failed run's partial plan is evidence, never a signable catalog.
+                save_plan()
+            except (ValueError, OSError, TypeError, KeyError, oci.Missing) as error:
+                # Isolate this extension only: record structured failure and keep publishing the rest.
+                failed_extensions.append({"id": extension_id, "stage": stage,
+                                           "error": safe_failure_detail(error)})
+                print(f"{extension_id}: publication skipped ({stage}): {safe_failure_detail(error)}", file=sys.stderr)
+                save_plan()
+    plan["catalog_update_required"] = bool(plan["entries"] or removed or l10n_changed)
+    save_plan()
     settings = [{"package": oci.repository(e["manifest"]["id"]),
-                 "settings_url": "https://github.com/orgs/nwverse/packages/container/" +
-                                 "persona-extensions%2F" + e["manifest"]["id"] + "/settings"}
-                for e in entries]
+                 "settings_url": package_settings_url(e["manifest"]["id"])}
+                for e in plan["entries"]]
     (output / "package-settings.json").write_bytes(catalog.encode(settings))
-    print("packages: ok; visibility is a separate authorized human operation")
+    if failed_extensions:
+        print(f"packages: {len(plan['entries'])} published; {len(failed_extensions)} extension(s) skipped: "
+              + ", ".join(item["id"] for item in failed_extensions), file=sys.stderr)
+    else:
+        print("packages: ok; visibility is a separate authorized human operation")
 
 
 def validate_plan(plan, original, body, head_sha):
-    if plan.get("repository_id") != CLEANED_REPOSITORY_ID or plan.get("head_sha") != head_sha:
+    if plan.get("repository_id") != SOURCE_REPOSITORY_ID or plan.get("head_sha") != head_sha:
         raise ValueError("plan source identity or checkout SHA mismatch")
     if plan.get("base_payload_sha256") != oci.digest(original):
         raise ValueError("catalog moved since packages were published; generate a new plan")
     if plan.get("mode") not in ("bootstrap", "versions"):
         raise ValueError("unknown publication plan mode")
-    expected = desired_entries(body, plan["mode"])
+    expected, resolution_failures = resolve_plan(body, plan["mode"], head_sha)
+    expected_ids = {entry["manifest"]["id"] for entry in expected}
+    expected_validate_ids = {item["id"] for item in resolution_failures}
     removed = sorted({e["manifest"]["id"] for e in body["extensions"]} - set(manifests.ids())) if plan["mode"] == "versions" else []
     if plan.get("removed_ids") != removed:
         raise ValueError("plan deletion inventory differs from trusted checkout")
+    failed = plan.get("failed_extensions", [])
+    if not isinstance(failed, list):
+        raise ValueError("failed_extensions must be a list")
+    source_ids = set(manifests.ids()) if plan["mode"] == "versions" else set()
+    failed_ids, validate_ids = set(), set()
+    allowed_stages = {"validate", "package", "verify", "push", "visibility"}
+    for item in failed:
+        if (not isinstance(item, dict) or set(item) != {"id", "stage", "error"} or
+                not catalog.valid_extension_id(item["id"]) or item["stage"] not in allowed_stages or
+                not isinstance(item["error"], str) or not item["error"]):
+            raise ValueError("failed_extensions entries must be {id, stage, error}")
+        if item["id"] in failed_ids:
+            raise ValueError("failed_extensions contains a duplicate id")
+        if plan["mode"] == "versions" and item["id"] not in source_ids:
+            raise ValueError("failed_extensions references an extension absent from the trusted checkout")
+        failed_ids.add(item["id"])
+        if item["stage"] == "validate":
+            validate_ids.add(item["id"])
+    if validate_ids != expected_validate_ids:
+        raise ValueError("plan validation failures differ from trusted checkout resolution")
+    for item in failed:
+        extension_id = item["id"]
+        if extension_id in expected_ids:
+            if item["stage"] == "validate":
+                raise ValueError("validated entry cannot also be a package failure")
+        elif extension_id in expected_validate_ids:
+            if item["stage"] != "validate":
+                raise ValueError("validation failure must keep the validate stage")
+        else:
+            raise ValueError("failed extension is neither resolved nor a validation failure")
+    entries = plan["entries"]
+    entry_ids = {entry["manifest"]["id"] for entry in entries}
+    if failed_ids & entry_ids or failed_ids & set(removed):
+        raise ValueError("an extension cannot both publish and be recorded as failed")
+    if not {item["id"] for item in failed if item["stage"] == "visibility"} <= first_release_ids(expected, body):
+        raise ValueError("only a first release can be skipped for package visibility")
+    expected_healthy = [entry for entry in expected if entry["manifest"]["id"] not in failed_ids]
     # Recompute the registry drift exactly as push() did when it wrote catalog_update_required, so a
     # translation-only change cannot be routed through the unchanged-catalog no-op path.
     l10n_changed = bool(catalog_l10n.catalog_diff_ids(catalog_l10n.load_registry(), body))
-    if plan.get("catalog_update_required") is not bool(expected or removed or l10n_changed):
+    if plan.get("catalog_update_required") is not bool(expected_healthy or removed or l10n_changed):
         raise ValueError("plan catalog-update signal differs from trusted checkout")
-    entries = plan["entries"]
-    if len(entries) != len(expected):
+    if len(entries) != len(expected_healthy):
         raise ValueError("plan is incomplete")
-    for actual, wanted in zip(entries, expected):
+    for actual, wanted in zip(entries, expected_healthy):
         if (set(actual) != set(wanted) or catalog.canonical_json(catalog.entry_inventory(actual)) !=
                 catalog.canonical_json(catalog.entry_inventory(wanted))):
             raise ValueError("plan manifest, tags or replaces differ from trusted checkout")
@@ -501,6 +726,32 @@ def verify_entry_packages(entry, registry_factory, strict=False):
                                    data, archive_entry, strict and release is current, platform))
 
 
+def verify_catalog_packages(entries, registry_factory, strict_for=None, verified_ids=()):
+    """Verify every extension's OCI packages anonymously, aggregating multi-extension failures."""
+    failures = []
+    for entry in entries:
+        extension_id = entry["manifest"]["id"]
+        strict = bool(strict_for(entry)) if strict_for else False
+        try:
+            verify_entry_packages(entry, registry_factory, strict)
+        except (ValueError, OSError, TypeError, KeyError, oci.Missing, RuntimeError) as error:
+            failures.append((extension_id, error))
+            continue
+        if extension_id in verified_ids:
+            print(extension_id + ": anonymous manifest/config/archive verified")
+    if len(failures) == 1:
+        raise failures[0][1]
+    if failures:
+        failures.sort(key=lambda item: item[0])
+        summary = "; ".join(
+            f"{extension_id} ({safe_failure_detail(error)})"
+            for extension_id, error in failures
+        )
+        raise ValueError(
+            f"anonymous OCI verification failed for {len(failures)} extensions: {summary}"
+        ) from None
+
+
 def unchanged_catalog(plan, catalog_path, head_sha, registry_factory=oci.Registry):
     """Revalidate a current signed catalog without inventing a new generation or signature."""
     envelope = pathlib.Path(catalog_path).read_bytes()
@@ -508,8 +759,7 @@ def unchanged_catalog(plan, catalog_path, head_sha, registry_factory=oci.Registr
     entries = validate_plan(plan, original, body, head_sha)
     if entries or plan["removed_ids"]:
         raise ValueError("unchanged catalog requires an empty version plan")
-    for entry in body["extensions"]:
-        verify_entry_packages(entry, registry_factory)
+    verify_catalog_packages(body["extensions"], registry_factory)
     return envelope
 
 
@@ -520,6 +770,7 @@ def generate_payload(plan, catalog_path, head_sha, registry_factory=oci.Registry
     inventory = source_inventory()
     present = {e["manifest"]["id"] for e in inventory}
     prior = {e["manifest"]["id"]: e for e in body["extensions"]}
+    prior_generation = body.get("generation") if isinstance(body.get("generation"), dict) else {}
     merged = {extension_id: entry for extension_id, entry in prior.items()
               if plan["mode"] == "bootstrap" or extension_id in present}
     updated_ids = set()
@@ -529,6 +780,11 @@ def generate_payload(plan, catalog_path, head_sha, registry_factory=oci.Registry
         merged[extension_id] = (published_entry(entry, prior.get(extension_id)) if plan["mode"] == "versions"
                                 else copy.deepcopy(entry))
     body["extensions"] = [merged[k] for k in sorted(merged)]
+    # Record only the extensions that failed this run, inheriting their earliest baseline so advancing
+    # source_commit cannot drop the retry window. Healthy releases omit the field entirely.
+    failed_ids = {item["id"] for item in plan.get("failed_extensions", [])}
+    deferred = (catalog.build_deferred_extensions(failed_ids, prior, prior_generation)
+                if plan["mode"] == "versions" else {})
     # Icons are tied to the trusted source SHA, never a mutable branch or tag.
     for entry in body["extensions"]:
         if "icon" in entry:
@@ -543,24 +799,27 @@ def generate_payload(plan, catalog_path, head_sha, registry_factory=oci.Registry
         if any("downloads" not in entry for entry in body["extensions"]):
             raise ValueError("new package requires a fresh downloads snapshot")
         body["extensions"].sort(key=lambda e: (-e["downloads"], e["manifest"]["id"]))
-    body["generation"] = {"repository": FINAL_REPOSITORY, "repository_id": CLEANED_REPOSITORY_ID,
-                          "base_catalog_hash": oci.digest(original), "source_commit": head_sha,
-                          "source_inventory_hash": catalog.inventory_hash(inventory), "mode": plan["mode"]}
+    generation = {"repository": SOURCE_REPOSITORY, "repository_id": SOURCE_REPOSITORY_ID,
+                 "base_catalog_hash": oci.digest(original), "source_commit": head_sha,
+                 "source_inventory_hash": catalog.inventory_hash(inventory), "mode": plan["mode"]}
+    if deferred:
+        generation[catalog.DEFERRED_EXTENSIONS_FIELD] = deferred
+    body["generation"] = generation
     # Source-owned marketplace translations (catalog-l10n.json) embed into the current release slot;
     # the signed baseline compatibility release above is preserved verbatim by published_entry.
     if l10n_registry is not None:
         catalog_l10n.apply(body, l10n_registry)
     catalog.validate_payload(body)
     # Use anonymous clients for every release, including the signed compatibility packages.
-    for entry in body["extensions"]:
+    def is_strict(entry):
         extension_id = entry["manifest"]["id"]
         previous = prior.get(extension_id)
         current = catalog.current_release(entry)["manifest"]
-        strict = plan["mode"] == "versions" and (
-            previous is None or catalog.current_release(previous)["manifest"]["version"] != current["version"])
-        verify_entry_packages(entry, registry_factory, strict)
-        if extension_id in updated_ids:
-            print(extension_id + ": anonymous manifest/config/archive verified")
+        return plan["mode"] == "versions" and (
+            previous is None or catalog.current_release(previous)["manifest"]["version"] != current["version"]
+        )
+
+    verify_catalog_packages(body["extensions"], registry_factory, strict_for=is_strict, verified_ids=updated_ids)
     return catalog.encode(body)
 
 
@@ -569,15 +828,20 @@ def catalog_phase(args, registry_factory=oci.Registry):
     plan = catalog.loads(pathlib.Path(args.plan).read_bytes())
     output = pathlib.Path(args.output)
     output.mkdir(parents=True, exist_ok=False)
-    if plan.get("catalog_update_required") is not True and not getattr(args, "refresh_metadata", False):
+
+    def reuse_unchanged():
         # The signed catalog and its immutable generation already describe this source tree.
         # Revalidate every OCI payload anonymously, then reuse the exact verified envelope.
         (output / "catalog.json").write_bytes(unchanged_catalog(plan, args.catalog, args.head_sha, registry_factory))
         (output / "payload.json").write_bytes(catalog.verified(args.catalog)[0])
         print("anonymous gate: ok; current signed catalog verified, no new signature needed")
+
+    refresh_metadata = getattr(args, "refresh_metadata", False)
+    if plan.get("catalog_update_required") is not True and not refresh_metadata:
+        reuse_unchanged()
         return
-    # Fetch only public package counters, with no token. Signing fails closed if
-    # even one package is missing or the exact counter cannot be parsed.
+    # The signed catalog alone decides which packages are already listed. If it cannot be read or
+    # verified this stops here, before any package could be mistaken for a new one.
     _, current = catalog.verified(args.catalog)
     ids = ({e["manifest"]["id"] for e in current["extensions"]} if plan["mode"] == "bootstrap"
            else set(manifests.ids()))
@@ -587,7 +851,21 @@ def catalog_phase(args, registry_factory=oci.Registry):
     tagged = ({e["manifest"]["id"] for e in current["extensions"] if e.get("tags")} if plan["mode"] == "bootstrap"
               else {eid for eid in ids if manifests.tags(eid)})
     catalog_l10n.check_tag_coverage(l10n_registry, tagged, ids - tagged)
-    metadata = downloads.snapshot(ids)
+    if plan["mode"] == "versions":
+        # Count what this catalog will list: a first release that failed to publish has no public page.
+        ids = ({e["manifest"]["id"] for e in current["extensions"]} & ids) | {
+            e["manifest"]["id"] for e in plan["entries"]}
+    # Fetch only public package counters, with no token. Signing fails closed if even one package is
+    # missing or its exact counter cannot be parsed; only a first release that is still private is skipped.
+    metadata = downloads.snapshot(ids, first_release_ids=first_release_ids(plan["entries"], current))
+    if metadata["not_public"]:
+        defer_not_public(plan, metadata["not_public"],
+                         bool(catalog_l10n.catalog_diff_ids(l10n_registry, current)))
+        # The signing check and the job summary read the plan file after this step.
+        pathlib.Path(args.plan).write_bytes(catalog.encode(plan))
+        if not plan["catalog_update_required"] and not refresh_metadata:
+            reuse_unchanged()
+            return
     payload = generate_payload(plan, args.catalog, args.head_sha, registry_factory, metadata=metadata,
                                l10n_registry=l10n_registry)
     (output / "payload.json").write_bytes(payload)
@@ -599,8 +877,8 @@ def validate_run(args):
     if not re.fullmatch(r"[0-9]+", args.run_id):
         raise ValueError("invalid package run id")
     run = catalog.loads(gh("api", f"repos/{args.repository}/actions/runs/{args.run_id}"))
-    if (run.get("repository", {}).get("id") != CLEANED_REPOSITORY_ID or run.get("head_sha") != args.head_sha or
-            run.get("head_branch") not in TRUSTED_BRANCHES or run.get("path") != ".github/workflows/ci.yml" or
+    if (run.get("repository", {}).get("id") != SOURCE_REPOSITORY_ID or run.get("head_sha") != args.head_sha or
+            run.get("head_branch") not in TRUSTED_BRANCHES or run.get("path") != PUBLISH_WORKFLOW or
             run.get("event") not in ("push", "workflow_dispatch")):
         raise ValueError("package artifact must come from an approved trusted same-SHA publication run")
     # A push consumes its current run while anonymous/sign are still pending. Its overall conclusion
@@ -609,17 +887,64 @@ def validate_run(args):
     jobs = catalog.loads(gh("api", f"repos/{args.repository}/actions/runs/{args.run_id}/jobs?per_page=100"))
     if jobs.get("total_count") != len(jobs.get("jobs", [])) or jobs["total_count"] > 100:
         raise ValueError("package run job inventory is incomplete")
-    packages = [job for job in jobs["jobs"] if job.get("name") == "packages"]
+    packages = [job for job in jobs["jobs"] if job.get("name") == PACKAGES_JOB_NAME]
     if len(packages) != 1 or packages[0].get("status") != "completed" or packages[0].get("conclusion") != "success":
         raise ValueError("package artifact requires a completed successful packages job")
     print("package run: approved provenance and successful packages job")
 
 
+def report_failures(plan_path, fail=False):
+    """Render structured per-extension failures for the Actions step summary.
+
+    The packages job calls this without --fail so a partial failure still lets healthy extensions
+    complete the two-phase catalog sync; the post-sync step passes --fail to alert after sync.
+    """
+    path = pathlib.Path(plan_path)
+    if not path.is_file():
+        print("no publication plan found; the packages job likely failed before writing one")
+        return 0
+    try:
+        plan = catalog.loads(path.read_bytes())
+    except (ValueError, OSError, TypeError, KeyError):
+        print("publication plan is unreadable; inspect the packages job logs")
+        return 0
+    failures = plan.get("failed_extensions", []) if isinstance(plan, dict) else []
+    if not isinstance(failures, list):
+        failures = []
+    lines = ["## Extension publication report", ""]
+    if failures:
+        lines.append(f"**{len(failures)} extension(s) skipped:**")
+        lines.append("")
+        lines.append("| Extension | Stage | Error |")
+        lines.append("| --- | --- | --- |")
+        for item in failures:
+            if not isinstance(item, dict):
+                continue
+            error = str(item.get("error", "")).replace("|", "\\|").replace("\n", " ").replace("\r", " ")
+            lines.append(f"| {item.get('id', '?')} | {item.get('stage', '?')} | {error} |")
+        lines.append("")
+        for item in failures:
+            if isinstance(item, dict):
+                print(f"::{ 'error' if fail else 'warning'}::[{item.get('stage', '?')}] "
+                      f"{item.get('id', '?')}: {item.get('error', '')}")
+    else:
+        lines.append("All planned extensions published successfully.")
+    summary = "\n".join(lines) + "\n"
+    print(summary)
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        with open(summary_path, "a", encoding="utf-8") as stream:
+            stream.write(summary)
+    return 1 if fail and failures else 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["audit", "push", "catalog", "validate-run", "gate"])
-    parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", "nwverse/persona-extensions-next"))
+    parser.add_argument("command", choices=["audit", "push", "catalog", "validate-run", "gate", "report"])
+    parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", SOURCE_REPOSITORY))
     parser.add_argument("--repository-id", default=os.environ.get("GITHUB_REPOSITORY_ID", ""))
+    parser.add_argument("--distribution-repository", default=DISTRIBUTION_REPOSITORY,
+                        help="Legacy Release/index repository used by audit and bootstrap")
     parser.add_argument("--ref", default=os.environ.get("GITHUB_REF", ""))
     parser.add_argument("--head-sha", default=os.environ.get("GITHUB_SHA", ""))
     parser.add_argument("--confirm-cutover", action="store_true")
@@ -628,11 +953,12 @@ def main():
     parser.add_argument("--output")
     parser.add_argument("--plan")
     parser.add_argument("--run-id")
+    parser.add_argument("--fail", action="store_true", help="report command: exit non-zero when extensions failed")
     parser.add_argument("--refresh-metadata", action="store_true", help="Refresh signed downloads without changing immutable packages")
     args = parser.parse_args()
     if args.command in ("audit", "push", "catalog") and not args.output:
         parser.error("--output is required")
-    if args.command != "audit" and not re.fullmatch(r"[0-9a-f]{40}", args.head_sha):
+    if args.command != "audit" and args.command != "report" and not re.fullmatch(r"[0-9a-f]{40}", args.head_sha):
         parser.error("publication requires a full trusted checkout SHA")
     if args.command == "audit":
         audit(args)
@@ -644,6 +970,10 @@ def main():
         catalog_phase(args)
     elif args.command == "validate-run":
         validate_run(args)
+    elif args.command == "report":
+        if not args.plan:
+            parser.error("--plan is required")
+        sys.exit(report_failures(args.plan, args.fail))
     else:
         cutover_gate(args)
         print("cutover identity gate: ok")
@@ -654,5 +984,8 @@ if __name__ == "__main__":
         main()
     except (ValueError, OSError, TypeError, KeyError, oci.Missing, subprocess.SubprocessError) as error:
         # Subprocess diagnostics/registry responses must not leak credentials.
-        detail = str(error) if not isinstance(error, subprocess.SubprocessError) else "external operation failed"
+        if isinstance(error, subprocess.SubprocessError):
+            detail = "external operation failed"
+        else:
+            detail = str(error) or type(error).__name__
         sys.exit("publisher: failed: " + detail)

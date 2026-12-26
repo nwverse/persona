@@ -5,6 +5,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"io"
 	"net/http"
 	"strings"
@@ -35,7 +36,8 @@ func TestUpdateCheckLoopPreservesInstall(t *testing.T) {
 					u.target = func() (string, error) { return h.cfg.dir + "/personad", nil }
 					u.self = u.target
 					u.state, u.progress, u.errText = state, "hub", "existing update detail"
-					u.running, u.confirmed = state == "waiting_idle", state != "confirming"
+					u.running = state == "waiting_idle"
+					u.confirmed.Store(state != "confirming")
 					u.busy = []busyItem{{MachineID: "box", SessionID: "session", Title: "Working"}}
 					u.lastCheck = time.Now().Add(-time.Hour)
 					u.release = &update.Published{Manifest: &update.Manifest{Version: "previous", Build: 202611021400}}
@@ -48,7 +50,7 @@ func TestUpdateCheckLoopPreservesInstall(t *testing.T) {
 						synctest.Wait()
 					}
 					before := u.view()
-					publicBefore := publicUpdateView(before, h.userLang())
+					publicBefore := updateprogram.PublicUpdateView(before, h.userLang())
 					app := appClient(h)
 					manifest := update.Manifest{Version: "v2-202611021700", Build: 202611021700, Commit: h.build.Commit,
 						Edition: update.ThisEdition.Marker(),

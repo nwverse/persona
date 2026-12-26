@@ -9,6 +9,7 @@
       "text": "Summarize the change"
     },
     {
+      "assistant_round": "65c35d45ea1132aebcc45faa57d25b3e52fd6260d59830e96eb7680f1ba19452",
       "id": "00000000-0000-4000-8000-000000000002#0",
       "seq": 2,
       "ts": "2026-01-01T09:00:03Z",
@@ -32,7 +33,8 @@
       "ts": "2026-01-01T09:00:04Z",
       "role": "assistant",
       "kind": "text",
-      "text": "Please run /login · API Error: 403 {\"error\":{\"type\":\"forbidden\",\"message\":\"Request not allowed\"}}"
+      "text": "Please run /login · API Error: 403 {\"error\":{\"type\":\"forbidden\",\"message\":\"Request not allowed\"}}",
+      "runtime_placeholder": true
     },
     {
       "id": "00000000-0000-4000-8000-000000000004#0",
@@ -60,7 +62,8 @@
       "ts": "2026-01-01T09:30:01Z",
       "role": "assistant",
       "kind": "text",
-      "text": "API Error: Request rejected (429) · Example gateway: quota reached. Try again later."
+      "text": "API Error: Request rejected (429) · Example gateway: quota reached. Try again later.",
+      "runtime_placeholder": true
     },
     {
       "id": "00000000-0000-4000-8000-000000000007#0",

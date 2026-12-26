@@ -12,8 +12,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
-	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -225,7 +226,7 @@ func (n *Node) typeStartMode(ctx context.Context, launch host.Launcher, created 
 	bash := ""
 	if useStartFile && powerShellPane(shells...) {
 		var err error
-		bash, err = powerShellStartShell()
+		bash, err = termherdr.PowerShellStartShell()
 		if err != nil {
 			if closeOnError {
 				n.closeNewTab(ctx, launch, created, ws)

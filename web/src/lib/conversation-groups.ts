@@ -96,18 +96,31 @@ const subscribe = (fn: () => void) => {
 const groupSnapshots = new WeakMap<AssistantInfo, object>();
 const groupSnapshot = (profile: AssistantInfo) => groupSnapshots.get(profile) ?? profile;
 
+/** `next` is `profile` with nothing changed that a group edit depends on: what was opened on one still holds on the other. */
+function keepGroupSnapshot(profile: AssistantInfo, next: AssistantInfo): AssistantInfo {
+  const snapshot = groupSnapshots.get(profile) ?? {};
+  groupSnapshots.set(profile, snapshot);
+  groupSnapshots.set(next, snapshot);
+  return next;
+}
+
+/** The hub pushed the sidebar's chat count (`assistant_settings` with `sidebar`): the groups and the chats are untouched. */
+export function withSidebarCount(profile: AssistantInfo, sidebar: AssistantInfo["sidebar"]): AssistantInfo {
+  return keepGroupSnapshot(profile, { ...profile, sidebar });
+}
+
 export function withRuntimeConversations(profile: AssistantInfo, conversations: Session[]): AssistantInfo {
   const next = { ...profile, conversations };
   if (conversations.length === profile.conversations.length && conversations.every((row, index) => {
     const before = profile.conversations[index];
     return row === before || (row.machine_id === before.machine_id && row.session_id === before.session_id
       && row.manager === before.manager && row.assistant === before.assistant && row.origin === before.origin
-      && row.archived === before.archived && row.deleted === before.deleted && sameTags(row.tags, before.tags));
-  })) {
-    const snapshot = groupSnapshots.get(profile) ?? {};
-    groupSnapshots.set(profile, snapshot);
-    groupSnapshots.set(next, snapshot);
-  }
+      && row.archived === before.archived && row.deleted === before.deleted
+      && row.listed_in_agents === before.listed_in_agents && row.unlisted === before.unlisted && row.space === before.space
+      && row.agent_introduced === before.agent_introduced && row.is_subagent === before.is_subagent
+      && row.continued_from === before.continued_from
+      && sameTags(row.tags, before.tags));
+  })) return keepGroupSnapshot(profile, next);
   return next;
 }
 
@@ -117,6 +130,12 @@ export function sameGroupProfile(profile: AssistantInfo, current: AssistantInfo)
 
 export const groupPreview = (profile: AssistantInfo | null | undefined) =>
   profile && preview.profile && sameGroupProfile(profile, preview.profile) ? preview : empty;
+/** The store put `to` in the place of `from`, the same assistant's: a write still on its way stays drawn over it, since
+ *  what was read can predate the write. The write's own cleanup ends it; a change of login or manager clears it
+ *  (conversation-groups-scope.ts). */
+export function carryGroupPreview(from: AssistantInfo | null, to: AssistantInfo | null) {
+  if (from && to && from.manager === to.manager && groupPreview(from).profile) preview.profile = to;
+}
 export function useGroupPreview(profile: AssistantInfo | null | undefined) {
   const read = () => groupPreview(profile);
   return useSyncExternalStore(subscribe, read, read);

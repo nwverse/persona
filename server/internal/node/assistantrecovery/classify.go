@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modelretry"
+	"github.com/nwverse/persona/server/internal/modelretry/httpstatus"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -19,45 +20,45 @@ const (
 	ModelServiceFailure = "model-service"
 )
 
-var (
-	// ServerErrorRe matches a 5xx status token.
-	ServerErrorRe = lazyre.New(`\b5[0-9][0-9]\b`)
-	// RateLimitRe matches a 429 status token.
-	RateLimitRe = lazyre.New(`\b429\b`)
-	// ClientErrorRe matches every 4xx but 429.
-	ClientErrorRe = lazyre.New(`\b4(?:0[0-9]|1[0-9]|2[0-8]|[3-9][0-9])\b`) // every 4xx but 429
-)
-
 // SafeguardsRefusal reports whether the provider's safeguards refused the turn. Newer CLIs do not name the safeguard:
 // they stop on a frontier model's refusal and tell the user to start a new session, the refused prompt being stuck in
 // the resumed context.
 func SafeguardsRefusal(result string) bool {
-	t := strings.ToLower(result)
+	t := strings.ToLower(strings.TrimSpace(result))
+	if t == "" {
+		return false
+	}
 	return strings.Contains(t, "safeguards flagged") ||
-		strings.Contains(t, "can't help with this") && strings.Contains(t, "start a new session to continue")
+		(strings.Contains(t, "can't help with this") && strings.Contains(t, "start a new session to continue")) ||
+		strings.Contains(t, "safety classifier refused") ||
+		strings.Contains(t, "safety_classifier") ||
+		strings.Contains(t, "safety refusal") ||
+		strings.Contains(t, "content_filter") ||
+		strings.Contains(t, `"stop_reason":"refusal"`) ||
+		strings.Contains(t, `"stop_reason": "refusal"`)
 }
 
-// RecoverableError is deliberately narrower than the Agents' transient-continuation rule. Only the failure classes in
-// #3204 replay a request: an upstream safeguards refusal, throttling, or a 5xx. In particular, the hub's own 400s,
-// authentication, model routing, usage limits and over-context requests remain the user's to fix. limitWords: the
-// words may tell a usage limit, as they must when no record classified the failure. With a record, a gateway's
-// "upstream account quota usage limit has been reached" 429 is an ordinary throttle another model gets past (#3788).
+// RecoverableError is deliberately narrower than the Agents' transient-continuation rule. Only throttling and 5xx
+// replay a request. Safeguards refusals, the hub's own 400s, authentication, model routing, usage limits and
+// over-context requests remain the user's to act on. limitWords: the words may tell a usage limit, as they must when
+// no record classified the failure. With a record, a gateway's "upstream account quota usage limit has been reached"
+// 429 is an ordinary throttle another model gets past (#3788).
 func RecoverableError(failed bool, result string, limitWords bool) bool {
 	if !failed {
 		return false
 	}
 	t := strings.ToLower(strings.TrimSpace(result))
 	if SafeguardsRefusal(t) {
-		return true // the provider's transient refusal may itself be an HTTP 400 (#3204)
+		return false // a declined turn must never be replayed automatically on the same model or another
 	}
 	if limitWords && (strings.Contains(t, "usage limit") || strings.Contains(t, "usage_limit") || strings.Contains(t, "account_quota_exhausted")) {
 		return false // no record to say otherwise: a subscription reset is not an ordinary 429 retry
 	}
-	if ClientErrorRe.MatchString(t) {
+	if httpstatus.ClientError(t) {
 		return false // a 400, 401, 403…: ours or the user's to fix, even when the detail mentions an upstream 5xx (#3495)
 	}
-	return RateLimitRe.MatchString(t) || strings.Contains(t, "rate limit") || strings.Contains(t, "rate_limit") ||
-		strings.Contains(t, "too many requests") || ServerErrorRe.MatchString(t)
+	return httpstatus.Has(t, "429") || strings.Contains(t, "rate limit") || strings.Contains(t, "rate_limit") ||
+		strings.Contains(t, "too many requests") || httpstatus.ServerError(t)
 }
 
 // ModelUnavailable reports whether the model asked for does not exist there, or this account cannot use it (Claude
@@ -88,20 +89,16 @@ func ModelRouteUnavailable(result string) bool {
 
 // Recoverable reports whether a failed turn is replayed, from its words and the kinds the agent's record gives
 // (kinds[0] is the session's TurnErrorKind). The structured kind wins over the words (#3495): a usage limit has its own
-// continuation that an immediate retry cannot spend back, and authentication, a model route or a bad request are the
-// user's. Only a safeguards refusal, which may itself come as a bad request, is replayed whatever the kind.
+// continuation that an immediate retry cannot spend back, and authentication, a model route, a bad request, or a
+// safeguards refusal are the user's to act on.
 func Recoverable(failed bool, result string, kinds []string) bool {
-	if !failed {
+	if !failed || SafeguardsRefusal(result) {
 		return false
 	}
 	if len(kinds) > 0 {
 		switch kinds[0] {
-		case proto.TurnErrorUsageLimit:
+		case proto.TurnErrorUsageLimit, proto.TurnErrorUser:
 			return false
-		case proto.TurnErrorUser:
-			if !SafeguardsRefusal(result) {
-				return false
-			}
 		}
 	}
 	return RecoverableError(failed, result, !slices.Contains(kinds, RecordKind)) ||
@@ -117,9 +114,9 @@ func Reason(result string) string {
 	case strings.Contains(t, "model_not_found") || strings.Contains(t, "model not found") ||
 		strings.Contains(t, "model does not exist") || strings.Contains(t, "issue with the selected model"):
 		return proto.ModelRecoveryReasonUnavailable
-	case ServerErrorRe.MatchString(t):
+	case httpstatus.ServerError(t):
 		return proto.ModelRecoveryReasonServer
-	case RateLimitRe.MatchString(t) || strings.Contains(t, "rate limit") || strings.Contains(t, "rate_limit") ||
+	case httpstatus.Has(t, "429") || strings.Contains(t, "rate limit") || strings.Contains(t, "rate_limit") ||
 		strings.Contains(t, "too many requests"):
 		if strings.Contains(t, "quota_exhausted") || strings.Contains(t, "quota usage limit") || strings.Contains(t, "usage limit") {
 			return proto.ModelRecoveryReasonQuota

@@ -9,7 +9,7 @@ marketplace (#494). check() mirrors those rules for scripts/manifest.py check, w
 Mirrored on purpose, not imported: the hub's parser is Go in another repository. When the hub widens the subset, widen
 it here in the same change that starts using it.
 """
-import json, re
+import json, math, re
 from urllib.parse import urlsplit
 
 # Root keys the pre-#14833 top-level compatibility mode knows.
@@ -21,14 +21,15 @@ ROOT_KEYS = LEGACY_ROOT_KEYS + ("x-speech-provider",)
 LEGACY_DESCRIBING = ("title", "description", "default", "x-confirm")
 DESCRIBING = LEGACY_DESCRIBING + ("section",)
 KEYS_FOR = {
-    "string": ("enum", "oneOf", "format", "x-os", "pattern", "minLength", "maxLength"),
+    "string": ("enum", "oneOf", "format", "x-os", "x-launcher-field", "x-machine-field", "x-model-field", "pattern", "minLength", "maxLength"),
     "integer": ("enum", "oneOf", "minimum", "maximum"),
     "number": ("enum", "oneOf", "minimum", "maximum"),
     "boolean": (),
     "array": ("items", "minItems", "maxItems", "uniqueItems"),
     "object": ("properties", "required"),
 }
-FORMATS = ("uri", "email", "hostname", "machine", "launcher")
+LEGACY_FORMATS = ("uri", "email", "hostname", "machine", "launcher")
+FORMATS = LEGACY_FORMATS + ("model", "effort")
 SECTIONS = ("connection", "channel", "inbox", "advanced")
 SYSTEMS = ("darwin", "linux", "windows")
 # Mirrors the Hub's plain object-list bounds (nwverse/persona server/internal/extension/kv_migration.go).
@@ -81,6 +82,20 @@ def _properties(obj, at, depth, allow_section=True):
         f = _field(name, raw, at + name + ".", depth, allow_section=allow_section)
         f["required"] = name in required
         out.append(f)
+    by_name = {f["name"]: f for f in out}
+    for f in out:
+        fmt = f.get("format", "")
+        if fmt == "model":
+            lf = f.get("launcher_field", "")
+            if not lf or lf not in by_name or by_name[lf].get("format") != "launcher":
+                raise _fail(at + f["name"] + ".", "format model requires x-launcher-field referencing a sibling launcher field")
+            mf = f.get("machine_field", "")
+            if mf and (mf not in by_name or by_name[mf].get("format") != "machine"):
+                raise _fail(at + f["name"] + ".", "x-machine-field must reference a sibling machine field")
+        elif fmt == "effort":
+            modf = f.get("model_field", "")
+            if not modf or modf not in by_name or by_name[modf].get("format") != "model":
+                raise _fail(at + f["name"] + ".", "format effort requires x-model-field referencing a sibling model field")
     return out
 
 
@@ -97,11 +112,43 @@ def _count(m, k, at):
     return v
 
 
+def _is_finite_number(v):
+    return not isinstance(v, bool) and (isinstance(v, int) or (isinstance(v, float) and math.isfinite(v)))
+
+
+def _json_equal(a, b):
+    """JSON-typed deep equality: booleans never match numbers, while 1 == 1.0."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a is b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        if not (_is_finite_number(a) and _is_finite_number(b)):
+            return False
+        return a == b
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_json_equal(a[k], b[k]) for k in a)
+    return a == b
+
+
+def _valid_uri(v):
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in v):
+        return False
+    try:
+        u = urlsplit(v)
+        _ = u.port
+    except ValueError:
+        return False
+    return bool(u.scheme and u.netloc and u.hostname)
+
+
 def _number(m, k, at):
     if k not in m:
         return None
     v = m[k]
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
+    if not _is_finite_number(v):
         raise _fail(at, "%s: a number" % k)
     return v
 
@@ -137,19 +184,35 @@ def _field(name, raw, at, depth, allow_section=True, entry_item=False):
         if k != "type" and k not in describing and k not in KEYS_FOR[t]:
             raise _fail(at, "%r is not in the subset the forms draw for a %s" % (k, t))
     f = {"name": name, "type": t}
-    for k in ("title", "description", "format", "pattern", "x-confirm", "section"):
+    for k in ("title", "description", "format", "pattern", "x-confirm", "section", "x-launcher-field", "x-machine-field", "x-model-field"):
         if k in raw and not isinstance(raw[k], str):
             raise _fail(at, "%s: a string" % k)
     for k in ("minLength", "maxLength", "minItems", "maxItems"):
         f[k] = _count(raw, k, at)
     for k in ("minimum", "maximum"):
         f[k] = _number(raw, k, at)
+    if f["minLength"] is not None and f["maxLength"] is not None and f["minLength"] > f["maxLength"]:
+        raise _fail(at, "minLength: no more than maxLength")
+    if f["minItems"] is not None and f["maxItems"] is not None and f["minItems"] > f["maxItems"]:
+        raise _fail(at, "minItems: no more than maxItems")
+    if f["minimum"] is not None and f["maximum"] is not None and f["minimum"] > f["maximum"]:
+        raise _fail(at, "minimum: no more than maximum")
     if "uniqueItems" in raw and not isinstance(raw["uniqueItems"], bool):
         raise _fail(at, "uniqueItems: true or false")
     f["uniqueItems"] = raw.get("uniqueItems", False)
     f["format"] = raw.get("format", "")
-    if f["format"] and f["format"] not in FORMATS:
-        raise _fail(at, "format %r: uri, email, hostname, machine or launcher" % f["format"])
+    allowed_formats = FORMATS if allow_section else LEGACY_FORMATS
+    if f["format"] and f["format"] not in allowed_formats:
+        raise _fail(at, "format %r: %s" % (f["format"], ", ".join(allowed_formats)))
+    for link_key, req_fmt, dest in (
+        ("x-launcher-field", "model", "launcher_field"),
+        ("x-machine-field", "model", "machine_field"),
+        ("x-model-field", "effort", "model_field"),
+    ):
+        if link_key in raw:
+            if not allow_section or f["format"] != req_fmt:
+                raise _fail(at, "%s: only with format %s" % (link_key, req_fmt))
+            f[dest] = raw[link_key]
     f["section"] = raw.get("section", "")
     if f["section"] and f["section"] not in SECTIONS:
         raise _fail(at, "section %r: connection, channel, inbox or advanced" % f["section"])
@@ -238,43 +301,50 @@ def value_error(f, v):
     if t == "array":
         if not isinstance(v, list):
             return "not a list"
-        if f["minItems"] is not None and len(v) < f["minItems"]:
-            return "fewer than %d items" % f["minItems"]
-        if f["maxItems"] is not None and len(v) > f["maxItems"]:
-            return "more than %d items" % f["maxItems"]
+        min_items = f.get("minItems")
+        max_items = f.get("maxItems")
+        if min_items is not None and len(v) < min_items:
+            return "fewer than %d items" % min_items
+        if max_items is not None and len(v) > max_items:
+            return "more than %d items" % max_items
         seen = []
         for i, item in enumerate(v):
             why = value_error(f["items"], item)
             if why:
                 return "item %d: %s" % (i + 1, why)
-            if f["uniqueItems"] and item in seen:
+            if f.get("uniqueItems") and any(_json_equal(item, prev) for prev in seen):
                 return "item %d is a duplicate" % (i + 1)
             seen.append(item)
         return ""
     if t == "boolean":
-        return "" if isinstance(v, bool) else "not true or false"
+        if not isinstance(v, bool):
+            return "not true or false"
     if t in ("integer", "number"):
-        if isinstance(v, bool) or not isinstance(v, (int, float)):
+        if not _is_finite_number(v):
             return "not a number"
-        if t == "integer" and v != int(v):
+        if t == "integer" and isinstance(v, float) and not v.is_integer():
             return "not a whole number"
-        if f["minimum"] is not None and v < f["minimum"]:
-            return "below %s" % f["minimum"]
-        if f["maximum"] is not None and v > f["maximum"]:
-            return "above %s" % f["maximum"]
+        minimum = f.get("minimum")
+        maximum = f.get("maximum")
+        if minimum is not None and v < minimum:
+            return "below %s" % minimum
+        if maximum is not None and v > maximum:
+            return "above %s" % maximum
     if t == "string":
         if not isinstance(v, str):
             return "not a string"
-        if f["minLength"] is not None and len(v) < f["minLength"]:
-            return "shorter than %d characters" % f["minLength"]
-        if f["maxLength"] is not None and len(v) > f["maxLength"]:
-            return "longer than %d characters" % f["maxLength"]
-        if f["pattern"] is not None and not f["pattern"].search(v):
+        min_length = f.get("minLength")
+        max_length = f.get("maxLength")
+        if min_length is not None and len(v) < min_length:
+            return "shorter than %d characters" % min_length
+        if max_length is not None and len(v) > max_length:
+            return "longer than %d characters" % max_length
+        pattern = f.get("pattern")
+        if pattern is not None and not pattern.search(v):
             return "does not match its pattern"
-        fmt = f["format"]
+        fmt = f.get("format", "")
         if fmt == "uri":
-            u = urlsplit(v)
-            if not u.scheme or not u.netloc:
+            if not _valid_uri(v):
                 return "not a URI"
         elif fmt == "email" and not EMAIL.fullmatch(v):
             return "not an email address"
@@ -282,7 +352,7 @@ def value_error(f, v):
             return "not a host name"
         elif fmt in ("machine", "launcher") and (not v or v.strip() != v):
             return "not a %s name" % fmt
-    if f.get("enum") is not None and v not in f["enum"]:
+    if f.get("enum") is not None and not any(_json_equal(v, choice) for choice in f["enum"]):
         return "not one of its choices"
     return ""
 

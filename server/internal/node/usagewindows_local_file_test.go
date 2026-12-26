@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/usagequota/orchestrator"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota/orchestrator"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -130,25 +130,6 @@ func TestLocalUsageFileRefreshKeepsTheNewestSample(t *testing.T) {
 		t.Fatalf("re-enabling restored a sample without a refresh: %+v", got)
 	}
 	expectAccount(refresh(), cleared.Add(2*time.Minute), 50)
-}
-
-func TestLocalUsageFilePreservesNameForBuiltInProviderID(t *testing.T) {
-	now := time.Now().UTC()
-	body := strings.Replace(localUsageFixture(now, `"balance":{"amount":"0","currency":"USD"}`), "my-provider", agyAgent, 1)
-	account, ok := orchestrator.ParseLocalUsageFile([]byte(body), now)
-	if !ok {
-		t.Fatal("the registered source rejected a built-in provider ID")
-	}
-	key := orchestrator.LocalFileKey("custom-plan.json")
-	n := &Node{home: t.TempDir(), dir: t.TempDir()}
-	n.usageWin.setAccounts(map[string]proto.UsageNodeAccount{key: {UsageAccount: account, SourceKey: key}}, now)
-	n.persistUsageWindows()
-
-	restarted := &Node{home: n.home, dir: n.dir}
-	if snap := restarted.usageSnapshot(); len(snap.Accounts) != 1 || snap.Accounts[0].Provider != agyAgent ||
-		snap.Accounts[0].Name != "Custom plan" {
-		t.Fatalf("the registered account name changed after restart: %+v", snap.Accounts)
-	}
 }
 
 func makeLocalUsageSourceDir(t *testing.T, stateDir string) string {

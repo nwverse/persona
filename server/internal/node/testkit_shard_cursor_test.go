@@ -5,7 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"io"
@@ -67,11 +67,11 @@ func runFakeCursorACPServer() {
 
 	if scenario == "unknown_subcommand" {
 		_, _ = fmt.Fprintln(os.Stderr, "error: unknown command 'acp'")
-		os.Exit(2)
+		exitNodeTest(2)
 	}
 	if scenario == "handshake_crash" {
 		_, _ = fmt.Fprintln(os.Stderr, "fatal: handshake crash")
-		os.Exit(1)
+		exitNodeTest(1)
 	}
 
 	// Capture startup argv/env/cwd into trace file.
@@ -525,13 +525,13 @@ func runFakeCursorACPServer() {
 					})
 				}
 			}
-
+			if i := strings.LastIndex(text, "</persona-acp-interrupted>"); i >= 0 {
+				text = strings.TrimSpace(text[i+26:])
+			}
 			switch {
 			case strings.Contains(text, "RUN_PERM"):
-				// Emit tool_call + tool_call_update carrying rawInput.command, then
-				// request_permission WITHOUT rawInput and with a newline in toolCallId.
-				// Use non-read-only commands (different on "second") to prove hub AlwaysKeys ("tool:Bash")
-				// auto-approves subsequent Bash commands in the same session without mutating cli-config.json.
+				// Emit tool_call + tool_call_update carrying rawInput.command, then request_permission WITHOUT rawInput
+				// and with a newline in toolCallId. Non-read-only commands verify hub AlwaysKeys ("tool:Bash").
 				cmd := "npm run build"
 				if strings.Contains(text, "second") {
 					cmd = "npm test"
@@ -786,14 +786,6 @@ func useFakeCursorACP(t *testing.T, cursorHome, scenario, uuid, traceFile string
 
 func setCursorHookBuildForTest(fn func(context.Context, string) (string, error)) func() {
 	return cursor.SetHookBuildForTest(fn)
-}
-
-func setCursorApprovalWaitForTest(d time.Duration) func() {
-	return cursor.SetApprovalWaitForTest(d)
-}
-
-func setCursorWatchEveryForTest(d time.Duration) func() {
-	return cursor.SetWatchEveryForTest(d)
 }
 
 type fakeACPState struct {

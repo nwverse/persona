@@ -29,7 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/hub/tunneltest"
+	"github.com/nwverse/persona/server/internal/hub/federation/tunneltest"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -51,9 +51,9 @@ type realTunnelHub struct {
 }
 
 type realTunnelHubOpts struct {
-	id            string
-	name          string
+	id, name      string
 	store         Store
+	busIdents     busStore
 	certs         *tunneltest.Certs // non-nil: use CA-signed cert + L4 PROXY v2 forwarder
 	sharingOrigin string
 	unreachable   bool // primary in private network: advertise unreachable endpoint so entry cannot dial it
@@ -122,7 +122,7 @@ func startRealTunnelHub(t *testing.T, opts realTunnelHubOpts) *realTunnelHub {
 	if meshLogs {
 		logger = log.New(os.Stderr, "["+opts.name+"] ", log.Lmicroseconds)
 	}
-	h := &Hub{
+	h := withLive(&Hub{
 		cfg:     cfg,
 		version: "test",
 		logger:  logger,
@@ -131,10 +131,8 @@ func startRealTunnelHub(t *testing.T, opts realTunnelHubOpts) *realTunnelHub {
 		calls:   map[string]chan proto.ToolResult{},
 		push:    newPusher(dir, nil, func(string, ...any) {}),
 		store:   opts.store,
-	}
-	h.live = newLiveActivities(h)
-	h.push.hubID = h.hubID
-	h.public.id = opts.id
+	})
+	h.push.hubID, h.public.id, h.bus.idents = h.hubID, opts.id, opts.busIdents
 	h.public.testPlaintext = plainLn
 	h.public.addresses = func() ([]localAddress, error) { return nil, nil }
 	h.linkPing = [2]time.Duration{300 * time.Millisecond, 2 * time.Second}
@@ -185,9 +183,7 @@ func startRealTunnelHub(t *testing.T, opts realTunnelHubOpts) *realTunnelHub {
 	}
 
 	h.initMesh(ctx)
-	h.mesh.mu.Lock()
-	h.mesh.ping = [2]time.Duration{300 * time.Millisecond, 2 * time.Second}
-	h.mesh.mu.Unlock()
+	h.peerComponent().SetPing(300*time.Millisecond, 2*time.Second)
 	h.startMesh(ctx)
 	h.startDevices(ctx)
 
@@ -233,7 +229,7 @@ func pairPrimaryToEntry(t *testing.T, primary, entry *realTunnelHub) {
 	eventually(t, 15*time.Second, "primary-dialed mesh link and mesh view established", func() bool {
 		pl := primary.h.peerLinkTo(entry.h.hubID())
 		el := entry.h.peerLinkTo(primary.h.hubID())
-		return pl != nil && el != nil && primary.h.meshView().reachable(entry.h.hubID())
+		return pl != nil && el != nil && primary.h.topologyView().Reachable(entry.h.hubID())
 	})
 	if _, err := primary.h.setCenter(ctx, primary.h.hubID(), false); err != nil {
 		t.Fatalf("primary setCenter: %v", err)
@@ -243,7 +239,7 @@ func pairPrimaryToEntry(t *testing.T, primary, entry *realTunnelHub) {
 			return false
 		}
 		rec := entry.h.recordOf(primary.h.hubID())
-		return rec != nil && rec.TLSPort > 0 && rec.FP != "" && entry.h.meshView().reachable(primary.h.hubID())
+		return rec != nil && rec.TLSPort > 0 && rec.FP != "" && entry.h.topologyView().Reachable(primary.h.hubID())
 	})
 	pl := primary.h.peerLinkTo(entry.h.hubID())
 	el := entry.h.peerLinkTo(primary.h.hubID())
@@ -324,7 +320,7 @@ func startPostgresDevicesManager(t *testing.T, primary *realTunnelHub, pg *db.DB
 		}
 	})
 	eventually(t, 10*time.Second, "sharing-capable manager connected on primary", func() bool {
-		conn, cap := primary.h.shareManagerState(devicesOwner)
+		conn, cap := primary.h.sharing().ShareManagerState(devicesOwner)
 		return conn && cap
 	})
 }
@@ -1144,7 +1140,7 @@ func TestMeshLinkTunnelEndToEndSharingAndDeletionPostgres(t *testing.T) {
 func startMeshDevicesManager(t *testing.T, primary *realTunnelHub, store *meshStore) {
 	t.Helper()
 	if primary.h.busStore() == nil {
-		primary.h.bus.idents = &memIdents{}
+		t.Fatal("startMeshDevicesManager requires busStore configured before hub start")
 	}
 	var mu sync.Mutex
 	over := false
@@ -1279,6 +1275,7 @@ func TestMeshLinkTunnelAvailabilityHardening(t *testing.T) {
 		id:          hubB,
 		name:        "Primary",
 		store:       primaryStore,
+		busIdents:   &memIdents{},
 		unreachable: true,
 	})
 	entry := startRealTunnelHub(t, realTunnelHubOpts{
@@ -1699,8 +1696,8 @@ func advertiseEntryName(t *testing.T, center, entry *realTunnelHub, name string)
 	setEntryEndpoints(entry, Endpoint{URL: entryURL, Kind: "name", Port: port, Scheme: "https"},
 		Endpoint{URL: "https://" + entry.tlsAddr, Kind: "lan", Port: port, Scheme: "https"})
 	eventually(t, 15*time.Second, "the center has the entry hub's "+name, func() bool {
-		vh := center.h.meshView().hubs[entry.h.hubID()]
-		return vh != nil && vh.reachable && vh.rec != nil && slices.Contains(vh.rec.Endpoints, entryURL)
+		vh := center.h.topologyView().Hub(entry.h.hubID())
+		return vh != nil && vh.Reachable && vh.Rec != nil && slices.Contains(vh.Rec.Endpoints, entryURL)
 	})
 	return entryURL
 }

@@ -23,6 +23,12 @@ import { resolveSettingsRouteTarget } from '../core/LabsSettings';
 import type { InboxWorkspaceTab } from '../core/InboxHistoryTab';
 import { parseInboxHistoryRoute } from '../core/InboxHistoryTab';
 import { isHubPageHidden, parseHiddenHubPages } from '../core/HubModules';
+import {
+  HEALTH_EXTENSION_HOME_UI_ID,
+  HEALTH_EXTENSION_ID,
+  healthExtensionScopeMatchesDefault,
+  resolveHealthSyncSettingsPage
+} from '../core/HealthRouteResolver';
 import { harmonySpaceForPageKey, isCanonicalPageHidden } from '../core/SidebarNavigation';
 import { isPhoneConnectorSettingsLink } from '../core/ExtensionLinks';
 import { sessionDisplayTitle } from '../core/SessionNaming';
@@ -180,9 +186,12 @@ export class ShellRoutes {
     else if (!this.stack.size()) this.openMain();
   }
   private syncPhonePath():void {
-    this.phonePath = this.stack.getAllPathName().slice();
-    const param: Object = this.phonePath.length ? this.stack.getParamByIndex(this.phonePath.length-1) as Object : '';
-    this.phoneParam = typeof param === 'string' ? param : '';
+    const path = this.stack.getAllPathName().slice();
+    const param: Object = path.length ? this.stack.getParamByIndex(path.length-1) as Object : '';
+    const nextParam = typeof param === 'string' ? param : '';
+    if (this.phoneParam !== nextParam) this.phonePath = [];
+    this.phoneParam = nextParam;
+    this.phonePath = path;
   }
   @Computed get phoneTop():string { return this.phonePath[this.phonePath.length-1] || ''; }
   showAllChats(agents:boolean): void {
@@ -340,6 +349,19 @@ export class ShellRoutes {
     this.phoneSettingsShown = false;
     this.phoneSettingsDepth = -1;
     this.openSettings('phone');
+  }
+  openHealthSettings(): void {
+    this.spacesShown = false;
+    this.phoneSettingsShown = false;
+    this.phoneSettingsDepth = -1;
+    this.openSettings(resolveHealthSyncSettingsPage(this.model.isHealthModuleAllowed()));
+  }
+  healthExtensionHomeEntry(): ExtensionNavigationEntry | undefined {
+    if (this.model.demo || !this.model.connected || !this.applications.ready) return undefined;
+    if (!healthExtensionScopeMatchesDefault(this.model.profile.manager, this.model.rosterDefaultId)) return undefined;
+    const entry = this.applications.entries.find((item: ExtensionNavigationEntry): boolean =>
+      item.extensionId === HEALTH_EXTENSION_ID && item.uiId === HEALTH_EXTENSION_HOME_UI_ID);
+    return entry && this.applications.accepts(entry) ? entry : undefined;
   }
   onConversationDeleted(deletedId: string): void {
     if ((this.detailModel.selected.session || this.detailModel.selected.id) === deletedId) void this.openMain();
@@ -1174,6 +1196,7 @@ export class ShellRoutes {
     this.detailModel.watchDecisions(false);
     if (!['session', 'conversation'].includes(name)) this.detailModel.hideConversation(name !== 'tools');
     if (name === 'applications') this.applications.refresh();
+    if (name === 'resources' && param === 'health' && !this.applications.ready && !this.applications.loading) this.applications.refresh();
     if (['projects','project','project_tree','machine_projects'].includes(name) && !this.projectCatalog.projects.length && !this.projectCatalog.loading) this.projectCatalog.refresh(this.model);
     if (name === 'settings' && this.settingsKind(param) === 'appearance') this.ensureAgentWorkspace();
     const descriptor = NavigationContext.from(name, param as string);

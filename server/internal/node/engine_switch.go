@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec"
-	"github.com/nwverse/persona/server/internal/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -409,7 +409,7 @@ func (n *Node) startEngine(ctx context.Context, c *engineCarry, h *pendingHandof
 		resumeConv := ""
 		exec := fresh
 		if h.Resumed {
-			resumeConv = strings.TrimPrefix(p.parked, agyAgent+"-")
+			resumeConv = modelswitch.AgyResumeConversation(p.parked)
 			exec = p.resume
 		}
 		var s *proto.Session
@@ -562,6 +562,7 @@ func (n *Node) watchLateCodex(c *engineCarry, prompt string) {
 	n.mu.Lock()
 	if n.panes[pane] == c.id {
 		delete(n.panes, pane)
+		n.readonlyRegistryLocked().RevokePane(pane)
 	}
 	if n.codexStarting == nil {
 		n.codexStarting = map[string]bool{}
@@ -581,13 +582,7 @@ func (n *Node) watchLateCodex(c *engineCarry, prompt string) {
 	n.firstWait.Add(1)
 	go func() {
 		defer n.firstWait.Done()
-		defer func() {
-			n.mu.Lock()
-			delete(n.codexStarting, pane)
-			n.mu.Unlock()
-			looked()
-			n.notifySessions()
-		}()
+		defer func() { n.mu.Lock(); delete(n.codexStarting, pane); n.mu.Unlock(); looked(); n.notifySessions() }()
 		ctx, cancel := context.WithTimeout(context.Background(), lateCodexWait)
 		defer cancel()
 		for ctx.Err() == nil && !n.paneAtShell(ctx, pane) {
@@ -726,7 +721,7 @@ func (n *Node) engineSwitched(ctx context.Context, c *engineCarry, newID string)
 func (n *Node) engineSwitchedTo(ctx context.Context, c *engineCarry, newID string, old bool) {
 	p := c.plan
 	recorded := n.state.update(newID, func(v *sessionState) bool {
-		v.EngineHistory, v.PendingSwitch, v.DispatchReadonly = slices.Clone(c.legs), nil, v.DispatchReadonly || c.prev.DispatchReadonly
+		v.EngineHistory, v.PendingSwitch, v.DispatchReadonly, v.BoundaryConstraints = slices.Clone(c.legs), nil, v.DispatchReadonly || c.prev.DispatchReadonly, proto.MergeBoundaryConstraints(v.BoundaryConstraints, c.prev.BoundaryConstraints)
 		if p.to == "codex" && c.ps.Model != "" && v.Model == "" {
 			v.Model = c.ps.Model // what a Resume of it runs (resumeOtherWith)
 		}
@@ -738,7 +733,7 @@ func (n *Node) engineSwitchedTo(ctx context.Context, c *engineCarry, newID strin
 	if !recorded {
 		// A session Persona has no record of (a parked Codex thread started elsewhere, a late thread): one now, or the
 		// conversation's chain would end at the session switched away from and both be rows.
-		st := sessionState{Pane: p.a.PaneID, Launcher: c.ps.Launcher, Cwd: p.cwd, StartedAt: time.Now().UTC(), EngineHistory: slices.Clone(c.legs), DispatchReadonly: c.prev.DispatchReadonly}
+		st := sessionState{Pane: p.a.PaneID, Launcher: c.ps.Launcher, Cwd: p.cwd, StartedAt: time.Now().UTC(), EngineHistory: slices.Clone(c.legs), DispatchReadonly: c.prev.DispatchReadonly, BoundaryConstraints: proto.MergeBoundaryConstraints(n.sessionBoundaryConstraints(newID), c.prev.BoundaryConstraints)}
 		if newID == p.parked {
 			st.Cwd = p.parkedCwd
 		}
@@ -768,12 +763,8 @@ func (n *Node) engineSwitchedTo(ctx context.Context, c *engineCarry, newID strin
 			legID := agyAgent + "-" + c.agyConv
 			if _, exists := n.state.get(legID); !exists {
 				n.state.put(legID, sessionState{
-					Launcher:    p.own,
-					Cwd:         p.cwd,
-					Model:       c.prev.Model,
-					ModelEffort: c.prev.ModelEffort,
-					AppMode:     c.prev.AppMode,
-					StartedAt:   c.prev.StartedAt,
+					Launcher: p.own, Cwd: p.cwd, Model: c.prev.Model, ModelEffort: c.prev.ModelEffort,
+					AppMode: c.prev.AppMode, DispatchReadonly: c.prev.DispatchReadonly, BoundaryConstraints: c.prev.BoundaryConstraints.Clone(), StartedAt: c.prev.StartedAt,
 				})
 			}
 		}
@@ -900,7 +891,7 @@ const stretchGrace = 2 * time.Minute
 
 // --- modelswitch compatibility aliases ---
 // Compact compatibility aliases for the engine/launcher rule core sunk into
-// agentexec/modelswitch. The node root keeps the shell/process helpers and the
+// node/agentexec/modelswitch. The node root keeps the shell/process helpers and the
 // Node orchestration; these names preserve every existing call site and the
 // white-box test surface without copying the implementations back.
 var (

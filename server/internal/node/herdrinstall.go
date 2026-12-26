@@ -8,12 +8,12 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/termhost"
-	herdr "github.com/nwverse/persona/server/internal/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	herdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
 
 // The node installs a pinned herdr release into ~/.local/bin (no sudo) on request or at start when hub.json machines[].herdr_autoinstall is on (#2847).
-// Download/checksum/install mechanics are in agentexec/termhost; this file keeps release config, the single-flight Installer binding and start-after-install orchestration.
+// Download/checksum/install mechanics are in node/agentexec/termhost; this file keeps release config, the single-flight Installer binding and start-after-install orchestration.
 // A slow download runs in the background; Start waits herdrInstallWait then reports errHerdrInstalling while the install finishes and starts herdr itself.
 
 // herdrRelease is the pinned release: version, per-target binary URL and sha256 digests (from release assets); tests replace it.
@@ -35,10 +35,9 @@ var herdrRelease = struct {
 }
 
 // herdrInstallWait bounds how long Start waits for a background install; herdrInstallTimeout bounds one download (core uses the same 15-minute job bound).
-var (
-	herdrInstallWait    = 15 * time.Second
-	herdrInstallTimeout = 15 * time.Minute
-)
+var herdrInstallWait = 15 * time.Second
+
+const herdrInstallTimeout = 15 * time.Minute
 
 // herdrInstallDir is the install target; tests replace it.
 var herdrInstallDir = func() (string, error) {

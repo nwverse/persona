@@ -1,6 +1,8 @@
 package proto
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -56,6 +58,10 @@ const DismissedWithdrawn = "withdrawn"
 // (Resolution.Outcome). Only the manager sets it.
 const DismissedCleared = "cleared"
 
+// DismissedUnreadable is the Reason of a Dismiss for a terminal's card taken down because that terminal cannot be read:
+// nobody answered it, and it may still be asked there. Only the manager sets it.
+const DismissedUnreadable = "unreadable"
+
 // AskedWithoutWaiting: ix is the assistant's ask_user raised with wait false (#4928, docs/assistant/assistant.md
 // "Asking without holding the turn"): its turn ended when the card went up, so no turn is held behind it. It is the
 // one ask_user card that is Resumable (a waiting one lives in the manager's memory and is not).
@@ -75,13 +81,13 @@ func (ix Interaction) UnwaitedAcrossRestart() bool {
 
 // OneTapQuestion is the question ix asks when one tap may answer it without opening the app (a notification's
 // options, a to-do's row): a question card with exactly one question, options to choose from and no fields or context,
-// not raised in a Just me turn (whose push says nothing of what it asks), and whose asker did not say going ahead
-// cannot be undone (cannotUndo: an answer that cannot be taken back needs a look first). A space conversation's card
-// is never answered so either; only the hub and the manager can tell one (identity.InSpace on its cwd), and each
-// checks it beside this. False otherwise.
+// not raised in a Just me turn (whose push says nothing of what it asks) nor only to read (TerminalOnly), and whose
+// asker did not say going ahead cannot be undone (cannotUndo: an answer that cannot be taken back needs a look first).
+// A space conversation's card is never answered so either; only the hub and the manager can tell one (identity.InSpace
+// on its cwd), and each checks it beside this. False otherwise.
 func (ix Interaction) OneTapQuestion() (Question, bool) {
 	if ix.Kind != IxQuestion || ix.ToolName == "persona_session_review" || len(ix.Questions) != 1 || len(ix.Fields) > 0 || len(ix.Questions[0].Options) == 0 ||
-		len(ix.ContextView) > 0 || ix.HasQuestionBody() || ix.HasOptionPreview() || ix.HasVoiceLintHardBlocks() || ix.Private || ix.cannotUndo() {
+		ix.TerminalOnly || len(ix.ContextView) > 0 || ix.HasQuestionBody() || ix.HasOptionPreview() || ix.HasVoiceLintHardBlocks() || ix.Private || ix.cannotUndo() {
 		return Question{}, false
 	}
 	return ix.Questions[0], true
@@ -202,7 +208,8 @@ const (
 
 // ApprovalMessagePreview is the human-readable content of one outward message a permission card asks to send.
 // Every field is optional; a nil preview means the call could not be parsed unambiguously and the card keeps its
-// ordinary detail rendering. It never carries or changes a gate decision.
+// ordinary detail rendering. The node's gate decides nothing by it. The manager does: with the setting
+// assistant.outbound_user_confirm off, a send whose whole text is here may go out with no card.
 type ApprovalMessagePreview struct {
 	TargetName string                    `json:"target_name,omitempty"` // resolved chat/group/DM name when available
 	TargetID   ApprovalMessageTargetID   `json:"target_id,omitempty"`
@@ -223,10 +230,120 @@ type GatedCommandSummary struct {
 	LocalFiles   bool             `json:"local_files,omitempty"`
 }
 
+// CardTitles says whose the titles of an Interaction are. The zero CardTitles does not know, and a title nobody knows the source
+// of may be any to-do's.
+type CardTitles struct {
+	// Own: SessionTitle is the session's own, or names nothing.
+	Own bool `json:"own,omitempty"`
+	// SessionTodo is the to-do whose title SessionTitle is: a session without one is given its to-do's.
+	SessionTodo wireids.TodoID `json:"session_todo,omitempty"`
+	// TaskTodo is the to-do whose title TaskTitle is.
+	TaskTodo wireids.TodoID `json:"task_todo,omitempty"`
+}
+
+// WithOwnTitle is ix with title for its session's: the session's own, or one that names nothing.
+func (ix Interaction) WithOwnTitle(title string) Interaction {
+	ix.SessionTitle, ix.Titles.Own, ix.Titles.SessionTodo = title, true, ""
+	return ix
+}
+
+// Stored is ix as it is kept in storage to be asked again: without a title it was lent. Read back, that would pass for its
+// session's own, and it is lent the title of then.
+func (ix Interaction) Stored() Interaction {
+	if ix.Titles.SessionTodo != "" {
+		return ix.WithOwnTitle("")
+	}
+	return ix
+}
+
+// WithTodoTitle is ix with title for its session's, which is the title of to-do todo ("" one not known).
+func (ix Interaction) WithTodoTitle(title string, todo wireids.TodoID) Interaction {
+	ix.SessionTitle, ix.Titles.Own, ix.Titles.SessionTodo = title, false, cmp.Or(todo, "unknown")
+	return ix
+}
+
+// InputTodos are the to-dos the card's tool input names by id, in no order.
+func (ix Interaction) InputTodos() (ids []wireids.TodoID) {
+	ix.editInput(func(id string) string { ids = append(ids, wireids.TodoID(id)); return id })
+	return ids
+}
+
+// WithInputTodos is ix with an empty string in its tool input for each to-do named does not name, and whether something was left
+// out. The manager words what it asks about a to-do with the to-do's title: such a card then goes without its summary, and without
+// the title it may give the to-do. ix's own input is not changed.
+func (ix Interaction) WithInputTodos(named func(id wireids.TodoID) bool) (_ Interaction, changed bool) {
+	names := false
+	input := ix.editInput(func(id string) string {
+		if names = true; named(wireids.TodoID(id)) {
+			return id
+		}
+		changed = true
+		return ""
+	})
+	const watch = "park_watch" // to have a command watched for a to-do, which an older card does not name
+	about := ix.ToolName == watch || strings.HasPrefix(ix.ToolName, "todo_") || strings.HasPrefix(ix.ToolName, "task_")
+	changed = changed || ix.ToolName == watch && !names && ix.Summary != ""
+	if !changed {
+		return ix, false
+	}
+	if ix.ToolInput = input; about {
+		ix.Summary = ""
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(input, &fields) == nil && fields["title"] != nil {
+			fields["title"] = json.RawMessage(`""`)
+			ix.ToolInput, _ = json.Marshal(fields)
+		}
+	}
+	return ix, true
+}
+
+// editInput is the card's tool input with edit's answer in the place of each id of a to-do.
+func (ix Interaction) editInput(edit func(id string) string) json.RawMessage {
+	if !bytes.Contains(ix.ToolInput, []byte(`"todo_`)) { // how an id begins
+		return ix.ToolInput
+	}
+	var input any
+	d := json.NewDecoder(bytes.NewReader(ix.ToolInput))
+	d.UseNumber()
+	if d.Decode(&input) != nil {
+		return ix.ToolInput
+	}
+	edited, err := json.Marshal(editTodoIDs("", input, edit))
+	if err != nil {
+		return ix.ToolInput
+	}
+	return edited
+}
+
+// editTodoIDs is v, the value of field key, with each to-do's id in it edited: what todo_id, id, ids and todo_ids say when it reads
+// like one. Another system may have a todo_id of its own.
+func editTodoIDs(key string, v any, edit func(id string) string) any {
+	switch v := v.(type) {
+	case map[string]any:
+		for k := range v {
+			v[k] = editTodoIDs(k, v[k], edit)
+		}
+	case []any:
+		for i := range v {
+			v[i] = editTodoIDs(key, v[i], edit)
+		}
+	case string:
+		if strings.HasPrefix(v, "todo_") && slices.Contains([]string{"todo_id", "id", "ids", "todo_ids"}, key) {
+			return edit(v)
+		}
+	}
+	return v
+}
+
 type Interaction struct {
 	// CanAttachReceipt advertises a tool-result hook for this specific card.
-	CanAttachReceipt          bool            `json:"can_attach_receipt,omitempty"`
-	TerminalOnly              bool            `json:"terminal_only,omitempty"`
+	CanAttachReceipt bool `json:"can_attach_receipt,omitempty"`
+	// TerminalOnly marks a card to read: only the place that asked takes its answer. The apps lock it and the hub
+	// refuses an answer (terminal_only).
+	TerminalOnly bool `json:"terminal_only,omitempty"`
+	// AnswerIn names the app that takes the answer of a TerminalOnly card, for the line that says where to give it.
+	// Absent: the agent's own terminal or app.
+	AnswerIn                  AnswerApp       `json:"answer_in,omitempty"`
 	NodeQuestionID            CodexQuestionID `json:"node_question_id,omitempty"` // hub-assigned original id when two machines report the same native card
 	NativeQuestionIndices     []int           `json:"native_question_indices,omitempty"`
 	QuestionSourceUnavailable bool            `json:"question_source_unavailable,omitempty"`
@@ -254,6 +371,8 @@ type Interaction struct {
 	SessionID    string `json:"session_id"`
 	SessionTitle string `json:"session_title,omitempty"`
 	TaskTitle    string `json:"task_title,omitempty"` // the task its agent works for (docs/assistant/unified-entry.md), set when sent to clients
+	// Titles says whose the two titles are, for the manager; it goes to the hub beside the card and to no client.
+	Titles CardTitles `json:"-"`
 	// TodoID is the manager-owned binding of this interaction's creation to a todo. It never follows a later
 	// session reassignment; empty on legacy interactions, whose answers cannot be attributed to a todo.
 	TodoID    wireids.TodoID `json:"todo_id,omitempty"`
@@ -286,8 +405,8 @@ type Interaction struct {
 	// GatedCommand is set by the node gate from the submitted command. Runtime-supplied values are discarded.
 	GatedCommand *GatedCommandSummary `json:"gated_command,omitempty"`
 	// MessagePreview is the outgoing message of a single recognized send/reply call, set by the node gate so the
-	// card can show the target, mentions and full body up front. It is display-only and grants nothing; runtime-
-	// supplied values are discarded.
+	// card can show the target, mentions and full body up front. It decides nothing in the node's gate, but the manager
+	// may let the send go with no card because of it (see ApprovalMessagePreview). Runtime-supplied values are discarded.
 	MessagePreview *ApprovalMessagePreview `json:"message_preview,omitempty"`
 	// LoopPathsVerified confirms the executing node checked fixed loop operands.
 	LoopPathsVerified bool `json:"loop_paths_verified,omitempty"`
@@ -297,6 +416,10 @@ type Interaction struct {
 	// ReadPathsVerified is set only by the executing node when every path a Bash
 	// inspection names stays in its workspace once links resolve. Older nodes leave it false.
 	ReadPathsVerified bool `json:"read_paths_verified,omitempty"`
+	// ExternalReadVerified is the executing node's proof that a native read-only dispatch
+	// contains a configured external command and every segment is read-only on this exact input.
+	// Older nodes and untrusted runtime-originated cards leave it false.
+	ExternalReadVerified bool `json:"external_read_verified,omitempty"`
 	// ReadOnlyCommand is the manager's proof that the shell command a permission card asks to run only reads
 	// (shellread): clients title it as an inspection and allow it in one step. Only the manager sets it, on a node's
 	// or Codex's permission card; values from nodes, runtimes and extensions are discarded.
@@ -306,6 +429,9 @@ type Interaction struct {
 	ReadPathsUnconfirmed bool `json:"read_paths_unconfirmed,omitempty"`
 	// PlanThen is the permission mode recorded at a plan-mode start to use after approval; empty on legacy cards.
 	PlanThen string `json:"plan_then,omitempty"`
+	// PlanSelfEntered is set by the executing node when an ExitPlanMode card came from an agent-initiated
+	// EnterPlanMode transition rather than an owner or launch plan-mode selection.
+	PlanSelfEntered bool `json:"plan_self_entered,omitempty"`
 	// EditableText is the outgoing body text an eligible Lark send/reply approval card (Claude Code Bash PreToolUse,
 	// a local assistant_environment runtime command gate, or the node's MCP command-gate tool) may let the user edit
 	// before allowing. Only those command gates set it; untrusted runtimes and other cards cannot declare it.
@@ -617,4 +743,27 @@ type Resolution struct {
 	ApprovalID string `json:"approval_id,omitempty"`
 	// Values are the card's Fields as filled in on the phone, by key.
 	Values map[string]string `json:"values,omitempty"`
+}
+
+// ValidSupervisorPermissionDecision reports whether an attributed assistant
+// answer is a one-shot allow or a non-interrupting decline. In particular, a
+// cancel action is never a decline, and a decline is valid only when the
+// runtime explicitly offered that decision.
+func (r Resolution) ValidSupervisorPermissionDecision(declineSupported bool) bool {
+	if r.AnsweredBy != AnsweredByAssistant || r.Allow == nil || r.Always || r.AlwaysAllow != nil ||
+		r.Remembered || r.Cancel || r.Dismiss || r.Late || r.Feedback != "" || len(r.Values) != 0 ||
+		len(r.Answers) != 0 || len(r.Content) != 0 || len(r.Keys) != 0 || len(r.Options) != 0 ||
+		r.Option != "" || r.Text != "" || r.EditedText != "" || r.SelectedSender != "" || r.Approve != nil {
+		return false
+	}
+	switch r.Action {
+	case "":
+		return *r.Allow || declineSupported
+	case "accept":
+		return *r.Allow
+	case "decline":
+		return !*r.Allow && declineSupported
+	default:
+		return false
+	}
 }

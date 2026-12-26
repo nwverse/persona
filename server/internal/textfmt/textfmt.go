@@ -156,7 +156,7 @@ var StateNames = map[string]string{
 }
 
 // AgentLabel is how an agent's session is named: its title (its directory's name while it has none), under its
-// herdr space and slot.
+// herdr space and slot. One called as its space is (an Orca bot's own chat) is named once.
 func AgentLabel(s proto.Session) string {
 	title := s.Title
 	if title == "" || title == "Claude Code" {
@@ -165,9 +165,23 @@ func AgentLabel(s proto.Session) string {
 	if s.SpaceName != "" {
 		slot := s.SlotName
 		if slot == "" || slot == title {
+			if s.SpaceName == title {
+				return title
+			}
 			return s.SpaceName + " › " + title
 		}
 		return s.SpaceName + " › " + slot + "「" + title + "」"
 	}
 	return title
+}
+
+// AppendSection appends a nonempty context section, keeping one line boundary on each side.
+func AppendSection(snapshot, section string) string {
+	if section == "" {
+		return snapshot
+	}
+	if snapshot != "" && !strings.HasSuffix(snapshot, "\n") {
+		snapshot += "\n"
+	}
+	return snapshot + section + "\n"
 }

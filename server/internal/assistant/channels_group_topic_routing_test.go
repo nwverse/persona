@@ -6,12 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -23,126 +23,6 @@ func seedIntegrationsV2Preference(t *testing.T, s *Service, on bool) {
 		b := on
 		v.IntegrationsV2 = &b
 	})
-}
-
-func TestChannelThreadModeAndIdleHoursAPIRoundTripAndValidation(t *testing.T) {
-	st := &memStore{}
-	f := newFakeHub().withMachine()
-	f.settings = &Settings{MachineID: "server", Main: "m1"}
-	f.setSessions("server", proto.Session{SessionID: "m1", MachineID: "server", Assistant: true})
-	f.answerApp(AppChannels, ChannelsList, func(json.RawMessage) (any, error) {
-		return map[string]any{"channels": []channel.View{
-			{
-				ID: "examplechat", Name: "Example Chat", Kind: channel.KindIM, Source: channel.SourcePlugin,
-				Installed: true, Enabled: true, State: channel.StateConnected,
-				Capabilities: channel.Capabilities{MaxText: 4000, Threads: true, Push: true, Asks: channel.AsksText},
-			},
-			{
-				ID: channel.Feishu, Name: "Lark bot", Kind: channel.KindIM, Source: channel.SourceBuiltin,
-				Installed: true, Enabled: true, State: channel.StateConnected,
-				Capabilities: channel.Capabilities{Threads: true},
-			},
-		}}, nil
-	})
-	s := newServiceOn(t, f, st)
-
-	// Settings suggests per-topic routing for a thread-capable plugin with no saved choice.
-	rec := channelAPIRequest(t, s, http.MethodGet, "/api/v1/channels/examplechat", "full", "")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET detail: %d %s", rec.Code, rec.Body.String())
-	}
-	var detail channel.Detail
-	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
-		t.Fatal(err)
-	}
-	if detail.ThreadMode != channel.ThreadModePerTopic || detail.ThreadIdleHours != 0 {
-		t.Fatalf("default detail: thread_mode=%q thread_idle_hours=%d", detail.ThreadMode, detail.ThreadIdleHours)
-	}
-
-	// Read-only device cannot update channel settings.
-	rec = channelAPIRequest(t, s, http.MethodPut, "/api/v1/channels/examplechat", "read", `{"thread_mode":"per_topic"}`)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("read-only PUT: %d, want 403", rec.Code)
-	}
-
-	// Update thread_mode and thread_idle_hours.
-	rec = channelAPIRequest(t, s, http.MethodPut, "/api/v1/channels/examplechat", "full",
-		`{"thread_mode":"per_group_and_topic","thread_idle_hours":12}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("PUT valid: %d %s", rec.Code, rec.Body.String())
-	}
-	detail = channel.Detail{}
-	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
-		t.Fatal(err)
-	}
-	if detail.ThreadMode != channel.ThreadModePerGroupAndTopic || detail.ThreadIdleHours != 12 {
-		t.Fatalf("after PUT: thread_mode=%q thread_idle_hours=%d", detail.ThreadMode, detail.ThreadIdleHours)
-	}
-
-	// Legacy partial PUT (without thread_mode/thread_idle_hours) preserves saved values losslessly.
-	rec = channelAPIRequest(t, s, http.MethodPut, "/api/v1/channels/examplechat", "full", `{"features":{"sync":true}}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("legacy partial PUT: %d %s", rec.Code, rec.Body.String())
-	}
-	detail = channel.Detail{}
-	_ = json.Unmarshal(rec.Body.Bytes(), &detail)
-	if detail.ThreadMode != channel.ThreadModePerGroupAndTopic || detail.ThreadIdleHours != 12 {
-		t.Fatalf("legacy PUT clobbered thread config: thread_mode=%q thread_idle_hours=%d", detail.ThreadMode, detail.ThreadIdleHours)
-	}
-
-	// Invalid thread_mode and negative / overflow thread_idle_hours return 400 invalid without mutating saved state.
-	for _, badBody := range []string{
-		`{"thread_mode":""}`,
-		`{"thread_mode":"invalid_mode"}`,
-		`{"thread_idle_hours":-1}`,
-		`{"thread_idle_hours":99999999}`,
-	} {
-		rec = channelAPIRequest(t, s, http.MethodPut, "/api/v1/channels/examplechat", "full", badBody)
-		if rec.Code != http.StatusBadRequest {
-			t.Fatalf("PUT %s: got %d, want 400; body=%s", badBody, rec.Code, rec.Body.String())
-		}
-		var errResp struct {
-			Code  string `json:"code"`
-			Error string `json:"error"`
-		}
-		_ = json.Unmarshal(rec.Body.Bytes(), &errResp)
-		if errResp.Code != "invalid" || errResp.Error == "" {
-			t.Fatalf("PUT %s: unexpected error payload %s", badBody, rec.Body.String())
-		}
-	}
-
-	// Built-in Feishu rejects plugin thread_mode / thread_idle_hours.
-	rec = channelAPIRequest(t, s, http.MethodPut, "/api/v1/channels/feishu", "full", `{"thread_mode":"per_topic"}`)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("PUT feishu thread_mode: got %d, want 400", rec.Code)
-	}
-
-	// Reload from store preserves persisted values and GET /api/v1/channels lists them.
-	reloaded := newServiceOn(t, f, st)
-	rec = channelAPIRequest(t, reloaded, http.MethodGet, "/api/v1/channels", "full", "")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET list after reload: %d %s", rec.Code, rec.Body.String())
-	}
-	var listResp struct {
-		Channels []channel.View `json:"channels"`
-	}
-	_ = json.Unmarshal(rec.Body.Bytes(), &listResp)
-	index := slices.IndexFunc(listResp.Channels, func(view channel.View) bool { return view.ID == "examplechat" })
-	if index < 0 || listResp.Channels[index].ThreadMode != channel.ThreadModePerGroupAndTopic || listResp.Channels[index].ThreadIdleHours != 12 {
-		t.Fatalf("reloaded list views = %+v", listResp.Channels)
-	}
-
-	// Resetting thread_idle_hours back to 0 and thread_mode to per_topic works cleanly.
-	rec = channelAPIRequest(t, reloaded, http.MethodPut, "/api/v1/channels/examplechat", "full",
-		`{"thread_mode":"per_topic","thread_idle_hours":0}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("PUT reset: %d %s", rec.Code, rec.Body.String())
-	}
-	detail = channel.Detail{}
-	_ = json.Unmarshal(rec.Body.Bytes(), &detail)
-	if detail.ThreadMode != channel.ThreadModePerTopic || detail.ThreadIdleHours != 0 {
-		t.Fatalf("after reset: thread_mode=%q thread_idle_hours=%d", detail.ThreadMode, detail.ThreadIdleHours)
-	}
 }
 
 func TestChannelRoutingModes(t *testing.T) {
@@ -180,8 +60,8 @@ func TestChannelRoutingModes(t *testing.T) {
 			t.Fatalf("PUT per_group_and_topic: %d %s", rec.Code, rec.Body.String())
 		}
 
-		topicA, topicB := channelTopicRouteKey("oc_gA", "omt_1"), channelTopicRouteKey("oc_gB", "omt_1")
-		groupA, groupB := channelGroupRouteKey("oc_gA"), channelGroupRouteKey("oc_gB")
+		topicA, topicB := channelroute.TopicKey("oc_gA", "omt_1"), channelroute.TopicKey("oc_gB", "omt_1")
+		groupA, groupB := channelroute.GroupKey("oc_gA"), channelroute.GroupKey("oc_gB")
 		legacy := "legacy_chat:root_1"
 		sessions := map[string]string{"": "m1"}
 		used := map[string]bool{"m1": true}
@@ -222,7 +102,7 @@ func TestChannelRoutingModes(t *testing.T) {
 		s.channelReceive("examplechat", channel.Message{
 			ID: "m_gA_new", Text: "/new", ChatID: "oc_gA", ChatKind: channel.ChatKindGroup,
 		}, "")
-		if boundThread(s, channelGroupRouteKey("oc_gA")) != "" {
+		if boundThread(s, channelroute.GroupKey("oc_gA")) != "" {
 			t.Fatal("/new in group did not unbind group conversation")
 		}
 		if rt, err := s.channelTarget(ctx, "examplechat"); err != nil || !rt.main {
@@ -270,7 +150,7 @@ func TestChannelRoutingModes(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		topicSess := boundThread(s, channelTopicRouteKey("oc_g1", "omt_1"))
+		topicSess := boundThread(s, channelroute.TopicKey("oc_g1", "omt_1"))
 		if f.sent() != 1 || topicSess == "" {
 			t.Fatalf("per_topic topic: starts=%d sess=%q", f.sent(), topicSess)
 		}
@@ -304,7 +184,7 @@ func TestChannelThreadIdleHoursRotationAndPruning(t *testing.T) {
 	groupMsg := func(id string) channel.Message {
 		return channel.Message{ID: id, Text: id, ChatID: "oc_g1", ChatKind: channel.ChatKindGroup}
 	}
-	groupKey := channelGroupRouteKey("oc_g1")
+	groupKey := channelroute.GroupKey("oc_g1")
 
 	// t=0: starts s1.
 	if err := s.channelForward(ctx, "examplechat", groupMsg("m1")); err != nil {
@@ -379,7 +259,7 @@ func TestChannelThreadIdleHoursRotationAndPruning(t *testing.T) {
 		t.Fatalf("PUT 1000: %d %s", rec.Code, rec.Body.String())
 	}
 	clock.advance(35 * 24 * time.Hour) // 840h: > 30d (720h), < 1000h
-	s.seedThreadBinding("examplechat", channelGroupRouteKey("oc_other"), "server", "s_other")
+	s.seedThreadBinding("examplechat", channelroute.GroupKey("oc_other"), "server", "s_other")
 	if got := boundThread(s, groupKey); got != s3 {
 		t.Fatalf("binding with 1000h timeout was pruned at 35d: got %q want %q", got, s3)
 	}

@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/relayfold"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -285,6 +287,9 @@ func (s *Service) tryDirectRelayWithHold(ctx context.Context, machine, to string
 	if held, err := s.holdMainBackground(ctx, to, *msg); held {
 		return err == nil, err
 	}
+	if !msg.fromPerson() && s.refusalStops(ctx, machine, to) {
+		return false, safetyrefusal.ErrWaits
+	}
 	if _, hold, _ := s.maybeCompactMainBeforeRelay(ctx, machine, to, *msg, false); hold {
 		return false, &rpc.Error{Code: assistantwire.CodeConversationCompacting, Message: i18n.T(s.lang(ctx), "assistant-start.compacting")}
 	}
@@ -293,6 +298,10 @@ func (s *Service) tryDirectRelayWithHold(ctx context.Context, machine, to string
 		msg.OnceID = relayMsgID(to, *msg)
 	}
 	res, round, err := s.sendRelay(ctx, machine, to, *msg)
+	if until := models.RelayWaitUntil(err); !until.IsZero() {
+		msg.LookAfter = until
+		return false, err
+	}
 	if msg.Tool != superviseTool {
 		switch {
 		case err == nil && !res.Queued:
@@ -349,7 +358,7 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 	}
 	previous := msg
 	if supervisequeue.PrepareRetryAttempt(&msg.TriedAt, &msg.DoubtedAt, s.relays.clock().UTC()) {
-		s.handoverRetried(msg.Handover)
+		s.handovers.Retried(msg.Handover)
 	}
 	msg.Looks, msg.LookAfter, msg.DeliveryQueued = 0, time.Time{}, false
 
@@ -381,6 +390,10 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 		return msg, 0, nil
 	}
 	res, round, err := s.sendRelay(ctx, machine, to, msg)
+	if until := models.RelayWaitUntil(err); !until.IsZero() {
+		previous.LookAfter = until
+		return previous, max(time.Until(until), time.Millisecond), nil
+	}
 	if !previous.TriedAt.IsZero() && !supervisequeue.OriginUnavailable(err) {
 		s.logf("relay to %s: no match after %d transcript checks; retried", short(to), relayLookLimit)
 	}

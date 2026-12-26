@@ -14,13 +14,14 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/builtin"
-	"github.com/nwverse/persona/server/internal/agentexec/terminaldetectors"
 	"github.com/nwverse/persona/server/internal/clitext"
 	"github.com/nwverse/persona/server/internal/errreport/nodeerrors"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/terminaldetectors"
+	machinelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 	"github.com/nwverse/persona/server/internal/node/modelrunreg"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/nodeupdate"
@@ -282,7 +283,7 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 	// The four built-in driver descriptors own their canonical keys as
 	// built-in slots, so a relay runtime claiming the same family is arbitrated
 	// to the built-in instead of overwriting it (W7-2c).
-	if err := builtin.Register(driverRegistry); err != nil {
+	if err := agentexec.RegisterBuiltins(driverRegistry); err != nil {
 		return fmt.Errorf("register builtin driver descriptors: %w", err)
 	}
 	runtimeHost := node.NewRuntimeHost(b.Version, dataDir, local.RuntimePath)
@@ -665,7 +666,7 @@ func resetMachineUID() error {
 	if err != nil {
 		return err
 	}
-	uid, err := node.ResetMachineUID(identity.DataDir(home))
+	uid, err := machinelocal.ResetMachineUID(identity.DataDir(home))
 	if err != nil {
 		return err
 	}

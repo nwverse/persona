@@ -159,6 +159,18 @@ func TestStampDenyResolution(t *testing.T) {
 	}
 }
 
+func TestPolicyDenyResolutionCarriesReason(t *testing.T) {
+	for _, tc := range []struct{ kind, reason string }{
+		{KindPlan, "readonly_plan_exit"},
+		{KindPermission, "readonly_write"},
+	} {
+		got := PolicyDenyResolution(i18n.En, tc.kind, tc.reason)
+		if got.Reason != tc.reason || got.ReceiptMessage == "" || got.Feedback == "" && got.Message == "" {
+			t.Errorf("%s policy denial = %+v", tc.kind, got)
+		}
+	}
+}
+
 func TestAttributionCoversEveryDecisionAndLocale(t *testing.T) {
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		for _, kind := range []string{KindPlan, KindPermission, KindQuestion} {
@@ -228,6 +240,25 @@ func TestLegacyPlanReceiptExactMatch(t *testing.T) {
 		if IsAttribution(it) {
 			t.Fatal("accepted a prefix instead of a complete receipt")
 		}
+	}
+}
+
+func TestPermissionAttributionStaysOnResolution(t *testing.T) {
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		for _, actor := range []string{ActorDispatcher, ActorChain, ActorAssistant} {
+			r := Approval(lang, false, actor, true, "in scope", "in scope")
+			if r.UserAllowed() || r.AnsweredBy != proto.AnsweredByAssistant || r.ReceiptMessage == "" || r.ReceiptMessage != Attribution(lang, KindPermission, actor) {
+				t.Fatalf("%s/%s: missing supervisor attribution: %+v", lang, actor, r)
+			}
+			denied := Approval(lang, false, actor, false, "use a narrower command", "reviewed")
+			if denied.UserDenied() || denied.Message != "use a narrower command" || denied.ReceiptMessage != Deny(lang, KindPermission, actor, denied.Message) {
+				t.Fatalf("%s/%s: missing denial feedback: %+v", lang, actor, denied)
+			}
+		}
+	}
+	result := ApprovalResult(false, true, false, "task")
+	if !strings.Contains(result, "permission resolution only") || !strings.Contains(result, "not the user's own") || strings.Contains(result, "sent to the Agent") {
+		t.Fatal(result)
 	}
 }
 

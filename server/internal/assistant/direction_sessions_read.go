@@ -11,7 +11,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistant/sidebar"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -64,7 +66,7 @@ func (s *Service) serveDirectionRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ext := r.Header.Get(RoleHeader) == roleExtension
-	if !current && !known || ext && s.directionHiddenFromExtension(ctx, id, record, known) {
+	if !convpins.CanReadDirection(ext, current, known, record.ConversationOnly, ext && s.directionHiddenFromExtension(ctx, id, record, known), !ext && !current && !known && (s.supervisionRoleOf(ctx, id).IsLeader() || s.ordinarySideEligible(ctx, id))) {
 		directionFilingRefusal(w, r, http.StatusNotFound, "direction_not_found", errDirectionNotFound)
 		return
 	}
@@ -73,8 +75,8 @@ func (s *Service) serveDirectionRead(w http.ResponseWriter, r *http.Request) {
 		directionFilingRefusal(w, r, http.StatusServiceUnavailable, "direction_unavailable", errDirectionUnavailable)
 		return
 	}
+	record.Project = cmp.Or(record.Project, s.archived.projects.Project(ctx, s.store(), id))
 	projects, projectsOK := s.projectNames(ctx, record.Project)
-	name := nameOf(&record, titles[id].title, projects, projectsOK)
 	all := s.treeTodos()
 	if ext && len(all) > 0 {
 		ids := make([]string, len(all))
@@ -86,7 +88,7 @@ func (s *Service) serveDirectionRead(w http.ResponseWriter, r *http.Request) {
 	}
 	tb := s.directionOwners(all)
 	dirs := tb.resolveEffectiveDirections(all, s.directionNames(ctx, cfg, titles, true))
-	out := convpins.NewDirectionRead(id, name, record.EndedAt, record.Notes, record.NotesAt, record.Progress, []directionSession{})
+	out := convpins.NewDirectionRead(id, nameOf(&record, titles[id].title, projects, projectsOK), record.Project, record.EndedAt, record.Notes, record.NotesAt, record.AutoReviewPolicy, record.Progress, []directionSession{})
 	for _, row := range tb.todos {
 		if dirs[row.ID] == id && (row.CancelledAt != nil || row.DoneAt != nil && row.closedForGood()) {
 			out.AddEnded(row.ID, row.Title, row.DoneAt, row.CancelledAt, row.Cancelled())
@@ -128,7 +130,7 @@ func (s *Service) directionReadSessions(ctx context.Context, cfg Settings, id st
 		return rows, nil
 	}
 	if ext {
-		private = func(sp string) bool { return s.trackPolicy(ctx, sp).HideFromExtensions }
+		private = func(sp string) bool { return s.trackPolicy(ctx, sp).HidesFromExtensions() }
 	}
 	visible := rows[:0]
 	for _, row := range rows {
@@ -424,7 +426,7 @@ func (l *directionLook) sessionRows(ctx context.Context, placed []directionCandi
 			continue
 		}
 		if state == "" {
-			state = triageStateOf(live)
+			state = todoruntime.ShownState(live)
 		}
 		at := c.at.UTC()
 		row := directionSession{MachineID: c.machine, SessionID: c.session, Title: c.title, Source: c.source, At: &at, State: state}
@@ -475,7 +477,7 @@ func (s *Service) toolDirectionGet(ctx context.Context, self string, args json.R
 		return "", errDirectionUnavailable
 	}
 	private := func(space string) bool {
-		return s.privateSupervisor(ctx, space) || s.trackPolicy(ctx, space).DenyMainRead
+		return s.privateSupervisor(ctx, space) || s.trackPolicy(ctx, space).DeniesMainRead()
 	}
 	seat, _ := s.activeSupervisor(ctx, id)
 	if (!known && !s.isLeader(ctx, id)) || s.directionHidden(ctx, id, d, known, private) ||
@@ -494,7 +496,10 @@ func (s *Service) toolDirectionGet(ctx context.Context, self string, args json.R
 		}
 	}
 	names := s.todoDirectionLabels(ctx, cfg)
-	out := convpins.NewDirectionOverview(id, names[id], d.Project, d.Notes, d.AutoReviewPolicy, d.EndedAt)
+	project := cmp.Or(d.Project, s.archived.projects.Project(ctx, s.store(), id))
+	name := cmp.Or(names[id], s.leaderNames(ctx, []string{id})[id])
+	out := convpins.NewDirectionOverview(id, name, project, d.Notes, d.AutoReviewPolicy, d.EndedAt)
+	out.SetProgress(d.Progress)
 	out.ProjectDirs(workspaces, private)
 	sessions, err := s.directionReadSessions(ctx, cfg, id, false, private)
 	if err != nil {
@@ -512,7 +517,7 @@ func (s *Service) toolDirectionGet(ctx context.Context, self string, args json.R
 			ids = append(ids, t.ID)
 		}
 	}
-	verdicts := s.todoVerdictsFor(ctx, ids, nil, nil, func(p TrackPolicy) bool { return p.DenyMainRead || p.HideFromExtensions })
+	verdicts := s.todoVerdictsFor(ctx, ids, nil, nil, func(p sceneuse.TrackPolicy) bool { return p.DeniesMainRead() || p.HidesFromExtensions() })
 	for _, key := range ids {
 		t := tb.todos[key]
 		if v, ok := verdicts[key]; !ok || v != todoShown {

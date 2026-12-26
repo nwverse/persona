@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, enc, errorText, isAbort } from "../../lib/api";
+import { api, ApiError, enc, errorText, isAbort } from "../../lib/api";
 import { fileOpenRoutePath, onDownloadLinkClick } from "../../lib/url-sign";
-import { bytes, clock, safeWebURL, tightCJK } from "../../lib/format";
+import { bytes, clock, safeWebURL } from "../../lib/format";
+import { tightCJK } from "../../lib/format-duration";
 import { itemKey, withToken, type InboxItem } from "../../lib/inbox";
 import { defaultManager, itemHeaders, useItemManager, withManager } from "../../lib/manager-choice";
 import { openLink } from "../../lib/links";
@@ -9,8 +10,9 @@ import { useMailAccounts } from "../../lib/mail";
 import { addressText } from "../../lib/mail-stored";
 import { isExactMailDeepLink, mailOpenURL, mailProviderName, replyAllDraft, replyDraft, setMailSeen, type ComposeDraft, type MailMessage } from "./mail";
 import { hubTranslation, isForeignCached, languageName, strippedHTML, translateMail, translatesMail, useTranslatePrefs, type MailTranslation } from "../../lib/translate";
+import { TRANSLATION_OFF } from "../../lib/translation-switch";
 import { t } from "../../i18n";
-import { Button, cx, Loading, Spinner, toast } from "../../ui/atoms";
+import { Button, copyText, cx, Loading, Spinner, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { ComposeDialog } from "./ComposeDialog";
 import { Glyph } from "../../views/inbox/InboxParts";
@@ -90,7 +92,8 @@ export function FullMailBody({ item, onLatest }: { item: InboxItem; onLatest?: (
     setTranslateError((prev) => (prev?.key === requestKey ? null : prev));
     translateMail(m.account_id, uid, mailbox, prefs.target, manager)
       .then((tr) => { if (live) setTranslation({ key: requestKey, value: tr }); })
-      .catch((e) => { if (live) setTranslateError({ key: requestKey, text: errorText(e) }); })
+      // Translation switched off for this assistant: the original, as with Auto-translate off here.
+      .catch((e) => { if (live && !(e instanceof ApiError && e.code === TRANSLATION_OFF)) setTranslateError({ key: requestKey, text: errorText(e) }); })
       .finally(() => { if (live) setTranslatingKey((cur) => (cur === requestKey ? null : cur)); });
     return () => {
       live = false;
@@ -213,12 +216,7 @@ export function FullMailBody({ item, onLatest }: { item: InboxItem; onLatest?: (
   const copySubject = async () => {
     const subject = msg.subject?.trim();
     if (!subject) return;
-    try {
-      await navigator.clipboard.writeText(subject);
-      toast(t("inbox-inboxbodies.subject_copied"), "ok");
-    } catch {
-      toast(t("inbox-inboxbodies.subject_copy_failed"), "error");
-    }
+    await copyText(subject, { done: t("inbox-inboxbodies.subject_copied"), failed: t("inbox-inboxbodies.subject_copy_failed") });
   };
 
   return (

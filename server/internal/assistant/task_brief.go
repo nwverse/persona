@@ -13,9 +13,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/db/todohistory"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -223,20 +224,21 @@ type briefRecord struct {
 	// Request: the owner's message, nil when the work was not started on one (StartedBy says by whom) or it could not
 	// be read. Trigger is what the turn that handed the work out followed instead (supervision, followup, routine,
 	// conversation, notice, meeting, wake), TriggerTitle its one line; Reason is why, as whoever started it said.
-	Request                     *BriefRequest         `json:"request,omitempty"`
-	StartedBy                   string                `json:"started_by"`
-	Trigger                     string                `json:"trigger,omitempty"`
-	TriggerTitle                string                `json:"trigger_title,omitempty"`
-	Reason                      string                `json:"reason,omitempty"`
-	Conversation                string                `json:"conversation,omitempty"` // where it was handed out
-	Goal                        string                `json:"goal"`
-	DoneWhen                    []string              `json:"done_when"`
-	ExpectMinutes               int                   `json:"expect_minutes,omitempty"`
-	EstimateSource              string                `json:"estimate_source,omitempty"`
-	EstimateEvidence            *TaskEstimateEvidence `json:"estimate_evidence,omitempty"`
-	OutOfBounds                 []string              `json:"out_of_bounds,omitempty"`
-	DistinctFrom                []TaskDistinctFrom    `json:"distinct_from,omitempty"`
-	RepositoryDuplicateWarnings []string              `json:"repository_duplicate_warnings,omitempty"`
+	Request                     *BriefRequest              `json:"request,omitempty"`
+	StartedBy                   string                     `json:"started_by"`
+	Trigger                     string                     `json:"trigger,omitempty"`
+	TriggerTitle                string                     `json:"trigger_title,omitempty"`
+	Reason                      string                     `json:"reason,omitempty"`
+	Conversation                string                     `json:"conversation,omitempty"` // where it was handed out
+	Goal                        string                     `json:"goal"`
+	DoneWhen                    []string                   `json:"done_when"`
+	ExpectMinutes               int                        `json:"expect_minutes,omitempty"`
+	EstimateSource              string                     `json:"estimate_source,omitempty"`
+	EstimateEvidence            *TaskEstimateEvidence      `json:"estimate_evidence,omitempty"`
+	OutOfBounds                 []string                   `json:"out_of_bounds,omitempty"`
+	BoundaryConstraints         *proto.BoundaryConstraints `json:"boundary_constraints,omitempty"`
+	DistinctFrom                []TaskDistinctFrom         `json:"distinct_from,omitempty"`
+	RepositoryDuplicateWarnings []string                   `json:"repository_duplicate_warnings,omitempty"`
 	// Reconstructed: made later from what the to-do still had (a task from before briefs): Handover is the prompt its
 	// agent was handed, which is not the owner's words, and nothing else was invented.
 	Reconstructed bool   `json:"reconstructed,omitempty"`
@@ -252,6 +254,7 @@ type briefState struct {
 // TaskBrief is a brief as the apps get it on a to-do (brief) and on a plan's task before it starts: the record, its
 // log, and what is in effect now.
 type TaskBrief struct {
+	history todohistory.Summary
 	briefRecord
 	Log    []BriefEvent `json:"log"`
 	Result *BriefResult `json:"result,omitempty"`
@@ -304,6 +307,7 @@ type LineageStep struct {
 }
 
 type taskBrief struct {
+	history  todohistory.Summary
 	rec      briefRecord
 	st       briefState
 	revision uint64 // process-local optimistic-concurrency revision for continuation rollback
@@ -345,7 +349,7 @@ func (s *Service) loadTaskBriefs(ctx context.Context) error {
 		return nil
 	}
 	hot, history, links, err := records.LoadBriefs(ctx, st, func(r db.TaskBriefRow) *taskBrief {
-		tb := &taskBrief{}
+		tb := &taskBrief{history: r.History}
 		if json.Unmarshal(r.Brief, &tb.rec) != nil {
 			return nil
 		}
@@ -571,7 +575,7 @@ func (tb *taskBrief) dropped() []BriefCriterion {
 func (tb *taskBrief) view() TaskBrief {
 	_, source, clock := tb.estimateState()
 	contract := tb.contract()
-	v := TaskBrief{briefRecord: tb.rec, Log: slices.Clone(tb.st.Log), Criteria: tb.criteria(), ExpectNow: tb.expect(),
+	v := TaskBrief{history: tb.history, briefRecord: tb.rec, Log: slices.Clone(tb.st.Log), Criteria: tb.criteria(), ExpectNow: tb.expect(),
 		WorkModeNow: contract.WorkMode, CompletionModeNow: contract.CompletionMode,
 		EstimateSourceNow: source, EstimateEvidenceNow: tb.estimateEvidence(), ClockAt: tb.clockAt(), DueAt: tb.dueAt(), Overdue: tb.overdueAt()}
 	if source != "" && v.ExpectNow > 0 {
@@ -783,7 +787,7 @@ func (s *Service) briefLinksNow() briefLinks {
 			head, _ := b.history.Header(l.Brief)
 			cs := head.Conversations
 			if tb := b.briefs[l.Brief]; tb != nil {
-				cs = briefConversationsOf(tb.rec, tb.st.Log)
+				cs = append(briefConversationsOf(tb.rec, tb.st.Log), tb.history.Conversations...)
 			}
 			if len(cs) > 0 {
 				out.Convs[l.Brief] = cs
@@ -890,6 +894,9 @@ func (s *Service) putTaskBrief(ctx context.Context, rec briefRecord, todoID stri
 	rec.OutOfBounds = cleanDoneWhen(rec.OutOfBounds)
 	if len(rec.OutOfBounds) == 0 {
 		rec.OutOfBounds = nil
+	}
+	if norm, err := rec.BoundaryConstraints.Normalize(); err == nil {
+		rec.BoundaryConstraints = norm
 	}
 	if rec.StartedBy == "" {
 		rec.StartedBy = briefByUnknown
@@ -1133,12 +1140,13 @@ func (s *Service) changeBriefLocked(ctx context.Context, id string, change func(
 	v := tb.view()
 	b.mu.Unlock()
 	if err == nil {
-		if st := s.taskBriefDB(); st != nil {
-			_, err = st.PutTaskBriefState(ctx, id, raw, time.Now().UTC())
-		}
+		v.Log, err = records.SaveBrief(ctx, s.taskBriefDB(), id, raw, v.Log, &v.history)
 	}
 	b.mu.Lock()
 	tb.pending--
+	if err == nil {
+		tb.st.Log, tb.history = slices.Clone(v.Log), v.history
+	}
 	if err != nil {
 		tb.st = before
 		tb.revision++
@@ -1148,6 +1156,9 @@ func (s *Service) changeBriefLocked(ctx context.Context, id string, change func(
 		b.cond.Broadcast()
 	}
 	b.mu.Unlock()
+	if records.RoundRecorded(err) {
+		return TaskBrief{}, false, nil
+	}
 	if err != nil {
 		return TaskBrief{}, false, err
 	}
@@ -1226,11 +1237,12 @@ func ownerAsked(b TaskBrief) bool {
 
 // ---- who asked ----
 
-// briefOrigin is who started the work conversation is handing out now, read off that conversation on machine: the
-// latest message in it decides. One the owner wrote is the request, verbatim. One Persona or another conversation put
-// there (a supervision message, a notice, a follow-up, a routine's run, a relayed message) means the owner did not
-// ask for this just now: the work is marked as started by the assistant, a leader or a routine, with what it followed,
-// and no older message of the owner's is attributed. A conversation that cannot be read says unknown.
+// briefOrigin is who started the work conversation is handing out now, read off that conversation on machine.
+// A tagged automatic continuation follows the input that originally started the work, which can be a wake.
+// One the owner wrote is the request, verbatim. One Persona or another conversation put there (a supervision message,
+// a notice, a follow-up, a routine's run, a relayed message) means the owner did not ask for this just now: the work is
+// marked as started by the assistant, a leader or a routine, with what it followed, and no older message of the
+// owner's is attributed. A conversation that cannot be read says unknown.
 func (s *Service) briefOrigin(ctx context.Context, machine, conversation string) briefRecord {
 	rec := briefRecord{StartedBy: briefByUnknown, Conversation: conversation}
 	if machine == "" || conversation == "" {
@@ -1245,52 +1257,45 @@ func (s *Service) briefOrigin(ctx context.Context, machine, conversation string)
 		s.logf("brief: read %s on %s: %v", short(conversation), machine, err)
 		return rec
 	}
-	for i := len(res.Items) - 1; i >= 0; i-- {
-		it := res.Items[i]
-		if it.Role != "user" || it.Kind != proto.KindText || it.Task != nil && !it.Wake {
-			continue // a tool result, a picture, a background task's notice inside the turn
-		}
-		src := prompts.ItemSource(it)
-		if src == nil && it.From == "" && !it.Wake {
-			text := stripContext(it.Text)
-			if text == "" {
-				continue // only context: not what led to anything
-			}
-			rec.Request, rec.StartedBy = ownerRequest(text, it.TS, conversation, it.ID), briefByOwner
-			return rec
-		}
-		rec.StartedBy = briefByAssistant
-		if s.supervisionRoleOf(ctx, conversation).IsLeader() {
-			rec.StartedBy = briefByLeader
-		}
-		switch {
-		case it.Wake:
-			rec.Trigger = "wake"
-		case src == nil:
-			rec.Trigger, rec.TriggerTitle = "conversation", it.From
-		case src.Kind == proto.SourcePatrol:
-			rec.StartedBy, rec.Trigger, rec.TriggerTitle = briefByRoutine, "routine", src.Title
-		case src.Kind == proto.SourceFollowup:
-			rec.Trigger, rec.TriggerTitle = "followup", src.Title
-		case src.Kind == proto.SourceSupervision:
-			rec.Trigger = "supervision"
-		case src.Kind == proto.SourceConversation:
-			rec.Trigger, rec.TriggerTitle = "conversation", src.Title
-			// The owner's words it carried, as the hub verified them when it was sent (relay_quote.go).
-			if q := s.receivedQuote(ctx, it, src); q != nil {
-				rec.Request = &q.BriefRequest
-			}
-		case src.Kind == proto.SourceMeeting:
-			rec.Trigger, rec.TriggerTitle = "meeting", src.Title
-		default:
-			rec.Trigger, rec.TriggerTitle = "notice", src.Title
-		}
-		if it.Injected != nil && rec.TriggerTitle == "" {
-			rec.TriggerTitle = it.Injected.Line
-		}
-		rec.TriggerTitle = clip(oneLine(rec.TriggerTitle), 120)
+	i, source, words := turnread.SelectBriefInput(res.Items, stripContext)
+	if i < 0 {
 		return rec
 	}
+	it := res.Items[i]
+	if words != "" {
+		rec.Request, rec.StartedBy = ownerRequest(words, it.TS, conversation, it.ID), briefByOwner
+		return rec
+	}
+	rec.StartedBy = briefByAssistant
+	if s.supervisionRoleOf(ctx, conversation).IsLeader() {
+		rec.StartedBy = briefByLeader
+	}
+	switch {
+	case it.Wake:
+		rec.Trigger = "wake"
+	case source == nil:
+		rec.Trigger, rec.TriggerTitle = "conversation", it.From
+	case source.Kind == proto.SourcePatrol:
+		rec.StartedBy, rec.Trigger, rec.TriggerTitle = briefByRoutine, "routine", source.Title
+	case source.Kind == proto.SourceFollowup:
+		rec.Trigger, rec.TriggerTitle = "followup", source.Title
+	case source.Kind == proto.SourceSupervision:
+		rec.Trigger = "supervision"
+	case source.Kind == proto.SourceConversation:
+		rec.Trigger, rec.TriggerTitle = "conversation", source.Title
+		// The owner's words it carried, as the hub verified them when it was sent (relay_quote.go).
+		if q := s.receivedQuote(ctx, it, source); q != nil {
+			rec.Request = &q.BriefRequest
+		}
+	case source.Kind == proto.SourceMeeting:
+		rec.Trigger, rec.TriggerTitle = "meeting", source.Title
+	default:
+		rec.Trigger, rec.TriggerTitle = "notice", source.Title
+	}
+	if it.Injected != nil && rec.TriggerTitle == "" {
+		rec.TriggerTitle = it.Injected.Line
+	}
+	rec.TriggerTitle = clip(oneLine(rec.TriggerTitle), 120)
 	return rec
 }
 

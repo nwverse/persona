@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/hubapi"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/pressure"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/prompts"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/relay"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
@@ -143,6 +144,9 @@ func dig(ctx context.Context, o *Options, st *store.State, g *gathered, hits []h
 	// The stretches read and asked about (concurrently), then kept in order (Observe is single-threaded).
 	o.unlocked(func() {
 		parallel(ctx, o.Workers, len(jobs), func(i int) {
+			if pressure.Step(ctx) != nil {
+				return // canceled: the pass returns below
+			}
 			jobs[i].got = ask(ctx, o, jobs[i].h.sess, jobs[i].h, jobs[i].rec, len(jobs) >= 2)
 		})
 	})
@@ -616,12 +620,12 @@ func toEntryWithDemote(o *Options, st *store.State, s *session, rec *entry.Dig, 
 	if f == entry.Tools && m.Pitfall == "" && m.Fix == "" && m.Choice == "" && !slices.Contains([]string{"approach", "boundary", "ask"}, m.Kind) {
 		return nil, "a fact, not a way of working", ""
 	}
-	src, role, who := entry.SrcTools, "tool", ""
+	src, role, who, speaker := entry.SrcTools, "tool", "", "tool"
 	switch it.Kind {
 	case kUser:
-		src, role, who = s.Source, "user", entry.WhoSelf
+		src, role, who, speaker = s.Source, "user", entry.WhoSelf, norm.Me
 	case kAgent:
-		role = "agent"
+		role, speaker = "agent", "Agent"
 		if it.Seq < rec.FromSeq || it.Seq > rec.ThruSeq {
 			src = s.Source
 		}
@@ -650,6 +654,7 @@ func toEntryWithDemote(o *Options, st *store.State, s *session, rec *entry.Dig, 
 		Ref:          s.Ref,
 		Day:          day,
 		Seq:          it.Seq,
+		Speaker:      speaker,
 		Who:          who,
 		Role:         role,
 		Quote:        cut(verify.Redact(m.Quote), 200),

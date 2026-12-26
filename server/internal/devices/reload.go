@@ -53,11 +53,13 @@ func (m *Machine) residentRestartBarrier(ctx context.Context, peer *rpc.Peer, pr
 		peer.ResumeCalls()
 		m.reloadUntil = time.Time{}
 		m.mu.Unlock()
+		m.d.bumpSessionsSeq()
 		return map[string]bool{"restart_ready": false}, nil
 	}
 	m.reloadUntil = time.Now().Add(m.reconnectGrace)
 	peer.SuspendCalls()
 	m.mu.Unlock()
+	m.d.bumpSessionsSeq()
 	if err := peer.WaitPending(ctx); err != nil {
 		m.mu.Lock()
 		if m.peer == peer {
@@ -65,6 +67,7 @@ func (m *Machine) residentRestartBarrier(ctx context.Context, peer *rpc.Peer, pr
 			peer.ResumeCalls()
 		}
 		m.mu.Unlock()
+		m.d.bumpSessionsSeq()
 		// Name what kept the barrier from draining: the calls whose replies never arrived before
 		// the announcement gave up and closed the connection.
 		if m.d != nil && m.d.logf != nil {
@@ -126,8 +129,13 @@ func taskExecutionCall(method string, params any) bool {
 
 // callWithSnapshot leaves a successful call's actual RPC attempt in snapshot, including after a wait or retry.
 func (m *Machine) callWithSnapshot(ctx context.Context, method string, params any, out any, snapshot *sessionSnapshot) (err error) {
+	if putsAgentUp(method) {
+		m.startsOut.Add(1) // before startsBegun: a look between the two counts the call twice, never not at all
+		m.startsBegun.Add(1)
+		defer m.startsOut.Add(-1)
+	}
 	start, tries := time.Now(), 0
-	defer func() { m.logCall(method, err, time.Since(start), tries) }()
+	defer func() { m.logCallWithPayload(method, params, out, err, time.Since(start), tries) }()
 	var deadline time.Time
 	var switchingDeadline time.Time
 	wait := reloadRetryEvery

@@ -258,17 +258,7 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
                     .animation(Theme.Motion.state, value: offersEnlarge)
                     #endif
             }
-            HStack(spacing: Theme.Space.xs) {
-                plus
-                #if os(iOS)
-                if expanded, focused.wrappedValue {
-                    dismissKeyboardButton
-                }
-                #endif
-            }
-            #if os(iOS)
-            .animation(reduceMotion ? nil : Theme.Motion.state, value: focused.wrappedValue)
-            #endif
+            plus
             HStack(spacing: Theme.Space.xs) {
                 if expanded, showsModel, let modesTitle {
                     #if os(iOS)
@@ -393,6 +383,7 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
             ComposerPageEditor(placeholder: placeholder, text: $text, selection: $selection, focusRequest: pageFocusRequest,
                                canSend: canSend, stop: stop.map { stop in { endDictation(then: stop) } }, quotes: quotes,
                                collapse: { enlarged = false }, send: sendFromPage)
+                .presentationContentInteraction(.scrolls)
                 .presentationSizing(.page) // the iPad's too: a page's height, not the small form
         }
         #endif
@@ -460,6 +451,7 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
                 if editorHeight != metrics.committedHeight { editorHeight = metrics.committedHeight }
             }
         )
+        .accessibilityAction(named: Text("Hide Keyboard")) { Keyboard.dismiss() }
         .readingContent() // what is typed grows past the interface's cap, as in Messages
         .overlay(alignment: .leading) {
             // The placeholder stays at the leading edge (unobscured by the insertion caret), capped as interface
@@ -641,28 +633,6 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
         sentFromPage = true
         enlarged = false
         send()
-    }
-
-    private var dismissKeyboardButton: some View {
-        Button(action: dismissKeyboard) {
-            ThemedIcon(Theme.Icon.dismissKeyboard)
-                .font(Theme.Font.heading)
-                .fontWeight(.medium)
-                .foregroundStyle(ink)
-                .scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget)
-                .contentShape(.circle)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Hide Keyboard")
-        .accessibilityIdentifier("shell-composer-dismiss-keyboard")
-        .transition(.opacity)
-    }
-
-    private func dismissKeyboard() {
-        Haptics.tap()
-        if focused.wrappedValue { TypedText.commitFocused(into: $text) }
-        focused.wrappedValue = false
-        Keyboard.dismiss()
     }
     #endif
 
@@ -966,14 +936,13 @@ struct ComposerModelLabel: View {
     }
 
     /// The model button's face, ChatGPT's: the model in the text's ink, a little bold, then the effort in the quieter
-    /// ink, a space apart, on one line; a long model name is cut at its end, the effort stays. Its trailing room is the
-    /// round button's, so the gap to the mic matches the mic's to send / stop (#1117).
+    /// ink, a space apart, on one line; when the full model name overflows available horizontal space and a shorter
+    /// compact name exists (`title.compactModel`, #42572), switches automatically to the compact name before falling
+    /// back to trailing ellipsis. The effort, chevron, and marks always stay intact. Its trailing room is the round
+    /// button's, so the gap to the mic matches the mic's to send / stop (#1117).
     private var label: some View {
         HStack(spacing: Theme.Space.xs) {
-            Text(title.model)
-                .font(Theme.Font.secondaryStrong)
-                .foregroundStyle(AppStyle.current.usesBeautifulUI ? theme.colors.ink : Color.primary)
-                .truncationMode(.tail)
+            modelNameView
             if let effort = title.effort {
                 Text(effort)
                     .font(Theme.Font.secondary)
@@ -991,11 +960,14 @@ struct ComposerModelLabel: View {
                 ThemedIcon(change.symbol)
                     .font(Theme.Font.label)
                     .foregroundStyle(.secondary)
+                    .fixedSize()
                     .accessibilityHidden(true)
             }
             // Claude Code's ultracode on, or a Codex thread at "ultra" (#1307): read out with the title (`spoken`).
             if title.mark != nil {
-                UltracodeMark(font: Theme.Font.labelStrong, spoken: nil).transition(.opacity)
+                UltracodeMark(font: Theme.Font.labelStrong, spoken: nil)
+                    .fixedSize()
+                    .transition(.opacity)
             }
         }
         .animation(UltracodeMark.motion, value: title.mark)
@@ -1004,6 +976,29 @@ struct ComposerModelLabel: View {
         .padding(.trailing, Theme.Space.xs)
         .scaledFrame(minHeight: Theme.Size.tapTarget)
         .contentShape(.capsule)
+    }
+
+    @ViewBuilder private var modelNameView: some View {
+        let color = AppStyle.current.usesBeautifulUI ? theme.colors.ink : Color.primary
+        if let short = title.compactModel, !short.isEmpty, short != title.model {
+            FirstFitting {
+                Text(title.model)
+                    .font(Theme.Font.secondaryStrong)
+                    .foregroundStyle(color)
+                    .lineLimit(1)
+                Text(short)
+                    .font(Theme.Font.secondaryStrong)
+                    .foregroundStyle(color)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .firstFittingText(title.model)
+        } else {
+            Text(title.model)
+                .font(Theme.Font.secondaryStrong)
+                .foregroundStyle(color)
+                .truncationMode(.tail)
+        }
     }
 }
 
@@ -1331,18 +1326,9 @@ private struct ComposerPageEditor: View {
             .accessibilityLabel("Collapse the message box")
             .accessibilityIdentifier("composer-page-collapse")
             Spacer(minLength: Theme.Space.s)
-            if focused {
-                Button(action: dismissPageKeyboard) {
-                    ThemedIcon(Theme.Icon.dismissKeyboard)
-                        .font(Theme.Font.secondary)
-                        .foregroundStyle(ink)
-                        .scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget)
-                        .contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Hide Keyboard")
-                .accessibilityIdentifier("composer-page-dismiss-keyboard")
-            }
+                .scaledFrame(height: Theme.Size.tapTarget)
+                .contentShape(.rect)
+                .dismissesKeyboardOnTap()
         }
         .fixedSize(horizontal: false, vertical: true)
         .padding(.horizontal, Theme.Space.l)
@@ -1362,6 +1348,8 @@ private struct ComposerPageEditor: View {
                     .readingContent()
                     .font(Theme.Font.body)
                     .focused($focused)
+                    .scrollDismissesKeyboard(.interactively)
+                    .accessibilityAction(named: Text("Hide Keyboard")) { Keyboard.dismiss() }
                     .scrollContentBackground(.hidden)
                     .accessibilityIdentifier("composer-page-field") // on the editor, not over its placeholder (#7632)
                     .overlay(alignment: .topLeading) {
@@ -1449,13 +1437,6 @@ private struct ComposerPageEditor: View {
         if let fitted = cursor?.fitting(text) {
             selection = fitted
         }
-    }
-
-    private func dismissPageKeyboard() {
-        Haptics.tap()
-        commitTyped()
-        focused = false
-        Keyboard.dismiss()
     }
 }
 #endif

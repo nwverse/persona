@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/nwverse/persona/sdk/go/ext"
 )
 
 // Reading a feed over HTTP: conditional requests (ETag / If-Modified-Since), a size limit, redirects held to the
@@ -25,8 +27,9 @@ const (
 )
 
 // newClient is the HTTP client feeds are read with: the environment's proxy (the hub's egress proxy in a sandbox),
-// and a dialer that never connects to a link-local or metadata address, whatever a name resolves to.
-func newClient() *http.Client {
+// a direct dial for loopback addresses outside the sandbox, and a dialer that never connects to a link-local or
+// metadata address, whatever a name resolves to.
+func newClient(getenv func(string) (string, bool)) *http.Client {
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second,
 		Control: func(_, address string, _ syscall.RawConn) error {
 			host, _, err := net.SplitHostPort(address)
@@ -39,7 +42,7 @@ func newClient() *http.Client {
 			return nil
 		}}
 	tr := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy:                 proxyFor(getenv),
 		DialContext:           dialer.DialContext,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          16,
@@ -47,28 +50,62 @@ func newClient() *http.Client {
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 20 * time.Second,
 	}
+	check := ext.NewRedirectCheck(ext.RedirectPolicy{
+		MaxRedirects:         redirectMost,
+		AllowCrossOrigin:     true,
+		AllowCrossOriginHead: true,
+		ErrorOnTooMany:       errRedirectTooMany,
+		CheckTarget:          checkRedirectHost,
+	})
 	return &http.Client{Transport: tr, Timeout: fetchTimeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= redirectMost {
-				return errors.New("跳转太多次")
+			err := check(req, via)
+			if err == nil {
+				return nil
 			}
-			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
-				return errors.New("跳转到了不是 http(s) 的地址")
+			// The shared policy returns its reason-bearing error for generic
+			// invariant failures; translate that to this extension's wording.
+			var rejected *ext.RedirectRejectError
+			if errors.As(err, &rejected) {
+				return redirectRejectError(rejected.Reason)
 			}
-			// https may not be downgraded, and a feed may not send the reader on to this machine
-			if via[0].URL.Scheme == "https" && req.URL.Scheme == "http" {
-				return errors.New("从 https 跳转到了 http")
-			}
-			if h := req.URL.Hostname(); !strings.EqualFold(h, via[0].URL.Hostname()) {
-				if isLoopbackHost(h) || strings.EqualFold(h, sandboxHost) {
-					return errors.New("跳转到了本机地址")
-				}
-				if ip := net.ParseIP(h); ip != nil && blockedIP(ip) {
-					return errors.New("跳转到了不能读的地址")
-				}
-			}
-			return nil
+			// Configured errors (too many hops) and the host guard's own Chinese
+			// errors are already worded for this extension.
+			return err
 		}}
+}
+
+// errRedirectTooMany is the message for the shared hop limit.
+var errRedirectTooMany = errors.New("跳转太多次")
+
+// redirectRejectError keeps the existing Chinese wording for the generic
+// redirect invariants. Every message contains “跳转” so explain() groups it
+// with the other redirect failures.
+func redirectRejectError(reason ext.RedirectReason) error {
+	switch reason {
+	case ext.RedirectUnsupportedScheme:
+		return errors.New("跳转到了不是 http(s) 的地址")
+	case ext.RedirectDowngrade:
+		return errors.New("从 https 跳转到了 http")
+	default:
+		return errors.New("跳转到了不安全的地址")
+	}
+}
+
+// checkRedirectHost keeps the extension-specific loopback, sandbox and
+// link-local/metadata guard for a redirect whose host changes from the first
+// address. The shared policy already handled scheme, port and credential rules.
+func checkRedirectHost(req *http.Request, via []*http.Request) error {
+	h := ext.CanonicalHost(req.URL.Hostname())
+	if h != ext.CanonicalHost(via[0].URL.Hostname()) {
+		if isLoopbackHost(h) || isSandboxHost(h) {
+			return errors.New("跳转到了本机地址")
+		}
+		if ip := net.ParseIP(h); ip != nil && blockedIP(ip) {
+			return errors.New("跳转到了不能读的地址")
+		}
+	}
+	return nil
 }
 
 // fetchResult is one read of a feed.

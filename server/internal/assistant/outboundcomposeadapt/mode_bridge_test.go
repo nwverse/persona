@@ -299,12 +299,16 @@ func (h *bridgeHost) DocBriefMode(context.Context) outboundcompose.Mode {
 	return h.docMode
 }
 
+func (*bridgeHost) DocPreparePrivate(context.Context, string, string, string) bool {
+	return false
+}
+
 func newBridgeComponent(t *testing.T, kv *bridgeKV, composeMode, docMode outboundcompose.Mode) (*Component, *bridgeHost) {
 	t.Helper()
 	sh := newStubHost(t)
 	sh.mode = composeMode
 	host := &bridgeHost{stubHost: sh, kv: kv, docMode: docMode}
-	return New(host), host
+	return New(host, WithDocPolicy(host)), host
 }
 
 // Running the full bridge once migrates every active domain. After the first
@@ -518,7 +522,7 @@ func TestModeBridgeRuntimeSwitchOffSkipsIOAndReenableMigrates(t *testing.T) {
 	sh := newStubHost(t)
 	sh.mode = outboundcompose.ModeEnforce
 	host := &bridgeHost{stubHost: sh, kv: kv, docMode: outboundcompose.ModeOff}
-	comp := New(host, WithModuleSwitchOn(moduleOn))
+	comp := New(host, WithDocPolicy(host), WithModuleSwitchOn(moduleOn))
 
 	const moduleID = "test-compose"
 	if target, ok := modeBridgeTargetFor(ModeBridgeDomainCompose); !ok || target.moduleID != moduleID {
@@ -565,8 +569,10 @@ func TestModeBridgeRuntimeSwitchOffSkipsIOAndReenableMigrates(t *testing.T) {
 	// A switch that names a different module must not gate this target: the
 	// registry carries the target's own module id.
 	otherKV := newBridgeKV()
+	otherHost := &bridgeHost{stubHost: newStubHost(t), kv: otherKV, docMode: outboundcompose.ModeOff}
 	otherComp := New(
-		&bridgeHost{stubHost: newStubHost(t), kv: otherKV, docMode: outboundcompose.ModeOff},
+		otherHost,
+		WithDocPolicy(otherHost),
 		WithModuleSwitchOn(func(id string) bool { return id != "unrelated-module" }),
 	)
 	otherComp.runDomainModeBridge(context.Background(), otherKV, ModeBridgeDomainCompose)
@@ -699,7 +705,7 @@ func TestModeBridgeDiscoveredInstalledExtensionMigratesWithoutStaticTarget(t *te
 	sh := newStubHost(t)
 	sh.mode = outboundcompose.ModeEnforce
 	host := &bridgeHost{stubHost: sh, kv: kv, docMode: outboundcompose.ModeOff}
-	comp := New(host, WithHookProviders(src))
+	comp := New(host, WithDocPolicy(host), WithHookProviders(src))
 
 	comp.runDomainModeBridge(context.Background(), kv, ModeBridgeDomainCompose)
 
@@ -779,7 +785,7 @@ func TestModeBridgeDiscoveredRenamedExtensionSeedsStorageKeySlot(t *testing.T) {
 	sh := newStubHost(t)
 	sh.mode = outboundcompose.ModeEnforce
 	host := &bridgeHost{stubHost: sh, kv: kv, docMode: outboundcompose.ModeOff}
-	comp := New(host, WithHookProviders(src))
+	comp := New(host, WithDocPolicy(host), WithHookProviders(src))
 
 	comp.runDomainModeBridge(context.Background(), kv, ModeBridgeDomainCompose)
 

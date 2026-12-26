@@ -65,6 +65,7 @@ type sessionRequest struct {
 	AgentType      string `json:"agent_type"`
 	Launcher       string `json:"launcher,omitempty"`
 	Prompt         string `json:"prompt"`
+	Capability     string `json:"capability,omitempty"`
 	PermissionMode string `json:"permission_mode"`
 	Model          string `json:"model,omitempty"`
 	TabName        string `json:"tab_name,omitempty"`
@@ -116,6 +117,7 @@ type hubAPIError struct {
 	Status  int
 	Code    string
 	Message string
+	Body    []byte
 }
 
 func (e *hubAPIError) Error() string {
@@ -130,9 +132,21 @@ func sessionStartTimeout(agentType string) time.Duration {
 	return 30 * time.Second
 }
 
+// hubCheckRedirect is the shared policy for every credentialed Hub client:
+// never follow a 3xx answer. Go keeps the Authorization header when a redirect
+// stays on the same host but moves to another port, so following one could send
+// the Hub token to an unexpected endpoint. Returning http.ErrUseLastResponse
+// hands the 3xx response back to the caller, which reports it as an error.
+func hubCheckRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+// newHubHTTPClient builds an HTTP client for Hub calls with redirects disabled.
+func newHubHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, CheckRedirect: hubCheckRedirect}
+}
+
 func newHubClient(hubURL, token string) *hubClient {
 	return &hubClient{url: strings.TrimRight(hubURL, "/"), token: token,
-		client: &http.Client{Timeout: 20 * time.Second}, syncStartClient: &http.Client{Timeout: sessionStartTimeout(AgentCodex)}}
+		client: newHubHTTPClient(20 * time.Second), syncStartClient: newHubHTTPClient(sessionStartTimeout(AgentCodex))}
 }
 
 func (c *hubClient) sessionClientFor(agentType string) *http.Client {
@@ -190,6 +204,7 @@ func (c *hubClient) doWithClient(ctx context.Context, client *http.Client, metho
 			Status:  resp.StatusCode,
 			Code:    e.Code,
 			Message: firstLinePreview(e.Error, 200),
+			Body:    raw,
 		}
 	}
 	if out == nil || len(raw) == 0 {
@@ -386,16 +401,38 @@ func (c *hubClient) Interrupt(ctx context.Context, machineID, sessionID string) 
 	return c.do(ctx, http.MethodPost, sessionPath(machineID, sessionID)+"/interrupt", nil, nil)
 }
 
-func todoAgentPath(todoID, machineID, sessionID string) string {
+func taskAgentPath(todoID, machineID, sessionID string) string {
+	return "/api/v1/tasks/" + url.PathEscape(todoID) + "/agents/" + url.PathEscape(machineID) + "/" + url.PathEscape(sessionID)
+}
+
+func legacyTodoAgentPath(todoID, machineID, sessionID string) string {
 	return "/api/v1/todos/" + url.PathEscape(todoID) + "/agents/" + url.PathEscape(machineID) + "/" + url.PathEscape(sessionID)
 }
 
+// routeAbsent reports whether the error proves the canonical Task route never
+// reached a handler. Status alone is not enough: a business 404 must not be
+// replayed against the legacy route.
+func routeAbsent(err error) bool {
+	var apiErr *hubAPIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	return ext.PreHandlerRouteAbsent(apiErr.Status, "", "", apiErr.Body)
+}
+
 func (c *hubClient) AttachTodo(ctx context.Context, todoID, machineID, sessionID string) error {
-	return c.do(ctx, http.MethodPut, todoAgentPath(todoID, machineID, sessionID), nil, nil)
+	err := c.do(ctx, http.MethodPut, taskAgentPath(todoID, machineID, sessionID), nil, nil)
+	if routeAbsent(err) {
+		err = c.do(ctx, http.MethodPut, legacyTodoAgentPath(todoID, machineID, sessionID), nil, nil)
+	}
+	return err
 }
 
 func (c *hubClient) DetachTodo(ctx context.Context, todoID, machineID, sessionID string) error {
-	err := c.do(ctx, http.MethodDelete, todoAgentPath(todoID, machineID, sessionID), nil, nil)
+	err := c.do(ctx, http.MethodDelete, taskAgentPath(todoID, machineID, sessionID), nil, nil)
+	if routeAbsent(err) {
+		err = c.do(ctx, http.MethodDelete, legacyTodoAgentPath(todoID, machineID, sessionID), nil, nil)
+	}
 	var apiErr *hubAPIError
 	if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
 		return nil

@@ -5,7 +5,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -48,6 +50,28 @@ func TestHelloAndHealthCarryTheHubsFeatures(t *testing.T) {
 			t.Errorf("wire samples' flag %q listed by the hub: %v", f, listed)
 		}
 	}
+}
+
+// The updater goes back to the version before when health does not answer: neither a database that hangs nor the updater
+// waiting for it holds it up, and the features are the last good ones.
+func TestHealthAnswersWhileTheDatabaseHangs(t *testing.T) {
+	h, store := newProfileTestHub(t)
+	answer := make(chan string, 3)
+	ask := func() {
+		w := httptest.NewRecorder()
+		h.healthWithSource(w, httptest.NewRequest("GET", "/api/v1/health", nil), func(*http.Request) source { return sourceLAN })
+		answer <- w.Result().Status + w.Body.String()
+	}
+	ask()
+	store.settings.mu.Lock() // no setting is read while it is held
+	defer store.settings.mu.Unlock()
+	h.upd.mu.Lock()
+	defer h.upd.mu.Unlock()
+	h.ownersChanged()
+	time.AfterFunc(time.Second, func() { answer <- "nothing within a second" })
+	go ask()
+	before, after := <-answer, <-answer
+	requireThat(t, strings.Contains(before, proto.Features[0]) && after == before, "health: %q, want %q", after, before)
 }
 
 func TestSidebarVisibilityFollowsDefaultManagerCapability(t *testing.T) {
@@ -96,16 +120,15 @@ func TestOptionalPlacementCapabilitiesFollowPublicOwner(t *testing.T) {
 	for _, tc := range []struct{ feature, query string }{
 		{assistantwire.CapabilityUIPlacementsEntryPresentationV1, "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1},
 		{assistantwire.CapabilityUIPlacementsTimelineV1, "?timeline=1"},
+		{assistantwire.CapabilityUIPlacementsComposerSlotsV1, "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1"},
+		{assistantwire.CapabilityUIPlacementsResolvedV1, "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&resolved=web"},
 	} {
 		hub := newTestHub(t)
 		hub.cfg.UIPlacementsOwner = "layouts"
 		hub.keepExtReport("extension", &extwire.Report{Features: []string{tc.feature}})
 		owner := &busConn{presence: busPresence{ID: "layouts"}}
 		owner.ident.Role = bus.RoleManager
-		hub.bus.current = map[string]*busConn{
-			"layouts":                 owner,
-			assistantwire.AssistantID: {presence: busPresence{ID: assistantwire.AssistantID, Capabilities: []string{assistantwire.CapabilityUIPlacementsV1, tc.feature}, Features: []string{tc.feature}}},
-		}
+		hub.bus.current = map[string]*busConn{"layouts": owner, assistantwire.AssistantID: {presence: busPresence{ID: assistantwire.AssistantID, Capabilities: []string{assistantwire.CapabilityUIPlacementsV1, tc.feature}, Features: []string{tc.feature}}}}
 		owner.presence.Capabilities = []string{assistantwire.CapabilityUIPlacementsV1, tc.feature}
 		requireThat(t, slices.Contains(hub.hello().Features, tc.feature), "public owner did not advertise %s", tc.feature)
 		owner.presence.Capabilities = []string{assistantwire.CapabilityUIPlacementsV1}
@@ -114,8 +137,20 @@ func TestOptionalPlacementCapabilitiesFollowPublicOwner(t *testing.T) {
 			code, body := call(t, hub.routes(), method, assistantwire.UIPlacementsPath+tc.query, hub.cfg.Token, "{}")
 			requireThat(t, code == http.StatusServiceUnavailable && body["code"] == assistantwire.CodeUIPlacementsUnavailable, "%s %s silently fell back to a downgraded Manager: %d %v", tc.feature, method, code, body)
 		}
-		code, body := call(t, hub.routes(), http.MethodGet, assistantwire.UIPlacementsPath+"?timeline=0", hub.cfg.Token, "")
-		requireThat(t, code == http.StatusBadRequest && body["code"] == string(assistantwire.UIPlacementRejectCodeInvalidOperation), "malformed timeline query reached capability gating: %d %v", code, body)
+		for _, q := range []string{"?timeline=0", "?composer_slots=0", "?resolved=desktop"} {
+			code, body := call(t, hub.routes(), http.MethodGet, assistantwire.UIPlacementsPath+q, hub.cfg.Token, "")
+			requireThat(t, code == http.StatusBadRequest && body["code"] == string(assistantwire.UIPlacementRejectCodeInvalidOperation), "malformed %s reached capability gating: %d %v", q, code, body)
+		}
+	}
+}
+
+func TestComposerSlotsRequireEntryPresentationViewAtHub(t *testing.T) {
+	hub := newTestHub(t)
+	connectAssistant(t, hub, &platformtest.MemStore{})
+	requireThat(t, slices.Contains(hub.hello().Features, assistantwire.CapabilityUIPlacementsComposerSlotsV1), "connected placement owner did not offer composer slots")
+	for _, query := range []string{"?composer_slots=1", "?composer_slots=0", "?resolved=web"} {
+		code, body := call(t, hub.routes(), http.MethodGet, assistantwire.UIPlacementsPath+query, hub.cfg.Token, "")
+		requireThat(t, code == http.StatusBadRequest && body["code"] == string(assistantwire.UIPlacementRejectCodeInvalidOperation), "%s was not rejected: %d %v", query, code, body)
 	}
 }
 
@@ -123,6 +158,8 @@ func TestOptionalPlacementManagerRelay(t *testing.T) {
 	for _, tc := range []struct{ feature, query, member string }{
 		{assistantwire.CapabilityUIPlacementsEntryPresentationV1, "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1, "entry_choices"},
 		{assistantwire.CapabilityUIPlacementsTimelineV1, "?timeline=1", "timeline"},
+		{assistantwire.CapabilityUIPlacementsComposerSlotsV1, "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1", "entry_choices"},
+		{assistantwire.CapabilityUIPlacementsResolvedV1, "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&resolved=web", "resolved"},
 	} {
 		hub := newTestHub(t)
 		connectAssistant(t, hub, &platformtest.MemStore{})
@@ -130,7 +167,7 @@ func TestOptionalPlacementManagerRelay(t *testing.T) {
 		for _, query := range []string{"", tc.query} {
 			code, out := call(t, hub.routes(), http.MethodGet, assistantwire.UIPlacementsPath+query, hub.cfg.Token, "")
 			rec, _ := out["recommendation"].(map[string]any)
-			_, present := rec[tc.member]
+			present := rec[tc.member] != nil || (tc.member == "resolved" && out[tc.member] != nil)
 			requireThat(t, code == http.StatusOK && present == (query != ""), "GET %q: status %d, %s present %t", query, code, tc.member, present)
 		}
 	}
@@ -151,9 +188,7 @@ func TestExtensionReportsCannotPublishModuleFeatures(t *testing.T) {
 func TestModuleFeaturesFollowDefaultManagerHello(t *testing.T) {
 	h := newTestHub(t)
 	var p busPresence
-	if err := json.Unmarshal([]byte(`{"id":"assistant","features":["modules","module.briefing"]}`), &p); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, json.Unmarshal([]byte(`{"id":"assistant","features":["modules","module.briefing"]}`), &p))
 	h.bus.current = map[string]*busConn{"assistant": {presence: p}}
 	if got := h.features(); !slices.Contains(got, "modules") || !slices.Contains(got, "module.briefing") {
 		t.Fatalf("module features missing after manager hello: %v", got)

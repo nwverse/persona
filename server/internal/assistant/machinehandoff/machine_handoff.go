@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -292,7 +293,7 @@ func finishMachineHandoffItem(item *assistantwire.MachineHandoffItem, h *assista
 		item.Reason = assistantwire.MachineHandoffReasonSourceUnavailable
 	case "missing_workspace", "invalid_workspace", "workspace_unavailable":
 		item.Reason = assistantwire.MachineHandoffReasonWorkspaceUnavailable
-	case "machine_offline", "unknown_machine", "launcher_out_of_scope", "invalid_launcher", "launcher_unavailable", "readonly_unsupported", "unsupported_launch_modes", "launcher_unhealthy":
+	case "machine_offline", "unknown_machine", "launcher_out_of_scope", "node_outdated", "invalid_launcher", "launcher_unavailable", "readonly_unsupported", "unsupported_launch_modes", "launcher_unhealthy":
 		item.Reason = assistantwire.MachineHandoffReasonTargetUnavailable
 	default:
 		item.Reason = assistantwire.MachineHandoffReasonStartFailed
@@ -313,7 +314,9 @@ func (c *Component) saveMachineHandoffStep(ctx context.Context, st Store, row *d
 	}
 	if ok {
 		row.Body = next
-		c.host.BroadcastFeedItem(ctx, row.Conversation, assistantwire.FeedItem{ID: row.ID, Conversation: row.Conversation, At: row.At, Kind: row.Kind, Body: next})
+		item := feedwindow.FeedItemOfRow(*row)
+		item.Body = next
+		c.host.BroadcastFeedItem(ctx, row.Conversation, item)
 	}
 	return ok
 }

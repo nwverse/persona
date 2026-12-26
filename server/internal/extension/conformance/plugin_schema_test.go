@@ -391,6 +391,13 @@ var goTypes = map[string]any{
 	"StorageBlobFinishResult":  wire.StorageBlobFinishResult{},
 	"StorageBlobReadParams":    storage.ReadBlob{},
 	"StorageBlobReadResult":    wire.StorageBlobReadResult{},
+
+	"RecordsGetParams":    wire.RecordsGetParams{},
+	"RecordsGetResult":    wire.RecordsGetResult{},
+	"RecordsScanParams":   wire.RecordsScanParams{},
+	"RecordsScanResult":   wire.RecordsScanResult{},
+	"RecordsCommitParams": wire.RecordsCommitParams{},
+	"RecordsCommitResult": wire.RecordsCommitResult{},
 }
 
 // The calls of the server the schemas must list: the connector methods connector/serve answers and calls (the bare
@@ -481,6 +488,7 @@ var codeIntelCalls = []string{ext.CodeIntelNamespace + ".status", ext.CodeIntelN
 	ext.CodeIntelNamespace + ".symbols"}
 
 var storageCalls = []string{"storage.request", "storage.get", "storage.list", "storage.transaction",
+	"storage.records.get", "storage.records.scan", "storage.records.commit",
 	"storage.queue.list", "storage.queue.enqueue", "storage.queue.claim", "storage.queue.renew", "storage.queue.ack", "storage.queue.forget", "storage.queue.retry",
 	"storage.blob.create", "storage.blob.write", "storage.blob.finish", "storage.blob.delete", "storage.blob.read"}
 
@@ -570,6 +578,25 @@ func TestPluginSchemasFollowTheGoTypes(t *testing.T) {
 			continue
 		}
 		s.compare(t, d, s.def(t, d), reflect.TypeOf(v), map[string]bool{})
+	}
+}
+
+func TestConnectorToolAccessIsClosedWireEnum(t *testing.T) {
+	s := loadSchemas(t)
+	tool := s.def(t, "ConnectorTool")["properties"].(map[string]any)
+	access := tool["access"].(map[string]any)
+	if access["$ref"] != "#/$defs/ConnectorToolAccess" {
+		t.Fatalf("ConnectorTool.access must reference its named definition, got %#v", access)
+	}
+	def := s.def(t, "ConnectorToolAccess")
+	if def["x-enum"] != "closed" {
+		t.Fatalf("ConnectorToolAccess must be closed, got %#v", def)
+	}
+	if wire.ConnectorToolAccessRead != "read" || wire.ConnectorToolAccessWrite != "write" {
+		t.Fatalf("generated access constants changed: %q, %q", wire.ConnectorToolAccessRead, wire.ConnectorToolAccessWrite)
+	}
+	if !wire.ConnectorToolAccessRead.Valid() || wire.ConnectorToolAccess("future_access").Valid() {
+		t.Fatal("generated access enum must accept read and reject an unknown value")
 	}
 }
 
@@ -1052,20 +1079,40 @@ func TestConnectorSchemaSelectionEnumsAreTheHubsLists(t *testing.T) {
 	}
 }
 
-// The repository_providers rules the schema states are the hub's: the hosts no item may claim are
-// extension.ReservedRepositoryHosts, the namespace of the calls is the point's, and the link kinds an item relabels are
+// The repository_providers rules the schema states are the hub's: the hosts only the extensions github and gitlab may
+// claim are extension.ReservedRepositoryHosts, the namespace of the calls is the point's, and the link kinds an item relabels are
 // the ones the calls answer with.
 func TestRepositorySchemaIsTheHubsPoint(t *testing.T) {
 	s := loadSchemas(t)
-	hosts := s.def(t, "RepositoryProviderItem")["properties"].(map[string]any)["hosts"].(map[string]any)["items"].(map[string]any)
-	var reserved []string
-	for _, branch := range asSlice(hosts["not"].(map[string]any)["anyOf"]) {
-		for _, v := range asSlice(branch.(map[string]any)["enum"]) {
-			reserved = append(reserved, v.(string))
+	// at follows object keys down a schema, nil once one is absent.
+	at := func(v any, keys ...string) any {
+		for _, key := range keys {
+			m, _ := v.(map[string]any)
+			v = m[key]
+		}
+		return v
+	}
+	var reserved, owners []string
+	for _, rule := range asSlice(s.def(t, "Manifest")["allOf"]) {
+		var owner string
+		var hosts []any
+		for _, branch := range asSlice(at(rule, "anyOf")) {
+			if id, ok := at(branch, "properties", "id", "const").(string); ok {
+				owner = id
+			}
+			hosts = append(hosts, asSlice(at(branch, "properties", "contributes", "properties", "repository_providers", "items",
+				"properties", "hosts", "items", "not", "enum"))...)
+		}
+		if len(hosts) == 0 {
+			continue
+		}
+		owners = append(owners, owner)
+		for _, h := range hosts {
+			reserved = append(reserved, h.(string))
 		}
 	}
-	if !slices.Equal(reserved, extension.ReservedRepositoryHosts) {
-		t.Errorf("manifest.schema.json RepositoryProviderItem.hosts refuses %v, extension.ReservedRepositoryHosts is %v", reserved,
+	if !slices.Equal(reserved, extension.ReservedRepositoryHosts) || !slices.Equal(owners, []string{"github", "gitlab"}) {
+		t.Errorf("manifest.schema.json Manifest reserves the hosts %v for %v, extension.ReservedRepositoryHosts is %v", reserved, owners,
 			extension.ReservedRepositoryHosts)
 	}
 	if p := extension.Points["repository_providers"]; p.Namespace != ext.RepositoryNamespace || !p.NeedsRPC {

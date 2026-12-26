@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { formatNumber, t } from "../../i18n";
 import { conversationRoute } from "../../lib/conversation-page";
-import { bytes, duration } from "../../lib/format";
+import { bytes } from "../../lib/format";
+import { duration } from "../../lib/format-duration";
 import type { BusyItem, HubDevelopmentProgress, HubUpdateStatus } from "../../lib/hub-update";
 import { updateStateTitle, updateWorking } from "../../lib/hub-update-settings";
 import { href, onLinkClick } from "../../lib/router";
@@ -301,11 +302,13 @@ export function HubUpdatePipeline({ s, run, onNow, nowDisabled, onCancel }: {
           )}
         </div>
         {progress && <PhaseSteps p={progress} builtinQuiesce={s.development?.builtin_quiesce} />}
-        {s.state === "waiting_idle" && s.busy.length > 0 && (
+        {s.state === "waiting_idle" && (
           <>
-            <ul role="list" className="mt-2 divide-y divide-line border-y border-line">
-              {s.busy.map(b => <BusyItemRow key={`${b.machine_id}/${b.session_id ?? b.title}`} item={b} />)}
-            </ul>
+            {s.busy.length > 0 && (
+              <ul role="list" className="mt-2 divide-y divide-line border-y border-line">
+                {s.busy.map(b => <BusyItemRow key={`${b.machine_id}/${b.session_id ?? b.title}`} item={b} />)}
+              </ul>
+            )}
             <div className="mt-2 flex justify-end">
               <Button tone="quiet" disabled={s.cancelling || nowDisabled} onClick={onNow} className="text-red enabled:hover:text-red pointer-coarse:min-h-11">{t("settings-hubsettings.update_now_ellipsis")}</Button>
             </div>

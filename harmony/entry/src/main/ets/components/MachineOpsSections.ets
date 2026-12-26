@@ -7,6 +7,7 @@ import type { PersonaStatusTone } from '../design/NormalizedPrimitives';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
+import { formatCount } from '../core/LocalePluralize';
 import { tr, trError } from '../design/Strings';
 import {
   desktopEntryKind,
@@ -306,7 +307,7 @@ export struct MachineDesktopSection {
   }
 
   private entry(): string {
-    return desktopEntryKind(this.shown(), this.online, true);
+    return desktopEntryKind(this.shown(), this.online, this.model.screenShareAllowedFor(this.row));
   }
 
   private async refresh(): Promise<void> {
@@ -609,6 +610,11 @@ export struct MachineComputerControlSection {
     }
   }
 
+  /** Both live screen buttons go while this computer's hub has screen sharing switched off. */
+  private screenVisibility(): Visibility {
+    return this.model.screenShareAllowedFor(this.row) ? Visibility.Visible : Visibility.None;
+  }
+
   private async triggerOneTapUnlock(): Promise<void> {
     Haptics.tap();
     const name = this.row.title || this.row.id;
@@ -725,12 +731,14 @@ export struct MachineComputerControlSection {
                     Button(tr('screen_one_tap_unlock'), { type: ButtonType.Capsule })
                       .attributeModifier(ButtonStyles.primary)
                       .constraintSize({ minHeight: Tokens.touch })
+                      .visibility(this.screenVisibility())
                       .id('machines.computer.unlock')
                       .onClick((): void => { void this.triggerOneTapUnlock(); })
                   }
                   Button(tr('computer_screen_open'), { type: ButtonType.Capsule })
                     .attributeModifier(this.hasSavedCredential ? ButtonStyles.secondary : ButtonStyles.primary)
                     .constraintSize({ minHeight: Tokens.touch })
+                    .visibility(this.screenVisibility())
                     .id('machines.computer.open_screen')
                     .onClick((): void => { Haptics.tap(); this.onOpenScreen(this.row, false); })
                 }
@@ -1226,7 +1234,7 @@ export struct MachineNodeDoctorSection {
       if (failedFix) {
         this.toast(failedFix.detail || tr('failed'));
       } else if (next.fixed.length > 0) {
-        this.toast(tr('doctor_fixed_count').replace('{count}', String(next.fixed.length)));
+        this.toast(formatCount(tr, 'doctor_fixed_count_one', 'doctor_fixed_count', next.fixed.length));
       } else {
         this.toast(tr('doctor_fixed_none'));
       }
@@ -1335,7 +1343,7 @@ export struct MachineNodeDoctorSection {
       this.reportSummary(report)
       if (fixableDoctorChecks(report).length > 0) {
         Row({ space: Tokens.spaceS }) {
-          Text(tr('doctor_fixable_banner').replace('{count}', String(fixableDoctorChecks(report).length)))
+          Text(formatCount(tr, 'doctor_fixable_banner_one', 'doctor_fixable_banner', fixableDoctorChecks(report).length))
             .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('caption'))
             .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -1454,7 +1462,7 @@ export struct MachineNodeDoctorSection {
           : Colors.working])
       Text(attention === 0
         ? tr('doctor_all_good')
-        : tr('doctor_attention_count').replace('{count}', String(attention)))
+        : formatCount(tr, 'doctor_attention_count_one', 'doctor_attention_count', attention))
         .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('bodyUi'))
             .maxFontScale(Tokens.typeMaxScale('bodyUi'))

@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -25,33 +24,6 @@ import (
 
 // The channels' pipeline end to end (the hub's transport, the bus, the assistant) is the hub's channels_test.go and
 // bots_test.go; these are the assistant's own parts.
-
-func TestBotStepAndStripContext(t *testing.T) {
-	if s := turnread.BotStep("", proto.Item{Kind: proto.KindToolUse, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"go test ./...\nmore"}`)}); s != "运行 `go test ./...`" {
-		t.Fatalf("bash step %q", s)
-	}
-	if s := turnread.BotStep("", proto.Item{Kind: proto.KindText}); s != "" {
-		t.Fatalf("text step %q", s)
-	}
-	in := "<persona-context kind=\"context\" title=\"x\" url=\"\">\n快照\n</persona-context>\n真正的问题"
-	if got := stripContext(in); got != "真正的问题" {
-		t.Fatalf("strip %q", got)
-	}
-	for in, want := range map[string]string{
-		"<persona-context kind=\"context\" title=\"x\" url=\"\">\n快照\n</persona-context>\n真正的问题":                                      "真正的问题",
-		"<persona-context>\n快照\n</persona-context>\n<persona-context kind=\"doc\">文档</persona-context>\n问题":                           "问题",
-		"问题\n<persona-context kind=\"context\">\n被截断":                                                                                 "问题",
-		"<persona-context kind=\"quote\" title=\"Persona\">\n含 <persona-context> 标签\n</persona-context>\n\n修":                         "修",
-		"<persona-context kind=\"quote\" title=\"Persona\">\n含 <persona-context>x</persona-context>\n</persona-context>\n\n修":         "修",
-		"<persona-context kind=\"quote\" title=\"Persona\">\n含 &lt;persona-context> 和 &lt;/persona-context>\n</persona-context>\n\n修": "修",
-		"请修 <persona-context> 标签问题": "请修 <persona-context> 标签问题",
-		"<persona-context> 标签裸露，修":  "<persona-context> 标签裸露，修",
-	} {
-		if got := stripContext(in); got != want {
-			t.Fatalf("strip %q = %q, want %q", in, got, want)
-		}
-	}
-}
 
 // Commands run before the normal message's feature gate, so /stop and /status must check botAllowed against the
 // target they resolve: a feature that is off can neither be interrupted nor shown in a status (#3903).
@@ -148,29 +120,6 @@ func TestBotStopFollowsTheRepliedThread(t *testing.T) {
 		if len(got) != 1 || got[0] != c.want {
 			t.Fatalf("%s: interrupted %v, want [%s]", c.name, got, c.want)
 		}
-	}
-}
-
-// The snapshot says which channels each conversation's messages came from (newest first) and where a channel's turn is
-// followed or was just answered: the hub draws the first and leaves the finished push out for the second.
-func TestChannelsReportMarksAndTurns(t *testing.T) {
-	s := newTestService(t, newFakeHub().withMachine())
-	now := time.Date(2026, 11, 4, 10, 0, 0, 0, time.UTC)
-	s.chans.now = func() time.Time { return now }
-	s.noteChannelConversation("wechat", "server", "c1")
-	time.Sleep(2 * time.Millisecond)
-	s.noteChannelConversation(channel.Feishu, "server", "c1")
-	s.chans.mu.Lock()
-	s.loadChannelStateLocked(context.Background())
-	s.chans.st.Runs = append(s.chans.st.Runs, &channel.Run{ID: "r1", Channel: "wechat", MachineID: "server", SessionID: "c2"})
-	s.chans.answered = map[[2]string]time.Time{{"server", "c3"}: now.Add(-time.Minute), {"server", "old"}: now.Add(-2 * time.Hour)}
-	s.chans.mu.Unlock()
-	r := s.channelsReport()
-	if r == nil || len(r.Marks) != 1 || r.Marks[0].SessionID != "c1" || len(r.Marks[0].Channels) != 2 || r.Marks[0].Channels[0] != channel.Feishu {
-		t.Fatalf("marks %+v", r)
-	}
-	if len(r.Turns) != 2 || r.Turns[0].SessionID != "c2" || !r.Turns[0].Answered.IsZero() || r.Turns[1].SessionID != "c3" || r.Turns[1].Answered.IsZero() {
-		t.Fatalf("turns %+v", r.Turns)
 	}
 }
 
@@ -534,7 +483,8 @@ func TestReadTurnOverTheBus(t *testing.T) {
 		{ID: "a4", Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "the whole…", FullSize: 16},
 	}}
 	s := withSettings(t, f, New(Options{Hub: h, Store: func() Store { return &memStore{} }, Logf: testLogf(t)}))
-	rd, err := s.readTurn(context.Background(), &channel.Run{MachineID: "server", SessionID: "s1", MsgIDs: []string{"wechat-1"}})
+	run := &channel.Run{MachineID: "server", SessionID: "s1", MsgIDs: []string{"wechat-1"}}
+	rd, err := s.transcript(run).ReadTurn(context.Background(), run)
 	if err != nil || !rd.Found || rd.Answer != "the whole answer" || rd.Last != 4 {
 		t.Fatalf("%+v %v", rd, err)
 	}
@@ -653,24 +603,6 @@ func TestChannelsReadFailureNeverOverwrites(t *testing.T) {
 	_, _ = store.Setting(ctx, botStateKey, &bot)
 	if !slices.Contains(bot.Seen, "om_new") || bot.Pairing == nil || *bot.Pairing != pairing || bot.Threads["om_old"] == nil {
 		t.Fatalf("the chat's state: %s", stored()[botStateKey])
-	}
-}
-
-// The bot's cards and lines read in the user's language; without one they are Chinese.
-func TestBotTextInLanguages(t *testing.T) {
-	yes := true
-	if got := resolutionText(i18n.En, proto.Interaction{}, proto.Resolution{Approve: &yes, Mode: "acceptEdits"}); got != "Approved, auto-accepting edits" {
-		t.Fatal(got)
-	}
-	if got := resolutionText("", proto.Interaction{}, proto.Resolution{Approve: &yes}); got != "已批准" {
-		t.Fatal(got)
-	}
-	bash := proto.Item{Kind: proto.KindToolUse, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"go test ./..."}`)}
-	if got := turnread.BotStep(i18n.Ja, bash); got != "実行 `go test ./...`" {
-		t.Fatal(got)
-	}
-	if err := botAllowed(i18n.Ja, FeishuFeatures{}, botTarget{Kind: targetMain}); err == nil || !strings.Contains(err.Error(), "Larkボット") {
-		t.Fatal(err)
 	}
 }
 
@@ -803,19 +735,6 @@ func TestFeishuOpenButtonNeedsAWebAddress(t *testing.T) {
 		if hasLink && !strings.Contains(card, `"default_url":"https://hub.example.com/persona/a1"`) {
 			t.Fatalf("link %s", card)
 		}
-	}
-}
-
-// A turn that ended without words says why, when the conversation says; otherwise the plain line as before.
-func TestEmptyAnswerSaysWhyItStopped(t *testing.T) {
-	if got := emptyAnswer("zh-Hans", "API 错误：overloaded"); got != "这一轮没有文字回答就停了：API 错误：overloaded" {
-		t.Fatalf("with a reason: %q", got)
-	}
-	if got := emptyAnswer("zh-Hans", " "); got != "（这一轮没有文字回答）" {
-		t.Fatalf("without: %q", got)
-	}
-	if got := emptyAnswer("en", "已中断"); !strings.Contains(got, "stopped without a text answer: 已中断") {
-		t.Fatalf("en: %q", got)
 	}
 }
 
@@ -1115,7 +1034,7 @@ func TestNewConversationsFirstMessageFoldedIsAnswered(t *testing.T) {
 	if len(runs) != 1 || runs[0].ID != "fb_om2" || len(runs[0].Folded) != 1 {
 		t.Fatalf("runs %+v", runs)
 	}
-	rd, err := s.readTurn(context.Background(), &runs[0])
+	rd, err := s.transcript(&runs[0]).ReadTurn(context.Background(), &runs[0])
 	if err != nil || !rd.Found || rd.Answer != "first answer\n\nsecond answer" {
 		t.Fatalf("%+v %v", rd, err)
 	}

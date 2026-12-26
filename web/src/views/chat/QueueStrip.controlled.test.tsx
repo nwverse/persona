@@ -43,6 +43,9 @@ vi.mock("../../lib/message-send", () => ({
 }));
 vi.mock("../../lib/store", () => ({
   useStore: mocks.useStore,
+  // the default panel's photos ask whether the hub and the computer are reachable (ChatPicture.tsx)
+  subscribe: () => () => {},
+  getState: () => ({ conn: "online", machines: [] }),
 }));
 vi.mock("./queue-restore", () => ({
   restoreQueued: mocks.restoreQueued,
@@ -224,6 +227,7 @@ describe("QueueStrip and QueuePanel with controlled props", () => {
     });
 
     // Delete uses onEditQueue + onNotify without restoring and hides at once.
+    onEditQueue.mockResolvedValueOnce({ queue: ["Second message"] });
     click(within(0, "[data-queue-delete]"));
     expect(rows()).toHaveLength(0);
     await flush();

@@ -7,6 +7,8 @@
 // three pinned, two shown); the complete list the block reads comes first.
 import { useMemo } from "react";
 import { t } from "../../i18n";
+import { omitListedBotHomes } from "../../lib/agent-bot";
+import { sessionRowKey } from "../../lib/child-sessions";
 import { activityOf, sessionTitle, shortTime } from "../../lib/format";
 import { agentKey, pinnedSessions } from "../../lib/pins";
 import { navigate, useRoute } from "../../lib/router";
@@ -16,15 +18,20 @@ import { useStore } from "../../lib/store";
 import type { Session } from "../../lib/types";
 import { rowKey, useActiveKey } from "../SidebarParts";
 import { cx, Menu, useMenu, type MenuItem } from "../../ui/atoms";
-import { Icon } from "../../ui/icons";
+import { countUse } from "../../lib/ui-placement-activation";
+import { PinnedQuickChipFace } from "../SidebarLazyAtoms";
+import { useSidebarBotHomes } from "./bot-homes";
 
 export default function PinnedQuickChip({ onNavigate, sessions: complete, className, countClassName, placementId }: { onNavigate?: () => void; /** The complete list, where the block reads it: rows the store's paged ones may lack. */ sessions?: Session[]; /** The title row's icon button and its count (Sidebar.tsx PIN_BUTTON, TITLE_COUNT). */ className?: string; countClassName?: string; placementId?: string }) {
   const own = useAgentSessions();
+  const botHomeKeys = useSidebarBotHomes(true);
   const sessions = useMemo(() => {
-    if (!complete) return own;
-    const listed = new Set(complete.map(agentKey));
-    return [...complete, ...own.filter((s) => !listed.has(agentKey(s)))];
-  }, [complete, own]);
+    const merged = !complete ? own : (() => {
+      const listed = new Set(complete.map(agentKey));
+      return [...complete, ...own.filter((s) => !listed.has(agentKey(s)))];
+    })();
+    return omitListedBotHomes(merged, botHomeKeys);
+  }, [complete, own, botHomeKeys]);
   const pins = useStore((s) => s.pins);
   const pinned = useMemo(() => (pins ? pinnedSessions(sessions, pins) : []), [sessions, pins]);
   const menu = useMenu();
@@ -41,8 +48,9 @@ export default function PinnedQuickChip({ onNavigate, sessions: complete, classN
     hint: s.updated_at ? shortTime(s.updated_at) : undefined,
     current: rowKey(s) === activeKey,
     onSelect: () => {
+      if (placementId) countUse(placementId);
       // the list stays where the reader left it: no jump up to the Pinned group
-      holdSidebarScroll(`s:${agentKey(s)}`);
+      holdSidebarScroll(sessionRowKey(s.machine_id, s.session_id));
       navigate({ name: "session", mid: s.machine_id, sid: s.session_id });
       onNavigate?.();
     },
@@ -60,11 +68,7 @@ export default function PinnedQuickChip({ onNavigate, sessions: complete, classN
         onClick={menu.open}
         className={cx(className, "text-ink-3", menu.anchor && "bg-hover")}
       >
-        <span className="relative shrink-0">
-          <Icon name="pin" size={12} stroke={2} />
-          {needs && <span aria-hidden data-pinned-quick-needs className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-attention ring-1 ring-canvas" />}
-        </span>
-        <span className={countClassName}>{pinned.length}</span>
+        <PinnedQuickChipFace count={pinned.length} needs={needs} countClassName={countClassName} />
       </button>
       {menu.anchor && <Menu anchor={menu.anchor} onClose={menu.close} align="right" width={320} header={label} items={items} />}
     </>

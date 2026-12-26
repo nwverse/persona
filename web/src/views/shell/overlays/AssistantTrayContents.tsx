@@ -1,24 +1,32 @@
 import { useRpgRoleIcons } from "../../../ui/RpgRoleIcon";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { rolePipelineInConversation, rolePipelineVisibleInDock } from "../../assistant/role-pipeline-open";
+import { rolePipelineNeedsOwner } from "../../assistant/role-pipeline-attention";
 import type { AssistantView } from "../../../lib/extension-wire";
 import { summaryStatus } from "../../../lib/summary-card";
 import { LiveCard } from "../../../ui/AssistantCard";
 import { t } from "../../../i18n";
-import { needsYouBySupervisor, type AssistantEntries, type NeedsYouItem, type RunningTask } from "../../../lib/assistant-entries";
+import { conversationHandedOutIds, type AssistantEntries, type NeedsYouItem, type RunningTask } from "../../../lib/assistant-entries";
+import { needsYouBySupervisor } from "../../../lib/assistant-entries-tray";
 import { buildRowSteps, partitionRunningDetails, sanitizeOneLine, type QueuedRunningTask } from "../../../lib/assistant-overview";
-import { backgroundWorkLine, type BackgroundWork } from "../../../lib/background-work";
+import { type BackgroundWork } from "../../../lib/background-work";
+import { backgroundWorkLine } from "../../../lib/background-work-line";
 import { field, useFeed } from "../../../lib/feed";
 import { clearFinishedBatch, unclearFinishedBatch } from "../../../lib/finished-cleared";
 import { sessionTitle } from "../../../lib/format";
 import { openAgent, openTask } from "../../../lib/handoff";
 import { navigate } from "../../../lib/router";
 import { interactionKicker } from "../../../lib/row-line";
+import { overlayAbove } from "../../../lib/overlay-open";
 import { moveDecisionFocus } from "../../assistant/decision-option-keys";
 import { focusOpenedPermission } from "../../chat/permission-action-keys";
 import { EDITABLE } from "../../../lib/shortcuts";
 import { stateName } from "../../../lib/state-labels";
 import { useStore } from "../../../lib/store";
-import { openAsk, personalVerificationAsk } from "../../../lib/todos";
+import { openAsk } from "../../../lib/todos";
+import { personalVerificationAsk } from "../../../lib/todos-ask";
+import { rowDecisionAsk } from "../../../lib/decision-card";
+import { ownerDeliveryApproval } from "../../../lib/todo-triage";
 import { latestReview, reviewState } from "../../../lib/supervision";
 import { acceptanceRecheckText } from "../../assistant/acceptance-recheck";
 import { useCachedDirectionNames } from "../../../lib/direction-names";
@@ -34,7 +42,7 @@ import { StatusMark } from "../../../ui/StatusMark";
 import { cardLine } from "../../chat/dock";
 import { TaskActivityDetail } from "../../assistant/TaskActivityDetail";
 import type { AssistantTray } from "../../assistant/Tasks";
-import { AssistantReviewRow, FinishedTasks, isDecision, NeedsYouBody, OpenEntry, openWaitingSession, ParkedTasks, ProgressTaskRow, waitingSessionTitle, waitsLabel, WrapUpTasks } from "../../assistant/TaskRows";
+import { AssistantReviewRow, FinishedTasks, isDecision, NeedsYouBody, openWaitingSession, ParkedTasks, ProgressTaskRow, waitingSessionTitle, waitsLabel, WrapUpTasks } from "../../assistant/TaskRows";
 import { DisclosureChevron } from "../../../ui/Disclosure";
 import { DisclosureBody, DisclosureHeader } from "../../../ui/DisclosureSection";
 import { conversationTitle } from "../../assistant/conversations";
@@ -42,16 +50,19 @@ import { shortSourceName, SOURCE_INLINE, SOURCE_NARROW, taskSourceId } from "../
 import { TaskProvenance, TaskSourceLabel } from "../../assistant/TaskSourceLabel";
 import { interactionTime, needsYouTime, needsYouTimeParts, type NeedsYouTime } from "../../../lib/needs-you-time";
 import { subscribeVerifyDrawer, verifyDrawerEnabled } from "../../../lib/labs";
+import { taskStory, taskStoryDecisionLine, taskStoryVerificationLine, type StoryConfidence } from "../../../lib/task-story";
 import { openPanel } from "../../../lib/panel";
 
 const VerifyDrawer = lazy(() => import("../../assistant/VerifyDrawer").then((module) => ({ default: module.VerifyDrawer })));
 const RolePipelineMiniRail = lazy(() => import("../../assistant/RolePipelineMiniRail"));
+const EMPTY_FEED: never[] = [];
+const EMPTY_CARDS: never[] = [];
 
 /** What a Needs you row says folded (#5569): its mark, the title and, under it, what it waits for, with the kind at the
  *  end. Every task folds (#24596): one that only waits or did not start too, its Continue, Retry and Remove in its
  *  opened row, and a failed start or a cut-off task keeps its danger wash folded (`danger`, #8237). None for the rows
  *  that are one line already (an Agent with no question, a verification whose Pass round has not arrived). */
-function foldedRow(item: NeedsYouItem, calmVerify = false): { title: string; line?: string; kicker: string; danger?: boolean } | undefined {
+function foldedRow(item: NeedsYouItem, calmVerify = false): { title: string; line?: string; kicker: string; danger?: boolean; confidence?: StoryConfidence } | undefined {
   // A standalone sessionless card renders its full approval/answer body directly; there is no task title to fold under.
   if (item.kind === "card") return undefined;
   if (item.kind === "plan") {
@@ -61,6 +72,12 @@ function foldedRow(item: NeedsYouItem, calmVerify = false): { title: string; lin
   if (item.kind === "message") return { title: [field(item.item, "sender"), field(item.item, "chat")].filter(Boolean).join(" · ") || t("assistant-tasks.task_fallback"), line: field(item.item, "text"), kicker: stateName("needs_you") };
   if (item.kind === "agent") return item.asks.length ? { title: waitingSessionTitle(item.session), line: cardLine(item.asks[0]), kicker: interactionKicker(item.asks[0]) } : undefined;
   if (item.asks.length) return { title: item.todo.title, line: cardLine(item.asks[0]), kicker: interactionKicker(item.asks[0]) };
+  if (!item.approvalElsewhere && ownerDeliveryApproval(item.todo)) {
+    const decision = rowDecisionAsk(item.todo, item.decisionDeferred);
+    return decision
+      ? { title: item.todo.title, line: decision.verdict, kicker: stateName("needs_you") }
+      : { title: item.todo.title, line: item.todo.delivery?.gate, kicker: t("assistant-tasks.delivery_ok") };
+  }
   // In the urgent Needs-you tray a verification whose Pass round has not arrived is already one line (the body's
   // open-task button), so it has no folded form. The calm To verify tray keeps its folded note + one-click Pass.
   if (!calmVerify && reviewState(item.todo) === "user_check" && !personalVerificationAsk(item.todo)) return undefined;
@@ -68,9 +85,13 @@ function foldedRow(item: NeedsYouItem, calmVerify = false): { title: string; lin
   // a decision held for the briefing says so folded too (#5803): why it did not ring
   if (isDecision(item.todo)) {
     const review = latestReview(item.todo.supervision);
-    return { title: item.todo.title, line: ask?.verdict || review?.reason || review?.note, kicker: ask?.for_briefing === true ? t("todos.ask_held") : stateName("needs_you") };
+    return { title: item.todo.title, line: taskStoryDecisionLine(item.todo, Date.now()) || ask?.verdict || review?.reason || review?.note, kicker: ask?.for_briefing === true ? t("todos.ask_held") : stateName("needs_you") };
   }
-  if (reviewState(item.todo) === "user_check") return { title: item.todo.title, line: acceptanceRecheckText(item.todo.supervision) || ask?.verdict || item.todo.supervision?.reviews?.at(-1)?.note, kicker: t(item.todo.supervision?.acceptance_recheck ? "assistant-brief.recheck_waiting" : "assistant-tasks.review_user_check") };
+  if (reviewState(item.todo) === "user_check") {
+    const recheck = acceptanceRecheckText(item.todo.supervision);
+    const confidence = recheck ? undefined : taskStory({ todo: item.todo, now: Date.now() }).claimedResult?.confidence;
+    return { title: item.todo.title, line: recheck || taskStoryVerificationLine(item.todo, Date.now()) || ask?.verdict || item.todo.supervision?.reviews?.at(-1)?.note, kicker: t(item.todo.supervision?.acceptance_recheck ? "assistant-brief.recheck_waiting" : "assistant-tasks.review_user_check"), confidence };
+  }
   if (ask) return { title: item.todo.title, line: ask.verdict, kicker: ask.for_briefing === true ? t("todos.ask_held") : stateName("needs_you") };
   return { title: item.todo.title, kicker: waitsLabel(item.todo, item.status), danger: item.status === "failed" || item.status === "interrupted" };
 }
@@ -157,7 +178,8 @@ function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, ve
   }, [open]);
   const steps = item.kind === "task" ? item.steps : undefined;
   const firstStep = steps?.[0];
-  const showStep = firstStep && item.kind === "task" && !item.asks.length && !openAsk(item.todo) && !isDecision(item.todo);
+  const showStep = firstStep && item.kind === "task" && !item.asks.length && !openAsk(item.todo) && !isDecision(item.todo) &&
+    (item.approvalElsewhere || !ownerDeliveryApproval(item.todo));
   const shown = showStep ? firstStep : item;
   // where the task the row shows came from (#18618), unless the Needs you group heading it sits under names that one
   const source = shown.kind === "task" ? taskSourceId(shown.todo, conversation) : undefined;
@@ -183,9 +205,13 @@ function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, ve
       else openTask(shown.todo.id);
     } : undefined;
   const line = !open && folded.line && folded.line !== folded.kicker ? folded.line : undefined;
-  const time = !open ? needsYouTime(shown) : undefined;
-  const decisionTitle = open && shown.kind === "task" && isDecision(shown.todo);
-  const choiceStart = decisionTitle && !verify && !window.personaDesktop && !steps?.some(step => step !== shown);
+  const lineTone = folded.confidence === "reported" ? "text-orange" : folded.confidence === "unknown" ? "text-ink-3" : "text-ink-2";
+  const delivery = shown.kind === "task" && ownerDeliveryApproval(shown.todo);
+  const deliveryDecision = delivery && !shown.approvalElsewhere && rowDecisionAsk(shown.todo, shown.decisionDeferred);
+  const time = !open && (!delivery || deliveryDecision || shown.asks.length) ? needsYouTime(shown) : undefined;
+  const decisionTitle = open && shown.kind === "task" && isDecision(shown.todo) && (!delivery || Boolean(deliveryDecision));
+  const choiceStart = decisionTitle && shown.kind === "task" && shown.asks.length === 0 &&
+    !verify && !window.personaDesktop && !steps?.some(step => step !== shown);
   const nameWrap = decisionTitle ? "[overflow-wrap:anywhere] sm:truncate" : "truncate";
   const directionPill = (cls: string) => directionLabel ? (
     <span data-needs-direction={directionId} title={directionLabel} className={cx(pillClass({ tone: "outline" }), "max-w-full text-ink-2", cls)}>
@@ -203,14 +229,14 @@ function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, ve
         </span>
         <span className="flex min-w-0 items-start gap-1.5">
           {sourceTodo ? <TaskSourceLabel todo={sourceTodo} conversation={conversation} className={SOURCE_NARROW} /> : directionPill(SOURCE_NARROW)}
-          {line && <span className="min-w-0 flex-1 truncate text-xs text-ink-2">{line}</span>}
+          {line && <span data-story-confidence={folded.confidence} className={cx("min-w-0 flex-1 truncate text-xs", lineTone)}>{line}</span>}
         </span>
         {time && <NeedsYouTimeLine key={`${time.since}|${time.deadline}`} time={time} />}
       </span>
     ) : (
       <span className="min-w-0 flex-1">
         <span className={cx("block font-semibold", nameWrap)}>{folded.title}</span>
-        {line && <span className="block truncate text-xs text-ink-2">{line}</span>}
+        {line && <span data-story-confidence={folded.confidence} className={cx("block truncate text-xs", lineTone)}>{line}</span>}
         {time && <NeedsYouTimeLine key={`${time.since}|${time.deadline}`} time={time} />}
       </span>
     )}
@@ -257,8 +283,7 @@ function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, ve
       )}
       {steps?.filter((step) => step !== shown).map((step) => (
         <div key={openKey(step)} className="flex min-w-0 flex-col gap-1">
-          <OpenEntry title={step.todo.title} onOpen={() => openTask(step.todo.id)} />
-          <NeedsYouBody item={step} nested onOpenChat={onOpenChat} tray />
+          <NeedsYouBody item={step} nested step onOpenChat={onOpenChat} tray />
         </div>
       ))}
     </div>
@@ -518,7 +543,8 @@ function useTrayDismiss(panel: React.RefObject<HTMLElement | null>, close: () =>
     if (!section || !root) return;
     const dock = root.closest("[data-chat-dock-above]");
     const pane = root.closest("[data-chat-pane]");
-    const overlaid = () => document.querySelector(":is([role=dialog],[role=menu],[role=alertdialog]):not(:is([data-closing],[inert],[hidden],.hidden),:is([data-closing],[inert],[hidden],.hidden) *)");
+    // A dialog/menu above this tray blocks its dismissal; the narrow side panel hosting the tray does not.
+    const overlaid = () => overlayAbove(section);
     const editing = () => section.querySelector(`[data-needs-open] :is(${EDITABLE}):focus-within, [data-needs-open] [data-pending-card] :is(:checked,[aria-pressed=true])`) ||
       Array.from(section.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("[data-needs-open] :is(textarea,input:not([type=radio],[type=checkbox],[type=button]),[contenteditable=true])"))
         .some((el) => el.value ?? el.textContent);
@@ -619,6 +645,9 @@ export function AssistantTrayContents({ tray, id, label, count, openTodos, close
     [useSummaries, sessionSummaries, sessionsByMachine],
   );
   const plans = useFeed((s) => s.plans);
+  const cards = useFeed((s) => s.taskCards[conversation] ?? EMPTY_CARDS);
+  const feedItems = useFeed((s) => s.feeds[conversation] ?? EMPTY_FEED);
+  const handedOut = useMemo(() => conversationHandedOutIds(conversation, cards, feedItems, plans), [conversation, cards, feedItems, plans]);
   const manager = useShownManager();
   const running = tray === "running";
   const progress = useMemo(() => {
@@ -656,19 +685,15 @@ export function AssistantTrayContents({ tray, id, label, count, openTodos, close
   };
   const rolesOn = useStore((s) => s.assistant?.collaboration_roles === true);
   const pipelines = rolesOn ? todos.filter((todo) => {
-    if (todo.done_at || !todo.role_pipeline) return false;
-    const state = todo.role_pipeline.state;
-    if (state === "completed" || state === "cancelled") return false;
     if (manager && !sameManager(todo.manager, manager)) return false;
-    if (directWaiting) return true;
-    return (
-      todo.effective_direction_id === conversation ||
-      todo.direction_id === conversation ||
-      todo.supervision?.supervisor === conversation ||
-      todo.origin === conversation
-    );
+    if (!rolePipelineVisibleInDock(todo)) return false;
+    return rolePipelineInConversation(todo, conversation, directWaiting, handedOut);
   }) : [];
-  const pipelineReworks = pipelines.filter((t) => t.role_pipeline?.state === "rework" || t.role_pipeline?.state === "needs_user").length;
+  const pipelineNeeds = pipelines.filter(rolePipelineNeedsOwner).length;
+  const pipelineReworks = pipelines.filter((todo) => {
+    const state = todo.role_pipeline?.effective_state ?? todo.role_pipeline?.state;
+    return state === "rework";
+  }).length;
   const needsRow = (item: NeedsYouItem, group?: string) => {
     const key = openKey(item);
     return <NeedsYouRow key={item.key} item={item} conversation={conversation} group={group} open={openRows.has(key)} onToggle={() => toggleRow(key)} onOpenChat={close} />;
@@ -684,8 +709,11 @@ export function AssistantTrayContents({ tray, id, label, count, openTodos, close
           {count > 0 && <span data-tray-count className="font-normal tabular-nums text-ink-3">{" · "}{count}</span>}
         </h2>
         {tray === "running" && pipelines.length > 0 && (
-          <span data-pipeline-pulse className="shrink-0 whitespace-nowrap rounded-full border border-line bg-inset px-2 py-0.5 text-submeta text-ink-2">
-            {t("role-pipeline.pulse", { count: pipelines.length })}{pipelineReworks ? t("role-pipeline.pulse_rework", { reworks: pipelineReworks }) : ""}
+          <span data-pipeline-pulse data-pipeline-needs={pipelineNeeds} className={cx("shrink-0 whitespace-nowrap rounded-full border px-2 py-0.5 text-submeta",
+            pipelineNeeds > 0 ? "border-orange/35 bg-orange-tint text-orange" : "border-line bg-inset text-ink-2")}>
+            {t("role-pipeline.pulse", { count: pipelines.length })}{pipelineNeeds > 0
+              ? t("role-pipeline.pulse_needs", { needs: pipelineNeeds })
+              : pipelineReworks ? t("role-pipeline.pulse_rework", { reworks: pipelineReworks }) : ""}
           </span>
         )}
         {selectedVerify && <Button tone="quiet" size="sm" icon="arrowUpRight" className="touch-hit" onClick={expandVerify}>{t("assistant-tasks.verify_expand_panel")}</Button>}

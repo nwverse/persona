@@ -5,10 +5,15 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/dialogwire"
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -102,4 +107,45 @@ func (a *SwitchAdmission) Check(ctx context.Context, params json.RawMessage, uid
 		return map[string]bool{"held": ok}, nil
 	}
 	return map[string]string{"proof": a.inspect(ctx, verify)}, nil
+}
+
+// TerminalBlocksSwitch checks the host observation before the display merge.
+// A new pane can already be working while it waits for a session binding.
+func TerminalBlocksSwitch(a host.Agent) bool {
+	quiet := func(status string) bool {
+		return status == proto.StatusIdle || status == proto.StatusDone || status == proto.StatusOffline
+	}
+	if a.Agent == "" || a.PaneID == "" || a.RestoreFailed || a.Attention != "" || !quiet(a.AgentStatus) ||
+		(a.TurnStatus != "" && !quiet(a.TurnStatus)) {
+		return true
+	}
+	p := a.OSC7501
+	return p != nil && p.State != dialogwire.OSC7501Idle && p.State != dialogwire.OSC7501Done
+}
+
+// NoServerHost is a terminal host that can tell "its server does not run" from "it cannot be asked", by the error its
+// strict snapshot gave.
+type NoServerHost interface {
+	NoServer(ctx context.Context, err error) bool
+}
+
+// NoServer reports whether err, h's strict answer, means that h has no terminals because no server of its runs. Only
+// the idle check asks: what cleans up after a session refuses such an answer, as a wrong yes there deletes files.
+func NoServer(ctx context.Context, h host.Host, err error) bool {
+	s, ok := h.(NoServerHost)
+	return ok && err != nil && s.NoServer(ctx, err)
+}
+
+// StrictAnswer is why the answer of the terminal host kind is no evidence of what runs in it; nil: it is. A host that
+// is not running answered: it has no terminals. For the idle check an agent at work, or perhaps at work, is a no too.
+func StrictAnswer(kind string, agents []host.Agent, full bool, err error, idle bool) error {
+	switch {
+	case err != nil && !errors.Is(err, host.ErrNotRunning):
+		return fmt.Errorf("incomplete host inventory %s: %w", kind, err)
+	case idle && slices.ContainsFunc(agents, TerminalBlocksSwitch):
+		return fmt.Errorf("terminal host %s has active or uncertain work", kind)
+	case err == nil && !full:
+		return fmt.Errorf("incomplete host inventory %s: full snapshot unavailable", kind)
+	}
+	return nil
 }

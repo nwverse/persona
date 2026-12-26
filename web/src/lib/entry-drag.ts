@@ -3,7 +3,7 @@
 // file). The pure parts — what a row carries, the path as the target sees it, whether the drop goes through. The
 // terminal's side is in views/session/terminal/feed.ts, the composer's in views/shell/chat/Composer.tsx.
 import { dragHasFiles, escapePastePath } from "./paste-path";
-import { below } from "./files";
+import { below } from "./file-links";
 import { t } from "../i18n";
 
 /** The drag type of a Files panel entry (Moshi's is `application/x-moshi-file`). */

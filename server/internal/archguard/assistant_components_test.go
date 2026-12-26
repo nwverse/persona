@@ -28,7 +28,7 @@ var componentHooks = []struct {
 	decls int
 }{
 	{"internal/assistant/knowledge/hooks.go", 3},      // the root's iMessage, recording- and knowledge-history-module tests (#22547, #22701)
-	{"internal/assistant/models/hooks.go", 8},         // the root's integration tests that seed the models' state, and TestMain's rediscovery waits (#23574)
+	{"internal/assistant/models/hooks.go", 6},         // the root's integration tests that seed the models' state, and TestMain's rediscovery waits (#23574)
 	{"internal/assistant/views/hooks.go", 10},         // the root's integration tests on the views' state and retry waits (#23800), and the view errors' bounds (#7891)
 	{"internal/assistant/schedule/hooks.go", 7},       // the root's integration tests that seed the schedule's state, set its two clocks and its turn poll (#23799)
 	{"internal/assistant/availability/hooks.go", 2},   // the root's integration tests that read the owner's waits through the Service (#24055)
@@ -67,8 +67,8 @@ var componentHooks = []struct {
 	// the root's review call test: how long a review call is listed at the longest, when the next call is over, and
 	// the sweep's stop (#7891)
 	{"internal/assistant/livecalls/hooks.go", 3},
-	// the root's place tests: the bound on the places the limit test fills up to, and the book a use takes (#7891)
-	{"internal/assistant/savedplaces/hooks.go", 2},
+	// the root's place limit test: the bound on the places it fills up to (#7891)
+	{"internal/assistant/savedplaces/hooks.go", 1},
 	// the root's busy Lark /agent conversation test: the one switch it queues (#7891)
 	{"internal/assistant/larkagentmodel/hooks.go", 1},
 	// the root's scheduled work queue test: the settings of the shared resources' definitions and of a resource's
@@ -76,8 +76,6 @@ var componentHooks = []struct {
 	{"internal/assistant/sharedresources/hooks.go", 2},
 	// the root's BotMux owner suggestions test: the suggestion it decodes and the fan-out's bound (#7891)
 	{"internal/assistant/botmuxowner/hooks.go", 2},
-	// the root's question read marks test: the bounds of one POST it goes one past (#7891)
-	{"internal/assistant/questionreads/hooks.go", 2},
 	// the root's missing reply test after a restart: the recheck of one conversation, run at once (#7891)
 	{"internal/assistant/missingreply/hooks.go", 1},
 	// the root's dictation stop test: the stop's wait it shortens (#7891)

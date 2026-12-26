@@ -20,7 +20,7 @@ import (
 
 // Host is what Tell Health takes from the rest of the assistant: the platform's base and its routes, and what it asks
 // of the settings, the conversations and the starts in its own words (docs/server/architecture.md "The assistant root
-// package"). The root's healthtell_wire.go implements it.
+// package"). kernel/assembly implements it with narrow root callbacks.
 type Host interface {
 	platform.Base
 	platform.Routes
@@ -53,10 +53,20 @@ type Host interface {
 	UserSpoke(ctx context.Context, ref assistantwire.SessionRef)
 }
 
+// Option configures explicit collaborator hooks on a Component.
+type Option func(*Component)
+
+// WithHealthDisabled wires the gate reporting whether Health delivery is switched off.
+func WithHealthDisabled(fn func() bool) Option {
+	return func(c *Component) { c.healthDisabled = fn }
+}
+
 // Component is Tell Health on a Host, with the delivery loop's wake and the training chat's lock the Service held
 // before the move.
 type Component struct {
-	host Host
+	host           Host
+	claim          ClaimHost
+	healthDisabled func() bool
 
 	healthTells wake // wakes the delivery loop when a sentence comes in
 	// mainChatLock is a one-token semaphore serializing main-chat selection, delivery and adoption. A channel lets
@@ -65,9 +75,19 @@ type Component struct {
 	trainingChatMu sync.Mutex // KeepTrainingChat's read and write of the training chat, one at a time
 }
 
-// New is Tell Health on h.
-func New(h Host) *Component {
-	return &Component{host: h, healthTells: make(wake, 1), mainChatLock: make(chan struct{}, 1)}
+// New is Tell Health on h with any explicit collaborator options.
+func New(h Host, opts ...Option) *Component {
+	c := &Component{host: h, healthTells: make(wake, 1), mainChatLock: make(chan struct{}, 1)}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}
+
+func (c *Component) isHealthDisabled() bool {
+	return c.healthDisabled != nil && c.healthDisabled()
 }
 
 // wake wakes the delivery loop: buffered, so a kick never waits and the kicks that come while a round runs fold into

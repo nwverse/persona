@@ -46,6 +46,29 @@ func TestLauncherMatrix(t *testing.T) {
 	}
 }
 
+func TestStartTakesModesForAdvertisedList(t *testing.T) {
+	listed := proto.PermissionModeSetOf(proto.ModeDefault, proto.ModePlan, proto.ModeBypass)
+	for _, tc := range []struct {
+		agent  string
+		listed proto.PermissionModeSet
+		want   bool
+	}{
+		{"pi", 0, false},
+		{"pi", listed, true},
+		{"omp", listed, false},
+		{"traex", listed, false},
+		{"claude", 0, true},
+		{"codex", 0, true},
+		{"cursor", 0, true},
+		{"agy", 0, true},
+		{"future", 0, true},
+	} {
+		if got := StartTakesModesFor(tc.agent, tc.listed); got != tc.want {
+			t.Errorf("StartTakesModesFor(%q, %v) = %v, want %v", tc.agent, tc.listed.List(), got, tc.want)
+		}
+	}
+}
+
 func TestPurposeMatrix(t *testing.T) {
 	for _, tc := range []struct {
 		purpose, agent, mode string
@@ -117,5 +140,15 @@ func TestLauncherPurposes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCursorAssistantPurpose(t *testing.T) {
+	allowed := []string{"assistant", PurposeMain}
+	for _, p := range []string{"assistant", PurposeMain, PurposeSupervise, PurposeAgent, "lark.agent", "meeting.room", "schedule", "task.edit"} {
+		want := slices.Contains(allowed, p)
+		if got := CursorAssistantPurpose(p); got != want {
+			t.Errorf("CursorAssistantPurpose(%q) = %v, want %v", p, got, want)
+		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -117,7 +118,12 @@ func (c *Component) MainChatFitState(ctx context.Context, machine, name string, 
 		return MainChatFitResult{Fit: MainChatFits, Verified: true}
 	}
 	ctx = WithUnhidden(WithSettingsMemo(ctx), name)
-	if m, managed := c.ManagedNamed(ctx, name); managed { // the same on every machine in its scope, except managed agy (needs the agy runtime there)
+	if m, managed := c.ManagedOn(ctx, machine, name); managed { // the same on every machine in its scope, except managed agy (needs the agy runtime there)
+		if m.Local && c.localNodeOutdated(machine) { // refused, never gone: nothing runs in its place
+			if err := c.LauncherScopeErr(ctx, machine, name); LocalNodeRefused(err) {
+				return MainChatFitResult{Fit: MainChatRefused, refusal: err, configRefusal: err}
+			}
+		}
 		if !c.UsableOn(ctx, m, machine) {
 			return MainChatFitResult{Fit: MainChatGone}
 		}
@@ -149,7 +155,7 @@ func (c *Component) MainChatFitState(ctx context.Context, machine, name string, 
 	if refresh {
 		cctx = WithLauncherRefresh(cctx)
 	}
-	picker, err := c.PickerLaunchers(cctx, machine)
+	picker, known, err := c.PickerLaunchersKnown(cctx, machine, "")
 	if err != nil {
 		if refresh {
 			return MainChatFitResult{Fit: MainChatGone, Transient: true, DiscoveryErr: err} // a failed retry is not recovery
@@ -165,7 +171,7 @@ func (c *Component) MainChatFitState(ctx context.Context, machine, name string, 
 	} else {
 		fits, fitErr = c.AssistantLaunchersOf(cctx, machine, picker)
 	}
-	hasOwnCatalog := slices.ContainsFunc(picker, func(l assistantwire.ConfiguredLauncher) bool {
+	hasOwnCatalog := known && slices.ContainsFunc(picker, func(l assistantwire.ConfiguredLauncher) bool {
 		source := compat.Source(l.Source)
 		return l.Source != "" && source != "persona" && source != "builtin"
 	})
@@ -225,6 +231,19 @@ func (c *Component) MainChatFitState(ctx context.Context, machine, name string, 
 			configRefusal: c.mainChatConfigRefusal(ctx, machine, label, launcherLabel(instead)),
 			Launchers:     fits,
 		}
+	}
+	if _, storedKnown := c.StoredLaunchersKnown(ctx); !storedKnown {
+		if refresh {
+			return MainChatFitResult{Fit: MainChatGone, Transient: true, Launchers: fits}
+		}
+		return MainChatFitResult{Fit: MainChatFits}
+	}
+	if d, hasDev := c.host.Device(ctx, machine); hasDev && !d.Online {
+		reconnErr := ReconnectingLauncherErrorOn(textfmt.FirstNonEmpty(d.Name, machine), apierr.ErrReconnecting)
+		if refresh {
+			return MainChatFitResult{Fit: MainChatGone, Transient: true, Launchers: fits, DiscoveryErr: reconnErr}
+		}
+		return MainChatFitResult{Fit: MainChatFits, DiscoveryErr: reconnErr}
 	}
 	return MainChatFitResult{Fit: MainChatGone, Transient: true, Launchers: fits}
 }
@@ -364,9 +383,14 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 		_, err := c.ExternalTarget(ctx, machine, name)
 		return "", err // never swap an explicit external selection
 	}
-	r := c.MainChatFitState(ctx, machine, name, false)
+	r, removed := c.fitOrRemoved(ctx, machine, name)
 	wait, fallbacks := c.LauncherRecovery(ctx, machine, name)
-	recovered := r.Fit == MainChatGone && r.Transient && wait > 0
+	recovered := r.Fit == MainChatGone && r.Transient && wait > 0 && !removed
+	if r.Fit != MainChatFits && sid != "" {
+		if switching, _ := c.conversationMoving(machine, sid); switching {
+			return "", nil // the message waits for the switch in the queue
+		}
+	}
 	if recovered {
 		c.host.Logf("[%s] resolved assistant launcher %s is missing; refreshing discovery for up to %s", machine, name, wait)
 		r = c.WaitMainChatLauncher(ctx, machine, name, wait)
@@ -374,23 +398,61 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	if recovered && sid != "" {
+		if switching, segment := c.conversationMoving(machine, sid); switching {
+			return "", nil
+		} else if segment != "" { // it switched while the message waited
+			return "", c.host.LogicalRefusal(ctx, "segment_clear_epoch_changed")
+		}
+	}
 	if r.Fit == MainChatFits {
 		model, _ := params["model"].(string)
-		if _, blocked := c.ModelQuotaUnavailable(ctx, machine, name, model); blocked {
+		if _, blocked := c.ModelQuotaUnavailableNow(ctx, machine, name, model); blocked {
 			return "", i18n.Err("assistant-start.model_quota_unavailable", i18n.Args{"model": model})
 		}
 		return "", nil
 	}
 	if r.DiscoveryErr != nil {
+		if IsLauncherQueryReconnecting(r.DiscoveryErr) {
+			d, _ := c.host.Device(ctx, machine)
+			return "", ReconnectingLauncherErrorOn(textfmt.FirstNonEmpty(d.Name, machine), r.DiscoveryErr)
+		}
 		return "", r.DiscoveryErr
+	}
+	if LocalNodeRefused(r.refusal) {
+		return "", r.refusal // the user updates that computer: no recovery fallback runs in its place
 	}
 	d, _ := c.host.Device(ctx, machine)
 	where := textfmt.FirstNonEmpty(d.Name, machine)
+	follows := !picked
+	// One that follows the default comes here when the message names a model: that goes to the default as it is set. The
+	// conversation may already run what stands in for it.
+	if from, known := c.host.Session(ctx, machine, sid); removed && known && (follows || from.Launcher == name) && !(c.policy != nil && c.policy.IsVisitorConversation(ctx, machine, sid)) {
+		t := c.sideTurn(ctx, machine, purpose, from, params)
+		if follows {
+			t.byDefault = true
+			t.askedModel, _ = params["model"].(string)
+		}
+		if follows = t.byDefault; follows || len(fallbacks) == 0 {
+			next, left, err := c.removedInstead(ctx, t, i18n.Args{"launcher": name, "machine": where})
+			if err != nil {
+				return "", err
+			}
+			if next != nil {
+				clear(params)
+				maps.Copy(params, next)
+				return "", nil
+			}
+			if left != "" && left != name && len(fallbacks) == 0 {
+				return "", i18n.Err("assistant-start.launcher_substitute_leaves_profile", i18n.Args{"launcher": name, "machine": where, "to": left})
+			}
+		}
+	}
 	if len(fallbacks) == 0 {
 		if r.refusal != nil {
 			return "", r.refusal
 		}
-		return "", i18n.Err("assistant-start.launcher_no_substitute", i18n.Args{"launcher": name, "machine": where})
+		return "", noSubstitute(i18n.Args{"launcher": name, "machine": where}, sid != "" && !follows)
 	}
 	launchers := r.Launchers
 	if !recovered && launchers == nil {
@@ -416,12 +478,12 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 	kind := c.MainChatLauncherKind(ctx, machine, name)
 	var from proto.Session // the session a message continues; a new conversation has none, nor a profile to keep
 	if sid != "" {
-		from, _ = c.host.Session(ctx, machine, sid)
+		var known bool
+		if from, known = c.host.Session(ctx, machine, sid); known && kind == "" && from.SourceKind != proto.SourceRuntime {
+			kind = AssistantKind(proto.SessionEngineAgent(from)) // a deleted launcher left nothing else to tell it by
+		}
 	}
-	to, left := c.mainChatInsteadFrom(ctx, d, name, kind, launchers, fallbacks, from.Launcher)
-	model, _ := params["model"].(string)
-	// An unreadable catalog normally keeps the requested model. A canceled request must never authorize a fallback.
-	kept := to != "" && model != "" && c.LauncherHasModel(WithLauncherPurpose(ctx, "assistant"), machine, to, model)
+	to, left := c.mainChatInsteadFrom(ctx, d, name, kind, launchers, fallbacks, from.Launcher, follows)
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -432,7 +494,28 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 		if r.refusal != nil {
 			return "", r.refusal
 		}
-		return "", i18n.Err("assistant-start.launcher_no_substitute", i18n.Args{"launcher": name, "machine": where})
+		return "", noSubstitute(i18n.Args{"launcher": name, "machine": where}, sid != "" && !follows)
+	}
+	return c.runInstead(ctx, machine, purpose, name, to, picked, params)
+}
+
+// noSubstitute refuses a message whose launcher can't run and has no substitute that can, and says where to choose another:
+// for a conversation with a launcher of its own (own) in that conversation, as changing the default does not move it.
+func noSubstitute(args i18n.Args, own bool) error {
+	if own {
+		return i18n.Err("assistant-start.launcher_no_substitute_own", args)
+	}
+	return i18n.Err("assistant-start.launcher_no_substitute", args)
+}
+
+// runInstead has params run on the owner's substitute to in place of launcher name, keeping their model where to has it,
+// and leaves the note that says so. params are changed only once everything is resolved.
+func (c *Component) runInstead(ctx context.Context, machine, purpose, name, to string, picked bool, params map[string]any) (note string, err error) {
+	model, _ := params["model"].(string)
+	// An unreadable catalog normally keeps the requested model. A canceled request must never authorize a fallback.
+	kept := model != "" && c.LauncherHasModel(WithLauncherPurpose(ctx, "assistant"), machine, to, model)
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	next := maps.Clone(params)
 	next["launcher"] = to
@@ -447,7 +530,8 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 	if err != nil {
 		return "", err
 	}
-	args := i18n.Args{"launcher": name, "machine": where, "to": to, "model": model}
+	d, _ := c.host.Device(ctx, machine)
+	args := i18n.Args{"launcher": name, "machine": textfmt.FirstNonEmpty(d.Name, machine), "to": to, "model": model}
 	key := "assistant-start.launcher_swapped"
 	if model != "" && !kept {
 		key = "assistant-start.launcher_swapped_model"
@@ -484,14 +568,15 @@ func WithLauncherNote(ctx context.Context) (context.Context, *string) {
 // candidate must currently run Assistant on the machine, have the same agent kind, and have no failed health check.
 // In particular, plain claude is not implicitly preferred or eligible. "" when no approved substitute fits.
 func (c *Component) MainChatInstead(ctx context.Context, d assistantwire.Device, name, kind string, launchers []assistantwire.ConfiguredLauncher, names []string) string {
-	to, _ := c.mainChatInsteadFrom(ctx, d, name, kind, launchers, names, "")
+	to, _ := c.mainChatInsteadFrom(ctx, d, name, kind, launchers, names, "", true)
 	return to
 }
 
 // mainChatInsteadFrom is MainChatInstead for a conversation whose session runs on from ("" for a new one): a substitute
-// that would move it out of from's managed private profile (LeavesPrivateProfile) is passed over for the next, as the
-// node would refuse every message on it (assistant_launcher_profile_switch). left is the first one passed over so.
-func (c *Component) mainChatInsteadFrom(ctx context.Context, d assistantwire.Device, name, kind string, launchers []assistantwire.ConfiguredLauncher, names []string, from string) (to, left string) {
+// that would move it out of from's managed private profile (autoLeavesProfile, follows as there) is passed over for the
+// next, as the node would refuse every message on it (assistant_launcher_profile_switch). left is the first one passed
+// over so.
+func (c *Component) mainChatInsteadFrom(ctx context.Context, d assistantwire.Device, name, kind string, launchers []assistantwire.ConfiguredLauncher, names []string, from string, follows bool) (to, left string) {
 	if kind == "" {
 		return "", "" // a disappeared launcher's kind is unknown: no substitute can be proven to be the same agent
 	}
@@ -510,7 +595,7 @@ func (c *Component) mainChatInsteadFrom(ctx context.Context, d assistantwire.Dev
 		if _, bad := c.LauncherUnusable(ctx, d.ID, n); bad {
 			continue
 		}
-		if c.LeavesPrivateProfile(ctx, ModelPick{Launcher: from}, ModelPick{Launcher: n}) {
+		if c.autoLeavesProfile(ctx, ModelPick{Launcher: from}, ModelPick{Launcher: n}, follows) {
 			left = cmp.Or(left, n)
 			continue
 		}
@@ -602,6 +687,7 @@ type UnavailableLauncher struct {
 	Agent       string     `json:"agent,omitempty"`
 	API         string     `json:"api,omitempty"` // a direct API provider's protocol: messages | responses | chat
 	Code        string     `json:"code"`
+	AuthStatus  string     `json:"auth_status,omitempty"` // "not_logged_in" when a native sign-in channel has no local login
 	Reason      string     `json:"reason"`
 	ResetsAt    *time.Time `json:"resets_at,omitempty"` // known subscription reset; unavailable entries remain unselectable
 	Instead     string     `json:"instead,omitempty"`   // the launcher set up to run the assistant for this one here (assistantFor), by name
@@ -629,7 +715,7 @@ func (c *Component) purposeUnavailable(ctx context.Context, machine, purpose str
 	}
 	stored := c.StoredLaunchers(ctx)
 	managed := func(name string) (StoredLauncher, bool) {
-		i := slices.IndexFunc(stored, func(l StoredLauncher) bool { return l.Name == name })
+		i := slices.IndexFunc(stored, func(l StoredLauncher) bool { return l.Name == name && c.RegisteredOn(l, machine) })
 		if i < 0 {
 			return StoredLauncher{}, false
 		}
@@ -675,7 +761,7 @@ func (c *Component) purposeUnavailable(ctx context.Context, machine, purpose str
 	p, err := c.ModelPurposeDef(ctx, purpose)
 	p.MachineID = "" // what the provider is, its scope apart: that is the next reason
 	for _, l := range stored {
-		if seen[l.Name] {
+		if seen[l.Name] || !c.RegisteredOn(l, machine) {
 			continue
 		}
 		seen[l.Name] = true
@@ -690,7 +776,7 @@ func (c *Component) purposeUnavailable(ctx context.Context, machine, purpose str
 		case err == nil && !c.ModelProviderCompatible(p, ModelProvider{ID: "launcher." + l.Name, Kind: kind, Agent: l.Agent, API: l.API}, stored):
 			u.Code, u.Reason = incompatCode, incompatReason
 		case c.ScopeReason(l, machine) != "":
-			u.Code, u.Reason = proto.CodeLauncherOutOfScope, c.scopeText(ctx, lang, c.ScopeReason(l, machine), l, machine)
+			u.Code, u.Reason = scopeCode(c.ScopeReason(l, machine)), c.scopeText(ctx, lang, c.ScopeReason(l, machine), l, machine)
 		case !c.UsableOn(ctx, l, machine): // its own-service rule, as the node said
 			u.Code, u.Reason = proto.CodeLauncherOwnService, c.ownServiceErr(ctx, lang, l, machine).Error()
 		default:
@@ -706,13 +792,21 @@ func (c *Component) purposeUnavailable(ctx context.Context, machine, purpose str
 // the harness has a service of its own. A provider added with the defaults (own_service skip) would otherwise just be
 // missing from the picker on a computer where Claude Code is signed in. Those out of scope stay out (the scope is
 // what the user chose for the provider), and so do hidden names, direct API connections (never in this picker) and
-// what the picker lists already (a launcher of the computer's own by the same name).
+// what the picker lists already (a launcher of the computer's own by the same name). A local launcher registered for a
+// computer whose Persona is too old for it is listed too, with that reason.
 func (s *Component) ownServiceSkipped(ctx context.Context, machine string, listed []assistantwire.ConfiguredLauncher, lang i18n.Lang) []UnavailableLauncher {
 	hidden := s.HiddenLaunchers(ctx)
 	out := []UnavailableLauncher{}
 	for _, l := range s.StoredLaunchers(ctx) {
-		if l.Kind == "api" || !l.SkipsOwnService() || slices.Contains(hidden, l.Name) ||
+		if l.Kind == "api" || !l.SkipsOwnService() && !l.Local || slices.Contains(hidden, l.Name) ||
 			slices.ContainsFunc(listed, func(c assistantwire.ConfiguredLauncher) bool { return c.Name == l.Name }) {
+			continue
+		}
+		if l.Local {
+			if s.RegisteredOn(l, machine) && s.ScopeReason(l, machine) == scopeNodeOutdated {
+				out = append(out, UnavailableLauncher{Name: l.Name, DisplayName: l.DisplayName, Kind: "launcher", Agent: l.Agent,
+					Code: proto.CodeNodeOutdated, Reason: s.scopeText(ctx, lang, scopeNodeOutdated, l, machine)})
+			}
 			continue
 		}
 		if s.ScopeReason(l, machine) != "" || s.UsableOn(ctx, l, machine) {

@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/machineops/local/portscan"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -127,7 +128,7 @@ func (n *Node) closeTaskTerminal(ctx context.Context, target devicewire.TaskTerm
 		return skipped
 	}
 	tail, err := route.Client().PaneRead(ctx, route.PaneID(), "recent", 24)
-	if err != nil || n.writeFinishedTerminalTail(id, target.PaneID, tail) != nil {
+	if err != nil || nodekit.WriteTerminalTail(n.dir, id, target.PaneID, tail, writeFileAtomic) != nil {
 		return skipped
 	}
 	attempted, err := route.Client().PaneCloseIf(ctx, route.PaneID(), func() bool {
@@ -259,7 +260,7 @@ func (n *Node) taskTerminalLocallyIdle(target devicewire.TaskTerminal, agent hos
 // taskTerminalProcessesIdle treats unidentified processes sharing the terminal
 // or descending from the agent as live work. Its launcher and shell are ancestors.
 func taskTerminalProcessesIdle(ctx context.Context, pid int) bool {
-	procs, err := listProcs(ctx)
+	procs, err := portscan.ListProcs(ctx, updateProcessArgv)
 	if err != nil {
 		return false
 	}
@@ -267,10 +268,10 @@ func taskTerminalProcessesIdle(ctx context.Context, pid int) bool {
 		return false
 	}
 	ancestors := map[int]bool{pid: true}
-	for parent := procs[pid].ppid; parent > 0 && !ancestors[parent]; parent = procs[parent].ppid {
+	for parent := procs[pid].PPID(); parent > 0 && !ancestors[parent]; parent = procs[parent].PPID() {
 		ancestors[parent] = true
 	}
-	for member := range owned([]int{pid}, procs) {
+	for member := range portscan.Owned([]int{pid}, procs) {
 		if !ancestors[member] {
 			return false
 		}

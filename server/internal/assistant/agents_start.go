@@ -12,8 +12,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
+	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/titlelang"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -57,6 +59,9 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 	params := p.Params
 	delete(params, "external")
 	resume, _ := params["resume_session_id"].(string)
+	if err := larkxdm.EndorseAgentResume(params, resume, func(id string) string { return s.visitorOfNonGuest(ctx, p.MachineID, id) }); err != nil {
+		return nil, err
+	}
 	if resume == "" {
 		if err := s.models().ProjectStartSpec(ctx, p.MachineID, params); err != nil {
 			return nil, badRequest(err, s.appLang(ctx, p.Lang))
@@ -82,7 +87,7 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 		if err != nil {
 			return nil, err
 		}
-		s.models().ApplyResolvedToParams(ctx, resolved, params)
+		s.models().ApplyResolvedToParams(ctx, resolved, params, agent)
 		delete(params, "capability")
 		delete(params, "channel")
 		note := models.FormatLaunchNotices(resolved, s.appLang(ctx, p.Lang))
@@ -91,7 +96,7 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 		}
 		if m, ok := s.device(ctx, p.MachineID); ok {
 			var routed string
-			agent, routed = s.routeOrcaChat(ctx, m, own, params, agent)
+			agent, routed = s.models().RouteOrcaChat(ctx, m, own, params, agent)
 			note = strings.TrimSpace(note + " " + routed)
 			if params["model_aliases"] != nil {
 				raw, err := json.Marshal(params["model_aliases"])
@@ -165,30 +170,8 @@ func (s *Service) AgentResumeParams(ctx context.Context, p AgentResumeParams) (m
 		return nil, badRequest(i18n.ErrEnglish("assistant-tasks.speed_resume", i18n.Args{"speed": fmt.Sprintf("%q", strings.TrimSpace(sp))}), s.models().RequestCtxLang(ctx))
 	}
 	delete(params, "speed")
-	q := map[string]any{}
-	if err := s.models().ApplyModel(ctx, "agent.new", q); err != nil {
-		s.logf("resume %s: 新建 Agent's launcher not applied: %v", p.SessionID, err)
-		return params, nil
-	}
-	// One the computer lacks gives way to one it has (#2640; a default is never refused).
-	if m, ok := s.device(ctx, p.MachineID); ok {
-		savedLauncher, savedEffort := q["launcher"], q["effort"]
-		if _, _, err := s.models().FitLauncher(ctx, m, models.StartPick{}, q); err != nil {
-			s.logf("resume %s: the New Agent launcher not applied: %v", p.SessionID, err)
-			return params, nil
-		}
-		if q["launcher"] == savedLauncher && savedEffort != nil && q["effort"] == nil {
-			q["effort"] = savedEffort
-		}
-	}
-	if name, _ := q["launcher"].(string); s.models().LauncherScopeErr(ctx, p.MachineID, name) != nil {
-		return params, nil // out of this computer's scope: the message goes as it was
-	}
-	for _, k := range []string{"launcher", "model", "effort", "orchestrator", "model_fingerprint", "proc_fingerprint"} {
-		if v, ok := q[k]; ok {
-			params[k] = v
-		}
-	}
+	ctx = requestrole.WithVisitor(ctx, s.visitorOfNonGuest(ctx, p.MachineID, p.SessionID))
+	s.models().ApplyResumeDefault(ctx, p.MachineID, p.SessionID, params)
 	return params, nil
 }
 
@@ -241,9 +224,10 @@ func (s *Service) tabNameWithTimeout(ctx context.Context, prompt string, timeout
 }
 
 // nameStartedAgent records the dispatched Agent's initial Persona title. Use the actual tab label when the host
-// made the requested name unique. Default placeholders stay out of InitialTitle so background naming can replace them.
+// made the requested name unique. Default placeholders stay out of InitialTitle so background naming can replace them,
+// and runtime sessions (such as T3 Code) keep their own runtime-reported titles without a local placeholder overlay.
 func (s *Service) nameStartedAgent(ctx context.Context, machine string, c proto.Session, requested string) string {
-	if requested == "" || c.SessionID == "" {
+	if requested == "" || c.SessionID == "" || c.SourceKind == proto.SourceRuntime {
 		return requested
 	}
 	title := cmp.Or(c.HerdrTabName(), requested)

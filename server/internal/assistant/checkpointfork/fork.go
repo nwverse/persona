@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -20,19 +21,21 @@ type checkpointListResult struct {
 }
 
 type checkpointStartParams struct {
-	Cwd             string                    `json:"cwd"`
-	Prompt          string                    `json:"prompt"`
-	TabName         string                    `json:"tab_name,omitempty"`
-	Title           string                    `json:"title,omitempty"`
-	Launcher        string                    `json:"launcher,omitempty"`
-	Runtime         string                    `json:"runtime,omitempty"`
-	Channel         string                    `json:"channel,omitempty"`
-	Model           string                    `json:"model,omitempty"`
-	Effort          string                    `json:"effort,omitempty"`
-	PermissionMode  string                    `json:"permission_mode,omitempty"`
-	ReadOnly        bool                      `json:"readonly,omitempty"`
-	EnforceReadonly bool                      `json:"enforce_readonly,omitempty"`
-	Orchestrator    *proto.OrchestratorConfig `json:"orchestrator,omitempty"`
+	Cwd              string                    `json:"cwd"`
+	Prompt           string                    `json:"prompt"`
+	TabName          string                    `json:"tab_name,omitempty"`
+	Title            string                    `json:"title,omitempty"`
+	TitlePlaceholder *bool                     `json:"title_placeholder,omitempty"`
+	Launcher         string                    `json:"launcher,omitempty"`
+	Runtime          string                    `json:"runtime,omitempty"`
+	Channel          string                    `json:"channel,omitempty"`
+	Model            string                    `json:"model,omitempty"`
+	Effort           string                    `json:"effort,omitempty"`
+	PermissionMode   string                    `json:"permission_mode,omitempty"`
+	ReadOnly         bool                      `json:"readonly,omitempty"`
+	EnforceReadonly  bool                      `json:"enforce_readonly,omitempty"`
+	Orchestrator     *proto.OrchestratorConfig `json:"orchestrator,omitempty"`
+	ModelSource      *modelhttp.Source         `json:"model_source,omitempty"`
 }
 
 type checkpointStartResult struct {
@@ -174,18 +177,25 @@ func (c *Component) Fork(ctx context.Context, machine, session string, in assist
 	if launch.ReadOnly {
 		permission = "plan"
 	}
+	parentTodo := strings.TrimSpace(string(in.ParentTodoID))
+	src := modelhttp.Source{Role: "task_agent", Todo: parentTodo}.Safe()
+	if src.Todo == "" {
+		if inherited := c.host.ConversationModelSource(cctx, mid, sid); inherited.Todo != "" || inherited.Routine != "" {
+			src = modelhttp.Source{Role: "task_agent", Todo: inherited.Todo, Routine: inherited.Routine}.Safe()
+		}
+	}
+	titlePlaceholder := false
 	startParams := checkpointStartParams{
-		Cwd: nodeRes.Path, Prompt: handoff, TabName: clipRunes(title, 60), Title: title,
+		Cwd: nodeRes.Path, Prompt: handoff, TabName: clipRunes(title, 60), Title: title, TitlePlaceholder: &titlePlaceholder,
 		Launcher: launch.Launcher, Runtime: launch.Runtime, Channel: launch.Channel, Model: launch.Model,
 		Effort: launch.Effort, PermissionMode: permission, ReadOnly: launch.ReadOnly, EnforceReadonly: launch.ReadOnly,
+		ModelSource: &src,
 	}
 	if launch.Orchestrator != (proto.OrchestratorConfig{}) {
 		orch := launch.Orchestrator
 		startParams.Orchestrator = &orch
 	}
-	if sl, ok := c.host.(interface {
-		CheckStopLossStart(ctx context.Context, todoID, machine, launcher, model string) error
-	}); ok {
+	if sl := c.stopLossChecker(); sl != nil {
 		if err := sl.CheckStopLossStart(cctx, strings.TrimSpace(string(in.ParentTodoID)), mid, launch.Launcher, launch.Model); err != nil {
 			return out, newAPIError(http.StatusConflict, proto.CodeStopLossBlocked, err)
 		}

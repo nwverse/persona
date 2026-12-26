@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/coalesce"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/links"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -356,10 +357,10 @@ func (idx *inboxForwardTodoIndex) matchWait(it *InboxItem) (todoForwardMatch, bo
 	texts := []string{it.Title, it.Preview, it.Body}
 	if it.Source == "larkcli" {
 		// CLI context includes older chat history. Only the newest source messages may wake an explicit wait.
-		_, current, ok := strings.Cut(it.Context, larkCurrentMessages)
+		_, current, ok := strings.Cut(it.Context, inboxread.LarkCurrentMessages)
 		if ok {
-			current, _, _ = strings.Cut(current, larkBackground)
-			positions := larkContextMessageLine.FindAllStringIndex(current, -1)
+			current, _, _ = strings.Cut(current, inboxread.LarkBackground)
+			positions := inboxread.LarkContextMessageLine.FindAllStringIndex(current, -1)
 			for i, pos := range positions {
 				end := len(current)
 				if i+1 < len(positions) {
@@ -875,7 +876,7 @@ func (s *Service) forwardInboxToTodos(ctx context.Context) {
 		}
 	}
 	for _, it := range b.items {
-		if it.VisibilityExcluded || (!it.open() && it.nowKey() != NowDoneMuted) || it.externallyRouted() {
+		if it.VisibilityExcluded || (!it.open() && it.nowKey() != NowDoneMuted) || it.externallyRouted() || it.commandFYI() {
 			continue
 		}
 		if isSelfAuthoredInboxItem(it, owner, ownEmails) {
@@ -957,7 +958,7 @@ type todoForwardDelivery struct {
 func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, it *InboxItem, snap InboxItem, m todoForwardMatch) {
 	b := &s.inbox
 	b.mu.Lock()
-	stillLegacy := b.items[snap.ID] == it && it.Last == snap.Last && !it.externallyRouted() &&
+	stillLegacy := b.items[snap.ID] == it && it.Last == snap.Last && !it.externallyRouted() && !it.commandFYI() &&
 		(snap.nowKey() != NowDoneMuted || m.wait && it.nowKey() == NowDoneMuted)
 	b.mu.Unlock()
 	if !stillLegacy {

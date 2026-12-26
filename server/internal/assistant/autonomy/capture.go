@@ -10,21 +10,23 @@ import (
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/lcuconfirm"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // IsExternalOutboundAgentTool reports whether an Agent permission card targets an external
 // messaging, email, GitHub, phone, connector write, or protected Persona tool.
 func IsExternalOutboundAgentTool(ix proto.Interaction) bool {
-	if ix.OutwardWrite {
+	if ix.OutwardWrite || strings.EqualFold(ix.ToolName, proto.ScheduledScriptApprovalTool) {
 		return true
 	}
 	if inner, persona := compat.PersonaMCPTool(ix.ToolName); persona {
 		switch inner {
-		case proto.SecretRunTool, proto.SecretHandoffTool, proto.CommandInputTool,
+		case proto.SecretRunTool, proto.SecretHandoffTool, proto.CommandInputTool, proto.ScheduledScriptApprovalTool,
 			"secret_store", "personal_unlock", "auth_relay",
 			"confirm_outbound", "device_control", "ask_user", "urgent_call":
 			return true
@@ -95,6 +97,12 @@ func ExecuteHubCard(ctx context.Context, engine *Engine, st SettingStore, caller
 	if exttools.OwnerOnlyWrite(extensions, ix.ToolName) {
 		return proto.Resolution{}, false
 	}
+	// LCU can control a device even when its localized tool name looks like
+	// an internal action. Never grant it the low-risk tainted-turn exception.
+	ix, lcu := lcuconfirm.ApprovalCard(ctx, ix)
+	if lcu && (!caller.Allowed() || !ix.ExpiresAt.IsZero() && !time.Now().Before(ix.ExpiresAt)) {
+		return proto.Resolution{}, false
+	}
 	gate := EvaluateHubCard(caller, ix, hasAuthLink, privacySpace)
 	if !gate.Allowed() {
 		return proto.Resolution{}, false
@@ -111,6 +119,9 @@ func ExecuteHubCard(ctx context.Context, engine *Engine, st SettingStore, caller
 // ExecuteAgentCard evaluates and executes a nodeInteraction autonomous permission/plan card,
 // recording a structured (redacted where required) audit entry when allowed.
 func ExecuteAgentCard(ctx context.Context, engine *Engine, st SettingStore, caller TrustDecision, ix proto.Interaction, hasAuthLink bool, privacyConfirmOutbound func() bool) (proto.Resolution, bool) {
+	if st != nil && isPreviewedUserMessageSend(ix) { // no other card depends on the setting
+		caller = caller.WithUserSends(!settings.OutboundUserConfirm(ctx, st))
+	}
 	gate := EvaluateAgentCard(caller, ix, hasAuthLink, privacyConfirmOutbound)
 	if !gate.Allowed() {
 		return proto.Resolution{}, false
@@ -214,7 +225,10 @@ func AuthorizeParkWatchExecution(
 
 // ExecuteRoutineCheck evaluates a schedule_routine run_if command card and records its audit entry when allowed.
 func ExecuteRoutineCheck(ctx context.Context, engine *Engine, st SettingStore, caller TrustDecision, ix proto.Interaction, riskFn func(string) string) (proto.Resolution, bool) {
-	if ix.ToolName != "schedule_routine" {
+	if ix.ToolName != "schedule_routine" || isPhysicalSecretOrForm(ix) {
+		return proto.Resolution{}, false
+	}
+	if hasScript, err := schedulePayloadHasScript(ix.ToolInput); err != nil || hasScript {
 		return proto.Resolution{}, false
 	}
 	var params struct {

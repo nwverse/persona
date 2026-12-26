@@ -55,7 +55,8 @@ func SOTAToolWithRoles(name, lang string, roles bool) MCPTool {
 		"supervision_finish": "mcp/assistant/supervision_finish", "conversations_list": "mcp/assistant/conversations_list",
 		"kb_search": "mcp/kb/kb_search", "kb_get": "mcp/kb/kb_get",
 		"agents_list": "mcp/agents/agents_list", "interaction_answer": "mcp/agents/interaction_answer",
-		"agent_read": "mcp/agents/agent_read", "conversation_send": "mcp/assistant/conversation_send",
+		"ask_escalate": "mcp/agents/ask_escalate",
+		"agent_read":   "mcp/agents/agent_read", "conversation_send": "mcp/assistant/conversation_send",
 		"task_list": "mcp/task/task_list", "task_get": "mcp/task/task_get", "task_create": "mcp/task/task_create",
 		"task_update":    "mcp/task/task_update",
 		"list_followups": "mcp/schedule/list_followups", "leader_progress": "mcp/agents/leader_progress",
@@ -79,6 +80,9 @@ func MCPLanguageGuidance(lang string) string {
 func MCPBrowserGroupGuidance() string {
 	return render("shared/mcp_browser_group_hint", nil)
 }
+
+// MCPToolGone tells the model why a tool its fixed list still names cannot be called.
+func MCPToolGone(name string) string { return render("shared/mcp_tool_gone", name) }
 
 func mcpForLanguage(lang string) map[string]MCPTool {
 	switch lang {

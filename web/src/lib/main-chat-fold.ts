@@ -361,6 +361,93 @@ function roundSignal(items: readonly Item[], results?: ReadonlyMap<string, Item>
   return settled ? "settled" : false;
 }
 
+/** Finished assistant prose for the owner: no progress narration, heartbeat, runtime placeholder or cut-off error. */
+function isFormalReplyText(it: Item): boolean {
+  if (it.role !== "assistant" || it.kind !== "text" || it.narration || it.codex_heartbeat_quiet || it.is_error || it.model_refusal) return false;
+  const text = it.text?.trim() ?? "";
+  if (!text || !it.full_size && /^(?:no response requested|[([]?no content[)\]]?)[.。!！ ]*$/i.test(text)) return false; // i18n-ignore: runtime placeholders
+  return !isCutOffReply(text);
+}
+
+/** The index of the round's closing formal reply, or -1 (server/internal/transcript/formal_reply.go lastFormalReply).
+ *  Later work displaces text written before it; the calls that only close a round do not. */
+export function lastFormalReply(items: readonly Item[]): number {
+  let reply = -1;
+  items.forEach((it, i) => {
+    if (isFormalReplyText(it)) reply = i;
+    else if (it.kind === "fold") reply = -1;
+    else if (it.kind === "tool_use") {
+      const { bareName } = readPersonaToolCall(it);
+      if (bareName !== "supervision_finish" && bareName !== "schedule_run_quiet" && bareName !== "message_react") reply = -1;
+    }
+  });
+  return reply;
+}
+
+/** Raw streams keep reaction wake metadata and paired receipts. Re-evaluate on every
+ * page merge so a missing opening, ambiguous call, active card or later owner action stays visible. */
+export function silentReactionFinish(
+  items: readonly Item[], results?: ReadonlyMap<string, Item>, ambiguous?: ReadonlySet<string>, active?: ActivePendingSignals,
+): number {
+  const first = items[0];
+  if (!first || first.role !== "user" || first.kind !== "text" || first.from || first.queued) return -1;
+  const source = sourceOf(first, null);
+  if (source?.kind !== "reaction" || !source.reaction_id || source.owner_quoted || source.owner_subscribed ||
+      roundSignal(items, results, active, true, ambiguous) === "owner") return -1;
+  let finish = -1;
+  for (const [index, item] of items.entries()) {
+    if (item.wake || item.is_error || isOwnerInjected(injectedOf(item)) ||
+        index > 0 && item.role === "user" && !item.tool_use_id && (item.kind === "text" || item.kind === "image")) return -1;
+    if (item.kind !== "tool_use") continue;
+    const res = pairedResult(item, results);
+    if (finish >= 0 || !res || !item.tool_use_id || !items.includes(res) || isIncompleteTool(item) ||
+        active?.activeToolUseIds?.has(item.tool_use_id)) return -1;
+    if (readPersonaToolCall(item).bareName !== "message_react") continue;
+    const receipt = strictReceiptObject(res);
+    if (receipt?.disposition !== "silent") continue;
+    if (isIncompleteTool(res) || receipt.reaction_id !== source.reaction_id || receipt.noop || receipt.downgraded) return -1;
+    finish = index;
+  }
+  return finish;
+}
+
+/** The index of the last call whose receipt recorded a silent finish, or -1: a no-op or downgraded receipt recorded none. */
+function silentFinishRecorded(items: readonly Item[], results?: ReadonlyMap<string, Item>): number {
+  const reaction = silentReactionFinish(items, results);
+  if (reaction >= 0) return reaction;
+  return items.findLastIndex((it) => {
+    if (it.kind !== "tool_use" || readPersonaToolCall(it).bareName !== "supervision_finish") return false;
+    const res = pairedResult(it, results);
+    const receipt = res && !res.is_error ? receiptOf(res) : undefined;
+    return receipt?.visibility === "silent" && receipt.noop !== true && receipt.downgraded !== true;
+  });
+}
+
+/** Whether a round ends with a formal reply and did not explicitly close quietly: such a round stays on the main
+ *  timeline, whoever started it (#38608). */
+export function hasVisibleFormalReply(items: readonly Item[], results?: ReadonlyMap<string, Item>, ambiguous?: ReadonlySet<string>): boolean {
+  return lastFormalReply(items) >= 0 && silentFinishRecorded(items, results) < 0 && !quietScheduledRun(items, results, true, ambiguous);
+}
+
+/** Whether an automated input's round `next` continues the owner's turn `turn` (formal_reply.go continuesOwnerTurn):
+ *  the turn has called tools and has neither a closing record nor its final answer, so the answer in `next` is the
+ *  owner's. A round that closes quietly (a silent finish, or schedule_run_quiet) and writes nothing after it is a round
+ *  of its own. */
+export function continuesOwnerTurn(turn: readonly Item[], next: readonly Item[], results?: ReadonlyMap<string, Item>, ambiguous?: ReadonlySet<string>): boolean {
+  if (!turn.some((it) => it.kind === "tool_use") || lastFormalReply(turn) >= 0) return false;
+  const ids = new Set(turn.map((it) => it.id));
+  const closes = (it: Item) => {
+    if ((it.kind as string) !== "turn_duration") return false;
+    const input = (it as { turn_duration?: { user_item_id?: string } }).turn_duration?.user_item_id;
+    return !input || ids.has(input); // an earlier input can close after this one arrived
+  };
+  if (turn.some((it) => it.kind === "recap" || it.kind === "fold" || it.compact || terminalNotice(it, true) || closes(it))) return false;
+  const quiet = quietScheduledRun(next, results, true, ambiguous)
+    ? next.findLastIndex((it) => it.kind === "tool_use" && readPersonaToolCall(it).bareName === "schedule_run_quiet") : -1;
+  const closed = Math.max(silentFinishRecorded(next, results), quiet);
+  return closed < 0 || lastFormalReply(next) > closed;
+}
+
 export interface BackgroundRound {
   /** The round's items in arrival order, its opening input first; its display provenance (lib/message-source.ts). */
   items: readonly Item[];
@@ -498,7 +585,9 @@ export function backgroundFoldCategory(round: BackgroundRound, opts?: { leaderFo
   if (!items.length || ownerVisibleBackgroundRound(round, opts?.strictDetach)) return undefined;
   const sig = roundSignal(items, results, active, opts?.strictDetach, ambiguous);
   if (sig === "owner") return undefined;
+  // Detaching (#24004) is the owner's own choice to read routine conclusions in Background activity.
   if (opts?.strictDetach) return strictDetachCategory(round);
+  if (hasVisibleFormalReply(items, results, ambiguous)) return undefined;
   const input = items.find((it) => it.role === "user" && it.kind === "text"), injected = input ? injectedOf(input) : null;
   let cat: BackgroundFoldCategory | undefined;
   if (source?.kind === "supervision" || !source && injected?.state === "supervise") cat = "supervision";

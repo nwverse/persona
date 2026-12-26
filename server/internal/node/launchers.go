@@ -17,7 +17,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"golang.org/x/sync/singleflight"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -41,11 +43,12 @@ var launcherCache struct {
 	rcAt        time.Time // the read rc belongs to: compared only while at is still that read's
 	rcChecked   time.Time // when rc was last compared with the files
 	list        []proto.Launcher
-	generation  uint64             // incremented whenever a discovery publishes a new list
-	lookups     uint64             // incremented by a changed list, a re-read of a wrong one and a refresh: agentExecutable's misses stand while it does
-	invalidated uint64             // incremented when local PATH/config changes invalidate cached discovery
-	fetch       singleflight.Group // concurrent asks share the login shell's result, including failure
-	fetching    bool               // a background refresh (cachedLaunchers) is running
+	generation  uint64                      // incremented whenever a discovery publishes a new list
+	refreshGate nodekit.LauncherRefreshGate // orders scan starts so refresh:true never reuses a pre-existing scan
+	lookups     uint64                      // incremented by a changed list, a re-read of a wrong one and a refresh: agentExecutable's misses stand while it does
+	invalidated uint64                      // incremented when local PATH/config changes invalidate cached discovery
+	fetch       singleflight.Group          // concurrent asks share the login shell's result, including failure
+	fetching    bool                        // a background refresh (cachedLaunchers) is running
 	// codex: how each Codex launcher runs (codex_start.go), its words as the shell would run them.
 	codex map[string][]string
 	// codexAliases distinguishes configured aliases from the plain PATH/bundled launchers, even when their argv matches.
@@ -54,6 +57,8 @@ var launcherCache struct {
 	settings map[string]string
 	// scripts: where each wrapper script on PATH is (pathlaunchers.go).
 	scripts map[string]string
+	// codexBin, codexScript, shellPath: canonical codex path, wrapper script path, and login-shell PATH.
+	codexBin, codexScript, shellPath string
 	// agyEnvs: static literal env overrides of discovered Antigravity wrappers eligible for isolated ACP channels.
 	agyEnvs map[string]map[string]string
 	// agyBin: resolved canonical agy executable path from login-shell PATH discovery.
@@ -90,13 +95,15 @@ func hasDiscoveredAgyWrapperEnv(name string) bool {
 // changes (such as node.configure updating extra_path) so the next launchers.list re-scans.
 func invalidateLauncherCache() {
 	launcherCache.Lock()
-	launcherCache.at = time.Time{}
-	launcherCache.failed = false
+	launcherCache.at, launcherCache.failed, launcherCache.shellPath = time.Time{}, false, ""
 	launcherCache.invalidated++
 	launcherCache.Unlock()
 	lastPathScan.Lock()
 	lastPathScan.got = nil
 	lastPathScan.Unlock()
+	probeCache.Lock()
+	probeCache.epoch++
+	probeCache.Unlock()
 }
 
 // launcherScript lists the login shell's launchers in one go (sourcing ~/.zshrc takes a while): what the
@@ -122,8 +129,8 @@ elif [ -n "$BASH_VERSION" ]; then
   alias -p
 fi
 printf '\035'
-PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
-if [ -n "$ZSH_VERSION" ]; then whence -p codex 2>/dev/null; else command -v codex 2>/dev/null; fi
+PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$HOME/.harmonybrew/bin:$HOME/.harmonybrew/sbin"
+if [ -n "$ZSH_VERSION" ]; then whence -p codex 2>/dev/null; elif [ -n "$BASH_VERSION" ]; then builtin type -P codex 2>/dev/null; else command -v codex 2>/dev/null; fi
 printf '\035'
 if [ -n "$ZSH_VERSION" ]; then whence -p traex 2>/dev/null; else command -v traex 2>/dev/null; fi
 printf '\035'
@@ -168,8 +175,8 @@ type launcherFetchObserverKey struct{}
 // launchers lists the launchers of this machine's login shell: the `_claude_launchers` helper's (claude wrapper
 // functions), then every alias that runs claude (`alias dmcc="ANTHROPIC_BASE_URL=… claude …"`), by name. A name
 // the helper lists is not repeated. With no configured launcher, plain claude is listed when installed.
-// A forced refresh requires a discovery newer than the one visible when the request arrived, and reports
-// a failed scan even when an older list exists.
+// A forced refresh requires a discovery started after the request arrived, and reports a failed scan even when
+// an older list exists.
 func (n *Node) launchers(ctx context.Context, refresh ...bool) ([]proto.Launcher, error) {
 	list, err := n.shellLaunchers(ctx, refresh...)
 	return n.withAgyProfileLaunchers(list), err
@@ -178,7 +185,7 @@ func (n *Node) launchers(ctx context.Context, refresh ...bool) ([]proto.Launcher
 func (n *Node) shellLaunchers(ctx context.Context, refresh ...bool) ([]proto.Launcher, error) {
 	forced := len(refresh) > 0 && refresh[0]
 	launcherCache.Lock()
-	observed := launcherCache.generation
+	ticket := launcherCache.refreshGate.Observe(launcherCache.generation)
 	cached := launcherCache.list
 	fresh := launcherListFreshLocked(time.Now())
 	launcherCache.Unlock()
@@ -189,6 +196,7 @@ func (n *Node) shellLaunchers(ctx context.Context, refresh ...bool) ([]proto.Lau
 	type discovery struct {
 		list        []proto.Launcher
 		generation  uint64
+		scanSeq     uint64
 		invalidated uint64
 		published   bool
 	}
@@ -196,16 +204,25 @@ func (n *Node) shellLaunchers(ctx context.Context, refresh ...bool) ([]proto.Lau
 		// A scan may have completed between the initial cache read and entry into the group.
 		launcherCache.Lock()
 		inv := launcherCache.invalidated
-		current := discovery{list: launcherCache.list, generation: launcherCache.generation, invalidated: inv, published: true}
+		current := discovery{
+			list:        launcherCache.list,
+			generation:  launcherCache.generation,
+			scanSeq:     launcherCache.refreshGate.PublishedScan(),
+			invalidated: inv,
+			published:   true,
+		}
 		fresh := launcherListFreshLocked(time.Now())
 		wrong := launcherCache.at.IsZero() // invalidated or made wrong by an rc edit: the login shell may now find more
-		launcherCache.Unlock()
-		if current.list != nil && fresh && (current.generation != observed || !forced) {
+		if current.list != nil && fresh && launcherCache.refreshGate.Accepts(ticket, forced, current.generation, current.scanSeq) {
+			launcherCache.Unlock()
 			return current, nil
 		}
 		if err := ctx.Err(); err != nil {
+			launcherCache.Unlock()
 			return nil, err
 		}
+		scanSeq := launcherCache.refreshGate.BeginScan()
+		launcherCache.Unlock()
 		// Only a scan that has started outlives its caller. It can still populate the cache for a later ask.
 		scanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 		defer cancel()
@@ -216,9 +233,21 @@ func (n *Node) shellLaunchers(ctx context.Context, refresh ...bool) ([]proto.Lau
 		}
 		list, codex, settings, scripts, agyEnvs := mergeLaunchersWithAgyEnv(string(out))
 		aliases := codexAliasNames(string(out))
+		codexBin, codexScript, shellPath := discoveredCodexPaths(string(out))
 		launcherCache.Lock()
 		published := launcherCache.invalidated == inv
+		var evictProbe map[string]bool
 		if published {
+			evictProbe = make(map[string]bool, len(launcherCache.scripts)+len(scripts)+1)
+			for name := range launcherCache.scripts {
+				evictProbe[name] = true
+			}
+			for name := range scripts {
+				evictProbe[name] = true
+			}
+			if launcherCache.codexScript != "" || codexScript != "" || launcherCache.codexBin != codexBin {
+				evictProbe["codex"] = true
+			}
 			if wrong || !reflect.DeepEqual(launcherCache.list, list) { // an unchanged background read keeps the misses
 				launcherCache.lookups++
 			}
@@ -227,51 +256,44 @@ func (n *Node) shellLaunchers(ctx context.Context, refresh ...bool) ([]proto.Lau
 			launcherCache.rcAt, launcherCache.rcChecked = launcherCache.at, launcherCache.at
 			launcherCache.codexAliases = aliases
 			launcherCache.scripts = scripts
+			launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath = codexBin, codexScript, shellPath
 			launcherCache.agyEnvs = agyEnvs
 			launcherCache.agyBin = discoveredAgyBin(string(out))
 			launcherCache.generation++
+			launcherCache.refreshGate.MarkPublished(scanSeq)
 		}
-		current = discovery{list: list, generation: launcherCache.generation, invalidated: inv, published: published}
+		current = discovery{list: list, generation: launcherCache.generation, scanSeq: scanSeq, invalidated: inv, published: published}
 		launcherCache.Unlock()
+		if published && len(evictProbe) > 0 {
+			probeCache.Lock()
+			for name := range evictProbe {
+				evictProbeCacheLocked(name)
+			}
+			probeCache.Unlock()
+		}
 		return current, nil
 	}
 	entered, _ := ctx.Value(launcherFetchObserverKey{}).(func())
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		result := launcherCache.fetch.DoChan("shell", read)
-		if entered != nil {
-			entered()
-			entered = nil
-		}
-		shared := <-result
-		if err := shared.Err; err != nil {
-			if canceled := ctx.Err(); canceled != nil {
-				return nil, canceled
-			}
-			if err == context.Canceled || err == context.DeadlineExceeded {
-				// The group's leader was canceled before starting a scan. A live caller can still start one.
-				continue
-			}
+	return nodekit.WaitSingleflightRefresh(ctx, &launcherCache.fetch, "shell", entered, read,
+		func(err error) ([]proto.Launcher, error, bool) {
 			if forced {
-				return nil, err
+				return nil, err, false
 			}
-			return lastLaunchers(err)
-		}
-		got := shared.Val.(discovery)
-		// An invalidation that raced with the shared scan makes pre-invalidation output stale, and an ordinary cache hit
-		// shared through the group cannot satisfy a forced request for newer data: both read again.
-		launcherCache.Lock()
-		accept := got.published && got.invalidated == launcherCache.invalidated && (!forced || got.generation != observed)
-		if accept && forced { // a refresh looks again for what the login shell missed, also through another's read
-			launcherCache.lookups++
-		}
-		launcherCache.Unlock()
-		if accept {
-			return got.list, nil
-		}
-	}
+			list, outErr := lastLaunchers(err)
+			return list, outErr, false
+		},
+		func(v any) ([]proto.Launcher, bool) {
+			got := v.(discovery)
+			launcherCache.Lock()
+			accept := got.published && got.invalidated == launcherCache.invalidated &&
+				launcherCache.refreshGate.Accepts(ticket, forced, got.generation, got.scanSeq)
+			if accept && forced { // a refresh looks again for what the login shell missed, also through another's read
+				launcherCache.lookups++
+			}
+			launcherCache.Unlock()
+			return got.list, accept
+		},
+	)
 }
 
 var scanLaunchersFunc = func(ctx context.Context) ([]byte, error) {
@@ -282,7 +304,7 @@ func scanLaunchers(ctx context.Context, env ...string) ([]byte, error) {
 	began := time.Now()
 	script := launcherScript
 	if runtime.GOOS == "windows" {
-		script = powerShellLauncherScript
+		script = hostproc.PowerShellLauncherScript
 	}
 	out, err := launcherShellOutput(ctx, script, env...)
 	// A background child can hold stdout open after a complete scan. A partial frame can be just a banner.
@@ -436,7 +458,7 @@ func mergeLaunchersWithAgyEnv(out string) (list []proto.Launcher, codex map[stri
 		list = append(list, l)
 	}
 	maps.Copy(settings, pathSettings)
-	if strings.TrimSpace(claudePath) != "" && !slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Agent != agyAgent }) {
+	if strings.TrimSpace(claudePath) != "" && !slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Agent == "" || l.Agent == "claude" }) {
 		list = append(list, proto.Launcher{Name: "claude", DisplayName: "Claude Code"})
 	}
 	codex = map[string][]string{}
@@ -448,12 +470,33 @@ func mergeLaunchersWithAgyEnv(out string) (list []proto.Launcher, codex map[stri
 	} else if !taken["codex"] && !helperCodex {
 		codexWord = bundledCodexCLI() // the ChatGPT app's own, by its path: the shell would not find it
 	}
+	canonicalReadonlyUnsupported := false
+	canonicalQuotaScope := ""
+	if p := strings.TrimSpace(codexPath); filepath.IsAbs(p) {
+		if w, ok := codexScriptWrapper(p); ok {
+			canonicalReadonlyUnsupported = w.codexReadonlyUnsupported()
+			if dir := w.env["CODEX_HOME"]; filepath.IsAbs(dir) {
+				canonicalQuotaScope = quotaProfileScope("codex", filepath.Clean(dir))
+			}
+		} else if !codexCLIExecutable(p) {
+			roConflict, hasRemote, _, unverified := codexScriptStaticAudit(p, userHome())
+			canonicalReadonlyUnsupported = roConflict || hasRemote || unverified
+		}
+	}
 	if codexWord != "" && words["codex"] == nil && !slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == "codex" }) {
-		list = append(list, proto.Launcher{Name: "codex", Agent: "codex", Source: "zshrc", DisplayName: "Codex", PromptOptional: true, RunHere: true})
+		l := proto.Launcher{Name: "codex", Agent: "codex", Source: "zshrc", DisplayName: "Codex", PromptOptional: true, RunHere: true}
+		if !taken["codex"] {
+			l.ReadonlyUnsupported = canonicalReadonlyUnsupported
+			l.QuotaScope = canonicalQuotaScope
+		}
+		list = append(list, l)
 		codex["codex"] = []string{codexWord}
 	}
 	for _, l := range ls {
 		if _, listed := helperRows[l.Name]; !listed {
+			if (canonicalReadonlyUnsupported && nodekit.CodexArgvInvokesBareCodex(words[l.Name])) || nodekit.CodexArgvUsesUnsafeLookup(words[l.Name]) {
+				l.ReadonlyUnsupported = true
+			}
 			list = append(list, l)
 			codex[l.Name] = words[l.Name]
 		}
@@ -515,6 +558,15 @@ func discoveredAgyBin(out string) string {
 		return ""
 	}
 	return strings.TrimSpace(parts[7])
+}
+
+func discoveredCodexPaths(out string) (bin, script, shellPath string) {
+	body, _ := launcherOutput(out)
+	bin, script = nodekit.DiscoveredCodexPaths(body, bashAliasMark, bashAliases, func(p string) bool {
+		_, ok := codexScriptWrapper(p)
+		return ok
+	})
+	return bin, script, nodekit.DiscoveredShellPath(body)
 }
 
 // codexAliasNames keeps the provenance mergeLaunchers' argv map alone cannot carry:

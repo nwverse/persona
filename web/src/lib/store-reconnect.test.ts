@@ -1,7 +1,7 @@
 // The socket's side of #1574: a drop is invisible inside the grace, a restart retries at once, and a resumed hello
 // refetches nothing while an ordinary one refreshes everything as before.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { appSocketReady, syncConversationFeatures, applyMachine, checkSocket, connect, disconnect, evaluateHubCompat, getState, onAppSocket, onHello, onPrivateUIStream, onHubEvent, reconnectNow, refresh, refreshAssistant, refreshTodos, reset, send } from "./store";
+import { appSocketReady, syncConversationFeatures, applyMachine, checkSocket, connect, disconnect, evaluateHubCompat, getState, onAppSocket, onHello, onPrivateUIStream, onHubEvent, onUIPlacementMessage, reconnectNow, refresh, refreshAssistant, refreshTodos, reset, send } from "./store";
 import { clientCompatRefusal, isWriteBlockedByCompat } from "./api";
 import { offlineNow } from "./feedback";
 import { liveEntry, resetLive } from "./live";
@@ -65,6 +65,7 @@ beforeEach(() => {
 
 afterEach(() => {
   reset();
+  resetLive();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -151,9 +152,9 @@ describe("reconnecting", () => {
     next.push(receipt("before-hello")); old.push(receipt("old-socket"));
     expect(messageFeedback("m", "chat", "before-hello")).toBeUndefined();
     expect(messageFeedback("m", "chat", "old-socket")).toBeUndefined();
-    next.push({ type: "hello", features: ["message_send_state"], resumed: true }); next.push(receipt("legacy-forgery"));
+    next.push({ type: "hello", event_stream: "s1", features: ["message_send_state"], resumed: true }); next.push(receipt("legacy-forgery"));
     expect(messageFeedback("m", "chat", "legacy-forgery")).toBeUndefined();
-    next.push({ type: "hello", message_send_state: 1, features: ["message_send_state"], resumed: true }); next.push(receipt("trusted"));
+    next.push({ type: "hello", event_stream: "s1", message_send_state: 1, features: ["message_send_state"], resumed: true }); next.push(receipt("trusted"));
     expect(messageFeedback("m", "chat", "trusted")).toBe("processing");
     vi.stubGlobal("localStorage", { getItem: () => "replacement-token" }); next.push(receipt("retired-credential"));
     expect(messageFeedback("m", "chat", "retired-credential")).toBeUndefined();
@@ -208,12 +209,12 @@ describe("reconnecting", () => {
   });
   it("first connect sends no resume point; reconnects resume from the last broadcast seen", () => {
     const s = online();
-    expect(s.url).toBe("ws://hub/api/v1/ws?features=sessions_list,sessions_list_changes,sessions_delta,session_live,extension_ui_stream_v1,persona_contracts_v1,approval_mirrors&platform=web&client_protocol=2&min_hub_protocol=1"); // the session list comes as deltas; status lines are pushed
+    expect(s.url).toBe("ws://hub/api/v1/ws?features=sessions_list,sessions_list_changes,sessions_delta,session_live,extension_ui_stream_v1,persona_contracts_v1,approval_mirrors&platform=web&client_protocol=3&min_hub_protocol=1"); // the session list comes as deltas; status lines are pushed
     s.push({ type: "todos", event_seq: 6 });
     s.push({ type: "items", machine_id: "m", session_id: "x", items: [] });
     s.drop();
     vi.advanceTimersByTime(600);
-    expect(last().url).toBe("ws://hub/api/v1/ws?event_stream=s1&event_seq=6&features=sessions_list,sessions_list_changes,sessions_delta,session_live,extension_ui_stream_v1,persona_contracts_v1,approval_mirrors&platform=web&client_protocol=2&min_hub_protocol=1");
+    expect(last().url).toBe("ws://hub/api/v1/ws?event_stream=s1&event_seq=6&features=sessions_list,sessions_list_changes,sessions_delta,session_live,extension_ui_stream_v1,persona_contracts_v1,approval_mirrors&platform=web&client_protocol=3&min_hub_protocol=1");
   });
 
   it("an ordinary drop stays invisible for 8 s, then shows as before", () => {
@@ -1107,7 +1108,7 @@ describe("protocol reporting, runtime admission, and N-1 decoding", () => {
     connect();
     const s = last();
     expect(new URL(s.url).searchParams.get("platform")).toBe("web");
-    expect(s.url).toContain("client_protocol=2");
+    expect(s.url).toContain("client_protocol=3");
     expect(s.url).toContain("min_hub_protocol=1");
 
     s.open();
@@ -1116,15 +1117,17 @@ describe("protocol reporting, runtime admission, and N-1 decoding", () => {
     expect(hello).toMatchObject({
       type: "client_hello",
       platform: "web",
-      client_protocol: 2,
+      client_protocol: 3,
       min_hub_protocol: 1,
     });
   });
 
-  it("admits this client but rejects a protocol-1 tab at a client floor of 2", () => {
-    const hello = { protocol: 1, min_client_protocol: 2 };
-    expect(evaluateHubCompat(hello)).toBeNull();
-    expect(evaluateHubCompat(hello, 1)).toBe("app_too_old");
+  it("admits this protocol-3 client at a floor of 3 and rejects it at a floor of 4", () => {
+    const atFloor = { protocol: 1, min_client_protocol: 3 };
+    expect(evaluateHubCompat(atFloor)).toBeNull();
+    // An explicitly older protocol-2 tab is still rejected by a floor of 3.
+    expect(evaluateHubCompat(atFloor, 2)).toBe("app_too_old");
+    expect(evaluateHubCompat({ protocol: 1, min_client_protocol: 4 })).toBe("app_too_old");
   });
 
   it("tolerates an N-1 protocol-1 Hub hello omitting min_client_protocol and records newer hello fields", () => {
@@ -1156,7 +1159,7 @@ describe("protocol reporting, runtime admission, and N-1 decoding", () => {
       socket.push(diagnostic);
       expect(appSocketReady()).toBe(false);
       expect(getState()).toMatchObject({ compatIssue: null, minAppBuild: 500 });
-      expect(connected).not.toHaveBeenCalledWith(true);
+      expect(connected.mock.calls.filter(([live]) => live)).toEqual([]);
       expect(hello).not.toHaveBeenCalled();
       expect(fetcher).not.toHaveBeenCalled();
       if (frame === "error") socket.push({ type: "error", code: "app_too_old", error: "Update required" });
@@ -1175,6 +1178,19 @@ describe("protocol reporting, runtime admission, and N-1 decoding", () => {
     expect(appSocketReady()).toBe(true);
   });
 
+  it("says when the hub was last heard as the socket goes down", () => {
+    connect();
+    last().open();
+    const heard = Date.now();
+    last().push({ ...diagnostic, hub_id: "hub" });
+    const listener = vi.fn();
+    const off = onAppSocket(listener);
+    vi.setSystemTime(heard + 600_000);
+    last().onclose?.({ code: 1006, reason: "" });
+    expect(listener.mock.calls).toEqual([[false, 1006, heard]]);
+    off();
+  });
+
   it("latches app_too_old on 6-field rejection hello + error + close 1008, skips refreshOnHello, stops reconnects, and blocks sends", () => {
     connect();
     const s = last();
@@ -1187,19 +1203,19 @@ describe("protocol reporting, runtime admission, and N-1 decoding", () => {
       server_version: "v3.0.0",
       build: 42,
       protocol: 2,
-      min_client_protocol: 3,
+      min_client_protocol: 4,
       min_app_build: 500,
     });
     expect(appSocketReady()).toBe(false);
     expect(getState().compatIssue).toMatchObject({ code: "app_too_old" });
     expect(getState().hubProtocol).toBe(2);
-    expect(getState().minClientProtocol).toBe(3);
+    expect(getState().minClientProtocol).toBe(4);
     expect(getState().minAppBuild).toBe(500);
     expect(isWriteBlockedByCompat()).toBe(true);
     expect(fetcher).not.toHaveBeenCalled();
 
-    s.push({ type: "error", code: "app_too_old", error: "Hub requires protocol 3" });
-    expect(clientCompatRefusal()).toMatchObject({ code: "app_too_old", message: "Hub requires protocol 3" });
+    s.push({ type: "error", code: "app_too_old", error: "Hub requires protocol 4" });
+    expect(clientCompatRefusal()).toMatchObject({ code: "app_too_old", message: "Hub requires protocol 4" });
 
     // Outgoing WS writes are dropped while blocked by app_too_old.
     const sentBefore = s.sent.length;
@@ -1230,5 +1246,148 @@ describe("protocol reporting, runtime admission, and N-1 decoding", () => {
     const countAfterClose = FakeSocket.all.length;
     vi.advanceTimersByTime(60_000);
     expect(FakeSocket.all.length).toBe(countAfterClose);
+  });
+});
+
+describe("resumed hello requires the same non-empty stream (I8_ResumedNeedsCursor)", () => {
+  function watchHello() {
+    const seen = {
+      hello: [] as Record<string, unknown>[],
+      star: [] as Record<string, unknown>[],
+      placement: [] as Record<string, unknown>[],
+    };
+    const offs = [
+      onHubEvent("hello", (m) => seen.hello.push(m)),
+      onHubEvent("*", (m) => { if (m.type === "hello") seen.star.push(m); }),
+      onUIPlacementMessage((m) => { if (m.type === "hello") seen.placement.push(m); }),
+    ];
+    return { seen, off: () => offs.forEach((off) => off()) };
+  }
+
+  const freshResumedHellos: Array<[string, Record<string, unknown>, { stream: string; seq: number } | null]> = [
+    ["empty stream", { event_stream: "", event_seq: 42, resumed: true }, null],
+    ["missing stream", { resumed: true }, null],
+    ["non-empty stream without a cursor", { event_stream: "a", event_seq: 42, resumed: true }, { stream: "a", seq: 42 }],
+  ];
+
+  it.each(freshResumedHellos)("a fresh connection's resumed hello (%s) refetches everything and delivers resumed: false", async (_label, fields, expectedCursor) => {
+    const { seen, off } = watchHello();
+    try {
+      resetLive();
+      connect();
+      const s = last();
+      s.open();
+      await vi.advanceTimersByTimeAsync(0);
+      s.push({ type: "live", machine_id: "m", session_id: "x", live: { verb: "Frosting" } });
+      expect(liveEntry("m", "x")?.live).toEqual({ verb: "Frosting" });
+      fetcher.mockClear();
+      s.push({ type: "hello", server_version: "v1", features: [], ...fields });
+      expect(getState().conn).toBe("online");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetched(fetcher)).toEqual(expect.arrayContaining(["/api/v1/interactions", "/api/v1/machines", "/api/v1/todos"]));
+      expect(seen.hello).toHaveLength(1);
+      expect(seen.hello[0].resumed).toBe(false);
+      expect(seen.star).toHaveLength(1);
+      expect(seen.star[0].resumed).toBe(false);
+      expect(seen.placement).toHaveLength(1);
+      expect(seen.placement[0].resumed).toBe(false);
+      expect(liveEntry("m", "x")).toBeUndefined();
+      s.drop();
+      vi.advanceTimersByTime(600);
+      const query = new URL(last().url).searchParams;
+      if (expectedCursor) {
+        expect(query.get("event_stream")).toBe(expectedCursor.stream);
+        expect(query.get("event_seq")).toBe(String(expectedCursor.seq));
+      } else {
+        expect(query.has("event_stream")).toBe(false);
+      }
+    } finally {
+      off();
+    }
+  });
+
+  const invalidAfterCursorA: Array<[string, Record<string, unknown>, { stream: string; seq: number } | null]> = [
+    ["empty stream", { event_stream: "", resumed: true }, null],
+    ["mismatched stream", { event_stream: "b", event_seq: 3, resumed: true }, { stream: "b", seq: 3 }],
+    ["missing stream", { resumed: true }, null],
+  ];
+
+  it.each(invalidAfterCursorA)("with cursor a, a resumed hello with %s refetches everything and delivers resumed: false", async (_label, fields, expectedCursor) => {
+    const { seen, off } = watchHello();
+    try {
+      resetLive();
+      connect();
+      const s = last();
+      s.open();
+      s.push({ type: "hello", server_version: "v1", event_stream: "a", event_seq: 5, features: [] });
+      expect(getState().conn).toBe("online");
+      await vi.advanceTimersByTimeAsync(0);
+      s.push({ type: "live", machine_id: "m", session_id: "x", live: { verb: "Frosting" } });
+      expect(liveEntry("m", "x")?.live).toEqual({ verb: "Frosting" });
+      seen.hello.length = 0;
+      seen.star.length = 0;
+      seen.placement.length = 0;
+      fetcher.mockClear();
+      s.push({ type: "hello", server_version: "v1", features: [], ...fields });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetched(fetcher)).toEqual(expect.arrayContaining(["/api/v1/interactions", "/api/v1/machines", "/api/v1/todos"]));
+      expect(seen.hello).toHaveLength(1);
+      expect(seen.hello[0].resumed).toBe(false);
+      expect(seen.star).toHaveLength(1);
+      expect(seen.star[0].resumed).toBe(false);
+      expect(seen.placement).toHaveLength(1);
+      expect(seen.placement[0].resumed).toBe(false);
+      expect(liveEntry("m", "x")).toBeUndefined();
+      s.drop();
+      vi.advanceTimersByTime(600);
+      const query = new URL(last().url).searchParams;
+      if (expectedCursor) {
+        expect(query.get("event_stream")).toBe(expectedCursor.stream);
+        expect(query.get("event_seq")).toBe(String(expectedCursor.seq));
+      } else {
+        expect(query.has("event_stream")).toBe(false);
+      }
+    } finally {
+      off();
+    }
+  });
+
+  it("with cursor a, a matching non-empty stream resumed hello preserves the cursor, skips refetch and keeps live entries", async () => {
+    const { seen, off } = watchHello();
+    try {
+      resetLive();
+      connect();
+      const s = last();
+      s.open();
+      s.push({ type: "hello", server_version: "v1", event_stream: "a", event_seq: 5, features: [] });
+      await vi.advanceTimersByTimeAsync(0);
+      s.push({ type: "todos", event_seq: 7 });
+      s.push({ type: "live", machine_id: "m", session_id: "x", live: { verb: "Frosting" } });
+      expect(liveEntry("m", "x")?.live).toEqual({ verb: "Frosting" });
+      seen.hello.length = 0;
+      seen.star.length = 0;
+      seen.placement.length = 0;
+      fetcher.mockClear();
+      s.push({ type: "hello", server_version: "v1", event_stream: "a", event_seq: 9, resumed: true, features: [] });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(seen.hello).toHaveLength(1);
+      expect(seen.hello[0].resumed).toBe(true);
+      expect(seen.star).toHaveLength(1);
+      expect(seen.star[0].resumed).toBe(true);
+      expect(seen.placement).toHaveLength(1);
+      expect(seen.placement[0].resumed).toBe(true);
+      const requested = fetched(fetcher);
+      for (const path of ["/api/v1/interactions", "/api/v1/machines", "/api/v1/todos", "/api/v1/assistant", "/api/v1/sessions", "/api/v1/agents/sessions", "/api/v1/agents/prefs", "/api/v1/mutes", "/api/v1/pins"]) {
+        expect(requested).not.toContain(path);
+      }
+      expect(liveEntry("m", "x")?.live).toEqual({ verb: "Frosting" });
+      s.drop();
+      vi.advanceTimersByTime(600);
+      const query = new URL(last().url).searchParams;
+      expect(query.get("event_stream")).toBe("a");
+      expect(query.get("event_seq")).toBe("7");
+    } finally {
+      off();
+    }
   });
 });

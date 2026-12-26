@@ -9,8 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -21,13 +19,11 @@ import (
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/update"
 )
 
 func nodePolicyRequest(t *testing.T, u *updater, method, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	mux := http.NewServeMux()
-	u.routes(mux)
+	mux := updateTestMux(u)
 	path := "/api/v1/hub/update"
 	if method == http.MethodPut {
 		path += "/settings"
@@ -74,7 +70,7 @@ func TestNodePolicySettingsPersistenceAndFallback(t *testing.T) {
 		if _, err := st.Setting(context.Background(), updateSettingsKey, &saved); err != nil {
 			t.Fatal(err)
 		}
-		if saved.AutoUpdateNodes == nil || *saved.AutoUpdateNodes != enabled || saved.auto() != original.auto() ||
+		if saved.AutoUpdateNodes == nil || *saved.AutoUpdateNodes != enabled || saved.AutoEnabled() != original.AutoEnabled() ||
 			!reflect.DeepEqual(saved.History, original.History) || !reflect.DeepEqual(saved.Bad, original.Bad) {
 			t.Fatalf("persisted state changed unrelated settings: %+v", saved)
 		}
@@ -232,46 +228,4 @@ type nodePolicyManagerFixture struct {
 	id     string
 	events chan devicewire.Config
 	checks chan struct{}
-}
-
-func TestNodePolicyPreservesManagedReleaseTrees(t *testing.T) {
-	for _, enabled := range []bool{false, true} {
-		t.Run(map[bool]string{false: "disabled", true: "enabled"}[enabled], func(t *testing.T) {
-			root, staged := t.TempDir(), t.TempDir()
-			old := filepath.Join(root, "release-old")
-			if err := os.Mkdir(old, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			name := "personad-linux-amd64"
-			for _, suffix := range []string{"", ".version", ".prev", ".gz"} {
-				if err := os.WriteFile(filepath.Join(old, name+suffix), []byte("immutable"+suffix), 0o644); err != nil {
-					t.Fatal(err)
-				}
-			}
-			link := filepath.Join(root, "nodes")
-			if err := os.Symlink(old, link); err != nil {
-				t.Fatal(err)
-			}
-			t.Setenv("PERSONA_NODE_BINARIES", link)
-			if err := os.WriteFile(filepath.Join(staged, name), []byte("new release"), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			h := newTestHub(t)
-			h.cfg.AutoUpdateNodes = enabled
-			h.version = "new"
-			h.upd.updateNodes(update.Pending{Nodes: staged, FromVersion: "old"})
-			for _, suffix := range []string{"", ".version", ".prev", ".gz"} {
-				got, err := os.ReadFile(filepath.Join(old, name+suffix))
-				if err != nil || string(got) != "immutable"+suffix {
-					t.Fatalf("release changed: %s %s %v", suffix, got, err)
-				}
-			}
-			if got, err := os.Readlink(link); err != nil || got != old {
-				t.Fatalf("pointer changed: %s %v", got, err)
-			}
-			if got, err := os.ReadFile(filepath.Join(staged, name)); err != nil || string(got) != "new release" {
-				t.Fatal("candidate changed", err)
-			}
-		})
-	}
 }

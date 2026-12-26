@@ -43,22 +43,26 @@ type unbindViewsHost struct {
 	stopped chan string
 }
 
+type unbindPageRoutines struct{ views.PageRoutines }
+
+func (unbindPageRoutines) Times(context.Context, string) (time.Time, time.Time, time.Time, bool) {
+	return time.Time{}, time.Time{}, time.Time{}, false
+}
+func (unbindPageRoutines) BusyRun(context.Context, string, error) (proto.Session, bool) {
+	return proto.Session{}, false
+}
+
 func (host unbindViewsHost) Lang(context.Context) i18n.Lang          { return i18n.En }
 func (host unbindViewsHost) Location(context.Context) *time.Location { return time.UTC }
 func (host unbindViewsHost) WebBase(context.Context) string          { return "" }
 func (host unbindViewsHost) DashboardsSetting(context.Context) bool  { return true }
 func (host unbindViewsHost) Event(context.Context, map[string]any)   {}
-func (host unbindViewsHost) PageRoutineTimes(context.Context, string) (time.Time, time.Time, time.Time, bool) {
-	return time.Time{}, time.Time{}, time.Time{}, false
-}
+func (host unbindViewsHost) PageRoutines() views.PageRoutines        { return unbindPageRoutines{} }
 func (host unbindViewsHost) RunTaskNow(ctx context.Context, id string, at time.Time) (proto.Session, error) {
 	host.started <- id
 	<-ctx.Done()
 	host.stopped <- id
 	return proto.Session{}, ctx.Err()
-}
-func (host unbindViewsHost) BusyTaskRun(context.Context, string, error) (proto.Session, bool) {
-	return proto.Session{}, false
 }
 
 func TestPageRoutineUnboundWhileChecking(t *testing.T) {

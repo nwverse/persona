@@ -3,9 +3,13 @@ package extmgr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
@@ -30,7 +34,7 @@ func larkxDMTestWorld(t *testing.T, mode string) *channelWorld {
 	manifest := &extension.Manifest{ManifestVersion: extension.ManifestVersion, ID: "larkx", Name: "larkx", Version: "1.0.0",
 		Engines: extension.Engines{ExtensionProtocol: extension.Protocol}, ActivationEvents: []string{extension.OnStartup},
 		Configuration: json.RawMessage(`{"type":"object","properties":{
-			"guest_dm_enabled":{"type":"boolean"},"guest_dm_mode":{"type":"string"},
+			"guest_dm_plain":{"type":"boolean"},"guest_dm_enabled":{"type":"boolean"},"guest_dm_mode":{"type":"string"},
 			"guest_dm_allowed_senders":{"type":"array","items":{"type":"string"}}}}`)}
 	if err := reg.AddBuiltin(manifest, t.TempDir(), true); err != nil {
 		t.Fatal(err)
@@ -111,4 +115,125 @@ func TestLarkxDMGuestBusyIsRetriedNotDropped(t *testing.T) {
 	if n := len(w.a.got(assistantwire.MethodLarkxDMGuest)); n != 2 {
 		t.Fatalf("accepted id handed over again: %d", n)
 	}
+}
+
+// The assistant's reason why a visitor's conversation was not started reaches the extension as it was written, under
+// its code, and the audit names it; the failed hand-over consumes no quota and the same request may be handed over again.
+func TestLarkxDMGuestStartRefusalReachesTheExtension(t *testing.T) {
+	w := larkxDMTestWorld(t, "auto")
+	w.a.on(assistantwire.MethodLarkxDMGuest, func(json.RawMessage) (any, error) {
+		return nil, &rpc.Error{Code: "guest_start_refused", Message: "I can’t start a conversation for you right now."}
+	})
+	w.st.takeAudit()
+	_, err := w.h.receiveLarkxDM(context.Background(), larkxDMTestMessage("om_r", "u_guest", "agent"))
+	var refusal *rpc.Error
+	if !errors.As(err, &refusal) || refusal.Code != "guest_start_refused" || refusal.Message != "I can’t start a conversation for you right now." {
+		t.Fatalf("the extension is told %v", err)
+	}
+	var reasons []string
+	for _, row := range w.st.takeAudit() {
+		reasons = append(reasons, row.Action+":"+fmt.Sprint(row.Detail["reason"]))
+	}
+	if !slices.Contains(reasons, "larkx_dm_failed:guest_start_refused") {
+		t.Fatalf("audit = %v, want larkx_dm_failed:guest_start_refused", reasons)
+	}
+	if got := w.h.guestDM.(*larkxdm.Service).HourlyCount("u_guest/oc_dm"); got != 0 {
+		t.Fatalf("hourly count=%d, want none for the refused attempt", got)
+	}
+}
+
+// A deterministic plain Go error returned by an in-process assistant handler must not trigger a
+// 20-second retry storm spawning duplicate orphan guest sessions or be masked as errAssistantOffline.
+func TestLarkxDMGuestDeterministicErrorDoesNotRetryStorm(t *testing.T) {
+	w := larkxDMTestWorld(t, "auto")
+	withAssistantWaits(t, 10*time.Millisecond, 10*time.Millisecond)
+	var calls atomic.Int32
+	w.a.on(assistantwire.MethodLarkxDMGuest, func(json.RawMessage) (any, error) {
+		calls.Add(1)
+		return nil, errors.New("guest session id changed")
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_, err := w.h.receiveLarkxDM(ctx, larkxDMTestMessage("om_det_err", "u_guest", "agent"))
+	if err == nil || !strings.Contains(err.Error(), "guest session id changed") {
+		t.Fatalf("err = %v, want deterministic error preserved", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("larkx.guest attempts = %d, want 1 (must not retry deterministic failure)", got)
+	}
+}
+
+// An in-flight timeout on larkx.guest must not blind-retry because the node may already have started
+// a guest session; only undelivered errors (offline/not-sent/try_again) may retry within budget.
+func TestLarkxDMGuestTimeoutDoesNotBlindRetry(t *testing.T) {
+	h := newTestManager(t)
+	withAssistantWaits(t, 10*time.Millisecond, 10*time.Millisecond)
+	var calls atomic.Int32
+	h.opts.Assistant = func(ctx context.Context, _ string, _ json.RawMessage) (json.RawMessage, error) {
+		calls.Add(1)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+
+	err := h.callAssistantWaitingCtx(context.Background(), assistantwire.MethodLarkxDMGuest,
+		assistantwire.LarkxDMGuestTurn{RequestID: "om_timeout"}, nil,
+		time.Now().Add(400*time.Millisecond), 50*time.Millisecond)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("larkx.guest attempts = %d, want 1 (must not blind-retry in-doubt start)", got)
+	}
+}
+
+// Undelivered errors (assistant offline / try_again / not-sent) still retry for larkx.guest within deadline.
+func TestLarkxDMGuestRetriesUndeliveredErrors(t *testing.T) {
+	h := newTestManager(t)
+	withAssistantWaits(t, 10*time.Millisecond, 10*time.Millisecond)
+	var calls atomic.Int32
+	h.opts.Assistant = func(_ context.Context, _ string, _ json.RawMessage) (json.RawMessage, error) {
+		if calls.Add(1) == 1 {
+			return nil, &rpc.Error{Code: assistantwire.CodeTryAgain, Message: "starting"}
+		}
+		return json.RawMessage(`{}`), nil
+	}
+
+	err := h.callAssistantWaitingCtx(context.Background(), assistantwire.MethodLarkxDMGuest,
+		assistantwire.LarkxDMGuestTurn{RequestID: "om_retry_ok"}, nil,
+		time.Now().Add(400*time.Millisecond), 100*time.Millisecond)
+	if err != nil {
+		t.Fatalf("err = %v, want nil after try_again retry", err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("larkx.guest attempts = %d, want 2", got)
+	}
+}
+
+func TestGuestTopicMissStaysLocal(t *testing.T) {
+	w := larkxDMTestWorld(t, "auto")
+	cfg := json.RawMessage(`{"guest_dm_enabled":true,"guest_dm_mode":"auto","guest_dm_plain":true,"guest_dm_allowed_senders":["u_guest"]}`)
+	if err := w.h.extensions.reg.SetConfig(t.Context(), "larkx", cfg, "test"); err != nil {
+		t.Fatal(err)
+	}
+	w.a.on(assistantwire.MethodGuardedGuest, func(json.RawMessage) (any, error) {
+		return nil, &rpc.Error{Code: assistantwire.CodeGuestIgnored, Message: "topic_miss"}
+	})
+	raw := json.RawMessage(strings.Replace(string(larkxDMTestMessage("om_request", "u_guest", "plain")), `"version":1`, `"version":2`, 1))
+	for range 2 {
+		_, err := w.h.receiveLarkxDM(t.Context(), raw)
+		var re *rpc.Error
+		if !errors.As(err, &re) || re.Code != assistantwire.CodeGuestIgnored {
+			t.Fatalf("unexpected response: %v", err)
+		}
+	}
+	if len(w.a.got(assistantwire.MethodGuardedGuest)) != 1 || len(w.a.got(assistantwire.MethodChannelReceive))+len(w.a.got(assistantwire.MethodLarkxDMGuest)) != 0 {
+		t.Fatal("unguarded or repeated call")
+	}
+	for _, row := range w.st.takeAudit() {
+		if row.Action == "larkx_dm_ignored" && row.Detail["reason"] == "topic_miss" {
+			return
+		}
+	}
+	t.Fatal("missing local audit")
 }

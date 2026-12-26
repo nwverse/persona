@@ -18,7 +18,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
@@ -124,7 +123,7 @@ func (a *app) init(ctx context.Context, in *ext.Init, rpc *ext.Hub) (map[string]
 		a.tz = loc
 	}
 	a.dataDir = in.Info().DataDir
-	a.hub = &hubAPI{url: in.Hub.URL, token: in.Hub.Token, scopes: in.Hub.Scopes, http: &http.Client{Timeout: 20 * time.Second}}
+	a.hub = newHubAPI(in.Hub.URL, in.Hub.Token, in.Hub.Scopes)
 	if rpc != nil {
 		a.rpc = rpc
 	}
@@ -217,6 +216,25 @@ func tokenShape(t string) string {
 	return out
 }
 
+func tokenShapeEN(t string) string {
+	var kinds []string
+	if strings.ContainsAny(t, " \t\n") {
+		kinds = append(kinds, "contains whitespace")
+	}
+	if strings.IndexFunc(t, func(r rune) bool { return r > 127 }) >= 0 {
+		kinds = append(kinds, "contains non-ASCII characters")
+	}
+	start := "does not start with eyJ"
+	if strings.HasPrefix(t, "eyJ") {
+		start = "starts with eyJ"
+	}
+	out := fmt.Sprintf("%d chars, %s, %d dots", len([]rune(t)), start, strings.Count(t, "."))
+	if len(kinds) > 0 {
+		out += ", " + strings.Join(kinds, ", ")
+	}
+	return out
+}
+
 var domainRE = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 
 // baseURL reads the configured address: http(s), a host, nothing after the path.
@@ -227,7 +245,10 @@ func baseURL(raw string) (string, error) {
 	}
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
-		return "", fmt.Errorf("Home Assistant 的地址要写成 http://主机:8123 这样")
+		return "", &locErr{
+			zh: "Home Assistant 的地址要写成 http://主机:8123 这样",
+			en: enTexts.errBadURL,
+		}
 	}
 	return strings.TrimRight(u.Scheme+"://"+u.Host+u.Path, "/"), nil
 }
@@ -245,11 +266,20 @@ func (a *app) canWrite(domain string, secure bool) error {
 	_, _, writable := a.client()
 	switch {
 	case !slices.Contains(writable, domain):
-		return fmt.Errorf("「%s」（%s）不在扩展设置的可操作类型里", domainName(domain), domain)
+		return &locErr{
+			zh: fmt.Sprintf("「%s」（%s）不在扩展设置的可操作类型里", domainName(domain), domain),
+			en: fmt.Sprintf("%s (%s) is not in Controllable types in extension settings", enTexts.domainName(domain), domain),
+		}
 	case slices.Contains(secureDomains, domain) && !secure:
-		return fmt.Errorf("门锁和警戒要用 homeassistant_secure_call")
+		return &locErr{
+			zh: "门锁和警戒要用 homeassistant_secure_call",
+			en: "Locks and alarms require homeassistant_secure_call",
+		}
 	case !slices.Contains(secureDomains, domain) && secure:
-		return fmt.Errorf("homeassistant_secure_call 只管门锁和警戒；%s 用 homeassistant_call", domain)
+		return &locErr{
+			zh: fmt.Sprintf("homeassistant_secure_call 只管门锁和警戒；%s 用 homeassistant_call", domain),
+			en: fmt.Sprintf("homeassistant_secure_call is only for locks and alarms; use homeassistant_call for %s", domain),
+		}
 	}
 	return nil
 }

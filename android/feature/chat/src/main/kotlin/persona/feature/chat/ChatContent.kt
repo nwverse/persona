@@ -16,6 +16,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.text
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.contentDescription
@@ -54,6 +56,7 @@ import com.mikepenz.markdown.model.markdownAnimations
 import com.mikepenz.markdown.model.markdownDimens
 import com.mikepenz.markdown.model.markdownPadding
 import org.intellij.markdown.MarkdownTokenTypes
+import org.intellij.markdown.ast.ASTNode
 import com.mikepenz.markdown.model.State as MarkdownResult
 import persona.core.contracts.Item
 import persona.core.contracts.SessionKey
@@ -165,7 +168,16 @@ private fun ChatMarkdownBody(
                 if (index > 0 && (block.fence != null || render.blocks[index - 1].fence != null)) {
                     Spacer(Modifier.height(Tokens.Space.s))
                 }
-                DrawChatMarkdownBlock(block, id, bodyStyle, color, viewKeys)
+                DrawChatMarkdownBlock(
+                    block,
+                    id,
+                    bodyStyle,
+                    color,
+                    viewKeys,
+                    isFirst = index == 0,
+                    afterHeading = index > 0 && render.blocks[index - 1].headingLevel > 0,
+                    beforeHeading = index + 1 < render.blocks.size && render.blocks[index + 1].headingLevel > 0,
+                )
             }
         }
     }
@@ -238,6 +250,9 @@ internal fun DrawChatMarkdownBlock(
     bodyStyle: TextStyle = PersonaTheme.type.body,
     color: Color = PersonaTheme.palette.ink,
     viewKeys: ((Int) -> String)? = null,
+    isFirst: Boolean = block.offset == 0,
+    afterHeading: Boolean = false,
+    beforeHeading: Boolean = false,
 ) {
     val content = block.content
     if (content is ChatMarkdownBlockContent.Card) {
@@ -251,12 +266,17 @@ internal fun DrawChatMarkdownBlock(
         if (open == null && gallery == null) outer else PathLinks.handler(outer, open, gallery?.let { it::openLocalPath })
     }
     val padding = markdownPadding(blockQuote = PaddingValues(start = Tokens.Space.m), blockQuoteBar = PaddingValues.Absolute())
+    val headingSpacing = if (block.headingLevel > 0) MarkdownProse.headingSpacing(block.headingLevel, isFirst) else null
     CompositionLocalProvider(LocalUriHandler provides uriHandler) {
         Column(Modifier.fillMaxWidth()) {
             // Account for invisible AST siblings without emitting a lazy row or composable for every newline.
             val spacerPx = with(LocalDensity.current) { padding.block.roundToPx() }
-            val before = with(LocalDensity.current) { (spacerPx * (block.leadingSpacers + 1)).toDp() }
-            Spacer(Modifier.height(before))
+            if (headingSpacing != null) {
+                if (headingSpacing.top > Tokens.Space.flush) Spacer(Modifier.height(headingSpacing.top))
+            } else if (!afterHeading) {
+                val before = with(LocalDensity.current) { (spacerPx * (block.leadingSpacers + 1)).toDp() }
+                Spacer(Modifier.height(before))
+            }
             when (content) {
                 is ChatMarkdownBlockContent.Formatted -> DrawFormattedChatMarkdown(content, bodyStyle, color, gallery, padding)
                 is ChatMarkdownBlockContent.Indented -> CodeText(content.code, bar = true, disclosureKey = "code")
@@ -276,13 +296,23 @@ internal fun DrawChatMarkdownBlock(
                 }
                 is ChatMarkdownBlockContent.Card -> Unit
             }
-            if (block.trailingSpacers > 0) {
+            if (headingSpacing != null) {
+                if (headingSpacing.bottom > Tokens.Space.flush) Spacer(Modifier.height(headingSpacing.bottom))
+            } else if (block.trailingSpacers > 0 && !beforeHeading) {
                 val after = with(LocalDensity.current) { (spacerPx * block.trailingSpacers).toDp() }
                 Spacer(Modifier.height(after))
             }
         }
     }
 }
+
+/**
+ * Paragraph/heading measure modifier for a rendered inline node. Plain text caps at [ProseMaxWidth]; a paragraph
+ * carrying an image (standalone, link-wrapped or inline) must stay full-width, so the cap is decided per node rather
+ * than only from the enclosing block modifier.
+ */
+private fun proseComponentModifier(node: ASTNode): Modifier =
+    if (MarkdownProse.shouldCapMeasure(node)) Modifier.widthIn(max = ProseMaxWidth) else Modifier
 
 @Composable
 private fun DrawFormattedChatMarkdown(
@@ -308,17 +338,19 @@ private fun DrawFormattedChatMarkdown(
         codeInk = codeInk, selecting = selecting, copy = copyWords,
     )
     val inlinePictures = rememberInlineReplyPictures(gallery, bodyStyle)
+    val capMeasure = remember(node) { MarkdownProse.shouldCapMeasure(node) }
+    val proseModifier = Modifier.widthIn(max = ProseMaxWidth)
     val components = remember(color, bodyStyle, gallery) {
         markdownComponents(
-            paragraph = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.paragraph) },
-            heading1 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h1, contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
-            heading2 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h2, contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
-            heading3 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h3, contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
-            heading4 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h4, contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
-            heading5 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h5, contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
-            heading6 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h6, contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
-            setextHeading1 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h1, contentChildType = MarkdownTokenTypes.SETEXT_CONTENT, isHeading = true) },
-            setextHeading2 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h2, contentChildType = MarkdownTokenTypes.SETEXT_CONTENT, isHeading = true) },
+            paragraph = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.paragraph, modifier = proseComponentModifier(model.node)) },
+            heading1 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h1, modifier = proseComponentModifier(model.node), contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
+            heading2 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h2, modifier = proseComponentModifier(model.node), contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
+            heading3 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h3, modifier = proseComponentModifier(model.node), contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
+            heading4 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h4, modifier = proseComponentModifier(model.node), contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
+            heading5 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h5, modifier = proseComponentModifier(model.node), contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
+            heading6 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h6, modifier = proseComponentModifier(model.node), contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
+            setextHeading1 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h1, modifier = proseComponentModifier(model.node), contentChildType = MarkdownTokenTypes.SETEXT_CONTENT, isHeading = true) },
+            setextHeading2 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h2, modifier = proseComponentModifier(model.node), contentChildType = MarkdownTokenTypes.SETEXT_CONTENT, isHeading = true) },
             orderedList = { model -> MarkdownOrderedList(model.content, model.node, depth = model.listDepth,
                 markerModifier = { firstBaselineAligned().padding(end = 8.dp.dense) },
                 listModifier = { firstBaselineAligned(Modifier.weight(1f)) }) },
@@ -346,7 +378,8 @@ private fun DrawFormattedChatMarkdown(
         )
     }
     Markdown(
-        state, modifier = Modifier.fillMaxWidth(), imageTransformer = rememberMathImages(color, bodyStyle, inlinePictures),
+        state, modifier = if (capMeasure) proseModifier.fillMaxWidth() else Modifier.fillMaxWidth(),
+        imageTransformer = rememberMathImages(color, bodyStyle, inlinePictures),
         annotator = richInlines.annotator, extendedSpans = richInlines.extendedSpans, inlineContent = richInlines.inlineContent,
         // Text grows at its measured size; the library's default spring trails each streamed line wrap.
         animations = markdownAnimations(animateTextSize = { this }),
@@ -359,7 +392,7 @@ private fun DrawFormattedChatMarkdown(
             highlightText = palette.ink, highlightBackground = palette.marker),
         typography = markdownTypography(h1 = type.largeTitle, h2 = type.title, h3 = type.headline,
             h4 = type.bodyStrong, h5 = type.callout, h6 = type.caption,
-            text = bodyStyle, paragraph = bodyStyle, code = type.code, inlineCode = type.code,
+            text = bodyStyle, paragraph = bodyStyle, code = type.code, inlineCode = type.markdownInlineCode(bodyStyle),
             quote = type.callout.copy(color = palette.ink2), ordered = bodyStyle,
             bullet = bodyStyle, list = bodyStyle, table = bodyStyle, alertTitle = type.bodyStrong,
             textLink = TextLinkStyles(SpanStyle(color = palette.link, fontWeight = FontWeight.Medium, textDecoration = TextDecoration.Underline))),
@@ -392,8 +425,10 @@ internal fun CodeText(text: String, language: String = "", syntax: Boolean = fal
         language = language,
         enabledForBlock = bar && syntax && !streaming,
     )
+    // a tap on a reply's code copies it as Copy does (#34241); not while the message is in Select, whose taps select
+    val tapCopies = !LocalSelectionAbove.current
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp.dense)) {
-        if (bar) CodeBody(preview, language, colour) {
+        if (bar) CodeBody(preview, language, colour, onTap = if (tapCopies) ({ copy(text, null) }) else null) {
             CodeBar(
                 language = language,
                 onCopy = { copy(text, null) },
@@ -437,14 +472,16 @@ internal fun CodeText(text: String, language: String = "", syntax: Boolean = fal
 /** True where messages are drawn into a picture (Share's card, [MessageShareCard]): code blocks lose their Copy bar and "Show all". */
 internal val LocalInPicture = staticCompositionLocalOf { false }
 
-/** A code block's code: links in it tappable, coloured by [language] when [colour]; [header] inside its box, on top. */
+/** A code block's code: links in it tappable, coloured by [language] when [colour]; [header] inside its box, on top;
+ *  [onTap] for a tap on the code that nothing in it took. */
 @Composable
-private fun CodeBody(preview: String, language: String, colour: Boolean, header: (@Composable () -> Unit)? = null) {
+private fun CodeBody(preview: String, language: String, colour: Boolean, onTap: (() -> Unit)? = null,
+    header: (@Composable () -> Unit)? = null) {
     val palette = PersonaTheme.palette
     val hasLinks = remember(preview) { ChatLinks.matches(preview).isNotEmpty() }
     val base = if (hasLinks) chatLinkAnnotations(preview) else AnnotatedString(preview)
     val styled = if (colour) remember(base, language, palette) { CodeSyntax.highlight(base, language, palette) } else base
-    JCodeBlock(styled, scrollHorizontally = hasLinks, header = header)
+    JCodeBlock(styled, scrollHorizontally = hasLinks, header = header, onTap = onTap)
 }
 
 internal data class ChatImage(val session: SessionKey, val item: Item)
@@ -648,6 +685,7 @@ internal fun ChatLineContent(
             }
             "thinking" -> if (!style.hidesThoughts()) ThoughtContent(line.row.item?.text.orEmpty(), line.id, style.collapseThoughts)
             "image" -> line.row.item?.item?.let { ChatPicture(session, it, loader) }
+            "visualization" -> line.row.item?.item?.let { ReplyPageCard(it) }
             "recap" -> line.row.item?.item?.let { RecapLine(listOf(it)) }
             else -> line.row.item?.item?.refusal?.let { RefusalNotice(it) }
                 ?: line.row.item?.compaction?.let { WrappingTimelineMark(it.label.text()) }
@@ -726,12 +764,17 @@ internal fun ChatLineContent(
             }
             val workingLabel = if (style == ChatRenderStyle.Assistant && line.live && !waits && working > 0)
                 pluralStringResource(R.plurals.chat_work_subagents_working, working, working) else null
-            val now by rememberNow(1_000, enabled = line.live && !waits)
-            WorkGroup(workSummary(res, line, recordedDuration, now.takeIf { line.live }, waiting = waits, names = LocalToolNames.current,
-                awaitingSteps = awaitingApprovalSteps), line.open,
+            val names = LocalToolNames.current
+            val configuration = androidx.compose.ui.platform.LocalConfiguration.current
+            val summary = if (line.live && !waits) {
+                val label = remember(line.steps, names, configuration) { runningWorkLabel(res, line.steps, names) }
+                val seconds = if (line.start == null) null else line.elapsedSeconds(rememberNow(1_000).value)
+                label.at(res, seconds)
+            } else workLineLabel(res, line, recordedDuration, waiting = waits, names = names, awaitingSteps = awaitingApprovalSteps)
+            WorkGroup(summary.words, line.open,
                 { onToggle(line.id) }, running = line.live && !waits,
-                trailing = if (workingLabel != null) ({ Text(workingLabel) }) else null,
-                spokenTrailing = workingLabel,
+                trailing = if (workingLabel != null) ({ WorkingCount(workingLabel, working) }) else null,
+                spokenTrailing = workingLabel, summaryEnd = summary.end,
                 onTerminal = onTerminal?.takeIf { ChatTerminalPlaces.onWorkLine(line.live, PersonaTheme.style) },
                 terminalLabel = stringResource(R.string.chat_screen_open_terminal)) {}
             if (!line.live && !LocalInPicture.current) {
@@ -762,6 +805,25 @@ internal fun ChatLineContent(
 /** Persona's thoughts stay expandable inside the work line across every style (Glass, Brief, Board). */
 @Composable
 private fun ChatRenderStyle.hidesThoughts(): Boolean = false
+
+/** Preserve the full spoken count and shorten only the visual label that would otherwise truncate. */
+@Composable
+internal fun WorkingCount(label: String, count: Int) {
+    val short = stringResource(R.string.chat_overview_subagents_running_count, count)
+    androidx.compose.ui.layout.Layout(
+        modifier = Modifier.clearAndSetSemantics { text = AnnotatedString(label) },
+        content = {
+            Text(label, maxLines = 1, softWrap = false)
+            Text(short, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+        },
+    ) { children, constraints ->
+        val limit = minOf(Tokens.Size.box120.roundToPx(), constraints.maxWidth / 2)
+        val full = children.first().maxIntrinsicWidth(constraints.maxHeight) <= limit
+        val chosen = if (full) children.first() else children.last()
+        val value = chosen.measure(constraints.copy(maxWidth = limit))
+        layout(value.width, value.height) { value.placeRelative(0, 0) }
+    }
+}
 
 /**
  * Whether a compact work fold has any step that would render when expanded.

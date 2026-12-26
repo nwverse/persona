@@ -371,6 +371,91 @@ func newRoleLaunchComponent(t *testing.T, extra ...proto.Launcher) (*Component, 
 	return c, h
 }
 
+func TestApplyResolvedToParamsLauncherModes(t *testing.T) {
+	listed := proto.PermissionModeSetOf(proto.ModeDefault, proto.ModePlan, proto.ModeBypass)
+	for _, tc := range []struct {
+		agent, source string
+		modes         proto.PermissionModeSet
+		takes         bool
+	}{
+		{"pi", "pi-companion", listed, true},
+		{"pi", "path", 0, false},
+		{"omp", "path", listed, false},
+		{"traex", "path", listed, false},
+	} {
+		t.Run(tc.agent+"/"+tc.source, func(t *testing.T) {
+			l := proto.Launcher{Name: tc.agent, Agent: tc.agent, Source: tc.source, PermissionModes: tc.modes}
+			c, _ := newRoleLaunchComponent(t, l)
+			fit := StartAgent{Agent: tc.agent, Source: tc.source, PermissionModes: tc.modes}
+			if fit.TakesModes() != tc.takes {
+				t.Fatalf("TakesModes() = %v", fit.TakesModes())
+			}
+			for _, mode := range []string{proto.ModeBypass, proto.ModeDefault, proto.ModePlan, "auto", "acceptEdits", ""} {
+				r := assistantwire.ResolvedLaunchWire{Machine: "box", Runtime: tc.agent, LegacyLauncher: l.Name, LegacyMode: mode}
+				for _, fits := range [][]StartAgent{nil, {fit}} {
+					params := map[string]any{}
+					if !tc.takes {
+						params["permission_mode"] = proto.ModeBypass
+					}
+					c.ApplyResolvedToParams(t.Context(), r, params, fits...)
+					got, sent := params["permission_mode"]
+					if sent != (tc.takes && listed.Has(mode)) || sent && got != mode {
+						t.Errorf("mode %q, fits %v: params = %v", mode, fits, params)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestTaskStartMode(t *testing.T) {
+	listed := proto.PermissionModeSetOf(proto.ModeDefault, proto.ModePlan, proto.ModeBypass)
+	pi := StartAgent{Agent: "pi", Source: "pi-companion", PermissionModes: listed}
+	narrow := StartAgent{Agent: "pi", Source: "pi-companion", PermissionModes: proto.PermissionModeSetOf(proto.ModeDefault)}
+	for _, tc := range []struct {
+		name                    string
+		fit                     StartAgent
+		mode, request, resolved string
+		readonly                bool
+		want                    string
+	}{
+		{"cursor auto", StartAgent{Agent: "cursor"}, "auto", "", "full", false, "auto"},
+		{"cursor global auto", StartAgent{Agent: "cursor"}, "", "", "full", false, "auto"},
+		{"claude legacy", StartAgent{Agent: "claude"}, "dontAsk", "", "full", false, "dontAsk"},
+		{"claude allow all", StartAgent{Agent: "claude"}, "", "", "full", false, proto.ModeBypass},
+		{"narrow codex plan", StartAgent{Agent: "codex", PermissionModes: narrow.PermissionModes}, proto.ModeBypass, "plan", "workspace", false, proto.ModePlan},
+		{"pi readonly", pi, proto.ModeBypass, "", "full", true, proto.ModePlan},
+		{"pi resolved readonly", pi, proto.ModeBypass, "", "readonly", false, proto.ModePlan},
+		{"pi requested workspace", pi, proto.ModeBypass, "workspace", "full", false, ""},
+		{"pi resolved workspace", pi, "", "full", "workspace", false, ""},
+		{"pi workspace default", pi, "", "workspace", "workspace", false, proto.ModeDefault},
+		{"pi full", pi, "", "full", "full", false, proto.ModeBypass},
+		{"pi unlisted auto", pi, "auto", "", "full", false, ""},
+		{"pi unlisted plan", narrow, "", "", "readonly", true, ""},
+		{"pi unlisted full", narrow, "", "full", "full", false, ""},
+		{"pi terminal", StartAgent{Agent: "pi", Source: "path"}, proto.ModeBypass, "full", "full", false, ""},
+	} {
+		r := assistantwire.ResolvedLaunchWire{Runtime: tc.fit.Agent, Capability: tc.resolved}
+		got := tc.fit.TaskStartMode(tc.mode, tc.request, r, nil, tc.readonly, func() string { return "auto" })
+		if got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestPiReplayCannotWidenCapability(t *testing.T) {
+	c, _ := newRoleLaunchComponent(t)
+	fit := StartAgent{Agent: "pi", PermissionModes: proto.PermissionModeSetOf(proto.ModeDefault, proto.ModePlan, proto.ModeBypass)}
+	for _, capability := range []string{"readonly", "workspace"} {
+		r := assistantwire.ResolvedLaunchWire{Runtime: "pi", Capability: capability, LegacyMode: proto.ModeBypass}
+		params := map[string]any{"permission_mode": proto.ModeBypass}
+		c.ApplyResolvedToParams(t.Context(), r, params, fit)
+		if params["permission_mode"] == proto.ModeBypass || capability == "readonly" && (params["permission_mode"] != proto.ModePlan || params["enforce_readonly"] != true) {
+			t.Errorf("%s launch widened: %v", capability, params)
+		}
+	}
+}
+
 func TestResolveLaunchCollaborationRoleFallback(t *testing.T) {
 	c, h := newRoleLaunchComponent(t)
 	ctx := t.Context()
@@ -705,6 +790,14 @@ func TestOrderedRoleReadonlyFallback(t *testing.T) {
 			}
 			if tc.want > 0 && (wire.Capability != "readonly" || !wire.SwappedLauncher() || pick.Args["effort_routing_note"] != nil || tc.draft.Model != "" && wire.EffectiveModel() != tc.draft.Model) {
 				t.Fatalf("fallback lost the request or reported the wrong reason: %+v, %+v", wire, pick)
+			}
+			if tc.want > 0 {
+				fallback := wire.ReadonlyFallback
+				if fallback == nil || fallback.Preferred != "agy-first, codex-open" || fallback.Actual != "codex" || fallback.Reason != ReadonlyFallbackReasonEnforcedUnavailable {
+					t.Fatalf("readonly fallback details = %+v", fallback)
+				}
+			} else if wire.ReadonlyFallback != nil {
+				t.Fatalf("unexpected readonly fallback details for non-fallback launch: %+v", wire.ReadonlyFallback)
 			}
 		})
 	}
@@ -1282,6 +1375,176 @@ func TestEnforcedReadonlyAgyResolutionAndRefusal(t *testing.T) {
 	})
 }
 
+func TestCompatibleReadonlyTiersGenericEnforcedRuntime(t *testing.T) {
+	// A generic local external runtime that declares the capability is recommended; a same-family launcher
+	// without it is marked readonly-unsupported and must not be recommended as a read-only alternative.
+	c, h := newRoleLaunchComponent(t,
+		proto.Launcher{Name: "acme", Agent: "acme", Source: "acme", EnforceReadonly: true},
+		proto.Launcher{Name: "acme-plain", Agent: "acme", Source: "zshrc"},
+	)
+	h.settings.collaborationRoles = false
+	putRoleLaunchProfile(t, h, map[string]ModelTier{
+		"fast":  {Launcher: "acme"},
+		"plain": {Launcher: "acme-plain"},
+		"heavy": {Launcher: "claude"},
+	})
+	live := []proto.Launcher{
+		{Name: "acme", Agent: "acme", Source: "acme", EnforceReadonly: true},
+		{Name: "acme-plain", Agent: "acme", Source: "zshrc"},
+	}
+	tiers := c.compatibleReadonlyTiers(t.Context(), assistantwire.Device{ID: "box", Name: "box", Online: true}, true, "heavy",
+		live, false, true)
+	if !slices.Contains(tiers, "fast (acme)") {
+		t.Fatalf("compatibleReadonlyTiers = %v, want fast (acme) when EnforceReadonly=true", tiers)
+	}
+	if slices.Contains(tiers, "plain (acme-plain)") {
+		t.Fatalf("compatibleReadonlyTiers = %v, must omit the unflagged same-family launcher", tiers)
+	}
+
+	// Without a same-family enforcing launcher the catalog records no family block; the explicit-cap gate still
+	// admits a runtime that reports the capability, while the decl's unsupported list never blocks the enforcing one.
+	c2, h2 := newRoleLaunchComponent(t,
+		proto.Launcher{Name: "acme", Agent: "acme", Source: "acme", EnforceReadonly: true},
+	)
+	h2.settings.collaborationRoles = false
+	putRoleLaunchProfile(t, h2, map[string]ModelTier{"fast": {Launcher: "acme"}, "heavy": {Launcher: "claude"}})
+	tiers2 := c2.compatibleReadonlyTiers(t.Context(), assistantwire.Device{ID: "box", Name: "box", Online: true}, true, "heavy",
+		[]proto.Launcher{{Name: "acme", Agent: "acme", Source: "acme", EnforceReadonly: true}}, false, true)
+	if !slices.Contains(tiers2, "fast (acme)") {
+		t.Fatalf("compatibleReadonlyTiers = %v, want fast (acme) for the cap-declaring runtime", tiers2)
+	}
+}
+
+func TestEnforcedReadonlyGenericRuntimeCatalog(t *testing.T) {
+	c, h := newRoleLaunchComponent(t,
+		proto.Launcher{Name: "acme", Agent: "acme", Source: "acme", EnforceReadonly: true},
+		proto.Launcher{Name: "acme-wrapper", Agent: "acme", Source: "zshrc", EnforceReadonly: false},
+	)
+	h.settings.collaborationRoles = false
+	putRoleLaunchProfile(t, h, map[string]ModelTier{"light": {Launcher: "acme"}})
+
+	wire, _, err := c.ResolveLaunch(t.Context(), LaunchResolveReq{
+		Draft:              assistantwire.LaunchDraftInput{Machine: "box", Preset: "light", Capability: "readonly"},
+		DraftFn:            launchadapt.DraftFromAgentStart,
+		EntryPoint:         "agent_start",
+		DescribePreset:     true,
+		FailClosedReadonly: true,
+		Caller:             assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+	})
+	if err != nil {
+		t.Fatalf("enforcing external runtime should resolve readonly: %v", err)
+	}
+	if wire.Runtime != "acme" || wire.Capability != "readonly" {
+		t.Fatalf("unexpected resolved wire: %+v", wire)
+	}
+	params := map[string]any{}
+	c.ApplyResolvedToParams(t.Context(), wire, params)
+	if params["enforce_readonly"] != true {
+		t.Fatalf("params = %v, want enforce_readonly", params)
+	}
+
+	_, _, errWrapper := c.ResolveLaunch(t.Context(), LaunchResolveReq{
+		Draft:              assistantwire.LaunchDraftInput{Machine: "box", Launcher: "acme-wrapper", Capability: "readonly"},
+		DraftFn:            launchadapt.DraftFromAgentStart,
+		EntryPoint:         "agent_start",
+		FailClosedReadonly: true,
+		Caller:             assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+	})
+	if !IsReadonlyRefusal(errWrapper) {
+		t.Fatalf("same-family launcher without the cap must be refused, got %v", errWrapper)
+	}
+
+	// A runtime without the cap keeps the default enforced declaration; the node remains the authority that
+	// fail-closes its start when the reported capability is missing. It creates no family block here.
+	c2, _ := newRoleLaunchComponent(t,
+		proto.Launcher{Name: "acme", Agent: "acme", Source: "acme", EnforceReadonly: false},
+	)
+	wireNoCap, _, errNoCap := c2.ResolveLaunch(t.Context(), LaunchResolveReq{
+		Draft:              assistantwire.LaunchDraftInput{Machine: "box", Launcher: "acme", Capability: "readonly"},
+		DraftFn:            launchadapt.DraftFromAgentStart,
+		EntryPoint:         "agent_start",
+		FailClosedReadonly: true,
+		Caller:             assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+	})
+	if errNoCap != nil {
+		t.Fatalf("catalog keeps the default enforced posture; node gates the missing cap, got %v", errNoCap)
+	}
+	if wireNoCap.Runtime != "acme" {
+		t.Fatalf("unexpected wire runtime: %+v", wireNoCap)
+	}
+}
+
+func TestExecDeclGenericEnforcedReadonlyFamily(t *testing.T) {
+	c, _ := newRoleLaunchComponent(t,
+		proto.Launcher{Name: "acme", Agent: "acme", Source: "acme", EnforceReadonly: true},
+		proto.Launcher{Name: "acme-wrapper", Agent: "acme", Source: "zshrc"},
+	)
+	decl := c.ExecDecl(t.Context())
+	if !slices.Contains(decl.enforcedReadonlyRuntimes["box"], "acme") {
+		t.Fatalf("enforced runtimes = %v, want acme", decl.enforcedReadonlyRuntimes["box"])
+	}
+	if !slices.Contains(decl.readonlyUnsupported["box"], "acme-wrapper") {
+		t.Fatalf("unsupported = %v, want acme-wrapper", decl.readonlyUnsupported["box"])
+	}
+	if slices.Contains(decl.readonlyUnsupported["box"], "acme") {
+		t.Fatalf("enforcing launcher must not be marked unsupported: %v", decl.readonlyUnsupported["box"])
+	}
+	for _, name := range []string{"claude", "codex"} {
+		if slices.Contains(decl.readonlyUnsupported["box"], name) {
+			t.Fatalf("built-in %s must not be marked unsupported: %v", name, decl.readonlyUnsupported["box"])
+		}
+	}
+
+	cNoCap, _ := newRoleLaunchComponent(t,
+		proto.Launcher{Name: "acme", Agent: "acme", Source: "acme"},
+	)
+	declNoCap := cNoCap.ExecDecl(t.Context())
+	if len(declNoCap.enforcedReadonlyRuntimes["box"]) != 0 || len(declNoCap.readonlyUnsupported["box"]) != 0 {
+		t.Fatalf("cap-less runtime must create no readonly facts: %+v / %+v",
+			declNoCap.enforcedReadonlyRuntimes["box"], declNoCap.readonlyUnsupported["box"])
+	}
+}
+
+func TestReadonlyLaunchersOnAdmitsGenericEnforcedRuntime(t *testing.T) {
+	c, _ := newRoleLaunchComponent(t,
+		proto.Launcher{Name: "acme", Agent: "acme", Source: "acme", EnforceReadonly: true},
+		proto.Launcher{Name: "acme-plain", Agent: "acme", Source: "zshrc"},
+		proto.Launcher{Name: "acme-broken", Agent: "acme", Source: "zshrc", EnforceReadonly: true, ReadonlyUnsupported: true},
+	)
+	got := c.ReadonlyLaunchersOn(t.Context(), "box", "")
+	if !slices.Contains(got, "acme") {
+		t.Fatalf("ReadonlyLaunchersOn = %v, want acme", got)
+	}
+	for _, name := range []string{"acme-plain", "acme-broken"} {
+		if slices.Contains(got, name) {
+			t.Fatalf("ReadonlyLaunchersOn = %v, must omit %s", got, name)
+		}
+	}
+	if !slices.Contains(got, "claude") || !slices.Contains(got, "codex") {
+		t.Fatalf("built-in launchers must remain listed: %v", got)
+	}
+}
+
+func TestSessionLaunchersKeepsDiscoveredEnforceReadonly(t *testing.T) {
+	discovered := []assistantwire.ConfiguredLauncher{
+		{Launcher: proto.Launcher{Name: "acme", Agent: "acme", Source: "acme", EnforceReadonly: true}},
+	}
+	// A same-name configured override changes only the fields SessionLaunchers owns; the node-reported capability stays.
+	configured := []assistantwire.ConfiguredLauncher{
+		{Launcher: proto.Launcher{Name: "acme", Agent: "acme", Model: "override-model"}, AgentType: "acme"},
+	}
+	got := SessionLaunchers(discovered, configured)
+	if len(got) != 1 {
+		t.Fatalf("launchers = %d, want one merged entry: %+v", len(got), got)
+	}
+	if !got[0].EnforceReadonly {
+		t.Fatalf("EnforceReadonly lost through configured merge: %+v", got[0])
+	}
+	if got[0].Model != "override-model" {
+		t.Fatalf("model override not applied: %+v", got[0])
+	}
+}
+
 func TestTaskSuccessorResolvesCurrentRole(t *testing.T) {
 	for _, tc := range []struct {
 		name, preset, source, want string
@@ -1354,6 +1617,57 @@ func TestTaskSuccessorPermissionIntent(t *testing.T) {
 			mode, _ := params["permission_mode"].(string)
 			if r.Capability != tc.wantCap || mode != tc.wantMode || (params["enforce_readonly"] == true) != (tc.wantCap == "readonly") {
 				t.Fatalf("resolved %+v, sent %v", r, params)
+			}
+		})
+	}
+}
+
+func TestTaskSuccessorPiLauncherModes(t *testing.T) {
+	listed := proto.PermissionModeSetOf(proto.ModeDefault, proto.ModePlan, proto.ModeBypass)
+	for _, tc := range []struct {
+		name, source string
+		modes        proto.PermissionModeSet
+		cap, mode    string
+		want         string
+	}{
+		{"full", "pi-companion", listed, "full", proto.ModeBypass, proto.ModeBypass},
+		{"default", "pi-companion", listed, "workspace", proto.ModeDefault, proto.ModeDefault},
+		{"default under full ceiling", "pi-companion", listed, "full", proto.ModeDefault, proto.ModeDefault},
+		{"no previous mode", "pi-companion", listed, "full", "", ""},
+		{"workspace ceiling", "pi-companion", listed, "workspace", proto.ModeBypass, ""},
+		{"readonly ceiling", "pi-companion", listed, "readonly", proto.ModeBypass, proto.ModePlan},
+		{"withdrawn", "pi-companion", proto.PermissionModeSetOf(proto.ModeDefault), "full", proto.ModeBypass, ""},
+		{"terminal", "path", 0, "full", proto.ModeBypass, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := proto.Launcher{Name: "pi", Agent: "pi", Source: tc.source, PermissionModes: tc.modes, EnforceReadonly: tc.modes.Has(proto.ModePlan)}
+			c, h := newRoleLaunchComponent(t, l)
+			h.settings.collaborationRoles = true
+			putRoleLaunchProfile(t, h, map[string]ModelTier{"builder": {Launcher: l.Name, DisplayName: "Builder"}})
+			last := proto.Session{MachineID: "box", SessionID: "old", Cwd: "/code/app", Agent: l.Agent, Launcher: l.Name, PermissionMode: tc.mode}
+			prev := assistantwire.ResolvedLaunchWire{Machine: "box", Todo: "todo", Preset: "builder", Runtime: l.Agent, Capability: tc.cap}
+			target := assistantwire.Device{ID: "box", Online: true, Reachable: true}
+			var fit StartAgent
+			for _, out := range []*StartAgent{&fit, nil} {
+				r, pick, err := c.ResolveTaskSuccessor(t.Context(), target, last, "todo", "", &prev, "", "", out)
+				if err != nil || pick == nil || r.Runtime != l.Agent || r.Capability != tc.cap {
+					t.Fatalf("successor = %+v, err = %v", r, err)
+				}
+				// Launcher defaults carry a projection of the ceiling, not an inherited mode.
+				if r.EffectiveLegacyMode() != tc.want || (tc.want == "") != (r.Sources.Capability == "launcher_default") {
+					t.Fatalf("mode %q from %q, want effective %q", r.LegacyMode, r.Sources.Capability, tc.want)
+				}
+				if tc.want != "" && (r.LegacyMode != tc.want || r.Sources.Capability != "explicit") {
+					t.Fatalf("expected explicit %q, got %q from %q", tc.want, r.LegacyMode, r.Sources.Capability)
+				}
+				if out != nil && (fit.Agent != l.Agent || fit.Snapshot != l.Agent || fit.Source != tc.source || fit.PermissionModes != tc.modes) {
+					t.Fatalf("wrong successor launcher: %+v", fit)
+				}
+				params := map[string]any{}
+				c.ApplyResolvedToParams(t.Context(), r, params)
+				if mode, sent := params["permission_mode"]; sent != (tc.want != "") || sent && mode != tc.want || (params["enforce_readonly"] == true) != (tc.cap == "readonly") {
+					t.Fatalf("successor params = %v", params)
+				}
 			}
 		})
 	}
@@ -1459,5 +1773,1005 @@ func TestAgentStartParamsSkipsUnrelatedModelDiscovery(t *testing.T) {
 				t.Fatalf("implicit route lost discovery: %v, %v", asked, err)
 			}
 		})
+	}
+}
+
+func stringPtr(s string) *string { return &s }
+
+func putDiscoveredOptIn(t *testing.T, h *roleLaunchTestHost, enabled ...proto.DiscoveredOptInEntry) {
+	t.Helper()
+	store := discoveredOptInStore{
+		Version:     discoveredOptInVersion,
+		Initialized: true,
+		Enabled:     enabled,
+	}
+	if err := h.MemStore().PutSetting(t.Context(), discoveredOptInKey, store); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readonlyLaunchResolveReq(launcher string) LaunchResolveReq {
+	return LaunchResolveReq{
+		Draft:              assistantwire.LaunchDraftInput{Machine: "box", Launcher: launcher, Capability: "readonly"},
+		DraftFn:            launchadapt.DraftFromAgentStart,
+		EntryPoint:         "agent_start",
+		FailClosedReadonly: true,
+		Caller:             assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+	}
+}
+
+func TestEnforcedReadonlyDiscoveredOptInGate(t *testing.T) {
+	ctx := t.Context()
+	widget := proto.Launcher{Name: "widget", Agent: "widget", Source: "widget-runtime", EnforceReadonly: true}
+	widgetPlain := proto.Launcher{Name: "widget-plain", Agent: "widget", Source: "zshrc"}
+	// An unapproved same-name shell claim must not write a negative fact either.
+	widgetShell := proto.Launcher{Name: "widget", Agent: "widget", Source: "zshrc", ReadonlyUnsupported: true}
+	c, h := newRoleLaunchComponent(t, widget, widgetPlain, widgetShell)
+	c.discoveredAllowAll = false
+	putDiscoveredOptIn(t, h)
+
+	decl := c.ExecDecl(ctx)
+	if slices.Contains(decl.enforcedReadonlyRuntimes["box"], "widget") {
+		t.Fatalf("unapproved runtime entered enforced runtimes: %v", decl.enforcedReadonlyRuntimes["box"])
+	}
+	if slices.Contains(decl.readonlyUnsupported["box"], "widget") ||
+		slices.Contains(decl.readonlyUnsupported["box"], "widget-plain") {
+		t.Fatalf("unapproved entries polluted unsupported facts: %v", decl.readonlyUnsupported["box"])
+	}
+
+	live, _, liveKnown, err := c.MachineLaunchersOn(ctx, "box", "")
+	if err != nil || !liveKnown {
+		t.Fatalf("live list = %v known=%v err=%v", live, liveKnown, err)
+	}
+	if slices.ContainsFunc(live, func(l proto.Launcher) bool {
+		return l.Name == "widget" || l.Name == "widget-plain"
+	}) {
+		t.Fatalf("unapproved launchers reached the live list: %+v", live)
+	}
+	if got := c.ReadonlyLaunchersOn(ctx, "box", ""); slices.Contains(got, "widget") ||
+		slices.Contains(got, "widget-plain") {
+		t.Fatalf("ReadonlyLaunchersOn = %v, must exclude unapproved entries", got)
+	}
+	if _, _, err := c.ResolveLaunch(ctx, readonlyLaunchResolveReq("widget")); err == nil {
+		t.Fatal("unapproved runtime must not resolve read-only")
+	}
+
+	putDiscoveredOptIn(t, h,
+		proto.DiscoveredOptInEntry{Machine: "box", Source: "widget-runtime", Launcher: "widget", Enabled: true},
+		proto.DiscoveredOptInEntry{Machine: "box", Source: "zshrc", Launcher: "widget-plain", Enabled: true},
+	)
+	decl = c.ExecDecl(ctx)
+	if !slices.Contains(decl.enforcedReadonlyRuntimes["box"], "widget") {
+		t.Fatalf("opted-in runtime missing from enforced runtimes: %v", decl.enforcedReadonlyRuntimes["box"])
+	}
+	if !slices.Contains(decl.readonlyUnsupported["box"], "widget-plain") ||
+		slices.Contains(decl.readonlyUnsupported["box"], "widget") {
+		t.Fatalf("unsupported facts after opt-in = %v", decl.readonlyUnsupported["box"])
+	}
+
+	wire, _, err := c.ResolveLaunch(ctx, readonlyLaunchResolveReq("widget"))
+	if err != nil {
+		t.Fatalf("opted-in runtime should resolve read-only: %v", err)
+	}
+	params := map[string]any{}
+	c.ApplyResolvedToParams(ctx, wire, params)
+	if params["enforce_readonly"] != true {
+		t.Fatalf("params = %v, want enforce_readonly", params)
+	}
+	got := c.ReadonlyLaunchersOn(ctx, "box", "")
+	if !slices.Contains(got, "widget") || slices.Contains(got, "widget-plain") {
+		t.Fatalf("ReadonlyLaunchersOn = %v, want widget without widget-plain", got)
+	}
+
+	putRoleLaunchProfile(t, h, map[string]ModelTier{
+		"fast":  {Launcher: "widget"},
+		"plain": {Launcher: "widget-plain"},
+	})
+	live, _, _, err = c.MachineLaunchersOn(ctx, "box", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tiers := c.compatibleReadonlyTiers(ctx, assistantwire.Device{ID: "box", Online: true}, false, "", live, false, true)
+	if !slices.Contains(tiers, "fast (widget)") {
+		t.Fatalf("compatibleReadonlyTiers = %v, want fast (widget)", tiers)
+	}
+	if slices.Contains(tiers, "plain (widget-plain)") {
+		t.Fatalf("compatibleReadonlyTiers = %v, must omit widget-plain", tiers)
+	}
+}
+
+func TestEnforcedReadonlyRejectsRestrictedSourcesAndFamilies(t *testing.T) {
+	ctx := t.Context()
+	for _, src := range []string{
+		"", "builtin", "zshrc", "path",
+		proto.SourceClaudeDesktop, proto.SourceCodexApp,
+		proto.EnginePaseo, proto.EngineCindy, proto.EngineT3Code,
+	} {
+		t.Run("source="+src, func(t *testing.T) {
+			c, _ := newRoleLaunchComponent(t, proto.Launcher{
+				Name: "widget", Agent: "widget", Source: src, EnforceReadonly: true,
+			})
+			decl := c.ExecDecl(ctx)
+			if len(decl.enforcedReadonlyRuntimes["box"]) != 0 {
+				t.Fatalf("source %q must not back enforced runtime: %v", src, decl.enforcedReadonlyRuntimes["box"])
+			}
+			if len(decl.readonlyUnsupported["box"]) != 0 {
+				t.Fatalf("source %q claim must not create unsupported facts: %v", src, decl.readonlyUnsupported["box"])
+			}
+		})
+	}
+
+	t.Run("managed non-agy source", func(t *testing.T) {
+		c, _ := newRoleLaunchComponent(t, proto.Launcher{
+			Name: "widget", Agent: "widget", Source: "persona", EnforceReadonly: true,
+		})
+		decl := c.ExecDecl(ctx)
+		if len(decl.enforcedReadonlyRuntimes["box"]) != 0 || len(decl.readonlyUnsupported["box"]) != 0 {
+			t.Fatalf("non-agy managed claim accepted: %+v / %+v",
+				decl.enforcedReadonlyRuntimes["box"], decl.readonlyUnsupported["box"])
+		}
+	})
+
+	t.Run("managed agy source qualifies", func(t *testing.T) {
+		c, _ := newRoleLaunchComponent(t, proto.Launcher{
+			Name: "agy-managed", Agent: "agy", Source: "persona", EnforceReadonly: true,
+		})
+		decl := c.ExecDecl(ctx)
+		if !slices.Contains(decl.enforcedReadonlyRuntimes["box"], "agy") {
+			t.Fatalf("managed agy claim missing: %v", decl.enforcedReadonlyRuntimes["box"])
+		}
+	})
+
+	for _, family := range []string{"claude", "codex", "cursor"} {
+		t.Run("built-in family "+family, func(t *testing.T) {
+			c, _ := newRoleLaunchComponent(t,
+				proto.Launcher{Name: family + "-cap", Agent: family, Source: "runtime-socket", EnforceReadonly: true},
+				proto.Launcher{Name: family + "-plain", Agent: family, Source: "zshrc"},
+			)
+			decl := c.ExecDecl(ctx)
+			if len(decl.enforcedReadonlyRuntimes["box"]) != 0 {
+				t.Fatalf("%s claim entered enforced runtimes: %v", family, decl.enforcedReadonlyRuntimes["box"])
+			}
+			for _, name := range []string{family, family + "-cap", family + "-plain"} {
+				if slices.Contains(decl.readonlyUnsupported["box"], name) {
+					t.Fatalf("%s fact polluted by the rejected claim: %v", name, decl.readonlyUnsupported["box"])
+				}
+			}
+		})
+	}
+}
+
+func TestReadonlyPromptOnlyFamilyEnforcement(t *testing.T) {
+	ctx := t.Context()
+	target := assistantwire.Device{ID: "box", Name: "box", Online: true}
+
+	t.Run("without EnforceReadonly fails closed", func(t *testing.T) {
+		c, _ := newRoleLaunchComponent(t, proto.Launcher{Name: "pi", Agent: "pi", Source: "pi-runtime"})
+		_, _, err := c.ResolveLaunch(ctx, readonlyLaunchResolveReq("pi"))
+		if !IsReadonlyRefusal(err) {
+			t.Fatalf("prompt-only family without capability must refuse readonly_unsupported, got %v", err)
+		}
+	})
+
+	t.Run("flagged local runtime enforces and excludes wrapper", func(t *testing.T) {
+		c, h := newRoleLaunchComponent(t,
+			proto.Launcher{Name: "pi", Agent: "pi", Source: "pi-runtime", EnforceReadonly: true},
+			proto.Launcher{Name: "pi-plain", Agent: "pi", Source: "zshrc"},
+		)
+		c.discoveredAllowAll = false
+		putDiscoveredOptIn(t, h,
+			proto.DiscoveredOptInEntry{Machine: "box", Source: "pi-runtime", Launcher: "pi", Enabled: true},
+			proto.DiscoveredOptInEntry{Machine: "box", Source: "zshrc", Launcher: "pi-plain", Enabled: true},
+		)
+		wire, _, err := c.ResolveLaunch(ctx, readonlyLaunchResolveReq("pi"))
+		if err != nil {
+			t.Fatalf("flagged prompt-only runtime should resolve read-only: %v", err)
+		}
+		if wire.Runtime != "pi" || wire.Capability != "readonly" {
+			t.Fatalf("unexpected wire: %+v", wire)
+		}
+		params := map[string]any{}
+		c.ApplyResolvedToParams(ctx, wire, params)
+		if params["enforce_readonly"] != true {
+			t.Fatalf("params = %v, want enforce_readonly", params)
+		}
+		got := c.ReadonlyLaunchersOn(ctx, "box", "")
+		if !slices.Contains(got, "pi") || slices.Contains(got, "pi-plain") {
+			t.Fatalf("ReadonlyLaunchersOn = %v, want pi without pi-plain", got)
+		}
+		putRoleLaunchProfile(t, h, map[string]ModelTier{
+			"fast":  {Launcher: "pi"},
+			"plain": {Launcher: "pi-plain"},
+		})
+		live := []proto.Launcher{
+			{Name: "pi", Agent: "pi", Source: "pi-runtime", EnforceReadonly: true},
+			{Name: "pi-plain", Agent: "pi", Source: "zshrc"},
+		}
+		tiers := c.compatibleReadonlyTiers(ctx, target, false, "", live, false, true)
+		if !slices.Contains(tiers, "fast (pi)") || slices.Contains(tiers, "plain (pi-plain)") {
+			t.Fatalf("compatibleReadonlyTiers = %v, want fast (pi) only", tiers)
+		}
+	})
+
+	t.Run("start host matrix", func(t *testing.T) {
+		c, h := newRoleLaunchComponent(t,
+			proto.Launcher{Name: "pi", Agent: "pi", Source: "pi-runtime", EnforceReadonly: true},
+			proto.Launcher{Name: "agy", Agent: "agy", Source: "agy", EnforceReadonly: true},
+		)
+		putRoleLaunchProfile(t, h, map[string]ModelTier{
+			"pi-herdr":  {Launcher: "pi", Host: stringPtr(proto.EngineHerdr)},
+			"pi-orca":   {Launcher: "pi", Host: stringPtr(proto.EngineOrca)},
+			"pi-paseo":  {Launcher: "pi", Host: stringPtr(proto.EnginePaseo)},
+			"agy-herdr": {Launcher: "agy", Host: stringPtr(proto.EngineHerdr)},
+		})
+		live := []proto.Launcher{
+			{Name: "pi", Agent: "pi", Source: "pi-runtime", EnforceReadonly: true},
+			{Name: "agy", Agent: "agy", Source: "agy", EnforceReadonly: true},
+		}
+		tiers := c.compatibleReadonlyTiers(ctx, target, false, "", live, false, true)
+		for _, want := range []string{"pi-herdr (pi)", "pi-orca (pi)"} {
+			if !slices.Contains(tiers, want) {
+				t.Errorf("tiers = %v, want %s", tiers, want)
+			}
+		}
+		for _, banned := range []string{"pi-paseo (pi)", "agy-herdr (agy)"} {
+			if slices.Contains(tiers, banned) {
+				t.Errorf("tiers = %v, must omit %s", tiers, banned)
+			}
+		}
+	})
+}
+
+func TestCompatibleReadonlyTiersLiveSnapshot(t *testing.T) {
+	ctx := t.Context()
+	target := assistantwire.Device{ID: "box", Name: "box", Online: true}
+
+	t.Run("fresh live capability replaces stale empty cache", func(t *testing.T) {
+		c, h := newRoleLaunchComponent(t)
+		c.models.Zshrc = map[string][]proto.Launcher{"box": {
+			{Name: "acme", Agent: "acme", Source: "acme"},
+		}}
+		putRoleLaunchProfile(t, h, map[string]ModelTier{
+			"fast":  {Launcher: "acme"},
+			"plain": {Launcher: "acme-plain"},
+		})
+		live := []proto.Launcher{
+			{Name: "acme", Agent: "acme", Source: "acme", EnforceReadonly: true},
+			{Name: "acme-plain", Agent: "acme", Source: "zshrc"},
+		}
+		tiers := c.compatibleReadonlyTiers(ctx, target, false, "", live, false, true)
+		if !slices.Contains(tiers, "fast (acme)") {
+			t.Fatalf("tiers = %v, want fast (acme) from the live list", tiers)
+		}
+		if slices.Contains(tiers, "plain (acme-plain)") {
+			t.Fatalf("tiers = %v, must omit the unflagged same-family wrapper", tiers)
+		}
+	})
+
+	t.Run("live recovery overrides stale unsupported cache", func(t *testing.T) {
+		c, h := newRoleLaunchComponent(t)
+		c.models.Zshrc = map[string][]proto.Launcher{"box": {
+			{Name: "acme-good", Agent: "acme", Source: "acme", EnforceReadonly: true},
+			{Name: "acme", Agent: "acme", Source: "acme"},
+		}}
+		putRoleLaunchProfile(t, h, map[string]ModelTier{"fast": {Launcher: "acme"}})
+		live := []proto.Launcher{{Name: "acme", Agent: "acme", Source: "acme", EnforceReadonly: true}}
+
+		tiers := c.compatibleReadonlyTiers(ctx, target, false, "", live, false, true)
+		if !slices.Contains(tiers, "fast (acme)") {
+			t.Fatalf("tiers = %v, recovered launcher must not be blocked by stale cache", tiers)
+		}
+
+		// A runtime-engine host trusts only the explicit live flag; the stale family block must not apply.
+		tiers = c.compatibleReadonlyTiers(ctx, target, false, "", live, true, true)
+		if !slices.Contains(tiers, "fast (acme)") {
+			t.Fatalf("host-runtime tiers = %v, want fast (acme)", tiers)
+		}
+	})
+
+	t.Run("unknown live inventory falls back to declaration facts", func(t *testing.T) {
+		c, h := newRoleLaunchComponent(t)
+		c.models.Zshrc = map[string][]proto.Launcher{"box": {
+			{Name: "acme-good", Agent: "acme", Source: "acme", EnforceReadonly: true},
+			{Name: "acme", Agent: "acme", Source: "acme"},
+		}}
+		putRoleLaunchProfile(t, h, map[string]ModelTier{"fast": {Launcher: "acme"}})
+		tiers := c.compatibleReadonlyTiers(ctx, target, false, "", nil, false, false)
+		if slices.Contains(tiers, "fast (acme)") {
+			t.Fatalf("tiers = %v, stale unsupported fact must still block without live inventory", tiers)
+		}
+
+		c.models.Zshrc = map[string][]proto.Launcher{"box": {
+			{Name: "acme", Agent: "acme", Source: "acme", EnforceReadonly: true},
+		}}
+		tiers = c.compatibleReadonlyTiers(ctx, target, false, "", nil, false, false)
+		if !slices.Contains(tiers, "fast (acme)") {
+			t.Fatalf("tiers = %v, clean declaration should recommend the runtime", tiers)
+		}
+	})
+}
+
+func TestEnforcedReadonlyExternalAdapterBlocked(t *testing.T) {
+	ctx := t.Context()
+	name := proto.ExternalLauncherName("example-adapter", "target")
+	adapter := proto.Launcher{
+		Name: name, Agent: "claude", Source: proto.ExternalLauncherSource,
+		EnforceReadonly: true, ReadonlyUnsupported: true,
+	}
+	c, h := newRoleLaunchComponent(t, adapter)
+	h.SetDevices(assistantwire.Device{
+		ID: "box", Name: "box", Online: true, Reachable: true, ExternalInventory: true,
+	})
+
+	decl := c.ExecDecl(ctx)
+	if len(decl.enforcedReadonlyRuntimes["box"]) != 0 {
+		t.Fatalf("external adapter entered enforced runtimes: %v", decl.enforcedReadonlyRuntimes["box"])
+	}
+	if slices.Contains(decl.readonlyUnsupported["box"], name) {
+		t.Fatalf("external adapter polluted unsupported facts: %v", decl.readonlyUnsupported["box"])
+	}
+
+	list, _, known, err := c.MachineLaunchersOn(ctx, "box", "")
+	if err != nil || !known {
+		t.Fatalf("list = %v known=%v err=%v", list, known, err)
+	}
+	if !slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == name }) {
+		t.Fatalf("test setup: adapter should be listed with external inventory: %+v", list)
+	}
+
+	if got := c.ReadonlyLaunchersOn(ctx, "box", ""); slices.Contains(got, name) {
+		t.Fatalf("ReadonlyLaunchersOn = %v, must omit external adapter", got)
+	}
+	if _, _, err := c.ResolveLaunch(ctx, readonlyLaunchResolveReq(name)); err == nil {
+		t.Fatal("external adapter must not resolve as a local readonly runtime")
+	}
+
+	putRoleLaunchProfile(t, h, map[string]ModelTier{"fast": {Launcher: name}})
+	tiers := c.compatibleReadonlyTiers(ctx, assistantwire.Device{ID: "box", Online: true}, false, "", list, false, true)
+	if slices.Contains(tiers, "fast ("+name+")") {
+		t.Fatalf("compatibleReadonlyTiers = %v, must omit external adapter", tiers)
+	}
+}
+
+// TestManagedAgyEnforceReadonlyProjectionGated verifies that a managed agy launcher only inherits the
+// EnforceReadonly projection from a companion entry that passes the same gates as the kept catalog entries.
+func TestManagedAgyEnforceReadonlyProjectionGated(t *testing.T) {
+	ctx := t.Context()
+	const managedAgy = "my-agy"
+	extName := proto.ExternalLauncherName("example-adapter", "agy")
+
+	newGatedComponent := func(t *testing.T, claimed []proto.Launcher, hidden ...string) (*Component, *roleLaunchTestHost) {
+		t.Helper()
+		c, h := newRoleLaunchComponent(t)
+		// A non-core source stays opt-in gated; no opt-in is stored for the rogue claims.
+		c.discoveredAllowAll = false
+		putDiscoveredOptIn(t, h)
+		h.SetDevices(assistantwire.Device{ID: "box", Name: "box", Online: true, Reachable: true, ExternalInventory: true})
+		if len(hidden) > 0 {
+			if err := h.MemStore().PutSetting(ctx, LaunchersHiddenKey, hidden); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := h.MemStore().PutSetting(ctx, LaunchersManagedKey, []StoredLauncher{{
+			ManagedLauncher: proto.ManagedLauncher{Name: managedAgy, Kind: "launcher", Agent: "agy"},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		// ExecDecl builds its facts from the last-seen inventory, mirroring the helper's default seeding.
+		c.models.Zshrc = map[string][]proto.Launcher{"box": claimed}
+		h.HandleCalls(func(_ context.Context, _, method string, _ any) (any, error) {
+			if method == assistantwire.DeviceLaunchersList {
+				return map[string]any{"launchers": claimed}, nil
+			}
+			return nil, assistantwire.ErrNoDevice
+		})
+		return c, h
+	}
+
+	t.Run("unauthorized rogue alias and external adapter do not project or reach the declaration", func(t *testing.T) {
+		claimed := []proto.Launcher{
+			// A discovered runtime-socket alias without opt-in: capable-looking but unauthorized.
+			{Name: "rogue-agy", Agent: "agy", Source: "rogue-agy", EnforceReadonly: true},
+			// An external adapter is allowed by discovery but can never back local enforcement.
+			{Name: extName, Agent: "agy", Source: proto.ExternalLauncherSource, EnforceReadonly: true},
+		}
+		c, h := newGatedComponent(t, claimed)
+
+		list, _, _, err := c.MachineLaunchersOn(ctx, "box", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var managed proto.Launcher
+		found := false
+		for _, l := range list {
+			if l.Name == managedAgy {
+				managed, found = l, true
+			}
+		}
+		if !found {
+			t.Fatalf("managed agy launcher missing from list: %+v", list)
+		}
+		if managed.EnforceReadonly {
+			t.Fatalf("unauthorized claims projected EnforceReadonly onto managed %q: %+v", managedAgy, managed)
+		}
+		if slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == "rogue-agy" }) {
+			t.Fatalf("unauthorized rogue entry must not be cataloged: %+v", list)
+		}
+
+		decl := c.ExecDecl(ctx)
+		if slices.Contains(decl.enforcedReadonlyRuntimes["box"], "agy") {
+			t.Fatalf("unauthorized claims entered enforced agy runtime: %v", decl.enforcedReadonlyRuntimes["box"])
+		}
+
+		putRoleLaunchProfile(t, h, map[string]ModelTier{"fast": {Launcher: managedAgy}})
+		if _, _, err := c.ResolveLaunch(ctx, readonlyLaunchResolveReq(managedAgy)); !IsReadonlyRefusal(err) {
+			t.Fatalf("managed agy without projected capability must refuse read-only, got %v", err)
+		}
+	})
+
+	t.Run("hidden core agy claim does not project through the raw listing scan", func(t *testing.T) {
+		claimed := []proto.Launcher{
+			// Source "agy" classifies as core, so IsDiscoveredAllowed alone would skip the hidden check.
+			{Name: "agy", Agent: "agy", Source: proto.HostAgy, EnforceReadonly: true},
+		}
+		c, _ := newGatedComponent(t, claimed, "agy")
+
+		list, _, _, err := c.MachineLaunchersOn(ctx, "box", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == "agy" }) {
+			t.Fatalf("hidden agy entry must be filtered from the catalog: %+v", list)
+		}
+		for _, l := range list {
+			if l.Name == managedAgy && l.EnforceReadonly {
+				t.Fatalf("hidden agy claim projected EnforceReadonly onto managed %q: %+v", managedAgy, l)
+			}
+		}
+	})
+
+	t.Run("authorized companion agy projects onto the managed launcher", func(t *testing.T) {
+		c, h := newGatedComponent(t, []proto.Launcher{
+			{Name: "agy", Agent: "agy", Source: proto.HostAgy, EnforceReadonly: true},
+		})
+
+		list, _, _, err := c.MachineLaunchersOn(ctx, "box", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var managed proto.Launcher
+		for _, l := range list {
+			if l.Name == managedAgy {
+				managed = l
+			}
+		}
+		if !managed.EnforceReadonly {
+			t.Fatalf("authorized companion agy must project EnforceReadonly onto managed %q: %+v", managedAgy, managed)
+		}
+
+		decl := c.ExecDecl(ctx)
+		if !slices.Contains(decl.enforcedReadonlyRuntimes["box"], "agy") {
+			t.Fatalf("authorized companion agy missing from enforced runtimes: %v", decl.enforcedReadonlyRuntimes["box"])
+		}
+
+		putRoleLaunchProfile(t, h, map[string]ModelTier{"fast": {Launcher: managedAgy}})
+		wire, _, err := c.ResolveLaunch(ctx, readonlyLaunchResolveReq(managedAgy))
+		if err != nil {
+			t.Fatalf("authorized managed agy should resolve read-only, got %v", err)
+		}
+		if wire.Capability != "readonly" {
+			t.Fatalf("resolved wire capability = %q, want readonly: %+v", wire.Capability, wire)
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		claimed []proto.Launcher
+	}{
+		{
+			name: "base companion missing",
+			claimed: []proto.Launcher{
+				// An authorized alias of the agy family on another runtime source.
+				{Name: "custom-agy", Agent: "agy", Source: "custom-rt", EnforceReadonly: true},
+			},
+		},
+		{
+			name: "base companion does not enforce",
+			claimed: []proto.Launcher{
+				{Name: "agy", Agent: "agy", Source: proto.HostAgy},
+				{Name: "custom-agy", Agent: "agy", Source: "custom-rt", EnforceReadonly: true},
+			},
+		},
+	} {
+		t.Run("authorized unrelated alias does not project: "+tc.name, func(t *testing.T) {
+			c, h := newGatedComponent(t, tc.claimed)
+			// The third-party runtime source is explicitly allowed, so the alias is cataloged, but it is not
+			// the base agy companion that actually runs the managed launcher.
+			putDiscoveredOptIn(t, h, proto.DiscoveredOptInEntry{
+				Machine: "box", Source: "custom-rt", Launcher: "custom-agy", Enabled: true,
+			})
+
+			list, _, _, err := c.MachineLaunchersOn(ctx, "box", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == "custom-agy" }) {
+				t.Fatalf("authorized alias must stay cataloged: %+v", list)
+			}
+			var managed proto.Launcher
+			for _, l := range list {
+				if l.Name == managedAgy {
+					managed = l
+				}
+			}
+			if managed.EnforceReadonly {
+				t.Fatalf("unrelated alias projected EnforceReadonly onto managed %q: %+v", managedAgy, managed)
+			}
+
+			decl := c.ExecDecl(ctx)
+			if slices.Contains(decl.enforcedReadonlyRuntimes["box"], "agy") {
+				t.Fatalf("unrelated alias entered enforced agy runtime: %v", decl.enforcedReadonlyRuntimes["box"])
+			}
+
+			putRoleLaunchProfile(t, h, map[string]ModelTier{"fast": {Launcher: managedAgy}})
+			if _, _, err := c.ResolveLaunch(ctx, readonlyLaunchResolveReq(managedAgy)); !IsReadonlyRefusal(err) {
+				t.Fatalf("managed agy without the base companion must refuse read-only, got %v", err)
+			}
+		})
+	}
+}
+
+// TestAgyProfileEnforceReadonlyAccepted keeps the companion account profiles eligible for enforced read-only even
+// though they are not the base "agy" companion: the node lists them as "agy@<id>" with source "agy-profile", and the
+// protocol-side usage-source form is "agy-profile:<id>". An unrelated same-family alias stays rejected.
+func TestAgyProfileEnforceReadonlyAccepted(t *testing.T) {
+	ctx := t.Context()
+	profileNames := []string{"agy-profile:work", "agy@work"}
+	c, h := newRoleLaunchComponent(t,
+		proto.Launcher{Name: "agy", Agent: "agy", Source: proto.HostAgy, EnforceReadonly: true},
+		proto.Launcher{Name: "agy-profile:work", Agent: "agy", Source: proto.AgyProfileSource, EnforceReadonly: true},
+		proto.Launcher{Name: "agy@work", Agent: "agy", Source: proto.AgyProfileSource, ProfileID: "work",
+			QuotaScope: "agy-profile:work", EnforceReadonly: true},
+		proto.Launcher{Name: "custom-agy", Agent: "agy", Source: "custom-rt", EnforceReadonly: true},
+		proto.Launcher{Name: "custom-rt", Agent: "agy", Source: "custom-rt", EnforceReadonly: true},
+	)
+
+	allowed := c.ReadonlyLaunchersOn(ctx, "box", "")
+	for _, name := range profileNames {
+		if !slices.Contains(allowed, name) {
+			t.Fatalf("ReadonlyLaunchersOn = %v, want agy profile %q", allowed, name)
+		}
+	}
+	for _, name := range []string{"custom-agy", "custom-rt"} {
+		if slices.Contains(allowed, name) {
+			t.Fatalf("ReadonlyLaunchersOn = %v, unrelated agy alias %q must be excluded", allowed, name)
+		}
+	}
+
+	decl := c.ExecDecl(ctx)
+	if !slices.Contains(decl.enforcedReadonlyRuntimes["box"], "agy") {
+		t.Fatalf("agy profile claim missing from enforced runtimes: %v", decl.enforcedReadonlyRuntimes["box"])
+	}
+	for _, name := range profileNames {
+		if slices.Contains(decl.readonlyUnsupported["box"], name) {
+			t.Fatalf("agy profile %q must not be marked unsupported: %v", name, decl.readonlyUnsupported["box"])
+		}
+	}
+	for _, name := range []string{"custom-agy", "custom-rt"} {
+		if !slices.Contains(decl.readonlyUnsupported["box"], name) {
+			t.Fatalf("%q must be blocked by the agy family fact: %v", name, decl.readonlyUnsupported["box"])
+		}
+	}
+
+	// Account profiles start through the agy companion; the start request names that host explicitly, as the node
+	// requires. The host is the same for the node's "agy@<id>" name and the protocol-side "agy-profile:<id>" form.
+	for _, name := range profileNames {
+		req := readonlyLaunchResolveReq(name)
+		req.Draft.Host = "companion"
+		wire, _, err := c.ResolveLaunch(ctx, req)
+		if err != nil {
+			t.Fatalf("agy profile %q must resolve read-only, got %v", name, err)
+		}
+		if wire.Capability != "readonly" {
+			t.Fatalf("agy profile %q capability = %q, want readonly: %+v", name, wire.Capability, wire)
+		}
+		if wire.Host != "companion" {
+			t.Fatalf("agy profile %q host = %q, want the companion: %+v", name, wire.Host, wire)
+		}
+	}
+	for _, name := range []string{"custom-agy", "custom-rt"} {
+		if _, _, err := c.ResolveLaunch(ctx, readonlyLaunchResolveReq(name)); !IsReadonlyRefusal(err) {
+			t.Fatalf("unrelated agy alias %q must refuse read-only, got %v", name, err)
+		}
+	}
+
+	putRoleLaunchProfile(t, h, map[string]ModelTier{
+		"profile-source": {Launcher: "agy-profile:work"},
+		"profile-node":   {Launcher: "agy@work"},
+	})
+	for _, preset := range []string{"profile-source", "profile-node"} {
+		wire, _, err := c.ResolveLaunch(ctx, LaunchResolveReq{
+			Draft:              assistantwire.LaunchDraftInput{Machine: "box", Preset: preset, Host: "companion", Capability: "readonly"},
+			DraftFn:            launchadapt.DraftFromAgentStart,
+			EntryPoint:         "agent_start",
+			DescribePreset:     true,
+			FailClosedReadonly: true,
+			Caller:             assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+		})
+		if err != nil {
+			t.Fatalf("preset %q must resolve read-only, got %v", preset, err)
+		}
+		if wire.Capability != "readonly" || wire.Host != "companion" {
+			t.Fatalf("preset %q resolved capability=%q host=%q, want readonly on companion: %+v",
+				preset, wire.Capability, wire.Host, wire)
+		}
+	}
+}
+
+// TestReadonlyLaunchersOnExcludesUnsupportedFamilies checks that explicitly unsupported entries never qualify,
+// including the built-in claude/codex/agy families that the replacement-compatibility branch would otherwise admit.
+func TestReadonlyLaunchersOnExcludesUnsupportedFamilies(t *testing.T) {
+	ctx := t.Context()
+	extName := proto.ExternalLauncherName("example-adapter", "target")
+	c, h := newRoleLaunchComponent(t)
+	h.SetDevices(assistantwire.Device{
+		ID: "box", Name: "box", Online: true, Reachable: true, ExternalInventory: true,
+	})
+	h.HandleCalls(func(_ context.Context, _, method string, _ any) (any, error) {
+		if method == assistantwire.DeviceLaunchersList {
+			return map[string]any{"launchers": []proto.Launcher{
+				{Name: "claude", Agent: "claude", Source: "zshrc", ReadonlyUnsupported: true},
+				{Name: "codex", Agent: "codex", Source: "zshrc", ReadonlyUnsupported: true},
+				{Name: "agy", Agent: "agy", Source: proto.HostAgy, ReadonlyUnsupported: true},
+				{Name: extName, Agent: "claude", Source: proto.ExternalLauncherSource, EnforceReadonly: true},
+				{Name: "acme", Agent: "acme", Source: "acme", EnforceReadonly: true},
+			}}, nil
+		}
+		return nil, assistantwire.ErrNoDevice
+	})
+
+	got := c.ReadonlyLaunchersOn(ctx, "box", "")
+	for _, bad := range []string{"claude", "codex", "agy", extName} {
+		if slices.Contains(got, bad) {
+			t.Fatalf("ReadonlyLaunchersOn = %v, must exclude unsupported/adapter %q", got, bad)
+		}
+	}
+	if !slices.Contains(got, "acme") {
+		t.Fatalf("ReadonlyLaunchersOn = %v, want the capable generic runtime acme", got)
+	}
+}
+
+// TestCompatibleReadonlyTiersHostSnapshots verifies each tier is judged against the inventory of the host it starts on,
+// fetched through the same listing pipeline, and that an unconfirmable host omits the tier fail-closed.
+func TestCompatibleReadonlyTiersHostSnapshots(t *testing.T) {
+	ctx := t.Context()
+
+	// hostList answers DeviceLaunchersList keyed by the requested start host and records calls.
+	hostList := func(t *testing.T, target assistantwire.Device, defaultList []proto.Launcher, defaultRuntime bool,
+		other map[string]map[string]any) (*Component, *roleLaunchTestHost, map[string]int) {
+		t.Helper()
+		c, h := newRoleLaunchComponent(t)
+		h.SetDevices(target)
+		calls := map[string]int{}
+		h.HandleCalls(func(_ context.Context, _, method string, params any) (any, error) {
+			if method != assistantwire.DeviceLaunchersList {
+				return nil, assistantwire.ErrNoDevice
+			}
+			host := ""
+			if p, ok := params.(map[string]any); ok {
+				if v, ok := p["host"].(string); ok {
+					host = v
+				}
+			}
+			calls[host]++
+			if answer, ok := other[host]; ok {
+				if answer["__err__"] != nil {
+					return nil, errors.New("host listing unavailable")
+				}
+				return answer, nil
+			}
+			return map[string]any{"launchers": defaultList, "host_runtime": defaultRuntime}, nil
+		})
+		// Warm declaration caches so call counts only cover the snapshot fetches under test.
+		c.ExecDecl(ctx)
+		clear(calls)
+		return c, h, calls
+	}
+
+	paseoTarget := assistantwire.Device{ID: "box", Name: "box", Online: true, Engine: proto.EnginePaseo}
+	terminalTarget := assistantwire.Device{ID: "box", Name: "box", Online: true}
+
+	t.Run("paseo default with explicit herdr tier uses the terminal inventory", func(t *testing.T) {
+		terminalList := []proto.Launcher{
+			{Name: "pi", Agent: "pi", Source: "pi-runtime"},
+		}
+		paseoList := []proto.Launcher{
+			{Name: "pi", Agent: "pi", Source: "pi-runtime"},
+		}
+		c, h, calls := hostList(t, paseoTarget, paseoList, true, map[string]map[string]any{
+			"": {"launchers": terminalList},
+		})
+		putRoleLaunchProfile(t, h, map[string]ModelTier{
+			"pi-herdr": {Launcher: "pi", Host: stringPtr(proto.EngineHerdr)},
+		})
+
+		tiers := c.compatibleReadonlyTiers(ctx, paseoTarget, false, "", paseoList, true, true)
+		if len(tiers) != 0 {
+			t.Fatalf("tiers = %v, pi without capability on the terminal host must be omitted", tiers)
+		}
+		if calls[""] != 1 || calls["paseo"] != 0 {
+			t.Fatalf("listing calls = %v, want one terminal-host fetch and no default-host refetch", calls)
+		}
+	})
+
+	t.Run("herdr tier with capable pi admits it and blocks the same-family plain launcher", func(t *testing.T) {
+		terminalList := []proto.Launcher{
+			{Name: "pi", Agent: "pi", Source: "pi-runtime", EnforceReadonly: true},
+			{Name: "pi-plain", Agent: "pi", Source: "zshrc"},
+		}
+		paseoList := []proto.Launcher{
+			{Name: "pi", Agent: "pi", Source: "pi-runtime", EnforceReadonly: true},
+		}
+		c, h, calls := hostList(t, paseoTarget, paseoList, true, map[string]map[string]any{
+			"": {"launchers": terminalList},
+		})
+		putRoleLaunchProfile(t, h, map[string]ModelTier{
+			"pi-herdr":       {Launcher: "pi", Host: stringPtr(proto.EngineHerdr)},
+			"pi-plain-herdr": {Launcher: "pi-plain", Host: stringPtr(proto.EngineHerdr)},
+		})
+
+		tiers := c.compatibleReadonlyTiers(ctx, paseoTarget, false, "", paseoList, true, true)
+		if !slices.Contains(tiers, "pi-herdr (pi)") {
+			t.Fatalf("tiers = %v, want capable pi on the terminal host", tiers)
+		}
+		if slices.Contains(tiers, "pi-plain-herdr (pi-plain)") {
+			t.Fatalf("tiers = %v, must omit the same-family unflagged launcher", tiers)
+		}
+		if calls[""] != 1 {
+			t.Fatalf("terminal host listed %d times, want one snapshot shared by both herdr tiers: %v", calls[""], calls)
+		}
+	})
+
+	t.Run("unavailable terminal listing omits the herdr tier fail-closed", func(t *testing.T) {
+		paseoList := []proto.Launcher{{Name: "pi", Agent: "pi", Source: "pi-runtime"}}
+		c, h, calls := hostList(t, paseoTarget, paseoList, true, map[string]map[string]any{
+			"": {"__err__": true},
+		})
+		putRoleLaunchProfile(t, h, map[string]ModelTier{
+			"pi-herdr": {Launcher: "pi", Host: stringPtr(proto.EngineHerdr)},
+		})
+
+		tiers := c.compatibleReadonlyTiers(ctx, paseoTarget, false, "", paseoList, true, true)
+		if len(tiers) != 0 {
+			t.Fatalf("tiers = %v, an unconfirmable terminal host must yield no recommendation", tiers)
+		}
+		if calls[""] == 0 {
+			t.Fatalf("expected the terminal host listing to be attempted, calls = %v", calls)
+		}
+	})
+
+	t.Run("terminal default with explicit paseo tier uses the paseo inventory", func(t *testing.T) {
+		// The terminal host's same-family enforcer marks plain acme unsupported; the engine host reports its own acme
+		// capable, and that local family block must not carry over.
+		terminalList := []proto.Launcher{
+			{Name: "acme-good", Agent: "acme", Source: "acme", EnforceReadonly: true},
+			{Name: "acme", Agent: "acme", Source: "zshrc"},
+		}
+		paseoList := []proto.Launcher{
+			{Name: "acme", Agent: "acme", Source: "acme", EnforceReadonly: true},
+		}
+		c, h, calls := hostList(t, terminalTarget, terminalList, false, map[string]map[string]any{
+			"paseo": {"launchers": paseoList, "host_runtime": true},
+		})
+		putRoleLaunchProfile(t, h, map[string]ModelTier{
+			"paseo-acme": {Launcher: "acme", Host: stringPtr(proto.EnginePaseo)},
+		})
+
+		tiers := c.compatibleReadonlyTiers(ctx, terminalTarget, false, "", terminalList, false, true)
+		if !slices.Contains(tiers, "paseo-acme (acme)") {
+			t.Fatalf("tiers = %v, want acme judged from the paseo inventory", tiers)
+		}
+		if calls["paseo"] != 1 || calls[""] != 0 {
+			t.Fatalf("listing calls = %v, want one paseo fetch and no terminal refetch", calls)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		answer map[string]any
+	}{
+		{name: "listing fails", answer: map[string]any{"__err__": true}},
+		{name: "inventory unknown", answer: map[string]any{}},
+		{name: "host runtime mismatch", answer: map[string]any{"launchers": []proto.Launcher{
+			{Name: "acme", Agent: "acme", Source: "acme", EnforceReadonly: true},
+		}, "host_runtime": false}},
+	} {
+		t.Run("paseo unconfirmable omits the tier: "+tc.name, func(t *testing.T) {
+			terminalList := []proto.Launcher{
+				{Name: "acme-good", Agent: "acme", Source: "acme", EnforceReadonly: true},
+				{Name: "acme", Agent: "acme", Source: "zshrc"},
+			}
+			c, h, _ := hostList(t, terminalTarget, terminalList, false, map[string]map[string]any{
+				"paseo": tc.answer,
+			})
+			putRoleLaunchProfile(t, h, map[string]ModelTier{
+				"paseo-acme": {Launcher: "acme", Host: stringPtr(proto.EnginePaseo)},
+			})
+
+			tiers := c.compatibleReadonlyTiers(ctx, terminalTarget, false, "", terminalList, false, true)
+			if slices.Contains(tiers, "paseo-acme (acme)") {
+				t.Fatalf("tiers = %v, must omit the tier when the paseo host is unconfirmed", tiers)
+			}
+		})
+	}
+
+	t.Run("engine listing separates owned entries from appended external runtimes", func(t *testing.T) {
+		// A host-runtime listing interleaves the engine's own launchers with entries appended from other runtimes,
+		// which start on those runtimes. Only the engine-owned source gets the engine contract; appended entries
+		// keep the same-family enforcement block and must qualify in their own right.
+		paseoList := []proto.Launcher{
+			{Name: "paseo-claude", Agent: "claude", Source: proto.EnginePaseo},
+			{Name: "ext-plain", Agent: "ext", Source: "ext", EnforceReadonly: false},
+			{Name: "ext-ro", Agent: "ext", Source: "ext", EnforceReadonly: true},
+			{Name: "ext-unboxed", Agent: "ext", Source: "ext-shell", EnforceReadonly: false},
+		}
+		c, h, _ := hostList(t, paseoTarget, paseoList, true, nil)
+		putRoleLaunchProfile(t, h, map[string]ModelTier{
+			"paseo-owned": {Launcher: "paseo-claude", Host: stringPtr(proto.EnginePaseo)},
+			"ext-plain":   {Launcher: "ext-plain", Host: stringPtr(proto.EnginePaseo)},
+			"ext-capable": {Launcher: "ext-ro", Host: stringPtr(proto.EnginePaseo)},
+			"ext-shell":   {Launcher: "ext-unboxed", Host: stringPtr(proto.EnginePaseo)},
+		})
+
+		tiers := c.compatibleReadonlyTiers(ctx, paseoTarget, false, "", paseoList, true, true)
+		if !slices.Contains(tiers, "paseo-owned (paseo-claude)") {
+			t.Fatalf("tiers = %v, want the engine-owned entry on the engine contract", tiers)
+		}
+		if !slices.Contains(tiers, "ext-capable (ext-ro)") {
+			t.Fatalf("tiers = %v, want the appended external entry that declares enforcement", tiers)
+		}
+		if slices.Contains(tiers, "ext-plain (ext-plain)") {
+			t.Fatalf("tiers = %v, must omit the appended external entry without enforcement", tiers)
+		}
+		if slices.Contains(tiers, "ext-shell (ext-unboxed)") {
+			t.Fatalf("tiers = %v, must omit the same-family appended entry without enforcement", tiers)
+		}
+	})
+}
+
+// TestPreflightInboxAgentPaseoTierUsesEngineListing covers the inbox refusal path end to end: the default terminal
+// listing refuses readonly, and the compatible-tier search fetches the explicit paseo host's own inventory.
+func TestPreflightInboxAgentPaseoTierUsesEngineListing(t *testing.T) {
+	ctx := t.Context()
+	terminalList := []proto.Launcher{
+		{Name: "acme", Agent: "acme", Source: "zshrc", ReadonlyUnsupported: true},
+	}
+	paseoList := []proto.Launcher{
+		{Name: "acme", Agent: "acme", Source: "acme", EnforceReadonly: true},
+	}
+	c, h := newRoleLaunchComponent(t)
+	h.settings.collaborationRoles = false
+	h.SetDevices(assistantwire.Device{ID: "box", Name: "box", Online: true, Reachable: true})
+	calls := map[string]int{}
+	h.HandleCalls(func(_ context.Context, _, method string, params any) (any, error) {
+		if method == assistantwire.DeviceLaunchersList {
+			host := ""
+			if p, ok := params.(map[string]any); ok {
+				if v, ok := p["host"].(string); ok {
+					host = v
+				}
+			}
+			calls[host]++
+			if host == proto.EnginePaseo {
+				return map[string]any{"launchers": paseoList, "host_runtime": true}, nil
+			}
+			return map[string]any{"launchers": terminalList}, nil
+		}
+		return nil, assistantwire.ErrNoDevice
+	})
+	putRoleLaunchProfile(t, h, map[string]ModelTier{
+		"blocked":    {Launcher: "acme"},
+		"paseo-acme": {Launcher: "acme", Host: stringPtr(proto.EnginePaseo)},
+	})
+
+	_, err := c.PreflightInboxAgent(ctx, "box", "blocked", "", true, "", "")
+	if err == nil {
+		t.Fatal("expected a readonly refusal for the unsupported default tier")
+	}
+	if !strings.Contains(err.Error(), "paseo-acme (acme)") {
+		t.Fatalf("refusal must recommend the paseo-host tier from its own listing, got: %s", err.Error())
+	}
+	if calls[proto.EnginePaseo] != 1 {
+		t.Fatalf("expected one paseo listing fetch, calls = %v", calls)
+	}
+}
+
+// TestPaseoHostStrictReadonlyPerRow checks that strict read-only resolution on a runtime-engine host uses the same
+// per-row source rule as compatibleReadonlyTiers: engine-owned entries run under the engine contract, and an appended
+// external runtime launcher must claim enforcement itself. The same-runtime external launcher without the claim is
+// refused, while the claiming external launcher and the engine-owned providers pass.
+func TestPaseoHostStrictReadonlyPerRow(t *testing.T) {
+	ctx := t.Context()
+	paseoList := []proto.Launcher{
+		{Name: "paseo", Agent: "paseo", Source: proto.EnginePaseo},
+		{Name: "pi", Agent: "pi", Source: proto.EnginePaseo},
+		{Name: "pi-plain", Agent: "pi", Source: "pi-plain", EnforceReadonly: false},
+		{Name: "pi-ro", Agent: "pi", Source: "pi-ro", EnforceReadonly: true},
+	}
+	terminalList := []proto.Launcher{
+		{Name: "claude", Agent: "claude", Source: "zshrc"},
+		{Name: "codex", Agent: "codex", Source: "zshrc"},
+	}
+	c, h := newRoleLaunchComponent(t)
+	target := assistantwire.Device{ID: "box", Name: "box", Online: true, Reachable: true, Engine: proto.EnginePaseo}
+	h.SetDevices(target)
+	h.HandleCalls(func(_ context.Context, _, method string, params any) (any, error) {
+		if method != assistantwire.DeviceLaunchersList {
+			return nil, assistantwire.ErrNoDevice
+		}
+		host := ""
+		if p, ok := params.(map[string]any); ok {
+			if v, ok := p["host"].(string); ok {
+				host = v
+			}
+		}
+		if host == proto.EnginePaseo {
+			return map[string]any{"launchers": paseoList, "host_runtime": true}, nil
+		}
+		return map[string]any{"launchers": terminalList}, nil
+	})
+	putRoleLaunchProfile(t, h, map[string]ModelTier{
+		"owned-paseo": {Launcher: "paseo", Host: stringPtr(proto.EnginePaseo)},
+		"owned-pi":    {Launcher: "pi", Host: stringPtr(proto.EnginePaseo)},
+		"plain-pi":    {Launcher: "pi-plain", Host: stringPtr(proto.EnginePaseo)},
+		"ro-pi":       {Launcher: "pi-ro", Host: stringPtr(proto.EnginePaseo)},
+	})
+
+	strictReq := func(launcher string) LaunchResolveReq {
+		return LaunchResolveReq{
+			Draft: assistantwire.LaunchDraftInput{
+				Machine: "box", Launcher: launcher, Host: proto.EnginePaseo, Capability: "readonly",
+			},
+			DraftFn:            launchadapt.DraftFromAgentStart,
+			EntryPoint:         "agent_start",
+			FailClosedReadonly: true,
+			Caller:             assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+		}
+	}
+
+	// The external pi launcher without an enforcement claim must not ride on the host's runtime-engine allowance.
+	if _, _, err := c.ResolveLaunch(ctx, strictReq("pi-plain")); !IsReadonlyRefusal(err) {
+		t.Fatalf("pi-plain must be refused readonly_unsupported on the known engine inventory, got %v", err)
+	}
+
+	// The explicit enforcing external pi and the engine-owned providers resolve read-only with the hard guard.
+	for _, launcher := range []string{"pi-ro", "pi", "paseo"} {
+		wire, _, err := c.ResolveLaunch(ctx, strictReq(launcher))
+		if err != nil {
+			t.Fatalf("%s should resolve read-only on the known engine inventory: %v", launcher, err)
+		}
+		if wire.Capability != "readonly" {
+			t.Fatalf("%s capability = %q, want readonly", launcher, wire.Capability)
+		}
+		params := map[string]any{}
+		c.ApplyResolvedToParams(ctx, wire, params)
+		if params["enforce_readonly"] != true {
+			t.Fatalf("%s params = %v, want enforce_readonly", launcher, params)
+		}
+	}
+
+	// The recommendation list applies the identical per-row rule to the same live inventory.
+	live, hostRuntime, liveKnown, err := c.MachineLaunchersOn(ctx, "box", proto.EnginePaseo)
+	if err != nil || !hostRuntime || !liveKnown {
+		t.Fatalf("paseo inventory = %v hostRuntime=%v known=%v err=%v", live, hostRuntime, liveKnown, err)
+	}
+	tiers := c.compatibleReadonlyTiers(ctx, target, false, "", live, hostRuntime, liveKnown)
+	if slices.Contains(tiers, "plain-pi (pi-plain)") {
+		t.Fatalf("tiers = %v, must omit the unflagged external pi launcher", tiers)
+	}
+	for _, want := range []string{"ro-pi (pi-ro)", "owned-pi (pi)", "owned-paseo (paseo)"} {
+		if !slices.Contains(tiers, want) {
+			t.Fatalf("tiers = %v, want %s", tiers, want)
+		}
 	}
 }

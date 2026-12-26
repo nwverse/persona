@@ -111,6 +111,14 @@ type LauncherPreset struct {
 	SignupURL string `json:"signup_url,omitempty"`
 	// DisplayName is the provider's name in the request's language ("Zhipu GLM" in Chinese); Name stays the plain one.
 	DisplayName string `json:"display_name,omitempty"`
+	// Group is the id of the provider family this preset belongs to: the add-provider picker offers presets sharing a
+	// group as one row, then its presets as a second step. Empty: the preset is its own row.
+	Group string `json:"group,omitempty"`
+	// GroupName, GroupDescription and VariantName are the group's title and description and this preset's short name
+	// inside it, in the request's language (built-in presets only).
+	GroupName        string `json:"group_name,omitempty"`
+	GroupDescription string `json:"group_description,omitempty"`
+	VariantName      string `json:"variant_name,omitempty"`
 	// ModelsError says why the plugin's own list could not be had (the declared models are still there).
 	ModelsError string `json:"models_error,omitempty"`
 }
@@ -255,6 +263,9 @@ var modelRoutes = []string{
 	"POST /api/v1/execution/pools/resolve",
 	"GET /api/v1/execution/topology", // network device topology zones and project placement rules (internal/modules/execution-pools)
 	"PUT /api/v1/execution/topology",
+	"GET /api/v1/assistant/conversations/{id}/compact-window", // per-conversation, per-model auto-compact window override (compact_window.go)
+	"PUT /api/v1/assistant/conversations/{id}/compact-window",
+	"DELETE /api/v1/assistant/conversations/{id}/compact-window",
 	"GET /api/v1/assistant/conversations/{id}/model/last-good", // a conversation's last known good execution (execution_lastgood.go)
 	"POST /api/v1/assistant/conversations/{id}/model/restore",
 	"GET /api/v1/launchers",

@@ -5,6 +5,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
 
@@ -37,7 +39,7 @@ func (c *projectDirectoryCache) readDir(path string) []os.DirEntry {
 		c.mu.Unlock()
 		return nil
 	}
-	if old, ok := c.dirs.get(path); ok && sameFileRead(old.info, st) {
+	if old, ok := c.dirs.get(path); ok && nodekit.SameFileRead(old.info, st) {
 		c.mu.Unlock()
 		return old.entries
 	}
@@ -47,8 +49,8 @@ func (c *projectDirectoryCache) readDir(path string) []os.DirEntry {
 	entries, err := os.ReadDir(path)
 	// Re-list a recently modified directory until its stamp is old enough to
 	// distinguish two changes within one tick of the filesystem clock.
-	if err == nil && time.Since(st.ModTime()) > claudeFileRacy {
-		if after, err := os.Stat(path); err == nil && sameFileRead(st, after) {
+	if err == nil && time.Since(st.ModTime()) > claude.FileRacyWindow {
+		if after, err := os.Stat(path); err == nil && nodekit.SameFileRead(st, after) {
 			c.mu.Lock()
 			c.dirs.put(path, projectDirectory{info: after, entries: entries})
 			c.mu.Unlock()

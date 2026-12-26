@@ -310,6 +310,11 @@ func (m *Machine) startDeployOf(auto, resend bool) (*deployRun, error) {
 		if pkg.Fallback || pkg.Version != cfg.HubVersion {
 			return nil, errFallbackOnRedeploy
 		}
+		if pkgSize := packageKnownSize(pkg); pkgSize > 0 {
+			if _, blocked := m.autoUpdateBlockedBySizeCliff(m.d.deployContext(), info, pkgSize); blocked {
+				return nil, errAutoDeployBootstrapSizeCliff
+			}
+		}
 	}
 	if fallbackWouldDowngrade(m.d.hubVersion(), info, pkg) {
 		return nil, fallbackDowngradeErr(info, pkg)
@@ -482,7 +487,7 @@ func (m *Machine) waitAutoDeployIdle(ctx context.Context, skip <-chan struct{}, 
 		if !m.isOnline() {
 			return deferred(i18n.Err("hub-machine.deploy_offline"))
 		}
-		busy, holders, err := m.stdioRestartHolders(ctx)
+		holders, err := m.stdioRestartHolders(ctx)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && !skipped() && m.isOnline() {
 				wait.checkTimedOut(err, time.Now())
@@ -495,11 +500,11 @@ func (m *Machine) waitAutoDeployIdle(ctx context.Context, skip <-chan struct{}, 
 			return deferred(err)
 		}
 		retryWait = m.deployRetry
-		if !busy && !held {
+		if !holders.busy() && !held {
 			wait.goesOn("idle", time.Now())
 			return nil
 		}
-		if !busy {
+		if !holders.busy() {
 			// Idle now, after the other machines' updates went on meanwhile: this one takes its turn again, after
 			// any of them still updating (fleet_updates.go), and looks once more at once, as the node may be busy again.
 			if err := m.awaitFleetTurn(ctx); err != nil {
@@ -738,7 +743,8 @@ func sshInstallOnce(ctx context.Context, host, remote, bin string, guard bool) (
 	cmd := exec.CommandContext(uploadCtx, "ssh", sshArgs(host, deployScript(remote, guard))...)
 	pr, closePipe := gzipPipe(f)
 	defer closePipe()
-	cmd.Stdin = progressReader{r: pr, onProgress: touch}
+	// Pace the bulk stream on the shared link so the computer's live requests and pings are not queued behind it (#35787).
+	cmd.Stdin = progressReader{r: newTransferPacer(uploadCtx, pr), onProgress: touch}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && exit.ExitCode() == deployExitWrapper {
@@ -892,6 +898,15 @@ func (m *Machine) updateAfterHub(ctx context.Context, start bool) bool {
 	if temporary || isMacBundleManaged(info) {
 		return false
 	}
+	if pkgSize := m.d.knownLocalPackageSize(info); pkgSize > 0 {
+		if limit, blocked := m.autoUpdateBlockedBySizeCliff(ctx, info, pkgSize); blocked {
+			if start {
+				m.d.logf("update: [%s] skipping automatic update: node %s stays blocked by the %s MiB RPC bootstrap size cliff",
+					m.cfg.ID, info.Version, formatLimitMiB(limit))
+			}
+			return false
+		}
+	}
 	if offlineLinked {
 		if err := m.queueOfflineNodeUpdate(ctx); err != nil {
 			m.d.logf("update: [%s] queue node update: %v", m.cfg.ID, err)
@@ -967,6 +982,16 @@ func (m *Machine) offerHubBuild(ctx context.Context, send bool) bool {
 		m.d.logf("[%s] node %s is not build %s, a fallback (not the hub's version): sent only on Redeploy", m.cfg.ID, info.Version, version)
 		return false
 	}
+	pkgSize := packageKnownSize(pkg)
+	if pkgSize > 0 {
+		if limit, blocked := m.autoUpdateBlockedBySizeCliff(ctx, info, pkgSize); blocked {
+			if send {
+				m.d.logf("[%s] node %s stays blocked by the %s MiB RPC bootstrap size cliff; skipping automatic update to %s",
+					m.cfg.ID, info.Version, formatLimitMiB(limit), version)
+			}
+			return false
+		}
+	}
 	resend := false
 	if m.d.opts.Store != nil {
 		var record nodeDeployRecord
@@ -977,6 +1002,9 @@ func (m *Machine) offerHubBuild(ctx context.Context, send bool) bool {
 			return false
 		case found && record.Target == version && record.State == "succeeded" && !record.Resent:
 			resend = true
+		case found && record.Target == version && record.State == "failed" && record.BootstrapSizeCliff && !isBlockedByBootstrapSizeCliff(info, record, pkgSize):
+			// The node moved off the pre-#35419 build (or the package shrank within its cap):
+			// allow a fresh automatic RPC upgrade to this build.
 		case found && record.Target == version:
 			return false // this build was tried already: a queued one continues in nodeUpdateConnected, a failed one waits for Redeploy
 		}
@@ -993,6 +1021,8 @@ func (m *Machine) offerHubBuild(ctx context.Context, send bool) bool {
 	}
 	if err := start(); errors.Is(err, errFallbackOnRedeploy) {
 		m.d.logf("[%s] build %s turned out a fallback: sent only on Redeploy", m.cfg.ID, version)
+	} else if errors.Is(err, errAutoDeployBootstrapSizeCliff) {
+		m.d.logf("[%s] node %s stays blocked by the RPC bootstrap size cliff; skipping automatic update to %s", m.cfg.ID, info.Version, version)
 	} else if err != nil {
 		m.d.logf("[%s] update: %v", m.cfg.ID, err)
 		// the reason stays on the machine's card, as a failed Redeploy's does

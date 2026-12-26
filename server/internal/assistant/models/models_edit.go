@@ -245,9 +245,9 @@ func (c *Component) ModelProviderCompatible(p ModelPurpose, v ModelProvider, sto
 		// says to choose one.
 		managed := false
 		for _, l := range stored {
-			if v.ID == "launcher."+l.Name {
+			if v.ID == "launcher."+l.Name && c.RegisteredOn(l, p.MachineID) {
 				managed = true
-				compatible = MessagesAPI(l.API) || modelRunAgentSupported(l.AgentType()) && (p.MachineID == "" || c.ScopeReason(l, p.MachineID) == "")
+				compatible = !l.Local && MessagesAPI(l.API) || modelRunAgentSupported(l.AgentType()) && (p.MachineID == "" || c.ScopeReason(l, p.MachineID) == "")
 				break
 			}
 		}
@@ -259,7 +259,7 @@ func (c *Component) ModelProviderCompatible(p ModelPurpose, v ModelProvider, sto
 					compatible = slices.Contains(v.modelRunMachines, p.MachineID)
 				}
 			} else {
-				compatible = modelRunSourceSupported(v.Source, v.Agent, v.builtinCompanion || v.modelRun) &&
+				compatible = v.modelRunSupported() &&
 					(p.MachineID == "" || len(v.Machines) == 0 || slices.Contains(v.Machines, p.MachineID))
 			}
 		}
@@ -278,6 +278,10 @@ func (c *Component) ModelProviderCompatible(p ModelPurpose, v ModelProvider, sto
 			// Older nodes can run TRAE for Inbox only. Require an advertised assistant backend on the target.
 			if dispatchcap.UsesChatModes(v.Agent) {
 				compatible = !RuntimeSource(v.Source) && traexChatPurpose(p.ID) && (slices.Contains(v.assistantMachines, p.MachineID) || p.MachineID == "" && len(v.assistantMachines) > 0)
+				break
+			}
+			if v.Agent == "cursor" {
+				compatible = !RuntimeSource(v.Source) && dispatchcap.CursorAssistantPurpose(p.ID) && (slices.Contains(v.assistantMachines, p.MachineID) || p.MachineID == "" && len(v.assistantMachines) > 0)
 				break
 			}
 			compatible = dispatchcap.HeadlessAgent(v.Agent)
@@ -307,7 +311,7 @@ func (c *Component) ModelProviderCompatible(p ModelPurpose, v ModelProvider, sto
 	}
 	if compatible && p.Kind == "launcher" && p.MachineID != "" {
 		for _, l := range stored {
-			if v.ID == "launcher."+l.Name {
+			if v.ID == "launcher."+l.Name && c.RegisteredOn(l, p.MachineID) {
 				compatible = c.ScopeReason(l, p.MachineID) == ""
 				break
 			}
@@ -322,7 +326,9 @@ func (c *Component) ModelLauncherCompatible(p ModelPurpose, l assistantwire.Conf
 	if proto.IsExternalLauncher(l.Name) || l.Source == proto.ExternalLauncherSource {
 		return p.ID == "assistant" && p.MachineID != "" && ExternalLauncherError(l.Launcher) == nil
 	}
-	v := ModelProvider{ID: "launcher." + l.Name, Kind: "launcher", Source: l.Source, Agent: cmp.Or(l.AgentType, l.Agent), Model: l.Model, PermissionModes: l.PermissionModes, builtinCompanion: l.BuiltinCompanion, modelRun: l.ModelRun}
+	// A local launcher registered on another computer says nothing of this computer's launcher of the name.
+	stored = slices.DeleteFunc(slices.Clone(stored), func(s StoredLauncher) bool { return !c.RegisteredOn(s, p.MachineID) })
+	v := ModelProvider{ID: "launcher." + l.Name, Kind: "launcher", Source: l.Source, Agent: cmp.Or(l.AgentType, l.Agent), Model: l.Model, PermissionModes: l.PermissionModes, builtinCompanion: l.BuiltinCompanion, modelRun: l.ModelRun, remoteAgent: l.RemoteAgent, driver: l.Driver}
 	for _, managed := range stored {
 		if managed.Name == l.Name {
 			v.Kind, v.API = managed.Kind, managed.API
@@ -336,6 +342,9 @@ func (c *Component) ModelLauncherCompatible(p ModelPurpose, l assistantwire.Conf
 		v.Agent = viewAgent(LauncherView{Name: l.Name, Agent: v.Agent})
 	}
 	if dispatchcap.UsesChatModes(v.Agent) && dispatchcap.UsesChatModes(l.Agent) && l.Assistant && !RuntimeSource(l.Source) {
+		v.assistantMachines = []string{cmp.Or(p.MachineID, "_")}
+	}
+	if v.Agent == "cursor" && l.Agent == "cursor" && l.Assistant && !RuntimeSource(l.Source) {
 		v.assistantMachines = []string{cmp.Or(p.MachineID, "_")}
 	}
 	runtime := RuntimeSource(l.Source)
@@ -400,7 +409,8 @@ func (s *Component) TargetMachineLauncher(ctx context.Context, machine, name str
 	}
 	var seen []proto.Launcher
 	foundMachine := false
-	for _, m := range s.ZshrcLaunchers(ctx, false) {
+	launchers, devices := s.zshrcLaunchersRead(ctx, false)
+	for _, m := range launchers {
 		if m.MachineID == machine {
 			seen = m.Launchers
 			foundMachine = true
@@ -425,7 +435,7 @@ func (s *Component) TargetMachineLauncher(ctx context.Context, machine, name str
 	cachedKnown := foundMachine && (name == "claude" || managedInScope || slices.ContainsFunc(seen, func(l proto.Launcher) bool { return l.Name == name }))
 	_, snapshot := inheritanceSnapshotFrom(ctx)
 	if cachedKnown || snapshot {
-		if l, ok := find(s.pickerLaunchersSeen(ctx, machine, seen, false)); ok || snapshot {
+		if l, ok := find(s.pickerLaunchersSeen(ctx, machine, seen, false, devices...)); ok || snapshot {
 			return l, ok
 		}
 	}
@@ -565,6 +575,10 @@ func (c *Component) purposeProviderTypeCompatible(p ModelPurpose, v ModelProvide
 	default:
 		if dispatchcap.UsesChatModes(v.Agent) {
 			return traexChatPurpose(p.ID) && !RuntimeSource(v.Source) && len(v.assistantMachines) > 0 &&
+				(p.MachineID == "" || !slices.Contains(v.Machines, p.MachineID) || slices.Contains(v.assistantMachines, p.MachineID))
+		}
+		if v.Agent == "cursor" {
+			return dispatchcap.CursorAssistantPurpose(p.ID) && !RuntimeSource(v.Source) && len(v.assistantMachines) > 0 &&
 				(p.MachineID == "" || !slices.Contains(v.Machines, p.MachineID) || slices.Contains(v.assistantMachines, p.MachineID))
 		}
 		if !dispatchcap.HeadlessAgent(v.Agent) {

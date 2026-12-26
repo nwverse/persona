@@ -673,8 +673,8 @@ func TestRelayedMessagesAndTheSupervisorRunOnTheirModel(t *testing.T) {
 		}
 		return f.lastSend(t)
 	}
-	if p := relay("lead"); p["launcher"] != nil || p["follows_setting"] != true {
-		t.Fatalf("a leader without a pick is sent as it was: %v", p)
+	if p := relay("lead"); p["launcher"] != "gw" || p["follows_setting"] != true {
+		t.Fatalf("a leader without a pick follows the assistant default on relay: %v", p)
 	}
 	// Out of gw's managed profile a pick takes a switch with a handoff (#33900); on native claude it is a pick.
 	if r := putPick(t, s, "lead", `{"launcher":"claude","model":"opus"}`); r.Code != http.StatusConflict || !strings.Contains(r.Body.String(), "explicit_switch_required") {
@@ -711,6 +711,10 @@ func TestRelayedMessagesAndTheSupervisorRunOnTheirModel(t *testing.T) {
 	}
 	if p := relay("bg"); p["launcher"] != "claude" || p["model"] != "haiku" || p["follows_setting"] != true {
 		t.Fatalf("relayed to the supervisor on its pick after the restart: %v", p)
+	}
+	setModel(t, s, models.PurposeSupervise, ModelBinding{Effort: "high"})
+	if _, _, err := s.sendRelay(ctx, "server", "bg", relayMsg{Tool: superviseTool, Text: "review"}); err != nil || f.lastSend(t)["model"] != "haiku" {
+		t.Fatalf("an effort-only override displaced the supervisor's own pick: err=%v params=%v", err, f.lastSend(t))
 	}
 }
 
@@ -983,4 +987,58 @@ func TestWarmAfterClearTakesTheCarriedPick(t *testing.T) {
 		}
 	}
 	t.Fatal("nothing warmed")
+}
+
+func TestSupervisionRelayWaitsForRecipientQuota(t *testing.T) {
+	s, f := pickFixture(t)
+	f.known["main"] = true
+	if r := putPick(t, s, "main", `{"launcher":"claude","model":"opus"}`); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	reset := time.Now().Add(time.Hour)
+	c := proto.Session{SessionID: "main", Assistant: true, Launcher: "claude", Model: "opus", TurnErrorKind: proto.TurnErrorUsageLimit, TurnError: "Usage limit reached", TurnErrorResetsAt: &reset, UpdatedAt: time.Now()}
+	f.setSessions("server", c)
+	msg := relayMsg{Tool: superviseTool, Text: "new question", OnceID: "question-1"}
+	if err := s.tryDirectRelay(t.Context(), "server", "main", &msg); !errors.Is(err, rpc.ErrNotSent) || f.sent() != 0 || !msg.LookAfter.Equal(reset) || !msg.TriedAt.IsZero() {
+		t.Fatalf("blocked supervision must wait before the node write: err=%v sends=%d", err, f.sent())
+	}
+	g := superviseSignal{Kind: sigDecisionReply, Key: "decision-1", At: time.Now()}
+	if s.queueDigest("main", msg, []superviseSignal{g}, g.At, time.Time{}) {
+		t.Fatal("an unattempted decision needs revalidation")
+	}
+	s.supervise.mu.Lock()
+	pending := s.supervise.pending[g.id()]
+	s.supervise.mu.Unlock()
+	if !signalNotBeforePending(pending, reset.Add(-time.Minute)) {
+		t.Error("the pending decision lost the reset deadline")
+	}
+	if _, err := s.queueRelayDurable("main", msg); err != nil {
+		t.Fatal(err)
+	}
+	head := queuedRelays(s, "main")[0]
+	held, wait, err := s.tryQueuedRelay(t.Context(), "server", "main", &head)
+	if err != nil || wait < 59*time.Minute || !held.LookAfter.Equal(reset) || !held.TriedAt.IsZero() || f.sent() != 0 {
+		t.Fatalf("drain consumed a delivery attempt: wait=%v err=%v sends=%d", wait, err, f.sent())
+	}
+	c.TurnErrorResetsAt = new(time.Now().Add(-time.Minute))
+	f.setSessions("server", c)
+	if _, _, err := s.sendRelay(t.Context(), "server", "main", msg); err != nil || f.sent() != 1 || f.lastSend(t)["once_id"] != msg.OnceID {
+		t.Fatalf("expected one original request after reset: err=%v sends=%d", err, f.sent())
+	}
+}
+
+// #41500: Main chat's pick serves supervision relays too, turn after turn, even with assistant.supervise set; that
+// the background supervisor runs the dedicated model is TestBackgroundSupervisorRunsTheDedicatedSupervisionModel's.
+func TestSupervisionRelayKeepsMainChatsPick(t *testing.T) {
+	s, f := pickFixture(t)
+	f.known["main"] = true
+	if r := putPick(t, s, "main", `{"launcher":"claude","model":"opus"}`); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	setModel(t, s, models.PurposeSupervise, ModelBinding{Provider: "launcher.claude", Model: "haiku"})
+	for i, tool := range []string{superviseTool, noticeTool, superviseTool} {
+		if _, _, err := s.sendRelay(t.Context(), "server", "main", relayMsg{Tool: tool, Text: "review"}); err != nil || f.sent() != i+1 || f.lastSend(t)["model"] != "opus" {
+			t.Fatalf("turn %d (%s) to Main chat: err=%v sends=%d model=%v, want send %d with its own opus", i, tool, err, f.sent(), f.lastSend(t)["model"], i+1)
+		}
+	}
 }

@@ -107,7 +107,7 @@ func workOf(l i18n.Lang, sess proto.Session, reported *proto.WorkState, asking m
 	if sess.Status == proto.StatusUnknown && sess.Capabilities != nil && !sess.Capabilities.Read {
 		return nil
 	}
-	if reported == nil || !workShown(reported) || !sameTurn(sess, reported.TurnAt) {
+	if reported == nil || !workShown(reported) || !sameTurn(sess, reported.TurnAt) && !fleetstate.WorkStands(&sess, reported) {
 		return nil
 	}
 	w := *reported
@@ -153,6 +153,6 @@ var wakeGrace = 5 * time.Minute
 
 // decorateAwaits is the root reader adapter for the fleetstate projection of the
 // same name (#5096); the ask-text memo stays root-owned.
-func decorateAwaits(sess *proto.Session, asks askReader) {
-	fleetstate.DecorateAwaits(sess, fleetstate.AskTextFunc(asks.of))
+func decorateAwaits(sess *proto.Session, asks fleetstate.AsksReader) {
+	fleetstate.DecorateAwaits(sess, fleetstate.AskTextFunc(asks.Of))
 }

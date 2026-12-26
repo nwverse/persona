@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -32,7 +34,7 @@ func (n *Node) desktopSession(id string) bool {
 	if n.sessionScope != nil || !claudeDesktopOpens {
 		return false
 	}
-	x := readClaudeDesktopIndex(n.home)
+	x := desktop.ReadIndex(n.home)
 	_, named := x.Visible[id]
 	return named || len(x.Earlier[id]) > 0
 }
@@ -95,18 +97,10 @@ func (n *Node) markStoppedIn(s *proto.Session, pass *codexListPass) {
 	}
 	kind := s.Host
 	if kind == "" {
-		st, _ := n.state.get(s.SessionID)
-		pane := st.Pane
-		if pane == "" {
-			n.mu.Lock()
-			pane = n.lastPanes[s.SessionID]
-			n.mu.Unlock()
-		}
-		if pane != "" {
-			kind = host.ParsePane(pane).Kind
-		} else {
-			kind = n.defaultKind() // Older transcripts may have no recorded host.
-		}
+		kind = n.recordedTerminalHost(s.SessionID)
+	}
+	if kind == "" {
+		kind = n.defaultKind()
 	}
 	if _, runtime := engineRuntimes[kind]; runtime || n.hosts.Get(kind) == nil {
 		return
@@ -272,7 +266,7 @@ func (n *Node) closeFinished(ctx context.Context, only string, preview bool) (ma
 					return
 				}
 				if err == nil {
-					err = orcaTerminalRefusal()
+					err = orca.TerminalChangedRefusal()
 				}
 				t.Why = err.Error()
 				kept = append(kept, t)

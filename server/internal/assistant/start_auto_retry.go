@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/managerhost"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -43,7 +44,7 @@ func autoRetryableStart(err error) bool {
 	_, ws := errors.AsType[*workspaceBusyQueueError](err)
 	_, rb := errors.AsType[*requestBlocked](err)
 	_, msg := errors.AsType[*i18n.Message](err)
-	return startfailure.AutoRetryable(err, b || d || q || qs || ws || rb || isAdmissionDenied(err) || errors.Is(err, errGatewayTaskHandled),
+	return startfailure.AutoRetryable(err, b || d || q || qs || ws || rb || isAdmissionDenied(err) || errors.Is(err, errGatewayTaskHandled) || errors.Is(err, db.ErrTodoPutOff),
 		models.StartRefused(err) || models.StartStalled(err) || launcherSpecificFailure(err),
 		msg && !errors.Is(err, errMachineOffline),
 		taskapp.TransientStartErr(err) || models.StartWaitEnded(err) || errors.Is(err, errMachineOffline) || errors.Is(err, apierr.ErrOffline), wsCode, wsReason)
@@ -82,7 +83,7 @@ func (s *Service) startAutoRetriesOf(ctx context.Context, id string) (out *start
 
 func (s *Service) autoRetryStillWanted(id string) bool {
 	t, ok := s.todoNow(id)
-	return ok && t.DoneAt == nil && !t.Cancelled() && len(activeTodoAgents(t)) == 0
+	return ok && t.DoneAt == nil && !t.Cancelled() && len(activeTodoAgents(t)) == 0 && !db.TodoPutOff(t.SomedayUntil)
 }
 
 func liveWorkspaceSession(c proto.Session) bool {
@@ -124,7 +125,7 @@ func (s *Service) findLateWorkspaceSessions(ctx context.Context, m Device, t Pla
 	dirKey, launcher := s.taskDirKey(ctx, m.ID), s.models().StartLauncher(ctx, t.Launcher)
 	return startfailure.FilterLateWorkspaceSessions(list, t.TodoID, linked, t.preStartSessionIDs, t.startAttemptAt,
 		dedicated, launcher, s.models().LauncherAgent(ctx, m.ID, launcher), func(c proto.Session) bool {
-			return liveWorkspaceSession(c) && sessionMatchesTaskDir(dirKey, c, matchDir)
+			return liveWorkspaceSession(c) && taskapp.SessionInDir(dirKey, c, matchDir)
 		})
 }
 
@@ -237,7 +238,7 @@ func (s *Service) autoRetryStart(ctx context.Context, t *PlanTask, retry bool, m
 				func(m, session string) (string, string, error) { return s.adoptReconciled(rctx, t, m, session) })
 		},
 		func() (context.Context, context.CancelFunc) {
-			return context.WithTimeout(context.WithoutCancel(ctx), t.planStartTimeout())
+			return context.WithTimeout(managerhost.WithAgentStartTime(context.WithoutCancel(ctx), time.Now().UTC()), t.planStartTimeout())
 		},
 		func(rctx context.Context) (string, string, bool, error) {
 			prev := t.launchAttempted

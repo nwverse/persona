@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/writeboundary/ossandbox"
 )
 
 const (
@@ -51,9 +53,10 @@ func (d Decision) WithReason(reason string) Decision {
 }
 
 type Boundary struct {
-	mode  string
-	home  string
-	roots []string
+	mode       string
+	home       string
+	roots      []string
+	osConfined bool
 }
 
 func New(mode, home string, writableRoots []string) Boundary {
@@ -61,6 +64,14 @@ func New(mode, home string, writableRoots []string) Boundary {
 		return Boundary{}
 	}
 	return Boundary{mode: mode, home: home, roots: CanonicalRoots(home, writableRoots)}
+}
+
+// WithOSConfinement marks whether the caller runs under a verified OS write sandbox.
+func (b Boundary) WithOSConfinement(confined bool) Boundary {
+	if b.active() {
+		b.osConfined = confined && ossandbox.Supported()
+	}
+	return b
 }
 
 func (b Boundary) active() bool { return b.mode != "" && b.mode != ModeOff }
@@ -94,50 +105,76 @@ func ToolKind(name string) string {
 	}
 }
 
-// CheckTool evaluates engine file and shell input. Callers scope it to main assistant sessions and run it after L0.
+// CheckTool evaluates file-write and shell inputs; shell tools pass only under verified OS confinement.
 func (b Boundary) CheckTool(name, cwd string, raw json.RawMessage) Decision {
 	if !b.active() {
 		return Decision{}
 	}
-	switch ToolKind(name) {
-	case "shell":
-		var input struct {
-			Command string `json:"command"`
-			Cmd     string `json:"cmd"`
+	if kind := ToolKind(name); kind == "shell" {
+		if b.osConfined {
+			return Decision{}
 		}
-		if json.Unmarshal(raw, &input) != nil {
-			return b.violation("unverified shell command", name)
-		}
-		if input.Command != "" && input.Cmd != "" && input.Command != input.Cmd {
-			return b.violation("conflicting shell commands", name)
-		}
-		if input.Command == "" {
-			input.Command = input.Cmd
-		}
-		if strings.EqualFold(strings.TrimSpace(name), "PowerShell") {
-			return b.checkPowerShell(input.Command)
-		}
-		return b.CheckCommand(cwd, input.Command)
-	case "file":
-		var input map[string]json.RawMessage
-		if json.Unmarshal(raw, &input) != nil {
-			return b.violation("unverified file path", name)
-		}
-		var paths []string
-		if !collectPaths(input, &paths, 0) {
-			return b.violation("unverified file path", name)
-		}
-		return b.CheckPaths(cwd, paths)
-	default:
+		return b.violation("shell write boundary requires OS sandbox confinement", name)
+	} else if kind != "file" {
 		return Decision{}
 	}
+	var input map[string]json.RawMessage
+	if json.Unmarshal(raw, &input) != nil {
+		return b.violation("unverified file path", name)
+	}
+	var paths []string
+	if !collectPaths(input, &paths, 0) {
+		return b.violation("unverified file path", name)
+	}
+	if strings.ReplaceAll(strings.ToLower(strings.TrimSpace(name)), "-", "_") == "apply_patch" {
+		for _, field := range []string{"patch", "input", "diff"} {
+			if rawPatch, ok := input[field]; ok {
+				var patchText string
+				if json.Unmarshal(rawPatch, &patchText) != nil {
+					return b.violation("unverified file path", name)
+				}
+				patchPaths, ok := extractApplyPatchPaths(patchText)
+				if !ok {
+					return b.violation("unverified file path", name)
+				}
+				paths = append(paths, patchPaths...)
+			}
+		}
+	}
+	return b.CheckPaths(cwd, paths)
+}
+
+func extractApplyPatchPaths(patch string) ([]string, bool) {
+	patch = strings.TrimSpace(patch)
+	lines := strings.Split(strings.ReplaceAll(patch, "\r\n", "\n"), "\n")
+	if len(lines) < 3 || lines[0] != "*** Begin Patch" || lines[len(lines)-1] != "*** End Patch" {
+		return nil, false
+	}
+	var paths []string
+	for _, line := range lines[1 : len(lines)-1] {
+		if !strings.HasPrefix(line, "***") || line == "*** End of File" {
+			continue
+		}
+		matched := false
+		for _, header := range []string{"*** Add File: ", "*** Delete File: ", "*** Update File: ", "*** Move to: "} {
+			if p, ok := strings.CutPrefix(line, header); ok && p != "" && strings.TrimSpace(p) == p {
+				paths = append(paths, p)
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return nil, false
+		}
+	}
+	return paths, len(paths) > 0
 }
 
 func collectPaths(input map[string]json.RawMessage, paths *[]string, depth int) bool {
 	if depth > 8 {
 		return false
 	}
-	for _, field := range []string{"file_path", "filePath", "path", "notebook_path", "notebookPath", "absolute_path", "absolutePath", "AbsolutePath", "target_file", "targetFile", "TargetFile"} {
+	for _, field := range []string{"file_path", "filePath", "FilePath", "path", "Path", "notebook_path", "notebookPath", "NotebookPath", "absolute_path", "absolutePath", "AbsolutePath", "target_file", "targetFile", "TargetFile"} {
 		if raw, ok := input[field]; ok {
 			var path string
 			if json.Unmarshal(raw, &path) != nil || path == "" {
@@ -178,8 +215,31 @@ func (b Boundary) CheckPaths(cwd string, paths []string) Decision {
 	}
 	for _, path := range paths {
 		if _, ok := b.writablePath(cwd, path, false); !ok {
-			return b.violation("file write outside writable roots", path)
+			d := b.violation("file write outside writable roots", path)
+			return d.WithReason(b.outsideRootsReason(d.Reason()))
 		}
 	}
 	return Decision{action: Allow}
+}
+
+// outsideRootsReason appends the writable roots to an outside-roots refusal so the model can move
+// the write or delegate it instead of retrying the same path. The list is the same one
+// writablePath checks against.
+func (b Boundary) outsideRootsReason(reason string) string {
+	if len(b.roots) == 0 {
+		return reason
+	}
+	const maxRoots, maxRootLength = 8, 200
+	var listed []string
+	for _, root := range b.roots[:min(len(b.roots), maxRoots)] {
+		if len(root) > maxRootLength {
+			root = strings.ToValidUTF8(root[:maxRootLength], "") + "…"
+		}
+		listed = append(listed, root)
+	}
+	more := ""
+	if len(b.roots) > maxRoots {
+		more = fmt.Sprintf(" and %d more", len(b.roots)-maxRoots)
+	}
+	return fmt.Sprintf("%s Writable directories: %s%s.", reason, strings.Join(listed, ", "), more)
 }

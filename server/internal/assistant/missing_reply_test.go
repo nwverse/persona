@@ -5,6 +5,7 @@ package assistant
 import (
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/missingreply"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -56,7 +57,7 @@ func TestMainMissingReplyAfterToolResult(t *testing.T) {
 			f.setItems(items...)
 			// The persisted marker still records the follow-up if the manager restarted and
 			// lost the original send's in-memory provenance.
-			s = withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t)}))
+			s = withSettings(t, f, New(Options{Hub: f, Store: s.store, Logf: testLogf(t)}))
 			for range 2 {
 				s.assistantTurnSettled(t.Context(), "server", "main-chat")
 			}
@@ -274,9 +275,9 @@ func TestGoldenMainAnswerAgainLanguages(t *testing.T) {
 func missingReplyFixture(t *testing.T, sid string, sendErr error) (*Service, *fakeHub, []proto.Item, *[]map[string]any) {
 	t.Helper()
 	f := newFakeHub().withMachine()
-	f.settings = &Settings{MachineID: "server", Main: "main-chat"}
+	f.settings = &Settings{MachineID: "server", Main: "main-chat", EmptyTurnNudgeMaxAttempts: intPtr(1)}
 	f.hello.Locale = string(i18n.En)
-	s := withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t)}))
+	s := newServiceOn(t, f, newReplyRecoveryMemStore())
 	f.setSessions("server", proto.Session{
 		MachineID: "server", SessionID: sid, Assistant: true, Agent: "claude", Status: proto.StatusDone,
 	})
@@ -334,7 +335,7 @@ func TestMissingReplyAfterSupervisionAndManagerRestart(t *testing.T) {
 			chat.write(`{"type":"assistant","uuid":"placeholder","message":{"role":"assistant","model":"<synthetic>","stop_reason":"stop_sequence","stop_sequence":"","content":[{"type":"text","text":"No response requested."}]}}`)
 
 			f := newFakeHub().withMachine()
-			f.settings = &Settings{MachineID: "server", Main: "main-chat"}
+			f.settings = &Settings{MachineID: "server", Main: "main-chat", EmptyTurnNudgeMaxAttempts: intPtr(1)}
 			f.hello.Locale = string(i18n.En)
 			row := proto.Session{MachineID: "server", SessionID: sid, Assistant: true, Agent: "claude", Status: proto.StatusDone}
 			f.setSessions("server", row)
@@ -429,7 +430,7 @@ func TestMissingReplyOnFirstInventoryAfterRestart(t *testing.T) {
 			})
 			second := withSettings(t, f, New(Options{Hub: f, Devices: devs, Store: func() Store { return st }, Logf: testLogf(t)}))
 			if mode != "offline" {
-				second.missingReply().RecheckSession(t.Context(), mid, sid)
+				missingreply.NewWired(second, second, missingreply.WithAfterSettle(second.afterSettle), missingreply.WithAppendFeedOnce(second.appendFeedOnce), missingreply.WithHeldBy(second.heldBy), missingreply.WithHistorySource(second.historySource), missingreply.WithQueuedFor(second.queuedFor), missingreply.WithSendParams(second.sendParams), missingreply.WithClaimReply(second.humanSent.claimReply)).RecheckSession(t.Context(), mid, sid)
 				assertMissingReplyNotices(t, second, sid, 0)
 				if got := attempts.Load(); got != 0 {
 					t.Fatalf("obsolete retry calls = %d, want zero", got)

@@ -77,7 +77,7 @@ func (k *KBDoc) requireDomain(id kbdoc.DomainID) (string, *Recording, error) {
 	}
 	st := k.e.Store
 	if _, gone := st.tombstones()[rid]; gone {
-		return rid, nil, kbdocNotFound("domain_id", "domain was deleted")
+		return rid, nil, kbdocLegacyFailure(ErrRecordingDeleted)
 	}
 	r, ok := st.Recording(rid)
 	if !ok {
@@ -115,7 +115,33 @@ func (k *KBDoc) readSelectiveMetaLocked(rid string) (*Recording, []byte, error) 
 // is recovered at Store open. An IdempotencyKey replays the original receipt
 // for the identical request; a reused key with a different digest conflicts.
 // The caller holds no lock.
-func (k *KBDoc) CommitDomain(ctx context.Context, c kbdoc.Commit) (receipt kbdoc.CommitReceipt, err error) {
+//
+// commitInput is the in-process commit envelope. Embedding the public
+// kbdoc.Commit keeps its JSON and SDK contract unchanged; Aux contains only
+// host-private document kinds that the public commit cannot name.
+type commitInput struct {
+	kbdoc.Commit
+	Aux []AuxChange
+}
+
+// CommitDomain is the public commit entry point with no auxiliary changes.
+func (k *KBDoc) CommitDomain(ctx context.Context, c kbdoc.Commit) (kbdoc.CommitReceipt, error) {
+	return k.commitDomain(ctx, commitInput{Commit: c})
+}
+
+// CommitWithAux commits c and controlled auxiliary documents in one journaled
+// group. The caller holds no lock. This is the host meetingbook integration
+// point for writing meeting.json and speaker_turns.json atomically.
+func (k *KBDoc) CommitWithAux(ctx context.Context, c kbdoc.Commit, aux []AuxChange) (receipt kbdoc.CommitReceipt, err error) {
+	return k.commitDomain(ctx, commitInput{Commit: c, Aux: aux})
+}
+
+func (k *KBDoc) commitDomain(ctx context.Context, in commitInput) (receipt kbdoc.CommitReceipt, err error) {
+	c := in.Commit
+	aux, err := normalizeAuxChanges(in.Aux)
+	if err != nil {
+		return kbdoc.CommitReceipt{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return kbdoc.CommitReceipt{}, err
 	}
@@ -138,6 +164,11 @@ func (k *KBDoc) CommitDomain(ctx context.Context, c kbdoc.Commit) (receipt kbdoc
 	)
 	if c.IdempotencyKey != "" {
 		digest, err = kbdocCommitDigest(c)
+		if err != nil || len(aux) > 0 {
+			// Aux bytes are part of the request fingerprint even though the
+			// public kbdoc.Commit type intentionally does not carry them.
+			digest, err = kbdocCommitInputDigest(c, aux)
+		}
 		if err != nil {
 			return kbdoc.CommitReceipt{}, kbdocInvalid("idempotency_key", "request could not be fingerprinted")
 		}
@@ -156,7 +187,7 @@ func (k *KBDoc) CommitDomain(ctx context.Context, c kbdoc.Commit) (receipt kbdoc
 	}
 
 	if _, gone := st.tombstones()[rid]; gone {
-		return kbdoc.CommitReceipt{}, kbdocNotFound("domain_id", "domain was deleted")
+		return kbdoc.CommitReceipt{}, kbdocLegacyFailure(ErrRecordingDeleted)
 	}
 	existing, exists := st.Recording(rid)
 
@@ -177,12 +208,12 @@ func (k *KBDoc) CommitDomain(ctx context.Context, c kbdoc.Commit) (receipt kbdoc
 		}
 	}
 
-	// BaseRevision is the record revision the caller based the commit on;
-	// zero means create-only, as the DTO states.
+	// BaseRevision is the record's number the caller based the commit on
+	// (kbdocToken); zero means create-only, as the DTO states.
 	switch {
 	case c.BaseRevision == 0 && exists:
 		return kbdoc.CommitReceipt{}, kbdocConflict("base_revision", "base revision 0 requires a new domain")
-	case c.BaseRevision > 0 && (!exists || existing.Revision != c.BaseRevision):
+	case c.BaseRevision > 0 && (!exists || kbdocToken(existing) != c.BaseRevision):
 		return kbdoc.CommitReceipt{}, kbdocConflict("base_revision", "domain revision does not match the base")
 	}
 	create := !exists
@@ -272,8 +303,12 @@ func (k *KBDoc) CommitDomain(ctx context.Context, c kbdoc.Commit) (receipt kbdoc
 	// From here on every mutation is covered by the group journal: any error
 	// rolls the whole commit back to the pre-commit snapshot. The journal is
 	// removed only after the idempotency record and every file are durable.
-	group, err := beginKBDocCommitGroup(st, rid, kbdocCommitTouchedFiles(c, coreChanged))
+	group, err := beginKBDocCommitGroupWithAux(st, rid, kbdocCommitTouchedFilesWithAux(c, coreChanged, aux), aux)
 	if err != nil {
+		var docErr *kbdoc.Error
+		if errors.As(err, &docErr) {
+			return kbdoc.CommitReceipt{}, err
+		}
 		return kbdoc.CommitReceipt{}, kbdocStoreError(err)
 	}
 	committed := false
@@ -300,9 +335,9 @@ func (k *KBDoc) CommitDomain(ctx context.Context, c kbdoc.Commit) (receipt kbdoc
 
 	if coreChanged {
 		if create {
-			core.Revision = 1
+			numberKBDocCommit(core, nil, false)
 		} else {
-			core.Revision = existing.Revision + 1
+			numberKBDocCommit(core, existing, haveSegments && core == existing)
 		}
 		if err := st.commitRecording(core, segs); err != nil {
 			return kbdoc.CommitReceipt{}, mapKBDocCommitError(err)
@@ -311,6 +346,17 @@ func (k *KBDoc) CommitDomain(ctx context.Context, c kbdoc.Commit) (receipt kbdoc
 
 	changed := coreChanged
 	var meetingParts []string
+
+	// Controlled host-only documents join the same journaled group. Apply the
+	// speaker timeline before meeting.json, matching the legacy import's order.
+	auxSpeakers := false
+	if len(aux) > 0 {
+		auxSpeakers, err = k.applyAuxChanges(rid, aux)
+		if err != nil {
+			return kbdoc.CommitReceipt{}, err
+		}
+		changed = true
+	}
 
 	// Auxiliary whole-document parts. These are the same files the existing
 	// writers produce; minutes keeps its json+md pair through the Core helper.
@@ -350,6 +396,9 @@ func (k *KBDoc) CommitDomain(ctx context.Context, c kbdoc.Commit) (receipt kbdoc
 			}
 			changed = true
 		case kbdoc.DocRecap:
+			if err := k.writeRecapText(rid, p.Content); err != nil {
+				return kbdoc.CommitReceipt{}, err
+			}
 			if err := k.writeDomainPart(rid, recordingwire.RecapFile, p.Content); err != nil {
 				return kbdoc.CommitReceipt{}, err
 			}
@@ -425,10 +474,10 @@ func (k *KBDoc) CommitDomain(ctx context.Context, c kbdoc.Commit) (receipt kbdoc
 
 	rev := int64(0)
 	if existing != nil {
-		rev = existing.Revision
+		rev = kbdocToken(existing)
 	}
 	if coreChanged {
-		rev = core.Revision
+		rev = kbdocToken(core)
 	}
 	receipt = kbdoc.CommitReceipt{
 		DomainID:    c.DomainID,
@@ -481,7 +530,24 @@ func (k *KBDoc) CommitDomain(ctx context.Context, c kbdoc.Commit) (receipt kbdoc
 	if len(meetingParts) > 0 {
 		k.e.meetingChanged(rid, meetingParts)
 	}
+	if auxSpeakers {
+		k.e.meetingChanged(rid, []string{PartSpeakers})
+		st.notify(KindRecording, rid, "summary")
+	}
 	return receipt, nil
+}
+
+// writeRecapText writes recap.md, the words of a recap that search finds, from recap.json's content; none for one
+// without words.
+func (k *KBDoc) writeRecapText(rid string, recap []byte) error {
+	var d struct {
+		Markdown string `json:"markdown"`
+	}
+	if err := json.Unmarshal(recap, &d); err != nil || strings.TrimSpace(d.Markdown) == "" {
+		_, err := k.deleteDomainPart(rid, recordingwire.RecapMarkdown)
+		return err
+	}
+	return k.writeDomainPart(rid, recordingwire.RecapMarkdown, []byte(strings.TrimSpace(d.Markdown)+"\n"))
 }
 
 // writeDomainPart durably writes one whole document file under the domain with
@@ -494,7 +560,7 @@ func (k *KBDoc) writeDomainPart(rid, name string, content []byte) error {
 	st.recFilesMu.Lock()
 	defer st.recFilesMu.Unlock()
 	if _, gone := st.tombstones()[rid]; gone {
-		return kbdocNotFound("domain_id", "domain was deleted")
+		return kbdocLegacyFailure(ErrRecordingDeleted)
 	}
 	path := st.path(KindRecording, rid, name)
 	var err error
@@ -519,7 +585,7 @@ func (k *KBDoc) deleteDomainPart(rid, name string) (bool, error) {
 	st.recFilesMu.Lock()
 	defer st.recFilesMu.Unlock()
 	if _, gone := st.tombstones()[rid]; gone {
-		return false, kbdocNotFound("domain_id", "domain was deleted")
+		return false, kbdocLegacyFailure(ErrRecordingDeleted)
 	}
 	if err := os.Remove(st.path(KindRecording, rid, name)); err != nil {
 		if os.IsNotExist(err) {
@@ -535,7 +601,7 @@ func mapKBDocCommitError(err error) error {
 	case errors.Is(err, ErrReadOnly):
 		return kbdocUnavailable("knowledge base is read-only")
 	case errors.Is(err, ErrRecordingDeleted):
-		return kbdocNotFound("domain_id", "domain was deleted")
+		return kbdocLegacyFailure(ErrRecordingDeleted)
 	default:
 		return kbdocStoreError(err)
 	}
@@ -697,7 +763,7 @@ func (k *KBDoc) replaceMeetingLocked(rid string, raw []byte, expectRev int64) (i
 	}
 	st := k.e.Store
 	if _, gone := st.tombstones()[rid]; gone {
-		return 0, nil, kbdocNotFound("domain_id", "domain was deleted")
+		return 0, nil, kbdocLegacyFailure(ErrRecordingDeleted)
 	}
 	// Read raw disk meta.json and meeting.json rather than Store.Recording so a
 	// multi-step CommitDomain sees its own just-created domain and earlier meeting
@@ -1177,7 +1243,7 @@ func (k *KBDoc) ReadSnapshot(ctx context.Context, id kbdoc.DomainID, kinds ...kb
 	st.recMu.Lock()
 	defer st.recMu.Unlock()
 	if _, gone := st.tombstones()[rid]; gone {
-		return kbdoc.Snapshot{}, kbdocNotFound("domain_id", "domain was deleted")
+		return kbdoc.Snapshot{}, kbdocLegacyFailure(ErrRecordingDeleted)
 	}
 
 	st.recFilesMu.RLock()
@@ -1198,7 +1264,7 @@ func (k *KBDoc) ReadSnapshot(ctx context.Context, id kbdoc.DomainID, kinds ...kb
 		// Store.Recording's ok=false behavior used by the previous resolution.
 		return kbdoc.Snapshot{}, kbdocNotFound("domain_id", "no such domain")
 	}
-	snap := kbdoc.Snapshot{DomainID: id, Revision: r.Revision, UpdatedAt: r.Updated}
+	snap := kbdoc.Snapshot{DomainID: id, Revision: kbdocToken(&r), UpdatedAt: r.Updated}
 
 	for _, kind := range ordered {
 		raw, err := st.recordingReadLocked(rid, kbdocDocFile[kind])
@@ -1206,7 +1272,7 @@ func (k *KBDoc) ReadSnapshot(ctx context.Context, id kbdoc.DomainID, kinds ...kb
 			return kbdoc.Snapshot{}, kbdocStoreError(err)
 		}
 		if raw != nil {
-			snap.Parts = append(snap.Parts, kbdoc.DocPart{Kind: kind, Content: raw, Revision: kbdocPartRevision(kind, raw, r.Revision)})
+			snap.Parts = append(snap.Parts, kbdoc.DocPart{Kind: kind, Content: raw, Revision: kbdocPartRevision(kind, raw, snap.Revision)})
 		}
 	}
 	// Every book and the asset manifest are read fail-closed: an unreadable
@@ -1244,7 +1310,7 @@ func (k *KBDoc) ReadPart(ctx context.Context, id kbdoc.DomainID, kind kbdoc.DocK
 	}
 	st := k.e.Store
 	if _, gone := st.tombstones()[rid]; gone {
-		return kbdoc.DocPart{}, kbdocNotFound("domain_id", "domain was deleted")
+		return kbdoc.DocPart{}, kbdocLegacyFailure(ErrRecordingDeleted)
 	}
 	if st.recordingReadWait != nil {
 		st.recordingReadWait()
@@ -1267,7 +1333,7 @@ func (k *KBDoc) ReadPart(ctx context.Context, id kbdoc.DomainID, kind kbdoc.DocK
 	if raw == nil {
 		return kbdoc.DocPart{}, kbdocNotFound("part", fmt.Sprintf("%s part does not exist", kind))
 	}
-	return kbdoc.DocPart{Kind: kind, Content: raw, Revision: kbdocPartRevision(kind, raw, r.Revision)}, nil
+	return kbdoc.DocPart{Kind: kind, Content: raw, Revision: kbdocPartRevision(kind, raw, kbdocToken(r))}, nil
 }
 
 // ReadBook reads exactly one structured book (photos, artifacts or meeting) for
@@ -1290,7 +1356,7 @@ func (k *KBDoc) ReadBook(ctx context.Context, id kbdoc.DomainID, book kbdoc.Book
 	}
 	st := k.e.Store
 	if _, gone := st.tombstones()[rid]; gone {
-		return kbdoc.BookPatch{}, kbdocNotFound("domain_id", "domain was deleted")
+		return kbdoc.BookPatch{}, kbdocLegacyFailure(ErrRecordingDeleted)
 	}
 	if st.recordingReadWait != nil {
 		st.recordingReadWait()
@@ -1311,7 +1377,7 @@ func (k *KBDoc) ReadBook(ctx context.Context, id kbdoc.DomainID, book kbdoc.Book
 }
 
 // kbdocPartRevision is the CAS token a part carries in a snapshot. Most parts
-// share the core record revision; the meeting part's token is the meeting
+// share the record's own number (kbdocToken); the meeting part's token is the meeting
 // book's monotonic revision sum, computed from the same raw bytes so content and
 // token come from one read.
 func kbdocPartRevision(kind kbdoc.DocKind, raw []byte, coreRev int64) int64 {
@@ -1462,7 +1528,7 @@ func (k *KBDoc) List(ctx context.Context, q kbdoc.ListQuery) (kbdoc.ListPage, er
 		r := items[i]
 		page.Items = append(page.Items, kbdoc.Snapshot{
 			DomainID:  kbdoc.DomainID(r.ID),
-			Revision:  r.Revision,
+			Revision:  kbdocToken(r),
 			UpdatedAt: r.Updated,
 		})
 	}

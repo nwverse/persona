@@ -453,6 +453,55 @@
           "counts": {}
         }
       }
+    },
+    {
+      "name": "waiting_bot_home_chat_is_counted_in_bot_homes",
+      "description": "A waiting bot Home Chat (including cards from a side chat folded under it) stays in n for installed apps and is also reported in bot_homes; standalone non-home bot chats and ordinary agents are not in bot_homes.",
+      "input": {
+        "needs_you": "waiting_bot_home_chat_counts_beside_ordinary_agents"
+      },
+      "expected": {
+        "view": {
+          "epoch": "b7e1c2a9",
+          "rev": 11,
+          "as_of": 1795593611000,
+          "build": "1.0.0",
+          "counts": {
+            "agents_needs_you": {
+              "n": 3,
+              "bot_homes": 1,
+              "keys": [
+                {
+                  "id": "agent:studio/bot-home",
+                  "cards": [
+                    "ix-bot-home",
+                    "ix-bot-side"
+                  ]
+                },
+                {
+                  "id": "agent:studio/bot-run",
+                  "cards": [
+                    "ix-bot-run"
+                  ]
+                },
+                {
+                  "id": "agent:studio/work-1",
+                  "cards": [
+                    "ix-work"
+                  ]
+                }
+              ]
+            },
+            "persona_cards": {
+              "n": 0
+            }
+          },
+          "totals": {
+            "agents_needs_you": 3,
+            "persona_cards": 0
+          }
+        }
+      }
     }
   ]
 }

@@ -444,7 +444,7 @@ test('Settings › Translation payload stays isolated to { translate } across al
 });
 
 test('#21232 HubTransport hello constants, HubCompat evaluation, and ClientModel hello compat banner state work accurately', () => {
-  assert.equal(CLIENT_PROTOCOL, 2);
+  assert.equal(CLIENT_PROTOCOL, 3);
   assert.equal(MIN_HUB_PROTOCOL, 1);
   const transportSrc = readEts('platform/HubTransport.ets');
   assert.match(transportSrc, /identity\['client_protocol'\]\s*=\s*CLIENT_PROTOCOL/);
@@ -457,6 +457,9 @@ test('#21232 HubTransport hello constants, HubCompat evaluation, and ClientModel
   assert.equal(evaluateHubCompat({ protocol: 1, min_app_build: 120 }, 100), 'appTooOld');
   assert.equal(evaluateHubCompat({ protocol: 1, min_app_build: 120 }, 0), 'appTooOld');
   assert.equal(evaluateHubCompat({ protocol: 2, min_app_build: 100 }, 100), 'ok');
+  // Protocol 3 is admitted by a Hub floor of 3; floor 4 rejects this client.
+  assert.equal(evaluateHubCompat({ protocol: 3, min_client_protocol: 3, min_app_build: 0 }, 100), 'ok');
+  assert.equal(evaluateHubCompat({ protocol: 3, min_client_protocol: 4, min_app_build: 0 }, 100), 'appTooOld');
 
   globalThis.rtpAppBuild = 100;
   const model = createClient();
@@ -527,6 +530,26 @@ test('DeltaPacer coalesces bursts within 160ms (~<=7/s), preserves final charact
   tmodel.receive({ ...target, type: 'delta', text: '' });
   assert.deepEqual(seen, ['A', 'ABC']);
   tmodel.close();
+});
+
+test('DeltaPacer handles backward wall-clock jumps and non-finite timestamps without stalling', () => {
+  const pacer = new DeltaPacer(160);
+  // Draw at t=10_000, then wall clock jumps backward 10 seconds to t=0.
+  assert.deepEqual(pacer.offer('s1', 'Hello', 10_000), { kind: 'draw', text: 'Hello', waitMs: 0 });
+  const jumped = pacer.offer('s1', 'Hello world', 0);
+  assert.deepEqual(jumped, { kind: 'draw', text: 'Hello world', waitMs: 0 });
+  // Subsequent delta 40ms later paces normally within windowMs (120ms), not 10_160ms.
+  const paced = pacer.offer('s1', 'Hello world!', 40);
+  assert.deepEqual(paced, { kind: 'later', text: 'Hello world!', waitMs: 120 });
+  assert.equal(pacer.due('s1', 160), 'Hello world!');
+
+  // Non-finite timestamps must not poison drawnAt or produce NaN waitMs.
+  assert.deepEqual(pacer.offer('s2', 'First', Number.NaN), { kind: 'draw', text: 'First', waitMs: 0 });
+  const afterNaN = pacer.offer('s2', 'Second', Number.NaN);
+  assert.ok(Number.isFinite(afterNaN.waitMs) && afterNaN.waitMs >= 0 && afterNaN.waitMs <= 160);
+  assert.equal(pacer.due('s2', Number.POSITIVE_INFINITY), afterNaN.kind === 'later' ? 'Second' : undefined);
+  const afterInfDue = pacer.offer('s2', 'Third', Number.NEGATIVE_INFINITY);
+  assert.ok(Number.isFinite(afterInfDue.waitMs) && afterInfDue.waitMs >= 0 && afterInfDue.waitMs <= 160);
 });
 
 test('DemoRepository streams block-by-block translations, handles cancel->404 translation_gone, serves device prefs, and stamps text_lang', async () => {

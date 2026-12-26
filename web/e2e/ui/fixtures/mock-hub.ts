@@ -93,30 +93,35 @@ export interface OpenAppOptions {
   /** Serve the preview through an alternate browser origin, for secure-context tests. */
   origin?: string;
   features?: string[];
+  /** More of the socket's greeting, such as `ui_placements_owner`. */
+  hello?: Record<string, unknown>;
   inboxItems?: MockInboxItem[];
   todos?: Todo[];
   storage?: Record<string, string>;
   apiOverride?: (path: string, request: Request) => unknown;
   onSocketMessage?: (message: Record<string, unknown>, send: (message: Record<string, unknown>) => void) => void;
-  /** A test's own answers for /api/v1 routes ahead of the defaults. Return undefined to let the fixture answer. */
-  api?: (request: { path: string; method: string; body: unknown }) => { status?: number; body: unknown } | undefined;
+  /** A test's own answers for /api/v1 routes ahead of the defaults. Return undefined to let the fixture answer. A Buffer
+   *  body goes out as it is, with `contentType` (a picture); anything else as JSON. */
+  api?: (request: { path: string; method: string; body: unknown; search: string }) => { status?: number; body: unknown; contentType?: string } | undefined;
 }
 
 export type OpenAppFn = (options?: OpenAppOptions) => Promise<Page>;
 
 export const test = base.extend<{ openApp: OpenAppFn }>({
-  openApp: async ({ page, baseURL }, use, testInfo) => {
+  openApp: async ({ page, baseURL, browserName }, use, testInfo) => {
     const pageErrors: string[] = [];
     const consoleErrors: string[] = [];
-    page.on("pageerror", (err) => pageErrors.push(String(err)));
+    page.on("pageerror", (err) => {
+      // WebKit reports a size change seen while sizes are being handed out, which it hands out in the next frame.
+      if (browserName === "webkit" && err.message.startsWith("ResizeObserver loop")) return;
+      pageErrors.push(String(err));
+    });
     page.on("console", (msg) => {
       if (msg.type() !== "error") return;
-      // Negative / compatibility API tests may expect a mocked 404 or 502. Keep all other console failures actionable.
-      const expected502 = msg.text() === "Failed to load resource: the server responded with a status of 502 (Bad Gateway)"
-        && testInfo.annotations.some((a) => a.type === "expected-http-502" && a.description === msg.location().url);
-      const expected404 = msg.text() === "Failed to load resource: the server responded with a status of 404 (Not Found)"
-        && testInfo.annotations.some((a) => a.type === "expected-http-404" && a.description === msg.location().url);
-      if (!expected502 && !expected404) consoleErrors.push(msg.text());
+      // Negative / compatibility API tests may expect a mocked failure (404, 409, 502). Keep all other console failures actionable.
+      const status = /^Failed to load resource: the server responded with a status of (404|409|502) /.exec(msg.text())?.[1];
+      const expected = status && testInfo.annotations.some((a) => a.type === `expected-http-${status}` && a.description === msg.location().url);
+      if (!expected) consoleErrors.push(msg.text());
     });
 
     const openApp: OpenAppFn = async (options = {}) => {
@@ -129,6 +134,7 @@ export const test = base.extend<{ openApp: OpenAppFn }>({
         path = "/",
         origin,
         features = [],
+        hello = {},
         inboxItems = DEFAULT_INBOX_ITEMS,
         todos = [],
         storage = {},
@@ -143,6 +149,7 @@ export const test = base.extend<{ openApp: OpenAppFn }>({
 
       await page.addInitScript(
         ({ themeArg, surfaceArg, desktopArg, storageArg }) => {
+          if (window.origin === "null") return; // an HTML page's sandboxed frame: it has no storage
           localStorage.setItem("persona.token", "mock");
           localStorage.setItem("persona.language", "en");
           localStorage.setItem("persona.theme", themeArg);
@@ -171,6 +178,10 @@ export const test = base.extend<{ openApp: OpenAppFn }>({
               onWindowChromeChange: () => () => {},
               setSurfaceStyle: () => {},
               setThemeSource: () => {},
+              onLocateInSidebar: (handler: () => void) => {
+                (window as { __personaOnLocateInSidebar?: () => void }).__personaOnLocateInSidebar = handler;
+                return () => {};
+              },
             };
           } else {
             delete (window as { personaDesktop?: unknown }).personaDesktop;
@@ -192,7 +203,8 @@ export const test = base.extend<{ openApp: OpenAppFn }>({
         if (override !== undefined) return route.fulfill({ json: override });
         let ownBody: unknown;
         try { ownBody = route.request().postDataJSON(); } catch { ownBody = undefined; }
-        const own = answer?.({ path: apiPath, method: route.request().method(), body: ownBody });
+        const own = answer?.({ path: apiPath, method: route.request().method(), body: ownBody, search: reqUrl.search });
+        if (own && Buffer.isBuffer(own.body)) return route.fulfill({ status: own.status ?? 200, contentType: own.contentType ?? "application/octet-stream", body: own.body });
         if (own) return route.fulfill({ status: own.status ?? 200, contentType: "application/json", body: JSON.stringify(own.body) });
         if (/\/file(?:\/|$)/.test(apiPath)) {
           return route.fulfill({ status: 200, contentType: "image/png", body: PNG_1X1 });
@@ -285,7 +297,7 @@ export const test = base.extend<{ openApp: OpenAppFn }>({
 
       await page.routeWebSocket("**/api/v1/ws**", (ws) => {
         const send = (message: Record<string, unknown>) => ws.send(JSON.stringify(message));
-        send({ type: "hello", server_version: "demo", hub_name: "Demo hub", features });
+        send({ type: "hello", server_version: "demo", hub_name: "Demo hub", features, ...hello });
         ws.onMessage((data) => {
           const msg = JSON.parse(String(data)) as Record<string, unknown>;
           if (msg.type === "app_ping") send({ type: "pong" });

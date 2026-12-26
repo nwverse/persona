@@ -2,7 +2,8 @@
 // Distinguishes live projected tail graduation (where the committed prefix is unchanged) from true
 // rewinds, compactions, or source edits, preventing destructive reloads and history wipes.
 
-import { insideFold, mergeItems, withoutFolded } from "./turns";
+import { insideFold, isBackgroundFoldItem, mergeItems, withoutFolded } from "./turns";
+import { foldHasOwnerAlert, foldHasUnrecoveredError } from "./main-chat-fold";
 import type { Item, ItemsPage } from "./types";
 
 export interface ReconcileTailInput {
@@ -31,6 +32,7 @@ export type ReconcileTailResult =
       reconciled: true;
       items: Item[];
       nextHasMore: boolean;
+      /** The last line whose opened steps stay. */
       overlapEnd: number;
       pageFirstSeq: number;
       incomingCommitted: number;
@@ -96,8 +98,86 @@ function sameCommittedItem(a: Item, b: Item): boolean {
   );
 }
 
-/** Reconciles an incoming newest page with already-loaded history when the committed prefix matches verbatim. */
+/** The last line and block an item stands for: a placeholder's range goes on past its own line. */
+const endOf = (item: Item) => item.fold ? { seq: item.fold.through_seq, id: item.fold.through_id } : { seq: item.seq, id: item.id };
+const endSeq = (item: Item) => Math.max(item.seq, endOf(item).seq);
+
+const flaggedFold = (item: Item) => Boolean(item.fold?.supervision_user) || foldHasOwnerAlert(item.fold) || foldHasUnrecoveredError(item.fold);
+
+/** Whether `pieces` (ascending) are the rounds background placeholder `fold` stands for in a less compressed form: the
+ *  first is the item the placeholder is named after, the last (when within the committed `overlapEnd`) the one it ends
+ *  on, and together they hold no item the placeholder did not count. The socket brings a round raw while a
+ *  `fold_background=1` read compresses it, and each further round grows the placeholder before it, so the same history
+ *  arrives in both forms; anything else is a real difference. */
+function sameBackgroundRounds(pieces: readonly Item[], fold: Item, overlapEnd: number): boolean {
+  const range = fold.fold;
+  const first = pieces[0], last = pieces.at(-1);
+  if (!range || !first || !last || first.seq !== fold.seq || first.id !== fold.id && `fold:${first.id}` !== fold.id) return false;
+  const end = endOf(last);
+  if (pieces.length === 1 && first.id === fold.id && end.seq === range.through_seq) return false; // one range told twice
+  if (!flaggedFold(fold) && pieces.some(flaggedFold)) return false;
+  if (pieces.reduce((n, piece) => n + (piece.fold?.items ?? 1), 0) > range.items || end.seq > range.through_seq) return false;
+  return range.through_seq > overlapEnd || end.seq === range.through_seq && (!range.through_id || !end.id || end.id === range.through_id);
+}
+
+const isPromoted = (item: Item) => Boolean(item.supervisionUser || item.supervision_user || item.ownerAlertAttempt || item.unrecoveredError || item.protectedSpan);
+
+type Compared = Extract<ReconcileTailResult, { reconciled: true }> | { reconciled: false; reason: ReconcileTailRejectReason; at?: number };
+
+/** What a person wrote, with its time: the only item two histories may be joined at (`keepUnchanged`). */
+const joins = (item: Item) => item.role === "user" && item.kind === "text" && Boolean(item.ts) && Boolean(item.text?.trim());
+
+/** Keeps the loaded rows before the first line the new page tells differently, or after which it ends (a rewind), and
+ *  takes the page from there. Only when the page starts with loaded lines that are the same in id, line, time and
+ *  words, a whole message of the user's among them: one earlier line less or more moves every line number after it, so
+ *  the two do not join and the page replaces everything, as before. */
+function keepUnchanged(input: ReconcileTailInput): ReconcileTailResult | undefined {
+  const { prevItems, page, pushes } = input;
+  const pageItems = page.items ?? [];
+  if (page.more_after) return undefined;
+  const pageFirstSeq = pageItems[0]!.seq;
+  let change = Math.max(...pageItems.map(endSeq)) + 1;
+  while (change > pageFirstSeq) {
+    const before = (item: Item) => item.seq < change;
+    const kept = compareTail({
+      ...input, prevItems: prevItems.filter(before), prevCommittedToSeq: undefined, pushes: [],
+      page: { ...page, items: pageItems.filter(before), to_seq: change - 1, committed_to_seq: undefined },
+    }, true);
+    if (!kept.reconciled) {
+      if (kept.at === undefined) return undefined;
+      change = kept.at;
+      continue;
+    }
+    const loaded = new Set(prevItems.map((item) => `${item.seq}:${item.id}`));
+    if (!pageItems.some((item) => before(item) && joins(item) && loaded.has(`${item.seq}:${item.id}`))) return undefined;
+    const changed = pageItems.filter((item) => !before(item));
+    // A line that came back under another number is not a changed end.
+    const ids = new Set(kept.items.map((item) => item.id));
+    if (changed.some((item) => ids.has(item.id))) return undefined;
+    return {
+      ...kept,
+      items: mergeItems(mergeItems(kept.items, changed), withoutFolded(pushes.filter((item) => item.seq >= pageFirstSeq), pageItems)),
+      overlapEnd: pageFirstSeq - 1, // what the reader opened in the page's own range is read again
+      incomingCommitted: page.committed_to_seq ?? page.to_seq ?? pageItems[pageItems.length - 1]!.seq,
+    };
+  }
+  return undefined;
+}
+
+/** Reconciles an incoming newest page with already-loaded history: whole when the committed prefix matches verbatim,
+ *  else up to the first line that changed. */
 export function reconcileHistoryTail(input: ReconcileTailInput): ReconcileTailResult {
+  const whole = compareTail(input);
+  if (whole.reconciled) return whole;
+  const { reason } = whole;
+  // Not where the page starts past what was recorded for good (`no_committed_overlap`): those lines may still move.
+  const differs = reason === "overlap_mismatch" || reason === "prefix_removed" || reason === "committed_shrank" || reason === "untracked_shrink";
+  return (differs && keepUnchanged(input)) || { reconciled: false, reason };
+}
+
+/** `exact`: the same item also has the same time, and opened steps do not pass for the placeholder the page has for them:
+ *  only its ends and counts could be compared. A rejection says at which line the two differ (`at`), if at one. */
+function compareTail(input: ReconcileTailInput, exact = false): Compared {
   const { prevItems, prevCommittedToSeq, prevHasMore, expanded, page, pushes } = input;
   const pageItems = page.items ?? [];
   if (!prevItems.length || !pageItems.length) {
@@ -127,7 +207,7 @@ export function reconcileHistoryTail(input: ReconcileTailInput): ReconcileTailRe
   }
 
   const overlapEnd = Math.min(
-    prevCommittedToSeq ?? pageItems[pageItems.length - 1]!.seq,
+    prevCommittedToSeq ?? endSeq(pageItems[pageItems.length - 1]!),
     incomingCommitted,
     prevLastSeq,
   );
@@ -148,12 +228,34 @@ export function reconcileHistoryTail(input: ReconcileTailInput): ReconcileTailRe
 
   const matchedExpandedIds = new Set<string>();
   const matchedExpandedFolds: Item[] = [];
+  // Rounds one side has compressed further than the other. The page's form wins, except that a round holding
+  // promotion evidence stays raw, as an expanded fold does.
+  const replacedRounds: Item[] = [];
+  const prevFolds = prevInOverlap.filter(isBackgroundFoldItem);
+  const unfoldedRounds = prevFolds.filter((fold) =>
+    sameBackgroundRounds(pageOverlap.filter((item) => insideFold(item, fold)), fold, overlapEnd));
 
   for (const pItem of pageOverlap) {
     const prevMatch = prevByKey.get(`${pItem.seq}:${pItem.id}`);
-    if (prevMatch && sameCommittedItem(prevMatch, pItem)) continue;
+    if (prevMatch && sameCommittedItem(prevMatch, pItem) && (!exact || prevMatch.ts === pItem.ts)) continue;
 
-    const openFold = pItem.fold ? expanded.get(pItem.id) : undefined;
+    if (unfoldedRounds.some((fold) => insideFold(pItem, fold))) continue;
+    if (isBackgroundFoldItem(pItem) && !expanded.has(pItem.id)) {
+      const raw = prevInOverlap.filter((item) => insideFold(item, pItem));
+      if (sameBackgroundRounds(raw, pItem, overlapEnd)) {
+        if (!raw.some(isPromoted)) {
+          replacedRounds.push(pItem);
+          continue;
+        }
+        if (!exact && pItem.fold!.through_seq <= overlapEnd) {
+          matchedExpandedIds.add(pItem.id);
+          matchedExpandedFolds.push(pItem);
+          continue;
+        }
+      }
+    }
+
+    const openFold = pItem.fold && !exact ? expanded.get(pItem.id) : undefined;
     if (
       pItem.fold &&
       openFold &&
@@ -174,14 +276,15 @@ export function reconcileHistoryTail(input: ReconcileTailInput): ReconcileTailRe
       continue;
     }
 
-    return { reconciled: false, reason: "overlap_mismatch" };
+    return { reconciled: false, reason: "overlap_mismatch", at: pItem.seq };
   }
 
   const pageOverlapKeys = new Set(pageOverlap.map((item) => `${item.seq}:${item.id}`));
   for (const prevItem of prevInOverlap) {
-    if (pageOverlapKeys.has(`${prevItem.seq}:${prevItem.id}`)) continue;
+    if (pageOverlapKeys.has(`${prevItem.seq}:${prevItem.id}`) || unfoldedRounds.includes(prevItem)) continue;
+    if (replacedRounds.some((fold) => insideFold(prevItem, fold))) continue;
     if (!matchedExpandedFolds.some((fold) => insideFold(prevItem, fold))) {
-      return { reconciled: false, reason: "prefix_removed" };
+      return { reconciled: false, reason: "prefix_removed", at: prevItem.seq };
     }
   }
 

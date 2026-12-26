@@ -9,6 +9,14 @@ import (
 	"github.com/nwverse/persona/server/internal/update"
 )
 
+// Background update checks accept an interval from 5 minutes to one day. Zero or an invalid stored value uses
+// DefaultCheckIntervalMinutes.
+const (
+	DefaultCheckIntervalMinutes = 60
+	MinCheckIntervalMinutes     = 5
+	MaxCheckIntervalMinutes     = 1440
+)
+
 // HistoryRecord and Settings retain the existing storage representation.
 type HistoryRecord = historyRecord
 type Settings = settings
@@ -49,16 +57,18 @@ type settings struct {
 	DevelopmentBackupRetain    int             `json:"development_backup_retain,omitempty"`
 	AutoUpdateNodes            *bool           `json:"auto_update_nodes,omitempty"` // nil: use the startup configuration
 	Auto                       *bool           `json:"auto,omitempty"`              // nil: on (the default)
+	CheckIntervalMinutes       int             `json:"check_interval_minutes,omitempty"`
 	AutoNoticeSeen             bool            `json:"auto_notice_seen"`
 	HideUpdateNotice           bool            `json:"hide_update_notice,omitempty"`
 	Bad                        []int64         `json:"bad,omitempty"` // builds that went back: not installed automatically again
 	History                    []historyRecord `json:"history,omitempty"`
 }
 
-// Record applies a history transition and its private refresh proof together.
+// Record applies a history transition and its private refresh proof together. Finishing can run again after a crash or
+// a failure, so the same installation (its source, build, commit and start time) keeps one "updated" entry.
 func (s *settings) Record(r HistoryRecord, proof string) {
 	index := -1
-	if r.Result == "updated" && r.Source == "web-dev" {
+	if r.Result == "updated" {
 		index = slices.IndexFunc(s.History, func(prior historyRecord) bool {
 			return prior.Result == r.Result && prior.Source == r.Source && prior.ToBuild == r.ToBuild &&
 				prior.Commit == r.Commit && prior.Started.Equal(r.Started)

@@ -13,17 +13,20 @@
 // While the chat picks messages to forward at once (#3838, Forward to's Select messages…), a message with a Forward has a
 // checkbox over it (Picking.tsx PickRow, which comes with Forward to): a click anywhere on it picks it or unpicks it, the
 // tick before it; its menus and bars are off. Not picking, the row is drawn as it always was.
-import { lazy, Suspense, useContext, useEffect, useRef, useState } from "react";
+import { MESSAGE_REACT, projectMessageReactions } from "../../chat/message-reaction-placements";
+import { lazy, Suspense, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { withUse, wrapUseItem } from "../../../lib/ui-placement-activation";
 import { t } from "../../../i18n";
 import { clock } from "../../../lib/format";
 import { sendDraft, type QuotedTask } from "../../../lib/drafts";
 import type { ForwardPick } from "../../../lib/forward";
+import { useDirectionOutlineLab } from "../../../lib/labs";
 import { addContext, newContext } from "../../../lib/links";
 import type { StarOrigin } from "../../../lib/starred-rows";
 import type { MessagePinSource } from "../../../lib/message-pins";
 import type { UserMessage } from "../../../lib/turns";
 import type { Item } from "../../../lib/types";
-import { indexFooterActions, useMessageFooter, type MessageActionKey } from "./message-action-model";
+import { footerIDs, indexFooterActions, useMessageFooter, type MessageActionKey } from "./message-action-model";
 import { showsTurnUsage } from "./message-display-mode";
 import { copyText, cx, type MenuItem } from "../../../ui/atoms";
 import { Icon, type IconName } from "../../../ui/icons";
@@ -31,6 +34,8 @@ import { NO_HOVER, useMedia } from "../../../ui/media-query";
 import { scrollBehavior } from "../../../ui/stream/motion";
 import { useChatActions, type ChatActions } from "../../chat/chat-actions";
 import { messageMoreVisibility, type MessageFooterEntryID } from "../../chat/message-footer-placements";
+import { useMessageOutlineDirection } from "../../chat/message-outline-eligibility";
+import { MESSAGE_ADD_TO_OUTLINE, projectMessageOutline } from "../../chat/message-outline-placements";
 import { pickParts } from "../../chat/picking-parts";
 import { LatestReplyId, useIsLatestMessage } from "../../chat/latest-message-time";
 import { offersTranslation, useReplyTranslation, type ReplyTranslationSource } from "../../../lib/reply-translation";
@@ -53,11 +58,16 @@ const MessageMenu = lazyOverlay(() => replyBar().then((m) => m.MessageMenu));
 // asked for. Bilingual draws through the reply's own Markdown (MarkdownOverride), which stays mounted.
 const ReplyTranslationView = lazy(loadTranslationView);
 const ReplyTranslationStatus = lazy(() => loadTranslationView().then((m) => ({ default: m.ReplyTranslationStatus })));
+// "+ Add to outline" (#38708, `core/message.add-to-outline`, hidden until placed): its code loads once it is placed.
+const MessageReactionForm = lazy(() => import("../../chat/MessageReactions").then(m => ({ default: m.MessageReactionForm })));
+const MessageOutlineSlot = lazy(() => import("../../chat/MessageOutlineSlot").then((m) => ({ default: m.MessageOutlineSlot })));
 
 
 /** The actions of one message; empty when there is nothing to act on. */
 export interface Action extends Pick<MenuItem, "hint" | "disabled" | "danger" | "confirm" | "inline" | "children"> {
   key: MessageActionKey;
+  /** The footer placement a projected-only action is the face of. */
+  placementId?: MessageFooterEntryID;
   label: string;
   icon: IconName;
   onSelect: () => void | Promise<unknown>;
@@ -230,7 +240,7 @@ export function MessageActions({
   const translation = useReplyTranslation(text, translationSource, canTranslate && !disabled ? translationId : undefined);
   // A reply already in the interface language has no Translate button, only Translate in its menus; the button comes
   // back while a translation runs or shows, to stop it or go back to the original (#21695).
-  const translateButton = canTranslate && (offersTranslation(textLang) || translation.shown || translation.pending || translation.streaming);
+  const translateButton = canTranslate && ((!translation.off && offersTranslation(textLang)) || translation.shown || translation.pending || translation.streaming);
   const completeText = loadFull ?? translationSource?.load;
   // Copy copies what is on screen: the translation while it shows (ReplyTranslationView's copiedText), else full text when paged.
   const shownText = (): string | Promise<string> => (canTranslate && translation.shown && translation.copy?.()) || (completeText ? completeText().catch(() => text) : text);
@@ -245,7 +255,10 @@ export function MessageActions({
   const translateVisibility = footerPlacements.visibility["core/message.translate"];
   const turnUsageVisible = showsTurnUsage(footerPlacements);
   const showTranslateButton = translateButton && translateVisibility === "pinned";
-  const showTranslateInMenu = canTranslate && (translateVisibility === "more" || (translateVisibility === "pinned" && !translateButton));
+  const showTranslateInMenu = canTranslate && (!translation.off || translation.shown) && (translateVisibility === "more" || (translateVisibility === "pinned" && !translateButton));
+  // Pinned: a row of its own under the message; More: a row in its menus that opens the form (or the outline).
+  const outline = projectMessageOutline(footerPlacements);
+  const [outlineOpened, setOutlineOpened] = useState(false);
   const latest = useIsLatestMessage(ts);
   const latestReplyId = useContext(LatestReplyId);
   const forwarded = itemId ?? messageId;
@@ -258,6 +271,17 @@ export function MessageActions({
   const rootRef = useRef<HTMLDivElement>(null);
   const interactive = !disabled;
   const { actions: message, inPlaceEdit } = messageActions(chat, text, copyShown, Boolean(isUser), ts, task, pick, editText, { messageId, userMessage, images, imageOnly }, completeText);
+  // A finished reply (`bar`) or your own bubble (`side`) of a Persona conversation, with the ?at= anchor it is opened at.
+  const outlineConversation = chat?.source?.sid;
+  const outlineAnchor = itemId ?? messageId;
+  // The same direction and manager check MessageOutlineSlot makes, so More never offers a row the slot would refuse.
+  const outlineDirection = useMessageOutlineDirection(outlineConversation, chat?.sourceManager);
+  const directionOutlineOn = useDirectionOutlineLab();
+  const canOutline = Boolean(directionOutlineOn && interactive && (bar || side) && !imageOnly && outlineConversation && outlineDirection !== undefined && outlineAnchor && text.trim());
+  if (outline.inMenu && canOutline) message.push(
+    // add-to-outline action bound by the message footer
+    { key: "add-to-outline", placementId: MESSAGE_ADD_TO_OUTLINE, label: t("chat-messageactions.add_to_outline"), icon: "list", onSelect: () => setOutlineOpened(true) },
+  );
   const actions = showTranslateInMenu ? [
     message[0],
     // translation row for the projected message action
@@ -273,23 +297,42 @@ export function MessageActions({
   // the chat picks messages to forward (#3838): the checkbox over this one, when it is one to forward
   const picker = interactive && chat?.forward ? chat.pick : undefined;
   const picking = Boolean(picker);
+  const reactions = projectMessageReactions(footerPlacements);
+  const reactionSource = reactions.visible && interactive && !picking && chat?.assistant && !chat.viewingHistory ? starSource : undefined;
+  // The reactions under the message say whether the person can react (their code is not on the first screen). Only an open
+  // menu is drawn again for it; every other message keeps the answer for when its menu opens.
+  const reactionsWritable = useRef(false);
+  const menuShown = useRef(false);
+  const [, redrawMenu] = useState(0);
+  const noteWritable = useCallback((writable: boolean) => {
+    reactionsWritable.current = writable;
+    if (menuShown.current) redrawMenu((n) => n + 1);
+  }, []);
+  const canWriteReactions = Boolean(reactionSource) && reactionsWritable.current;
+  const reactionForm = (menuClose?: () => void) => reactions.visible && reactionSource ? (
+    <Suspense fallback={null}>
+      <MessageReactionForm placementId={MESSAGE_REACT} source={reactionSource} footer={footerPlacements} menuClose={menuClose} onWritable={noteWritable} />
+    </Suspense>
+  ) : undefined;
   // whether the bar's usage has a cost card (TurnUsage), for the words above it: undefined until the bar says
   const [priced, setPriced] = useState<boolean | undefined>(undefined);
   const card: ReplyCard = !(interactive && !picking && bar && usage && turnUsageVisible) ? "none" : priced === undefined ? "pending" : priced ? "card" : "none";
   const PickRow = picker && pick && text.trim() ? pickParts.Row : null;
   // Right-click and the side bar's More are entries to the same overlay, never two menus.
   const [menu, setMenu] = useState<{ anchor: HTMLElement | { x: number; y: number }; more?: boolean } | null>(null);
+  menuShown.current = Boolean(menu);
   const moreAnchor = menu?.more;
   const canFork = Boolean(itemId && chat?.fork && !itemId.startsWith("line") && itemId.includes("#"));
   const canRewindHere = Boolean(isUser && messageId && !chat?.viewingHistory && chat?.rewind && ((editText ?? text).trim() || (imageOnly && chat.rewind.editInPlace)));
   const canSaveAsPrompt = Boolean(isUser && chat?.canCompose && !chat?.viewingHistory && text.trim());
   const canScrollToTop = Boolean(!side && !isUser && corner);
   const canSelectText = Boolean(!imageOnly && text.trim());
-  const scrollToTop = () => {
+  const rawScrollToTop = () => {
     const el = rootRef.current;
     if (!el) return;
     el.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
   };
+  const scrollToTop = withUse("core/message.scroll-to-top", rawScrollToTop);
   type SideBarEntry =
     | { kind: "action"; action: Action; placementId?: MessageFooterEntryID }
     | { kind: "extra"; placementId: MessageFooterEntryID };
@@ -363,13 +406,13 @@ export function MessageActions({
     if (copyTimer.current) clearTimeout(copyTimer.current);
   }, []);
 
-  const triggerCopy = async () => {
+  const triggerCopy = withUse("core/message.copy", async () => {
     const ok = await copyShown();
     if (!ok || !rootRef.current) return;
     setCopied(true);
     if (copyTimer.current) clearTimeout(copyTimer.current);
     copyTimer.current = window.setTimeout(() => setCopied(false), 1500);
-  };
+  });
 
   const openAt = (x: number, y: number) => setMenu({ anchor: { x, y } });
   const close = () => setMenu(null);
@@ -392,8 +435,9 @@ export function MessageActions({
   return (
     <div
       ref={rootRef}
+      data-reaction-message={reactionSource ? "" : undefined}
       data-message-overlay={interactive && (menu || selecting) ? "" : undefined}
-      className={cx("group/msg", (side || corner || PickRow || (interactive && (starAvailable || Boolean(pinSource)))) && "relative", PickRow && (side ? "isolate" : "isolate pl-7"), className)}
+      className={cx("group/msg", (side || corner || reactionSource || PickRow || (interactive && (starAvailable || Boolean(pinSource)))) && "relative", PickRow && (side ? "isolate" : "isolate pl-7"), className)}
       onPointerEnter={interactive && side ? (e) => e.pointerType !== "touch" && placeBar(e.currentTarget) : undefined}
       onFocus={interactive && side ? (e) => placeBar(e.currentTarget) : undefined}
     >
@@ -456,6 +500,7 @@ export function MessageActions({
           ) : <MarkdownOverride.Provider value={interactive ? translation.override : null}>{children}</MarkdownOverride.Provider>}
         </ReplyCardContext.Provider>
       </div>
+      {reactionForm()}
       {interactive && canTranslate && translation.entry && <Suspense fallback={null}><ReplyTranslationStatus entry={translation.entry} /></Suspense>}
       {interactive && canTranslate && translation.error && <p role="alert" className="mt-1 text-xs text-red">{translation.error}</p>}
       {interactive && canTranslate && translation.notice && <p role="status" className="mt-1 text-xs text-ink-3">{translation.notice}</p>}
@@ -507,8 +552,10 @@ export function MessageActions({
                 </Suspense>
               );
             }
-            const { action: a, placementId } = entry;
-            const isCopy = a.key === "copy";
+            const { action: rawAction, placementId } = entry;
+            const isCopy = rawAction.key === "copy";
+            const useId = placementId ?? footerIDs[rawAction.key as keyof typeof footerIDs];
+            const a = !isCopy && useId && rawAction.key !== "scroll-to-top" ? wrapUseItem(useId, rawAction) : rawAction;
             return (
               // renders projected footer actions and native message edits
               <button
@@ -555,6 +602,29 @@ export function MessageActions({
         )}
       </div>
       )}
+      {outline.visible && canOutline && !picking && (outline.inline || outlineOpened) && (
+        <div className={side ? "flex justify-end" : undefined}>
+          <Suspense fallback={null}>
+            <MessageOutlineSlot
+              placementId={MESSAGE_ADD_TO_OUTLINE}
+              conversation={outlineConversation} anchor={outlineAnchor} text={text} manager={chat?.sourceManager}
+              opened={outline.inline ? undefined : true} onClose={() => setOutlineOpened(false)}
+            >
+              {({ inOutline, label, open }) => outline.inline && (
+                // the pinned add-to-outline action bound by the message footer
+                <button
+                  type="button"
+                  data-ui-placement={MESSAGE_ADD_TO_OUTLINE}
+                  onClick={open}
+                  className={cx("rounded-control px-1 py-0.5 text-submeta transition-colors hover:bg-hover", inOutline ? "text-accent" : "text-ink-3 hover:text-ink")}
+                >
+                  {label}
+                </button>
+              )}
+            </MessageOutlineSlot>
+          </Suspense>
+        </div>
+      )}
       {interactive && touch && bar && !picking && (
         <Suspense fallback={<div className="mt-1 h-6" />}>
           <TouchReplyBar text={text} copy={copyShown} menuOpen={Boolean(menu)} onMore={(anchor) => setMenu(menu ? null : { anchor })}
@@ -564,11 +634,12 @@ export function MessageActions({
         </Suspense>
       )}
       {interactive && menu && !picking && <MessageMenu
+        reactionPicker={canWriteReactions ? reactionForm(close) : undefined}
         anchor={menu.anchor} onClose={close} primary={actions} more={menu.more}
         itemId={itemId} text={text} ts={ts} star={starAvailable ? starSource : undefined} pin={pinSource} loadStar={completeText} rewindText={editText ?? text} messageId={messageId} isUser={isUser} onDelete={onDelete} pick={pick}
         beforeCompact={userMessage?.beforeCompact} retiredSegment={userMessage?.retiredSegment} imageOnly={imageOnly} inPlaceEdit={inPlaceEdit}
         onSelectText={() => setSelecting(true)}
-        onScrollToTop={canScrollToTop ? scrollToTop : undefined}
+        onScrollToTop={canScrollToTop ? rawScrollToTop : undefined}
         placements={footerPlacements}
       />}
       {interactive && <SelectMessageText open={selecting} onClose={() => setSelecting(false)} text={text} load={completeText} plain={plain} />}

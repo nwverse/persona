@@ -246,6 +246,7 @@ func (r *told) VisitFinished()                { r.add("finished") }
 func (r *told) VisitIdle()                    { r.add("idle") }
 func (r *told) VisitWorker()                  { r.add("worker") }
 func (r *told) VisitAssistant()               { r.add("assistant") }
+func (r *told) VisitBotHome()                 { r.add("bot_home") }
 func (r *told) VisitRoot()                    { r.add("root") }
 func (r *told) VisitSubtask()                 { r.add("subtask") }
 func (r *told) VisitHeard()                   { r.add("heard") }
@@ -276,7 +277,7 @@ func TestEveryClosedSetTellsItsValues(t *testing.T) {
 	for _, x := range []fleetcount.State{fleetcount.StateWorking(), fleetcount.StateNeedsYou(), fleetcount.StateFinished(), fleetcount.StateIdle()} {
 		x.Accept(&got)
 	}
-	for _, x := range []fleetcount.Role{fleetcount.RoleWorker(), fleetcount.RoleAssistant()} {
+	for _, x := range []fleetcount.Role{fleetcount.RoleWorker(), fleetcount.RoleAssistant(), fleetcount.RoleBotHome()} {
 		x.Accept(&got)
 	}
 	for _, x := range []fleetcount.Lineage{fleetcount.LineageRoot(), fleetcount.LineageSubtask()} {
@@ -307,7 +308,7 @@ func TestEveryClosedSetTellsItsValues(t *testing.T) {
 	for _, x := range []fleetcount.Why{fleetcount.WhyNeedsYou(), fleetcount.WhyHeld(), fleetcount.WhyMuted(), fleetcount.WhyQuiet()} {
 		x.Accept(&got)
 	}
-	const want = "working needs_you finished idle worker assistant root subtask heard muted listed quiet hidden_by_directory " +
+	const want = "working needs_you finished idle worker assistant bot_home root subtask heard muted listed quiet hidden_by_directory " +
 		"own_row under stands form display_copy told untold for_the_owner held_by_persona held_by_supervisor " +
 		"badge live_activity link persona_cards needs_you held muted quiet"
 	if line := strings.Join(got.names, " "); line != want {
@@ -406,7 +407,8 @@ func TestTheLiveActivityKeepsItsOwnRules(t *testing.T) {
 }
 
 // A card its task's supervisor holds is not the owner's: an agent with only such cards is in no row, though its state
-// says it waits; beside one of the owner's, the agent is a row.
+// says it waits; beside one of the owner's, the agent is a row by the owner's card, on the Live Activity as on the
+// Agents list.
 func TestASupervisorsCardsAreNotTheOwners(t *testing.T) {
 	agents := []agent{waiting("held", 0, 1), waiting("both", 1, 2)}
 	cards := []card{
@@ -414,8 +416,41 @@ func TestASupervisorsCardsAreNotTheOwners(t *testing.T) {
 		{session: "both", i: 1, m: 2, holding: fleetcount.HoldingHeldBySupervisor()},
 		asked("both", 2, 3),
 	}
-	expect(t, tally(t, fleetcount.SurfaceLiveActivity(), agents, cards), "agent 1 by card 1 needs_you\ntotal 1")
+	expect(t, tally(t, fleetcount.SurfaceLiveActivity(), agents, cards), "agent 1 by card 2 needs_you\ntotal 1")
 	expect(t, tally(t, fleetcount.SurfaceBadge(), agents, cards), "agent 1 by card 2 needs_you\ntotal 1")
+}
+
+// On the Live Activity a card its task's supervisor holds never stands for its agent (#38710), whichever comes
+// first: the agent is listed by its card that waits for the owner, once, though it also waits in its terminal. Beside a
+// form, which does not stand either, it is listed as an agent waiting in its terminal when it waits there, and like an
+// agent with only the form when it does not; beside a question the assistant is still deciding on, which the Live
+// Activity counts, by that question. An agent with only held cards stays out.
+func TestTheLiveActivityListsAnAgentByTheOwnersCardNotTheSupervisors(t *testing.T) {
+	supervisor := fleetcount.HoldingHeldBySupervisor()
+	agents := []agent{
+		waiting("held-first", 0, 1),
+		{session: "owner-first", i: 1, m: 2, state: fleetcount.StateWorking()},
+		{session: "beside-form", i: 2, m: 3, state: fleetcount.StateWorking()},
+		waiting("beside-form-dialog", 3, 4),
+		{session: "beside-deciding", i: 4, m: 5, state: fleetcount.StateWorking()},
+		waiting("held-only", 5, 6),
+	}
+	cards := []card{
+		{session: "held-first", i: 0, m: 1, holding: supervisor},
+		asked("owner-first", 1, 2),
+		{session: "beside-form", i: 2, m: 3, holding: supervisor},
+		{session: "beside-form", i: 3, m: 4, standing: fleetcount.CardStandingForm()},
+		{session: "beside-form-dialog", i: 4, m: 5, standing: fleetcount.CardStandingForm()},
+		{session: "beside-form-dialog", i: 5, m: 6, holding: supervisor},
+		{session: "beside-deciding", i: 6, m: 7, holding: supervisor},
+		{session: "beside-deciding", i: 7, m: 8, holding: fleetcount.HoldingHeldByPersona()},
+		{session: "owner-first", i: 8, m: 9, holding: supervisor},
+		asked("held-first", 9, 10),
+		{session: "held-only", i: 10, m: 11, holding: supervisor},
+	}
+	expect(t, tally(t, fleetcount.SurfaceLiveActivity(), agents, cards),
+		"agent 1 by card 1 needs_you\nagent 4 by card 7 needs_you\nagent 0 by card 9 needs_you\n"+
+			"agent 3 needs_you since 09:04\ntotal 4")
 }
 
 // A quiet task's agent and a directory-hidden one count on neither the Live Activity nor Persona Link, nor do their
@@ -528,4 +563,27 @@ func TestDisplayCopiesDoNotStandForAgents(t *testing.T) {
 	for _, on := range []fleetcount.Surface{fleetcount.SurfaceBadge(), fleetcount.SurfaceLink(), fleetcount.SurfaceLiveActivity()} {
 		expect(t, tally(t, on, agents, cards), tally(t, on, agents, nil))
 	}
+}
+
+// A bot's open Home Chat counts in total just like an ordinary worker so installed apps see no change, and is also
+// reported in bot_homes only when its row actually counts (not when muted, quiet, held-only, or directory-hidden). A
+// side chat folded under a bot's Home Chat counts once under that Home Chat's row (#42034).
+func TestBotHomeCountFollowsCountedRowsOnly(t *testing.T) {
+	agents := []agent{
+		{session: "bot-home", i: 0, m: 1, state: fleetcount.StateWorking(), role: fleetcount.RoleBotHome()},
+		{session: "bot-side", i: 1, m: 2, state: fleetcount.StateNeedsYou(), under: "bot-home"},
+		{session: "bot-muted", i: 2, m: 3, state: fleetcount.StateNeedsYou(), role: fleetcount.RoleBotHome(), muting: fleetcount.MutingMuted()},
+		{session: "bot-held", i: 3, m: 4, state: fleetcount.StateNeedsYou(), role: fleetcount.RoleBotHome()},
+		{session: "bot-quiet", i: 4, m: 5, state: fleetcount.StateNeedsYou(), role: fleetcount.RoleBotHome(), shown: fleetcount.VisibilityQuiet()},
+		{session: "bot-hidden", i: 5, m: 6, state: fleetcount.StateNeedsYou(), role: fleetcount.RoleBotHome(), shown: fleetcount.VisibilityHiddenByDirectory()},
+		waiting("ordinary", 6, 7),
+	}
+	cards := []card{
+		asked("bot-side", 0, 2),
+		{session: "bot-held", i: 1, m: 4, holding: fleetcount.HoldingHeldByPersona()},
+		asked("", 2, 8),
+	}
+	expect(t, tally(t, fleetcount.SurfaceBadge(), agents, cards),
+		"agent 0 by card 0 needs_you\nagent 2 muted since 09:03\nagent 3 by card 1 held\nagent 4 quiet since 09:05\n"+
+			"agent 6 needs_you since 09:07\ncard 2 needs_you\ntotal 3\nbot_homes 1")
 }

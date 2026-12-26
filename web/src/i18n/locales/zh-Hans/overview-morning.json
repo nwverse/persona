@@ -16,7 +16,7 @@
   "open_session": "打开会话",
   "decision_recheck_title": "待复核 / 可能已失效",
   "decision_recheck_other": "{count} 项可能已失效，待复核",
-  "decision_recheck_hint": "这些决定可能已过期：原问题无人应答而失效、接收方已失效，或已等待 14 天以上。打开条目核对后再处理；不会自动关闭任何事项。",
+  "decision_recheck_hint": "这些请求已等待较久，或可能已失效。请先打开核对，再决定是否处理。系统不会自动关闭。",
   "yesterday": "昨天",
   "from_brief": "来自今早的早报",
   "yesterday_empty": "昨天没有记录完成的事。",
@@ -57,6 +57,7 @@
   "hub_update": "Persona 服务器有新版本",
   "by_computer": "按电脑",
   "by_model": "按模型",
+  "kb_counting": "正在统计条目…",
   "kb_total_other": "共 {count} 条",
   "kb_indexed": "{time}整理过",
   "hub_started": "Persona 服务器{ago}启动",
@@ -92,5 +93,13 @@
   "live_now": "实时",
   "live_tps": "{n} tok/s",
   "live_rpm": "约 {n} 请求/分",
-  "live_sessions_other": "{count} 个活跃会话"
+  "live_sessions_other": "{count} 个活跃会话",
+  "recap_today": "今天",
+  "recap_yesterday": "昨天",
+  "recap_routine_off": "该例行任务已停用，此条仅作历史记录。",
+  "recap_routine_recovered": "该例行任务之后已跑通，此条仅作历史记录。",
+  "recap_dismiss": "忽略",
+  "recap_dismiss_aria": "忽略 {title}",
+  "recap_dismissed": "已忽略，此条仅作历史记录。",
+  "act_now": "需要你立刻动作"
 }

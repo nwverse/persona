@@ -33,11 +33,8 @@ const (
 	ParentByUser      = "user"
 )
 
-// maxParentDepth is how many parents up an item may sit (its parent's parent… counted); maxParentID bounds an id.
-const (
-	maxParentDepth = 8
-	maxParentID    = 256
-)
+// maxParentDepth is how many parents up an item may sit (its parent's parent… counted).
+const maxParentDepth = 8
 
 type InboxParent struct {
 	Kind string `json:"kind"`
@@ -53,7 +50,7 @@ var (
 )
 
 func checkParentRef(kind, id string) error {
-	return inboxcontext.CheckParentRef(kind, id, maxParentID, errParentKind, errParentID)
+	return inboxcontext.CheckParentRef(kind, id, errParentKind, errParentID)
 }
 
 // thingParent is the parent a connector gave a thing, nil when it gave none or one that does not hold up.
@@ -96,39 +93,13 @@ func (b *inboxBook) parentFits(id, parent string) error {
 // setInboxParent is the user's PUT on an item's parent: p, or nil to take it off.
 func (s *Service) setInboxParent(ctx context.Context, id string, p *InboxParent) (InboxItem, int, error) {
 	b := &s.inbox
-	b.mu.Lock()
-	it, ok := b.items[id]
-	if !ok {
-		b.mu.Unlock()
-		return InboxItem{}, http.StatusNotFound, errNoInboxItem
+	w, out, code, err := b.stageParent(id, p)
+	if err != nil {
+		return InboxItem{}, code, err
 	}
-	if p != nil {
-		if err := checkParentRef(p.Kind, p.ID); err != nil {
-			b.mu.Unlock()
-			return InboxItem{}, http.StatusBadRequest, err
-		}
-		if p.Kind == ParentInbox {
-			if _, ok := b.items[p.ID]; !ok {
-				b.mu.Unlock()
-				return InboxItem{}, http.StatusNotFound, errNoInboxItem
-			}
-			if err := b.parentFits(id, p.ID); err != nil {
-				b.mu.Unlock()
-				return InboxItem{}, http.StatusConflict, err
-			}
-		}
-		p = &InboxParent{Kind: p.Kind, ID: p.ID, By: ParentByUser}
-	}
-	// Keep the old parent so a failed write puts it back: the answer must not say moved while the row did not.
-	prevParent := it.Parent
-	it.Parent = p
-	gen := b.touched(id)
-	out := it.listed()
-	b.mu.Unlock()
-	failed := s.saveInboxUndo(ctx, []*InboxItem{it}, func(failed map[string]bool) {
-		// Restore only when no concurrent move (even a same-valued unlink) landed; otherwise leave it.
-		if failed[id] && b.items[id] == it && b.mark[id] == gen && it.Parent == p {
-			it.Parent = prevParent
+	failed := s.saveInboxUndo(ctx, []*InboxItem{w.it}, func(failed map[string]bool) {
+		if failed[id] {
+			b.rollbackParentLocked(w)
 		}
 	})
 	if failed[id] {
@@ -195,11 +166,20 @@ func (s *Service) inboxParentRoutes() {
 	// DELETE /api/v1/inbox/mutes/{id}.)
 	s.handle("PUT /api/v1/inbox/{id}/parent", func(w http.ResponseWriter, r *http.Request) {
 		inboxcontext.ServeSetInboxParent(inboxVisGate(s), w, r,
-			func(p *InboxParent) (string, string) { return p.Kind, p.ID }, s.setInboxParent)
+			func(p *InboxParent) (string, string) { return p.Kind, p.ID },
+			func(ctx context.Context, w http.ResponseWriter, id string) bool {
+				return s.todosReadable(ctx, w) && s.extensionTodoAllowed(ctx, w, id, nil, nil)
+			}, s.setInboxParent)
 	})
 	s.handle("GET /api/v1/inbox/tree/{kind}/{id...}", func(w http.ResponseWriter, r *http.Request) {
 		inboxcontext.ServeInboxTree(inboxVisGate(s), w, r, s.inboxTree,
 			func(t InboxTree, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) (InboxTree, bool) {
+				unshown := false
+				if t.Node.Kind == ParentTodo {
+					_ = s.ensureTodosLoaded(r.Context()) // when they cannot be read, none is known to be shown
+					// One not kept is hidden too: what hangs under it says no more than under one the extension is not shown.
+					unshown = s.todosHidden(r.Context(), []string{t.Node.ID}, nil)[t.Node.ID]
+				}
 				b := &s.inbox
 				b.mu.Lock()
 				defer b.mu.Unlock()
@@ -210,6 +190,9 @@ func (s *Service) inboxParentRoutes() {
 						return up.Item == nil || inboxVisibilityAllowedLocked(b, up.Item, visCfg, allowed)
 					})
 				t.Children, t.Ancestors = children, ancestors
+				if unshown {
+					t.Children = []InboxItem{}
+				}
 				return t, ok
 			},
 			func(w http.ResponseWriter, r *http.Request, t InboxTree) bool {

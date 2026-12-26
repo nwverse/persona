@@ -6,7 +6,7 @@ import (
 	"github.com/nwverse/persona/server/internal/botcard"
 )
 
-// The module's times, by name: the defaults, which Host.Timings overrides (a test and tuning knob of the core's,
+// The module's times, by name: the defaults, which Start.Timings overrides (a test and tuning knob of the core's,
 // assistant.Options.LarkTimings; never a user setting).
 var (
 	defaultTimings = map[string]time.Duration{
@@ -19,8 +19,8 @@ var (
 		// time moves every few seconds, new steps or not: a long turn must not look stuck.
 		"progress_after": time.Second,
 		"progress_idle":  3 * time.Second,
-		// cot_unified_grace is how long, of the turn's took, unified mode holds the progress card back while no agent
-		// message is open yet (#16847): a text-only turn past it gets its card and stays a card turn.
+		// cot_unified_grace is how long, of the turn's took, native-CoT turns hold the progress card back while no agent
+		// message is open yet (#16847, #39071): a text-only or waiting turn past it gets its progress card and keeps it.
 		"cot_unified_grace": 10 * time.Second,
 		// cot_answer_wait is how long the answer waits for the worker's terminal result in unified mode before sending
 		// cards (#16847).

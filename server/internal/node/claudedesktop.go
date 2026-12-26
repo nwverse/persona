@@ -3,75 +3,29 @@ package node
 import (
 	"context"
 
-	"github.com/nwverse/persona/server/internal/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The Claude Desktop catalog parser, session folding/linking and project
-// placement live in the execution-domain package agentexec/claude/desktop.
-// This file keeps the node call sites and white-box tests stable through thin
-// aliases and wrappers; the node owns the attend/unread store and the home
-// path.
-type (
-	claudeDesktopIndex       = desktop.ClaudeDesktopIndex
-	claudeDesktopAbout       = desktop.ClaudeDesktopAbout
-	claudeDesktopNow         = desktop.ClaudeDesktopNow
-	claudeDesktopEntry       = desktop.ClaudeDesktopEntry
-	claudeDesktopFile        = desktop.ClaudeDesktopFile
-	claudeDesktopAssociation = desktop.ClaudeDesktopAssociation
-	claudeDesktopEnvironment = desktop.ClaudeDesktopEnvironment
-	desktopEntryFile         = desktop.DesktopEntryFile
-	desktopSession           = desktop.DesktopSession
-	claudeDesktopSeen        = desktop.ClaudeDesktopSeen
-)
+// The Claude Desktop catalog parser, session folding/linking, platform link
+// openers, attendance probe and project placement live in
+// node/agentexec/claude/desktop. This file keeps the node-side fold cache type,
+// the physical-dir placement bridge, the platform open flag referenced by
+// ccplugin, and the W9-A2b flow adapters.
 
-// desktopFolds is the node-side fold input read by the forbidden sessions.go
-// kernel path. It keeps the lowercase field names that file references; the
-// wrapper converts to the desktop package's exported DesktopFolds.
+// desktopFolds is the node-side fold input cached with the offline scan.
 type desktopFolds struct {
-	earlier map[string][]claudeDesktopNow
+	earlier map[string][]desktop.ClaudeDesktopNow
 	before  map[string][]string
 }
 
-// claudeDesktopDirs and claudeDesktopOpens stay node-owned so the white-box
-// tests can redirect the index directories and model either platform; the
-// default implementations live in the desktop package.
-var claudeDesktopDirs = desktop.DefaultDirs
+// claudeDesktopOpens stays node-owned because ccplugin reads it directly and
+// white-box tests toggle it to model platforms with or without background open.
 var claudeDesktopOpens = desktop.OpensOnThisPlatform()
 
-const (
-	maxDesktopOffline                = desktop.MaxOffline
-	maxDesktopFolded                 = desktop.MaxFolded
-	maxClaudeDesktopEnvironmentBytes = desktop.MaxEnvironmentBytes
-	maxDesktopAssociationTranscripts = desktop.MaxAssociationTranscripts
-)
-
-// claudeDesktopFiles is the process-local parsed-index cache/association store.
-var claudeDesktopFiles = desktop.Files
-
-func readClaudeDesktopIndex(home string) claudeDesktopIndex {
-	return desktop.ReadIndexDirs(claudeDesktopDirs(home))
-}
-
-func desktopDataDirs(goos, home string) []string { return desktop.DataDirs(goos, home) }
-
-func desktopAssociationTranscripts(e claudeDesktopEntry) []string {
-	return desktop.AssociationTranscripts(e)
-}
-
-func readClaudeDesktopEntry(path string) claudeDesktopEntry { return desktop.ReadEntry(path) }
-
-func wentOn(sessions []claudeDesktopNow, listed map[string]bool) bool {
-	return desktop.WentOn(sessions, listed)
-}
-
-func foldDesktopEarlier(list []proto.Session, f desktopFolds, keep map[string]bool) []proto.Session {
-	return desktop.FoldEarlier(list, f.earlier, f.before, keep)
-}
-
-func linkSideSessions(list []proto.Session, parents map[string]string) {
-	desktop.LinkSideSessions(list, parents)
+func readClaudeDesktopIndex(home string) desktop.ClaudeDesktopIndex {
+	return desktop.ReadIndex(home)
 }
 
 func placeClaudeDesktop(list []proto.Session, origins map[string]string, home string) {
@@ -80,17 +34,8 @@ func placeClaudeDesktop(list []proto.Session, origins map[string]string, home st
 	})
 }
 
-func loopsBack(id string, parents map[string]string) bool { return desktop.LoopsBack(id, parents) }
-
-func readClaudeDesktopEnvironments(dataDir string) ([]claudeDesktopEnvironment, error) {
-	return desktop.ReadEnvironments(dataDir)
-}
-
-const maxDesktopAssociations = desktop.MaxAssociations
-
 // --- W9-A2b dependency-inversion adapters -----------------------------------
-// Thin bridges from the desktop sink ports to *Node and the test-overridable
-// package vars; the vars are read at call time so white-box redirects keep working.
+// Thin bridges from the desktop sink ports to *Node and the desktop package seams.
 
 type desktopExecPort struct{}
 
@@ -101,7 +46,7 @@ func (desktopExecPort) CLIsIn(goos string, dirs []string) []string {
 func (desktopExecPort) Program(path string) (string, []string, error) {
 	return desktopClaudeProgram(path)
 }
-func (desktopExecPort) Dirs(home string) []string { return claudeDesktopDirs(home) }
+func (desktopExecPort) Dirs(home string) []string { return desktop.DefaultDirs(home) }
 
 type desktopBaseDeps struct {
 	desktopExecPort
@@ -117,7 +62,7 @@ func (d *desktopBaseDeps) StateLoaded(ctx context.Context) error {
 	return d.n.state.loaded(ctx)
 }
 func (d *desktopBaseDeps) Index() desktop.ClaudeDesktopIndex {
-	return readClaudeDesktopIndex(d.n.home)
+	return desktop.ReadIndex(d.n.home)
 }
 func (d *desktopBaseDeps) StateGet(id string) (desktop.DesktopNewState, bool) {
 	if d.n.state == nil {

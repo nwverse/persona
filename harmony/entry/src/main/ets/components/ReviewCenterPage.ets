@@ -30,6 +30,7 @@ import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { PersonaSectionLabel, PersonaSheetHeader, PersonaStatusPill, PersonaStatusTone } from '../design/NormalizedPrimitives';
 import { PhoneIconButton, PhoneStyle } from '../design/PhoneStyle';
+import { formatCount } from '../core/LocalePluralize';
 import { tr } from '../design/Strings';
 import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
@@ -375,7 +376,7 @@ export struct ReviewCenterPage {
     if (!this.alive) return;
     if (res) {
       Haptics.success();
-      toastCenter.success(tr('review_share_digest_sent').replace('{count}', String(res.digested_count)));
+      toastCenter.success(formatCount(tr, 'review_share_digest_sent_one', 'review_share_digest_sent', res.digested_count).replace('(s)', 's'));
     }
   }
 
@@ -514,7 +515,7 @@ export struct ReviewCenterPage {
           .fontColor(Colors.secondary)
           .margin({ right: Tokens.spaceS, bottom: Tokens.spaceXs })
         if (item.asset_count > 0) {
-          Text(tr('review_center_assets_count').replace('{count}', String(item.asset_count)))
+          Text(formatCount(tr, 'review_center_assets_count_one', 'review_center_assets_count', item.asset_count))
             .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('caption'))
             .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -1586,7 +1587,20 @@ export struct ReviewCenterPage {
 
   build() {
     Column({ space: 0 }) {
-      if (this.store.selectedId) {
+      if (!this.model.isExternalReviewModuleAllowed()) {
+        PersonaSheetHeader({
+          title: tr('review_center_title'),
+          closeIdentity: 'review_center.close',
+          onClose: (): void => this.onClose(),
+          showDivider: true
+        })
+        PersonaEmptyState({
+          symbol: Symbols.document,
+          title: tr('review_center_title'),
+          message: tr('review_center_unsupported'),
+          identity: 'review_center.unsupported'
+        })
+      } else if (this.store.selectedId) {
         ForEach([this.store.selectedVisit], (visit: number) => {
           this.selectedPane(this.store.selectedId)
         }, (visit: number) => String(visit))

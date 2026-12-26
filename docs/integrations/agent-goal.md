@@ -204,7 +204,7 @@ On the node (`server/internal/node/codex_goal_sync.go`):
   `usage_limited` or `budget_limited`.
 
 Codex records a goal's status, not who set it, so the node keeps its own durable ledger in the session state
-(`server/internal/sessionexec/goalpause`). It either holds a pause the guard made (the wait generation and the rollout
+(`server/internal/node/sessionexec/goalpause`). It either holds a pause the guard made (the wait generation and the rollout
 update's digest), or it is **released**: the guard saw the goal active with no pause of its own, or confirmed its own
 resume. A pause found after a release was made by somebody else and is the owner's manual pause. No ledger at all
 means nothing is known: the guard never looked at this goal, or its record was lost. A release is stored rather than
@@ -297,4 +297,4 @@ Plans: `MOCK_TASKS=1 MOCK_AGENT_PLANS=1` gives two working agents a plan (one of
 
 ## Out of scope
 
-- No setting, pausing, or clearing goals in the App: send `/goal …` in the terminal or in the composer (Claude Code commands are sent through as usual).
+- Native Apple and Android goal dialogs remain read-only for now; on those clients, send `/goal …` in the terminal or in the composer. On the Web client, `GoalBar`'s dialog supports updating or clearing the goal (and pausing or resuming Codex terminal goals) when the session accepts `/goal`.

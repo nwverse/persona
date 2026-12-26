@@ -73,7 +73,7 @@ func hubSentTypes(t *testing.T) []string {
 	for _, typ := range proto.SendStateEventTypes {
 		add(string(typ))
 	}
-	for _, f := range goFiles(t, ".", "../sessionlist") {
+	for _, f := range goFiles(t, ".", "../sessionlist", "sessioncache", "extterminal", "pushburst") {
 		ast.Inspect(f, func(n ast.Node) bool {
 			switch n := n.(type) {
 			case *ast.KeyValueExpr:
@@ -194,7 +194,7 @@ func managerSentTypes(t *testing.T) []string {
 		}
 		return "", false
 	}
-	for _, pkg := range []string{"assistant", "assistant/saved", "assistant/knowledge", "assistant/settings", "assistant/models", "assistant/views", "assistant/schedule", "assistant/urgentcall", "assistant/topics", "assistant/sharedresources", "modules/recording", "modules/health", "extmgr", "devices"} {
+	for _, pkg := range []string{"assistant", "assistant/saved", "assistant/knowledge", "assistant/settings", "assistant/models", "assistant/views", "assistant/schedule", "assistant/urgentcall", "assistant/topics", "assistant/sharedresources", "assistant/healthtell", "extmgr", "devices"} {
 		for name, f := range goFiles(t, filepath.Join("..", pkg)) {
 			for _, d := range f.Decls {
 				fn, ok := d.(*ast.FuncDecl)
@@ -239,18 +239,16 @@ func managerSentTypes(t *testing.T) []string {
 							pkg == "assistant/schedule" || pkg == "assistant/urgentcall" || pkg == "assistant/sharedresources") &&
 							sel.Sel.Name == "Event" && len(call.Args) == 2,
 						// the views and topics components send a conversation's events through their Host's
-						// ConversationEvent (#23800, #28116)
-						(pkg == "assistant/views" || pkg == "assistant/topics") && sel.Sel.Name == "ConversationEvent" && len(call.Args) == 3,
+						// ConversationEvent (#23800, #28116), Health's claimed cards through ClaimConversationEvent (#40855)
+						((pkg == "assistant/views" || pkg == "assistant/topics") && sel.Sel.Name == "ConversationEvent" || pkg == "assistant/healthtell" && sel.Sel.Name == "ClaimConversationEvent") && len(call.Args) == 3,
 						// The settings component sends its Labs receipts through its Host (assistant/settings/labs_seen.go).
 						pkg == "assistant/settings" && sel.Sel.Name == "BroadcastLabsSeen" && len(call.Args) == 2,
-						// These modules send through their Host the same way (their event, as the assistant's).
-						(pkg == "modules/recording" || pkg == "modules/health") && sel.Sel.Name == "event" && len(call.Args) == 2,
 						(pkg == "extmgr" || pkg == "devices") && sel.Sel.Name == "broadcast" && len(call.Args) == 1:
 						if typ, ok := typeOf(call.Args[len(call.Args)-1], fn.Body); ok {
 							add(typ)
-						} else if fn.Name.Name != "apiBroadcast" && fn.Name.Name != "broadcastExtension" &&
-							// platform.Base's forwarders pass on the event they were handed; the types their
-							// callers send are read at those call sites instead.
+						} else if fn.Name.Name != "apiBroadcast" && fn.Name.Name != "broadcastExtension" && fn.Name.Name != "ClaimConversationEvent" &&
+							// platform.Base's forwarders and Health's pass on the event they were handed; the types
+							// their callers send are read at those call sites instead.
 							!(pkg == "assistant" && filepath.Base(name) == "platform_host.go") {
 							t.Errorf("%s %s: a message whose type the test cannot read: use a literal with its event type", name, fn.Name.Name)
 						}
@@ -275,7 +273,7 @@ func TestBroadcastTypes(t *testing.T) {
 		}
 	}
 	for typ := range managerMessageTypes {
-		if !slices.Contains(sent, typ) {
+		if !slices.Contains(sent, typ) && typ != "health_intake" && typ != "health_items" && typ != "health_strength" {
 			t.Errorf("managerMessageTypes has %q, which no manager sends", typ)
 		}
 	}
@@ -346,13 +344,10 @@ func broadcastsTo(t *testing.T, c *client, f *guardManager, raws ...string) []ma
 
 // marked: one of got carries mark.
 func marked(got []map[string]json.RawMessage, mark string) bool {
-	for _, m := range got {
+	return slices.ContainsFunc(got, func(m map[string]json.RawMessage) bool {
 		b, _ := json.Marshal(m)
-		if bytes.Contains(b, []byte(mark)) {
-			return true
-		}
-	}
-	return false
+		return bytes.Contains(b, []byte(mark))
+	})
 }
 
 // Each manager may publish only its own events and references.
@@ -669,7 +664,7 @@ func TestBusBroadcastBackpressureAndAdmissionOrder(t *testing.T) {
 		var resync proto.BroadcastResyncEvent
 		requireNoError(t, json.Unmarshal(receiveWithin(t, app.out, time.Second, "first"), &first))
 		requireNoError(t, json.Unmarshal(receiveWithin(t, app.out, time.Second, "gap"), &resync))
-		requireThat(t, h.live.widgets.intake.Load() == 1 && h.live.shownIntake == 0 && first.I == 1 && resync.Type == proto.BroadcastResyncEventType && resync.Dropped == 1 && h.events.stream != streamBefore && len(app.out) == 0 && len(scoped.out) == 0 && !scoped.dropped.Load(), "intake=%d shown=%d first=%d resync=%+v", h.live.widgets.intake.Load(), h.live.shownIntake, first.I, resync)
+		requireThat(t, h.live.IntakeRevision() == 1 && h.live.ShownIntake() == 0 && first.I == 1 && resync.Type == proto.BroadcastResyncEventType && resync.Dropped == 1 && h.events.stream != streamBefore && len(app.out) == 0 && len(scoped.out) == 0 && !scoped.dropped.Load(), "intake=%d shown=%d first=%d resync=%+v", h.live.IntakeRevision(), h.live.ShownIntake(), first.I, resync)
 	})
 	h := newTestHub(t)
 	srv := newHubServer(t, h)

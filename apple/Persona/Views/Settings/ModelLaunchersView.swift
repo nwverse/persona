@@ -53,23 +53,16 @@ struct ModelLaunchersView: View {
     private var importRequest: ProviderImportRequest? {
         model.providerImport.flatMap { $0.id == route?.id ? $0 : nil }
     }
-    private func matches(_ l: LauncherView) -> Bool {
-        let q = query.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else { return true }
-        let machines = (l.machines ?? []).map { model.machine(model.hubRef($0))?.name ?? $0 }
-        return ([l.name, l.model ?? "", l.smallModel ?? "", l.baseURL ?? ""] + machines).contains { $0.localizedCaseInsensitiveContains(q) }
-    }
-
     var body: some View {
         SettingsForm {
             if let all = launchers {
-                let launchers = all.filter(matches)
-                let managed = launchers.filter(\.managed)
-                let builtin = launchers.filter(\.builtin)
-                let zshrc = launchers.filter { $0.source == "zshrc" && $0.hidden != true }
-                // a wrapper script on PATH or a runtime's launcher (agy, omp): a computer's, but not from an rc file
-                let onPath = launchers.filter { !$0.managed && !$0.builtin && $0.source != "zshrc" && $0.hidden != true }
-                let hidden = launchers.filter { !$0.managed && !$0.builtin && $0.hidden == true }
+                let launchers = ModelLauncherList.matching(all, query: query) { model.machine(model.hubRef($0))?.name ?? $0 }
+                let groups = ModelLauncherGroups(launchers)
+                let managed = groups.managed
+                let builtin = groups.builtin
+                let zshrc = groups.zshrc
+                let onPath = groups.onPath
+                let hidden = groups.hidden
                 let byFile = Dictionary(grouping: zshrc, by: \.rcFileTitle)
                 let files = byFile.keys.sorted()
                 if !query.isEmpty, launchers.isEmpty {
@@ -262,22 +255,23 @@ struct ModelLaunchersView: View {
         model.machine(model.hubRef(machine))?.name ?? sync?.first { $0.machine == machine }?.name ?? machine
     }
 
-    /// Built-in claude · <machine>: the version there; marked when that machine did not answer now.
+    /// Built-in <name> · <machine>: the version there; marked when that machine did not answer now.
     private func builtinRow(_ l: LauncherView, machine: String) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            HStack(spacing: Theme.Space.sm) {
-                Text("Built-in claude · \(name(machine))").font(Theme.Font.heading).lineLimit(1)
-                if l.stale?.contains(machine) == true { Chip(text: String(localized: "Not updated"), look: .tint(Theme.caution)) }
-            }
-            HStack(spacing: Theme.Space.sm) {
-                Chip(text: String(localized: "Default Model"))
-                if let v = l.versions?[machine] {
-                    Text(verbatim: "Claude Code \(v)").font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
+        NavigationLink(value: ModelLauncherRoute(name: l.name)) {
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                HStack(spacing: Theme.Space.sm) {
+                    Text(ModelLauncherList.builtinTitle(l, machine: name(machine))).font(Theme.Font.heading).lineLimit(1)
+                    if l.stale?.contains(machine) == true { Chip(text: String(localized: "Not updated"), look: .tint(Theme.caution)) }
+                }
+                HStack(spacing: Theme.Space.sm) {
+                    Chip(text: String(localized: "Default Model"))
+                    Text(verbatim: ModelLauncherList.builtinVersion(l, machine: machine)).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
+            .padding(.vertical, Theme.Space.xxs)
+            .accessibilityElement(children: .combine)
         }
-        .padding(.vertical, Theme.Space.xxs)
-        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("launchers.builtin.\(l.name).\(machine)")
     }
 
     /// One machine: whether its list came in now, and from which file.
@@ -451,6 +445,8 @@ struct ModelLauncherDetailView: View {
     @State private var showDefinition = false
     @State private var savingDefaultMode = false
     @State private var defaultModeError: String?
+    @State private var persistedModelTier: String?
+    @State private var assistantSnapshot: APIClient.AssistantState?
     /// Test Availability: per machine, running (nil) or done.
     @State private var checks: [String: LauncherCheck?] = [:]
     /// What plugins draw on this page (docs/extensions/extensions.md「Declarative UI」), and the link one of them opens.
@@ -519,29 +515,49 @@ struct ModelLauncherDetailView: View {
                     }
                 }
                 if l.agent == "cursor" || l.name == "cursor" {
-                    Section {
-                        Picker(
-                            String(localized: "Default permission mode"),
-                            selection: Binding(
-                                get: { l.defaultPermissionMode?.isEmpty == false ? l.defaultPermissionMode! : "bypassPermissions" },
-                                set: { next in Task { await saveDefaultPermissionMode(next) } }
+                    if let unifiedTier = cursorUnifiedTier {
+                        let displayedMode = l.defaultPermissionMode?.isEmpty == false ? l.defaultPermissionMode! : unifiedTier
+                        Section {
+                            LabeledContent(
+                                String(localized: "Default permission mode"),
+                                value: AgentPermissionCopy.modeTitle(displayedMode)
                             )
-                        ) {
-                            ForEach(Self.cursorPermissionModeOptions) { option in
-                                Text(option.title).tag(option.id)
+                            .accessibilityIdentifier("launcher.cursorUnifiedPermissionMode")
+                            NavigationLink { DefaultPermissionsView() } label: {
+                                Label(String(localized: "Open tool approval settings [Agent Permissions]"), systemImage: Theme.Icon.permissions)
+                                    .lineLimit(2)
                             }
+                            .accessibilityIdentifier("launcher.cursorOpenPermissionSettings")
+                        } header: {
+                            Text("Permissions")
+                        } footer: {
+                            Text("Follows your global Permission level in Settings → Permissions (Auto-review maps safely to Ask per request on Cursor). [Agent Permissions]")
                         }
-                        .disabled(savingDefaultMode)
-                        .accessibilityIdentifier("launcher.cursorDefaultPermissionMode")
-                        if let defaultModeError {
-                            Label(defaultModeError, systemImage: Theme.Icon.error)
-                                .font(Theme.Font.label)
-                                .foregroundStyle(Theme.danger)
+                    } else {
+                        Section {
+                            Picker(
+                                String(localized: "Default permission mode"),
+                                selection: Binding(
+                                    get: { l.defaultPermissionMode?.isEmpty == false ? l.defaultPermissionMode! : "bypassPermissions" },
+                                    set: { next in Task { await saveDefaultPermissionMode(next) } }
+                                )
+                            ) {
+                                ForEach(Self.cursorPermissionModeOptions) { option in
+                                    Text(option.title).tag(option.id)
+                                }
+                            }
+                            .disabled(savingDefaultMode)
+                            .accessibilityIdentifier("launcher.cursorDefaultPermissionMode")
+                            if let defaultModeError {
+                                Label(defaultModeError, systemImage: Theme.Icon.error)
+                                    .font(Theme.Font.label)
+                                    .foregroundStyle(Theme.danger)
+                            }
+                        } header: {
+                            Text("Permissions")
+                        } footer: {
+                            Text("Used when starting a new Cursor session without an explicit mode. Existing sessions keep their own mode when resumed.")
                         }
-                    } header: {
-                        Text("Permissions")
-                    } footer: {
-                        Text("Used when starting a new Cursor session without an explicit mode. Existing sessions keep their own mode when resumed.")
                     }
                 }
                 if l.managed {
@@ -686,11 +702,43 @@ struct ModelLauncherDetailView: View {
         if allOK { Haptics.success() } else { Haptics.error() }
     }
 
+    private var cursorUnifiedTier: String? {
+        let state = (AssistantSettingsRequestScope(model) == requestScope ? model.assistantConfig : nil) ?? assistantSnapshot
+        return UnifiedPermissionTier.effectiveCursorTier(
+            assistantTier: state?.permissionTier,
+            assistantTierExplicit: state?.permissionTierExplicit,
+            persistedModelConfigTier: persistedModelTier
+        )
+    }
+
     private func load() async {
         guard let api = requestScope.api(model) else { return }
+        persistedModelTier = nil
         do {
-            launcher = try await api.launcher(name)
+            let loaded = try await api.launcher(name)
+            launcher = loaded
             error = nil
+            if loaded.agent == "cursor" || loaded.name == "cursor" {
+                let scopedAPI = api.currentAssistantSettings()
+                let liveState = (AssistantSettingsRequestScope(model) == requestScope ? model.assistantConfig : nil)
+                let currentAssistant: APIClient.AssistantState?
+                if let liveState {
+                    currentAssistant = liveState
+                } else {
+                    let fetched = try? await scopedAPI.assistant()
+                    assistantSnapshot = fetched
+                    currentAssistant = fetched
+                }
+                if UnifiedPermissionTier.shouldProbeModelConfigForCursor(
+                    assistantTier: currentAssistant?.permissionTier,
+                    assistantTierExplicit: currentAssistant?.permissionTierExplicit
+                ) {
+                    if let mc = try? await scopedAPI.modelConfiguration(view: "inheritance"),
+                       let tier = mc.permissionTier, !tier.isEmpty {
+                        persistedModelTier = tier
+                    }
+                }
+            }
         } catch {
             self.error = error.shown
         }
@@ -725,7 +773,7 @@ struct ModelLauncherDetailView: View {
     }
 
     private func saveDefaultPermissionMode(_ mode: String) async {
-        guard !savingDefaultMode, let api = requestScope.api(model) else { return }
+        guard cursorUnifiedTier == nil, !savingDefaultMode, let api = requestScope.api(model) else { return }
         savingDefaultMode = true
         defaultModeError = nil
         defer { savingDefaultMode = false }

@@ -1,6 +1,6 @@
 {
   "name": "task_plan",
-  "description": "Main/lead, readonly, user_requested, preapproved start now. Others/owner steps need 开始. Queued≠started. Edits: readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work task-plan.md.\n\nwait_seconds only observes one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit: normal receipt. Never answers questions, accepts tasks, resends/cancels. task_review still supervises. Older nodes time out, no wrong reply.",
+  "description": "Main/lead,readonly,user_requested,preapproved start now; else/owner_step need 开始. Queued!=started. Edits:readonly=false. Org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. task-plan.md.\n\nwait_seconds observes only one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit=usual receipt. Never answer questions, accept tasks, resend/cancel. task_review still supervises. Older nodes time out, no wrong reply",
   "input_schema": {
     "type": "object",
     "required": [
@@ -45,8 +45,7 @@
                 "visual",
                 "diagnose",
                 "unknown"
-              ],
-              "description": "Kind."
+              ]
             },
             "read_scopes": {
               "type": "object",
@@ -79,7 +78,7 @@
             },
             "title": {
               "type": "string",
-              "description": "Chinese ≤19 chars"
+              "description": "Chinese \u003c20 chars"
             },
             "context": {
               "type": "string"
@@ -166,7 +165,7 @@
             },
             "cwd": {
               "type": "string",
-              "description": "abs/~/; Space opt."
+              "description": "abs/~/; Space opt"
             },
             "workspace": {
               "type": [
@@ -312,7 +311,8 @@
                 "plan",
                 "workspace",
                 "full"
-              ]
+              ],
+              "description": "Omit to inherit global tier; workspace=acceptEdits"
             },
             "launcher": {
               "type": "string"
@@ -325,7 +325,6 @@
             },
             "model_aliases": {
               "type": "object",
-              "description": "Claude Code ids",
               "additionalProperties": {
                 "type": "string"
               }
@@ -370,8 +369,7 @@
                 "execute",
                 "research",
                 "coordinate"
-              ],
-              "description": "Research only."
+              ]
             },
             "completion_mode": {
               "type": "string",
@@ -384,8 +382,7 @@
               ]
             },
             "user_requested": {
-              "type": "boolean",
-              "description": "user's last msg asked"
+              "type": "boolean"
             },
             "owner_step": {
               "type": "string",
@@ -397,7 +394,7 @@
             },
             "why": {
               "type": "string",
-              "description": "Chinese: dir/model"
+              "description": "Chinese dir/model"
             },
             "done_when": {
               "type": "array",
@@ -405,11 +402,11 @@
               "items": {
                 "type": "string"
               },
-              "description": "Checkable (Chinese); only guided writes need"
+              "description": "Checkable Chinese"
             },
             "goal": {
               "type": "string",
-              "description": "Chinese outcome; readonly"
+              "description": "Chinese; readonly"
             },
             "out_of_bounds": {
               "type": "array",
@@ -417,15 +414,42 @@
               "items": {
                 "type": "string"
               },
-              "description": "Forbidden (Chinese)"
+              "description": "Prompt-only Chinese; enforce via boundary_constraints"
+            },
+            "boundary_constraints": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "no_file_writes": {
+                  "type": "boolean"
+                },
+                "no_git_push_merge": {
+                  "type": "boolean"
+                },
+                "no_outward_send": {
+                  "type": "boolean"
+                },
+                "writable_roots": {
+                  "type": "array",
+                  "maxItems": 16,
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "denied_tools": {
+                  "type": "array",
+                  "maxItems": 32,
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
             },
             "due": {
-              "type": "string",
-              "description": "RFC3339/2h/3d"
+              "type": "string"
             },
             "continues": {
-              "type": "string",
-              "description": "Prior todo"
+              "type": "string"
             },
             "scope_revision": {
               "type": "string"
@@ -451,12 +475,10 @@
                     "minLength": 1
                   }
                 }
-              },
-              "description": "per open todo: why"
+              }
             },
             "started_why": {
-              "type": "string",
-              "description": "why unrequested"
+              "type": "string"
             },
             "attachments": {
               "type": "array",
@@ -470,42 +492,36 @@
               "minimum": 0
             },
             "project": {
-              "type": "string",
-              "description": "existing kb"
+              "type": "string"
             },
             "audience": {
               "type": "string",
               "enum": [
                 "human",
                 "autonomous"
-              ],
-              "description": "Caller/owner."
+              ]
             },
             "direction_id": {
               "type": "string"
             },
             "part_of": {
-              "type": "string",
-              "description": "Matter root"
+              "type": "string"
             },
             "after": {
               "type": "array",
               "items": {
                 "type": "string"
-              },
-              "description": "start prereqs only"
+              }
             },
             "todo_id": {
-              "type": "string",
-              "description": "Own todo"
+              "type": "string"
             },
             "inbox_item": {
-              "type": "string",
-              "description": "id/none"
+              "type": "string"
             },
             "tier": {
               "type": "string",
-              "description": "preset; launcher/model/effort/speed win"
+              "description": "preset"
             },
             "speed": {
               "type": "string",

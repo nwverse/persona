@@ -224,6 +224,19 @@ On an active page, choose **Upload new version**. The form starts with the curre
 
 The client checks the returned target before offering publication. Going back to edit reuses the pending upload. After publication, check the owner entry in version history at the same link. Restoring a previous version requires confirmation and creates another version. A page that expires or goes offline needs to be republished before it can receive a version or a restore. See the [draft and version contract](../server/web-publishing.md#new-versions-and-update-drafts).
 
+### Native Agent console templates (#40372)
+
+Settings › Agents › **Templates** (also discoverable via Settings search) imports the shared `persona_template: 1` link, base64url payload, or JSON (`harmony/entry/src/main/ets/core/NativeTemplates.ts`, `harmony/entry/src/main/ets/platform/NativeTemplateStore.ets`, and `NativeTemplatesPage` in `harmony/entry/src/main/ets/components/PhoneAgentSettingsPage.ets`). The native preview separates **Will change**, **Already set**, and **Not applied** (hub navigation, extensions, and server assistant-settings parts) and never writes on import or on opening a deep link.
+
+Applying the Agent console template (`browser.main_chat: "plain"`, `browser.agents_view: "active"`, `browser.settings_view: "short"`) persists the choice locally on this device in ArkData preferences; built-in **Default** restores the normal Persona shell. Until a template is explicitly applied, default primary navigation and screens are unchanged.
+
+When enabled, the console renders three native tabs (**Main Chat**, **Agents**, and **Settings**):
+- **Main Chat** keeps owner questions, replies, plans, pending cards waiting on the owner, and live supervision rounds while hiding finished background supervision rounds and `brief`/`today`/`inbox_suggestion` feed lines.
+- **Agents** hosts a **Running / External** segment inside Agents (external conversations stay inside Agents, never a fourth tab); **Running** lists live terminal Agents on online computers grouped by computer.
+- **Settings** groups common categories first with an expandable **More Settings** section while search continues to cover every category.
+
+Shared `persona://template?template=…` and `…/settings?…&template=…` links open the same preview without applying automatically. Checks: `harmony/tests/native-templates.test.mjs` (`scripts/ci/harmony-host.sh`).
+
 ## Architecture
 
 | Layer | Responsibility |
@@ -353,9 +366,11 @@ External sends keep the account, recipient and content in their native confirmat
 
 Inbox item writes share synchronous admission across replies, attachments, handoff and Process/Reopen. Preparation before account lookup or journal admission is known unsent; the repository's final admission callback rechecks the captured owner immediately before transport. A disconnect makes known-unsent work retryable and dispatched work uncertain. Attachment reply targets are frozen before asynchronous lookup. Pending/unknown receipts, malformed attachment acknowledgements and replies naming another item retain no-resend protection; Reply, Process/Reopen and handoff receipts require a matching nonempty entry ID before the journal records success; handoffs require the item envelope. A confirmed handoff without a session can read back its navigation target without redispatching the write. Confirmed success does not become a retryable failure when later local cleanup fails. Reply capability controls visibility separately from submission occupancy, so the draft and its status remain readable.
 
-Shared native Select controls retain a 48vp minimum target and leave their height to ArkUI content sizing; a fixed 48vp height would clip 3.2× text. See the [native Select sizing rules](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/ts-basic-components-select).
-
-The Agent quick filter uses the existing native Select when the actual pane cannot fit every shown full localized segment label, counts included. Native text measurement and the explicit segment padding determine fit; a font scale of 1.5× or above also uses Select. Search and filter keep their compact row at ordinary text sizes. This content-filter fallback is independent of the two-icon Persona/Agents peer control. At accessibility sizes a narrow native selector may ellipsize its displayed value; its complete localized value and menu options remain available.
+Use the [shared native Select sizing rules](../design/DESIGN_SYSTEM.md#harmonyos-native-structure)
+for menus such as the machine picker. The [Agent directory](../../harmony/entry/src/main/ets/components/AgentListPage.ets)
+renders `shownQuickFilters` as a horizontal list of buttons when the filters are visible. The list keeps
+All and the selected filter available. Other than All, each button shows its count when known.
+Tapping a partially visible button scrolls it into view.
 
 ## Native data updates
 

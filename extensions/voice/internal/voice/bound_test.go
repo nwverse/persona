@@ -107,7 +107,7 @@ func TestBoundToAnAgent(t *testing.T) {
 		{"role": "assistant", "text": "登录页的测试挂了两个"}, {"role": "tool", "text": "ignored"}}}))
 	ready := a.until(ofType("ready"))
 	target, _ := ready["target"].(map[string]any)
-	if ready["protocol"] != float64(2) || fmt.Sprint(ready["features"]) != "[target runs asks resume suspend speak speech_gate meeting meeting_duplex hold dictation reply]" || target["kind"] != "agent" ||
+	if ready["protocol"] != float64(2) || fmt.Sprint(ready["features"]) != "[target runs asks resume suspend speak speech_gate meeting meeting_duplex hold dictation reply call playout]" || target["kind"] != "agent" ||
 		target["agent_label"] != "Claude Code" || target["title"] != "修登录页的测试" || target["machine_name"] != "工作站" || target["session_id"] != "a1" {
 		t.Fatalf("ready: %v", ready)
 	}
@@ -116,11 +116,11 @@ func TestBoundToAnAgent(t *testing.T) {
 	for _, d := range start["tools"].([]any) {
 		names = append(names, d.(map[string]any)["name"].(string))
 	}
-	if strings.Join(names, ",") != "search_knowledge,list_agents,delegate_task" {
+	if strings.Join(names, ",") != strings.Join(boundTools, ",") { // #33179: the quick read-only tools and the controls too
 		t.Fatalf("tools: %v", names)
 	}
 	instructions := start["instructions"].(string)
-	for _, want := range []string{"绑定的对话", "在「工作站」这台电脑上的 web-api 目录里干活", "用户：看看登录页", "Claude Code：登录页的测试挂了两个", "「状态：」"} {
+	for _, want := range []string{"绑定的对话", "在「工作站」这台电脑上的 web-api 目录里干活", "用户：看看登录页", "Claude Code：登录页的测试挂了两个", "get_status"} {
 		if !strings.Contains(instructions, want) {
 			t.Errorf("instructions lack %q", want)
 		}
@@ -179,6 +179,10 @@ func TestBindingRefusals(t *testing.T) {
 	hub.sessions["ro1"] = &fakeSession{id: "ro1", status: "idle", look: func(s *proto.Session) {
 		s.SourceKind, s.Capabilities, s.ReadOnlyReason = "codex_history", &proto.SessionCapabilities{Read: true}, "只能同步历史"
 	}}
+	hub.sessions["unbound"] = &fakeSession{id: "unbound", status: proto.StatusWorking, look: func(s *proto.Session) {
+		s.Agent, s.SourceKind = "claude", proto.SourceClaudeTerminal
+		s.Capabilities, s.ReadOnlyReason = &proto.SessionCapabilities{Read: true}, "Unconfirmed terminal pane"
+	}}
 	up := boundUpstream(t, false)
 	pl := testPlugin(t, liveProvider(up), hub.server(t))
 	for _, c := range []struct {
@@ -189,6 +193,7 @@ func TestBindingRefusals(t *testing.T) {
 	}{
 		{"gone", boundStart("nope", nil), nil, codeTargetGone},
 		{"read only", boundStart("ro1", nil), nil, codeTargetReadOnly},
+		{"busy Claude without a confirmed pane", boundStart("unbound", nil), nil, codeTargetReadOnly},
 		{"another extension", boundStart("a1", nil), http.Header{"X-Persona-Role": {"extension"}}, codeTargetForbidden},
 	} {
 		var headers []http.Header
@@ -646,16 +651,15 @@ func TestStatusSaysTheActivityInTheCallsLanguage(t *testing.T) {
 	}
 }
 
-// "Stop:" stops the conversation's turn once the user asked, and says so after; one nobody asked for does not.
+// "Stop:" stops the conversation's turn and says so after. It does not wait for the user's words (#33179); an answer
+// or a task nobody spoke still goes nowhere (TestControlToolsNobodySpoke).
 func TestStopInterrupts(t *testing.T) {
-	setVar(t, &gateWait, 300*time.Millisecond)
 	hub := agentHub(t)
 	hub.sessions["a1"].status = "working"
 	up := newFakeUpstream(t, func(u *fakeUpstream, c *websocket.Conn, f map[string]any) {
 		switch f["type"] {
 		case "session.start":
 			u.send(c, map[string]any{"type": "session.started", "session": map[string]any{}})
-			delegate(u, c, "dlg0", "停止：让它停下") // nobody spoke
 		case "session.commentary.append":
 			if f["delegation_id"] == nil && f["event_id"] == nil {
 				delegate(u, c, "dlg1", content(f))
@@ -665,15 +669,6 @@ func TestStopInterrupts(t *testing.T) {
 	pl := testPlugin(t, liveProvider(up), hub.server(t))
 	a := dialApp(t, pl, boundStart("a1", nil))
 	a.until(ofType("ready"))
-	if got := content(up.nextMatch(on("dlg0"))); !strings.Contains(got, unpromptedWords) {
-		t.Fatalf("unprompted: %s", got)
-	}
-	hub.mu.Lock()
-	n := len(hub.interrupts)
-	hub.mu.Unlock()
-	if n != 0 {
-		t.Fatal("stopped with nobody asking")
-	}
 	a.send(map[string]any{"type": "text", "text": "停止：让 Claude 停下"})
 	if got := content(up.nextMatch(on("dlg1"))); !strings.Contains(got, "已经叫停了 Claude Code") {
 		t.Fatalf("stop: %s", got)
@@ -683,6 +678,66 @@ func TestStopInterrupts(t *testing.T) {
 		t.Fatalf("interrupts %v, sent %+v", hub.interrupts, hub.sent)
 	}
 	hub.mu.Unlock()
+}
+
+// The controls called with nobody speaking (#33179): stop_target stops the turn at once, since the user can set it going
+// again. answer_card stays behind the user-speech gate, for a question card and for an answer in words alike: an answer
+// cannot be taken back, and the words the model acts on may be the agent's.
+func TestControlToolsNobodySpoke(t *testing.T) {
+	for name, tc := range map[string]struct {
+		tool, args string
+		card, stop bool
+	}{
+		"stop_target":                 {tool: "stop_target", args: `{"reason":"stop it"}`, stop: true},
+		"stop_target while asked":     {tool: "stop_target", args: `{}`, card: true, stop: true},
+		"answer_card of a card":       {tool: "answer_card", args: `{"answer":"1"}`, card: true},
+		"answer_card, an answer said": {tool: "answer_card", args: `{"answer":"use SQLite"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			setVar(t, &gateWait, 300*time.Millisecond)
+			hub := agentHub(t)
+			hub.sessions["a1"].status = "working"
+			if tc.card {
+				hub.cards = []proto.Interaction{dbQuestion("q1", "a1")}
+			}
+			call := func(u *fakeUpstream, c *websocket.Conn) {
+				u.send(c, map[string]any{"type": "session.delegation.created", "delegation": map[string]any{"id": "dlg1", "target": "client"}})
+				u.send(c, map[string]any{"type": "response.event", "delegation_id": "dlg1", "event": map[string]any{
+					"type": "function_call", "call_id": "c1", "name": tc.tool, "arguments": tc.args,
+				}})
+			}
+			up := newFakeUpstream(t, func(u *fakeUpstream, c *websocket.Conn, f map[string]any) {
+				switch f["type"] {
+				case "session.start":
+					u.send(c, map[string]any{"type": "session.started", "session": map[string]any{}})
+					if !tc.card {
+						call(u, c)
+					}
+				case "session.commentary.append":
+					if tc.card && said(f) && strings.Contains(content(f), "数据库用哪个") {
+						call(u, c) // the question has been asked
+					}
+				}
+			})
+			cfg := liveProvider(up)
+			cfg.Providers[0].Tools = new(true)
+			a := dialApp(t, testPlugin(t, cfg, hub.server(t)), boundStart("a1", nil))
+			a.until(ofType("ready"))
+			got := content(up.nextMatch(on("dlg1")))
+			if refused := strings.Contains(got, unpromptedWords); refused == tc.stop {
+				t.Fatalf("told: %s", got)
+			}
+			hub.mu.Lock()
+			interrupts := slices.Clone(hub.interrupts)
+			hub.mu.Unlock()
+			if stopped := slices.Equal(interrupts, []string{"a1"}); stopped != tc.stop || !tc.stop && len(interrupts) != 0 {
+				t.Fatalf("interrupts %v", interrupts)
+			}
+			if res, sent := hub.resolutions(), hub.messages(); len(res) != 0 || len(sent) != 0 {
+				t.Fatalf("resolved %+v, sent %+v", res, sent)
+			}
+		})
+	}
 }
 
 // "Stop:" on a turn stopped on the user (a permission, a plan, a card) interrupts it too, as the app's "Stop" does: its
@@ -1051,7 +1106,7 @@ func TestPacing(t *testing.T) {
 		t.Fatalf("play end %v, want %v", p.playEnd.Sub(now), want.Sub(now))
 	}
 	p.delegated, p.voice = now, now.Add(200*time.Millisecond)
-	if got, want := p.readyAt(true, now), latest(now.Add(1500*time.Millisecond+speechQuiet), now.Add(delegationQuiet), now.Add(200*time.Millisecond+userQuiet)); !got.Equal(want) {
+	if got, want := p.readyAt(true, now), latest(now.Add(1500*time.Millisecond+speechQuiet), now.Add(replyAudioIn), now.Add(200*time.Millisecond+userQuiet)); !got.Equal(want) {
 		t.Fatalf("a say at %v, want %v", got.Sub(now), want.Sub(now))
 	}
 	if got := p.readyAt(false, now); !got.Equal(now.Add(1500 * time.Millisecond)) {
@@ -1232,5 +1287,51 @@ func TestBoundTurnBetweenTheLookAndTheRead(t *testing.T) {
 	}
 	if got := content(up.nextMatch(on("dlg1"))); !strings.Contains(got, "后台还有 1 个任务") {
 		t.Fatalf("first: %s", got)
+	}
+}
+
+// A run looked at while its message is in and its turn not started yet waits for the turn's end, which comes over the
+// hub link: from an empty conversation (base 0) the link subscribes from 0, and a turn that ended before that
+// subscription got to the hub is in what the hub sends back on it (its last exchanges, #6068).
+func TestBoundTurnEndsBeforeTheLinkSubscribes(t *testing.T) {
+	setVar(t, &lookEvery, time.Hour) // leave scheduled polling out of the case
+	hub := agentHub(t)
+	hub.manual = true
+	accept := make(chan struct{})
+	release := sync.OnceFunc(func() { close(accept) })
+	defer release()
+	hub.subReady = accept
+	var unanswered atomic.Value
+	hub.onPageSent = func(session string, page []proto.Item) {
+		if session == "a1" && len(page) == 1 && page[0].Role == "user" {
+			unanswered.Store(page[0].ClientMsgID)
+		}
+	}
+	up := boundUpstream(t, false)
+	pl := testPlugin(t, liveProvider(up), hub.server(t))
+	a := dialApp(t, pl, boundStart("a1", nil))
+	a.until(ofType("ready"))
+	a.send(map[string]any{"type": "text", "text": "跑一下全部测试"})
+	m := hub.waitSent(1)
+	waitFor(t, "the run's page with its unanswered message", func() bool { return unanswered.Load() == m.ID })
+	waitFor(t, "the pending subscription", func() bool { n, _ := hub.subscribes("a1"); return n > 0 })
+	if n, sub := hub.subscribes("a1"); n != 1 || sub["since_seq"] != float64(0) {
+		t.Fatalf("subscribed %d times, from %v; want the empty conversation's base", n, sub["since_seq"])
+	}
+	// The turn ends while that subscription waits at the hub (subReady): only what the hub sends back when it lets the
+	// subscription in can bring the turn's end to the link.
+	hub.status("a1", "working")
+	hub.add("a1", proto.Item{Role: "assistant", Kind: proto.KindText, Text: "测试在后台跑了，单元测试都过了。"})
+	hub.edit("a1", func(s *fakeSession) { s.background = 1 })
+	hub.end("a1")
+	release()
+	hub.subscribed("a1")
+	waitFor(t, "the link to receive the backlog through the turn end", func() bool {
+		pl.link.mu.Lock()
+		defer pl.link.mu.Unlock()
+		return pl.link.since[linkKey{"m", "a1"}] == 3 // user message, answer and turn_duration
+	})
+	if states := a.runStates(m.ID, runHeld); slices.Contains(states, runDone) {
+		t.Fatalf("run states %v", states)
 	}
 }

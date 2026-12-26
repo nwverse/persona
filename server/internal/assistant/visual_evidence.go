@@ -434,7 +434,8 @@ func (s *Service) maybeRedirectTaskAcceptanceAsk(ctx context.Context, self strin
 // on Feishu decision cards, and listing tasks on Feishu batch decision cards). It fails closed on
 // track/space isolation (Health/Redact/ConfirmOutbound), store lookup errors (via todoPolicyBlocked),
 // private "Just me" turns across the ask and all bound agents/conversations, and content-level
-// exitPolicy matches (including text inside a.VisualEvidence).
+// exitPolicy matches (including the story and text inside a.VisualEvidence). The structural checks come
+// first and run live on every redraw: only infotag's successful content tags are ever reused.
 func (s *Service) askPolicyBlocked(ctx context.Context, t Todo, a *acceptAsk) bool {
 	hintMachine := ""
 	if a != nil && strings.TrimSpace(a.MachineID) != "" {
@@ -452,13 +453,13 @@ func (s *Service) askPolicyBlocked(ctx context.Context, t Todo, a *acceptAsk) bo
 			return false
 		}
 		for _, m := range []string{hintMachine, cfg.MachineID, cfg.mainRouteMachine(), s.conversationMachine(ctx, sid, "")} {
-			if m != "" && s.justMeNow(m, sid) {
+			if m != "" && s.meetingHooks().JustMeNow(m, sid) {
 				return true
 			}
 		}
 		return false
 	}
-	if a != nil && a.MachineID != "" && a.SessionID != "" && s.justMeNow(a.MachineID, a.SessionID) {
+	if a != nil && a.MachineID != "" && a.SessionID != "" && s.meetingHooks().JustMeNow(a.MachineID, a.SessionID) {
 		return true
 	}
 	if checkJustMeSession(t.Origin) {
@@ -468,12 +469,12 @@ func (s *Service) askPolicyBlocked(ctx context.Context, t Todo, a *acceptAsk) bo
 		return true
 	}
 	for _, ag := range t.Agents {
-		if ag.MachineID != "" && ag.SessionID != "" && s.justMeNow(ag.MachineID, ag.SessionID) {
+		if ag.MachineID != "" && ag.SessionID != "" && s.meetingHooks().JustMeNow(ag.MachineID, ag.SessionID) {
 			return true
 		}
 		if ag.Cwd != "" {
 			if sp := identity.SpaceAt(ag.Cwd); sp != "" {
-				if pol := s.trackPolicy(ctx, sp); pol.ConfirmOutbound || pol.Redact {
+				if pol := s.trackPolicy(ctx, sp); pol.ConfirmsOutbound() || pol.Redacts() {
 					return true
 				}
 			}
@@ -482,8 +483,7 @@ func (s *Service) askPolicyBlocked(ctx context.Context, t Todo, a *acceptAsk) bo
 			return true
 		}
 	}
-
-	var visualText string
+	var visualText, storyText string
 	var parts []string
 	if title := strings.TrimSpace(t.Title); title != "" {
 		parts = append(parts, title)
@@ -501,6 +501,7 @@ func (s *Service) askPolicyBlocked(ctx context.Context, t Todo, a *acceptAsk) bo
 		if c := fullCostOfWaiting(a); c != "" {
 			parts = append(parts, c)
 		}
+		storyText = a.Story.PolicyText()
 		for _, o := range a.Options {
 			parts = append(parts, o.Label, o.LeadsTo)
 		}
@@ -510,7 +511,7 @@ func (s *Service) askPolicyBlocked(ctx context.Context, t Todo, a *acceptAsk) bo
 		}
 	}
 	combinedText := strings.Join(parts, "\n")
-	if combinedText == "" {
+	if combinedText == "" && storyText == "" && visualText == "" {
 		return false
 	}
 
@@ -519,14 +520,15 @@ func (s *Service) askPolicyBlocked(ctx context.Context, t Todo, a *acceptAsk) bo
 		sessionID = t.Supervision.Supervisor
 	}
 	checkExit := func(sid, space string) bool {
-		// Inspect visual evidence text directly first so long task notes cannot clip it past infoTagTurnText.
-		if visualText != "" {
-			if pol := s.exitPolicy(ctx, visualText, sid, space); pol.Redact || pol.ConfirmOutbound {
-				return true
+		// Inspect story and visual evidence directly so long task notes cannot clip either past infoTagTurnText.
+		// infotag.Tag already keys successful model-backed tags by text, focus, category version and model;
+		// failures are deliberately retried. No second policy cache can therefore go stale here.
+		for _, text := range []string{storyText, visualText, combinedText} {
+			if text != "" {
+				if pol := s.exitPolicy(ctx, text, sid, space); pol.Redacts() || pol.ConfirmsOutbound() {
+					return true
+				}
 			}
-		}
-		if pol := s.exitPolicy(ctx, combinedText, sid, space); pol.Redact || pol.ConfirmOutbound {
-			return true
 		}
 		return false
 	}

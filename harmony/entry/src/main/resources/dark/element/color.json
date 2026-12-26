@@ -50,7 +50,7 @@
     },
     {
       "name": "persona_diff_removed",
-      "value": "#FF6369"
+      "value": "#FF8085"
     },
     {
       "name": "persona_diff_modified",
@@ -66,7 +66,7 @@
     },
     {
       "name": "persona_canvas",
-      "value": "#101012"
+      "value": "#000000"
     },
     {
       "name": "persona_surface",
@@ -370,7 +370,7 @@
     },
     {
       "name": "persona_health_water_wash",
-      "value": "#24719BFF"
+      "value": "#44719BFF"
     },
     {
       "name": "persona_health_protein",
@@ -378,7 +378,7 @@
     },
     {
       "name": "persona_health_protein_wash",
-      "value": "#24F6B650"
+      "value": "#44F6B650"
     },
     {
       "name": "persona_health_action_surface",
@@ -426,11 +426,15 @@
     },
     {
       "name": "persona_pair_segment_active",
-      "value": "#717178"
+      "value": "#63636A"
     },
     {
       "name": "persona_pair_segment_track",
       "value": "#3D3D42"
+    },
+    {
+      "name": "persona_phone_drawer_surface_transparent",
+      "value": "#00171717"
     },
     {
       "name": "persona_lift_scrim",

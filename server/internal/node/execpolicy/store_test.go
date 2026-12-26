@@ -7,14 +7,16 @@ import (
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/writeboundary"
+	"github.com/nwverse/persona/server/internal/writeboundary/ossandbox"
 )
 
 func TestSnapshotIsDetachedAndInvalidationFencesLateFetch(t *testing.T) {
 	var store PolicyStore
 	cfg := proto.AssistantLark{
-		WriteBoundary: proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce, WritableRoots: []string{"/work"}, OSSandbox: true},
-		Gates:         []proto.CommandGate{{Command: "example", Auth: &proto.GateAuth{Header: "X-Test"}, Env: map[string]string{"base": "one"}, Rules: []proto.LarkRule{{Action: "allow", Body: map[string]any{"nested": []any{"one"}}}}}},
-		CLI:           &proto.LarkCLI{Bin: "one"}, MCPServers: []proto.AssistantMCPServer{{Args: []string{"one"}}},
+		OutboundDocBriefMode: proto.OutboundComposeModeEnforce,
+		WriteBoundary:        proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce, WritableRoots: []string{"/work"}, OSSandbox: true},
+		Gates:                []proto.CommandGate{{Command: "example", Auth: &proto.GateAuth{Header: "X-Test"}, Env: map[string]string{"base": "one"}, Rules: []proto.LarkRule{{Action: "allow", Body: map[string]any{"nested": []any{"one"}}}}}},
+		CLI:                  &proto.LarkCLI{Bin: "one"}, MCPServers: []proto.AssistantMCPServer{{Args: []string{"one"}}},
 		Policy: proto.CommandGatePolicy{Rules: []proto.CommandGateRule{{Prefix: []string{"one"}}}},
 	}
 	old, changed, ok := store.Publish(store.Snapshot(), cfg, time.Now())
@@ -37,10 +39,10 @@ func TestSnapshotIsDetachedAndInvalidationFencesLateFetch(t *testing.T) {
 	store.Keep("session", got.WriteBoundary)
 	store.Invalidate()
 	current, _, ok := store.Publish(old, cfg, time.Now())
-	if ok || current.Verified() || !current.Invalid() || current.Config().Gates[0].Rules[0].Action != "deny" {
-		t.Fatal("late fetch restored invalidated allow")
+	if ok || current.Verified() || !current.Invalid() || current.Config().Gates[0].Rules[0].Action != "deny" || current.Config().OutboundDocBriefMode != "" {
+		t.Fatal("late fetch restored invalidated allow or stale OutboundDocBriefMode")
 	}
-	if old.Config().Gates[0].Rules[0].Action != "allow" {
+	if old.Config().Gates[0].Rules[0].Action != "allow" || old.Config().OutboundDocBriefMode != proto.OutboundComposeModeEnforce {
 		t.Fatal("invalidation changed a prior snapshot")
 	}
 	if b := store.Launch("session"); !b.OSSandbox || len(b.WritableRoots) != 0 {
@@ -48,14 +50,12 @@ func TestSnapshotIsDetachedAndInvalidationFencesLateFetch(t *testing.T) {
 	}
 }
 
-func TestUnknownPolicyProtectsFilesAndCommandsUntilVerifiedOff(t *testing.T) {
+func TestUnknownPolicyProtectsFilesUntilVerifiedOff(t *testing.T) {
 	var store PolicyStore
 	home := t.TempDir()
 	write := func(b writeboundary.Boundary) writeboundary.Decision {
 		return b.CheckPaths(home, []string{filepath.Join(home, "notes")})
 	}
-	command := func(b writeboundary.Boundary) writeboundary.Decision { return b.CheckCommand(home, "touch notes") }
-	read := func(b writeboundary.Boundary) writeboundary.Decision { return b.CheckCommand(home, "ls") }
 	check := func(s Snapshot, op func(writeboundary.Boundary) writeboundary.Decision) writeboundary.Decision {
 		return s.Check(true, false, home, func(proto.AssistantWriteBoundary) []string {
 			t.Fatal("read writable roots without verified protection")
@@ -63,17 +63,30 @@ func TestUnknownPolicyProtectsFilesAndCommandsUntilVerifiedOff(t *testing.T) {
 		}, "unknown", op)
 	}
 	unknown := store.Snapshot()
-	for _, op := range []func(writeboundary.Boundary) writeboundary.Decision{write, command} {
-		d := check(unknown, op)
-		if d.Action() != writeboundary.Deny || d.Reason() != "unknown" {
-			t.Fatalf("unverified write: %v", d)
-		}
-	}
-	if d := check(unknown, read); d.Action() == writeboundary.Deny || d.Action() == writeboundary.Confirm {
-		t.Fatal("read blocked")
+	if d := check(unknown, write); d.Action() != writeboundary.Deny || d.Reason() != "unknown" {
+		t.Fatalf("unverified write: %v", d)
 	}
 	off, _, _ := store.Publish(unknown, proto.AssistantLark{}, time.Now())
 	if d := check(off, write); d.Action() == writeboundary.Deny {
 		t.Fatal("verified off treated as unknown")
+	}
+	defer ossandbox.SetSupportedForTest(func() bool { return true })()
+	shell := func(b writeboundary.Boundary) writeboundary.Decision {
+		return b.CheckTool("Bash", home, []byte(`{"command":"echo x > out"}`))
+	}
+	noSB, _, _ := store.Publish(off, proto.AssistantLark{WriteBoundary: proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce}}, time.Now())
+	withSB, _, _ := store.Publish(noSB, proto.AssistantLark{WriteBoundary: proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce, OSSandbox: true}}, time.Now())
+	roots := []string{filepath.Join(home, "allowed")}
+	key := writeboundary.ConfinementKey(home, true, true, roots)
+	for _, tc := range []struct {
+		snap Snapshot
+		key  string
+		want writeboundary.Action
+	}{
+		{unknown, key, writeboundary.Deny}, {noSB, key, writeboundary.Deny}, {withSB, "", writeboundary.Deny}, {withSB, key, writeboundary.Pass},
+	} {
+		if d := tc.snap.CheckWithOSConfinement(true, false, tc.key, home, func(proto.AssistantWriteBoundary) []string { return roots }, "unknown", shell); d.Action() != tc.want {
+			t.Fatalf("key=%q want=%v got=%+v", tc.key, tc.want, d)
+		}
 	}
 }

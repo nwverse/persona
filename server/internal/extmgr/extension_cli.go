@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -34,7 +35,7 @@ import (
 // `personad ext …` is the same, and so is `personad plugin …` (its name before #1844).
 
 const extensionUsage = `usage: personad extension <command> (also: personad ext, personad plugin)
-  drain [--resume | --status] [--manager <id>] [--timeout 30s] [--id <ext>] [--json]
+  drain [--resume | --status | --recording-writer <legacy|candidate>] [--manager <id>] [--timeout 30s] [--id <ext>] [--json]
                                     pause background work, resume it or inspect cutover safety
   list                              the extensions and their state
   show <id>                         one extension: permissions, settings, secrets set or not
@@ -55,6 +56,7 @@ const extensionUsage = `usage: personad extension <command> (also: personad ext,
                                     --cascade: the extensions that depend on it are switched off too
   restart <id>                      restart an enabled extension and clear crash/OOM backoff pause
   sandbox <id> on|off|default       run it in a sandbox or not (default: on unless from a trusted market)
+  write-approval <id> [on|off]      inspect or toggle skipping approval for non-outward write tools (on: skip, off: ask)
   auth <id> [login|logout]          an extension's sign-in (manifest.auth): its state; login shows the link, code and QR
                                     code here and waits until it is done; logout signs it out
   config <id> key=value …           set settings (a value is JSON when it parses, text otherwise)
@@ -84,10 +86,10 @@ const extensionUsage = `usage: personad extension <command> (also: personad ext,
   audit [<id>] [--limit=N]          who installed, switched, signed in, deleted what, and when, newest first
                                     (an extension, a connector, feishu for the Feishu bot; all of them without an id)
   Writes that can change an extension (install, upgrade, rollback, attach/detach,
-  enable/disable, sandbox, auth login/logout, config, secret, auto-upgrade,
-  contribution, market writes, dev, uninstall) print the resolved home and hub
-  first. They also take --expect-home <absolute path> and --expect-hub <host:port>;
-  a mismatch stops before any preview, request or write.`
+  enable/disable, sandbox, write-approval on|off, auth login/logout, config,
+  secret, auto-upgrade, contribution, market writes, dev, uninstall) print the
+  resolved home and hub first. They also take --expect-home <absolute path> and
+  --expect-hub <host:port>; a mismatch stops before any preview, request or write.`
 
 // ExtensionCommand runs `personad extension <args>`.
 func ExtensionCommand(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -442,6 +444,37 @@ func ExtensionCommand(ctx context.Context, args []string, stdin io.Reader, stdou
 			fmt.Fprintln(stdout, i18n.T(l, "extmgr-cli.sandbox_off", i18n.Args{"id": d.ID}))
 		}
 		return nil
+	case "write-approval":
+		id := positional[0]
+		if len(positional) == 1 {
+			var d ExtensionDetail
+			if err := c.do(ctx, "GET", "/api/v1/extensions/"+url.PathEscape(id)+"/-/", nil, &d); err != nil {
+				return err
+			}
+			switch {
+			case d.SkipWriteApproval == nil:
+				fmt.Fprintln(stdout, i18n.T(l, "extmgr-cli.write_approval_none", i18n.Args{"id": d.ID}))
+			case *d.SkipWriteApproval:
+				fmt.Fprintln(stdout, i18n.T(l, "extmgr-cli.write_approval_on", i18n.Args{"id": d.ID}))
+			default:
+				fmt.Fprintln(stdout, i18n.T(l, "extmgr-cli.write_approval_off", i18n.Args{"id": d.ID}))
+			}
+			return nil
+		}
+		if positional[1] != "on" && positional[1] != "off" {
+			return errors.New("personad extension write-approval <id> [on|off]")
+		}
+		skip := positional[1] == "on"
+		var d ExtensionDetail
+		if err := c.do(ctx, "PUT", "/api/v1/extensions/"+url.PathEscape(id)+"/-/write-approval", map[string]bool{"skip": skip}, &d); err != nil {
+			return err
+		}
+		if d.SkipWriteApproval != nil && *d.SkipWriteApproval {
+			fmt.Fprintln(stdout, i18n.T(l, "extmgr-cli.write_approval_on", i18n.Args{"id": d.ID}))
+		} else {
+			fmt.Fprintln(stdout, i18n.T(l, "extmgr-cli.write_approval_off", i18n.Args{"id": d.ID}))
+		}
+		return nil
 	case "config":
 		id := positional[0]
 		var d ExtensionDetail
@@ -566,7 +599,7 @@ func extensionWrite(min, max int, options ...string) extensionArgs {
 // extensionCommandArgs are the hub commands and their arguments; `audit` parses its own, and new / test / pack need
 // no hub.
 var extensionCommandArgs = map[string]extensionArgs{
-	"drain":           {options: []string{"--resume", "--status", "--json"}, valueOptions: append(slices.Clone(extensionTargetOptions), "--id", "--timeout", "--manager")},
+	"drain":           {options: []string{"--resume", "--status", "--json"}, valueOptions: append(slices.Clone(extensionTargetOptions), "--id", "--timeout", "--manager", "--recording-writer")},
 	"list":            {},
 	"upgrades":        {},
 	"show":            {min: 1, max: 1},
@@ -579,6 +612,7 @@ var extensionCommandArgs = map[string]extensionArgs{
 	"disable":         extensionWrite(1, 1, "--cascade"),
 	"restart":         extensionWrite(1, 1),
 	"sandbox":         extensionWrite(2, 2),
+	"write-approval":  {min: 1, max: 2, valueOptions: extensionTargetOptions, writesWhen: extensionWriteApprovalWrites},
 	"auth":            {min: 1, max: 2, valueOptions: extensionTargetOptions, writesWhen: extensionAuthWrites},
 	"config":          extensionWrite(2, -1),
 	"secret":          extensionWrite(2, 2, "--delete"),
@@ -683,6 +717,20 @@ func checkExtensionArgs(args []string) (extensionInvocation, error) {
 		if id, ok := inv.value("--id"); ok && strings.TrimSpace(id) == "" {
 			return inv, mistake("--id needs a value")
 		}
+		if writer, ok := inv.value("--recording-writer"); ok {
+			if writer != "legacy" && writer != "candidate" {
+				return inv, mistake("--recording-writer must be legacy or candidate")
+			}
+			if inv.hasOption("--resume") || inv.hasOption("--status") {
+				return inv, mistake("--recording-writer is mutually exclusive with --resume and --status")
+			}
+			if id, _ := inv.value("--id"); id != recordingExtensionID {
+				return inv, mistake("--recording-writer requires --id recording")
+			}
+			if manager, _ := inv.value("--manager"); strings.TrimSpace(manager) == "" {
+				return inv, mistake("--recording-writer requires an explicit --manager")
+			}
+		}
 	}
 	if spec.writesWhen != nil {
 		inv.writes = spec.writesWhen(inv.positional)
@@ -700,6 +748,9 @@ func checkExtensionArgs(args []string) (extensionInvocation, error) {
 	}
 	if maxArgs >= 0 && len(inv.positional) > maxArgs {
 		return inv, mistake("unexpected argument %q", inv.positional[maxArgs])
+	}
+	if name == "write-approval" && len(inv.positional) == 2 && inv.positional[1] != "on" && inv.positional[1] != "off" {
+		return inv, mistake("expected on or off, got %q", inv.positional[1])
 	}
 	return inv, nil
 }
@@ -722,6 +773,10 @@ func extensionMarketSubcommand(args []string) (string, error) {
 
 func extensionAuthWrites(positional []string) bool {
 	return len(positional) > 1 && (positional[1] == "login" || positional[1] == "logout")
+}
+
+func extensionWriteApprovalWrites(positional []string) bool {
+	return len(positional) > 1
 }
 
 func extensionMarketKeyWrites(positional []string) bool {
@@ -1059,6 +1114,28 @@ func printUpgrades(l i18n.Lang, w io.Writer, v upgradesView) {
 	if !any {
 		fmt.Fprintln(w, i18n.T(l, "extmgr-cli.upgrades_none"))
 	}
+	printHandoffs(l, w, v)
+}
+
+// printHandoffs lists the built-in extensions with no newer version above and why each stays built in.
+func printHandoffs(l i18n.Lang, w io.Writer, v upgradesView) {
+	why := map[string]string{upgradeNeedsConsent: "extmgr-cli.handoff_needs_permission", upgradeIncompatible: "extmgr-cli.handoff_incompatible",
+		handoffDisabled: "extmgr-cli.handoff_disabled", handoffNotSaved: "extmgr-cli.handoff_not_saved",
+		handoffModuleOff: "extmgr-cli.handoff_module_off", handoffHubJSON: "extmgr-cli.handoff_hub_json",
+		handoffManual: "extmgr-cli.handoff_manual", handoffBuiltinOnly: "extmgr-cli.handoff_builtin_only",
+		handoffNotOffered: "extmgr-cli.handoff_not_offered", handoffBlocked: "extmgr-cli.handoff_blocked"}
+	titled := false
+	for _, id := range slices.Sorted(maps.Keys(v.MarketHandoffs)) {
+		key := why[v.MarketHandoffs[id]]
+		if key == "" || slices.ContainsFunc(v.Upgrades, func(up ExtensionUpgrade) bool { return up.ID == id }) {
+			continue
+		}
+		if !titled {
+			titled = true
+			fmt.Fprintln(w, i18n.T(l, "extmgr-cli.handoffs"))
+		}
+		fmt.Fprintf(w, "  %-20s %s\n", id, i18n.T(l, key, i18n.Args{"command": clitext.Named("personad extension upgrade " + id + " --approve-builtin")}))
+	}
 }
 
 // signatureLabel is a market's signature in a line of the command line.
@@ -1091,6 +1168,9 @@ func (c *extensionClient) drain(ctx context.Context, inv extensionInvocation, ou
 	if ok {
 		req.ExtensionIDs = drainIDs([]string{id})
 	}
+	if writer, writerSet := inv.value("--recording-writer"); writerSet {
+		req.RecordingWriter = writer
+	}
 	var report ExtensionDrainReport
 	ctx, cancel := context.WithTimeout(ctx, timeout+2*time.Second)
 	defer cancel()
@@ -1119,11 +1199,21 @@ func (c *extensionClient) drain(ctx context.Context, inv extensionInvocation, ou
 		if err := json.NewEncoder(out).Encode(report); err != nil {
 			return err
 		}
+	} else if report.RecordingTrial != nil {
+		fmt.Fprintf(out, "recording_writer=%s previous=%s restart_required=%t saved_revision=%d\n",
+			report.RecordingTrial.Mode, report.RecordingTrial.Previous, report.RecordingTrial.RestartRequired,
+			report.RecordingTrial.SavedRevision)
 	} else {
 		for _, item := range report.Extensions {
 			fmt.Fprintf(out, "%s supported=%t drained=%t resumed=%t safe=%t committing=%t detail=%q error=%q\n", item.ID, item.Supported, item.Result.Drained, item.Result.Resumed, item.Result.SafeToCutover, item.Result.Committing, item.Result.Detail, item.Error)
 		}
 		fmt.Fprintf(out, "all_safe=%t timed_out=%t\n", report.AllSafe, report.TimedOut)
+	}
+	if writer, writerSet := inv.value("--recording-writer"); writerSet {
+		if report.RecordingTrial == nil || report.RecordingTrial.Mode != writer || !report.RecordingTrial.RestartRequired {
+			return errors.New("server did not complete the explicit recording writer trial protocol")
+		}
+		return nil
 	}
 	if inv.hasOption("--resume") {
 		if report.TimedOut {

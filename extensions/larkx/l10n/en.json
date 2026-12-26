@@ -1,5 +1,107 @@
 {
   "configuration": {
+    "agent_command_threads": {
+      "title": "Custom command conversations",
+      "description": "One entry per command such as /work, or a single-line JSON rule, for example {\"command\":\"/work\",\"mode\":\"per_chat_ttl\",\"ttl_hours\":72,\"group\":\"work\",\"reset_flag\":\"--new\",\"ack_text\":\"Got it\",\"reply_in_thread\":true}. The optional reply_in_thread must be a native boolean: true opens a thread under the request for this command's acknowledgement and final answer, false quotes the current request in the main chat stream, and omitting it follows the global agent_reply_in_thread setting. A request already inside a topic always stays in that topic regardless of this value. Plain commands and global rules share history across chats; per_chat_ttl isolates by chat for a fixed lifetime; per_message starts a fresh conversation per message. Commands are case-insensitive, enabled command hooks take precedence, and reserved commands cannot be configured. Leave the list empty to disable custom commands."
+    },
+    "agent_reply_suffix": {
+      "title": "/agent reply suffix",
+      "description": "The AI disclosure added to replies to your own commands (default /agent) and self-mentions. Pushes and guest replies without a separate suffix also use it. Fewer than 4 characters after trimming restores the default. Messages ending with this line cannot trigger the assistant or command hooks."
+    },
+    "guest_dm_plain": {
+      "title": "Check ordinary direct messages",
+      "description": "Allow listed visitors to ask without a prefix or mention. The topic check runs before a reply."
+    },
+    "guest_group_scope": {
+      "title": "Group mentions",
+      "description": "Allow listed visitors to mention you in selected groups (allowlist) or all groups except exclusions (all_except). Replies are visible to everyone in the group."
+    },
+    "guest_groups": {
+      "title": "Allowed groups",
+      "description": "Group IDs for allowlist mode. Empty disables group replies."
+    },
+    "guest_excluded_groups": {
+      "title": "Excluded groups",
+      "description": "Group IDs to skip in all_except mode. Empty includes every group."
+    },
+    "guest_topic_allow": {
+      "title": "Allowed topics",
+      "description": "Describe what visitors may ask about. Other topics are silently ignored."
+    },
+    "guest_topic_deny": {
+      "title": "Prohibited topics",
+      "description": "Describe topics to ignore, even when an allowed topic matches."
+    },
+    "guest_topic_overrides": {
+      "title": "Visitor topic rules",
+      "description": "One entry per sender ID. Blank fields inherit the global rule.",
+      "properties": {
+        "sender_id": {
+          "title": "Sender ID"
+        },
+        "allow": {
+          "title": "Allowed topics"
+        },
+        "deny": {
+          "title": "Prohibited topics"
+        }
+      }
+    },
+    "guest_sender_rules": {
+      "title": "Rules by visitor",
+      "description": "One row per listed sender. Use inherit for defaults, true to enable or false to disable. Group mentions can be off, limited to selected groups (allowlist) or enabled everywhere except exclusions (all_except). Separate IDs with commas. Personal mode overrides the default unless globally off. Blank topics inherit. Prohibitions accumulate.",
+      "properties": {
+        "sender_id": {
+          "title": "Sender ID"
+        },
+        "dm_plain": {
+          "title": "Direct messages without a prefix"
+        },
+        "group_scope": {
+          "title": "Group mentions"
+        },
+        "groups": {
+          "title": "Allowed group IDs"
+        },
+        "excluded_groups": {
+          "title": "Excluded group IDs"
+        },
+        "topic_allow": {
+          "title": "Allowed topics"
+        },
+        "topic_deny": {
+          "title": "Prohibited topics"
+        },
+        "mode": {
+          "title": "Reply mode"
+        }
+      }
+    },
+    "guest_group_rules": {
+      "title": "Rules by group",
+      "description": "One row per group. Comma-separated sender IDs further restrict eligible visitors. Blank adds no restriction. Exclusions win. Group topics override allowed topics only. Prohibitions always apply. Use inherit or tighten the mode, from strictest to least strict: off, shadow (draft only), all_confirm (review each), auto (automatic). Everyone in the group sees replies.",
+      "properties": {
+        "chat_id": {
+          "title": "Group ID"
+        },
+        "allowed_senders": {
+          "title": "Allowed sender IDs"
+        },
+        "topic_allow": {
+          "title": "Allowed topics"
+        },
+        "topic_deny": {
+          "title": "Prohibited topics"
+        },
+        "mode": {
+          "title": "Reply mode"
+        }
+      }
+    },
+    "guest_dm_reply_suffix": {
+      "title": "Guest DM reply suffix",
+      "description": "Use a separate AI disclosure for replies to private chat visitors. Up to 100 characters. Leave it blank or enter fewer than 4 characters after trimming to use the /agent reply suffix. Messages ending with this line cannot trigger the assistant or command hooks."
+    },
     "guest_dm_owner_note": {
       "title": "Owner instructions for the guest assistant",
       "description": "Up to 2000 characters, optional. A global default boundary for every private-DM guest; it grants no data or permission by itself. A per-visitor rule, when present, takes precedence."
@@ -54,6 +156,46 @@
     "auto_react_emoji": {
       "title": "Auto-reaction emoji key",
       "description": "Feishu reaction key used when auto-react is enabled (default OK, e.g. OK, THUMBSUP, OnIt, DONE). Invalid keys fall back to OK."
+    },
+    "agent_trusted_rules": {
+      "title": "Trusted sender rules",
+      "description": "Up to 64 structured rules authorizing trusted non-owner senders to invoke the full /agent assistant (default empty). Each rule targets an exact sender ID or the single-character wildcard * (any non-owner human sender), and sets a scope (exact chat, all direct chats, all groups, or all chats), allowed trigger prefixes (empty defaults to /agent; separate multiple prefixes with commas, semicolons, spaces or newlines), whether structured @me mentions alone may trigger (default off; forbidden when sender_id is *), whether prefix triggers must also include a structured @me mention (e.g. @owner /agent task; required when sender_id is *), and whether a bot sender may trigger (default off; exact sender IDs only, forbidden when sender_id is *). Multiple exact and wildcard rules matching the same sender and chat apply by union, with exact sender rules taking precedence over * on same-length prefix ties. Security notice: this grants the same full assistant capabilities and context as your own /agent, not the isolated guest_dm_* sandbox—authorize carefully. Non-matching DMs continue to fall back to guest_dm_* unchanged.",
+      "properties": {
+        "sender_id": {
+          "title": "Sender ID",
+          "description": "Exact, case-sensitive stable sender ID from larkx messages, larkx_members, or larkx_search (same ID format as guest_dm_allowed_senders; no display names), or the single character * to match any non-owner human sender (no whitespace or other wildcard patterns such as ou_*; * requires Require @me with prefix and cannot enable Allow @me trigger or Allow bot sender)."
+        },
+        "scope": {
+          "title": "Scope",
+          "description": "Single chat (exact chat_id), all direct chats (dm), all group/topic chats (group), or all chats (all). Fails closed when conversation type cannot be verified.",
+          "choices": {
+            "chat": "Specific chat",
+            "dm": "All direct chats",
+            "group": "All group chats",
+            "all": "Everywhere (DMs and groups)"
+          }
+        },
+        "chat_id": {
+          "title": "Specific chat ID",
+          "description": "Required only when Scope is Specific chat: exact chat ID from larkx_chats (same ID format as guest_dm_allowed_chats). Must stay empty for dm, group, or all."
+        },
+        "prefixes": {
+          "title": "Allowed trigger prefixes",
+          "description": "Optional; empty defaults to /agent only. Specify one or more prefixes separated by commas, semicolons, spaces or newlines (e.g. /agent, >>). Each prefix must be 2–100 characters without whitespace, control chars, colons, leading @, reserved commands (/stop, /help, /new, /main, /status), or reply-suffix conflicts."
+        },
+        "allow_mention": {
+          "title": "Allow @me trigger",
+          "description": "Off by default so routine @me mentions in groups or global scopes do not trigger the full assistant. Turn on to allow real structured @me mentions alone (@all and plain text do not count; still gated by agent_mention). Mutually exclusive with Require @me with prefix and forbidden when sender_id is *."
+        },
+        "require_mention": {
+          "title": "Require @me with prefix",
+          "description": "Off by default (required when sender_id is *). Turn on to require that prefix triggers on this rule also include a real structured @me mention (@all and plain text do not count), such as @owner /agent task; plain /agent or plain @me alone will not trigger the full assistant. Mutually exclusive with Allow @me trigger."
+        },
+        "allow_bot": {
+          "title": "Allow bot sender",
+          "description": "Off by default (forbidden when sender_id is *): blocks bot/agent senders (sender_type bot/agent or group members marked as bot) and 1:1 bot chats to prevent automated loops. Turn on for an exact sender rule to allow that specific bot sender to trigger the full assistant when scope, chat_id, prefixes, and mention rules match; reply-suffix, recall, and system-message anti-loop guards remain enforced."
+        }
+      }
     }
   }
 }

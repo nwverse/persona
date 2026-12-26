@@ -14,7 +14,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -348,28 +347,6 @@ func TestQuestionTimeoutSurvivesAManagerRestart(t *testing.T) {
 	})
 }
 
-// The deadline never runs past the card's own: a Claude Code hook card goes back to the terminal when it expires, so
-// the question goes on a minute before that. A card with no real time it was asked has no deadline.
-func TestQuestionDeadline(t *testing.T) {
-	asked := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
-	ix := proto.Interaction{CreatedAt: asked, ExpiresAt: asked.Add(30 * time.Minute)}
-	if at, ok := questionDeadline(ix, 30*time.Minute); !ok || !at.Equal(asked.Add(29*time.Minute)) {
-		t.Fatalf("capped deadline = %v %v", at, ok)
-	}
-	if at, ok := questionDeadline(ix, 10*time.Minute); !ok || !at.Equal(asked.Add(10*time.Minute)) {
-		t.Fatalf("deadline = %v %v", at, ok)
-	}
-	ix.ExpiresAt = time.Time{}
-	if at, ok := questionDeadline(ix, time.Hour); !ok || !at.Equal(asked.Add(time.Hour)) {
-		t.Fatalf("deadline without expiry = %v %v", at, ok)
-	}
-	for _, zero := range []time.Time{{}, time.Unix(0, 0).UTC()} {
-		if _, ok := questionDeadline(proto.Interaction{CreatedAt: zero}, time.Minute); ok {
-			t.Fatalf("a card asked at %v has a deadline", zero)
-		}
-	}
-}
-
 // The words the Agent gets, in the owner's language, as the hook receives them.
 func TestGoldenQuestionTimedOutAnswer(t *testing.T) {
 	for _, locale := range []string{"zh-Hans", "en", "ja"} {
@@ -395,19 +372,6 @@ func TestGoldenQuestionTimedOutAnswer(t *testing.T) {
 }
 
 // A channel card closed by the timeout says nobody answered in time, never that the user answered.
-func TestQuestionTimeoutClosedCardText(t *testing.T) {
-	ix := timeoutQuestion("ix_text", "s1", time.Hour)
-	r := proto.Resolution{Answers: map[string]string{timeoutAsk: "go on"}, AnsweredBy: proto.AnsweredByTimeout}
-	for _, l := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-		how := answerText(l, ix, r)
-		got := resolutionText(l, ix, r)
-		if got != i18n.T(l, "assistant-feishu_cards.by_timeout", i18n.Args{"how": how}) ||
-			got == i18n.T(l, "assistant-feishu_cards.by_other", i18n.Args{"how": how}) || got == how {
-			t.Fatalf("%s: %q", l, got)
-		}
-	}
-}
-
 func TestQuestionTimeoutSettingDefaultsAndView(t *testing.T) {
 	s := newTestService(t, newFakeHub().withMachine())
 	rec := httptest.NewRecorder()

@@ -103,7 +103,7 @@ class CheckFastServerInputsTests(unittest.TestCase):
         # The fake go records GOOS only as check-fast's Windows vet sets it; the test binaries' DWARF switch (#26136)
         # stays at its default.
         self.env = {**{key: value for key, value in os.environ.items()
-                       if key not in ("GOOS", "GOARCH", "PERSONA_GO_TEST_DWARF")},
+                       if key not in ("GOOS", "GOARCH", "PERSONA_GO_TEST_DWARF", "PERSONA_GO_TEST_PARTITIONS_MAX")},
                     "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "FAKE_GO_LOG": str(self.go_log),
                     "FAKE_GOFMT_LOG": str(self.gofmt_log)}
 
@@ -145,6 +145,25 @@ class CheckFastServerInputsTests(unittest.TestCase):
         # filepath.Join elements name the fixtures too; a // comment that mentions them is not a reader.
         self.assertEqual(["./internal/foo/...", "./internal/joined/..."], packages, out)
         self.assertNotIn("no fast check maps to", out)
+
+    def test_the_plan_says_when_the_postgres_tests_will_skip(self):
+        note = "INFO  server go tests that need Postgres skip here: PERSONA_TEST_DATABASE_URL is not set"
+        self.write("server/internal/bar/bar_test.go", "package bar\n\n// changed\n")
+        self.env.pop("PERSONA_TEST_DATABASE_URL", None)
+        out, _ = self.check_fast(args=("--dry-run",))
+        self.assertIn(note, out)
+        out, _ = self.check_fast(args=("--dry-run",), env={"PERSONA_TEST_DATABASE_URL": "postgres://db.example.com/x_test"})
+        self.assertNotIn(note, out)
+
+    def test_the_default_budgets_leave_room_to_compile_and_to_read_every_file(self):
+        # At 300 s and 120 s a busy machine timed out on main's own compile and on the scan, whatever changed (#42752).
+        self.write("scripts/privacy_check.py", "import sys\nsys.exit(1)\n")
+        self.write("server/internal/bar/bar_test.go", "package bar\n\n// changed\n")
+        for name in ("CHECK_FAST_TIMEOUT_GO_TEST", "CHECK_FAST_TIMEOUT_PRIVACY", "CHECK_FAST_TIMEOUT_OTHER"):
+            self.env.pop(name, None)
+        out, _ = self.check_fast(code=1)
+        self.assertIn("+ python3 scripts/privacy_check.py (timeout 600s)", out)
+        self.assertIn("server|test -count=1 -timeout 1190s ./internal/bar/...", self.go_log.read_text())
 
     def test_other_spec_files_stay_unmapped(self):
         self.write("spec/other/x.json", '{"changed": true}\n')
@@ -829,6 +848,190 @@ class CheckFastServerInputsTests(unittest.TestCase):
         self.assertNotIn("INFO  node:", out)
         self.assertNotIn("server|build ./internal/node", self.go_calls())
 
+    # The hub component rule (#34788): the same mechanism for ./internal/hub/.... Its root package is one of
+    # GO_GUARD_TEST_PKGS, so a component-only change also leaves ./internal/hub out of the guard job's named-test
+    # command; ./internal/hub/storeguard is a separate whole-package guard and must keep running.
+    HUB_BASE = {
+        "server/internal/hub/hub.go":
+            'package hub\n\nimport "example.com/server/internal/hub/pushburst"\n',
+        # No .go file here: the directory belongs to the root package that embeds it.
+        "server/internal/hub/webdist/index.html": "<html></html>\n",
+        "server/internal/hub/pushburst/push.go": "package pushburst\n",
+        "server/internal/hub/pushburst/testdata/case.json": "{}\n",
+        "server/internal/hub/routeowner/owner.go": "package routeowner\n",
+        # A direct non-test importer and one that imports it in turn.
+        "server/internal/hub/pushuser/user.go":
+            'package pushuser\n\nimport "example.com/server/internal/hub/pushburst"\n',
+        "server/internal/hub/pushconsumer/consumer.go":
+            'package pushconsumer\n\nimport "example.com/server/internal/hub/pushuser"\n',
+        # A test-only importer runs, but what imports it is not reached through it.
+        "server/internal/hub/pushtestonly/link_test.go":
+            'package pushtestonly\n\nimport "example.com/server/internal/hub/pushburst"\n',
+        "server/internal/hub/pushtestonly/pushtestonly.go": "package pushtestonly\n",
+        "server/internal/hub/aftertestonly/after.go":
+            'package aftertestonly\n\nimport "example.com/server/internal/hub/pushtestonly"\n',
+        # A hub package reached through an importer outside internal/hub; the outside package itself is not tested.
+        "server/internal/bridge/bridge.go":
+            'package bridge\n\nimport "example.com/server/internal/hub/pushburst"\n',
+        "server/internal/hub/viabridge/via.go":
+            'package viabridge\n\nimport "example.com/server/internal/bridge"\n',
+        # Not importers: a comment and a directory go leaves out.
+        "server/internal/hub/ignored/ignored.go":
+            'package ignored\n\n// Like "example.com/server/internal/hub/pushburst".\n',
+        "server/internal/hub/testdata/planted/planted.go":
+            'package planted\n\nimport "example.com/server/internal/hub/pushburst"\n',
+        "server/internal/node/node.go": "package node\n",
+        # A root package test that reads a fixture.
+        "server/internal/hub/root_read_test.go":
+            'package hub\n\nconst cases = "spec/fixtures/hub-case"\n',
+        "spec/fixtures/hub-case/a.json": "{}\n",
+    }
+    HUB_INFO_COMPONENTS = ("INFO  hub: every changed server/ and sdk/go/ path is in a component package "
+                           "under internal/hub")
+    # GO_GUARD_RUN_PACKAGES without the hub root, which the narrowed rule skips in the named-test command.
+    HUB_GUARD_RUN_PACKAGES = ("./internal/assistant ./internal/assistant/models ./internal/update "
+                             "./cmd/persona-hub ./cmd/persona-manager ./cmd/persona-node ./internal/upgrade "
+                             "./internal/hubcli")
+
+    def hub_repo(self):
+        for path, text in self.HUB_BASE.items():
+            self.write(path, text)
+        self.git("add", "-A")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "hub")
+        self.git("tag", "-f", "base")
+
+    def hub_packages(self, packages):
+        # The first whole-package guard command ends with ./internal/hub/storeguard; it is not a planned test group.
+        return [package for package in packages
+                if (package == "./internal/hub" or package.startswith("./internal/hub/"))
+                and package != "./internal/hub/storeguard"]
+
+    def test_a_hub_component_change_runs_the_affected_subtree_builds_the_root_and_skips_its_guard_tests(self):
+        self.hub_repo()
+        for changed, text in (("server/internal/hub/pushburst/push.go", "package pushburst\n\n// changed\n"),
+                              ("server/internal/hub/pushburst/testdata/case.json", '{"changed": true}\n')):
+            with self.subTest(changed=changed):
+                self.git("checkout", "-q", "--", ".")
+                self.git("clean", "-fdq", "--", "server")
+                self.go_log.unlink(missing_ok=True)
+                self.write(changed, text)
+                out, packages = self.check_fast()
+                self.assertEqual([
+                    "./internal/hub/pushburst/...",
+                    "./internal/hub/pushconsumer/...",
+                    "./internal/hub/pushtestonly/...",
+                    "./internal/hub/pushuser/...",
+                    "./internal/hub/viabridge/...",
+                ], self.hub_packages(packages), out)
+                self.assertNotIn("./internal/hub/...", self.hub_packages(packages), out)
+                self.assertNotIn("./internal/hub", self.hub_packages(packages), out)
+                self.assertIn("PASS     server go build ./internal/hub", out)
+                self.assertIn("server|build ./internal/hub", self.go_calls())
+                # The hub root's named guard tests are skipped with the root test binary, while the separate
+                # storeguard package in the whole-package guard command still runs.
+                self.assertEqual(1, len(self.guard_run_call()), out)
+                self.assertTrue(self.guard_run_call()[0].endswith(" " + self.HUB_GUARD_RUN_PACKAGES), out)
+                self.assertTrue(any(call.endswith("./internal/hub/storeguard") for call in self.go_calls()), out)
+                self.assertIn(self.HUB_INFO_COMPONENTS + " (internal/hub/pushburst)", out)
+                self.assertIn("left to the PR gate (scripts/ci/affected.sh) and CI on main", out)
+
+    def test_a_hub_root_change_runs_the_whole_hub_subtree(self):
+        self.hub_repo()
+        for changed, text in (("server/internal/hub/hub.go", "package hub\n\n// changed\n"),
+                              ("server/internal/hub/webdist/index.html", "<html>changed</html>\n")):
+            with self.subTest(changed=changed):
+                self.git("checkout", "-q", "--", ".")
+                self.git("clean", "-fdq", "--", "server")
+                self.go_log.unlink(missing_ok=True)
+                self.write("server/internal/hub/pushburst/push.go", "package pushburst\n\n// changed\n")
+                self.write(changed, text)
+                out, packages = self.check_fast()
+                self.assertEqual(["./internal/hub/..."], self.hub_packages(packages), out)
+                self.assertNotIn("server|build ./internal/hub", self.go_calls())
+                self.assertTrue(self.guard_run_call()[0].endswith(" " + GUARD_RUN_PACKAGES), out)
+                self.assertIn("INFO  hub: %s is in the root package, so go test ./internal/hub/... runs whole"
+                              % changed, out)
+
+    def test_a_hub_root_test_reading_a_changed_input_runs_the_whole_hub_subtree(self):
+        self.hub_repo()
+        self.write("server/internal/hub/pushburst/push.go", "package pushburst\n\n// changed\n")
+        self.write("spec/fixtures/hub-case/a.json", '{"changed": true}\n')
+        out, packages = self.check_fast()
+        self.assertEqual(["./internal/hub/..."], self.hub_packages(packages), out)
+        self.assertIn("INFO  hub: a test of the root package reads a changed file", out)
+        self.assertTrue(self.guard_run_call()[0].endswith(" " + GUARD_RUN_PACKAGES), out)
+
+    def test_the_hub_root_tests_run_on_request(self):
+        self.hub_repo()
+        self.write("server/internal/hub/pushburst/push.go", "package pushburst\n\n// changed\n")
+        for env, args in (({"CHECK_FAST_HUB_ROOT_TESTS": "1"}, ()), ({}, ("--hub-root-tests",))):
+            with self.subTest(env=env, args=args):
+                self.git("checkout", "-q", "--", ".")
+                self.git("clean", "-fdq", "--", "server")
+                self.write("server/internal/hub/pushburst/push.go", "package pushburst\n\n// changed again\n")
+                self.go_log.unlink(missing_ok=True)
+                out, packages = self.check_fast(env=env, args=args)
+                self.assertEqual(["./internal/hub/..."], self.hub_packages(packages), out)
+                self.assertNotIn("server|build ./internal/hub", self.go_calls())
+                self.assertTrue(self.guard_run_call()[0].endswith(" " + GUARD_RUN_PACKAGES), out)
+                self.assertIn("INFO  hub: the root package's tests run, on request", out)
+
+    def test_a_hub_component_and_another_server_or_sdk_path_run_the_whole_hub_subtree(self):
+        self.hub_repo()
+        for other in ("server/internal/foo/x.go", "server/go.mod", "sdk/go/x.go"):
+            with self.subTest(other=other):
+                self.git("checkout", "-q", "--", ".")
+                self.git("clean", "-fdq", "--", "server", "sdk")
+                self.go_log.unlink(missing_ok=True)
+                self.write("server/internal/hub/pushburst/push.go", "package pushburst\n\n// changed\n")
+                self.write(other, "package foo\n" if other.endswith(".go") else "module example.com/server\n\n// x\n")
+                out, packages = self.check_fast()
+                self.assertEqual(["./internal/hub/..."], self.hub_packages(packages), out)
+                self.assertNotIn("server|build ./internal/hub", self.go_calls())
+                self.assertTrue(self.guard_run_call()[0].endswith(" " + GUARD_RUN_PACKAGES), out)
+                self.assertIn("INFO  hub: %s changes too, outside internal/hub" % other, out)
+                if other == "server/internal/foo/x.go":
+                    self.assertIn("./internal/foo/...", packages, out)  # its own row applies too
+
+    def test_storeguard_runs_once_wherever_it_is_planned(self):
+        # Its tests are the same in the hub group and in the guard job (#42752). The guard job leaves it out only when
+        # this plan tests it anyway, so no change that ran it before stops running it.
+        self.hub_repo()
+        self.write("server/internal/hub/storeguard/store_test.go", "package storeguard\n")
+        self.write("server/internal/hub/hub_doc_test.go", 'package hub\n\nconst doc = "docs/hub-page.md"\n')
+        self.write("docs/hub-page.md", "page\n")
+        self.git("add", "-A")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "storeguard")
+        self.git("tag", "-f", "base")
+        whole, own, guard = "./internal/hub/...", "./internal/hub/storeguard/...", "./internal/hub/storeguard"
+        for changed, runs in {
+            "server/internal/hub/hub.go": [whole],  # the hub group and the guard job
+            "docs/hub-page.md": [whole],  # the hub group alone: a hub test reads the page
+            "server/internal/hub/storeguard/store_test.go": [own],  # the component rule: its own group and the guard job
+            "server/internal/hub/pushburst/push.go": [guard],  # the component rule leaves it to the guard job
+            "server/internal/node/node.go": [guard],
+        }.items():
+            with self.subTest(changed=changed):
+                self.git("checkout", "-q", "--", ".")
+                self.go_log.unlink(missing_ok=True)
+                with (self.repo / changed).open("a") as file:
+                    file.write("\n// changed\n")
+                out, _ = self.check_fast()
+                self.assertEqual(runs, [package for call in self.go_calls() if "test -count=1" in call
+                                        for package in call.split() if package in (whole, own, guard)], out)
+                if changed.startswith("server/"):  # the other whole-package guards are untouched
+                    guards = GUARD_PACKAGES if runs == [guard] else GUARD_PACKAGES.replace(" " + guard, "")
+                    self.assertTrue(any(call.endswith(" test -count=1 " + guards) for call in self.go_calls()), out)
+
+    def test_a_non_hub_change_does_not_trigger_the_hub_rule(self):
+        self.hub_repo()
+        self.write("server/internal/node/node.go", "package node\n\n// changed\n")
+        out, packages = self.check_fast()
+        self.assertEqual(["./internal/node/..."],
+                         [package for package in packages if package.startswith("./internal/node")], out)
+        self.assertNotIn("INFO  hub:", out)
+        self.assertNotIn("server|build ./internal/hub", self.go_calls())
+
     def go_flags_of_each_call(self):
         """Run check-fast with the real GOFLAGS helper on a change to one server package, a top-level server/ file and
         sdk/go; return its go test calls in server/ and its other go calls (vet, build, sdk/go's go test), each as
@@ -1396,8 +1599,13 @@ class CheckFastPlanTests(unittest.TestCase):
         self.write("scripts/ci/alpha.py", "VALUE = 1\n")
         self.write("scripts/ci/other.py", "VALUE = 2\n")
         self.write("listed.txt", "scripts/ci/alpha.py\nscripts/ci/other.py\n")
-        for text, expected in (("import unittest\n", "queued: scripts/test/test_doc_sections.py"),
-                               ("print('not a suite')\n", "SKIP  scripts/test/test_doc_sections.py (not a unittest suite)")):
+        # A suite by CI's rule (scripts/ci/python-tests.py is_suite): unittest, and TestCase or unittest.main. A helper
+        # that only imports unittest.mock is not one (#40592).
+        skip = "SKIP  scripts/test/test_doc_sections.py (not a unittest suite)"
+        for text, expected in (("import unittest\n\nclass T(unittest.TestCase):\n    pass\n", "queued: scripts/test/test_doc_sections.py"),
+                               ("import unittest\n\nunittest.main()\n", "queued: scripts/test/test_doc_sections.py"),
+                               ("from unittest import mock\n", skip),
+                               ("print('not a suite')\n", skip)):
             with self.subTest(expected=expected):
                 self.write("scripts/test/test_doc_sections.py", text)
                 counter = self.repo / "grep-count.txt"

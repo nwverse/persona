@@ -45,6 +45,7 @@ import persona.core.contracts.UIPlacementPresetPlan
 import persona.core.contracts.UIPlacementSnapshot
 import persona.core.contracts.UIPlacementVisibilityEdit
 import persona.core.contracts.CompactFocusPresetId
+import persona.core.contracts.planOverallLayoutAdoption
 import persona.core.contracts.UIPlacementsChangedEvent
 import persona.core.contracts.UIPlacementsFeature
 import persona.core.contracts.api.AssistantManagerChoice
@@ -53,7 +54,10 @@ import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.RequestManager
 import persona.core.contracts.api.SocketHello
 import persona.core.contracts.generated.UIPlacementAdoptRecommendation
+import persona.core.contracts.generated.UIPlacementBinding
+import persona.core.contracts.generated.UIPlacementBucket
 import persona.core.contracts.generated.UIPlacementClearOverride
+import persona.core.contracts.generated.UIPlacementEntry
 import persona.core.contracts.generated.UIPlacementEntryVariantID
 import persona.core.contracts.generated.UIPlacementID
 import persona.core.contracts.generated.UIPlacementInvalidation
@@ -167,11 +171,16 @@ class UIPlacementsReaderTest {
         val connection = TestConnection()
         val receipts = Channel<UIPlacementReceipt>(Channel.UNLIMITED)
         val writes = mutableListOf<UIPlacementPatch>()
+        val latest = mutableMapOf<UIPlacementOwnerRef, UIPlacementSnapshot>()
         val secondOwner = owner.copy(managerId = UIPlacementManagerID("second-owner"))
-        val reader = UIPlacementsReader(backgroundScope, connection, null, { _, _, patch ->
+        val reader = UIPlacementsReader(backgroundScope, connection, null, { _, target, patch ->
             writes.add(patch)
-            withContext(NonCancellable) { receipts.receive() }
-        }) { _, target -> layout(target, "fresh") }
+            withContext(NonCancellable) {
+                receipts.receive().also { receipt ->
+                    latest[target] = UIPlacementSnapshot(receipt.layout, UIPlacementRecommendation(digest = "recommended"), receipt.protectedUndo)
+                }
+            }
+        }) { _, target -> latest[target] ?: layout(target, "fresh") }
 
         connection.announce(1, owner)
         runCurrent()
@@ -190,7 +199,8 @@ class UIPlacementsReaderTest {
         runCurrent()
         receipts.send(UIPlacementReceipt(layout(owner, "late").layout))
         runCurrent()
-        assertEquals(UIPlacementEditResult.Unavailable, switched.await())
+        // The write got a valid receipt, so the caller learns it Saved while the retired owner's snapshot is discarded.
+        assertEquals(UIPlacementEditResult.Saved, switched.await())
         assertEquals(layout(secondOwner, "fresh"), reader.state.value.snapshot)
         assertEquals(UIPlacementEditResult.Conflict, reader.edit(oldPreview, visibilityEdit()))
         assertEquals(listOf(owner, owner), writes.map { it.owner })
@@ -226,10 +236,14 @@ class UIPlacementsReaderTest {
         assertTrue(preview.entryPresentation)
         val operation = UIPlacementSetEntryVariant(target = model, variant = UIPlacementEntryVariantID("compact"))
         patchReply.set(receipt("saved"))
+        getReply.set(MockResponse().setBody(body(owner, "saved")))
         assertEquals(UIPlacementEditResult.Saved, reader.edit(preview, UIPlacementBatchEdit(listOf(operation))))
         val patch = JsonCodec.decodeFromString<UIPlacementPatch>(request("PATCH", view).body.readUtf8())
         assertEquals(operation, patch.operations.single())
+        request("GET", view)
         assertTrue(ready().entryPresentation)
+        assertEquals(UIPlacementRevision("saved"), ready().layout.revision)
+        assertNoRequests()
     }
 
     @Test fun oldPublicViewRejectsPresentationBatchesBeforeSending() = withHub {
@@ -264,10 +278,16 @@ class UIPlacementsReaderTest {
         assertEquals(UIPlacementAccess.Unavailable, reader.state.value.access)
     }
 
-    @Test fun writesThePreviewedOwnerAndRevisionThenUsesTheReceipt() = withHub {
+    @Test fun writesThePreviewedOwnerAndRevisionThenRereadsAuthoritativeSnapshot() = withHub {
         request("GET")
         val preview = ready()
         patchReply.set(receipt("saved"))
+        getReply.set(MockResponse().setBody(
+            JsonCodec.encodeToString(
+                UIPlacementSnapshot.serializer(),
+                layout(owner, "saved").copy(recommendation = UIPlacementRecommendation(digest = "authoritative-digest")),
+            ),
+        ))
         val edit = visibilityEdit(adoptBinding = true)
         assertEquals(UIPlacementEditResult.Saved, reader.edit(preview, edit))
 
@@ -282,7 +302,10 @@ class UIPlacementsReaderTest {
         val visibility = patch.operations[1] as UIPlacementSetVisibility
         assertEquals(edit.target, visibility.target)
         assertEquals(UIPlacementVisibility.Pinned, visibility.visibility)
-        assertEquals(UIPlacementRevision("saved"), ready().layout.revision)
+        request("GET")
+        val authoritative = ready()
+        assertEquals(UIPlacementRevision("saved"), authoritative.layout.revision)
+        assertEquals("authoritative-digest", authoritative.recommendation.digest)
         assertNoRequests()
     }
 
@@ -306,9 +329,12 @@ class UIPlacementsReaderTest {
             assertNoRequests()
         }
         patchReply.set(receipt("new-choice"))
+        getReply.set(MockResponse().setBody(body(owner, "new-choice")))
         assertEquals(UIPlacementEditResult.Saved, reader.edit(ready(), visibilityEdit()))
         request("PATCH")
+        request("GET")
         assertEquals(UIPlacementRevision("new-choice"), ready().layout.revision)
+        assertNoRequests()
     }
 
     @Test fun groupedAdoptionReadbackAlignsTheProtectedUndoMarkerWithTheCommitRevision() = withHub {
@@ -323,10 +349,12 @@ class UIPlacementsReaderTest {
                     scopes = listOf(UIPlacementScope("global")),
                 ),
             ))))
+        getReply.set(MockResponse().setBody(bodyWithUndo(owner, "adopted", "adopted")))
         assertEquals(UIPlacementEditResult.Saved, reader.edit(preview, visibilityEdit(adoptBinding = true)))
 
         val patch = JsonCodec.decodeFromString<UIPlacementPatch>(request("PATCH").body.readUtf8())
         assertTrue(patch.operations.any { it is UIPlacementAdoptRecommendation })
+        request("GET")
         val after = ready()
         assertEquals(UIPlacementRevision("adopted"), after.layout.revision)
         assertEquals(UIPlacementRevision("adopted"), after.protectedUndo?.revision)
@@ -336,7 +364,67 @@ class UIPlacementsReaderTest {
         assertNoRequests()
     }
 
-    @Test fun presetPatchCarriesPresetIdAndReceiptKeepsCatalogAndUndoTag() = withHub {
+    @Test fun overallRecommendationBatchSharesTheAtomicWriteAndProtectedUndoPath() = withHub {
+        val global = UIPlacementScope("global")
+        val client = UIPlacementScope("android:compact")
+        val region = UIPlacementRegionID("core/conversation.header")
+        val id = UIPlacementID("core/conversation.files")
+        val accepted = UIPlacementEntry(
+            id = id,
+            binding = UIPlacementBinding(hosts = listOf("android")),
+            visibility = UIPlacementVisibility.Pinned,
+        )
+        val recommendation = listOf(
+            UIPlacementBucket(
+                scope = global, regionId = region,
+                entries = listOf(accepted.copy(visibility = UIPlacementVisibility.Hidden)),
+            ),
+        )
+        val previewSnapshot = UIPlacementSnapshot(
+            layout = UIPlacementLayout(
+                owner = owner,
+                revision = UIPlacementRevision("base"),
+                baseline = listOf(UIPlacementBucket(scope = global, regionId = region, entries = listOf(accepted))),
+                overrides = listOf(UIPlacementBucket(scope = client, regionId = region, entries = listOf(accepted))),
+            ),
+            recommendation = UIPlacementRecommendation(digest = "digest-overall", baseline = recommendation),
+        )
+        getReply.set(MockResponse().setBody(JsonCodec.encodeToString(UIPlacementSnapshot.serializer(), previewSnapshot)))
+        request("GET")
+        val preview = ready()
+        val plan = planOverallLayoutAdoption(preview, client)
+        assertEquals(1, plan.overrideCount)
+
+        patchReply.set(MockResponse().setBody(JsonCodec.encodeToString(UIPlacementReceipt.serializer(),
+            UIPlacementReceipt(
+                layout(owner, "overall").layout,
+                UIPlacementProtectedUndo(revision = UIPlacementRevision("overall")),
+            ))))
+        getReply.set(MockResponse().setBody(JsonCodec.encodeToString(UIPlacementSnapshot.serializer(),
+            layout(owner, "overall").copy(protectedUndo = UIPlacementProtectedUndo(revision = UIPlacementRevision("overall"))))))
+        assertEquals(
+            UIPlacementEditResult.Saved,
+            reader.adoptOverallRecommendation(preview, plan, plan.changes.mapTo(hashSetOf()) { it.key }),
+        )
+
+        val patch = JsonCodec.decodeFromString<UIPlacementPatch>(request("PATCH").body.readUtf8())
+        assertNull(patch.presetId)
+        assertEquals(UIPlacementRevision("base"), patch.revision)
+        val adoption = patch.operations.first() as UIPlacementAdoptRecommendation
+        assertEquals("digest-overall", adoption.recommendationDigest)
+        assertEquals(UIPlacementLeaf.Visibility, adoption.confirmed.single().leaf)
+        val clear = patch.operations[1] as UIPlacementClearOverride
+        assertEquals(UIPlacementLeaf.Visibility, clear.leaf)
+        assertEquals(client, clear.target.scope)
+
+        request("GET")
+        val after = ready()
+        assertEquals(UIPlacementRevision("overall"), after.layout.revision)
+        assertEquals(UIPlacementRevision("overall"), after.protectedUndo?.revision)
+        assertNoRequests()
+    }
+
+    @Test fun presetPatchCarriesPresetIdAndRereadKeepsCatalogAndUndoTag() = withHub {
         val presetId = CompactFocusPresetId
         val presetSnapshot = UIPlacementSnapshot(
             layout = UIPlacementLayout(owner, UIPlacementRevision("base")),
@@ -379,6 +467,16 @@ class UIPlacementsReaderTest {
             ),
         )
         patchReply.set(presetReceipt)
+        getReply.set(MockResponse().setBody(JsonCodec.encodeToString(
+            UIPlacementSnapshot.serializer(),
+            presetSnapshot.copy(
+                layout = layout(owner, "applied").layout,
+                protectedUndo = UIPlacementProtectedUndo(
+                    revision = UIPlacementRevision("applied"),
+                    presetId = presetId,
+                ),
+            ),
+        )))
         assertEquals(UIPlacementEditResult.Saved, reader.edit(preview, UIPlacementPresetEdit(plan)))
 
         val rawPatch = request("PATCH").body.readUtf8()
@@ -387,14 +485,14 @@ class UIPlacementsReaderTest {
         assertEquals(presetId, patch.presetId)
         assertEquals(UIPlacementRevision("base"), patch.revision)
 
+        request("GET")
         val after = ready()
         assertEquals(presetId, after.protectedUndo?.presetId)
-        // The receipt merge only replaces layout/protected_undo, so the advertised catalog survives the save.
         assertTrue(after.recommendation.presets?.any { it.id == presetId } == true)
         assertNoRequests()
     }
 
-    @Test fun sameManagerAdoptThenUndoChainsTheReadbackSnapshotsWithoutAReread() = withHub {
+    @Test fun sameManagerAdoptThenUndoRereadsAuthoritativeStateAfterEachWrite() = withHub {
         getReply.set(MockResponse().setBody(body(owner, "base")))
         request("GET")
         val base = ready()
@@ -403,25 +501,29 @@ class UIPlacementsReaderTest {
         patchReply.set(MockResponse().setBody(JsonCodec.encodeToString(UIPlacementReceipt.serializer(),
             UIPlacementReceipt(layout(owner, "adopted").layout,
                 UIPlacementProtectedUndo(UIPlacementRevision("adopted"))))))
+        getReply.set(MockResponse().setBody(JsonCodec.encodeToString(UIPlacementSnapshot.serializer(),
+            layout(owner, "adopted").copy(protectedUndo = UIPlacementProtectedUndo(UIPlacementRevision("adopted"))))))
         assertEquals(UIPlacementEditResult.Saved, reader.edit(base, visibilityEdit(adoptBinding = true)))
         val adoptPatch = JsonCodec.decodeFromString<UIPlacementPatch>(request("PATCH").body.readUtf8())
         assertTrue(adoptPatch.operations.any { it is UIPlacementAdoptRecommendation })
+        request("GET")
         val adopted = ready()
         assertEquals(UIPlacementRevision("adopted"), adopted.layout.revision)
         assertEquals(UIPlacementRevision("adopted"), adopted.protectedUndo?.revision)
 
         // Undo from that same reader state restores the pre-image at "restored" with no marker.
         patchReply.set(receipt("restored"))
+        getReply.set(MockResponse().setBody(body(owner, "restored")))
         assertEquals(UIPlacementEditResult.Saved,
             reader.edit(adopted, UIPlacementGroupedUndoEdit(requireNotNull(adopted.protectedUndo).revision)))
         val undoPatch = JsonCodec.decodeFromString<UIPlacementPatch>(request("PATCH").body.readUtf8())
         assertEquals(UIPlacementRevision("adopted"), undoPatch.revision)
         assertEquals(UIPlacementUndoGroupedAdoption(revision = UIPlacementRevision("adopted")),
             undoPatch.operations.single())
+        request("GET")
         val restored = ready()
         assertEquals(UIPlacementRevision("restored"), restored.layout.revision)
         assertNull(restored.protectedUndo)
-        // Neither successful write needed a follow-up read.
         assertNoRequests()
     }
 
@@ -433,6 +535,7 @@ class UIPlacementsReaderTest {
 
         // The undo receipt carries the exact pre-adoption image under a fresh revision and no marker.
         patchReply.set(receipt("restored"))
+        getReply.set(MockResponse().setBody(body(owner, "restored")))
         val outcome = reader.edit(preview, UIPlacementGroupedUndoEdit(requireNotNull(preview.protectedUndo).revision))
         assertEquals(UIPlacementEditResult.Saved, outcome)
 
@@ -442,6 +545,7 @@ class UIPlacementsReaderTest {
             UIPlacementUndoGroupedAdoption(revision = UIPlacementRevision("adopted")),
             patch.operations.single(),
         )
+        request("GET")
         val restored = ready()
         assertEquals(UIPlacementRevision("restored"), restored.layout.revision)
         assertNull(restored.protectedUndo)
@@ -487,12 +591,364 @@ class UIPlacementsReaderTest {
         assertNull(snapshot.protectedUndo)
         // An old Hub receipt without the marker must not leave a marker from a previous read.
         patchReply.set(receipt("legacy-next"))
-        val adopted = layout(owner, "legacy")
+        getReply.set(MockResponse().setBody("""
+            {"layout":{"owner":${ownerJson(owner)},"revision":"legacy-next","baseline":[],"overrides":[]},
+             "recommendation":{"digest":"legacy-digest","baseline":[]},"effective":[]}
+        """.trimIndent()))
         assertEquals(UIPlacementEditResult.Saved, reader.edit(snapshot, visibilityEdit()))
         request("PATCH")
+        request("GET")
         assertNull(ready().protectedUndo)
         assertNoRequests()
     }
+
+    @Test fun postWriteRereadRetainsImmediatePreviewUntilAuthoritativeGetCompletesWithoutNotification() = runTest {
+        val connection = TestConnection()
+        val postWriteRead = CompletableDeferred<UIPlacementSnapshot>()
+        val reads = mutableListOf<UIPlacementOwnerRef>()
+        val reader = UIPlacementsReader(
+            backgroundScope,
+            connection,
+            null,
+            { _, target, _ ->
+                UIPlacementReceipt(
+                    layout(target, "r2").layout,
+                    UIPlacementProtectedUndo(revision = UIPlacementRevision("r2")),
+                )
+            },
+        ) { _, target ->
+            reads.add(target)
+            if (reads.size == 1) layout(target, "r1") else postWriteRead.await()
+        }
+
+        connection.announce(1, owner)
+        runCurrent()
+        val initial = requireNotNull(reader.state.value.snapshot)
+        assertEquals(UIPlacementRevision("r1"), initial.layout.revision)
+
+        // No WebSocket invalidation ever arrives; the write must still trigger an authoritative GET for the same owner.
+        val editing = async { reader.edit(initial, visibilityEdit()) }
+        runCurrent()
+        assertEquals(2, reads.size)
+        assertEquals(owner, reads.last())
+        // While the follow-up GET is still in flight, the immediate preview stays visible.
+        val previewDuringReread = requireNotNull(reader.state.value.snapshot)
+        assertEquals(UIPlacementRevision("r2"), previewDuringReread.layout.revision)
+        assertEquals(UIPlacementRevision("r2"), previewDuringReread.protectedUndo?.revision)
+        assertEquals("recommended", previewDuringReread.recommendation.digest)
+        assertEquals(UIPlacementAccess.Saving, reader.state.value.access)
+
+        val authoritative = layout(owner, "r2").copy(
+            recommendation = UIPlacementRecommendation(digest = "authoritative-after-write"),
+            protectedUndo = UIPlacementProtectedUndo(revision = UIPlacementRevision("r2")),
+        )
+        postWriteRead.complete(authoritative)
+        runCurrent()
+        assertEquals(UIPlacementEditResult.Saved, editing.await())
+        assertEquals(UIPlacementAccess.Ready, reader.state.value.access)
+        assertEquals(authoritative, reader.state.value.snapshot)
+    }
+
+    @Test fun sameRevisionInvalidationNeverBlocksPostWriteRereadOrRecoveryAfterFailedReread() = runTest {
+        val connection = TestConnection()
+        val patchGate = CompletableDeferred<Unit>()
+        val reads = mutableListOf<Int>()
+        var failSecondRead = true
+        val reader = UIPlacementsReader(
+            backgroundScope,
+            connection,
+            null,
+            { _, target, _ ->
+                patchGate.await()
+                UIPlacementReceipt(layout(target, "r2").layout)
+            },
+        ) { _, target ->
+            reads.add(reads.size + 1)
+            when (reads.size) {
+                1 -> layout(target, "r1")
+                2 -> if (failSecondRead) null else layout(target, "r2")
+                else -> layout(target, "r2").copy(
+                    recommendation = UIPlacementRecommendation(digest = "recovered-r2"),
+                )
+            }
+        }
+
+        connection.announce(1, owner)
+        runCurrent()
+        val initial = requireNotNull(reader.state.value.snapshot)
+
+        val editing = async { reader.edit(initial, visibilityEdit()) }
+        runCurrent()
+        // Same-revision notification arrives before PATCH finishes.
+        connection.events.emit(change(owner, "r2"))
+        patchGate.complete(Unit)
+        runCurrent()
+        // The post-write GET ran (read #2) and failed, then the queued same-revision notification was NOT skipped
+        // because the preview was not authoritative yet, so read #3 ran and recovered the authoritative snapshot.
+        assertEquals(UIPlacementEditResult.Saved, editing.await())
+        assertEquals(listOf(1, 2, 3), reads)
+        assertEquals(UIPlacementAccess.Ready, reader.state.value.access)
+        assertEquals("recovered-r2", reader.state.value.snapshot?.recommendation?.digest)
+
+        // Once authoritative r2 is in place, a duplicate same-revision notification is skipped.
+        connection.events.emit(change(owner, "r2"))
+        runCurrent()
+        assertEquals(listOf(1, 2, 3), reads)
+    }
+
+    @Test fun sameRevisionNotificationAfterFailedPostWriteRereadStillTriggersAuthoritativeRead() = runTest {
+        val connection = TestConnection()
+        var readCount = 0
+        val reader = UIPlacementsReader(
+            backgroundScope,
+            connection,
+            null,
+            { _, target, _ -> UIPlacementReceipt(layout(target, "r2").layout) },
+        ) { _, target ->
+            readCount++
+            when (readCount) {
+                1 -> layout(target, "r1")
+                2 -> null // Simulate transient failure on post-write reread.
+                else -> layout(target, "r2").copy(
+                    recommendation = UIPlacementRecommendation(digest = "authoritative-r2"),
+                )
+            }
+        }
+
+        connection.announce(1, owner)
+        runCurrent()
+        val initial = requireNotNull(reader.state.value.snapshot)
+        assertEquals(UIPlacementEditResult.Saved, reader.edit(initial, visibilityEdit()))
+        // Immediate preview survives failed reread while access becomes Unavailable.
+        assertEquals(UIPlacementAccess.Unavailable, reader.state.value.access)
+        assertEquals(UIPlacementRevision("r2"), reader.state.value.snapshot?.layout?.revision)
+
+        // A later same-revision invalidation must NOT be skipped against the receipt-only preview.
+        connection.events.emit(change(owner, "r2"))
+        runCurrent()
+        assertEquals(3, readCount)
+        assertEquals(UIPlacementAccess.Ready, reader.state.value.access)
+        assertEquals("authoritative-r2", reader.state.value.snapshot?.recommendation?.digest)
+    }
+
+    @Test fun outOfOrderInvalidationsDuringWriteStillRereadNewestRevision() = runTest {
+        val connection = TestConnection()
+        val postWriteRead = CompletableDeferred<UIPlacementSnapshot>()
+        val reads = mutableListOf<Int>()
+        val reader = UIPlacementsReader(
+            backgroundScope,
+            connection,
+            null,
+            { _, target, _ -> UIPlacementReceipt(layout(target, "r2").layout) },
+        ) { _, target ->
+            reads.add(reads.size + 1)
+            when (reads.size) {
+                1 -> layout(target, "r1")
+                2 -> postWriteRead.await()
+                3 -> layout(target, "r3").copy(recommendation = UIPlacementRecommendation(digest = "newest-r3"))
+                else -> layout(target, "r3").copy(recommendation = UIPlacementRecommendation(digest = "newest-r3"))
+            }
+        }
+
+        connection.announce(1, owner)
+        runCurrent()
+        val initial = requireNotNull(reader.state.value.snapshot)
+        val editing = async { reader.edit(initial, visibilityEdit()) }
+        runCurrent()
+
+        // While the post-write GET is in flight, notifications arrive out of order: r3 then r2 (after an earlier
+        // event is already waiting on the request mutex, r3 and r2 coalesce inside pendingRefresh). Even though the
+        // last arrived hint equals r2, the reader must not downgrade to skipping r2.
+        connection.events.emit(change(owner, "r3"))
+        connection.events.emit(change(owner, "r2"))
+        postWriteRead.complete(layout(owner, "r2"))
+        runCurrent()
+        assertEquals(UIPlacementEditResult.Saved, editing.await())
+        assertTrue(reads.size >= 3)
+        assertEquals(UIPlacementRevision("r3"), reader.state.value.snapshot?.layout?.revision)
+        assertEquals("newest-r3", reader.state.value.snapshot?.recommendation?.digest)
+
+        // A stale r1 notification arriving late triggers a read that keeps authoritative r3.
+        val beforeStale = reads.size
+        connection.events.emit(change(owner, "r1"))
+        runCurrent()
+        assertEquals(beforeStale + 1, reads.size)
+        assertEquals(UIPlacementRevision("r3"), reader.state.value.snapshot?.layout?.revision)
+    }
+
+    @Test fun coalescedOutOfOrderRevisionsWhileBusyUpgradeToForcedReread() = runTest {
+        val connection = TestConnection()
+        val firstRead = CompletableDeferred<UIPlacementSnapshot>()
+        var readCount = 0
+        val reader = UIPlacementsReader(
+            backgroundScope,
+            connection,
+            null,
+            { _, _, _ -> error("Unexpected PATCH") },
+        ) { _, target ->
+            readCount++
+            if (readCount == 1) firstRead.await()
+            else layout(target, "r3").copy(recommendation = UIPlacementRecommendation(digest = "r3-authoritative"))
+        }
+
+        connection.announce(1, owner)
+        runCurrent()
+        // While read #1 is still in flight, two distinct revisions (r3 then r2) coalesce inside pendingRefresh and
+        // must upgrade to Force so r2 matching read #1's reply cannot skip fetching r3.
+        connection.events.emit(change(owner, "r3"))
+        connection.events.emit(change(owner, "r2"))
+        firstRead.complete(layout(owner, "r2"))
+        runCurrent()
+        assertEquals(2, readCount)
+        assertEquals(UIPlacementRevision("r3"), reader.state.value.snapshot?.layout?.revision)
+        assertEquals("r3-authoritative", reader.state.value.snapshot?.recommendation?.digest)
+    }
+
+    @Test fun explicitRefreshIsNotDowngradedBySameRevisionInvalidation() = runTest {
+        val connection = TestConnection()
+        val firstRead = CompletableDeferred<UIPlacementSnapshot>()
+        var readCount = 0
+        val reader = UIPlacementsReader(
+            backgroundScope,
+            connection,
+            null,
+            { _, _, _ -> error("Unexpected PATCH") },
+        ) { _, target ->
+            readCount++
+            if (readCount == 1) firstRead.await()
+            else layout(target, "r1").copy(recommendation = UIPlacementRecommendation(digest = "forced-refresh"))
+        }
+
+        connection.announce(1, owner)
+        runCurrent()
+        // Explicit refresh queued during an in-flight read, then a same-revision invalidation arrives before loadNext.
+        reader.refresh()
+        connection.events.emit(change(owner, "r1"))
+        firstRead.complete(layout(owner, "r1"))
+        runCurrent()
+        assertEquals(2, readCount)
+        assertEquals("forced-refresh", reader.state.value.snapshot?.recommendation?.digest)
+    }
+
+    @Test fun disconnectDuringPostWriteRereadPreservesPreviewAndRecoversOnReconnect() = runTest {
+        val connection = TestConnection()
+        val oldSocketRead = CompletableDeferred<UIPlacementSnapshot>()
+        val reconnectRead = CompletableDeferred<UIPlacementSnapshot>()
+        val reads = mutableListOf<Long>()
+        val reader = UIPlacementsReader(
+            backgroundScope,
+            connection,
+            null,
+            { _, target, _ -> UIPlacementReceipt(layout(target, "r2").layout) },
+        ) { socket, target ->
+            reads.add(socket.generation)
+            when {
+                reads.size == 1 -> layout(target, "r1")
+                socket.generation == 1L -> withContext(NonCancellable) { oldSocketRead.await() }
+                else -> reconnectRead.await()
+            }
+        }
+
+        connection.announce(1, owner)
+        runCurrent()
+        val initial = requireNotNull(reader.state.value.snapshot)
+        val editing = async { reader.edit(initial, visibilityEdit()) }
+        runCurrent()
+        // Immediate preview r2 is visible while socket 1's post-write GET is still suspended.
+        assertEquals(UIPlacementRevision("r2"), reader.state.value.snapshot?.layout?.revision)
+
+        // Disconnect mid-reread; once socket 1's late non-cancellable response finishes, it is discarded, while the
+        // already-committed write still reports Saved.
+        connection.currentHello.value = null
+        oldSocketRead.complete(layout(owner, "stale-old-socket"))
+        runCurrent()
+        assertEquals(UIPlacementAccess.Unavailable, reader.state.value.access)
+        assertEquals(UIPlacementEditResult.Saved, editing.await())
+
+        // Reconnect on socket 2: cached preview r2 stays visible while socket 2's authoritative GET is in flight.
+        connection.announce(2, owner)
+        runCurrent()
+        assertEquals(UIPlacementAccess.Loading, reader.state.value.access)
+        assertEquals(UIPlacementRevision("r2"), reader.state.value.snapshot?.layout?.revision)
+
+        reconnectRead.complete(
+            layout(owner, "r2").copy(
+                recommendation = UIPlacementRecommendation(digest = "reconnected-authoritative"),
+            ),
+        )
+        runCurrent()
+        assertEquals(listOf(1L, 1L, 2L), reads)
+        assertEquals(UIPlacementAccess.Ready, reader.state.value.access)
+        assertEquals(UIPlacementRevision("r2"), reader.state.value.snapshot?.layout?.revision)
+        assertEquals("reconnected-authoritative", reader.state.value.snapshot?.recommendation?.digest)
+    }
+
+    @Test fun validReceiptAfterConnectionSwitchReportsSavedWithoutInstallingOrCachingOldData() = runTest {
+        val connection = TestConnection()
+        val receiptGate = CompletableDeferred<UIPlacementReceipt>()
+        val reads = mutableListOf<Long>()
+        val reader = UIPlacementsReader(
+            backgroundScope,
+            connection,
+            null,
+            { _, _, _ -> withContext(NonCancellable) { receiptGate.await() } },
+        ) { socket, target ->
+            reads.add(socket.generation)
+            if (socket.generation == 1L) layout(target, "r1")
+            else layout(target, "r2-socket2").copy(
+                recommendation = UIPlacementRecommendation(digest = "socket2-authoritative"),
+            )
+        }
+
+        connection.announce(1, owner)
+        runCurrent()
+        val initial = requireNotNull(reader.state.value.snapshot)
+        val editing = async { reader.edit(initial, visibilityEdit()) }
+        runCurrent()
+        assertEquals(UIPlacementAccess.Saving, reader.state.value.access)
+
+        // Connection switches to socket 2 before socket 1's PATCH receipt returns.
+        connection.announce(2, owner)
+        receiptGate.complete(UIPlacementReceipt(layout(owner, "r2-old-socket").layout))
+        runCurrent()
+        // Valid receipt reports Saved, never installs or caches old socket's data, and socket 2's GET owns state.
+        assertEquals(UIPlacementEditResult.Saved, editing.await())
+        assertEquals(listOf(1L, 2L), reads)
+        assertEquals(UIPlacementAccess.Ready, reader.state.value.access)
+        assertEquals(UIPlacementRevision("r2-socket2"), reader.state.value.snapshot?.layout?.revision)
+        assertEquals("socket2-authoritative", reader.state.value.snapshot?.recommendation?.digest)
+
+        // Going offline on socket 3 proves the cache holds socket 2's authoritative snapshot, not socket 1's receipt.
+        connection.announce(3, owner, capable = false)
+        runCurrent()
+        assertEquals(UIPlacementAccess.Unavailable, reader.state.value.access)
+        assertEquals(UIPlacementRevision("r2-socket2"), reader.state.value.snapshot?.layout?.revision)
+    }
+
+    @Test fun privateWriteRereadsSamePrivateOwnerWithoutCrossingIntoPublicView() =
+        withHub(privateManager = "work", presentation = true) {
+            request("GET")
+            val preview = ready()
+            assertEquals(false, preview.entryPresentation)
+            val savedPrivate = layout(responseOwner, "private-saved")
+            patchReply.set(MockResponse().setBody(JsonCodec.encodeToString(
+                UIPlacementReceipt.serializer(),
+                UIPlacementReceipt(savedPrivate.layout),
+            )))
+            getReply.set(MockResponse().setBody(JsonCodec.encodeToString(
+                UIPlacementSnapshot.serializer(),
+                savedPrivate.copy(recommendation = UIPlacementRecommendation(digest = "private-authoritative")),
+            )))
+            assertEquals(UIPlacementEditResult.Saved, reader.edit(preview, promptEdit()))
+            request("PATCH")
+            request("GET")
+            val after = ready()
+            assertEquals(responseOwner, after.layout.owner)
+            assertEquals(UIPlacementRevision("private-saved"), after.layout.revision)
+            assertEquals("private-authoritative", after.recommendation.digest)
+            assertEquals(false, after.entryPresentation)
+            assertNoRequests()
+        }
 
     @Test fun a503DuringSaveKeepsTheLastLayoutAndBlocksWritesUntilAReadSucceeds() = withHub {
         request("GET")
@@ -600,7 +1056,8 @@ class UIPlacementsReaderTest {
         selection.value = selection.value.copy(manager = "second", generation = 1)
         receipt.complete(UIPlacementReceipt(layout(privateOwner("first"), "late").layout))
         runCurrent()
-        assertEquals(UIPlacementEditResult.Unavailable, saving.await())
+        // Valid receipt reports Saved while discarding the retired assistant's data.
+        assertEquals(UIPlacementEditResult.Saved, saving.await())
         assertEquals(layout(privateOwner("second"), "current"), reader.state.value.snapshot)
         assertEquals(UIPlacementEditResult.Conflict, reader.edit(stale, promptEdit()))
         assertEquals(listOf(privateOwner("first")), sent)
@@ -641,11 +1098,61 @@ class UIPlacementsReaderTest {
         assertNoRequests()
     }
 
+    @Test fun resolvedQueryIsNegotiatedOnlyOnPublicGetWithEntryPresentation() = withHub(
+        presentation = true,
+        extraFeatures = listOf("ui_placements_resolved_v1"),
+    ) {
+        val getQuery = "?view=ui_placements_entry_presentation_v1&resolved=android"
+        val patchQuery = "?view=ui_placements_entry_presentation_v1"
+        request("GET", getQuery)
+        val initial = ready()
+        assertTrue(initial.resolvedSupported)
+
+        patchReply.set(receipt("saved"))
+        getReply.set(MockResponse().setBody(body(owner, "saved")))
+        assertEquals(UIPlacementEditResult.Saved, reader.edit(initial, visibilityEdit()))
+        request("PATCH", patchQuery)
+        request("GET", getQuery)
+        assertTrue(ready().resolvedSupported)
+        assertNoRequests()
+    }
+
+    @Test fun resolvedFeatureWithoutEntryPresentationDoesNotSendResolvedParam() = withHub(
+        presentation = false,
+        extraFeatures = listOf("ui_placements_resolved_v1"),
+    ) {
+        request("GET")
+        assertEquals(false, ready().resolvedSupported)
+        assertNoRequests()
+    }
+
+    @Test fun publicTimelineV2NegotiatesTimelineQueryAndMarksSnapshot() = withHub(
+        presentation = true,
+        extraFeatures = listOf("ui_placements_timeline_v2"),
+    ) {
+        val query = "?view=ui_placements_entry_presentation_v1&timeline=1"
+        request("GET", query)
+        val snap = ready()
+        assertTrue(snap.entryPresentation)
+        assertTrue(snap.timelineV2)
+        assertNoRequests()
+    }
+
+    @Test fun publicTimelineV1WithoutV2RequestsTimelineButDoesNotSetTimelineV2() = withHub(
+        extraFeatures = listOf("ui_placements_timeline_v1"),
+    ) {
+        request("GET", "?timeline=1")
+        val snap = ready()
+        assertEquals(false, snap.timelineV2)
+        assertNoRequests()
+    }
+
     private fun withHub(
         capable: Boolean = true,
         privateManager: String? = null,
         announceOwner: Boolean = capable,
         presentation: Boolean = false,
+        extraFeatures: List<String> = emptyList(),
         block: suspend LiveHub.() -> Unit,
     ) = runBlocking(RequestManager("shown-assistant")) {
         val requests = Channel<RecordedRequest>(Channel.UNLIMITED)
@@ -657,6 +1164,7 @@ class UIPlacementsReaderTest {
         val features = JsonCodec.encodeToString(buildList {
             if (capable) add("ui_placements_v1")
             if (presentation) add("ui_placements_entry_presentation_v1")
+            addAll(extraFeatures)
         })
         val ownerField = if (announceOwner) ""","ui_placements_owner":${ownerJson(owner)}""" else ""
         MockWebServer().use { server ->

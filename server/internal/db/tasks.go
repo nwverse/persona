@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -32,6 +33,12 @@ type FeedRow struct {
 	Kind         string          `json:"kind"`
 	Ref          string          `json:"ref"`
 	Body         json.RawMessage `json:"body"`
+	// TurnID, AfterItemID, CausalSeq and CausalEpoch are the optional U7 causal anchor.
+	// Legacy rows from before the migration keep zero values; nothing is fabricated.
+	TurnID      string `json:"turn_id,omitempty"`
+	AfterItemID string `json:"after_item_id,omitempty"`
+	CausalSeq   int64  `json:"causal_seq,omitempty"`
+	CausalEpoch int64  `json:"causal_epoch,omitempty"`
 }
 
 func (d *DB) CreateTaskPlan(ctx context.Context, p TaskPlanRow) error {
@@ -74,6 +81,53 @@ func (d *DB) TaskPlansByID(ctx context.Context, ids []string) ([]TaskPlanRow, er
 func (d *DB) TaskPlans(ctx context.Context, conversation string) ([]TaskPlanRow, error) {
 	rows, err := d.pool.Query(ctx, `SELECT id, conversation, tasks, state, created_at, updated_at FROM task_plans
 		WHERE conversation = $1 ORDER BY created_at`, conversation)
+	if err != nil {
+		return nil, err
+	}
+	return scanTaskPlans(rows)
+}
+
+const recentlyDecidedTaskPlansSQL = `SELECT id, conversation, tasks, state, created_at, updated_at FROM task_plans
+		WHERE conversation = $1 AND state IN ('started', 'dismissed') AND updated_at >= $2 ORDER BY created_at`
+
+// RecentlyDecidedTaskPlans lists a conversation's plans started or dismissed and last changed at since or later, oldest
+// first, without fetching the task payloads of its older ones.
+func (d *DB) RecentlyDecidedTaskPlans(ctx context.Context, conversation string, since time.Time) ([]TaskPlanRow, error) {
+	rows, err := d.pool.Query(ctx, recentlyDecidedTaskPlansSQL, conversation, since)
+	if err != nil {
+		return nil, err
+	}
+	return scanTaskPlans(rows)
+}
+
+const hasOpenTaskPlanSQL = `SELECT EXISTS(SELECT 1 FROM task_plans WHERE conversation = $1 AND state = 'open')`
+
+// HasOpenTaskPlan checks for a pending decision without fetching any task payloads.
+func (d *DB) HasOpenTaskPlan(ctx context.Context, conversation string) (bool, error) {
+	var found bool
+	err := d.pool.QueryRow(ctx, hasOpenTaskPlanSQL, conversation).Scan(&found)
+	return found, err
+}
+
+// OpenTaskPlansForConversation lists only undecided plans, oldest first.
+func (d *DB) OpenTaskPlansForConversation(ctx context.Context, conversation string) ([]TaskPlanRow, error) {
+	rows, err := d.pool.Query(ctx, `SELECT id, conversation, tasks, state, created_at, updated_at FROM task_plans
+		WHERE conversation = $1 AND state = 'open' ORDER BY created_at`, conversation)
+	if err != nil {
+		return nil, err
+	}
+	return scanTaskPlans(rows)
+}
+
+const startedQueuedTaskPlansSQL = `SELECT id, conversation, tasks, state, created_at, updated_at FROM task_plans
+		WHERE conversation = $1 AND state = 'started' AND has_queue IS NOT FALSE
+		AND COALESCE(has_queue, jsonb_path_exists(tasks, '$[*].queue ? (@.type() == "object")'))
+		ORDER BY created_at`
+
+// StartedQueuedTaskPlans lists started plans that can occupy queue slots. Match the
+// partial index and inspect JSON only for older writers that left has_queue NULL.
+func (d *DB) StartedQueuedTaskPlans(ctx context.Context, conversation string) ([]TaskPlanRow, error) {
+	rows, err := d.pool.Query(ctx, startedQueuedTaskPlansSQL, conversation)
 	if err != nil {
 		return nil, err
 	}
@@ -143,6 +197,25 @@ func (d *DB) TaskPlansMadeSinceWindow(ctx context.Context, since time.Time, limi
 func (d *DB) StartedTaskPlansForTodo(ctx context.Context, todoID string) ([]TaskPlanRow, error) {
 	rows, err := d.pool.Query(ctx, `SELECT id, conversation, tasks, state, created_at, updated_at FROM task_plans
 		WHERE state = 'started' AND tasks @> jsonb_build_array(jsonb_build_object('todo_id', $1::text))`, todoID)
+	if err != nil {
+		return nil, err
+	}
+	return scanTaskPlans(rows)
+}
+
+// StartedTaskPlansForTodos reads every started plan with an exact execution binding for any of todoIDs, including
+// ambiguous matches. A plan is returned once even when several of its tasks match. No ids: none, without asking.
+func (d *DB) StartedTaskPlansForTodos(ctx context.Context, todoIDs []string) ([]TaskPlanRow, error) {
+	if len(todoIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := d.pool.Query(ctx, `SELECT id, conversation, tasks, state, created_at, updated_at FROM task_plans p
+		WHERE p.state = 'started' AND EXISTS (
+			SELECT 1 FROM jsonb_array_elements(
+				CASE WHEN jsonb_typeof(p.tasks) = 'array' THEN p.tasks ELSE '[]'::jsonb END
+			) task
+			WHERE task->>'todo_id' = ANY($1)
+		)`, todoIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -446,6 +519,7 @@ func (d *DB) compareTaskQueue(ctx context.Context, id string, index int, todoID 
 
 const unstartedQueueTodo = `SELECT 1 FROM todos WHERE id = $1 AND plan_id = $2 AND origin <> ''
 	AND done_at IS NULL AND done_by <> 'cancelled' AND start_error = ''
+	AND (someday_until IS NULL OR someday_until <= now())
 	AND (reopened_at IS NULL OR reopened_at <= $3)`
 
 // UnstartedQueuedTodo reads durable eligibility immediately before dispatch.
@@ -534,40 +608,49 @@ func feedBody(f FeedRow) []byte {
 }
 
 func insertFeed(ctx context.Context, tx pgx.Tx, f FeedRow) error {
+	return insertFeedCausal(ctx, tx, &f)
+}
+
+// insertFeedCausal inserts f and writes the allocated causal anchor back into f so a caller
+// that broadcasts or returns the row publishes the same anchor the read paths serve.
+func insertFeedCausal(ctx context.Context, tx pgx.Tx, f *FeedRow) error {
 	if f.Kind == "report" && f.Ref != "" {
 		w, _ := ctx.Value(dispatchWriter{}).(dispatchWriter)
 		if err := checkDispatchWriter(ctx, tx, f.Ref, w.machine, w.session); err != nil {
 			return err
 		}
 	}
+	if _, _, err := feedCausalForInsert(ctx, tx, f); err != nil {
+		return err
+	}
 	// sent_at mirrors body.sent_at (0390) so that Feed finds the sent cards by index.
-	_, err := tx.Exec(ctx, `INSERT INTO assistant_feed (id, conversation, at, kind, ref, body, sent_at)
-		VALUES ($1, $2, $3, $4, $5, $6, ($6::jsonb->>'sent_at')::timestamptz)`,
-		f.ID, f.Conversation, f.At, f.Kind, f.Ref, feedBody(f))
+	_, err := tx.Exec(ctx, `INSERT INTO assistant_feed (id, conversation, at, kind, ref, body, sent_at, turn_id, after_item_id, causal_seq, causal_epoch)
+		VALUES ($1, $2, $3, $4, $5, $6, ($6::jsonb->>'sent_at')::timestamptz, $7, $8, $9, $10)`,
+		f.ID, f.Conversation, f.At, f.Kind, f.Ref, feedBody(*f), f.TurnID, f.AfterItemID, f.CausalSeq, f.CausalEpoch)
 	return err
 }
 
 // Feed lists a conversation's items after since (zero: from the start), oldest first, at most limit, and the
 // older message, plan, and machine handoff cards that changed after since, at their original positions.
 func (d *DB) Feed(ctx context.Context, conversation string, since time.Time, limit int) ([]FeedRow, error) {
-	q := `SELECT id, conversation, at, kind, ref, body FROM assistant_feed
+	q := `SELECT ` + feedColumns + ` FROM assistant_feed
 		WHERE conversation = $1 AND at > $2 ORDER BY at, id LIMIT $3`
 	if !since.IsZero() {
 		// From the start there is nothing put in before since; the sent half would read every sent card for none.
 		q = `(` + q + `)
 		UNION ALL
-		(SELECT id, conversation, at, kind, ref, body FROM assistant_feed
+		(SELECT ` + feedColumns + ` FROM assistant_feed
 			WHERE conversation = $1 AND kind = 'message' AND sent_at > $2 AND at <= $2)
 		UNION ALL
-		(SELECT id, conversation, at, kind, ref, body FROM assistant_feed
+		(SELECT ` + feedColumns + ` FROM assistant_feed
 			WHERE conversation = $1 AND kind = 'message' AND updated_at > $2 AND at <= $2
 			AND (sent_at IS NULL OR sent_at <= $2))
 		UNION ALL
-		(SELECT f.id, f.conversation, f.at, f.kind, f.ref, f.body FROM task_plans p
+		(SELECT ` + feedColumnsAliased("f") + ` FROM task_plans p
 			JOIN assistant_feed f ON f.ref = p.id AND f.conversation = p.conversation
 			WHERE p.conversation = $1 AND f.kind = 'plan' AND f.at <= $2 AND p.updated_at > $2)
 		UNION ALL
-		(SELECT id, conversation, at, kind, ref, body FROM assistant_feed
+		(SELECT ` + feedColumns + ` FROM assistant_feed
 			WHERE conversation = $1 AND kind = 'machine_handoff' AND updated_at > $2 AND at <= $2)
 		ORDER BY at, id LIMIT $3`
 	}
@@ -580,7 +663,7 @@ func (d *DB) Feed(ctx context.Context, conversation string, since time.Time, lim
 
 // FeedItem is one item by its id; nil when there is none.
 func (d *DB) FeedItem(ctx context.Context, id string) (*FeedRow, error) {
-	rows, err := d.pool.Query(ctx, `SELECT id, conversation, at, kind, ref, body FROM assistant_feed WHERE id = $1`, id)
+	rows, err := d.pool.Query(ctx, `SELECT `+feedColumns+` FROM assistant_feed WHERE id = $1`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -594,7 +677,7 @@ func (d *DB) FeedItem(ctx context.Context, id string) (*FeedRow, error) {
 // TodayFeed finds the local date's overview in the first listed conversation that has one.
 // The kind and ref use the same index as FeedByRef, independent of feed paging or a time zone change.
 func (d *DB) TodayFeed(ctx context.Context, conversations []string, date string) (*FeedRow, error) {
-	rows, err := d.pool.Query(ctx, `SELECT id, conversation, at, kind, ref, body FROM assistant_feed f
+	rows, err := d.pool.Query(ctx, `SELECT `+feedColumnsAliased("f")+` FROM assistant_feed f
 		WHERE kind = 'today' AND ref = $2 AND conversation = ANY($1) AND NOT body ? 'sent_at'
 		AND NOT EXISTS (SELECT 1 FROM settings s CROSS JOIN LATERAL jsonb_each(s.value) entry
 			WHERE s.key = $3 AND entry.value->>'session_id' = f.conversation)
@@ -614,7 +697,7 @@ func (d *DB) TodayFeed(ctx context.Context, conversations []string, date string)
 const markFeedSentSQL = `UPDATE assistant_feed SET body = body || $4::jsonb,
 		sent_at = ((body || $4::jsonb)->>'sent_at')::timestamptz
 	WHERE kind = $1 AND ref = $2 AND at <= $3 AND NOT body ? 'sent_at'
-	RETURNING id, conversation, at, kind, ref, body`
+	RETURNING ` + feedColumns
 
 // MarkFeedSent merges patch into the body of the items of kind about ref put in at or before at that have no
 // sent_at yet (the column follows the body), and returns them as they are now.
@@ -626,10 +709,29 @@ func (d *DB) MarkFeedSent(ctx context.Context, kind, ref string, at time.Time, p
 	return scanFeed(rows)
 }
 
+// unsentFeedByRefsSQL is UnsentFeedByRefs's query. Its WHERE matches the partial index assistant_feed_unsent
+// (migrations/0392), so filing and reopen broadcasts never scan the whole feed.
+const unsentFeedByRefsSQL = `SELECT ` + feedColumns + ` FROM assistant_feed
+	WHERE kind = $1 AND ref = ANY($2) AND NOT body ? 'sent_at'
+	ORDER BY at ASC, id ASC`
+
+// UnsentFeedByRefs returns the items of kind about any of refs that have no sent_at yet, oldest first,
+// through assistant_feed_unsent.
+func (d *DB) UnsentFeedByRefs(ctx context.Context, kind string, refs []string) ([]FeedRow, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	rows, err := d.pool.Query(ctx, unsentFeedByRefsSQL, kind, refs)
+	if err != nil {
+		return nil, err
+	}
+	return scanFeed(rows)
+}
+
 // feedByRefSQL is FeedByRef's query. Its WHERE matches the partial index assistant_feed_unsent (migrations/0392), as
 // markFeedSentSQL's does: only a message card ever gets sent_at, so for every other kind the predicate leaves nothing
 // out, and a to-do's history is read off the index instead of the whole feed, which is never pruned.
-const feedByRefSQL = `SELECT id, conversation, at, kind, ref, body FROM assistant_feed
+const feedByRefSQL = `SELECT ` + feedColumns + ` FROM assistant_feed
 	WHERE kind = ANY($1) AND ref = $2 AND NOT body ? 'sent_at'
 	ORDER BY at DESC, id DESC LIMIT $3`
 
@@ -689,10 +791,21 @@ func scanFeed(rows pgx.Rows) ([]FeedRow, error) {
 	for rows.Next() {
 		var f FeedRow
 		var body []byte
-		if err := rows.Scan(&f.ID, &f.Conversation, &f.At, &f.Kind, &f.Ref, &body); err != nil {
+		var turnID, afterItemID sql.NullString
+		var causalSeq, causalEpoch sql.NullInt64
+		if err := rows.Scan(&f.ID, &f.Conversation, &f.At, &f.Kind, &f.Ref, &body,
+			&turnID, &afterItemID, &causalSeq, &causalEpoch); err != nil {
 			return nil, err
 		}
 		f.Body = body
+		f.TurnID = turnID.String
+		f.AfterItemID = afterItemID.String
+		if causalSeq.Valid {
+			f.CausalSeq = causalSeq.Int64
+		}
+		if causalEpoch.Valid {
+			f.CausalEpoch = causalEpoch.Int64
+		}
 		out = append(out, f)
 	}
 	return out, rows.Err()

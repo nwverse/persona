@@ -153,6 +153,18 @@ describe("core/conversation.task-tray placements (#28869 Phase 8-2)", () => {
     });
   });
 
+  it("ignores region limit (including 0 and 1) because Web task tray has no More menu", () => {
+    const capped = projectConversationTaskTray(makeTraySnapshot({ limit: 2 }), "regular");
+    expect(capped.showBar).toBe(true);
+    expect(capped.capsuleOrder).toEqual(["needs", "running", "verify", "parked", "review", "finished", "wrapup", "summary"]);
+
+    const zero = projectConversationTaskTray(makeTraySnapshot({ limit: 0 }), "regular");
+    expect(zero).toEqual({
+      showBar: true,
+      capsuleOrder: ["needs", "running", "verify", "parked", "review", "finished", "wrapup", "summary"],
+    });
+  });
+
   it("applies projected order & visibility in AssistantActionBar and safely closes hidden trays while keeping next_unanswered intact", async () => {
     // 1. Default unadopted order renders needs then running.
     await act(async () => {

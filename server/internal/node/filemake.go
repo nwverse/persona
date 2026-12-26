@@ -2,21 +2,20 @@ package node
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/machineops/local/machinefile"
+	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
+	"github.com/nwverse/persona/server/internal/node/machineops/local/fileinfo"
+	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -27,15 +26,6 @@ import (
 
 // maxWriteBytes caps file.write: the editor opens text files up to 1 MB; the rest is room for a longer save.
 const maxWriteBytes = 4 << 20
-
-// The most a zip takes: as many files and bytes (before compression) as a folder upload may bring.
-const (
-	maxZipFiles = 20000
-	maxZipBytes = proto.MaxDirUploadBytes
-)
-
-// zipTempMaxAge: a zip made for a download is removed once it is this old (the next zip and the node's start look).
-const zipTempMaxAge = time.Hour
 
 // zipTempBase is the fixed download-zip staging directory. The literal stays in
 // this file for the archguard temp-name allowlist (TestNoFixedNamesUnderTempDir);
@@ -76,14 +66,14 @@ func (n *Node) fileMake(ctx context.Context, method string, params json.RawMessa
 		if p.OperationID == "" {
 			return n.zipPaths(ctx, p.Paths, p.Cwd, p.Dir, p.Name, nil)
 		}
-		return n.runFileOperation(p.OperationID, "zip", func(report *fileOperationReporter) (any, error) {
+		return n.runFileOperation(p.OperationID, "zip", func(report *filelocal.OperationReporter) (any, error) {
 			return n.zipPaths(ctx, p.Paths, p.Cwd, p.Dir, p.Name, report)
 		})
 	case methodFileCopy: // filecopy.go
 		if p.OperationID == "" {
 			return n.copyFiles(ctx, p.Paths, p.Cwd, p.Dir, p.Conflict, nil)
 		}
-		return n.runFileOperation(p.OperationID, "copy", func(report *fileOperationReporter) (any, error) {
+		return n.runFileOperation(p.OperationID, "copy", func(report *filelocal.OperationReporter) (any, error) {
 			return n.copyFiles(ctx, p.Paths, p.Cwd, p.Dir, p.Conflict, report)
 		})
 	case methodFileOperation:
@@ -100,7 +90,7 @@ func (n *Node) fileMake(ctx context.Context, method string, params json.RawMessa
 
 // makeDir makes folder name in dir; a taken name is CodeExists.
 func (n *Node) makeDir(dir, cwd, name string) (string, error) {
-	if err := checkName(name); err != nil {
+	if err := machinefile.CheckEntryName(name); err != nil {
 		return "", err
 	}
 	shown, real, err := n.writableDir(dir, cwd)
@@ -117,7 +107,7 @@ func (n *Node) makeDir(dir, cwd, name string) (string, error) {
 		}
 		return "", err
 	}
-	return inFolder(shown, name), nil
+	return machinefile.InFolder(shown, name), nil
 }
 
 // fileWritten is file.write's answer: the file as it is now, for the next save's check.
@@ -130,7 +120,7 @@ type fileWritten struct {
 
 // errChanged: the file is not the version the app opened; nothing was written. data: the file's revision and time now.
 func errChanged(st os.FileInfo) error {
-	data, _ := json.Marshal(map[string]any{"revision": fileRevision(st), "mtime": st.ModTime()})
+	data, _ := json.Marshal(map[string]any{"revision": workspace.FileRevision(st), "mtime": st.ModTime()})
 	return &rpc.Error{Code: proto.CodeFileChanged, Message: "the file changed on the computer since it was opened", Data: data}
 }
 
@@ -148,7 +138,7 @@ func (n *Node) writeText(p fileMakeParams) (*fileWritten, error) {
 	}
 	if p.Create {
 		dir, name := nodekit.SplitExactPath(p.Path)
-		if err := checkName(name); err != nil {
+		if err := machinefile.CheckEntryName(name); err != nil {
 			return nil, err
 		}
 		if dir == "" {
@@ -173,7 +163,7 @@ func (n *Node) writeText(p fileMakeParams) (*fileWritten, error) {
 			_ = os.Remove(path)
 			return nil, err
 		}
-		return written(inFolder(shown, name), path)
+		return written(machinefile.InFolder(shown, name), path)
 	}
 	shown := p.Path
 	asked := n.resolvePath(shown, p.Cwd)
@@ -196,11 +186,11 @@ func (n *Node) writeText(p fileMakeParams) (*fileWritten, error) {
 	if !machinefile.EditCASAllowed(machinefile.EditCASInput{
 		Force:           p.Force,
 		OpenedRevision:  p.Revision,
-		CurrentRevision: fileRevision(st),
+		CurrentRevision: workspace.FileRevision(st),
 	}) {
 		// Revision drifted: accept only when the bytes still hash to what the
 		// editor opened (a touch changed the mtime but not the content).
-		if p.SHA256 == "" || !sameHash(real, p.SHA256) {
+		if p.SHA256 == "" || !machinefile.FileMatchesSHA256(real, p.SHA256, maxWriteBytes) {
 			return nil, errChanged(st)
 		}
 	}
@@ -225,49 +215,25 @@ func (n *Node) writeText(p fileMakeParams) (*fileWritten, error) {
 		return nil, err
 	}
 	// Changed while the bytes were written: leave it.
-	if now, err := os.Stat(real); err == nil && !p.Force && !sameFileRead(st, now) {
+	if now, err := os.Stat(real); err == nil && !p.Force && !nodekit.SameFileRead(st, now) {
 		return nil, errChanged(now)
 	}
 	if err := os.Rename(tmp.Name(), real); err != nil {
 		return nil, err
 	}
-	pastRevision(real, st)
+	filelocal.PastRevision(real, st)
 	return written(shown, real)
 }
 
-// pastRevision moves a new version's mtime past the old one's when the two would share a revision. A coarse clock (a
-// Linux file system stamps mtimes at the kernel's tick, HFS+ to the second) can give a save of the same size the
-// mtime the opened version had, and an editor still on that version would then overwrite it unasked.
-func pastRevision(real string, old os.FileInfo) {
-	for _, d := range []time.Duration{time.Microsecond, time.Second} {
-		now, err := os.Stat(real)
-		if err != nil || fileRevision(now) != fileRevision(old) {
-			return
-		}
-		_ = os.Chtimes(real, time.Time{}, old.ModTime().Add(d)) // zero atime: left as it is
-	}
-}
+// pastRevision forwards to machineops/local.PastRevision for callers in the root package.
+func pastRevision(real string, old os.FileInfo) { filelocal.PastRevision(real, old) }
 
 func written(shown, real string) (*fileWritten, error) {
 	st, err := os.Stat(real)
 	if err != nil {
 		return nil, err
 	}
-	return &fileWritten{Path: shown, Size: st.Size(), Revision: fileRevision(st), ModTime: st.ModTime()}, nil
-}
-
-// sameHash: the file's bytes hash to want (hex SHA-256).
-func sameHash(path, want string) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, io.LimitReader(f, maxWriteBytes+1)); err != nil {
-		return false
-	}
-	return strings.EqualFold(hex.EncodeToString(h.Sum(nil)), want)
+	return &fileWritten{Path: shown, Size: st.Size(), Revision: workspace.FileRevision(st), ModTime: st.ModTime()}, nil
 }
 
 // fileZipped is file.zip's answer.
@@ -307,14 +273,11 @@ func (n *Node) readEntry(path, cwd string) (string, error) {
 	return real, nil
 }
 
-// errNoPermissions: Windows has no permission bits for the file page to change.
-var errNoPermissions = &rpc.Error{Code: "unsupported", Message: "this computer has no Unix permissions to change"}
-
 // changeMode sets a file's or folder's permission bits (#5831): 0–0777 only (no setuid, setgid or sticky from the phone),
 // where the home takes changes; a link changes what it leads to (as chmod does). Answers the bits now.
 func (n *Node) changeMode(path, cwd string, mode *int) (map[string]any, error) {
 	if runtime.GOOS == "windows" {
-		return nil, errNoPermissions
+		return nil, &rpc.Error{Code: "unsupported", Message: "this computer has no Unix permissions to change"}
 	}
 	if mode == nil || *mode < 0 || *mode > 0o777 {
 		return nil, errors.New("mode must be from 0 to 0777")
@@ -347,5 +310,5 @@ func (n *Node) changeMode(path, cwd string, mode *int) (map[string]any, error) {
 	if n.logger != nil {
 		n.logger.Printf("permissions changed from the phone: %s %o", real, st.Mode().Perm())
 	}
-	return map[string]any{"path": shown, "mode": unixMode(st.Mode())}, nil
+	return map[string]any{"path": shown, "mode": fileinfo.UnixMode(st.Mode())}, nil
 }

@@ -67,6 +67,12 @@ describe("startupMatcher", () => {
     for (const key of ["settings.theme", "settings.avata", "todos.stage", "todos.kicker_plan", "other.avatar"]) expect(inStartup(key), key).toBe(false);
   });
 
+  it("leaves out one key of a listed namespace, and no other that begins like it", () => {
+    const matcher = startupMatcher(["!common.back", "common", "settings.avatar", "!settings.avatar_hint"]);
+    for (const key of ["common.ok", "common.back_to_chat", "settings.avatar", "settings.avatar_one"]) expect(matcher(key), key).toBe(true);
+    for (const key of ["common.back", "common.back_one", "common.back_other", "settings.avatar_hint"]) expect(matcher(key), key).toBe(false);
+  });
+
   it("takes nothing from an empty list", () => {
     expect(startupMatcher([])("common.ok")).toBe(false);
   });
@@ -348,9 +354,16 @@ describe("startupMatcher", () => {
     for (const key of ["start_cause_", "handoff_wake_"]) {
       expect(configured(`assistant-tasks.${key}`), key).toBe(true);
     }
-    for (const key of ["plan_start", "plan_waiting", "today_title", "workspace", "perm_default", "dispatch_reason_first", "review_title"]) {
+    for (const key of ["plan_start", "plan_waiting", "today_title", "workspace", "perm_inherited", "dispatch_reason_first", "review_title"]) {
       expect(configured(`assistant-tasks.${key}`), key).toBe(false);
     }
+  });
+
+  it("keeps aggregated background review copy out of the first-screen catalog", () => {
+    const configured = startupMatcher(startup);
+    expect(startup).not.toContain("chat-delegate.review_group_");
+    expect(configured("chat-delegate.review_group_same")).toBe(false);
+    expect(configured("chat-delegate.review_group_mixed")).toBe(false);
   });
 
   it("keeps settings-labs copy off the first screen", () => {

@@ -981,8 +981,7 @@ func TestArtifactsMemberHubForwardingAndAdmin409(t *testing.T) {
 	center.public.mu.Lock()
 	center.public.id = "center-hub"
 	center.public.mu.Unlock()
-	center.mesh.running = true
-	center.mesh.group = meshGroup{Center: "center-hub", Term: 1}
+	center.peerComponent().SetRunningGroup(true, meshGroup{Center: "center-hub", Term: 1})
 
 	// Publish one site on center Hub.
 	humanTok := artifactTestDevice(t, store, db.DeviceToken{Name: "web", Kind: "web", Role: roleFull})
@@ -1027,7 +1026,7 @@ func TestArtifactsMemberHubForwardingAndAdmin409(t *testing.T) {
 	sitePath := strings.TrimPrefix(pOut.Artifact.URL, "https://pages.example.com")
 
 	// Set up a member hub forwarding to center.servePeerHTTP.
-	member := &Hub{
+	member := withLive(&Hub{
 		cfg: &Config{
 			dir:       t.TempDir(),
 			PublicURL: "https://app.example.com",
@@ -1035,10 +1034,9 @@ func TestArtifactsMemberHubForwardingAndAdmin409(t *testing.T) {
 		},
 		logger: log.New(io.Discard, "", 0),
 		store:  newMeshStore(),
-	}
+	})
 	member.public.id = "member-hub"
-	member.mesh.running = true
-	member.mesh.group = meshGroup{Center: "center-hub", Term: 1}
+	member.peerComponent().SetRunningGroup(true, meshGroup{Center: "center-hub", Term: 1})
 	setAdmin(member, AdminConfig{Access: accessAny})
 	link := &peerLink{H: member, HubID: "center-hub", Ctx: ctx}
 	member.setupPeerHTTP(link)
@@ -1047,8 +1045,8 @@ func TestArtifactsMemberHubForwardingAndAdmin409(t *testing.T) {
 		center.servePeerHTTP(rw, req)
 		return rw.Result(), nil
 	})
-	member.mesh.links = map[string]*peerLink{"center-hub": link}
-	member.mesh.view.Store(&meshView{self: "member-hub", hubs: map[string]*viewHub{"center-hub": {next: "center-hub", reachable: true}}})
+	member.peerComponent().SetLink("center-hub", link)
+	member.mesh.view.Store(newTopologyView("member-hub", map[string]*topologyViewHub{"center-hub": {Next: "center-hub", Reachable: true}}))
 	memberHandler := member.routes()
 
 	// Member hub serves published site via mesh forward to center Hub.
@@ -1433,12 +1431,12 @@ func TestArtifactsPermanentDeleteUniform404GCAndAudit(t *testing.T) {
 		t.Fatalf("SweepArtifactGarbage: %v", err)
 	}
 	for _, sha := range swept {
-		h.removeArtifactBlob(sha)
+		h.artifacts.blobs.Remove(h.cfg.dir, sha)
 	}
-	if h.artifactBlobExistsOnDisk(shaExcl) || h.artifactBlobExistsOnDisk(shaDraft) {
+	if h.artifacts.blobs.Exists(h.cfg.dir, shaExcl) || h.artifacts.blobs.Exists(h.cfg.dir, shaDraft) {
 		t.Fatalf("exclusive blobs were not removed from disk after sweep")
 	}
-	if !h.artifactBlobExistsOnDisk(shaShared) {
+	if !h.artifacts.blobs.Exists(h.cfg.dir, shaShared) {
 		t.Fatalf("shared blob was removed from disk while art2 still references it")
 	}
 	// Surviving art2 continues serving normally.

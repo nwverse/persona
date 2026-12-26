@@ -22,38 +22,65 @@ func (h *Manager) builtinAutoHandoffMarket() (string, bool) {
 
 // autoHandoffEligible reports whether p is a persisted SourceBuiltin installation
 // the hub may hand off to the official market without an owner confirmation.
-// Every condition here is fail-closed: a fresh or disabled hub, a shell, a
-// bootstrap failure, a pending grant, a module switch or a proxy row never
-// becomes an automatic candidate.
 func (h *Manager) autoHandoffEligible(p *extension.Extension) bool {
-	if p == nil || p.Record.Source != extension.SourceBuiltin {
-		return false
+	return p != nil && p.Record.Source == extension.SourceBuiltin && h.builtinHandoffHold(p) == ""
+}
+
+// builtinHandoffHold is why the hub does not hand built-in p off to the
+// official market by itself, "" when it may. Every condition is fail-closed: a
+// fresh or disabled hub, a shell, a bootstrap failure, a pending grant, a module
+// switch or a proxy row never becomes an automatic candidate.
+func (h *Manager) builtinHandoffHold(p *extension.Extension) string {
+	r, reg := p.Record, h.extensions.reg
+	if h.extensions.voice != nil && h.extensions.isVoice(p) {
+		return handoffHubJSON // its id, switch and upstreams are the file's
 	}
-	r := p.Record
-	reg := h.extensions.reg
-	if !reg.AutoBuiltinHandoffOptedIn(r.ID) {
-		return false
+	hold := autoHandoffHold(autoHandoffFacts{
+		OptedIn:        reg.AutoBuiltinHandoffOptedIn(r.ID),
+		PersistedRow:   !r.MemoryOnlyBuiltin(), // the first owner edit creates the row
+		Enabled:        r.Enabled,
+		Finalized:      !r.InstalledAt.IsZero() && !r.UpdatedAt.IsZero(), // an uninstalled shell keeps UpdatedAt zero
+		BootstrapOK:    !p.ReadOnly(),
+		NoPendingGrant: p.PendingBuiltin == nil,
+		NotSuperseded:  !r.SupersedesPackage(),
+		ModuleOn:       !reg.ModuleHeld(r.ID),
+		NotReadOnly:    !p.ReadOnly(),
+	})
+	if hold == handoffManual && !reg.CanHandoffBuiltin(r.ID) {
+		return handoffBuiltinOnly
 	}
-	// A real persisted row: the bootstrap writes InstalledAt and UpdatedAt
-	// together; an uninstalled shell keeps InstalledAt with UpdatedAt zero.
-	if r.InstalledAt.IsZero() || r.UpdatedAt.IsZero() {
-		return false
-	}
-	if !r.Enabled || p.PendingBuiltin != nil || r.SupersedesPackage() || p.ReadOnly() {
-		return false
-	}
-	if reg.ModuleHeld(r.ID) {
-		return false
+	if hold != "" {
+		return hold
 	}
 	// The live registry state must match a persisted SourceBuiltin row of the
-	// same installation. A memory-only registration or a row another actor
-	// replaced is not an automatic candidate.
+	// same installation. A row another actor replaced is not an automatic
+	// candidate.
 	stored := reg.PersistedBuiltinRow(context.Background(), r.ID)
-	if stored == nil || !stored.Enabled || stored.UpdatedAt.IsZero() ||
-		!stored.InstalledAt.Equal(r.InstalledAt) {
-		return false
+	if stored == nil || !stored.Enabled || stored.UpdatedAt.IsZero() || !stored.InstalledAt.Equal(r.InstalledAt) {
+		return handoffBlocked
 	}
-	return true
+	return ""
+}
+
+// marketHandoff is where built-in p stands on its way to the official market
+// (ExtensionView.MarketHandoff), "" for any other extension. up is its newer
+// version when found: its state says it all.
+func (h *Manager) marketHandoff(p *extension.Extension, up ExtensionUpgrade, found bool) string {
+	if p.Record.Source != extension.SourceBuiltin {
+		return ""
+	}
+	if found {
+		return up.State
+	}
+	if hold := h.builtinHandoffHold(p); hold != "" {
+		return hold
+	}
+	if mid, ok := h.builtinAutoHandoffMarket(); ok {
+		if _, _, err := h.marketEntry(mid, p.Record.ID); err == nil {
+			return upgradeIncompatible // listed, but that package cannot take the built-in's place
+		}
+	}
+	return handoffNotOffered
 }
 
 // upgradeMarketFor returns the market an installed extension upgrades from and

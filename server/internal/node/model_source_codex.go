@@ -5,14 +5,15 @@ import (
 	"errors"
 	"os"
 
-	"github.com/nwverse/persona/server/internal/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 const modelSourceBinEnv = modelswitch.ModelSourceBinEnv
 
-// The pure Codex provider-source resolution lives in agentexec/modelswitch; the
+// The pure Codex provider-source resolution lives in node/agentexec/modelswitch; the
 // open-shaped TOML configuration tree lives in modelhttp (a core package, where
 // the untyped config map is allowed). These package aliases keep the node call
 // sites and white-box tests unchanged.
@@ -42,7 +43,7 @@ func ModelSourceLaunch(args []string) error {
 	if err := guardCodexWritableSymlinks(context.Background(), argv, env, cwd, home); err != nil {
 		return err
 	}
-	exe, env, err = codexStartProgram(exe, true, env)
+	exe, env, err = codexstart.StartProgram(exe, true, env)
 	if err != nil {
 		return err
 	}

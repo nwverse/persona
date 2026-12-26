@@ -20,6 +20,28 @@ func TestConformance(t *testing.T) {
 	if err := wire.ValidateJSON("Manifest", manifest); err != nil {
 		t.Fatalf("manifest schema validation failed: %v", err)
 	}
+	var parsed struct {
+		Contributes struct {
+			UI []struct {
+				ID        string `json:"id"`
+				Placement string `json:"placement"`
+				Icon      string `json:"icon"`
+			} `json:"ui"`
+		} `json:"contributes"`
+	}
+	if err := json.Unmarshal(manifest, &parsed); err != nil {
+		t.Fatalf("unmarshal manifest: %v", err)
+	}
+	if len(parsed.Contributes.UI) != 1 {
+		t.Fatalf("expected 1 UI contribution, got %d", len(parsed.Contributes.UI))
+	}
+	uiItem := parsed.Contributes.UI[0]
+	if uiItem.ID != app.ExtensionID || uiItem.Placement != "extension_page" {
+		t.Fatalf("expected UI entry %q with placement extension_page, got %+v", app.ExtensionID, uiItem)
+	}
+	if uiItem.Icon != "" {
+		t.Fatalf("extension_page must not declare nav_page-only icon, got %q", uiItem.Icon)
+	}
 	exttest.Check(t, manifest, exttest.Serve(t, program()))
 }
 
@@ -72,7 +94,14 @@ func TestMultiBotLifecycleReceiptsAndSealing(t *testing.T) {
 			"permit_mode": "ask_owner",
 			"default_shadow": true,
 			"meeting_auto_join": true,
-			"meeting_title_keywords": ["复盘", "Postmortem"]
+			"meeting_title_keywords": ["复盘", "Postmortem"],
+			"meeting_qa_enabled": true,
+			"meeting_wake_keywords": ["小助", "helper"],
+			"meeting_qa_cooldown_sec": 12,
+			"meeting_space": "meeting-room",
+			"meeting_launcher": "fast-launcher",
+			"meeting_model": "fast-model",
+			"meeting_effort": "low"
 		}`),
 	})
 	firstRes, err := mcpHandler(ctx, "do", do1Raw)
@@ -182,11 +211,68 @@ func TestMultiBotLifecycleReceiptsAndSealing(t *testing.T) {
 	if !strings.Contains(listText, "oncall-bot") || !strings.Contains(listText, "review-bot") || !strings.Contains(listText, "dynamic-oncall") {
 		t.Fatalf("missing expected bots/rules in list output: %s", listText)
 	}
+	for _, want := range []string{`"qa_enabled": true`, `"小助"`, `"qa_cooldown_sec": 12`, `"meeting-room"`, `"fast-launcher"`, `"fast-model"`, `"low"`} {
+		if !strings.Contains(listText, want) {
+			t.Fatalf("expected meeting Q&A field %s in feishubots_list output: %s", want, listText)
+		}
+	}
 
-	// 6. Render declarative UI page and validate against Persona's View schema.
+	// Verify UI action rejects invalid meeting_qa_cooldown_sec and saves valid Q&A fields.
+	badUIRes, err := prog.UI[app.ExtensionID].Action(ctx, &ext.UIRequest{
+		UIParams: wire.UIParams{
+			Contribution: app.ExtensionID,
+			Action:       "save_bot",
+			Values: map[string]string{
+				"bot_id":                  "review-bot",
+				"meeting_qa_cooldown_sec": "not-a-number",
+			},
+		},
+	})
+	if err != nil || !strings.Contains(badUIRes.Toast, "失败") {
+		t.Fatalf("expected UI validation error for non-integer cooldown, got %+v, %v", badUIRes, err)
+	}
+	goodUIRes, err := prog.UI[app.ExtensionID].Action(ctx, &ext.UIRequest{
+		UIParams: wire.UIParams{
+			Contribution: app.ExtensionID,
+			Action:       "save_bot",
+			Values: map[string]string{
+				"bot_id":                  "review-bot",
+				"meeting_qa_enabled":      "true",
+				"meeting_wake_keywords":   "reviewer, 评审助手",
+				"meeting_qa_cooldown_sec": "15",
+				"meeting_space":           "rev-space",
+				"meeting_launcher":        "rev-launcher",
+				"meeting_model":           "rev-model",
+				"meeting_effort":          "minimal",
+			},
+		},
+	})
+	if err != nil || strings.Contains(goodUIRes.Toast, "失败") {
+		t.Fatalf("UI save_bot with meeting Q&A fields failed: %+v, %v", goodUIRes, err)
+	}
+
+	// 6. Render declarative UI page and validate against Persona's View schema
+	// (including enabled bots that display caution/danger status badges).
+	if _, err := prog.UI[app.ExtensionID].Action(ctx, &ext.UIRequest{
+		UIParams: wire.UIParams{
+			Contribution: app.ExtensionID,
+			Action:       "toggle_bot",
+			Values:       map[string]string{"bot_id": "review-bot"},
+		},
+	}); err != nil {
+		t.Fatalf("toggle review-bot failed: %v", err)
+	}
 	view, err := prog.UI[app.ExtensionID].Render(ctx, &ext.UIRequest{UIParams: wire.UIParams{Contribution: app.ExtensionID}})
 	if err != nil {
 		t.Fatalf("ui render failed: %v", err)
+	}
+	if view.Layout != wire.LayoutSplit {
+		t.Fatalf("expected LayoutSplit, got %q", view.Layout)
+	}
+	for _, sec := range view.Sections {
+		if sec.Collapsible == wire.SectionFoldFlagTrue {
+			t.Fatalf("section %q must not set Collapsible=true on LayoutSplit view", sec.Key)
+		}
 	}
 	viewJSON, _ := json.Marshal(view)
 	if err := exttest.CheckView(viewJSON, false); err != nil {

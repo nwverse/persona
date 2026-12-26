@@ -9,8 +9,9 @@ import {
 } from '../core/HubCompat';
 import { MAX_VIA_CANDIDATES, canonicalUrlKey, isAllowedAltAddress, isLanAltUrl, normalizeViaHttpsUrl } from '../core/MeshPairing';
 import { SocketReceiveBuffer } from '../core/SocketReceiveBuffer';
-import { isMeasuredRequest, urlTemplate } from '../core/NetworkTelemetry';
-import type { HttpRequestTelemetryInput, SocketLifecycle } from '../core/NetworkTelemetry';
+import { ReconnectEpochFence } from '../core/ReconnectEpochFence';
+import { isMeasuredRequest, isSocketCloseCode, urlTemplate } from '../core/NetworkTelemetry';
+import type { HttpRequestTelemetryInput, LinkSwitchReason, SocketEnd, SocketLifecycle } from '../core/NetworkTelemetry';
 import { TransportBackpressureQueue } from '../core/TransportBackpressure';
 import type { OutboundFrameReplaceCategory } from '../core/TransportBackpressure';
 import { NativeScreenVideo } from './NativeScreenVideo';
@@ -113,6 +114,8 @@ export class EndpointConfig {
   readonly activeUrl: string;
   readonly activeIsVia: boolean;
   readonly hubName: string;
+  readonly tlsPort: number;
+  readonly viaPins: Record<string, string>;
   readonly proxy: TransportProxy | undefined;
   readonly access: HubAccess | undefined;
   constructor(
@@ -127,7 +130,9 @@ export class EndpointConfig {
     viaUrls: string[] = [],
     activeUrl: string = '',
     activeIsVia: boolean = false,
-    hubName: string = ''
+    hubName: string = '',
+    tlsPort: number = 0,
+    viaPins?: Record<string, string>
   ) {
     // URL parsers can canonicalize aliases such as 127.1 to 127.0.0.1. Check the input too.
     this.literalLoopback = isDebugLoopbackMockUrl(baseUrl, true);
@@ -159,6 +164,17 @@ export class EndpointConfig {
     this.activeUrl = activeUrl ? normalizeBaseUrl(activeUrl) : this.baseUrl;
     this.activeIsVia = activeIsVia;
     this.hubName = (hubName || '').trim();
+    this.tlsPort = tlsPort > 0 ? tlsPort : 0;
+    const clonedViaPins: Record<string, string> = {};
+    if (viaPins) {
+      const keys = Object.keys(viaPins);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const v = viaPins[k];
+        if (typeof v === 'string' && v.trim()) clonedViaPins[k] = v.trim();
+      }
+    }
+    this.viaPins = clonedViaPins;
   }
 }
 
@@ -405,7 +421,7 @@ export interface HubRequestMetrics extends HttpRequestTelemetryInput {
   timeInfo?: Record<string, number>;
 }
 export type HubRequestTelemetryObserver = (metrics: HubRequestMetrics) => void;
-export type HubSocketLifecycleObserver = (event: SocketLifecycle, restart: boolean, connectionKey: number) => void;
+export type HubSocketLifecycleObserver = (event: SocketLifecycle, restart: boolean, connectionKey: number, end?: SocketEnd) => void;
 
 // Keep the response, request, headers and error text on this side of the observer boundary.
 function readResponseMetrics(metrics: HubRequestMetrics, response: rcp.Response): void {
@@ -429,12 +445,20 @@ function readResponseMetrics(metrics: HubRequestMetrics, response: rcp.Response)
 export class HubTransport {
   private static requestObserver?: HubRequestTelemetryObserver;
   private static socketObserver?: HubSocketLifecycleObserver;
+  private static includeSocketEnd: boolean = false;
+  private static demoMode: () => boolean = (): boolean => false;
+  static setDemoModeSource(source: () => boolean): void { HubTransport.demoMode = source; }
+  static telemetryEnabled(): boolean { return !HubTransport.demoMode(); }
+
+  // The event owner shares this fence with its verified replacement, never with a probe.
+  reconnectFence: ReconnectEpochFence = new ReconnectEpochFence();
 
   static setRequestTelemetryObserver(observer?: HubRequestTelemetryObserver): void {
     HubTransport.requestObserver = observer;
   }
 
-  static setSocketLifecycleObserver(observer?: HubSocketLifecycleObserver): void {
+  static setSocketLifecycleObserver(observer?: HubSocketLifecycleObserver, includeEnd: boolean = false): void {
+    HubTransport.includeSocketEnd = includeEnd;
     HubTransport.socketObserver = observer;
   }
 
@@ -443,17 +467,31 @@ export class HubTransport {
     if (HubTransport.socketObserver === socketObserver) HubTransport.socketObserver = undefined;
   }
 
-  private socketEvent(event: SocketLifecycle, restart: boolean = false): void {
+  static cancelSocketRecovery(key: number): void {
+    try { HubTransport.socketObserver?.('closed', false, key); } catch (_) {}
+  }
+
+  private socketEvent(event: SocketLifecycle, restart: boolean = false, end?: SocketEnd): void {
     if (!HubTransport.socketObserver || this.connectionKey === undefined || this.streamPath !== '/api/v1/ws') return;
-    try { HubTransport.socketObserver(event, restart, this.connectionKey); } catch (_) {}
+    try {
+      if (!HubTransport.telemetryEnabled()) return;
+      if (end && HubTransport.includeSocketEnd) HubTransport.socketObserver(event, restart, this.connectionKey, end);
+      else HubTransport.socketObserver(event, restart, this.connectionKey);
+    } catch (_) {}
   }
 
   // A replacement can already be live by the time the close handshake settles.
   // Retire the old socket once, at the start of the handshake, not after the write.
-  private finishSocketTelemetry(event: 'closed' | 'drop'): void {
+  beginReplacement(reason: LinkSwitchReason): void {
+    if (!this.helloSent || this.closed || this.closing) return;
+    this.helloSent = false;
+    this.socketEvent('switch', false, { reason: reason });
+  }
+
+  private finishSocketTelemetry(event: 'closed' | 'drop', end?: SocketEnd): void {
     if (!this.helloSent) return;
     this.helloSent = false;
-    this.socketEvent(event, event === 'drop' && (this.restartAnnounced || this.closeCode === 1012));
+    this.socketEvent(event, event === 'drop' && (this.restartAnnounced || this.closeCode === 1012), end);
   }
 
   private static sessionPathPreference: rcp.SessionPathPreference = 'auto';
@@ -475,6 +513,51 @@ export class HubTransport {
     }
     return rcp.createSession();
   }
+  private acquirePooledHttpSession(): rcp.Session {
+    const preference = HubTransport.sessionPathPreference;
+    const factory = rcp.createSession as Object;
+    if (this.httpSession && this.httpSessionPreference === preference && this.httpSessionFactory === factory) {
+      return this.httpSession;
+    }
+    if (this.httpSession) {
+      this.detachPooledHttpSession(this.httpSession);
+    }
+    const created = this.createRcpSession();
+    this.httpSession = created;
+    this.httpSessionPreference = preference;
+    this.httpSessionFactory = factory;
+    this.pooledSessionActive.set(created, 0);
+    this.requests.add(created);
+    return created;
+  }
+  private detachPooledHttpSession(session: rcp.Session): void {
+    if (this.httpSession === session) {
+      this.httpSession = undefined;
+      this.httpSessionFactory = undefined;
+    }
+    const active = this.pooledSessionActive.get(session) ?? 0;
+    if (active <= 0) {
+      this.pooledSessionActive.delete(session);
+      this.requests.delete(session);
+      try { session.close(); } catch (_) {}
+    }
+  }
+  private releasePooledHttpSession(session: rcp.Session, detach: boolean): void {
+    const remaining = Math.max(0, (this.pooledSessionActive.get(session) ?? 1) - 1);
+    if (remaining === 0) {
+      this.pooledSessionActive.delete(session);
+    } else {
+      this.pooledSessionActive.set(session, remaining);
+    }
+    if (detach && this.httpSession === session) {
+      this.httpSession = undefined;
+      this.httpSessionFactory = undefined;
+    }
+    if ((detach || this.closed || this.closing || this.httpSession !== session) && remaining === 0) {
+      this.requests.delete(session);
+      try { session.close(); } catch (_) {}
+    }
+  }
   private readonly endpoint: ParsedEndpoint;
   private readonly hubId: string;
   private readonly token: string;
@@ -491,6 +574,10 @@ export class HubTransport {
   private backpressure: TransportBackpressureQueue = new TransportBackpressureQueue();
   private queuedEntries: Map<number, QueuedSendEntry> = new Map();
   private requests: Set<rcp.Session> = new Set();
+  private httpSession: rcp.Session | undefined;
+  private httpSessionPreference: rcp.SessionPathPreference = 'auto';
+  private httpSessionFactory: Object | undefined;
+  private pooledSessionActive: Map<rcp.Session, number> = new Map();
   private tlsSocket: socket.TLSSocket | undefined;
   private tcpSocket: socket.TCPSocket | undefined;
   private messageCallback: ((payload: string) => void) | undefined;
@@ -648,24 +735,30 @@ export class HubTransport {
     return new HttpFailure(status, this.access?.origin === this.credentialOrigin ? 'cloudflare_access_rejected' : 'cloudflare_access_required');
   }
 
-  private async validateContextPin(context: rcp.ValidationContext): Promise<boolean> {
-    this.pinValidation = 'missing_certificate';
+  private async validateContextPin(context: rcp.ValidationContext, recordStatus?: (status: string) => void): Promise<boolean> {
+    const setStatus = (status: string): void => {
+      this.pinValidation = status;
+      recordStatus?.(status);
+    };
+    setStatus('missing_certificate');
     if (!this.pin) return false;
     try {
       let encoded: cert.EncodingBlob;
       if (context.x509Certs && context.x509Certs.length) encoded = await context.x509Certs[0].getEncoded();
       else if (context.pemCerts && context.pemCerts.length) encoded = { data: utf8(context.pemCerts[0]), encodingFormat: cert.EncodingFormat.FORMAT_PEM };
       else return false;
-      const valid = await certificateMatchesPin(encoded, this.pin); this.pinValidation = valid ? 'matched' : 'pin_mismatch'; return valid;
+      const valid = await certificateMatchesPin(encoded, this.pin);
+      setStatus(valid ? 'matched' : 'pin_mismatch');
+      return valid;
     } catch (error) {
       const fields = error as Object as Record<string, Object>, code = fields ? fields['code'] : undefined;
-      this.pinValidation = error instanceof Error && /^[a-z_0-9]{1,64}$/.test(error.message) ? error.message : typeof code === 'number' ? String(code) : 'validation_unavailable';
+      setStatus(error instanceof Error && /^[a-z_0-9]{1,64}$/.test(error.message) ? error.message : typeof code === 'number' ? String(code) : 'validation_unavailable');
       return false;
     }
   }
 
   private async requestData(path: string, method: string, body: rcp.RequestContent | undefined, contentType: string, limit: number, opId: string, acceptTransfer: boolean = false, transferTimeout: number = REQUEST_TIMEOUT_MS, extraHeaders?: Record<string, string>, allowNotModified: boolean = false, binaryOptions?: BinaryReadOptions,
-    textBytes?: number, previousTry?: HubRequestMetrics): Promise<BytesResponse> {
+    textBytes?: number, previousTry?: HubRequestMetrics, unconditionalRetry: boolean = false, dedicatedSession: boolean = false): Promise<BytesResponse> {
     const generation = this.generation; this.assertLive(generation);
     const verb = method.toUpperCase();
     if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'].includes(verb)) throw new Error('invalid_method');
@@ -689,10 +782,11 @@ export class HubTransport {
     }
     const plainAssistantGet = isPlainAssistantProfileGet(verb, path);
     const callerIfNoneMatch = extractHeaderCaseInsensitive(extraHeaders, 'if-none-match');
-    const useAssistantCache = plainAssistantGet && !allowNotModified && !callerIfNoneMatch;
+    const useAssistantCache = plainAssistantGet && !allowNotModified && !callerIfNoneMatch && !unconditionalRetry;
     const assistantCacheKey = plainAssistantGet ? assistantProfileCacheKey(path, extraHeaders, this.managerId, suppressManager) : '';
-    const cachedAssistantEntry = useAssistantCache ? this.assistantEtagCache.get(assistantCacheKey) : undefined;
-    if (cachedAssistantEntry) headers['If-None-Match'] = cachedAssistantEntry.etag;
+    const cacheGeneration = this.assistantEtagCache.generation();
+    const cachedAssistantEntry = plainAssistantGet ? this.assistantEtagCache.get(assistantCacheKey) : undefined;
+    if (useAssistantCache && cachedAssistantEntry) headers['If-None-Match'] = cachedAssistantEntry.etag;
     const messagePost = isAgentMessagePost(verb, path);
     const outboundApprovalPost = isOutboundMessagesApprovalPost(verb, path);
     const resolvedFeatures = resolveHttpFeaturesHeader(verb, path, callerFeatures);
@@ -702,7 +796,15 @@ export class HubTransport {
       if (!/^[A-Za-z0-9._:-]{1,128}$/.test(opId)) throw new Error('invalid_operation_id');
       headers['X-Persona-Op-Id'] = opId; headers[legacyOperationHeader] = opId;
     }
-    const session = this.createRcpSession(); this.requests.add(session);
+    const useDedicated = dedicatedSession || !!binaryOptions;
+    const session = useDedicated ? this.createRcpSession() : this.acquirePooledHttpSession();
+    if (useDedicated) {
+      this.requests.add(session);
+    } else {
+      this.pooledSessionActive.set(session, (this.pooledSessionActive.get(session) ?? 0) + 1);
+    }
+    let requestPinValidation = 'not_called';
+    let sessionFailed = false;
     const request = new rcp.Request(target, verb as rcp.HttpMethod, headers, body);
     // Long-running machine endpoints: zip/copy (10m), worktree add/create/remove/delete (165s),
     // file write/mkdir/content (2m), git pull (100s), and close_finished (60s).
@@ -738,13 +840,13 @@ export class HubTransport {
       : transferTimeout;
     const inactivityTimeout = binaryOptions ? Math.min(responseTimeout, REQUEST_TIMEOUT_MS) : responseTimeout;
     request.configuration = { transfer: { autoRedirect: false, timeout: { connectMs: REQUEST_TIMEOUT_MS, transferMs: responseTimeout, inactivityMs: inactivityTimeout } },
-      security: { remoteValidation: this.pin ? (context: rcp.ValidationContext) => this.validateContextPin(context) : 'system' } };
+      security: { remoteValidation: this.pin ? (context: rcp.ValidationContext) => this.validateContextPin(context, (status: string): void => { requestPinValidation = status; }) : 'system' } };
     if (this.debugLoopbackMock) request.configuration.proxy = 'no-proxy';
     if (this.proxy) request.configuration.proxy = { url: 'http://' + this.proxy.host + ':' + this.proxy.port,
       createTunnel: 'always', security: { serverAuthentication: { authenticationType: 'basic', credential: {
         username: this.proxy.username, password: this.proxy.password } } } };
     request.cacheControl = { noCache: true, noStore: true };
-    const observer = HubTransport.requestObserver;
+    const observer = HubTransport.telemetryEnabled() ? HubTransport.requestObserver : undefined;
     let metrics: HubRequestMetrics | undefined;
     if (observer && isMeasuredRequest(pathOnly)) {
       const now = Date.now();
@@ -810,7 +912,7 @@ export class HubTransport {
           return { data: new ArrayBuffer(0), contentType: '', status: 304, headers: collectedHeaders };
         }
         if (useAssistantCache && cachedAssistantEntry) {
-          if (this.assistantEtagCache.get(assistantCacheKey)) {
+          if (this.assistantEtagCache.matches(assistantCacheKey, cachedAssistantEntry, cacheGeneration)) {
             const refreshedTag = extractHeaderCaseInsensitive(collectedHeaders, 'etag');
             if (refreshedTag) this.assistantEtagCache.touchEtag(assistantCacheKey, refreshedTag);
             const mergedHeaders: Record<string, string> = {};
@@ -846,7 +948,8 @@ export class HubTransport {
         }
         const responseType = response.headers['content-type'] || response.headers['Content-Type'];
         const responseContentType = typeof responseType === 'string' ? responseType : '';
-        if (response.statusCode === 200 && plainAssistantGet) {
+        if (response.statusCode === 200 && plainAssistantGet &&
+          this.assistantEtagCache.matches(assistantCacheKey, cachedAssistantEntry, cacheGeneration)) {
           const responseEtag = normalizeHttpEtag(extractHeaderCaseInsensitive(collectedHeaders, 'etag'));
           if (responseEtag && bytes.byteLength > 0) {
             this.assistantEtagCache.set(assistantCacheKey, responseEtag, bytes, responseContentType, collectedHeaders);
@@ -870,11 +973,18 @@ export class HubTransport {
       }
       if (cancelledByCaller) throw new HttpFailure(0, 'request_updated');
       if (error instanceof HttpFailure) throw new HttpFailure(error.status, error.code, error.resultUnknown || (dispatched && !['GET', 'HEAD'].includes(verb) && (error.status === 0 || error.status >= 300 && error.status < 400)), error.resultPending, error.userMessage, error.requestId, error.todoId, error.todoTitle, error.todoUrl, error.rawBody);
+      sessionFailed = true;
       const fields = error as Object as Record<string, Object>, code = fields ? fields['code'] : undefined;
-      const diagnostic = overLimit ? 'response_too_large' : (code === 2300060 || code === 1007900060) && this.pin ? 'tls_' + this.pinValidation : typeof code === 'number' ? 'transport_failed_' + code : 'transport_failed';
+      const diagnostic = overLimit ? 'response_too_large' : (code === 2300060 || code === 1007900060) && this.pin ? 'tls_' + requestPinValidation : typeof code === 'number' ? 'transport_failed_' + code : 'transport_failed';
       throw new HttpFailure(0, diagnostic, dispatched && !['GET', 'HEAD'].includes(verb));
     } finally {
-      requestActive = false; this.requests.delete(session); try { session.close(); } catch (_) {}
+      requestActive = false;
+      if (useDedicated) {
+        this.requests.delete(session);
+        try { session.close(); } catch (_) {}
+      } else {
+        this.releasePooledHttpSession(session, overLimit || sessionFailed);
+      }
       if (observer && metrics && observer === HubTransport.requestObserver && !retryUncachedAssistantGet) {
         try {
           metrics.endMs = Math.max(metrics.startMs, Date.now());
@@ -883,7 +993,7 @@ export class HubTransport {
       }
     }
     return this.requestData(path, method, body, contentType, limit, opId, acceptTransfer, transferTimeout, extraHeaders,
-      allowNotModified, binaryOptions, textBytes, metrics);
+      allowNotModified, binaryOptions, textBytes, metrics, true, dedicatedSession);
   }
 
   async requestWithResponse(
@@ -916,9 +1026,36 @@ export class HubTransport {
     const textBytes = utf8(body).length;
     if (textBytes > requestLimit) throw new HttpFailure(0, 'request_too_large');
     const responseLimit = verb === 'GET' && path.split('?')[0] === '/api/v1/sessions' ? MAX_HUB_EVENT_BYTES : MAX_HTTP_BYTES;
-    const response = await this.requestData(path, method, body || undefined, 'application/json', responseLimit, opId, false, transferTimeout, extraHeaders, false, undefined, textBytes);
-    try { return utf8String(new Uint8Array(response.data), true); }
+    // Reject stale pages before HubRepository hands them to a reducer, including
+    // prefetched reads which were not started by the currently visible List.
+    const paged = verb === 'GET' && /^\/api\/v1\/(sessions\/[^/]+\/[^/]+\/items|assistant\/conversations\/[^/]+\/feed)(?:\?|$)/.test(path);
+    const fence = this.reconnectFence;
+    const ticket = fence.capture();
+    const earlier = paged && /[?&]before_seq=/.test(path);
+    // Newest-page failures use the transcript's bounded retry policy. An
+    // obsolete earlier cursor must instead wait for a fresh reader request.
+    const retired = (): HttpFailure => new HttpFailure(0,
+      !earlier && /\/items(?:\?|$)/.test(path) ? 'transport_failed' : 'request_updated');
+    let response: BytesResponse;
+    try {
+      response = await this.requestData(path, method, body || undefined, 'application/json', responseLimit, opId, false, transferTimeout, extraHeaders, false, undefined, textBytes);
+    } catch (error) {
+      if (paged && !fence.current(ticket)) throw retired();
+      throw error as Error;
+    }
+    let text: string;
+    try { text = utf8String(new Uint8Array(response.data), true); }
     catch (_) { throw new HttpFailure(0, 'response_invalid', !['GET', 'HEAD'].includes(verb)); }
+    if (paged) {
+      let writer: Object | undefined;
+      try { writer = (JSON.parse(text) as Record<string, Object>)['writer_epoch']; }
+      catch (_) { throw new HttpFailure(0, 'response_invalid'); }
+      if (this.closed || this.closing || this.reconnectFence !== fence || !fence.admit(ticket, writer)) {
+        throw retired();
+      }
+      if (earlier) fence.noteEarlierPage();
+    }
+    return text;
   }
   /** Only the transfer protocol defines 202 as a task snapshot; it is still not completion. */
   async requestAccepted(path: string, method: string, body: string): Promise<string> {
@@ -937,7 +1074,7 @@ export class HubTransport {
     if (binaryOptions && (method.toUpperCase() !== 'GET' || !Number.isSafeInteger(binaryOptions.transferMs) ||
       binaryOptions.transferMs <= 0 || binaryOptions.transferMs > 600000)) throw new HttpFailure(0, 'invalid_read_options');
     return this.requestData(path, method, body, contentType, Math.min(responseLimit, MAX_BINARY_BYTES), opId, false,
-      binaryOptions?.transferMs ?? REQUEST_TIMEOUT_MS, extraHeaders, false, binaryOptions);
+      binaryOptions?.transferMs ?? REQUEST_TIMEOUT_MS, extraHeaders, false, binaryOptions, undefined, undefined, false, true);
   }
   async putMeetingGap(path:string,data:ArrayBuffer):Promise<string>{
     if(!this.streamNetwork || !/^\/api\/v1\/recordings\/[0-9a-f-]{36}\/audio\?at=\d+(?:\.\d+)?$/.test(path) || !data.byteLength || data.byteLength%2 || data.byteLength>64000)
@@ -1306,13 +1443,13 @@ export class HubTransport {
   }
 
   private processControl(opcode: number, payload: Uint8Array): void {
-    if (opcode === 9) { this.enqueueFrame(10, payload).catch(() => { if (!this.closing) this.failSocket(new Error('socket_write_failed')); }); return; }
+    if (opcode === 9) { this.enqueueFrame(10, payload).catch((error: Error) => { if (!this.closing) this.failSocket(error); }); return; }
     if (opcode === 10) return;
     if (opcode === 8) {
       if (payload.length === 1) { this.failSocket(new Error('invalid_close_frame')); return; }
       if (payload.length >= 2) {
         const code = readU16(payload, 0);
-        if (code < 1000 || code === 1004 || code === 1005 || code === 1006 || code === 1015 || (code > 1014 && code < 3000) || code > 4999) {
+        if (!isSocketCloseCode(code)) {
           this.failSocket(new Error('invalid_close_frame')); return;
         }
         let reason = '';
@@ -1324,7 +1461,7 @@ export class HubTransport {
         ? new Error(this.closeReason)
         : new Error('server_closed');
       this.closing = true;
-      this.finishSocketTelemetry('drop');
+      this.finishSocketTelemetry('drop', { closeCode: this.closeCode || undefined, peerClosed: true });
       this.withTimeout(this.enqueueFrame(8, payload), 500, 'close_timeout').catch(() => undefined)
         .finally(() => this.failSocket(closeError));
     }
@@ -1418,7 +1555,7 @@ export class HubTransport {
 
   send(payload: string): boolean {
     const bytes = utf8(payload); if (!this.upgraded || this.closed || this.closing || bytes.length > this.outgoingLimit(1) || this.proxy && !this.proxy.isCurrent()) return false;
-    this.enqueueFrame(1, bytes).catch(() => { if (!this.closing) this.failSocket(new Error('socket_write_failed')); });
+    this.enqueueFrame(1, bytes).catch((error: Error) => { if (!this.closing) this.failSocket(error); });
     return !this.closed;
   }
 
@@ -1430,7 +1567,7 @@ export class HubTransport {
 
   sendBinary(payload: ArrayBuffer, replaceQueuedMotion: boolean = false, category?: OutboundFrameReplaceCategory): boolean {
     if (!this.upgraded || this.closed || this.closing || payload.byteLength > MAX_FRAME_BYTES || this.proxy && !this.proxy.isCurrent()) return false;
-    this.enqueueFrame(2, new Uint8Array(payload), replaceQueuedMotion, category).catch(() => { if (!this.closing) this.failSocket(new Error('socket_write_failed')); });
+    this.enqueueFrame(2, new Uint8Array(payload), replaceQueuedMotion, category).catch((error: Error) => { if (!this.closing) this.failSocket(error); });
     return !this.closed;
   }
 
@@ -1465,11 +1602,15 @@ export class HubTransport {
     this.detachSocketHandlers();
     for (const task of this.requests) { try { task.cancel(); task.close(); } catch (_) { } }
     this.requests.clear();
+    this.httpSession = undefined;
+    this.httpSessionFactory = undefined;
+    this.pooledSessionActive.clear();
     try { this.tlsSocket?.close().catch(() => undefined); } catch (_) { }
     try { this.tcpSocket?.close().catch(() => undefined); } catch (_) { }
     this.tlsSocket = undefined; this.tcpSocket = undefined;
     this.rx = new SocketReceiveBuffer(); this.fragmentParts = []; this.fragmentSize = 0;
-    this.finishSocketTelemetry(state === 'closed' ? 'closed' : 'drop');
+    const end: SocketEnd | undefined = typeof code === 'number' ? { errorCode: code as number } : undefined;
+    this.finishSocketTelemetry(state === 'closed' ? 'closed' : 'drop', end);
     this.stateCallback?.(state, _error);
   }
 
@@ -1479,7 +1620,7 @@ export class HubTransport {
     this.finishSocketTelemetry('closed');
     this.assistantEtagCache.clear(); this.children.forEach((child: HubTransport) => child.close()); this.children = [];
     for (const task of this.requests) { try { task.cancel(); task.close(); } catch (_) {} }
-    this.requests.clear(); this.openReject?.(new Error('connection_closed')); this.detachSocketHandlers();
+    this.requests.clear(); this.httpSession = undefined; this.httpSessionFactory = undefined; this.pooledSessionActive.clear(); this.openReject?.(new Error('connection_closed')); this.detachSocketHandlers();
     const finish = (): void => this.failSocket(new Error('client_closed'), 'closed');
     if (this.upgraded) this.withTimeout(this.enqueueFrame(8, new Uint8Array([0x03, 0xe8])), 500, 'close_timeout').catch(() => undefined).finally(finish);
     else finish();

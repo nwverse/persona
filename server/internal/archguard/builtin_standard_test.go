@@ -18,11 +18,11 @@ import (
 
 const builtinDir = "internal/builtinext"
 
-// The allowlist is reviewed with Core. New IDs may enter it, but start off.
-// These six registrations shipped enabled before the admission rule.
+// The allowlist is reviewed with Core. New IDs may enter it, but start off. These registrations shipped enabled
+// before the admission rule; recording's default-on state was approved for the Wave C5e cutover in #40037.
 func builtinDefaultOn(id string) bool {
 	switch id {
-	case "briefing", "github", "knowledge-history", "mail", "second-opinion", "web-publishing":
+	case "briefing", "github", "knowledge-history", "mail", "recording", "second-opinion", "web-publishing":
 		return true
 	}
 	return false
@@ -36,7 +36,6 @@ func TestBuiltinStandardRegistrations(t *testing.T) {
 		"internal/modules/all/voice.go builtinext.AddProgram":                                  1,
 		"internal/modules/all/voice.go builtinext.ProvideVoice":                                1,
 		"internal/modules/all/executionpools.go execpoolhost.Provide":                          1,
-		"internal/modules/all/health.go healthhost.Provide":                                    1,
 		"internal/modules/all/captures.go captureshost.Provide":                                1,
 		"internal/modules/all/knowledge_history.go knowledgeuihost.Provide":                    1,
 		"internal/modules/all/lark.go botport.Provide":                                         1,
@@ -48,7 +47,6 @@ func TestBuiltinStandardRegistrations(t *testing.T) {
 		"internal/modules/all/proposal_brief.go outboundcomposeadapt.RegisterModeBridgeTarget": 1,
 		"internal/modules/all/proposal_brief.go outboundhook.RegisterAnnotationHints":          1,
 		"internal/modules/all/provide.go kernel.Provide":                                       1,
-		"internal/modules/all/recording.go recordinghost.Provide":                              1,
 		"internal/extmgr/standard_builtin.go addStandardBuiltin":                               1,
 		"internal/extmgr/standard_builtin.go AddStandardBuiltin":                               1,
 		"internal/extmgr/extensions.go AddBuiltinTranslated":                                   3,

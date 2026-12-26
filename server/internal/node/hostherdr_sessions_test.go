@@ -5,7 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"io"
 	"log"
 	"os"
@@ -20,8 +20,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
-	"github.com/nwverse/persona/server/internal/hooks"
 	"github.com/nwverse/persona/server/internal/host"
+	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/osproc/osproctest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -846,12 +847,12 @@ func TestWatchFollowsASessionTheListMissed(t *testing.T) {
 // pane in the node's own session is taken without the session.
 func TestRuntimePanesOfNamedSessions(t *testing.T) {
 	for _, p := range []string{"w4:p1", "@build:w4:p1"} {
-		if !validPane(p) {
+		if !light.ValidPane(p) {
 			t.Errorf("%q should be a valid pane", p)
 		}
 	}
 	for _, p := range []string{"@build", "@a b:w4:p1", "@build:-x", "@:w4:p1"} {
-		if validPane(p) {
+		if light.ValidPane(p) {
 			t.Errorf("%q should not be a valid pane", p)
 		}
 	}

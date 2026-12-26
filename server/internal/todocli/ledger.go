@@ -36,6 +36,61 @@ func (o options) ownerLedger(ctx context.Context, c *hubclient.Client) ([]todo, 
 	if !honored {
 		return o.legacyTodos(ctx, c)
 	}
+	return o.mergeWithPersonal(ctx, c, tasks)
+}
+
+// resolveTarget resolves a single ID against the reconciled owner ledger. For
+// non-bind commands that subsequently fetch or patch the canonical task route,
+// an exact ID match in Core Tasks already fixes ID, manager and task domain
+// (exact IDs always win in resolve and Core Tasks always own overlapping IDs in
+// MergeOwnerLedger), avoiding an unnecessary personal-todos list probe that
+// returns 404 when the optional personal-todos module is disabled.
+func (o options) resolveTarget(ctx context.Context, c *hubclient.Client, id string) (todo, error) {
+	tasks, honored, err := listOwnerTasks(ctx, c, false)
+	if err != nil {
+		if routePreHandlerAbsent(err) {
+			listTodos, lerr := o.legacyTodos(ctx, c)
+			if lerr != nil {
+				return todo{}, lerr
+			}
+			return resolve(listTodos, id)
+		}
+		return todo{}, err
+	}
+	if !honored {
+		listTodos, lerr := o.legacyTodos(ctx, c)
+		if lerr != nil {
+			return todo{}, lerr
+		}
+		return resolve(listTodos, id)
+	}
+	if o.command != "bind" {
+		var matched ext.TaskSummary
+		found := false
+		for _, task := range tasks {
+			if task.ID != id {
+				continue
+			}
+			if !found || !task.UpdatedAt.Before(matched.UpdatedAt) {
+				matched = task
+				found = true
+			}
+		}
+		if found {
+			rows := ext.MergeOwnerLedger([]ext.TaskSummary{matched}, nil)
+			if len(rows) == 1 {
+				return ledgerTodo(rows[0]), nil
+			}
+		}
+	}
+	listTodos, err := o.mergeWithPersonal(ctx, c, tasks)
+	if err != nil {
+		return todo{}, err
+	}
+	return resolve(listTodos, id)
+}
+
+func (o options) mergeWithPersonal(ctx context.Context, c *hubclient.Client, tasks []ext.TaskSummary) ([]todo, error) {
 	personal, err := listPersonalItems(ctx, c)
 	if err != nil {
 		if routePreHandlerAbsent(err) {
@@ -112,6 +167,9 @@ func (o options) legacyTodos(ctx context.Context, c *hubclient.Client) ([]todo, 
 	if list.Todos == nil {
 		return nil, hubclient.ErrResponse
 	}
+	for i := range list.Todos {
+		list.Todos[i].Domain = ext.OwnerLedgerDomainLegacy
+	}
 	return list.Todos, nil
 }
 
@@ -127,6 +185,7 @@ func ledgerTodo(row ext.OwnerLedgerRow) todo {
 	}
 	t := todo{
 		ID:          row.ID,
+		Domain:      row.Domain,
 		Manager:     row.Manager,
 		Title:       row.Title,
 		Notes:       row.Notes,
@@ -156,15 +215,32 @@ func routePreHandlerAbsent(err error) bool {
 // to the legacy /todos/{id}/timeline page; any other error is returned. Both
 // endpoints share the {rounds,more} wire shape.
 func roundsPage(ctx context.Context, c *hubclient.Client, id string, q url.Values) (assistantwire.TaskRounds, error) {
+	page, _, err := roundsPageForDomain(ctx, c, id, q, ext.OwnerLedgerDomainTask)
+	return page, err
+}
+
+// roundsPageForDomain reads one timeline page and reports whether it used the
+// N-1 legacy endpoint. Once a show discovers the absence, later pages and the
+// next command's detail go directly to the legacy route.
+func roundsPageForDomain(ctx context.Context, c *hubclient.Client, id string, q url.Values, domain ext.OwnerLedgerDomain) (assistantwire.TaskRounds, bool, error) {
+	if domain == ext.OwnerLedgerDomainLegacy {
+		page, err := legacyRoundsPage(ctx, c, id, q)
+		return page, true, err
+	}
 	var page assistantwire.TaskRounds
 	path := tasksPath + "/" + url.PathEscape(id) + "/rounds"
 	_, err := c.JSON(ctx, http.MethodGet, path, q, maxBytes, &page)
 	if err == nil {
-		return page, nil
+		return page, false, nil
 	}
 	if !routePreHandlerAbsent(err) {
-		return assistantwire.TaskRounds{}, err
+		return assistantwire.TaskRounds{}, false, err
 	}
+	page, err = legacyRoundsPage(ctx, c, id, q)
+	return page, true, err
+}
+
+func legacyRoundsPage(ctx context.Context, c *hubclient.Client, id string, q url.Values) (assistantwire.TaskRounds, error) {
 	var legacy assistantwire.TodoTimeline
 	legacyPath := todosPath + "/" + url.PathEscape(id) + "/timeline"
 	if _, err := c.JSON(ctx, http.MethodGet, legacyPath, q, maxBytes, &legacy); err != nil {

@@ -22,7 +22,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -30,8 +29,8 @@ import (
 
 // The topics' test host for the tests that moved here from the root's conversation_topics_test.go and
 // conversation_topics_22454_test.go (#7891). The root ran them on a whole Service over its fake hub; here the
-// component runs on tp1Host, which answers the Host methods those tests reach as the root's topicsHost
-// (topics_wire.go) answers them for the same fixture, and leaves every other method nil: a test that reaches one
+// component runs on tp1Host, which answers the Host methods those tests reach as the root's assembly Host
+// answers them for the same fixture, and leaves every other method nil: a test that reaches one
 // panics instead of reading a made-up answer. Each copy names the root code it copies.
 
 // nilTopicsHostTP1 is the rest of the Host, nil. tp1Host embeds it one level below the FakeBase, so the base's
@@ -132,34 +131,8 @@ func (h *tp1Host) ConversationEvent(_ context.Context, _ string, ev any) {
 	h.events = append(h.events, ev)
 }
 
-// HistoryNotReady is the root's isConversationTopicHistoryNotReady (topics_wire.go), verbatim. Its first check is true
-// only on tp2Host (host_tp2_test.go): in the root, the logical history makes that refusal through its Host's Refusal,
-// which logicalHistoryHostTP1 leaves nil (a test on tp1Host that reached one would panic there) and
-// logicalHistoryHostTP2 answers as the root does.
-func (h *tp1Host) HistoryNotReady(ctx context.Context, err error) bool {
-	if err == nil {
-		return false
-	}
-	if isLogicalRefusalTP1(err, "missing_generation") ||
-		errors.Is(err, durablehistory.ErrGenerationUnavailable) ||
-		errors.Is(err, db.ErrConversationHistoryChanged) ||
-		errors.Is(err, db.ErrConversationSwitchBusy) {
-		return true
-	}
-	var callErr *rpc.Error
-	if errors.As(err, &callErr) {
-		if callErr.Code == "missing_generation" {
-			return true
-		}
-		if callErr.Message == i18n.T(i18n.From(ctx), "assistant-conversation_segments.missing_generation") {
-			return true
-		}
-	}
-	return false
-}
-
-// logicalRefusalErrorTP1 and isLogicalRefusalTP1 are the root's logicalRefusalError and isLogicalRefusal
-// (logical_calls.go), which HistoryNotReady asks. logicalHistoryHostTP2's Refusal (host_tp2_test.go) makes one.
+// logicalRefusalErrorTP1 is the root's logicalRefusalError (logical_calls.go). logicalHistoryHostTP2's Refusal
+// (host_tp2_test.go) makes one for the history-not-ready classification test.
 type logicalRefusalErrorTP1 struct {
 	code string
 	rpc  *rpc.Error
@@ -168,12 +141,10 @@ type logicalRefusalErrorTP1 struct {
 func (e *logicalRefusalErrorTP1) Error() string { return e.rpc.Error() }
 func (e *logicalRefusalErrorTP1) Unwrap() error { return e.rpc }
 
-func isLogicalRefusalTP1(err error, code string) bool {
-	var re *logicalRefusalErrorTP1
-	return errors.As(err, &re) && re.code == code
-}
+// AutoOn keeps the worker tests' automatic organization enabled.
+func (h *tp1Host) AutoOn(context.Context) bool { return true }
 
-// HistoryEligible is the root's historyEligible (durablehistory_wire.go) on what these tests set: none of their
+// HistoryEligible is the root's historyEligible (logical_aliases.go) on what these tests set: none of their
 // conversations is deleted or shadowed by another assistant's, so it is the listed row's (an assistant's, outside a
 // pane), else whether sid is the main conversation on its machine.
 func (h *tp1Host) HistoryEligible(ctx context.Context, machine, sid string) bool {
@@ -188,7 +159,7 @@ func (h *tp1Host) HistoryEligible(ctx context.Context, machine, sid string) bool
 	return sid == h.main && machine == h.machine
 }
 
-// historySession is the root's historySession (durablehistory_wire.go) on a Service with no device layer of its own:
+// historySession is the root's historySession (logical_aliases.go) on a Service with no device layer of its own:
 // machine's session as the hub lists it. It answers HistoryEligible only: the component does not ask the Host's.
 func (h *tp1Host) historySession(ctx context.Context, machine, sid string) (proto.Session, bool) {
 	return h.Session(ctx, machine, sid)
@@ -305,7 +276,7 @@ func (h *tp1Host) LogicalConversationSpace(ctx context.Context, c *db.LogicalCon
 	return best, found
 }
 
-// LogicalHistoryPage is the root's logicalHistoryPage (logicalhistory_wire.go): a page cut by the logical history
+// LogicalHistoryPage is the root's logicalHistoryPage (logical_calls.go): a page cut by the logical history
 // component, over the host's node.
 func (h *tp1Host) LogicalHistoryPage(ctx context.Context, st LogicalStore, c *db.LogicalConversation, p durablehistory.Params) (durablehistory.Page, error) {
 	return h.history.Page(ctx, st, c, p)
@@ -484,7 +455,7 @@ func (rt *historyRuntimeTP1) page(_ string, raw json.RawMessage) (any, error) {
 		"has_more": hasMore, "more_after": moreAfter, "more": p.Through != nil && more}, nil
 }
 
-// intValueTP1 is the root's intValue (durablehistory_wire.go).
+// intValueTP1 is the root's intValue (logicalhistory_compat.go).
 func intValueTP1(p *int) int {
 	if p == nil {
 		return 0

@@ -35,7 +35,7 @@ class SecondaryPlacementTest {
         "tasks.detail-toolbar" to "done-check | quiet delete",
         "agents.directory-actions" to """
             directory-filters directory-grouping directory-new-agent directory-new-in-group |
-            directory-search directory-sort directory-style directory-terminal-history directory-group-actions | directory-include-hidden
+            directory-search directory-sort directory-style directory-terminal-history directory-group-actions | directory-include-hidden directory-bots
         """,
         "agents.row-menu" to """
             | row-seen row-attach row-pin row-rename row-mute row-hand-off row-link-todo row-unlink-todo
@@ -173,7 +173,7 @@ class SecondaryPlacementTest {
         val actions = listOf(
             SecondaryAction.InboxCollaboration, SecondaryAction.NewCollaboration, SecondaryAction.CollaborationMentions,
             SecondaryAction.WorkspaceReview, SecondaryAction.SelectMessages, SecondaryAction.ExportImage,
-            SecondaryAction.TaskWorkspace, SecondaryAction.DirectoryIncludeHidden, SecondaryAction.CalendarDeviceEvents,
+            SecondaryAction.TaskWorkspace, SecondaryAction.DirectoryIncludeHidden, SecondaryAction.DirectoryBots, SecondaryAction.CalendarDeviceEvents,
             SecondaryAction.PageData, SecondaryAction.PageDelete, SecondaryAction.StopBackgroundAndSend,
         )
         for (action in actions) {
@@ -197,6 +197,34 @@ class SecondaryPlacementTest {
                     assertEquals(window == form, placement.shown(action))
                 }
             }
+        }
+    }
+
+    /** The hub shows Bots by default while a computer lists a bot's chat (#42489). Only its answer says so, no choice is stored. */
+    @Test fun botsTheHubShowsByDefaultAreShownAndCanBeHidden() {
+        val bots = SecondaryAction.DirectoryBots
+        val region = bots.surface.region
+        for (form in UIPlacementFormFactor.entries) {
+            val untouched = snapshot(baseline = emptyList()).copy(effective = emptyList())
+            assertFalse(SecondaryPlacement(untouched, form, bots.surface).shown(bots))
+
+            val answer = UIPlacementBucket(form.clientScope, region.id, entries = listOf(
+                UIPlacementEntry(bots.id, UIPlacementBinding(hosts = listOf("android")), Pinned),
+            ))
+            val shown = untouched.copy(effective = listOf(answer))
+            for (window in UIPlacementFormFactor.entries) {
+                val placement = SecondaryPlacement(shown, window, bots.surface)
+                assertEquals(window == form, placement.pinned(bots))
+                for (action in bots.surface.actions - bots) assertEquals(action.id.raw, action.nativeVisibility, placement.choice(action))
+            }
+
+            // Hide has to accept the entry first: the layout does not have it, whatever the answer shows.
+            val target = requireNotNull(shown.visibilityTarget(region, form, bots.id))
+            assertFalse(target.hasOverride)
+            val (adopt, hide) = target.change(Hidden).patch(shown).operations
+            assertEquals(listOf(UIPlacementLeaf.Binding), (adopt as UIPlacementAdoptRecommendation).confirmed.map { it.leaf })
+            assertEquals(Hidden, (hide as UIPlacementSetVisibility).visibility)
+            assertEquals(form.clientScope, hide.target.scope)
         }
     }
 

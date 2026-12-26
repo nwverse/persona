@@ -117,7 +117,6 @@
     <string name="chat_composer_attachment_gone">The attachment is gone or lost its read permission. Remove it and pick it again</string>
     <string name="chat_composer_upload_failed">Upload failed. Try again; your text is kept</string>
     <string name="chat_composer_add">Add attachments and quick messages</string>
-    <string name="chat_composer_hide_keyboard">Hide keyboard</string>
     <string name="chat_composer_dictate">Dictate</string>
     <string name="chat_composer_interrupt_requested">Interrupt requested; queued messages are kept</string>
     <string name="chat_composer_interrupt_unknown">Interrupt not confirmed yet. Check the terminal before doing anything else</string>
@@ -350,7 +349,7 @@
     <string name="chat_extension_event_fallback">Extension event</string>
     <string name="chat_injected_view_request">View the task\'s request</string>
     <string name="chat_read_only_history">This past session is read-only. Continue it first</string>
-    <string name="chat_modes_default">Default permissions</string>
+    <string name="chat_modes_default">Ask per request</string>
     <string name="chat_modes_default_detail">Asks you before editing files or running commands</string>
     <string name="chat_modes_accept_edits">Auto accept edits</string>
     <string name="chat_modes_accept_edits_detail">Edits files without asking; still asks before commands</string>

@@ -106,4 +106,76 @@ func TestSnapshotDeviceSessions(t *testing.T) {
 	if !fleetinventory.CurrentConnectionFresh(wrapped, "box") {
 		t.Fatal("CurrentConnectionFresh bypassed embedded *devices.Devices wrapper overrides")
 	}
+	if got := fleetinventory.FleetSessionsVersion(wrapped); got != 0 {
+		t.Fatalf("embedded *devices.Devices wrapper leaked FleetSessionsVersion=%d, want 0", got)
+	}
+	if got := fleetinventory.FleetSessionsVersion(devices.New(devices.Options{})); got == 0 {
+		t.Fatal("concrete *devices.Devices returned FleetSessionsVersion=0, want >= 1")
+	}
+
+	found, complete = fleetinventory.DeviceSessionsComplete(src, "box")
+	if !found || !complete {
+		t.Fatalf("DeviceSessionsComplete(box) = (%v, %v), want (true, true)", found, complete)
+	}
+	found, complete = fleetinventory.DeviceSessionsComplete(src, "partial")
+	if !found || complete {
+		t.Fatalf("DeviceSessionsComplete(partial) = (%v, %v), want (true, false)", found, complete)
+	}
+	found, complete = fleetinventory.DeviceSessionsComplete(src, "removed")
+	if found || !complete {
+		t.Fatalf("DeviceSessionsComplete(removed) = (%v, %v), want (false, true)", found, complete)
+	}
+	found, complete = fleetinventory.DeviceSessionsComplete(devices.New(devices.Options{}), "missing")
+	if found || !complete {
+		t.Fatalf("DeviceSessionsComplete(real missing) = (%v, %v), want (false, true)", found, complete)
+	}
+	found, listed, ready := fleetinventory.DeviceSessionsState(devices.New(devices.Options{}), "missing")
+	if found || !listed || !ready {
+		t.Fatalf("DeviceSessionsState(real missing) = (%v, %v, %v), want (false, true, true)", found, listed, ready)
+	}
+}
+
+type atomicStateSource struct {
+	rows     map[string][]proto.Session
+	listed   map[string]bool
+	complete map[string]bool
+}
+
+func (s *atomicStateSource) Summary(string) (devices.Summary, bool) { return devices.Summary{}, false }
+func (s *atomicStateSource) Shown(string) (devices.Shown, bool)     { return devices.Shown{}, false }
+func (s *atomicStateSource) Sessions(id string) ([]proto.Session, bool) {
+	r, ok := s.rows[id]
+	return r, ok
+}
+func (s *atomicStateSource) AppendSessions(dst []proto.Session, id string) ([]proto.Session, bool) {
+	r, ok := s.rows[id]
+	return append(dst, r...), ok
+}
+func (s *atomicStateSource) AtomicSessionsSnapshotState(dst []proto.Session, id string) ([]proto.Session, bool, bool, bool) {
+	r, ok := s.rows[id]
+	return append(dst, r...), ok, s.listed[id], s.complete[id]
+}
+
+func TestSnapshotDeviceSessionsState(t *testing.T) {
+	src := &atomicStateSource{
+		rows: map[string][]proto.Session{
+			"unready":  {{SessionID: "u1"}},
+			"partial":  {{SessionID: "p1"}},
+			"complete": {{SessionID: "c1"}},
+		},
+		listed:   map[string]bool{"unready": false, "partial": true, "complete": true},
+		complete: map[string]bool{"unready": false, "partial": false, "complete": true},
+	}
+	if _, found, listed, complete := fleetinventory.SnapshotDeviceSessionsState(src, nil, "unready"); !found || listed || complete {
+		t.Fatalf("unready = (found=%v listed=%v complete=%v), want true false false", found, listed, complete)
+	}
+	if _, found, listed, complete := fleetinventory.SnapshotDeviceSessionsState(src, nil, "partial"); !found || !listed || complete {
+		t.Fatalf("partial = (found=%v listed=%v complete=%v), want true true false", found, listed, complete)
+	}
+	if _, found, listed, complete := fleetinventory.SnapshotDeviceSessionsState(src, nil, "complete"); !found || !listed || !complete {
+		t.Fatalf("complete = (found=%v listed=%v complete=%v), want true true true", found, listed, complete)
+	}
+	if _, found, listed, complete := fleetinventory.SnapshotDeviceSessionsState(src, nil, "removed"); found || !listed || !complete {
+		t.Fatalf("removed = (found=%v listed=%v complete=%v), want false true true", found, listed, complete)
+	}
 }

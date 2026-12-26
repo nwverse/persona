@@ -23,12 +23,13 @@ vi.mock("../../lib/store", async (original) => ({
   send: () => {},
 }));
 
-import { clearMemoryPages } from "../../lib/feed-cache";
+import { clearMemoryPages, feedCacheScope } from "../../lib/feed-cache";
 import { getState } from "../../lib/store";
 import { resetManagerChoice } from "../../lib/manager-choice";
 import { resetStalePullsForTests, useTranscript, type Transcript } from "./useTranscript";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+let signIns = 0;
 let root: Root;
 let shown: Transcript;
 let renders: { loading: boolean; ids: string[] }[];
@@ -89,10 +90,12 @@ beforeEach(async () => {
   resetManagerChoice();
   Object.assign(getState(), { assistant: null });
   localStorage.clear();
-  localStorage.setItem("persona.token", "test-credential");
+  // Another sign-in each time: what the test before still saves as it unmounts belongs to its own, not to this one.
+  localStorage.setItem("persona.token", `test-credential-${++signIns}`);
   clearMemoryPages();
-  const idb = await import("../../lib/feed-cache-idb");
-  await idb.clearFeedCacheIDB();
+  feedCacheScope(); // notices the new sign-in and starts to wipe the old one's pages: over before the test begins
+  await vi.dynamicImportSettled();
+  await (await import("../../lib/feed-cache-sync")).clearFeedCacheSync();
   calls.length = 0;
   renders = [];
   mount();
@@ -136,6 +139,15 @@ describe("multi-session IndexedDB transcript cache", () => {
     await waitFor(async () => (await sync.hydrateCachedFeedPage(feed.feedCacheScope(), "m", "agent"))?.coveredSeq === 3);
     const record = await sync.hydrateCachedFeedPage(feed.feedCacheScope(), "m", "agent");
     expect(record?.history).toBe("h1");
+  });
+
+  it("a page tells whether it is whole, and one from before does not", async () => {
+    const sync = await import("../../lib/feed-cache-sync"), idb = await import("../../lib/feed-cache-idb");
+    const scope = feedCacheScope()!, page = { machineID: "m", sessionID: "agent", items: [item("q", 1, "user"), item("a", 2)], hasMore: false, history: "h1", coveredSeq: 2 };
+    for (const whole of [undefined, true]) {
+      expect(await idb.writeFeedCachePage(scope, { ...page, whole })).toBe(true);
+      expect((await sync.hydrateCachedFeedPage(scope, "m", "agent"))?.whole).toBe(whole);
+    }
   });
 
   it("wipes the cached page on a history reset and falls back to a full page read", async () => {
@@ -218,6 +230,35 @@ describe("multi-session IndexedDB transcript cache", () => {
     await answer({ history: "h1", items: [item("a2", 3)], to_seq: 3, from_seq: 2 });
     await waitFor(() => ids().join(",") === "q1,a1,a2");
     await waitFor(() => shown.cacheRefreshing === false);
+  });
+
+  // Every finished turn ends with a turn_duration record, and a background task's notice may carry no status.
+  const turnEnd = (seq: number) => ({ id: `end-${seq}`, seq, role: "system", kind: "turn_duration", turn_duration: { duration_ms: 1000 } }) as unknown as Item;
+  const taskNotice = (seq: number) => ({ id: `task-${seq}`, seq, role: "system", kind: "notice", text: "Example", task: { kind: "task", title: "Example" } }) as unknown as Item;
+
+  it.each([["a finished turn", turnEnd], ["a task notice without a status", taskNotice]])("keeps saving a chat that holds %s, so a reload opens on its newest page", async (_name, record) => {
+    await render("agent");
+    await waitFor(() => calls.length === 1);
+    await answer({ history: "h1", items: [item("q1", 1, "user"), item("a1", 2)], to_seq: 2, has_more: false });
+    await hideAndFlush();
+    await waitFor(async () => (await idbCount()) === 1);
+    await unmount();
+    calls.length = 0;
+    mount();
+    await render("agent");
+    await waitFor(() => calls.length === 1);
+    await answer({ history: "h1", items: [record(3), item("q2", 4, "user"), item("a2", 5)], from_seq: 2, to_seq: 5 });
+    await hideAndFlush();
+    await unmount();
+    const feed = await import("../../lib/feed-cache");
+    const sync = await import("../../lib/feed-cache-sync");
+    let covered: number | undefined;
+    for (let i = 0; i < 20 && covered !== 5; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      covered = (await sync.hydrateCachedFeedPage(feed.feedCacheScope(), "m", "agent"))?.coveredSeq;
+    }
+    mount();
+    expect(covered).toBe(5);
   });
 
   it("drops cached items at once when the live clear boundary is above the cached page", async () => {

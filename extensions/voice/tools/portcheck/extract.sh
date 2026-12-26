@@ -23,7 +23,7 @@ one() { # one <source package> <copy> <package name> [package clause]
   find "internal/$to" -maxdepth 1 -name "*.go" ! -name "*_test.go" -delete 2>/dev/null || true # its Go files; its tests and data stay
   local files=(internal/voice/*.go internal/voice/voicetest/*.go)
   for d in ${consumers//:/ }; do files+=("$d"/*.go); done
-  PORT_CONSUMERS=$consumers PORT_PACKAGE=${4:-} PORT_TRIM=${5:-} PORT_EXCLUDE=${PORT_EXCLUDE:-} PORT_DROP=${PORT_DROP:-} "$pc" extract "$src" "server/internal/$from" "internal/$to" $(roots "$name" "$from" "$to" "${files[@]}")
+  PORT_CONSUMERS=$consumers PORT_PACKAGE=${4:-} PORT_TRIM=${5:-} PORT_EXCLUDE=${PORT_EXCLUDE:-} PORT_DROP=${PORT_DROP:-} PORT_KEEP=${PORT_KEEP:-} "$pc" extract "$src" "server/internal/$from" "internal/$to" $(roots "$name" "$from" "$to" "${files[@]}")
   consumers=$consumers:internal/$to
 }
 one channel channel channel
@@ -33,7 +33,7 @@ one nodeproto nodeproto nodeproto
 one prompts prompts prompts
 one i18n i18n i18n
 one lazyre lazyre lazyre
-PORT_EXCLUDE="Session.MarshalJSON,Session.MarshalJSONTo,Session.UnmarshalJSON,Session.UnmarshalJSONFrom,Session.StartedAt,Interaction.MarshalJSON,Interaction.UnmarshalJSON,Interaction.card,Interaction.cardClass" PORT_DROP="Interaction.Dialog,Session.Hierarchy,WorkState.Artifacts" one proto hubapi proto hubapi trim
+PORT_EXCLUDE="Session.MarshalJSON,Session.MarshalJSONTo,Session.UnmarshalJSON,Session.UnmarshalJSONFrom,Session.StartedAt,Interaction.MarshalJSON,Interaction.UnmarshalJSON,Interaction.card,Interaction.cardClass,Interaction.WithOwnTitle,Interaction.Stored,Session.Routes" PORT_DROP="Interaction.Dialog,Interaction.Titles,Session.Hierarchy" PORT_KEEP="SessionPending.PendingSwitch,SessionPending.PendingModel" one proto hubapi proto hubapi trim
 one assistantwire assistantwire assistantwire # the calls going on now's wire (live_call.go)
 one wireids wireids wireids                   # the typed ids hubapi and assistantwire use
 "$pc" rewrite internal/{channel,transcript,compat,nodeproto,prompts,i18n,lazyre,hubapi,assistantwire,wireids}/*.go
@@ -56,6 +56,6 @@ for lang in en ja zh-Hans; do
 done
 # The one change to a copy that the extraction cannot make (port.json changed_decls): the templates embedded are those
 # copied.
-sed -i.bak 's|^//go:embed agents assistant bot channel inbox kb tools shared mcp voice todo meeting subscriptions tone$|//go:embed meeting mcp shared tone voice|' internal/prompts/prompts.go
+sed -i.bak 's|^//go:embed agents assistant bot channel inbox kb tools shared mcp voice todo meeting subscriptions tone outbound$|//go:embed meeting mcp shared tone voice|' internal/prompts/prompts.go
 rm -f internal/prompts/prompts.go.bak
 gofmt -l internal | (! grep .)

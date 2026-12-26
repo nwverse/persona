@@ -1,6 +1,7 @@
 import { FrameCallback } from '@kit.ArkUI';
 import { Colors } from '../design/Colors';
 import { Symbols } from '../design/Symbols';
+import { formatCount } from '../core/LocalePluralize';
 import { tr } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import { SessionSpace, SessionSpaceTab } from '../models/SessionSpace';
@@ -45,9 +46,10 @@ export struct SessionSpaceTabs {
   private centered:string = '';
   private active:boolean = false;
   @Local private tabsViewportWidth: number = 0;
+  @Local private canFadeLeading: boolean = false;
   @Local private canFadeTrailing: boolean = false;
   aboutToAppear():void { this.active = true; }
-  aboutToDisappear():void { this.active = false; this.centered = ''; this.pickerShown=false; this.canFadeTrailing = false; }
+  aboutToDisappear():void { this.active = false; this.centered = ''; this.pickerShown=false; this.canFadeLeading = false; this.canFadeTrailing = false; }
   @Monitor('space','model.profile','model.connected') dataChanged():void {
     if (this.pickerShown && this.stamp()!==this.pickerOwner) this.pickerShown=false;
     this.centerCurrent();
@@ -55,10 +57,20 @@ export struct SessionSpaceTabs {
   }
   private updateTabFade(): void {
     if (!this.active || this.space.tabs.length === 0) {
+      this.canFadeLeading = false;
       this.canFadeTrailing = false;
       return;
     }
     try {
+      let leading = false;
+      try {
+        const first = this.scroller.getItemRect(0);
+        if (first.width > 0) leading = first.x < -1;
+        else leading = this.scroller.currentOffset().xOffset > 1;
+      } catch (_) {
+        leading = this.scroller.currentOffset().xOffset > 1;
+      }
+      this.canFadeLeading = leading;
       if (!this.scroller.isAtEnd()) {
         this.canFadeTrailing = true;
         return;
@@ -70,18 +82,28 @@ export struct SessionSpaceTabs {
       }
       this.canFadeTrailing = false;
     } catch (_) {
+      this.canFadeLeading = false;
       this.canFadeTrailing = false;
     }
   }
   private centerCurrent():void {
     if (!this.active) return;
     const index = this.space.tabs.findIndex((tab:SessionSpaceTab) => tab.id === this.space.current);
-    const signature = JSON.stringify([this.space.key,this.space.current,index,nativeEnvironment.fontScale,nativeEnvironment.windowWidthPx]);
+    const signature = JSON.stringify([this.space.key,this.space.current,index,this.space.tabs.length,nativeEnvironment.fontScale,nativeEnvironment.windowWidthPx]);
     if (index < 0 || this.centered === signature) return;
     this.centered = signature;
-    this.getUIContext().postFrameCallback(new TabLayoutFrame(() => {
-      if (this.active && this.centered === signature) this.scroller.scrollToIndex(index,false,ScrollAlign.CENTER);
-    }));
+    try {
+      this.getUIContext().postFrameCallback(new TabLayoutFrame(() => {
+        if (this.active && this.centered === signature) {
+          this.scroller.scrollToIndex(index,false,ScrollAlign.CENTER);
+          try {
+            this.getUIContext().postFrameCallback(new TabLayoutFrame(() => {
+              if (this.active) this.updateTabFade();
+            }));
+          } catch (_) {}
+        }
+      }));
+    } catch (_) {}
   }
   private ink(tab:SessionSpaceTab):ResourceColor {
     if (tab.state === 'needs_you' || tab.state === 'blocked') return Colors.needs;
@@ -120,7 +142,7 @@ export struct SessionSpaceTabs {
   @Builder picker() {
     Column() {
       Row() {
-        Text(tr('project_agent_count').replace('{count}',String(this.space.tabs.length)))
+        Text(formatCount(tr, 'wave117_project_agent_count_one', 'project_agent_count', this.space.tabs.length))
           .fontSize(Tokens.typeSize('pageTitle',this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('pageTitle'))
           .maxFontScale(Tokens.typeMaxScale('pageTitle'))
@@ -191,16 +213,32 @@ export struct SessionSpaceTabs {
               this.centerCurrent();
               this.updateTabFade();
             }).id('session.siblings')
-          if (this.canFadeTrailing) {
-            Row()
-              .width(14)
-              .height(44)
-              .linearGradient({
-                direction: GradientDirection.Right,
-                colors: [[Colors.canvasFogStart, 0], [Colors.canvas, 1]]
-              })
-              .hitTestBehavior(HitTestMode.None)
-              .accessibilityLevel('no')
+          if (!Colors.stylePage && (this.canFadeLeading || this.canFadeTrailing)) {
+            Row() {
+              if (this.canFadeLeading) {
+                Row()
+                  .width(18)
+                  .height(44)
+                  .linearGradient({
+                    direction: GradientDirection.Right,
+                    colors: [[Colors.canvas, 0], [Colors.canvasFogStart, 1]]
+                  })
+                  .hitTestBehavior(HitTestMode.None)
+                  .accessibilityLevel('no')
+              }
+              Blank().hitTestBehavior(HitTestMode.None)
+              if (this.canFadeTrailing) {
+                Row()
+                  .width(18)
+                  .height(44)
+                  .linearGradient({
+                    direction: GradientDirection.Right,
+                    colors: [[Colors.canvasFogStart, 0], [Colors.canvas, 1]]
+                  })
+                  .hitTestBehavior(HitTestMode.None)
+                  .accessibilityLevel('no')
+              }
+            }.width('100%').height(44).hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
           }
         }.layoutWeight(1).height(44)
         Button({type:ButtonType.Capsule}) {
@@ -220,7 +258,9 @@ export struct SessionSpaceTabs {
             }
           }
         }.constraintSize({minWidth:44,minHeight:44}).padding(0).backgroundColor(Color.Transparent).flexShrink(0)
-          .accessibilityText(tr(this.waiting ? 'header_space_needs' : this.space.tabs.length===1 ? 'header_space_one' : 'header_space_count').replace('{count}',String(this.space.tabs.length)))
+          .accessibilityText(this.waiting
+            ? formatCount(tr, 'header_space_needs_one', 'header_space_needs', this.space.tabs.length)
+            : formatCount(tr, 'header_space_one', 'header_space_count', this.space.tabs.length))
           .onClick(()=>{this.pickerOwner=this.stamp();this.pickerShown=true;}).id('session.siblings.all')
           .bindSheet($$this.pickerShown,this.picker(),{height:SheetSize.MEDIUM,detents:[SheetSize.MEDIUM,SheetSize.LARGE],dragBar:true,showClose:false})
       } else {
@@ -233,5 +273,6 @@ export struct SessionSpaceTabs {
       }
       if (this.permission.visible) SessionHeaderPermissionChip({model:this.model,permission:this.permission,onMenuChange:(open:boolean) => { this.permissionOpen=open; }}).flexShrink(0)
     }.width('100%').padding({left:16,right:16}).margin({top:-this.overhang(),bottom:8-this.overhang()})
+      .visibility(this.space.tabs.length > 1 || this.permission.visible ? Visibility.Visible : Visibility.None)
   }
 }

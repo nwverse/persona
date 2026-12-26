@@ -674,7 +674,8 @@ func (c *Client) setCustomHeaders(req *http.Request) {
 	for name, value := range c.cfg.Headers {
 		req.Header.Set(name, value)
 	}
-	modelhttp.Source{Role: "background"}.ApplyForURL(req.Header, req.URL.String())
+	_, callerSource := spendcap.CallerFromContext(req.Context())
+	modelhttp.Source{Role: "background", Purpose: modelhttp.NormalizePurpose(callerSource)}.ApplyForURL(req.Header, req.URL.String())
 }
 
 // setUserAgent gives an explicit connection value precedence over Persona's default.
@@ -700,20 +701,24 @@ func (c *Client) messagesWithBreakdown(ctx context.Context, hc *http.Client, key
 		turns = append(turns, map[string]any{"role": m.Role, "content": encodeMessagesContent(m, r.turnParts(i))})
 	}
 	bodyMap := map[string]any{"model": c.cfg.Model, "max_tokens": r.MaxTokens, "system": r.System, "messages": turns, "stream": true}
-	var cacheKey string
+	effortKey := messagesEffortCacheKey(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine)
 	if r.CacheSystem && r.System != "" {
-		cacheKey = messagesEffortCacheKey(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine)
-		if !systemCacheRejections.omitMessagesEffort(cacheKey, "cache_control") {
+		if !systemCacheRejections.omitMessagesEffort(effortKey, "cache_control") {
 			bodyMap["system"] = []map[string]any{{"type": "text", "text": r.System, "cache_control": map[string]string{"type": "ephemeral"}}}
 		}
 	}
 	effort := messagesEffortForRequest(c.cfg, r)
 	var effective string
-	droppedEffort := OmitMessagesEffort(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, effort)
-	// This gateway already refused thinking-off for the model: its weakest declared level is the closest it takes.
-	if fallback := messagesOffFallback(c.cfg); droppedEffort && effort == "off" && fallback != "" &&
-		!OmitMessagesEffort(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, fallback) {
-		effort, droppedEffort = fallback, false
+	droppedEffort := processMessagesEffortCache.omitMessagesEffort(effortKey, effort)
+	// This gateway already refused thinking-off for the model: its weakest supported level is the closest it takes.
+	if droppedEffort && effort == "off" {
+		fallback := messagesOffFallback(c.cfg)
+		if fallback == "" && !c.cfg.ModelNoEffort {
+			fallback = processMessagesEffortCache.offFallback(effortKey)
+		}
+		if fallback != "" && !processMessagesEffortCache.omitMessagesEffort(effortKey, fallback) {
+			effort, droppedEffort = fallback, false
+		}
 	}
 	if !droppedEffort {
 		effective = encodeReasoningEffort(bodyMap, "messages", c.cfg.Model, effort)
@@ -754,29 +759,40 @@ func (c *Client) messagesWithBreakdown(ctx context.Context, hc *http.Client, key
 			// which the rejection cache then remembers for an hour.
 			badRequest := readErr == nil && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) &&
 				!HasRecognizedErrorCode(raw)
+			effortForbidden := readErr == nil && resp.StatusCode == http.StatusForbidden && effort == "off" &&
+				!HasRecognizedErrorCode(raw) && isEffortForbiddenError(raw)
 			if _, marked := bodyMap["system"].([]map[string]any); badRequest && marked && messagesRejectsCacheSystem(raw) {
-				systemCacheRejections.rememberMessagesEffortRejection(cacheKey, "cache_control", true)
+				systemCacheRejections.rememberMessagesEffortRejection(effortKey, "cache_control", true)
 				bodyMap["system"] = r.System
 				continue
 			}
-			if badRequest && !droppedEffort && (hasThinking || hasOutputConfig) {
-				if rejected, fieldOnly := MessagesRejectsEffort(raw); rejected {
-					RememberMessagesEffortRejection(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, effort, fieldOnly)
+			if (badRequest || effortForbidden) && !droppedEffort && (hasThinking || hasOutputConfig) {
+				rejected, fieldOnly := effortForbidden, false
+				if !rejected {
+					rejected, fieldOnly = MessagesRejectsEffort(raw)
+				}
+				if rejected {
+					processMessagesEffortCache.rememberMessagesEffortRejection(effortKey, effort, fieldOnly)
 					// Off sent as a level alone (a model that cannot turn thinking off): that level was refused too.
 					if !fieldOnly && !hasThinking && effective != "" && effective != effort {
-						RememberMessagesEffortRejection(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, effective, false)
+						processMessagesEffortCache.rememberMessagesEffortRejection(effortKey, effective, false)
 					}
 					delete(bodyMap, "thinking")
 					delete(bodyMap, "output_config")
 					delete(bodyMap, "temperature")
-					// Only the off value was refused: ask once for the model's weakest declared level, which keeps
+					// Only the off value was refused: ask once for the model's weakest supported level, which keeps
 					// its thinking short, rather than for nothing, which leaves the model's default.
-					if fallback := messagesOffFallback(c.cfg); effort == "off" && !fieldOnly && fallback != "" &&
-						fallback != effective && !OmitMessagesEffort(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, fallback) {
-						effort = fallback
-						effective = encodeReasoningEffort(bodyMap, "messages", c.cfg.Model, effort)
-						logf("ai: messages: gateway rejected thinking-off; retrying once at effort %s", effort)
-						continue
+					if effort == "off" && !fieldOnly {
+						if fallback := messagesOffFallbackForRejection(c.cfg, raw, effortForbidden); fallback != "" &&
+							fallback != effective && !processMessagesEffortCache.omitMessagesEffort(effortKey, fallback) {
+							if messagesOffFallback(c.cfg) == "" {
+								processMessagesEffortCache.rememberOffFallback(effortKey, fallback)
+							}
+							effort = fallback
+							effective = encodeReasoningEffort(bodyMap, "messages", c.cfg.Model, effort)
+							logf("ai: messages: gateway rejected thinking-off; retrying once at effort %s", effort)
+							continue
+						}
 					}
 					droppedEffort = true
 					effective = ""
@@ -1253,12 +1269,28 @@ func (c *Client) respond(ctx context.Context, hc *http.Client, key string, r Req
 	if r.BoundOutput && r.MaxTokens > 0 {
 		req["max_output_tokens"] = r.MaxTokens
 	}
+	effortKey := responsesEffortCacheKey(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine)
 	var effort string
+	droppedOff := false
+	triedOffFallback := false
 	if !c.cfg.ModelNoEffort {
-		effort = ConnectionReasoningEffort(c.cfg.BaseURL, "responses", c.cfg.Model, effortForRequest(c.cfg, r))
-		effort = encodeReasoningEffort(req, "responses", c.cfg.Model, effort)
+		requested := ConnectionReasoningEffort(c.cfg.BaseURL, "responses", c.cfg.Model, effortForRequest(c.cfg, r))
+		if ChatNoThinking(requested) && processResponsesEffortCache.omitOff(effortKey) {
+			fallback := responsesOffFallback(c.cfg)
+			if fallback == "" {
+				fallback = processResponsesEffortCache.offFallback(effortKey)
+			}
+			if fallback != "" && !processResponsesEffortCache.omitLevel(effortKey, fallback) {
+				requested = fallback
+				triedOffFallback = true
+			} else {
+				requested = ""
+				droppedOff = true
+			}
+		}
+		effort = encodeReasoningEffort(req, "responses", c.cfg.Model, requested)
 	}
-	if temp, ok := validTemperatureInRange(r.Temperature, 0.0, 2.0); ok && (effort == "" || ChatNoThinking(effort)) {
+	if temp, ok := validTemperatureInRange(r.Temperature, 0.0, 2.0); ok && !droppedOff && (effort == "" || ChatNoThinking(effort)) {
 		req["temperature"] = temp
 	}
 	unstructured := false // the upstream refused r.Schema: the answer is asked for without it
@@ -1267,25 +1299,55 @@ func (c *Client) respond(ctx context.Context, hc *http.Client, key string, r Req
 		defer func() { reply.Unstructured = unstructured }()
 	}
 	for {
-		got, answered, retryWithoutOff, err := c.responsesAttempt(ctx, hc, key, r, req, &effort, &unstructured)
-		if retryWithoutOff {
+		got, answered, effortRetry, err := c.responsesAttempt(ctx, hc, key, r, req, &effort, triedOffFallback, &unstructured)
+		if effortRetry.retry {
 			delete(req, "reasoning")
 			delete(req, "temperature")
-			effort = "" // a second rejection is final
 			if p := HeldActive(c.cfg); p != nil {
 				return Reply{}, false, &PausedError{*p}
 			}
+			if effortRetry.fromOff {
+				fallback := effortRetry.fallback
+				if fallback != "" && processResponsesEffortCache.omitLevel(effortKey, fallback) {
+					fallback = ""
+				}
+				if responsesOffFallback(c.cfg) != "" {
+					processResponsesEffortCache.rememberOffRejection(effortKey, "")
+				} else {
+					processResponsesEffortCache.rememberOffRejection(effortKey, fallback)
+				}
+				if fallback != "" {
+					effort = encodeReasoningEffort(req, "responses", c.cfg.Model, fallback)
+					triedOffFallback = true
+					logf("ai: responses: gateway rejected reasoning.effort=none; retrying once at effort %s", effort)
+					continue
+				}
+				effort = ""
+				triedOffFallback = false
+				logf("ai: responses: gateway rejected reasoning.effort=none; retrying once without reasoning")
+				continue
+			}
+			processResponsesEffortCache.rememberLevelRejection(effortKey, effort)
+			effort = "" // a subsequent rejection is final
+			triedOffFallback = false
+			logf("ai: responses: gateway rejected fallback reasoning.effort; retrying once without reasoning")
 			continue
 		}
 		return got, answered, err
 	}
 }
 
-func (c *Client) responsesAttempt(ctx context.Context, hc *http.Client, key string, r Request, req map[string]any, effort *string, unstructured *bool) (reply Reply, answered bool, retryWithoutOff bool, err error) {
+type responsesEffortRetry struct {
+	retry    bool
+	fromOff  bool
+	fallback string
+}
+
+func (c *Client) responsesAttempt(ctx context.Context, hc *http.Client, key string, r Request, req map[string]any, effort *string, triedOffFallback bool, unstructured *bool) (reply Reply, answered bool, effortRetry responsesEffortRetry, err error) {
 	body, _ := json.Marshal(req)
 	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, apiEndpoint(c.cfg.BaseURL, "responses"), bytes.NewReader(body))
 	if err != nil {
-		return reply, false, false, err
+		return reply, false, responsesEffortRetry{}, err
 	}
 	c.setCustomHeaders(hreq)
 	hreq.Header.Set("content-type", "application/json")
@@ -1295,22 +1357,35 @@ func (c *Client) responsesAttempt(ctx context.Context, hc *http.Client, key stri
 	r.reportEffort(*effort)
 	resp, err := hc.Do(hreq)
 	if err != nil {
-		return reply, false, false, fmt.Errorf("ai: %w", err)
+		return reply, false, responsesEffortRetry{}, fmt.Errorf("ai: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
-		if readErr == nil && ctx.Err() == nil && resp.StatusCode == http.StatusBadRequest && ResponsesRejectsOff(raw, *effort) {
-			return reply, false, true, nil
+		badRequest := readErr == nil && ctx.Err() == nil &&
+			(resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) &&
+			!HasRecognizedErrorCode(raw)
+		effortForbidden := readErr == nil && ctx.Err() == nil &&
+			resp.StatusCode == http.StatusForbidden && ChatNoThinking(*effort) &&
+			!HasRecognizedErrorCode(raw) && isEffortForbiddenError(raw)
+		if (badRequest && ResponsesRejectsOff(raw, *effort)) || effortForbidden {
+			return reply, false, responsesEffortRetry{
+				retry:    true,
+				fromOff:  true,
+				fallback: responsesOffFallbackForRejection(c.cfg, raw, "", effortForbidden),
+			}, nil
+		}
+		if badRequest && triedOffFallback && responsesRejectsFallbackEffort(raw, *effort) {
+			return reply, false, responsesEffortRetry{retry: true, fromOff: false}, nil
 		}
 		if readErr == nil && ctx.Err() == nil && resp.StatusCode == http.StatusBadRequest && !*unstructured && req["text"] != nil &&
 			rejectsSchema(raw) {
 			delete(req, "text")
 			*unstructured = true // a second rejection is final
 			logf("ai: responses: the upstream refused text.format (structured output); asking once more without it")
-			return c.responsesAttempt(ctx, hc, key, r, req, effort, unstructured)
+			return c.responsesAttempt(ctx, hc, key, r, req, effort, triedOffFallback, unstructured)
 		}
-		return reply, false, false, c.newHTTPError(resp, raw, key)
+		return reply, false, responsesEffortRetry{}, c.newHTTPError(resp, raw, key)
 	}
 
 	var b strings.Builder
@@ -1320,9 +1395,9 @@ func (c *Client) responsesAttempt(ctx context.Context, hc *http.Client, key stri
 	var partial Reply
 	// event acts on one event's data, and done says it ended the stream, with the reply and error to return. ended
 	// returns them: a limit the stream reported is no answer, so it holds the gate like the HTTP 429 it stands for.
-	ended := func(got Reply, err error) (Reply, bool, bool, error) {
+	ended := func(got Reply, err error) (Reply, bool, responsesEffortRetry, error) {
 		var limit *streamLimit
-		return got, !errors.As(err, &limit), false, err
+		return got, !errors.As(err, &limit), responsesEffortRetry{}, err
 	}
 	event := func(data string) (reply Reply, done bool, err error) {
 		var ev struct {
@@ -1425,9 +1500,19 @@ func (c *Client) responsesAttempt(ctx context.Context, hc *http.Client, key stri
 			return reply, true, streamFailureError(eventType, code, msg)
 		case "response.failed", "error":
 			code, param, msg := failureDetails()
-			if ctx.Err() == nil && b.Len() == 0 && !refused && responsesStreamRejectsOff(code, param, msg, *effort) {
-				retryWithoutOff = true
-				return reply, true, nil
+			if ctx.Err() == nil && b.Len() == 0 && !refused {
+				if responsesStreamRejectsOff(code, param, msg, *effort) {
+					effortRetry = responsesEffortRetry{
+						retry:    true,
+						fromOff:  true,
+						fallback: responsesOffFallbackForRejection(c.cfg, nil, msg, isEffortForbiddenCode(code)),
+					}
+					return reply, true, nil
+				}
+				if triedOffFallback && responsesStreamRejectsFallbackEffort(code, param, msg, *effort) {
+					effortRetry = responsesEffortRetry{retry: true, fromOff: false}
+					return reply, true, nil
+				}
 			}
 			return reply, true, streamFailureError(eventType, code, msg)
 		}
@@ -1442,18 +1527,18 @@ func (c *Client) responsesAttempt(ctx context.Context, hc *http.Client, key stri
 		got, stopped, gotErr = event(data)
 		return stopped
 	}); readErr != nil {
-		if retryWithoutOff {
-			return reply, false, true, nil
+		if effortRetry.retry {
+			return reply, false, effortRetry, nil
 		}
-		return partial, true, false, fmt.Errorf("ai: read stream: %w", readErr)
+		return partial, true, responsesEffortRetry{}, fmt.Errorf("ai: read stream: %w", readErr)
 	}
-	if retryWithoutOff {
-		return reply, false, true, nil
+	if effortRetry.retry {
+		return reply, false, effortRetry, nil
 	}
 	if stopped {
 		return ended(got, gotErr)
 	}
-	return reply, true, false, streamCut(b.Len() > 0, "response") // no terminal event
+	return reply, true, responsesEffortRetry{}, streamCut(b.Len() > 0, "response") // no terminal event
 }
 
 // JSON asks for a JSON object and decodes the first one in the reply into out.

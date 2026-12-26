@@ -16,7 +16,7 @@ import persona.core.contracts.api.AssistantConfigUpdate
 import persona.core.contracts.api.AssistantConfigUpdateSerializer
 
 /**
- * Regression for #36078: AssistantConfigUpdate's 88-field generated serializer was one
+ * Regression for #36078: AssistantConfigUpdate's 89-field generated serializer was one
  * >10k-code-unit deserialize() that ART leaves interpreted. It is now split into nine small
  * projection groups behind [AssistantConfigUpdateSerializer]. The split must not lose,
  * rename or reorder a wire field, so the flattened descriptor is pinned to the exact wire
@@ -29,6 +29,7 @@ class AssistantConfigUpdateSplitSerializerTest {
         "main_tasks_quiet", "main_background_folded", "recent_task_chats",
         "conversation_tag_filters", "conversation_groups", "next_suggestions",
         "main_supervises_own_tasks", "close_ended_terminals", "default_permission_mode",
+        "permission_tier",
         "agent_card_supervision", "agent_cards_to_owner", "owner_reply_approval",
         "persistent_owner_action_cards", "owner_reply_approval_phrases",
         "conversation_order", "dashboards", "auto_supervision_messages",
@@ -50,6 +51,7 @@ class AssistantConfigUpdateSplitSerializerTest {
         "delivery_gate", "task_lessons", "agent_auto_naming", "agent_auto_naming_max",
         "agent_auto_naming_interval_hours", "cache_keepalive", "cache_keepalive_minutes",
         "cache_keepalive_max", "task_workspace_preference",
+        "agent_reply_wake_default",
         "fold_routine_relay_replies", "agent_tasks", "inbox_signals",
         "inbox_todo_forward", "idle_close_hours", "archive_closed_days",
         "claude_interactive", "wait_until", "accept_goal_landing_check",
@@ -60,9 +62,9 @@ class AssistantConfigUpdateSplitSerializerTest {
         "idle_release_minutes",
     )
 
-    @Test fun flattenedDescriptorKeepsAll88WireNamesInOrder() {
+    @Test fun flattenedDescriptorKeepsAllWireNamesInOrder() {
         val descriptor = AssistantConfigUpdateSerializer.descriptor
-        assertEquals(88, descriptor.elementsCount)
+        assertEquals(90, descriptor.elementsCount)
         val actual = (0 until descriptor.elementsCount).map { descriptor.getElementName(it) }
         assertEquals(expectedWireNames, actual)
     }
@@ -79,6 +81,7 @@ class AssistantConfigUpdateSplitSerializerTest {
             machineId = "machine-1",
             mainTasksQuiet = true,
             defaultPermissionMode = "plan",
+            permissionTier = persona.core.contracts.api.PermissionTier.AcceptEdits,
             agentCardSupervision = "all",
             agentCardsToOwner = false,
             supervisionBatchMinutes = 15,
@@ -97,6 +100,7 @@ class AssistantConfigUpdateSplitSerializerTest {
             agentAutoNaming = true,
             cacheKeepalive = false,
             taskWorkspacePreference = "ws",
+            agentReplyWakeDefault = "none",
             idleCloseHours = 6,
             waitUntil = true,
             acceptGoalLandingCheck = true,
@@ -151,7 +155,7 @@ class AssistantConfigUpdateSplitSerializerTest {
         }
         try {
             val _ = strict.decodeFromJsonElement(AssistantConfigUpdateSerializer, json)
-            fail("strict Json must reject a key absent from the flattened 88-name descriptor")
+            fail("strict Json must reject a key absent from the flattened 89-name descriptor")
         } catch (expected: kotlinx.serialization.SerializationException) {
             assertTrue(expected.message.orEmpty().contains("unknown_future_flag"))
         }

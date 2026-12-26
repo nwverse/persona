@@ -22,6 +22,7 @@ import {
 import { loadSharePrefs, saveSharePrefs, SHARE_IMAGE_PREFS_KEY } from "./share-image-prefs";
 import { openShareImage, openShareMessage, openShareSelection } from "../shell/chat/share-image";
 import { REPO_URL_TEXT, ShareBrandFooter } from "./ShareImageParts";
+import { acceptCandidate } from "../../test/ime";
 
 const toBlobMock = vi.hoisted(() => vi.fn());
 const getFontEmbedCSSMock = vi.hoisted(() => vi.fn());
@@ -481,8 +482,13 @@ describe("Share-Image Studio UI (#26357)", () => {
 
     // Add custom blocked term & check persistence
     const termInput = document.querySelector<HTMLInputElement>("[data-term-input]")!;
+    act(() => setInputValue(termInput, "Neb"));
+    // the Enter that accepts an input method's candidate adds nothing
+    await acceptCandidate(termInput);
+    expect(termInput.value).toBe("Neb");
     act(() => setInputValue(termInput, "Nebula"));
-    act(() => document.querySelector<HTMLButtonElement>("[data-term-add]")!.click());
+    act(() => void termInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })));
+    expect(termInput.value).toBe("");
     expect(sheet().textContent).not.toContain("Nebula");
     expect(JSON.parse(localStorage.getItem(SHARE_REDACT_TERMS_KEY) ?? "[]")).toContain("Nebula");
 
@@ -658,6 +664,107 @@ describe("Share-Image Studio UI (#26357)", () => {
     } as Storage;
     expect(loadSharePrefs(brokenStore).mode).toBe("redact");
     expect(() => saveSharePrefs(loadSharePrefs(), brokenStore)).not.toThrow();
+  });
+
+  it("keeps the long PNG available if the automatic download is declined and reuses it on a fresh click", async () => {
+    saveSharePrefs({ ...loadSharePrefs(), canvasWidth: 840, paging: "single" });
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.hasAttribute("data-export-sheet") ? 20_000 : 96;
+    });
+    const requests: string[][] = [];
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      requests.push([this.download, this.href]);
+      throw new Error("Blocked by the browser");
+    });
+    act(() => root.render(<ExportImage source={defaultSource} onClose={() => {}} />));
+    await flushStudio();
+    const button = document.querySelector<HTMLButtonElement>('[data-testid="export-download"]')!;
+    act(() => button.click());
+    expect(button.textContent).toBe("Preparing…");
+    expect(button.disabled).toBe(true);
+    await flushStudio(() => !button.disabled);
+
+    const thumbnail = document.querySelector<HTMLImageElement>('.share-panel-foot [role="status"] img')!;
+    expect(thumbnail.alt).toBe("Persona-share.png");
+    expect(thumbnail.closest("[role=status]")?.textContent).toContain("PNG ready");
+    expect(thumbnail.src).toMatch(/^blob:/);
+    expect(requests).toEqual([["Persona-share.png", thumbnail.src]]);
+    expect(toBlobMock.mock.calls[0][1].pixelRatio).toBe(0.8);
+    expect(URL.revokeObjectURL).not.toHaveBeenCalledWith(thumbnail.src);
+    act(() => button.click());
+    expect(requests[1]).toEqual(requests[0]);
+    expect(toBlobMock).toHaveBeenCalledTimes(1);
+
+    act(() => document.querySelector<HTMLButtonElement>('[data-mode="mask-solid"]')!.click());
+    expect(thumbnail.isConnected).toBe(false);
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith(thumbnail.src);
+  });
+
+  it("offers each auto-split PNG separately and revokes every thumbnail on close", async () => {
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.hasAttribute("data-export-block") ? 3_000 : 96;
+    });
+    const requests: string[] = [];
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      requests.push(this.download);
+    });
+    act(() => root.render(<ExportImage source={defaultSource} onClose={() => {}} />));
+    await flushStudio();
+    const button = document.querySelector<HTMLButtonElement>('[data-testid="export-download"]')!;
+    act(() => button.click());
+    await flushStudio(() => !button.disabled);
+    const thumbnails = Array.from(document.querySelectorAll<HTMLImageElement>(".share-panel-foot img"));
+    expect(requests).toEqual(["Persona-1.png", "Persona-2.png"]);
+    expect(thumbnails.map((thumbnail) => thumbnail.alt)).toEqual(requests);
+    act(() => root.render(<ExportImage open={false} source={defaultSource} onClose={() => {}} />));
+    for (const thumbnail of thumbnails) expect(URL.revokeObjectURL).toHaveBeenCalledWith(thumbnail.src);
+  });
+
+  it("drops a pending download when the preview is edited, even if the old PNG arrives later", async () => {
+    let finish!: (blob: Blob) => void;
+    toBlobMock.mockImplementationOnce(() => new Promise<Blob>((resolve) => { finish = resolve; }));
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    act(() => root.render(<ExportImage source={defaultSource} onClose={() => {}} />));
+    await flushStudio();
+    const button = document.querySelector<HTMLButtonElement>('[data-testid="export-download"]')!;
+    act(() => button.click());
+    await flushStudio(() => typeof finish === "function");
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-mode="mask-solid"]')!.click());
+    expect(button.disabled).toBe(false);
+    expect(document.querySelector("[data-export-capturing]")).toBeNull();
+    await act(async () => finish(new Blob(["old"], { type: "image/png" })));
+    expect(click).not.toHaveBeenCalled();
+    expect(document.querySelector(".share-panel-foot img, .share-panel-foot [role=alert]")).toBeNull();
+  });
+
+  it("explains a stalled render, clears its capture host and lets the reader retry", async () => {
+    saveSharePrefs({ ...loadSharePrefs(), paging: "single" });
+    toBlobMock.mockImplementationOnce(() => new Promise<Blob>(() => {}));
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    act(() => root.render(<ExportImage source={defaultSource} onClose={() => {}} />));
+    await flushStudio();
+    const button = document.querySelector<HTMLButtonElement>('[data-testid="export-download"]')!;
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        button.click();
+        await vi.advanceTimersByTimeAsync(30_500);
+      });
+      expect(toBlobMock).toHaveBeenCalledTimes(1);
+      expect(button.disabled).toBe(false);
+      expect(document.querySelector(".share-panel-foot [role=alert]")?.textContent).toContain("Auto split");
+      expect(document.querySelector("[data-export-capturing]")).toBeNull();
+      expect(click).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+    act(() => button.click());
+    await flushStudio(() => !button.disabled);
+    expect(click).toHaveBeenCalledTimes(1);
+    expect(document.querySelector(".share-panel-foot [role=alert]")).toBeNull();
+    const thumbnail = document.querySelector<HTMLImageElement>(".share-panel-foot img")!;
+    act(() => root.render(null));
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith(thumbnail.src);
   });
 
   it("captures PNG blobs via html-to-image on Copy image and Download PNG and strips interactive controls via keep()", async () => {

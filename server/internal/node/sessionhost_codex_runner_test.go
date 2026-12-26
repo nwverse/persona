@@ -61,7 +61,7 @@ func TestFakeCodexHandoverAppServer(t *testing.T) {
 	}
 	in, err := os.OpenFile(filepath.Join(dir, "in.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
-		os.Exit(2)
+		exitNodeTest(2)
 	}
 	say := func(m map[string]any) {
 		m["jsonrpc"] = "2.0"
@@ -87,7 +87,7 @@ func TestFakeCodexHandoverAppServer(t *testing.T) {
 			}
 			continue
 		}
-		result := map[string]any{}
+		result := map[string]any{"data": []any{map[string]any{"name": "persona", "tools": map[string]any{"kb_search": 1, "kb_get": 1, "decisions_query": 1}}}}
 		switch m.Method {
 		case "thread/start":
 			result["thread"] = map[string]any{"id": thread}
@@ -104,7 +104,7 @@ func TestFakeCodexHandoverAppServer(t *testing.T) {
 				"threadId": thread, "turnId": "turn-1", "itemId": "item-1", "command": "touch handed-over"}})
 		}
 	}
-	os.Exit(0)
+	exitNodeTest(0)
 }
 
 // A runner-hosted Codex conversation, end to end with real processes: node A starts it through the real
@@ -148,7 +148,9 @@ func TestCodexRunnerHandoverAcrossNodes(t *testing.T) {
 	fhA.mu.Unlock()
 	t.Cleanup(func() { a.gates().close() })
 
-	p, err := a.spawnAssistantAppServer("codex", "", t.TempDir(), "codex", false, false, "", modelExecution{StartupContext: ctx})
+	execution := modelExecution{StartupContext: ctx, Strict: true}
+	execution.Source.Role, execution.Source.Routine = "routine", "job"
+	p, err := a.spawnAssistantAppServer("codex", "", t.TempDir(), "codex", false, false, "readonly", execution)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,6 +259,9 @@ func TestCodexRunnerHandoverAcrossNodes(t *testing.T) {
 	})
 	if got := q.snapshot(0, nil).ParentTextAt; got.IsZero() || !got.Equal(h.Proc.ParentTextAt) {
 		t.Fatalf("adopted parent text time %v, handed over %v", got, h.Proc.ParentTextAt)
+	}
+	if q.codexRoutine != "job" || !q.needsRestartFor("workspace") || q.needsRestartFor("readonly") {
+		t.Fatal("lost read-only routine scope during Codex handover")
 	}
 	if q.startupCatalog() != "launch" || q.id != codexHandoverTestThread || q.cx.key != key || q.runner.conv != key {
 		t.Fatalf("restored session %q key %q runner %q", q.id, q.cx.key, q.runner.conv)

@@ -1,0 +1,137 @@
+{
+  "manifest_version": 1,
+  "id": "weekly-review",
+  "name": "Weekly review",
+  "version": "1.2.0",
+  "icon": "assets/icon.png",
+  "description": "Review your last seven days: what got done, what has not moved, where the work went, and when you were active, with an optional review meeting with Persona.",
+  "publisher": "nwverse",
+  "homepage": "https://github.com/nwverse/persona-extensions/tree/main/extensions/weekly-review",
+  "tags": [
+    "Weekly review",
+    "Productivity",
+    "Summary",
+    "Meetings"
+  ],
+  "engines": {
+    "extension_protocol": 1
+  },
+  "runtime": {
+    "command": {
+      "linux-amd64": "bin/weekly-review-linux-amd64",
+      "linux-arm64": "bin/weekly-review-linux-arm64",
+      "darwin-amd64": "bin/weekly-review-darwin-amd64",
+      "darwin-arm64": "bin/weekly-review-darwin-arm64"
+    },
+    "rpc": "stdio",
+    "http": true
+  },
+  "activation_events": [
+    "on_startup"
+  ],
+  "permissions": {
+    "hub": [
+      "activity.read:owner_activity",
+      "activity.read:owner_words",
+      "activity.read:owner_agent_words",
+      "activity.read:agent_conclusions",
+      "activity.read:chat_days",
+      "activity.read:project_activity",
+      "activity.read:meeting_minutes",
+      "appointments.read",
+      "appointments.manage",
+      "appointments.call",
+      "todos.read",
+      "models",
+      "style.read",
+      "notify",
+      "models.catalog.read"
+    ],
+    "storage": {
+      "keys": [
+        "settings",
+        "index",
+        "schedule",
+        "pushed",
+        "meeting"
+      ],
+      "patterns": [
+        "review.*",
+        "digest.*"
+      ],
+      "blobs": true
+    }
+  },
+  "contributes": {
+    "mcp_tools": [
+      {
+        "id": "weeklyreview_projects",
+        "description": "Compare project workload in saved reviews. Compare the last two weeks or specify end_week and either an earlier against week or 2–12 consecutive weeks. Counts refer to tasks worked on, not hours. Keep grouped or ambiguous names separate. Set show_projects only when the owner asks to see project names. Names stay in the optional client view.",
+        "access": "read",
+        "sensitivity": "high",
+        "external_data": true,
+        "input_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "end_week": {"type": "string", "description": "Later ISO week, such as 2027-W03."},
+            "against": {"type": "string", "description": "Earlier ISO week for a two-period comparison. Omit when using weeks."},
+            "weeks": {"type": "integer", "minimum": 2, "maximum": 12, "description": "Compare the first and last weeks and calculate earlier medians. Defaults to two."},
+            "show_projects": {"type": "boolean", "description": "Display project names to the owner in an uncached client view. Defaults to false."}
+          }
+        }
+      },
+      {
+        "id": "weeklyreview_compare",
+        "description": "Compare two saved weekly reviews. Defaults to the latest indexed ISO week and its previous week. Returns measured task and activity totals, missing coverage and changes only when their actual local windows align. No new review is prepared.",
+        "access": "read",
+        "sensitivity": "high",
+        "input_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "end_week": {"type": "string", "description": "Later ISO week, such as 2027-W03."},
+            "against": {"type": "string", "description": "An earlier ISO week. Defaults to the week immediately before end_week."}
+          }
+        }
+      },
+      {
+        "id": "weeklyreview_trends",
+        "description": "Read two to twelve consecutive saved review weeks, ending at the latest indexed week by default. Shows missing weeks, work and message patterns, and changes from comparable earlier medians. No task names, private messages or live collection.",
+        "access": "read",
+        "sensitivity": "high",
+        "input_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "end_week": {"type": "string", "description": "Last ISO week, such as 2027-W03."},
+            "weeks": {"type": "integer", "minimum": 2, "maximum": 12, "description": "Number of calendar weeks, including gaps. Defaults to four."}
+          }
+        }
+      },
+      {
+        "id": "weeklyreview_followups",
+        "description": "Find recurring labels among the displayed stalled items of saved weekly reviews. Matches are hints, never proof of task identity or completion. Set show_titles only if the owner explicitly asks to see the labels. They appear in a separate client view when supported and never in the model text.",
+        "access": "read",
+        "sensitivity": "high",
+        "external_data": true,
+        "input_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "end_week": {"type": "string", "description": "Latest ISO week to examine, such as 2027-W03."},
+            "weeks": {"type": "integer", "minimum": 2, "maximum": 12, "description": "Number of calendar weeks including gaps. Defaults to four."},
+            "show_titles": {"type": "boolean", "description": "Explicitly requested private title and project card. Defaults to false."}
+          }
+        }
+      }
+    ],
+    "ui": [
+      {
+        "id": "reviews",
+        "title": "Weekly review",
+        "placement": "nav_page"
+      }
+    ]
+  }
+}

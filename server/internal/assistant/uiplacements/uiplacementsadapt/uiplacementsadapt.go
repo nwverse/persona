@@ -17,6 +17,9 @@ import (
 // scopes (the protected undo restores scopes stored with the consumed marker).
 type Record struct {
 	EntryPresentation bool
+	// ComposerSlots selects the left/right composer vocabulary in an entry-presentation response. False keeps the
+	// pre-upgrade in-composer projection; the stored row and accepted writes remain canonical either way.
+	ComposerSlots bool
 	// IncludeTimeline projects the optional layout.timeline member in a read or receipt. Legacy requests leave it false.
 	IncludeTimeline bool
 	Stored          json.RawMessage
@@ -27,6 +30,9 @@ type Record struct {
 	// legacy profile fold field. TimelineFold is an optional first-adoption input; nil keeps the historical default.
 	TimelineOnly bool
 	TimelineFold *bool
+	// BotsListed reports whether any computer currently lists a bot's chat, activating Android's
+	// non-stored default visibility for core/agents.directory-bots when the user has not chosen Show or Hide.
+	BotsListed bool
 }
 
 // Initialize takes the initial baseline supplied by the owner when the row is absent. Call from the owner's
@@ -90,7 +96,7 @@ func Patch(current Record, recommendation assistantwire.UIPlacementRecommendatio
 	if op, ok := singletonUndo(request); ok {
 		return patchProtectedUndo(current, row, request, op, next)
 	}
-	d := decoder{timelineSeed: timelineFoldSeed(folded)}
+	d := decoder{timelineSeed: timelineFoldSeed(folded), presentation: current.EntryPresentation}
 	batch := d.batch(request)
 	if d.err != nil {
 		return Record{Rejection: &assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation}}, nil
@@ -132,7 +138,7 @@ func Patch(current Record, recommendation assistantwire.UIPlacementRecommendatio
 	if err != nil {
 		return Record{}, err
 	}
-	receipt := &assistantwire.UIPlacementReceipt{Layout: stored.receipt(current.EntryPresentation)}
+	receipt := &assistantwire.UIPlacementReceipt{Layout: stored.receipt(current.EntryPresentation, current.ComposerSlots)}
 	receipt.ProtectedUndo = ProtectedUndoProjection(stored)
 	includeTimeline := current.IncludeTimeline
 	projectTimelineMembership(&receipt.Layout, includeTimeline)
@@ -209,6 +215,9 @@ func Project(current Record, recommendation assistantwire.UIPlacementRecommendat
 	}
 	buckets := sheetToWire(view)
 	row.Value().effectiveComposer(buckets, current.EntryPresentation)
+	if current.EntryPresentation && !current.ComposerSlots {
+		buckets = legacyComposerSlots(buckets)
+	}
 	return buckets, nil
 }
 

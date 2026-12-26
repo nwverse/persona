@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -420,7 +421,7 @@ func TestExternalAdapterStderrIsSanitized(t *testing.T) {
 	buf := &syncBuffer{}
 	f := cliTest(t)
 	f.n.logger.SetOutput(buf)
-	watchAssistantStderr(f.n.logger, p, io.NopCloser(strings.NewReader("error: synthetic-private-credential\nadapter_source_options_ignored\nadapter_revision_mismatch\n")))
+	nodeassistant.WatchStderr(w123StartProc{p}, f.n.logger, io.NopCloser(strings.NewReader("error: synthetic-private-credential\nadapter_source_options_ignored\nadapter_revision_mismatch\n")))
 	if strings.Contains(buf.String(), "synthetic-private-credential") || strings.Contains(strings.Join(p.stderrTail, " "), "synthetic-private-credential") {
 		t.Fatal("adapter stderr leaked a credential to logs or session state")
 	}
@@ -496,9 +497,8 @@ func externalAssistantFixture(t *testing.T, warm ...bool) (*cliFixture, string, 
 	t.Setenv("GOTMPDIR", trustRoot)
 	f := cliTest(t)
 	t.Setenv(agentSandboxEnv, "off")
-	managedFiles, managedDirs := claudeManagedSettings, claudeManagedSettingsDirs
-	claudeManagedSettings, claudeManagedSettingsDirs = nil, nil
-	t.Cleanup(func() { claudeManagedSettings, claudeManagedSettingsDirs = managedFiles, managedDirs })
+	isolateManagedClaudeSettings(t)
+	t.Setenv("ProgramFiles", trustRoot)
 	root, err := filepath.EvalSymlinks(f.dir)
 	if err != nil {
 		t.Fatal(err)

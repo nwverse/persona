@@ -6,9 +6,9 @@ import (
 	"slices"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -135,6 +135,7 @@ func (n *Node) deleteFailedAgent(session, pane string) {
 	if a, ok := n.agents[session]; ok && a.PaneID == pane {
 		delete(n.agents, session)
 	}
+	n.readonlyRegistryLocked().RevokeSession(session)
 	n.mu.Unlock()
 }
 
@@ -149,22 +150,6 @@ func (n *Node) agentPaneForCleanup(id string) (string, bool) {
 }
 
 func (n *Node) abandonedPaneGoneLeaf(ctx context.Context, start codexstart.AbandonedStart) bool {
-	return abandonedCodexPaneGone(ctx, codexAbandonedStart{
-		launch:    start.Launch,
-		created:   start.Created,
-		workspace: start.Workspace,
-		session:   start.Session,
-	})
-}
-
-// closeCodexStart stops one abandoned start independently of other starts in the same directory. It is the
-// package-level shell retained for the terminal-guard naming table; the live failure path uses
-// (*Node).closeFailedCodexStart with the full Node ports.
-func closeCodexStart(ctx context.Context, start codexAbandonedStart) error {
-	return codexstart.CloseStart(ctx, start.leaf(), abandonedCodexPaneGoneLeafFn, cleanupFailedMessage)
-}
-
-func abandonedCodexPaneGoneLeafFn(ctx context.Context, start codexstart.AbandonedStart) bool {
 	return abandonedCodexPaneGone(ctx, codexAbandonedStart{
 		launch:    start.Launch,
 		created:   start.Created,
