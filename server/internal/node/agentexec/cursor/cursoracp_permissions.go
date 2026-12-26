@@ -9,11 +9,13 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shellcmd"
 	"mvdan.cc/sh/v3/syntax"
@@ -321,6 +323,10 @@ func pathStrictlyWithinDir(target, dir string) bool {
 	if !ok1 || !ok2 {
 		return false
 	}
+	if runtime.GOOS == "windows" {
+		realDir = strings.ToLower(realDir)
+		realTarget = strings.ToLower(realTarget)
+	}
 	rel, err := filepath.Rel(realDir, realTarget)
 	if err != nil {
 		return false
@@ -331,19 +337,18 @@ func pathStrictlyWithinDir(target, dir string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
-// resolveCursorContainmentPath resolves symlinks along p, including deepest existing
-// ancestors when leaf components do not yet exist and dangling symlinks, while failing
-// closed on symlink loops, unreadable components, or NUL bytes. When no ancestor exists
-// on disk (e.g. synthetic paths in unit tests), it falls back to filepath.Clean(p).
+// resolveCursorContainmentPath resolves symlinks and Windows directory junctions along p,
+// including deepest existing ancestors when leaf components do not yet exist and dangling
+// links, while failing closed on link loops, unreadable components, or NUL bytes. When no
+// ancestor exists on disk (e.g. synthetic paths in unit tests), it falls back to filepath.Clean(p).
 func resolveCursorContainmentPath(p string) (string, bool) {
 	if p == "" || strings.ContainsRune(p, 0) {
 		return "", false
 	}
-	const maxSymlinkHops = 40
-	cur := filepath.Clean(p)
-	for hops := 0; hops < maxSymlinkHops; hops++ {
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			return filepath.Clean(resolved), true
+	cur := filepath.Clean(localpath.StripWinExtendedPath(p))
+	for hops := 0; hops < localpath.MaxLinks; hops++ {
+		if resolved, err := localpath.EvalPathLinks(cur); err == nil {
+			return filepath.Clean(localpath.StripWinExtendedPath(resolved)), true
 		}
 		walk := cur
 		var tail []string
@@ -351,34 +356,38 @@ func resolveCursorContainmentPath(p string) (string, bool) {
 		for {
 			info, err := os.Lstat(walk)
 			if err == nil {
-				if info.Mode()&os.ModeSymlink != 0 {
-					linkDest, rerr := os.Readlink(walk)
-					if rerr != nil {
-						return "", false
-					}
+				linkDest, isLink, rerr := localpath.ReadPathLink(walk, info, len(tail) == 0)
+				if rerr != nil {
+					return "", false
+				}
+				if isLink {
 					if !filepath.IsAbs(linkDest) {
-						parentReal, perr := filepath.EvalSymlinks(filepath.Dir(walk))
+						parentReal, perr := localpath.EvalPathLinks(filepath.Dir(walk))
 						if perr != nil {
 							return "", false
 						}
-						linkDest = filepath.Join(parentReal, linkDest)
+						if runtime.GOOS == "windows" && localpath.IsWinDriveRooted(linkDest) {
+							linkDest = filepath.VolumeName(parentReal) + linkDest
+						} else {
+							linkDest = filepath.Join(parentReal, linkDest)
+						}
 					}
 					parts := make([]string, 0, len(tail)+1)
 					parts = append(parts, linkDest)
 					for i := len(tail) - 1; i >= 0; i-- {
 						parts = append(parts, tail[i])
 					}
-					cur = filepath.Clean(filepath.Join(parts...))
+					cur = filepath.Clean(localpath.StripWinExtendedPath(filepath.Join(parts...)))
 					followedLink = true
 					break
 				}
-				if resolved, rerr := filepath.EvalSymlinks(walk); rerr == nil {
+				if resolved, rerr := localpath.EvalPathLinks(walk); rerr == nil {
 					parts := make([]string, 0, len(tail)+1)
 					parts = append(parts, resolved)
 					for i := len(tail) - 1; i >= 0; i-- {
 						parts = append(parts, tail[i])
 					}
-					return filepath.Clean(filepath.Join(parts...)), true
+					return filepath.Clean(localpath.StripWinExtendedPath(filepath.Join(parts...))), true
 				}
 				return "", false
 			}
