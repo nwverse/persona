@@ -6,7 +6,7 @@ import { buildOverallAdoptionPatch, COMPACT_FOCUS_PRESET_ID, planOverallLayoutAd
 import type { OverallAdoptionIdentity, UIPlacementFormFactor, UIPlacementRegion } from './UIPlacementProjection';
 import type { UIPlacementConfirmation, UIPlacementLayout, UIPlacementOp, UIPlacementPatch, UIPlacementPresetID, UIPlacementRecommendation } from '../models/UIPlacementsWire';
 
-type FetchPlacement = (view: string) => Promise<Record<string, Object> | undefined>;
+type FetchPlacement = (view: string, resolvedHost?: string) => Promise<Record<string, Object> | undefined>;
 type PatchPlacement = (patch: UIPlacementPatch, view: string) => Promise<Record<string, Object> | undefined>;
 type PlacementWriteOutcome = 'ready' | 'conflict' | 'failed';
 // 'blocked' is a precondition failure (no live writable read or stale revision); 'unavailable' covers
@@ -34,7 +34,7 @@ interface PlacementConnection extends UIPlacementAccess {
 }
 
 function cacheKey(access: UIPlacementAccess): string {
-  return JSON.stringify([access.owner.hub_scope, access.owner.manager_id, access.view ?? '']);
+  return JSON.stringify([access.owner.hub_scope, access.owner.manager_id, access.view ?? '', access.resolvedHost ?? '']);
 }
 
 function requiresPresentation(operation: UIPlacementOp): boolean {
@@ -73,6 +73,7 @@ export class UIPlacementReads {
     }
     const connection: PlacementConnection = { owner: access.owner, available: access.available, read, write,
       view: access.owner.kind === 'hub_public' ? access.view : '',
+      resolvedHost: access.owner.kind === 'hub_public' && access.view ? access.resolvedHost : undefined,
       reading: false, writing: false, invalidated: false };
     this.active = connection;
     if (connection.available) await this.refresh(connection);
@@ -100,6 +101,7 @@ export class UIPlacementReads {
     if (!connection || connection.owner.manager_id !== manager || connection.available === available) return;
     const replacement: PlacementConnection = { owner: connection.owner, available, read: connection.read, write: connection.write,
       view: connection.view,
+      resolvedHost: connection.resolvedHost,
       reading: false, writing: false, invalidated: false };
     this.active = replacement;
     if (available) await this.refresh(replacement);
@@ -239,6 +241,8 @@ export class UIPlacementReads {
 
   private accept(connection: PlacementConnection, value: UIPlacementRead): void {
     if (connection.view) value.entryPresentation = true;
+    else delete value.effective;
+    if (!connection.resolvedHost) delete value.resolved;
     connection.current = value;
     if (connection.owner.kind === 'hub_public') this.publicCache.set(cacheKey(connection), value);
     this.publish(value);
@@ -257,7 +261,7 @@ export class UIPlacementReads {
         let value: UIPlacementRead | undefined;
         let fallback: UIPlacementEditorStatus = 'unavailable';
         try {
-          value = decodePlacementRead(await connection.read(connection.view ?? ''), connection.owner);
+          value = decodePlacementRead(await connection.read(connection.view ?? '', connection.resolvedHost), connection.owner);
         } catch (error) {
           const status = (error as PlacementFailure | undefined)?.status;
           if (status === 404 || status === 405 || status === 501) fallback = 'legacy';

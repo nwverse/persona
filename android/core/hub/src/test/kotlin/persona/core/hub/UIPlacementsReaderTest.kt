@@ -1126,6 +1126,27 @@ class UIPlacementsReaderTest {
         assertNoRequests()
     }
 
+    @Test fun publicTimelineV2NegotiatesTimelineQueryAndMarksSnapshot() = withHub(
+        presentation = true,
+        extraFeatures = listOf("ui_placements_timeline_v2"),
+    ) {
+        val query = "?view=ui_placements_entry_presentation_v1&timeline=1"
+        request("GET", query)
+        val snap = ready()
+        assertTrue(snap.entryPresentation)
+        assertTrue(snap.timelineV2)
+        assertNoRequests()
+    }
+
+    @Test fun publicTimelineV1WithoutV2RequestsTimelineButDoesNotSetTimelineV2() = withHub(
+        extraFeatures = listOf("ui_placements_timeline_v1"),
+    ) {
+        request("GET", "?timeline=1")
+        val snap = ready()
+        assertEquals(false, snap.timelineV2)
+        assertNoRequests()
+    }
+
     private fun withHub(
         capable: Boolean = true,
         privateManager: String? = null,

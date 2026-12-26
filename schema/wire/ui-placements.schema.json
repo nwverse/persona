@@ -303,8 +303,8 @@
     "UIPlacementLeaf": {
       "type": "string",
       "x-enum": "closed",
-      "enum": ["binding", "visibility", "order", "limit", "variant", "slot", "entry_variant", "indent", "timeline_position"],
-      "description": "A confirmed or planned leaf. Binding adopts the recommended group and host applicability, and seeds visibility when the entry has none. Order, slot and entry_variant are addressed by entry in legacy confirmations; plan changes address region-level order, limit, variant and indent without an entry ID and use timeline_position for timeline changes."
+      "enum": ["binding", "visibility", "order", "limit", "variant", "slot", "entry_variant", "indent"],
+      "description": "A confirmed or planned leaf. Binding adopts the recommended group and host applicability, and seeds visibility when the entry has none. Order, slot and entry_variant are addressed by entry in legacy confirmations; plan changes address region-level order, limit, variant and indent without an entry ID. Timeline changes use UIPlacementTimelinePlanChange instead."
     },
     "UIPlacementConfirmation": {
       "type": "object",
@@ -549,11 +549,11 @@
       "properties": {
         "visibility": {"$ref": "#/$defs/UIPlacementVisibility"},
         "slot": {"$ref": "#/$defs/UIPlacementSlotID"},
-        "variant": {"type": "string", "minLength": 1, "description": "The region variant ID or entry variant ID when leaf is variant or entry_variant."},
+        "variant": {"$ref": "#/$defs/UIPlacementVariantID", "description": "The region variant ID when leaf is variant."},
+        "entry_variant": {"$ref": "#/$defs/UIPlacementEntryVariantID", "description": "The entry variant ID when leaf is binding or entry_variant."},
         "order": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementID"}},
         "limit": {"type": "integer", "minimum": 0, "maximum": 2147483647, "x-go-pointer": true},
-        "indent": {"$ref": "#/$defs/UIPlacementIndent"},
-        "position": {"$ref": "#/$defs/UIPlacementTimelinePosition"}
+        "indent": {"$ref": "#/$defs/UIPlacementIndent"}
       }
     },
     "UIPlacementPlanChangeState": {
@@ -577,9 +577,22 @@
         "state": {"$ref": "#/$defs/UIPlacementPlanChangeState"}
       }
     },
+    "UIPlacementTimelinePlanChange": {
+      "type": "object",
+      "description": "One selectable timeline class position change in a server-computed diff plan. Clients treat key as an opaque string.",
+      "required": ["key", "class_id", "write_scope", "target", "state"],
+      "properties": {
+        "key": {"type": "string", "minLength": 1},
+        "class_id": {"$ref": "#/$defs/UIPlacementTimelineClassID"},
+        "write_scope": {"$ref": "#/$defs/UIPlacementScope"},
+        "current": {"$ref": "#/$defs/UIPlacementTimelinePosition"},
+        "target": {"$ref": "#/$defs/UIPlacementTimelinePosition"},
+        "state": {"$ref": "#/$defs/UIPlacementPlanChangeState"}
+      }
+    },
     "UIPlacementPlan": {
       "type": "object",
-      "description": "A stateless server-computed diff plan for one client scope against the current recommendation or a named preset.",
+      "description": "A stateless server-computed diff plan for one client scope against the current recommendation or a named preset. Keys across changes and timeline_changes must be unique within a plan.",
       "required": ["owner", "revision", "scope", "source", "plan_digest", "changes"],
       "properties": {
         "owner": {"$ref": "#/$defs/UIPlacementOwnerRef"},
@@ -587,12 +600,13 @@
         "scope": {"$ref": "#/$defs/UIPlacementScope"},
         "source": {"$ref": "#/$defs/UIPlacementPlanSource"},
         "plan_digest": {"type": "string", "minLength": 1},
-        "changes": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementPlanChange"}}
+        "changes": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementPlanChange"}},
+        "timeline_changes": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementTimelinePlanChange"}}
       }
     },
     "UIPlacementApplyPlan": {
       "type": "object",
-      "description": "Batch-exclusive operation applying selected opaque keys from a server-computed diff plan against its revision and plan_digest.",
+      "description": "Batch-exclusive operation applying selected opaque keys from a server-computed diff plan's changes and timeline_changes against its revision and plan_digest.",
       "required": ["op", "revision", "plan_digest", "scope", "source", "selected"],
       "properties": {
         "op": {"const": "apply_plan"},

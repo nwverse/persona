@@ -705,8 +705,9 @@ data class UIPlacementTarget(
 /**
  * A confirmed or planned leaf. Binding adopts the recommended group and host applicability, and seeds visibility when
  * the entry has none. Order, slot and entry_variant are addressed by entry in legacy confirmations; plan changes
- * address region-level order, limit, variant and indent without an entry ID and use timeline_position for timeline
- * changes. A value this app does not know decodes to Unknown with the raw value, and encodes back as it came.
+ * address region-level order, limit, variant and indent without an entry ID. Timeline changes use
+ * UIPlacementTimelinePlanChange instead. A value this app does not know decodes to Unknown with the raw value, and
+ * encodes back as it came.
  */
 @Serializable(with = UIPlacementLeafSerializer::class)
 sealed interface UIPlacementLeaf {
@@ -720,13 +721,12 @@ sealed interface UIPlacementLeaf {
     data object Slot : UIPlacementLeaf { override val raw: String = "slot" }
     data object EntryVariant : UIPlacementLeaf { override val raw: String = "entry_variant" }
     data object Indent : UIPlacementLeaf { override val raw: String = "indent" }
-    data object TimelinePosition : UIPlacementLeaf { override val raw: String = "timeline_position" }
 
     /** A value this app does not know, kept as it came. */
     data class Unknown(override val raw: String) : UIPlacementLeaf
 
     companion object {
-        val ALL: List<UIPlacementLeaf> = listOf(UIPlacementLeaf.Binding, UIPlacementLeaf.Visibility, UIPlacementLeaf.Order, UIPlacementLeaf.Limit, UIPlacementLeaf.Variant, UIPlacementLeaf.Slot, UIPlacementLeaf.EntryVariant, UIPlacementLeaf.Indent, UIPlacementLeaf.TimelinePosition)
+        val ALL: List<UIPlacementLeaf> = listOf(UIPlacementLeaf.Binding, UIPlacementLeaf.Visibility, UIPlacementLeaf.Order, UIPlacementLeaf.Limit, UIPlacementLeaf.Variant, UIPlacementLeaf.Slot, UIPlacementLeaf.EntryVariant, UIPlacementLeaf.Indent)
 
         fun of(raw: String): UIPlacementLeaf = when (raw) {
             "binding" -> UIPlacementLeaf.Binding
@@ -737,7 +737,6 @@ sealed interface UIPlacementLeaf {
             "slot" -> UIPlacementLeaf.Slot
             "entry_variant" -> UIPlacementLeaf.EntryVariant
             "indent" -> UIPlacementLeaf.Indent
-            "timeline_position" -> UIPlacementLeaf.TimelinePosition
             else -> UIPlacementLeaf.Unknown(raw)
         }
     }
@@ -1203,13 +1202,16 @@ data class UIPlacementPlanValue(
     val visibility: UIPlacementVisibility? = null,
     val slot: UIPlacementSlotID? = null,
     /**
-     * The region variant ID or entry variant ID when leaf is variant or entry_variant.
+     * The region variant ID when leaf is variant.
      */
-    val variant: String? = null,
+    val variant: UIPlacementVariantID? = null,
+    /**
+     * The entry variant ID when leaf is binding or entry_variant.
+     */
+    @SerialName("entry_variant") val entryVariant: UIPlacementEntryVariantID? = null,
     val order: List<UIPlacementID>? = null,
     val limit: Int? = null,
     val indent: UIPlacementIndent? = null,
-    val position: UIPlacementTimelinePosition? = null,
 )
 
 /**
@@ -1275,7 +1277,22 @@ data class UIPlacementPlanChange(
 )
 
 /**
+ * One selectable timeline class position change in a server-computed diff plan. Clients treat key as an opaque
+ * string.
+ */
+@Serializable
+data class UIPlacementTimelinePlanChange(
+    val key: String = "",
+    @SerialName("class_id") val classId: UIPlacementTimelineClassID = UIPlacementTimelineClassID.Unknown(""),
+    @SerialName("write_scope") val writeScope: UIPlacementScope = UIPlacementScope(""),
+    val current: UIPlacementTimelinePosition? = null,
+    val target: UIPlacementTimelinePosition = UIPlacementTimelinePosition.Unknown(""),
+    val state: UIPlacementPlanChangeState = UIPlacementPlanChangeState.Unknown(""),
+)
+
+/**
  * A stateless server-computed diff plan for one client scope against the current recommendation or a named preset.
+ * Keys across changes and timeline_changes must be unique within a plan.
  */
 @Serializable
 data class UIPlacementPlan(
@@ -1285,11 +1302,12 @@ data class UIPlacementPlan(
     val source: UIPlacementPlanSource = UIPlacementPlanSource(),
     @SerialName("plan_digest") val planDigest: String = "",
     val changes: List<UIPlacementPlanChange> = emptyList(),
+    @SerialName("timeline_changes") val timelineChanges: List<UIPlacementTimelinePlanChange>? = null,
 )
 
 /**
- * Batch-exclusive operation applying selected opaque keys from a server-computed diff plan against its revision and
- * plan_digest.
+ * Batch-exclusive operation applying selected opaque keys from a server-computed diff plan's changes and
+ * timeline_changes against its revision and plan_digest.
  */
 @Serializable
 data class UIPlacementApplyPlan(

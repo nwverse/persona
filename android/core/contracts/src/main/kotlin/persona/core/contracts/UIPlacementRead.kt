@@ -9,10 +9,14 @@ import persona.core.contracts.generated.UIPlacementLayout
 import persona.core.contracts.generated.UIPlacementProtectedUndo
 import persona.core.contracts.generated.UIPlacementRecommendation
 import persona.core.contracts.generated.UIPlacementResolvedBucket
+import persona.core.contracts.generated.UIPlacementTimelineBucket
 
 const val UIPlacementsFeature = "ui_placements_v1"
 const val UIPlacementEntryPresentationFeature = "ui_placements_entry_presentation_v1"
 const val UIPlacementResolvedFeature = "ui_placements_resolved_v1"
+const val UIPlacementTimelineFeature = "ui_placements_timeline_v1"
+const val UIPlacementTimelineV2Feature = "ui_placements_timeline_v2"
+const val AssistantTimelineFeature = "assistant_timeline_v1"
 
 data class UIPlacementsChangedEvent(val invalidation: UIPlacementInvalidation) : ServerEvent
 
@@ -34,6 +38,8 @@ data class UIPlacementSnapshot(
     @SerialName("protected_undo") val protectedUndo: UIPlacementProtectedUndo? = null,
     val effective: List<UIPlacementBucket>? = null,
     val resolved: List<UIPlacementResolvedBucket>? = null,
+    @SerialName("effective_timeline") val effectiveTimeline: List<UIPlacementTimelineBucket>? = null,
     @Transient val entryPresentation: Boolean = false,
     @Transient val resolvedSupported: Boolean = false,
+    @Transient val timelineV2: Boolean = false,
 )
