@@ -131,33 +131,22 @@ func TestBriefDirectionsFailsClosedOnIncompleteSnapshot(t *testing.T) {
 		t.Fatalf("LinkTodoAgent: %v", err)
 	}
 
-	// Seed a daily routine with facts=true so POST /api/v1/assistant/routines/{id}/run drives briefDirections.
-	routineBody := `{"routines":[{"title":"Morning Brief","prompt":"Summarize","time":"09:00","enabled":true,"facts":true}]}`
-	putRec := doHTTP(http.MethodPut, "/api/v1/assistant/routines", routineBody)
-	if putRec.Code != http.StatusOK {
-		t.Fatalf("PUT /api/v1/assistant/routines: %d %s", putRec.Code, putRec.Body.String())
-	}
-	var putResp struct {
-		Routines []struct {
-			ID string `json:"id"`
-		} `json:"routines"`
-	}
-	if err := json.Unmarshal(putRec.Body.Bytes(), &putResp); err != nil || len(putResp.Routines) == 0 || putResp.Routines[0].ID == "" {
-		t.Fatalf("decode routines response: %s (err=%v)", putRec.Body.String(), err)
-	}
-	routineID := putResp.Routines[0].ID
-
-	// 1. Incomplete snapshot: briefDirections fails closed with 0 sessions.exists probes and no orphan/closed wait line.
-	if rec := doHTTP(http.MethodPost, "/api/v1/assistant/routines/"+routineID+"/run", `{}`); rec.Code != http.StatusOK {
-		t.Fatalf("POST run (incomplete): %d %s", rec.Code, rec.Body.String())
+	// 1. Incomplete snapshot: default "morning" routine has Facts=true, so running it drives briefDirections.
+	//    It must fail closed with 0 sessions.exists probes and no orphan/closed wait line.
+	if rec := doHTTP(http.MethodPost, "/api/v1/assistant/routines/morning/run", `{}`); rec.Code != http.StatusOK {
+		t.Fatalf("POST morning run (incomplete): %d %s", rec.Code, rec.Body.String())
 	}
 	hub.mu.Lock()
 	callsIncomplete := hub.existsCalls
+	sentCount1 := len(hub.sentTexts)
 	firstText := ""
-	if len(hub.sentTexts) > 0 {
-		firstText = hub.sentTexts[len(hub.sentTexts)-1]
+	if sentCount1 > 0 {
+		firstText = hub.sentTexts[sentCount1-1]
 	}
 	hub.mu.Unlock()
+	if sentCount1 != 1 {
+		t.Fatalf("expected 1 briefing send after morning run, got %d", sentCount1)
+	}
 	if callsIncomplete != 0 {
 		t.Fatalf("briefDirections on incomplete snapshot made %d probes, want 0", callsIncomplete)
 	}
@@ -165,21 +154,26 @@ func TestBriefDirectionsFailsClosedOnIncompleteSnapshot(t *testing.T) {
 		t.Fatalf("briefDirections falsely reported orphaned/closed wait on incomplete snapshot:\n%s", firstText)
 	}
 
-	// 2. Complete snapshot + live node confirms exists=false: briefDirections probes once and reports the stopped task.
+	// 2. Complete snapshot + live node confirms exists=false: default "evening" routine also has Facts=true,
+	//    so running it avoids same-day morning dedupe, probes once, and reports the stopped task.
 	hub.mu.Lock()
 	hub.incomplete = false
 	hub.existsReply = false
 	hub.mu.Unlock()
-	if rec := doHTTP(http.MethodPost, "/api/v1/assistant/routines/"+routineID+"/run", `{}`); rec.Code != http.StatusOK {
-		t.Fatalf("POST run (complete): %d %s", rec.Code, rec.Body.String())
+	if rec := doHTTP(http.MethodPost, "/api/v1/assistant/routines/evening/run", `{}`); rec.Code != http.StatusOK {
+		t.Fatalf("POST evening run (complete): %d %s", rec.Code, rec.Body.String())
 	}
 	hub.mu.Lock()
 	callsComplete := hub.existsCalls
+	sentCount2 := len(hub.sentTexts)
 	secondText := ""
-	if len(hub.sentTexts) > 1 {
-		secondText = hub.sentTexts[len(hub.sentTexts)-1]
+	if sentCount2 > 1 {
+		secondText = hub.sentTexts[sentCount2-1]
 	}
 	hub.mu.Unlock()
+	if sentCount2 != 2 {
+		t.Fatalf("expected 2 briefing sends after evening run, got %d", sentCount2)
+	}
 	if callsComplete == 0 {
 		t.Fatal("briefDirections on complete snapshot did not probe unlisted session")
 	}

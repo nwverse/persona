@@ -446,6 +446,9 @@ func TestLogicalDevicesRequestWiringThroughBusHub(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for hub bus peer")
 	}
+	if err := bh.WaitConnected(ctx); err != nil {
+		t.Fatalf("WaitConnected: %v", err)
+	}
 
 	callBus := func(rpcMethod, nodeMethod string, params any) {
 		t.Helper()
