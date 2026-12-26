@@ -57,6 +57,15 @@ func android(channel, build string) clientDeclaration {
 	return clientDeclaration{"android/1.0", channel, build, proto.MinClientProtocol, proto.Protocol}
 }
 
+// clientHello is the part of a client_hello that says which build is connected.
+type clientHello struct {
+	Type     string `json:"type"`
+	Platform string `json:"platform"`
+	Channel  string `json:"channel"`
+	Version  string `json:"version"`
+	Build    string `json:"build"`
+}
+
 const identityTarget = "/api/v1/machines"
 
 func (h ClientIdentityHub) request(t *testing.T, method, target string, header http.Header, body any) (string, []byte) {
@@ -101,7 +110,7 @@ func (h ClientIdentityHub) authorized(c clientDeclaration) http.Header {
 }
 
 // socket connects with header and query, and then sends hello if there is one. It returns the refusal's code.
-func (h ClientIdentityHub) socket(t *testing.T, header http.Header, query url.Values, hello map[string]any) string {
+func (h ClientIdentityHub) socket(t *testing.T, header http.Header, query url.Values, hello *clientHello) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -188,8 +197,8 @@ func CheckClientIdentity(t *testing.T, start func(*testing.T, ClientFloors) Clie
 				check("WebSocket query", h.socket(t, h.authorized(noUnit), url.Values{"channel": {test.channel}, "app_build": {test.build}}, nil))
 				// Admitted as a current stable build; the hello says what it really is. A channel left out would keep
 				// what the connection said.
-				check("client_hello", h.socket(t, h.authorized(android("", "1000")), nil, map[string]any{
-					"type": "client_hello", "platform": "android", "channel": cmp.Or(test.channel, "stable"), "version": "1.0", "build": test.build}))
+				check("client_hello", h.socket(t, h.authorized(android("", "1000")), nil, &clientHello{
+					Type: "client_hello", Platform: "android", Channel: cmp.Or(test.channel, "stable"), Version: "1.0", Build: test.build}))
 				signed := open.sign(t, client)
 				code, _ = h.request(t, http.MethodGet, signed, http.Header{}, nil)
 				check("signed URL", code)
