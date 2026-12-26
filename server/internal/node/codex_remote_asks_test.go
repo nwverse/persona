@@ -192,80 +192,68 @@ func TestCodexRemoteAskComesBackAndIsAnswered(t *testing.T) {
 	}
 }
 
-// The connection ended between the owner's answer and Codex: the next one is asked the same, in the same words, and
-// passes the answer on. The owner is not asked again, nor is another question given the answer.
-func TestCodexRemoteAnswerOutlivesItsConnection(t *testing.T) {
+// The connection ends between the owner's answer to the command "one" and Codex. again asks over the next one, where Codex
+// numbers its questions from zero once it was restarted: every question has the number 17.
+func codexRemoteLostAnswer(t *testing.T, allow bool) (c *codexRemote, hub *fakeHub, again func(command string) (codexMessage, string)) {
 	n, hub, f, c, _ := codexRemoteAskFixture(t)
 	n.codexKept = &codexask.KeptAnswers{}
-	no := false
-	up := func(ready bool) { c.mu.Lock(); c.ready = ready; c.mu.Unlock() }
-	hub.mu.Lock()
-	hub.answer = func(proto.Interaction) proto.Resolution { up(false); return proto.Resolution{Allow: &no} }
-	hub.mu.Unlock()
-	asks := func(item string) codexMessage {
-		return codexRemoteAskMessage("item/commandExecution/requestApproval", map[string]any{"threadId": remoteRaw, "itemId": item, "command": "go test ./..."})
+	up := func(ready bool) { c.mu.Lock(); c.ready = ready; c.finished = map[string]bool{}; c.mu.Unlock() }
+	connected := func(ready bool, answer *bool) {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		hub.answer = func(proto.Interaction) proto.Resolution { up(ready); return proto.Resolution{Allow: answer} }
 	}
-	kept := func(item string) bool {
-		_, ok := n.codexKept.Answer(codexask.RemoteRequest{Request: codexask.Request{ThreadID: remoteRaw}}, codexRequestKey(asks(item).ID), asks(item).Params)
-		return ok
+	asks := func(command string) codexMessage {
+		return codexRemoteAskMessage("item/commandExecution/requestApproval", map[string]any{"threadId": remoteRaw, "itemId": command, "command": command})
 	}
+	connected(false, &allow)
 	c.request(asks("one"), false)
-	waitFor(t, "the answer that could not go", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.asks) == 0 && kept("one") })
-	if f.replyCount() != 0 || kept("two") {
-		t.Fatal("answered over a connection that was gone, or the answer is there for another question")
+	waitFor(t, "the answer that could not go", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return len(c.asks) == 0 && codexRemoteKept(c, asks("one"))
+	})
+	if f.replyCount() != 0 {
+		t.Fatal("answered over a connection that was gone")
 	}
-	up(true)
-	c.request(asks("one"), false)
-	waitFor(t, "the kept answer", func() bool { return f.replyCount() == 1 })
-	f.mu.Lock()
-	reply := string(f.replies[0].Result)
-	f.mu.Unlock()
-	if len(hub.interactions()) != 1 || !strings.Contains(reply, `"decline"`) {
+	other := !allow
+	connected(true, &other)
+	return c, hub, func(command string) (codexMessage, string) {
+		up(true)
+		before := f.replyCount()
+		c.request(asks(command), false)
+		waitFor(t, "the answer to "+command, func() bool { return f.replyCount() == before+1 })
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return asks(command), string(f.replies[before].Result)
+	}
+}
+
+func codexRemoteKept(c *codexRemote, m codexMessage) bool {
+	_, ok := c.n.codexKept.Answer(codexask.RemoteRequest{Request: codexask.Request{ThreadID: remoteRaw}}, codexRequestKey(m.ID), m.Params)
+	return ok
+}
+
+// The next connection is asked the same, in the same words, and passes the answer on. The owner is not asked again.
+func TestCodexRemoteAnswerOutlivesItsConnection(t *testing.T) {
+	c, hub, again := codexRemoteLostAnswer(t, false)
+	m, reply := again("one")
+	if len(hub.interactions()) != 1 || !strings.Contains(reply, `"decline"`) || !codexRemoteKept(c, m) {
 		t.Fatalf("Codex was told %s after %d cards", reply, len(hub.interactions()))
 	}
 	codexRemoteAskEvent(c, "serverRequest/resolved", map[string]any{"requestId": 17})
-	if kept("one") {
+	if codexRemoteKept(c, m) {
 		t.Fatal("Codex has the answer and it is still kept")
 	}
 }
 
-// Codex numbers its questions from zero again after a restart. The same number on another command is another question: a
-// permission that the owner gave for the first one is never the answer to it.
+// The same number on another command is another question: a permission for the first one is never the answer to it.
 func TestCodexRemoteKeptPermissionIsForItsOwnCommandOnly(t *testing.T) {
-	n, hub, f, c, _ := codexRemoteAskFixture(t)
-	n.codexKept = &codexask.KeptAnswers{}
-	yes, no := true, false
-	up := func(ready bool) { c.mu.Lock(); c.ready = ready; c.mu.Unlock() }
-	answer := func(allow *bool, lost bool) {
-		hub.mu.Lock()
-		hub.answer = func(proto.Interaction) proto.Resolution { up(!lost); return proto.Resolution{Allow: allow} }
-		hub.mu.Unlock()
-	}
-	asks := func(item, command string) codexMessage {
-		return codexRemoteAskMessage("item/commandExecution/requestApproval", map[string]any{"threadId": remoteRaw, "itemId": item, "command": command})
-	}
-	answer(&yes, true)
-	c.request(asks("one", "go test ./..."), false)
-	waitFor(t, "the permission that could not go", func() bool {
-		_, ok := n.codexKept.Answer(codexask.RemoteRequest{Request: codexask.Request{ThreadID: remoteRaw}}, codexRequestKey(json.RawMessage("17")), asks("one", "go test ./...").Params)
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		return len(c.asks) == 0 && ok
-	})
-	up(true)
-	answer(&no, false)
-	for i, m := range []codexMessage{asks("two", "rm -r build"), asks("one", "rm -r build")} {
-		c.request(m, false)
-		waitFor(t, "the answer to the other command", func() bool { return f.replyCount() == i+1 })
-		f.mu.Lock()
-		reply := string(f.replies[i].Result)
-		f.mu.Unlock()
-		if cards := hub.interactions(); len(cards) != i+2 || !strings.Contains(cards[i+1].Summary, "rm -r build") || !strings.Contains(reply, `"decline"`) {
-			t.Fatalf("%d: Codex was told %s after %d cards", i, reply, len(cards))
+	_, hub, again := codexRemoteLostAnswer(t, true)
+	for i, command := range []string{"another", "one"} { // then the one that the number stood for before
+		if _, reply := again(command); len(hub.interactions()) != i+2 || !strings.Contains(reply, `"decline"`) {
+			t.Fatalf("%s: Codex was told %s after %d cards", command, reply, len(hub.interactions()))
 		}
-		c.mu.Lock()
-		delete(c.finished, codexRequestKey(m.ID)) // as a connection to the restarted Codex
-		c.mu.Unlock()
 	}
 }
 
