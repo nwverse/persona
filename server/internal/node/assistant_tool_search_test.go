@@ -360,9 +360,7 @@ func TestToolSearchRefusalOnSupervisionTurnPreservesSupervisionIsolation(t *test
 		Prepare: func() {
 			// The owner's first turn already refused and the resident process runs with tool search off, so reset the
 			// in-memory refusal and recycle the process to reproduce a fresh refusal on the supervision delivery.
-			toolSearchRefusals.Lock()
-			clear(toolSearchRefusals.got)
-			toolSearchRefusals.Unlock()
+			f.n.noteToolSearchRefused("claude", "claude-owner", "https://another.example.com")
 			f.n.stopAssistantProcessAndForgetTasks(id)
 		},
 		SendSupervision: func() error {
