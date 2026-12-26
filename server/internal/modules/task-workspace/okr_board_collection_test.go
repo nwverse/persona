@@ -13,7 +13,7 @@ import (
 
 func readBindingView(t *testing.T, s *okrStore, b collectionBinding) *okrwire.CollectionBindingView {
 	t.Helper()
-	board, err := s.board(t.Context(), okrwire.DirectionQuery{DirectionID: okrwire.DirectionID(b.Direction), TenureID: okrwire.TenureID(b.Tenure)})
+	board, err := s.board(t.Context(), okrwire.DirectionQuery{DirectionID: okrwire.DirectionID(b.Direction), TenureID: testScopeTenure})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,11 +39,16 @@ func TestBoardCollectionRequiresCurrentAuthorizedBinding(t *testing.T) {
 		t.Fatalf("stale task leaked timing: %+v", v)
 	}
 	f.schedule.Generation--
+	// Lead rotation keeps the direction-owned binding live; losing the active lead disables it.
 	f.seat.TenureID = "another"
-	if v := readBindingView(t, s, b); v == nil || v.State != okrwire.BindingUnavailable {
-		t.Fatalf("old tenure is live: %+v", v)
+	if v := readBindingView(t, s, b); v == nil || v.State != okrwire.BindingLive {
+		t.Fatalf("rotated lead lost live binding: %+v", v)
 	}
-	f.seat.TenureID = "term"
+	f.seat.TenureID = ""
+	if v := readBindingView(t, s, b); v == nil || v.State != okrwire.BindingUnavailable {
+		t.Fatalf("direction without lead is live: %+v", v)
+	}
+	f.seat.TenureID = testScopeTenure
 	if _, err := s.setControls(ctx, okrwire.ControlsPatch{DirectionID: "direction", TenureID: "term", CollectionAuthorized: okrBool(false)}); err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +64,7 @@ func TestBoardMeasurementNeedsCommittedBoundReceipt(t *testing.T) {
 	ticket := bindForTest(t, s, f, b)
 	f.schedule.NextRunAt = s.now().Add(time.Hour)
 	f.schedule.LastAttemptAt = s.now().Add(-time.Minute)
-	imported := benchmarkArtifactRequest(b.Direction, b.Tenure, "cycle", "separate", "linux-amd64", s.now(), "primary", 97)
+	imported := benchmarkArtifactRequest(b.Direction, testScopeTenure, "cycle", "separate", "linux-amd64", s.now(), "primary", 97)
 	if _, err := s.ingestArtifact(ctx, imported); err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +106,7 @@ func TestBoardProofInvalidationKeepsReauthorizationEntry(t *testing.T) {
 	ctx := t.Context()
 	s, port, b := manualFixture(t)
 	stored := bindingFromStore(t, s, b)
-	key := collectionKey(b.Direction, b.Tenure)
+	key := directionCollectionKey(b.Direction)
 	current := port.tasks[key]
 	current.NextRunAt = s.now().Add(time.Hour)
 	current.LastAttemptAt = s.now().Add(-time.Minute)
@@ -126,14 +131,14 @@ func TestBoardProofInvalidationKeepsReauthorizationEntry(t *testing.T) {
 	if err := dispatchBoundArtifact(t, s, b, "run-stale-proof", payload); !errors.Is(err, errOKRForbidden) {
 		t.Fatalf("artifact accepted stale proof: %v", err)
 	}
-	if rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle"); err != nil || len(rows) != 0 {
+	if rows, err := s.loadObservations(ctx, b.Direction, testScopeTenure, "cycle"); err != nil || len(rows) != 0 {
 		t.Fatalf("stale proof wrote observations: %d err=%v", len(rows), err)
 	}
 	if evidence := sourceEvidenceFor(t, s, b); len(evidence) != 0 {
 		t.Fatalf("stale proof wrote evidence: %d", len(evidence))
 	}
 
-	recovered, err := s.authorizeCollection(ctx, b.Direction, b.Tenure)
+	recovered, err := s.authorizeCollection(ctx, b.Direction, testScopeTenure)
 	if err != nil {
 		t.Fatalf("reauthorize collection: %v", err)
 	}

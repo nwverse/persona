@@ -85,6 +85,12 @@ final class HubLink: Identifiable {
         uiPlacements.recommendationChanged()
     }
 
+    /// Active read-only timeline policy for this hub's public layout owner under contract §2.3.
+    func activeTimelinePolicy(historySupportsFoldClasses: Bool) -> UIPlacementTimelinePolicy? {
+        guard placementsCredential == config.token else { return nil }
+        return uiPlacements.activeTimelinePolicy(historySupportsFoldClasses: historySupportsFoldClasses)
+    }
+
     func uiPlacementProjection(in region: UIPlacementRegionID) -> UIPlacementProjection? {
         guard placementsCredential == config.token else { return nil }
         return uiPlacements.currentProjection(in: region)
@@ -431,6 +437,9 @@ extension APIClient {
                 if let view = hello?.publicView { query["view"] = view }
                 if patch == nil, hello?.advertisesResolved == true, let resolvedHost {
                     query["resolved"] = resolvedHost.rawValue
+                }
+                if patch == nil, hello?.advertisesTimeline == true {
+                    query["timeline"] = "1"
                 }
             }
             return try await request(patch == nil ? "GET" : "PATCH", path, query: query,

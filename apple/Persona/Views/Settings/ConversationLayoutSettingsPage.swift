@@ -17,7 +17,7 @@ struct ConversationLayoutSettingsPage: View {
         SettingsForm {
             Section {
                 if let reader, let editor, reader.planSupported, let plan = reader.recommendationPlan,
-                   editor.status == .ready, !plan.changes.isEmpty,
+                   editor.status == .ready, plan.hasAnyChanges,
                    ignoredDigest(scope: scope) != plan.planDigest {
                     recommendationUpdateRow(plan: plan)
                     Button {
@@ -168,7 +168,7 @@ struct ConversationLayoutSettingsPage: View {
     }
 
     private func summaryText(_ plan: UIPlacementPlan) -> String {
-        var parts = [String(localized: "\(plan.changes.count) changes"),
+        var parts = [String(localized: "\(plan.totalChangeCount) changes"),
                      String(localized: "Ready to apply: \(plan.safeCount)")]
         let customCount = plan.overrideCount + plan.dormantCount
         if customCount > 0 {

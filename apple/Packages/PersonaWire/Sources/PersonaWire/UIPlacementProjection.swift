@@ -465,12 +465,28 @@ public extension UIPlacementTimelinePlanChange {
 }
 
 public extension UIPlacementPlan {
+    var timelineChangesList: [UIPlacementTimelinePlanChange] {
+        timelineChanges ?? []
+    }
+
+    var safeTimelineChanges: [UIPlacementTimelinePlanChange] {
+        timelineChangesList.filter(\.defaultSelected)
+    }
+
+    var customTimelineChanges: [UIPlacementTimelinePlanChange] {
+        timelineChangesList.filter { !$0.defaultSelected }
+    }
+
     var hasAnyChanges: Bool {
-        !changes.isEmpty || !(timelineChanges?.isEmpty ?? true)
+        !changes.isEmpty || !timelineChangesList.isEmpty
     }
 
     var totalChangeCount: Int {
-        changes.count + (timelineChanges?.count ?? 0)
+        changes.count + timelineChangesList.count
+    }
+
+    func containsKey(_ key: String) -> Bool {
+        changes.contains { $0.key == key } || timelineChangesList.contains { $0.key == key }
     }
 
     /// Opaque keys checked by default (`new` and `update` states). Clients never parse or construct keys.

@@ -45,7 +45,7 @@ import Testing
             struct Expected: Decodable { let plan: UIPlacementPlan }
         }
         let cases = try placementFixtures("plan", as: Fixture.self)
-        #expect(!cases.isEmpty)
+        #expect(cases.count >= 2)
         let recCase = try #require(cases.first { $0.expected.plan.source.kind == .recommendation })
         let plan = recCase.expected.plan
         #expect(!plan.planDigest.isEmpty)
@@ -53,8 +53,44 @@ import Testing
         #expect(plan.changes.contains { $0.state == .update && $0.defaultSelected })
         #expect(plan.changes.contains { $0.state == .overrides && !$0.defaultSelected })
         #expect(plan.changes.contains { $0.state == .dormant && !$0.defaultSelected })
+        let entryVariantChange = try #require(plan.changes.first { $0.leaf == .entryVariant })
+        #expect(entryVariantChange.current?.entryVariant == UIPlacementEntryVariantID("compact"))
+        #expect(entryVariantChange.target.entryVariant == UIPlacementEntryVariantID("full"))
+        let regionVariantChange = try #require(plan.changes.first { $0.leaf == .variant })
+        #expect(regionVariantChange.current?.variant == UIPlacementVariantID("standard"))
+        #expect(regionVariantChange.target.variant == UIPlacementVariantID("dense"))
         #expect(recCase.input.patch.operations.count == 1)
         #expect(recCase.input.patch.operations.first?.op == "apply_plan")
+
+        // Preset fixture verifies split `timeline_changes` array and combined `apply_plan.selected` keys.
+        let presetCase = try #require(cases.first { $0.expected.plan.source.kind == .preset })
+        let presetPlan = presetCase.expected.plan
+        #expect(presetPlan.timelineChangesList.count == 2)
+        #expect(presetPlan.timelineChangesList[0].classId == .modeChange)
+        #expect(presetPlan.timelineChangesList[0].current == .outside)
+        #expect(presetPlan.timelineChangesList[0].target == .inside)
+        #expect(presetPlan.timelineChangesList[1].classId == .patrolFollowup)
+        #expect(presetPlan.timelineChangesList[1].current == nil)
+        #expect(presetPlan.timelineChangesList[1].target == .inside)
+        #expect(presetPlan.defaultSelection == Set([
+            "core/agents.history-actions::limit",
+            "timeline:mode_change:position",
+            "timeline:patrol_followup:position",
+        ]))
+        #expect(presetPlan.selectedKeys(from: presetPlan.defaultSelection) == [
+            "core/agents.history-actions::limit",
+            "timeline:mode_change:position",
+            "timeline:patrol_followup:position",
+        ])
+        if case .applyPlan(let op) = presetCase.input.patch.operations.first {
+            #expect(op.selected == [
+                "core/agents.history-actions::limit",
+                "timeline:mode_change:position",
+                "timeline:patrol_followup:position",
+            ])
+        } else {
+            Issue.record("expected apply_plan in preset fixture")
+        }
     }
 
     @Test func recommendationAndPresetPlansUseServerEndpointsOpaqueKeysAndProtectedUndo() async throws {
@@ -90,6 +126,11 @@ import Testing
                                       target: .init(visibility: .more), state: .overrides),
                 UIPlacementPlanChange(key: "opaque/dormant/key", regionId: process, id: background, leaf: .visibility,
                                       writeScope: UIPlacementScope("global"), target: .init(visibility: .hidden), state: .dormant),
+            ],
+            timelineChanges: [
+                UIPlacementTimelinePlanChange(key: "opaque/timeline/patrol", classId: .patrolFollowup,
+                                              writeScope: UIPlacementScope("global"), current: .outside,
+                                              target: .inside, state: .update),
             ]
         )
         let presetPlan = UIPlacementPlan(
@@ -99,6 +140,11 @@ import Testing
                 UIPlacementPlanChange(key: "opaque/preset/1", regionId: header, id: files, leaf: .visibility,
                                       writeScope: clientScope, current: .init(visibility: .pinned),
                                       target: .init(visibility: .more), state: .update),
+            ],
+            timelineChanges: [
+                UIPlacementTimelinePlanChange(key: "opaque/preset/timeline", classId: .modeChange,
+                                              writeScope: UIPlacementScope("global"), current: .outside,
+                                              target: .inside, state: .update),
             ]
         )
 
@@ -132,19 +178,21 @@ import Testing
         #expect(reader.planSupported)
         #expect(reader.presets.map(\.id) == [.compactFocus])
         let loadedPlan = try #require(await reader.refreshRecommendationPlan())
-        #expect(loadedPlan.defaultSelection == Set(["opaque/new/key"]))
-        #expect(loadedPlan.safeCount == 1 && loadedPlan.overrideCount == 1 && loadedPlan.dormantCount == 1)
-        #expect(loadedPlan.globalChangeCount == 1)
+        #expect(loadedPlan.defaultSelection == Set(["opaque/new/key", "opaque/timeline/patrol"]))
+        #expect(loadedPlan.safeCount == 2 && loadedPlan.overrideCount == 1 && loadedPlan.dormantCount == 1)
+        #expect(loadedPlan.globalChangeCount == 2)
+        #expect(loadedPlan.totalChangeCount == 4)
+        #expect(loadedPlan.containsKey("opaque/timeline/patrol"))
 
-        // Apply recommendation with explicit opaque keys.
-        let recOutcome = await reader.applyRecommendationUpdate(selecting: ["opaque/override/key", "opaque/new/key"])
+        // Apply recommendation with explicit opaque keys combining placement and timeline changes.
+        let recOutcome = await reader.applyRecommendationUpdate(selecting: ["opaque/override/key", "opaque/new/key", "opaque/timeline/patrol"])
         #expect(recOutcome == .applied)
         let firstPatch = try #require(patches.first)
         #expect(firstPatch.presetId == nil)
         #expect(firstPatch.operations == [.applyPlan(UIPlacementApplyPlan(
             revision: initial.revision, planDigest: "plan-rec-1", scope: clientScope,
             source: UIPlacementPlanSource(kind: .recommendation),
-            selected: ["opaque/new/key", "opaque/override/key"]
+            selected: ["opaque/new/key", "opaque/override/key", "opaque/timeline/patrol"]
         ))])
         #expect(reader.protectedUndo == undo)
 
@@ -172,7 +220,7 @@ import Testing
         #expect(patches.last?.operations == [.applyPlan(UIPlacementApplyPlan(
             revision: initial.revision, planDigest: "plan-preset-1", scope: clientScope,
             source: UIPlacementPlanSource(kind: .preset, presetId: .compactFocus),
-            selected: ["opaque/preset/1"]
+            selected: ["opaque/preset/1", "opaque/preset/timeline"]
         ))])
         #expect(planRequests.contains(UIPlacementPlanSource(kind: .preset, presetId: .compactFocus)))
     }

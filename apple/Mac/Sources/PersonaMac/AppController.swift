@@ -796,9 +796,10 @@ final class AppController {
         let plan = uiPlacements.planSupported ? uiPlacements.recommendationPlan : nil
         syncRecommendationSelection(for: plan)
         let editable = editor.status == .ready
-        let visible = editable && uiPlacements.planSupported && plan != nil && !(plan?.changes.isEmpty ?? true)
+        let hasChanges = plan?.hasAnyChanges == true
+        let visible = editable && uiPlacements.planSupported && hasChanges
             && ignoredRecommendationDigest != (plan?.planDigest ?? "")
-        let changesCount = plan?.changes.count ?? 0
+        let changesCount = plan?.totalChangeCount ?? 0
         let safeCount = plan?.safeCount ?? 0
         let customCount = (plan?.overrideCount ?? 0) + (plan?.dormantCount ?? 0)
         var summary = l10n("Layout.Recommendation.Changes", String(changesCount))
@@ -808,7 +809,7 @@ final class AppController {
         if customCount > 0 {
             summary += " · " + l10n("Layout.Recommendation.CustomKept", String(customCount))
         }
-        let regions = (plan?.regions ?? []).map { region in
+        var regions = (plan?.regions ?? []).map { region in
             Value.record([
                 "id": .string(region.regionId.rawValue),
                 "title": .string(recommendationRegionTitle(region.regionId)),
@@ -828,6 +829,24 @@ final class AppController {
                 }),
             ])
         }
+        if let timelineChanges = plan?.timelineChangesList, !timelineChanges.isEmpty {
+            regions.append(.record([
+                "id": .string("timeline"),
+                "title": .string(l10n("Layout.Timeline.Title")),
+                "changes": .list(timelineChanges.map { change in
+                    let before = timelinePositionText(change.current)
+                    let after = timelinePositionText(change.target)
+                    return .record([
+                        "id": .string(change.key),
+                        "title": .string(l10n("Layout.Timeline.Class.\(change.classId.rawValue)")),
+                        "diff": .string("\(before) → \(after)"),
+                        "custom": .bool(!change.defaultSelected),
+                        "customLabel": .string(l10n("Layout.Recommendation.Custom")),
+                        "selected": .bool(recommendationSelection.contains(change.key)),
+                    ])
+                }),
+            ]))
+        }
         let undo = uiPlacements.protectedUndo
         let undoTitle: String
         let undoHint: String
@@ -844,7 +863,7 @@ final class AppController {
         return .record([
             "available": .bool(visible),
             "summary": .string(summary),
-            "reviewing": .bool(recommendationReviewOpen && plan != nil && !(plan?.changes.isEmpty ?? true)),
+            "reviewing": .bool(recommendationReviewOpen && hasChanges),
             "regions": .list(regions),
             "selected": .int(recommendationSelection.count),
             "overLimit": .bool(false),
@@ -883,10 +902,19 @@ final class AppController {
         setRecommendationSelection(id, selected: false)
     }
 
+    private func timelinePositionText(_ position: UIPlacementTimelinePosition?) -> String {
+        guard let position else { return l10n("Layout.Default") }
+        switch position {
+        case .inside: return l10n("Layout.Timeline.Fold")
+        case .outside: return l10n("Layout.Timeline.Show")
+        case .unknown: return l10n("Layout.Default")
+        }
+    }
+
     private func setRecommendationSelection(_ id: String, selected: Bool) {
         let plan = uiPlacements.recommendationPlan
         syncRecommendationSelection(for: plan)
-        guard plan?.changes.contains(where: { $0.key == id }) == true else { return }
+        guard plan?.containsKey(id) == true else { return }
         if selected {
             recommendationSelection.insert(id)
         } else {

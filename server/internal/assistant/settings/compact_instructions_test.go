@@ -6,7 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/compaction"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type compactStore struct{ values map[string]any }
@@ -46,23 +48,15 @@ func (s *compactStore) PutSetting(_ context.Context, key string, value any) erro
 
 func TestCompactReadDefaults(t *testing.T) {
 	v := ReadCompact(context.Background(), &compactStore{values: map[string]any{}})
-	if v.Mode != CompactInstructionsModeDefault || v.MaxBytes != DefaultCompactSummaryMaxBytes || v.Custom != "" {
+	if v.Mode != CompactInstructionsModeDefault || v.Custom != "" {
 		t.Fatalf("bad defaults: %+v", v)
 	}
-	if got := ReadCompact(context.Background(), nil); got.Mode != "default" || got.MaxBytes != 4096 {
+	if got := ReadCompact(context.Background(), nil); got.Mode != "default" || got.Custom != "" {
 		t.Fatalf("nil store must yield defaults: %+v", got)
 	}
-}
-
-func TestCompactNormalizeMaxBytes(t *testing.T) {
-	for _, tc := range []struct {
-		n int
-		p bool
-		w int
-	}{{0, false, 4096}, {0, true, 0}, {16384, true, 16384}, {100, true, 4096}, {99999, true, 4096}} {
-		if got := NormalizeCompactSummaryMaxBytes(tc.n, tc.p); got != tc.w {
-			t.Errorf("Normalize(%d,%v)=%d want %d", tc.n, tc.p, got, tc.w)
-		}
+	got := CompactInstructions(context.Background(), &compactStore{values: map[string]any{}})
+	if got == nil || *got != "" {
+		t.Fatalf("default compact instructions = %v, want non-nil empty string", got)
 	}
 }
 
@@ -81,22 +75,11 @@ func TestCompactPrepareAndPersist(t *testing.T) {
 		t.Fatalf("persisted mode=%q", got)
 	}
 
-	zero, err := PrepareCompactSet(ctx, st, CompactSummaryMaxBytesKey, json.RawMessage(`0`))
-	if err != nil || !zero.isInt || zero.intValue != 0 {
-		t.Fatalf("prepare zero cap: %+v err=%v", zero, err)
-	}
-	if err := PersistCompactSet(ctx, st, zero); err != nil {
-		t.Fatal(err)
-	}
-	if got := ReadCompact(ctx, st).MaxBytes; got != 0 {
-		t.Fatalf("persisted cap=%d", got)
-	}
-
-	if _, err := PrepareCompactSet(ctx, st, CompactSummaryMaxBytesKey, json.RawMessage(`10`)); err == nil {
-		t.Fatal("out-of-range cap must be rejected")
-	}
 	if _, err := PrepareCompactSet(ctx, st, CompactInstructionsModeKey, json.RawMessage(`"bogus"`)); err == nil {
 		t.Fatal("bogus mode must be rejected")
+	}
+	if _, err := PrepareCompactSet(ctx, st, RetiredCompactSummaryMaxBytesKey, json.RawMessage(`4096`)); err == nil {
+		t.Fatal("retired key must not be prepared as an active write")
 	}
 	custom, err := PrepareCompactSet(ctx, st, CompactInstructionsCustomKey, json.RawMessage(`"  RULE  "`))
 	if err != nil || custom.After() != "RULE" {
@@ -124,8 +107,9 @@ func TestCompactReadNewKeyWinsOverLegacyBlob(t *testing.T) {
 	}
 }
 
-func TestCompactReadLegacyBlobAllFields(t *testing.T) {
+func TestCompactReadLegacyBlobIgnoresRetiredMaxBytes(t *testing.T) {
 	st := &compactStore{values: map[string]any{
+		RetiredCompactSummaryMaxBytesKey: 2048,
 		"assistant": map[string]any{
 			"compact_instructions_mode":   "custom",
 			"compact_instructions_custom": "use my rules",
@@ -133,45 +117,59 @@ func TestCompactReadLegacyBlobAllFields(t *testing.T) {
 		},
 	}}
 	got := ReadCompact(context.Background(), st)
-	if got.Mode != "custom" || got.Custom != "use my rules" || got.MaxBytes != 8192 {
+	if got.Mode != "custom" || got.Custom != "use my rules" {
 		t.Fatalf("legacy fields not read: %+v", got)
 	}
 
-	// An explicit 0 ceiling in the legacy blob stays "no cap" rather than the 4096 default.
-	st0 := &compactStore{values: map[string]any{
-		"assistant": map[string]any{"compact_summary_max_bytes": 0},
+	stDefault := &compactStore{values: map[string]any{
+		RetiredCompactSummaryMaxBytesKey: 4096,
+		"assistant":                      map[string]any{"compact_summary_max_bytes": 16384},
 	}}
-	if got := ReadCompact(context.Background(), st0); got.MaxBytes != 0 {
-		t.Fatalf("legacy zero cap = %d, want 0", got.MaxBytes)
+	if ptr := CompactInstructions(context.Background(), stDefault); ptr == nil || *ptr != "" {
+		t.Fatalf("stored size ceiling must have no effect, got %v", ptr)
 	}
 }
 
-func TestCompactRenderDefaultClause(t *testing.T) {
-	st := &compactStore{values: map[string]any{}}
-	zh := RenderCompact(context.Background(), st, "zh-Hans")
-	if want := "压缩摘要必须使用简体中文（≤4096B，勿改用英文）"; !strings.Contains(zh, want) {
-		t.Fatalf("default zh render missing %q:\n%s", want, zh)
-	}
-}
-
-func TestCompactProfiles(t *testing.T) {
-	for cap, want := range map[int]string{0: "no cap", 2048: "2 KB", 4096: "4096 B", 65536: "64 KB"} {
-		st := &compactStore{values: map[string]any{CompactSummaryMaxBytesKey: cap}}
-		delivery := *ForProfile(t.Context(), st, "en", compaction.Delivery())
-		discussion := *ForProfile(t.Context(), st, "en", compaction.Discussion())
-		if !strings.Contains(delivery, want) || !strings.Contains(delivery, "UTF-8") || !strings.Contains(discussion, "10240") || strings.Contains(discussion, "4096 B") {
-			t.Fatal(delivery, discussion)
-		}
-	}
-}
-
-func TestCompactProfileOverrides(t *testing.T) {
-	for mode, want := range map[string]string{"none": "", "custom": "owner text"} {
+func TestCompactModesDelivery(t *testing.T) {
+	for mode, want := range map[string]string{"": "", "default": "", "none": "", "custom": "owner text"} {
 		st := &compactStore{values: map[string]any{CompactInstructionsModeKey: mode, CompactInstructionsCustomKey: "owner text"}}
-		for _, p := range []compaction.CompactionProfile{compaction.Delivery(), compaction.Discussion()} {
-			if got := *ForProfile(t.Context(), st, "en", p); got != want {
-				t.Fatalf("%s: %q", mode, got)
-			}
+		got := CompactInstructions(t.Context(), st)
+		if got == nil || *got != want {
+			t.Fatalf("mode %q: got %v want %q", mode, got, want)
 		}
+	}
+}
+
+func TestRetiredCompactSummaryMaxBytesToolNoError(t *testing.T) {
+	for _, raw := range []string{
+		`{"action":"get","key":"assistant.compact_summary_max_bytes"}`,
+		`{"action":"set","key":"assistant.compact_summary_max_bytes","value":8192}`,
+	} {
+		res := RunTool(t.Context(), &catalogHost{}, assistantwire.ToolCall{Name: ToolName}, json.RawMessage(raw),
+			func(context.Context, assistantwire.ToolCall, BatchRequest) proto.ToolResult {
+				t.Fatal("single call unexpectedly entered batch")
+				return proto.ToolResult{}
+			},
+			func(context.Context, assistantwire.ToolCall, ToolInput) (proto.ToolResult, bool) {
+				t.Fatal("retired key should not reach managed setter")
+				return proto.ToolResult{}, false
+			},
+		)
+		if res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "retired") {
+			t.Fatalf("%s => %+v, want non-error retired notice", raw, res)
+		}
+	}
+
+	req, isBatch, err := ParseBatchRequest(json.RawMessage(`{"action":"batch","changes":[{"action":"set","key":"assistant.compact_summary_max_bytes","value":8192}]}`))
+	if err != nil || !isBatch {
+		t.Fatalf("ParseBatchRequest = (%v, %v)", isBatch, err)
+	}
+	hooks := NewBatchHooks(nil, nil, nil, nil, nil, nil, func(context.Context, string, string, json.RawMessage, i18n.Lang) (PreparedSetting, error) {
+		t.Fatal("retired key should not reach prepareSetting")
+		return PreparedSetting{}, nil
+	})
+	plan, err := PrepareBatch(t.Context(), req, i18n.En, hooks)
+	if err != nil || len(plan.entries) != 0 || len(plan.skipped) != 1 || !strings.Contains(plan.skipped[0], "retired") {
+		t.Fatalf("PrepareBatch retired key = (%+v, %v), want 0 entries and 1 retired skip", plan, err)
 	}
 }
