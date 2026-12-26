@@ -2715,7 +2715,7 @@ CLAUDE.md requires links to open inside the App; on the web the browser itself i
 The web app is hosted by one hub and connects to that hub; once linked, it lists the computers of the other hubs in the group as its own (`docs/archive/operations/plan-hub-mesh.md` 2.6). The web app does not do multiple groups.
 To move between hubs that are not linked, use "Switch hub" below.
 When the machine list contains two or more `hub_id`s, the hub name is added to machine cards (hub capsule, hover to see the route), the machine page (hub and route), the computer and task rows in Overview, the sidebar's space / machine groups,
-the chat page header, ⌘K search results, and the computer picker in New agent (`src/lib/mesh.ts`: `hubLabel`, `machineWithHub`, `routeText`). With only one `hub_id` (or an old hub without the field) nothing is added and the UI is unchanged.
+the chat page header, ⌘K search results, and the computer picker in New agent (`src/lib/mesh.ts`: `hubLabel`, `machineWithHub`; `src/lib/hub-route.ts`: `routeText`). With only one `hub_id` (or an old hub without the field) nothing is added and the UI is unchanged.
 **Settings › Devices › This browser** shows this hub's name (`hub_name` from hello) and the linked hubs (`mesh.hubs` from hello after authentication).
 
 ### Switch hub (#1014)
