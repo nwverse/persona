@@ -1453,6 +1453,11 @@ shrink — `internal/assistant` as the Manager control-plane business tree, the 
 freezes and the rolling-upgrade gates — is recorded in
 [Control-plane evolution](../architecture/control-plane-evolution.md) (#34788).
 
+**The root implementing a component's `Host` is a transitional pattern** (#42495). The entries below describe it because
+that is how packages left the root, but it is not the target: a `Host` method through which a component asks the root for
+a business decision moves to the owner of that decision, and the root is left with construction, registration, start and
+stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Domain-convergence guardrails").
+
 - **The platform base** (`server/internal/assistant/platform`, #22547) is what every component reaches the assistant
   through: `platform.Base`, sixteen methods a component needs of the assistant as a whole (the store, the request's
   language and the user's time zone, the hub's hello, a device or app call, the sessions and devices, publishing an
