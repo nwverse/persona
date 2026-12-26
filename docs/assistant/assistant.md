@@ -1010,9 +1010,8 @@ anthropics/claude-code#97074). Anthropic documents no such weighting, so this is
   `TestFallbackThatCannotRunSaysNothing`, `TestALongInteractiveCommandStartsInTmux`, `TestATmuxThatRefusesToStartSaysWhy`,
   `TestTUIScriptQuotesEveryArgument`, `TestAMessageWithNoModelPickKeepsInteractive`,
   `TestInteractiveClaudeCodeDescendsFromTheBridge`, `TestTheInteractivePaneGetsThePrintModePWD`, `TestFallbackGetsThePrintModePWD`
-  (`node/assistant_tui_test.go`), `TestWithdrawnInputIsNeverTyped`, `TestWithdrawnInputIsNotReplayed`,
+  `TestInteractiveQueueWithdrawsOneMessageByID` (`node/assistant_tui_test.go`), `TestWithdrawnInputIsNeverTyped`, `TestWithdrawnInputIsNotReplayed`,
   `TestInputBeingTypedCannotBeWithdrawn`, `TestWithdrawRacesTyping` (`tuisubmit/input_withdraw_test.go`),
-  `TestInteractiveQueueWithdrawsOneMessageByID` (`node/assistant_tui_withdraw_test.go`),
   `TestSendParamsClaudeInteractive`, `TestClaudeInteractiveSetting` (`assistant/claude_interactive_test.go`).
 
 ## Next-message suggestions (#4644)

@@ -10,7 +10,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func init() { nodeRPC("assistant.cancel_supervision", (*Node).assistantCancelSupervisionRPC) }
@@ -176,18 +175,11 @@ func (n *Node) assistantEditQueue(ctx context.Context, id string, keep []int) (p
 	return nodeassistant.W122QueueEdit(w122QueueDeps{n}, ctx, id, keep)
 }
 
-// interactiveLocked: p runs interactive Claude Code, not its print-mode fallback (p.mu held).
-func (p *assistantProc) interactiveLocked() bool {
-	return p.agent == "claude" && p.tui && p.tuiNote == ""
-}
-
-// withdrawableLocked is what the owner can still take back from an interactive Claude Code (p.mu held): the messages
-// its bridge has not started typing. Once typed, a message is in Claude Code's own queue, where nothing names it.
-func (p *assistantProc) withdrawableLocked() []proto.QueuedInput {
-	out := []proto.QueuedInput{}
+// ownerInputsLocked is what the owner's apps sent an interactive Claude Code (p.mu held); nil for any other process.
+func (p *assistantProc) ownerInputsLocked() (out []tuisubmit.OwnerInput) {
 	for _, w := range p.written {
-		if w.midTurn && w.recoverID != "" && slices.Contains(p.waiting, w.id) {
-			out = append(out, proto.QueuedInput{ClientMsgID: wireids.ClientMsgID(w.recoverID), Text: w.text})
+		if p.tui && p.tuiNote == "" && w.recoverID != "" {
+			out = append(out, tuisubmit.OwnerInput{Token: w.id, ID: w.recoverID, Text: w.text, Images: w.images, MidTurn: w.midTurn})
 		}
 	}
 	return out
@@ -196,59 +188,27 @@ func (p *assistantProc) withdrawableLocked() []proto.QueuedInput {
 // inputWaiting applies the bridge's word on what waits for its typing, and on the message it took back.
 func (n *Node) inputWaiting(p *assistantProc, waiting []string, withdrawn string) {
 	p.mu.Lock()
-	before := p.withdrawableLocked()
 	p.waiting = waiting
 	back := ""
 	if i := slices.IndexFunc(p.written, func(w assistantInput) bool { return w.id == withdrawn }); i >= 0 {
 		back = p.written[i].recoverID
 		p.written = slices.Delete(p.written, i, i+1)
 	}
-	changed := !slices.Equal(before, p.withdrawableLocked())
 	p.mu.Unlock()
 	n.echoes.markQueuedWithdrawn(p.id, back, time.Now()) // other clients drop their copy of it
-	if changed {
-		n.notifySessionsSoon()
-	}
+	n.notifySessionsSoon()
 }
 
-// assistantWithdraw takes back one message of the owner's by its client_msg_id from an interactive Claude Code. Its
-// bridge decides, between this and starting to type it.
+// assistantWithdraw takes back one message of the owner's by its client_msg_id from an interactive Claude Code.
 func (n *Node) assistantWithdraw(ctx context.Context, id, clientMsgID string) (proto.QueueEdit, error) {
 	p := n.localSessionProc(id)
-	changed := refusal("queue_changed", "the queue changed meanwhile: look again", nil)
-	if p == nil || !p.alive() {
-		return proto.QueueEdit{}, changed
+	if p == nil {
+		p = &assistantProc{}
 	}
 	p.mu.Lock()
-	var in assistantInput
-	for _, w := range p.written { // the last attempt
-		if w.recoverID == clientMsgID {
-			in = w
-		}
-	}
-	interactive := p.interactiveLocked()
+	written := p.ownerInputsLocked()
 	p.mu.Unlock()
-	if !interactive || in.id == "" {
-		return proto.QueueEdit{}, changed
-	}
-	var answer struct {
-		Withdrawn bool `json:"withdrawn"`
-	}
-	if in.midTurn {
-		raw, err := p.controlAnswer(ctx, map[string]any{"subtype": tuiWithdrawRequest, "message_uuid": in.id})
-		if err != nil {
-			return proto.QueueEdit{}, err
-		}
-		_ = json.Unmarshal(raw, &answer)
-	}
-	if !answer.Withdrawn {
-		return proto.QueueEdit{}, refusal("queue_taken", "Claude Code has that message already", nil)
-	}
-	out := proto.QueueEdit{Queue: []string{in.text}}
-	if len(in.images) > 0 {
-		out.Images = [][]proto.Image{in.images}
-	}
-	return out, nil
+	return tuisubmit.TakeBack(ctx, written, clientMsgID, p.controlAnswer, w122QueueDeps{n}.W122Refusal)
 }
 
 // cancelQueued drops a waiting message from claude's queue: false when it was not waiting any more.

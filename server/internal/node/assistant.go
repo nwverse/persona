@@ -2495,7 +2495,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			// the bridge's notice that it runs claude -p instead (assistant_tui_bridge.go fallback) is no start: the
 			// print-mode command's own first line is, and one that exits before printing any fails the start as it
 			// would without the bridge
-		case ev.Type == tuiWaitingType || ev.Type == "persona_input_delivery" || ev.Type == "persona_input_recovery_warning":
+		case ev.Type == tuisubmit.WaitingType || ev.Type == "persona_input_delivery" || ev.Type == "persona_input_recovery_warning":
 			// Recovery can speak before the interactive or print-mode process starts.
 		default:
 			p.started()
@@ -2589,7 +2589,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			p.controlResponse(ev.Response)
 		case "persona_input_delivery":
 			n.scheduleTUIInputReports(p.id)
-		case tuiWaitingType:
+		case tuisubmit.WaitingType:
 			n.inputWaiting(p, ev.Waiting, ev.Withdrawn)
 		case "persona_input_recovery_warning":
 			n.warnTUIInputRecovery(p.id, p)
@@ -3040,7 +3040,7 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 		if busy {
 			queued = nodeassistant.W122QueueTexts(p.queuedLocked()) // typed while it works and not taken yet (assistant_queue.go)
 		}
-		interactive, withdrawable := p.interactiveLocked(), p.withdrawableLocked()
+		interactive, withdrawable := p.tui && p.tuiNote == "", tuisubmit.Withdrawable(p.ownerInputsLocked(), p.waiting)
 		liveTasks := p.backgroundTaskDetailsLocked()
 		procModel := p.model.Model
 		p.mu.Unlock()

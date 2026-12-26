@@ -37,9 +37,7 @@ func (b *tuiBridge) run(ctx context.Context, lines <-chan []byte, stdout io.Writ
 	if ctx.Err() != nil {
 		return 0
 	}
-	b.waiting = tuisubmit.NewWaiting(b.inputJournal, b.spec.InputJournal, func(tokens []string, withdrawn string) {
-		b.out.emit(map[string]any{"type": tuiWaitingType, "waiting": tokens, "withdrawn": withdrawn})
-	})
+	b.waiting = tuisubmit.NewWaiting(b.inputJournal, b.spec.InputJournal, b.out.EmitWaiting)
 	ready := make(chan error, 1)
 	go func() {
 		err := b.launch()
@@ -91,7 +89,7 @@ func (b *tuiBridge) run(ctx context.Context, lines <-chan []byte, stdout io.Writ
 	if b.inputJournal != nil { // read by the process before while this one started
 		b.emitInputOutcomes(b.inputJournal.Reinspect())
 	}
-	b.out.emit(map[string]any{"type": "system", "subtype": tuiReadySubtype})
+	b.out.Emit(map[string]any{"type": "system", "subtype": tuiReadySubtype})
 	inputs := make(chan []byte, 256)
 	submitted := make(chan struct{})
 	go func() { defer close(submitted); b.submitLoop(ctx, inputs) }()
@@ -122,7 +120,7 @@ func (b *tuiBridge) run(ctx context.Context, lines <-chan []byte, stdout io.Writ
 
 func (b *tuiBridge) inputRecoveryWarning(reason string) {
 	fmt.Fprintln(b.stderr, "assistant-tui: pending message recovery unavailable:", reason)
-	b.out.emit(map[string]any{"type": "persona_input_recovery_warning"})
+	b.out.Emit(map[string]any{"type": "persona_input_recovery_warning"})
 }
 
 // control answers a control request line (true), or says the line is a message (false). Before Claude Code is ready
@@ -135,11 +133,11 @@ func (b *tuiBridge) control(ctx context.Context, l []byte, started bool) bool {
 	subtype, _ := c.Request["subtype"].(string)
 	var err error
 	switch subtype {
-	case tuiWithdrawRequest: // answered the same before the start: nothing is typed by then
+	case tuisubmit.WithdrawRequest: // answered the same before the start: nothing is typed by then
 		token, _ := c.Request["message_uuid"].(string)
 		outcomes, withdrawn, err := b.waiting.Withdraw(token)
 		b.emitInputOutcomes(outcomes)
-		b.out.answerWith(c.RequestID, map[string]any{"withdrawn": withdrawn}, err)
+		b.out.AnswerWith(c.RequestID, map[string]any{"withdrawn": withdrawn}, err)
 		return true
 	case "initialize":
 		if started {
@@ -168,7 +166,7 @@ func (b *tuiBridge) control(ctx context.Context, l []byte, started bool) bool {
 	default:
 		err = fmt.Errorf("%s is not available while the assistant runs in interactive Claude Code", subtype)
 	}
-	b.out.answer(c.RequestID, err)
+	b.out.Answer(c.RequestID, err)
 	return true
 }
 
@@ -190,7 +188,7 @@ func (b *tuiBridge) submitLoop(ctx context.Context, inputs <-chan []byte) {
 
 func (b *tuiBridge) emitInputOutcomes(outcomes []devicewire.ModelInputReport) {
 	for _, in := range outcomes {
-		b.out.emit(map[string]any{"type": "persona_input_delivery", "client_msg_id": in.ClientMsgID, "model_line": in.ModelLine, "state": in.State})
+		b.out.Emit(map[string]any{"type": "persona_input_delivery", "client_msg_id": in.ClientMsgID, "model_line": in.ModelLine, "state": in.State})
 	}
 }
 
@@ -208,7 +206,7 @@ func (b *tuiBridge) undelivered(err error, count int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, ev := range b.tr.Undelivered(err, count) {
-		b.out.emit(ev)
+		b.out.Emit(ev)
 	}
 }
 

@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -40,10 +39,6 @@ import (
 const (
 	tuiReadySubtype    = "persona_tui_ready"
 	tuiFallbackSubtype = "persona_tui_fallback"
-	// tuiWaitingType: the owner's messages the bridge has not started typing, after each change ("waiting"), and the one
-	// it took back ("withdrawn"). tuiWithdrawRequest asks for the latter by message_uuid (tuisubmit.Waiting).
-	tuiWaitingType     = "persona_input_waiting"
-	tuiWithdrawRequest = "persona_withdraw_input"
 )
 
 // Execution modes an assistant execution report names for a native Claude process.
@@ -94,35 +89,9 @@ func (n *Node) assistantTUICommand(spec tuiSpec, tui, print *exec.Cmd) (*exec.Cm
 
 // tuiCooldown keeps a node from trying an interactive start that just failed on every message: for tuiRetryAfter
 // after a fallback, conversations start in print mode, and their execution report says why.
-var tuiCooldown struct {
-	sync.Mutex
-	until  time.Time
-	reason string
-}
+var tuiCooldown tuisubmit.Cooldown
 
 const tuiRetryAfter = 10 * time.Minute
-
-// tuiCoolingDown is the reason the last interactive start fell back, while new starts wait before trying again.
-func tuiCoolingDown(now time.Time) (string, bool) {
-	tuiCooldown.Lock()
-	defer tuiCooldown.Unlock()
-	if now.Before(tuiCooldown.until) {
-		return tuiCooldown.reason, true
-	}
-	return "", false
-}
-
-func tuiCooldownLeft(now time.Time) time.Duration {
-	tuiCooldown.Lock()
-	defer tuiCooldown.Unlock()
-	return tuiCooldown.until.Sub(now)
-}
-
-func noteTUIFallback(reason string, now time.Time) {
-	tuiCooldown.Lock()
-	tuiCooldown.until, tuiCooldown.reason = now.Add(tuiRetryAfter), reason
-	tuiCooldown.Unlock()
-}
 
 // tuiWanted says whether a Claude start for these options runs interactive Claude Code, and when it was asked for but
 // does not, why (shown in the execution report).
@@ -135,7 +104,7 @@ func tuiWanted(execution modelExecution, guest, spare bool, round spawnRound, mo
 	case runtime.GOOS == "windows":
 		return false, "interactive Claude Code needs tmux, which this computer (Windows) does not have"
 	}
-	if reason, cooling := tuiCoolingDown(time.Now()); cooling {
+	if reason, cooling := tuiCooldown.Reason(time.Now()); cooling {
 		return false, reason
 	}
 	return true, ""
@@ -165,7 +134,7 @@ func (n *Node) tuiFellBack(p *assistantProc, reason string) {
 	p.mu.Lock()
 	p.tuiNote = reason
 	p.mu.Unlock()
-	noteTUIFallback(reason, time.Now())
+	tuiCooldown.Hold(reason, time.Now().Add(tuiRetryAfter))
 	n.logger.Printf("assistant %s: interactive Claude Code did not start (%s): running claude -p instead; interactive starts are tried again after %s",
 		short(p.id), reason, tuiRetryAfter)
 	n.notifySessionsSoon()
@@ -295,7 +264,7 @@ func (n *Node) recoverTUIInputs(ctx context.Context, id string) {
 	if !n.settleTUIInputs(ctx, id) {
 		return
 	}
-	if left := tuiCooldownLeft(time.Now()); left > 0 { // a print-mode start now would replay nothing
+	if left := tuiCooldown.Left(time.Now()); left > 0 { // a print-mode start now would replay nothing
 		select {
 		case <-time.After(left):
 			n.recoverTUIInputs(ctx, id)
