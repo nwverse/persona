@@ -1,7 +1,21 @@
-import type { UIPlacementLayout, UIPlacementOwnerRef, UIPlacementProtectedUndo, UIPlacementRecommendation } from '../models/UIPlacementsWire';
+import type {
+  UIPlacementLayout,
+  UIPlacementOwnerRef,
+  UIPlacementPlan,
+  UIPlacementPlanChange,
+  UIPlacementPlanChangeState,
+  UIPlacementPlanSource,
+  UIPlacementPlanSourceKind,
+  UIPlacementProtectedUndo,
+  UIPlacementRecommendation,
+} from '../models/UIPlacementsWire';
 
 export const UI_PLACEMENTS_FEATURE: string = 'ui_placements_v1';
 const ENTRY_PRESENTATION_FEATURE: string = 'ui_placements_entry_presentation_v1';
+export const UI_PLACEMENTS_PLAN_FEATURE: string = 'ui_placements_plan_v1';
+
+const VALID_PLAN_SOURCE_KINDS: ReadonlySet<string> = new Set<string>(['recommendation', 'preset']);
+const VALID_PLAN_STATES: ReadonlySet<string> = new Set<string>(['new', 'update', 'overrides', 'dormant']);
 
 export interface UIPlacementRead {
   layout: UIPlacementLayout;
@@ -10,12 +24,15 @@ export interface UIPlacementRead {
   // malformed marker is dropped, which is the fail-closed availability rule for protected undo.
   protectedUndo?: UIPlacementProtectedUndo;
   entryPresentation?: boolean;
+  /** True only when the live Hub hello advertised `ui_placements_plan_v1` on the public owner. */
+  planSupported?: boolean;
 }
 
 export interface UIPlacementAccess {
   owner: UIPlacementOwnerRef;
   available: boolean;
   view?: string;
+  planSupported?: boolean;
 }
 
 export function placementOwner(raw: Object | undefined): UIPlacementOwnerRef | undefined {
@@ -35,7 +52,13 @@ export function publicPlacementAccess(hello: Record<string, Object>, hubScope: s
   if (owner?.kind !== 'hub_public' || owner.hub_scope !== hubScope || hello['hub_id'] !== hubScope) return undefined;
   const features = hello['features'];
   if (!Array.isArray(features) || !features.includes(UI_PLACEMENTS_FEATURE)) return { owner, available: false };
-  return { owner, available: true, view: features.includes(ENTRY_PRESENTATION_FEATURE) ? ENTRY_PRESENTATION_FEATURE : '' };
+  const access: UIPlacementAccess = {
+    owner,
+    available: true,
+    view: features.includes(ENTRY_PRESENTATION_FEATURE) ? ENTRY_PRESENTATION_FEATURE : '',
+  };
+  if (features.includes(UI_PLACEMENTS_PLAN_FEATURE)) access.planSupported = true;
+  return access;
 }
 
 export function decodePlacementLayout(raw: Record<string, Object> | undefined, expected: UIPlacementOwnerRef): UIPlacementLayout | undefined {
@@ -74,4 +97,61 @@ export function decodePlacementRead(raw: Record<string, Object> | undefined, exp
   const protectedUndo = decodePlacementProtectedUndo(raw?.['protected_undo'] as Object | undefined, layout.revision);
   if (protectedUndo) read.protectedUndo = protectedUndo;
   return read;
+}
+
+/** Decode a server-computed diff plan (`GET /api/v1/navigation/placements/plan`). Keys remain opaque strings. */
+export function decodePlacementPlan(
+  raw: Record<string, Object> | undefined,
+  expectedOwner: UIPlacementOwnerRef,
+  expectedScope: string,
+  expectedSource: UIPlacementPlanSource,
+): UIPlacementPlan | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const owner = placementOwner(raw['owner']);
+  if (!owner || !samePlacementOwner(owner, expectedOwner)) return undefined;
+  const revision = raw['revision'];
+  const scope = raw['scope'];
+  const digest = raw['plan_digest'];
+  const rawSource = raw['source'] as UIPlacementPlanSource | undefined;
+  const rawChanges = raw['changes'];
+  if (typeof revision !== 'string' || !revision ||
+    typeof scope !== 'string' || scope !== expectedScope ||
+    typeof digest !== 'string' || !digest ||
+    !rawSource || typeof rawSource !== 'object' ||
+    typeof rawSource.kind !== 'string' || !VALID_PLAN_SOURCE_KINDS.has(rawSource.kind) ||
+    rawSource.kind !== expectedSource.kind ||
+    !Array.isArray(rawChanges)) {
+    return undefined;
+  }
+  if (expectedSource.kind === 'preset' && rawSource.preset_id !== expectedSource.preset_id) return undefined;
+  const source: UIPlacementPlanSource = { kind: rawSource.kind as UIPlacementPlanSourceKind };
+  if (typeof rawSource.preset_id === 'string' && rawSource.preset_id.length > 0) source.preset_id = rawSource.preset_id;
+
+  const changes: UIPlacementPlanChange[] = [];
+  const seenKeys = new Set<string>();
+  for (const item of rawChanges as Object[]) {
+    const candidate = item as UIPlacementPlanChange | undefined;
+    if (!candidate || typeof candidate !== 'object' ||
+      typeof candidate.key !== 'string' || !candidate.key || seenKeys.has(candidate.key) ||
+      typeof candidate.region_id !== 'string' || !candidate.region_id ||
+      typeof candidate.leaf !== 'string' || !candidate.leaf ||
+      typeof candidate.write_scope !== 'string' || !candidate.write_scope ||
+      typeof candidate.state !== 'string' || !VALID_PLAN_STATES.has(candidate.state) ||
+      !candidate.target || typeof candidate.target !== 'object') {
+      return undefined;
+    }
+    seenKeys.add(candidate.key);
+    const change: UIPlacementPlanChange = {
+      key: candidate.key,
+      region_id: candidate.region_id,
+      leaf: candidate.leaf,
+      write_scope: candidate.write_scope,
+      target: candidate.target,
+      state: candidate.state as UIPlacementPlanChangeState,
+    };
+    if (typeof candidate.id === 'string' && candidate.id.length > 0) change.id = candidate.id;
+    if (candidate.current && typeof candidate.current === 'object') change.current = candidate.current;
+    changes.push(change);
+  }
+  return { owner, revision, scope, source, plan_digest: digest, changes };
 }

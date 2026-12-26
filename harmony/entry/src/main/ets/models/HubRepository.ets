@@ -27,7 +27,7 @@ import {
   taskRowToWide,
   type RouteAbsenceEvidence
 } from './TaskRouteCompat';
-import type { UIPlacementPatch } from './UIPlacementsWire';
+import type { UIPlacementPatch, UIPlacementPlanSource } from './UIPlacementsWire';
 
 const REPO_FEED_FULL_FEATURE: string = 'feed_full';
 const HUB_SWITCH_SEND_WAIT_MS: number = 510000;
@@ -72,6 +72,13 @@ function mergeDirectoryRichRow(base: Record<string, Object>, incoming: Record<st
 
 function publicPlacementPath(view: string): string {
   return '/api/v1/navigation/placements' + (view ? '?view=' + segment(view) : '');
+}
+
+function publicPlacementPlanPath(scope: string, source: UIPlacementPlanSource, view: string = ''): string {
+  const params: string[] = ['scope=' + segment(scope), 'source=' + segment(source.kind)];
+  if (source.kind === 'preset' && source.preset_id) params.push('preset=' + segment(source.preset_id));
+  if (view) params.push('view=' + segment(view));
+  return '/api/v1/navigation/placements/plan?' + params.join('&');
 }
 
 function completeSessionRow(row: Record<string, Object>): boolean {
@@ -150,6 +157,9 @@ export class HubRepository {
   }
   publicUIPlacements(view: string): Promise<Record<string, Object>> {
     return this.call(publicPlacementPath(view));
+  }
+  publicUIPlacementPlan(scope: string, source: UIPlacementPlanSource, view: string = ''): Promise<Record<string, Object>> {
+    return this.call(publicPlacementPlanPath(scope, source, view));
   }
   async patchPublicUIPlacements(patch: UIPlacementPatch, view: string): Promise<Record<string, Object>> {
     return this.patchUIPlacements(publicPlacementPath(view), patch);

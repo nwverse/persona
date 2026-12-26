@@ -9,11 +9,26 @@ import type { SecondaryPlacementGroup, SecondaryPlacementSection, SidebarConvers
 import { isSidebarDerivedNavEnabled } from '../core/LabsSettings';
 import { layoutSectionTitleKey } from '../core/LayoutSections';
 import type { LayoutSection } from '../core/LayoutSections';
-import { COMPACT_FOCUS_PRESET_ID, overallDefaultSelectedKeys, overallRecommendationDismissKey,
-  planOverallLayoutAdoption, placementEditorWritable, placementMovePatch, planPresetApply, presetApplyPatch,
-  protectedUndoPatch } from '../core/UIPlacementProjection';
-import type { HarmonyOverallAdoptionChange, HarmonyOverallAdoptionPlan, HarmonyOverallAdoptionRegion,
-  HarmonyPresetApplyPlan, UIPlacementChoice, UIPlacementFormFactor, UIPlacementRegion, UIPlacementRow } from '../core/UIPlacementProjection';
+import {
+  applyServerPlanPatch,
+  COMPACT_FOCUS_PRESET_ID,
+  defaultSelectedPlanKeys,
+  formatPlanValue,
+  groupPlanChangesByRegion,
+  overallRecommendationDismissKey,
+  placementEditorWritable,
+  placementMovePatch,
+  planGlobalChangeCount,
+  planOverrideCount,
+  protectedUndoPatch,
+} from '../core/UIPlacementProjection';
+import type {
+  ServerPlanRegionGroup,
+  UIPlacementChoice,
+  UIPlacementFormFactor,
+  UIPlacementRow,
+} from '../core/UIPlacementProjection';
+import type { UIPlacementPlan, UIPlacementPlanChange } from '../models/UIPlacementsWire';
 import type { UIPlacementEditorStatus, UIPlacementOverallOutcome } from '../core/UIPlacementReads';
 import { Colors } from '../design/Colors';
 import { ButtonStyles, SelectStyles } from '../design/Controls';
@@ -56,8 +71,11 @@ export struct ConversationLayoutSettings {
   @Local private overallError: string = '';
   @Local private dismissedRecommendationKeys: string[] = [];
   @Local private undoingProtected: boolean = false;
+  @Local private serverRecommendationPlan: UIPlacementPlan | undefined = undefined;
+  @Local private serverPresetPlan: UIPlacementPlan | undefined = undefined;
   private overallRevision: string = '';
-  private overallDigest: string = '';
+  private overallPlanDigest: string = '';
+  private planLoadGeneration: number = 0;
   private styleOwner: string = '';
   private get promptStore(): SavedPromptsStore { return savedPromptsFor(this.model); }
 
@@ -81,11 +99,33 @@ export struct ConversationLayoutSettings {
     overallRecommendationPreference.load(this.getUIContext().getHostContext() as common.Context | undefined);
     this.dismissedRecommendationKeys = overallRecommendationPreference.snapshot();
     this.loadPrompts();
+    this.refreshServerPlans();
   }
 
   @Monitor('active', 'model', 'model.profile', 'model.connected')
   loadPrompts(): void {
     if (this.active) this.promptStore.configure(this.model);
+  }
+
+  @Monitor('active', 'formFactor', 'model', 'model.connected', 'model.publicPlacementRead')
+  refreshServerPlans(): void {
+    const read = this.model.publicPlacementRead;
+    const gen = ++this.planLoadGeneration;
+    if (!this.active || !this.model.connected || !read || read.planSupported !== true) {
+      this.serverRecommendationPlan = undefined;
+      this.serverPresetPlan = undefined;
+      return;
+    }
+    const revision = read.layout.revision;
+    const formFactor = this.formFactor;
+    void this.model.fetchUIPlacementPlan(formFactor, { kind: 'recommendation' }).then((plan: UIPlacementPlan | undefined): void => {
+      if (this.planLoadGeneration !== gen || this.model.publicPlacementRead?.layout.revision !== revision) return;
+      this.serverRecommendationPlan = plan;
+    });
+    void this.model.fetchUIPlacementPlan(formFactor, { kind: 'preset', preset_id: COMPACT_FOCUS_PRESET_ID }).then((plan: UIPlacementPlan | undefined): void => {
+      if (this.planLoadGeneration !== gen || this.model.publicPlacementRead?.layout.revision !== revision) return;
+      this.serverPresetPlan = plan;
+    });
   }
 
   private noticeKey(status: UIPlacementEditorStatus): string {
@@ -187,24 +227,11 @@ export struct ConversationLayoutSettings {
     return sections;
   }
 
-  private managedRegions(): UIPlacementRegion[] {
-    const regions: UIPlacementRegion[] = [];
-    for (const section of this.managedSections()) {
-      const first = this.rows(section)[0];
-      if (first && !regions.some((region: UIPlacementRegion) => region.id === first.region.id)) {
-        regions.push(first.region);
-      }
-    }
-    if (!regions.some((region: UIPlacementRegion) => region.id === messageProcessBlocksRegion)) {
-      regions.push({ id: messageProcessBlocksRegion, entries: [BACKGROUND_ACTIVITY_PLACEMENT_ID], variants: [] });
-    }
-    return regions;
-  }
-
-  @Computed get overallRecommendationPlan(): HarmonyOverallAdoptionPlan | undefined {
+  @Computed get overallRecommendationPlan(): UIPlacementPlan | undefined {
     const read = this.model.publicPlacementRead;
-    if (!read) return undefined;
-    return planOverallLayoutAdoption(read, this.formFactor, this.managedRegions());
+    const plan = this.serverRecommendationPlan;
+    if (!read || read.planSupported !== true || !plan || plan.revision !== read.layout.revision) return undefined;
+    return plan;
   }
 
   private overallScopeKey(): string {
@@ -214,8 +241,8 @@ export struct ConversationLayoutSettings {
 
   @Computed get showOverallRecommendation(): boolean {
     const plan = this.overallRecommendationPlan;
-    if (!this.overallWritable() || !plan || !plan.available || plan.noop) return false;
-    const key = overallRecommendationDismissKey(this.overallScopeKey(), this.formFactor, plan.recommendationDigest);
+    if (!this.overallWritable() || !plan || plan.changes.length === 0) return false;
+    const key = overallRecommendationDismissKey(this.overallScopeKey(), this.formFactor, plan.plan_digest);
     return !this.dismissedRecommendationKeys.includes(key);
   }
 
@@ -231,16 +258,18 @@ export struct ConversationLayoutSettings {
     if (!this.overallOpen) return;
     const read = this.model.publicPlacementRead;
     const revision = read?.layout.revision ?? '';
-    const digest = read?.recommendation.digest ?? '';
-    if (revision !== this.overallRevision || digest !== this.overallDigest) this.overallOpen = false;
+    const planDigest = this.overallRecommendationPlan?.plan_digest ?? '';
+    if (!read?.planSupported || revision !== this.overallRevision || planDigest !== this.overallPlanDigest) {
+      this.overallOpen = false;
+    }
   }
 
   private onExpand(): void {
     const plan = this.overallRecommendationPlan;
     if (!this.showOverallRecommendation || !plan) return;
-    this.overallSelected = Array.from(overallDefaultSelectedKeys(plan));
+    this.overallSelected = Array.from(defaultSelectedPlanKeys(plan));
     this.overallRevision = plan.revision;
-    this.overallDigest = plan.recommendationDigest;
+    this.overallPlanDigest = plan.plan_digest;
     this.overallError = '';
     this.overallOpen = true;
   }
@@ -253,7 +282,7 @@ export struct ConversationLayoutSettings {
     const plan = this.overallRecommendationPlan;
     if (!plan) return;
     overallRecommendationPreference.dismiss(
-      overallRecommendationDismissKey(this.overallScopeKey(), this.formFactor, plan.recommendationDigest));
+      overallRecommendationDismissKey(this.overallScopeKey(), this.formFactor, plan.plan_digest));
     this.dismissedRecommendationKeys = overallRecommendationPreference.snapshot();
     this.overallOpen = false;
   }
@@ -275,7 +304,7 @@ export struct ConversationLayoutSettings {
     this.overallApplying = true;
     this.overallError = '';
     const outcome: UIPlacementOverallOutcome = await this.model.applyOverallRecommendation(
-      this.formFactor, this.overallSelected, this.managedRegions(), plan);
+      plan, this.overallSelected);
     this.overallApplying = false;
     if (outcome === 'applied' || outcome === 'noop' || outcome === 'conflict') {
       this.overallOpen = false;
@@ -346,18 +375,20 @@ export struct ConversationLayoutSettings {
     return tr('conversation_layout_recommendation_region');
   }
 
-  private overallChangeTitle(change: HarmonyOverallAdoptionChange): string {
+  private overallChangeTitle(change: UIPlacementPlanChange): string {
     const leaf = this.overallLeafLabel(change.leaf);
-    if (!change.entryId) return leaf;
-    return this.overallEntryLabel(change.regionId, change.entryId) + ' · ' + leaf;
+    if (!change.id) return leaf;
+    return this.overallEntryLabel(change.region_id, change.id) + ' · ' + leaf;
   }
 
-  private overallChangeDetail(change: HarmonyOverallAdoptionChange): string {
-    const current = change.currentValue === undefined ? tr('conversation_layout_recommendation_new') :
+  private overallChangeDetail(change: UIPlacementPlanChange): string {
+    const currentRaw = formatPlanValue(change.current);
+    const targetRaw = formatPlanValue(change.target);
+    const current = currentRaw === undefined ? tr('conversation_layout_recommendation_new') :
       tr('conversation_layout_recommendation_current')
-        .replace('{value}', this.overallValueLabel(change.currentValue));
+        .replace('{value}', this.overallValueLabel(currentRaw));
     const recommended = tr('conversation_layout_recommendation_next')
-      .replace('{value}', this.overallValueLabel(change.recommendedValue));
+      .replace('{value}', this.overallValueLabel(targetRaw));
     return current + ' · ' + recommended;
   }
 
@@ -601,8 +632,11 @@ export struct ConversationLayoutSettings {
     }.width('100%').padding(Tokens.inset)
   }
 
-  @Computed get compactFocus(): HarmonyPresetApplyPlan {
-    return planPresetApply(this.model.publicPlacementRead, this.formFactor);
+  @Computed get compactFocus(): UIPlacementPlan | undefined {
+    const read = this.model.publicPlacementRead;
+    const plan = this.serverPresetPlan;
+    if (!read || read.planSupported !== true || !plan || plan.revision !== read.layout.revision) return undefined;
+    return plan;
   }
 
   @Computed get undoFocus(): boolean {
@@ -610,26 +644,28 @@ export struct ConversationLayoutSettings {
     return read?.protectedUndo?.preset_id === COMPACT_FOCUS_PRESET_ID && protectedUndoPatch(read) !== undefined;
   }
 
-  private changeFocus(key: string, plan: HarmonyPresetApplyPlan, undo: boolean): void {
+  private changeFocus(key: string, plan: UIPlacementPlan | undefined, undo: boolean): void {
     const read = this.model.publicPlacementRead;
     if (!read || !this.canEditStyle() || key !== this.editorKey() || plan !== this.compactFocus || undo !== this.undoFocus) return;
-    const patch = undo ? protectedUndoPatch(read) : presetApplyPatch(read, plan);
+    const patch = undo
+      ? protectedUndoPatch(read)
+      : (plan ? applyServerPlanPatch(read, plan, plan.changes.map((change: UIPlacementPlanChange) => change.key)) : undefined);
     if (patch) void this.model.movePlacement(patch);
   }
 
-  @Builder focusSection(plan: HarmonyPresetApplyPlan, undo: boolean, key: string) {
+  @Builder focusSection(plan: UIPlacementPlan | undefined, undo: boolean, key: string) {
     Column({ space: Tokens.gap }) {
       if (undo) {
         this.detail('conversation_layout_compact_restore')
-      } else {
-        Text(tr(isSingularCount(plan.overrideCount)
+      } else if (plan) {
+        Text(tr(isSingularCount(planOverrideCount(plan))
           ? 'conversation_layout_compact_preview_one' : 'conversation_layout_compact_preview')
           .replace('{count}', String(plan.changes.length))
-          .replace('{custom}', String(plan.overrideCount)))
+          .replace('{custom}', String(planOverrideCount(plan))))
           .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor(Colors.secondary).width('100%')
-        if (plan.globalChangeCount > 0) this.detail('conversation_layout_compact_global')
+        if (planGlobalChangeCount(plan) > 0) this.detail('conversation_layout_compact_global')
       }
       PhoneSettingsRow({ label: tr(undo ? 'conversation_layout_compact_undo' : 'conversation_layout_compact_apply'),
         symbol: undo ? Symbols.refresh : Symbols.appearance, tint: Colors.link, last: true,
@@ -799,7 +835,7 @@ export struct ConversationLayoutSettings {
     }.width('100%').backgroundColor(Colors.surface).borderRadius(Tokens.card)
   }
 
-  @Builder overallChangeRow(change: HarmonyOverallAdoptionChange) {
+  @Builder overallChangeRow(change: UIPlacementPlanChange) {
     Row({ space: Tokens.gap }) {
       Checkbox({ name: change.key })
         .select(this.overallSelected.includes(change.key))
@@ -816,7 +852,7 @@ export struct ConversationLayoutSettings {
           .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor(Colors.secondary).width('100%')
-        if (change.overwritesUserOverride) {
+        if (change.state === 'overrides' || change.state === 'dormant') {
           Text(tr('conversation_layout_recommendation_override'))
             .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
@@ -826,14 +862,14 @@ export struct ConversationLayoutSettings {
     }.width('100%').padding(Tokens.inset)
   }
 
-  @Builder overallRegionGroup(group: HarmonyOverallAdoptionRegion) {
+  @Builder overallRegionGroup(group: ServerPlanRegionGroup) {
     Column({ space: Tokens.fine }) {
       this.sectionHeading(this.overallRegionTitle(group.regionId))
       Column() {
-        ForEach(group.changes, (change: HarmonyOverallAdoptionChange, index: number) => {
+        ForEach(group.changes, (change: UIPlacementPlanChange, index: number) => {
           if (index > 0) Divider().strokeWidth(Tokens.divider).color(Colors.divider)
           this.overallChangeRow(change)
-        }, (change: HarmonyOverallAdoptionChange) => change.key + ':' +
+        }, (change: UIPlacementPlanChange) => change.key + ':' +
           String(this.overallSelected.includes(change.key)))
       }.backgroundColor(Colors.surface).borderRadius(Tokens.card).width('100%')
     }.width('100%').alignItems(HorizontalAlign.Start)
@@ -845,9 +881,9 @@ export struct ConversationLayoutSettings {
         this.detail('conversation_layout_recommendation_hint')
         if (this.overallError) this.detail(this.overallError)
         if (this.overallRecommendationPlan) {
-          ForEach(this.overallRecommendationPlan.regions, (group: HarmonyOverallAdoptionRegion) => {
+          ForEach(groupPlanChangesByRegion(this.overallRecommendationPlan), (group: ServerPlanRegionGroup) => {
             this.overallRegionGroup(group)
-          }, (group: HarmonyOverallAdoptionRegion) => group.regionId)
+          }, (group: ServerPlanRegionGroup) => group.regionId)
         }
         Row({ space: Tokens.gap }) {
           Button(tr('cancel')).attributeModifier(ButtonStyles.secondary).layoutWeight(1)
@@ -883,7 +919,7 @@ export struct ConversationLayoutSettings {
             .onClick(() => { if (this.active) void this.model.retryPublicPlacements(); })
             .id('settings.conversation-layout.retry')
         }
-        if (this.canEditStyle() && (this.undoFocus || (this.compactFocus.available && !this.compactFocus.noop))) {
+        if (this.canEditStyle() && (this.undoFocus || (this.compactFocus !== undefined && this.compactFocus.changes.length > 0))) {
           this.focusSection(this.compactFocus, this.undoFocus, this.editorKey())
         }
         this.publicSection('composer', 'conversation_layout_composer')

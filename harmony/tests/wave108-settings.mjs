@@ -343,7 +343,7 @@ test('Assistant queue and pin rows put common attributes on a container, not Com
 });
 
 for (const form of ['compact', 'regular']) {
-  test(`Compact Focus on ${form} clears both shadows in one batch, leaves the sibling scope intact and restores the protected group`, async () => {
+  test(`Compact Focus on ${form} submits server apply_plan and restores the protected group`, async () => {
     const owner = { kind: 'hub_public', hub_scope: 'fixture', manager_id: 'active' };
     const id = 'core/message.background-activity';
     const region_id = 'core/message.process-blocks';
@@ -352,13 +352,16 @@ for (const form of ['compact', 'regular']) {
     const baseline = [{ scope: 'global', region_id, entries: [{ id, visibility: 'hidden', binding: { hosts: ['harmony'] } }] }];
     const overrides = [bucket(form, 'pinned'), bucket('harmony:' + form, 'pinned'), bucket(sibling, 'pinned')];
     const layout = { owner, revision: 'first', baseline, overrides };
-    const recommendation = { digest: 'digest', baseline, presets: [{ id: 'compact_focus', overrides: [bucket('global', 'hidden')] }] };
+    const recommendation = { digest: 'digest', baseline };
     let current;
     let serverState = { layout, recommendation };
     const writes = [];
     const reads = new UIPlacementReads(value => { current = value; });
-    await reads.connect({ hub_id: 'fixture', ui_placements_owner: owner, features: ['ui_placements_v1'] }, 'fixture',
-      async () => serverState, async patch => {
+    await reads.connect(
+      { hub_id: 'fixture', ui_placements_owner: owner, features: ['ui_placements_v1', 'ui_placements_plan_v1'] },
+      'fixture',
+      async () => serverState,
+      async patch => {
         writes.push(patch);
         const answer = writes.length === 1 ? {
           layout: { ...layout, revision: 'second', overrides: [bucket('global', 'hidden'), bucket(sibling, 'pinned')] },
@@ -366,16 +369,41 @@ for (const form of ['compact', 'regular']) {
         } : { layout: { ...layout, revision: 'third' } };
         serverState = { ...answer, recommendation };
         return answer;
-      });
+      },
+      async (scope, source) => ({
+        owner,
+        revision: serverState.layout.revision,
+        scope,
+        source,
+        plan_digest: 'plan-digest-' + serverState.layout.revision,
+        changes: serverState.layout.revision === 'first' ? [{
+          key: 'opaque-bg-key',
+          region_id,
+          id,
+          leaf: 'visibility',
+          write_scope: 'global',
+          current: { visibility: 'pinned' },
+          target: { visibility: 'hidden' },
+          state: 'overrides',
+        }] : [],
+      }),
+    );
     const visibility = factor => projectUIPlacements(current.layout, current.recommendation,
       { id: region_id, entries: [id], variants: [] }, factor).entries[0].visibility;
     assert.equal(visibility(form), 'pinned');
     assert.equal(await reads.applyPreset(form), 'applied');
-    assert.equal(writes[0].preset_id, 'compact_focus');
-    assert.deepEqual(writes[0].operations, [
-      { op: 'set_visibility', target: { scope: 'global', region_id, id }, visibility: 'hidden' },
-      ...[form, 'harmony:' + form].map(scope => ({ op: 'clear_override', target: { scope, region_id, id }, leaf: 'visibility' }))
-    ]);
+    assert.deepEqual(writes[0], {
+      owner,
+      revision: 'first',
+      operations: [{
+        op: 'apply_plan',
+        revision: 'first',
+        plan_digest: 'plan-digest-first',
+        scope: 'harmony:' + form,
+        source: { kind: 'preset', preset_id: 'compact_focus' },
+        selected: ['opaque-bg-key'],
+      }],
+    });
     assert.equal(visibility(form), 'hidden');
     assert.equal(visibility(sibling), 'pinned');
     assert.equal(await reads.applyPreset(form), 'noop');
