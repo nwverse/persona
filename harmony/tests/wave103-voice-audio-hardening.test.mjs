@@ -25,57 +25,79 @@ function playing(route = 'wired_headset', aec = false) {
 test('duck immediately, count only voiced time, cut once and fence the previous turn', () => {
   const voice = playing();
   const first = voice.generation;
-  assert.equal(voice.evaluate(frame(60)), 'none');
+  assert.equal(voice.evaluate(frame(150)), 'none');
   assert.equal(voice.phase, 'ducking');
   assert.equal(voice.targetGain, 0.15);
-  assert.equal(voice.evaluate(frame(60, 0)), 'none');
-  assert.equal(voice.evaluate(frame(59)), 'none');
+  assert.equal(voice.evaluate(frame(120, 0)), 'none');
+  assert.equal(voice.evaluate(frame(149)), 'none');
   assert.equal(voice.evaluate(frame(1)), 'interrupt_playback');
   assert.equal(voice.phase, 'barged_in');
   assert.equal(voice.targetGain, 0);
-  assert.equal(voice.evaluate(frame(200)), 'none');
+  assert.equal(voice.evaluate(frame(400)), 'none');
   voice.setMuted(true);
   voice.setMuted(false);
-  assert.equal(voice.evaluate(frame(200)), 'none');
+  assert.equal(voice.evaluate(frame(400)), 'none');
   voice.beginTurn();
   assert.equal(voice.targetGain, 1);
-  assert.equal(voice.evaluate(frame(120), first), 'none');
-  assert.equal(voice.evaluate(frame(120)), 'interrupt_playback');
+  assert.equal(voice.evaluate(frame(300), first), 'none');
+  assert.equal(voice.evaluate(frame(300)), 'interrupt_playback');
   voice.setPlayback(false);
-  assert.equal(voice.evaluate(frame(120)), 'none');
+  assert.equal(voice.evaluate(frame(300)), 'none');
   assert.equal(voice.targetGain, 1);
+});
+
+test('real 20 ms frames: 280 ms of voice only ducks, 300 ms cuts, and pauses up to 120 ms keep the count', () => {
+  const run = (voice, ms, rms) => {
+    const actions = [];
+    for (let at = 0; at < ms; at += 20) actions.push(voice.evaluate(frame(20, rms)));
+    return actions;
+  };
+  const steady = playing();
+  assert.ok(run(steady, 280, 0.2).every(action => action === 'none'));
+  assert.equal(steady.phase, 'ducking');
+  assert.deepEqual(run(steady, 20, 0.2), ['interrupt_playback']);
+  const words = playing();
+  run(words, 160, 0.2);
+  run(words, 120, 0);
+  assert.equal(words.phase, 'ducking');
+  assert.equal(run(words, 140, 0.2).at(-1), 'interrupt_playback');
+  const cough = playing();
+  run(cough, 280, 0.2);
+  run(cough, 140, 0);
+  assert.equal(cough.phase, 'full');
+  assert.ok(run(cough, 280, 0.2).every(action => action === 'none'));
 });
 
 test('short cough releases; mute, route change and silence invalidate partial confirmation', () => {
   const voice = playing();
-  voice.evaluate(frame(100));
-  voice.evaluate({ ...frame(61), speechDetected: false });
+  voice.evaluate(frame(250));
+  voice.evaluate({ ...frame(121), speechDetected: false });
   assert.equal(voice.phase, 'full');
   assert.equal(voice.targetGain, 1);
-  assert.equal(voice.evaluate(frame(80)), 'none');
+  assert.equal(voice.evaluate(frame(200)), 'none');
   voice.setMuted(true);
   assert.equal(voice.targetGain, 1);
   assert.equal(voice.evaluate(frame(500)), 'none');
   voice.setMuted(false);
-  assert.equal(voice.evaluate(frame(80)), 'none');
+  assert.equal(voice.evaluate(frame(200)), 'none');
   voice.setRoute('bluetooth_sco', false);
-  assert.equal(voice.evaluate(frame(80)), 'none');
+  assert.equal(voice.evaluate(frame(200)), 'none');
   assert.equal(voice.evaluate(frame(Infinity)), 'none');
-  assert.equal(voice.evaluate(frame(40)), 'interrupt_playback');
+  assert.equal(voice.evaluate(frame(100)), 'interrupt_playback');
 });
 
 test('speaker echo cannot trigger a cut; verified AEC or an isolated output relaxes the margin', () => {
   for (const route of ['speaker', 'earpiece', 'bluetooth_a2dp']) {
     const voice = playing(route);
-    assert.equal(voice.evaluate(frame(240, 0.45, 0.4)), 'none');
+    assert.equal(voice.evaluate(frame(600, 0.45, 0.4)), 'none');
     assert.equal(voice.phase, 'full');
-    assert.equal(voice.evaluate(frame(120, 0.8, 0.4)), 'interrupt_playback');
-    assert.equal(playing(route, true).evaluate(frame(120)), 'interrupt_playback');
+    assert.equal(voice.evaluate(frame(300, 0.8, 0.4)), 'interrupt_playback');
+    assert.equal(playing(route, true).evaluate(frame(300)), 'interrupt_playback');
   }
   for (const route of ['bluetooth_sco', 'wired_headset', 'usb_headset']) {
-    assert.equal(playing(route).evaluate(frame(120)), 'interrupt_playback');
+    assert.equal(playing(route).evaluate(frame(300)), 'interrupt_playback');
   }
-  assert.equal(playing('unknown').evaluate(frame(200, 1, 0)), 'none');
+  assert.equal(playing('unknown').evaluate(frame(500, 1, 0)), 'none');
 });
 
 test('coalesce route bounce and reject superseded or already completed operations', () => {
@@ -405,10 +427,10 @@ test('silent writes retain delayed speaker echo without blocking louder speech',
   }
   assert.equal(bridge.evaluateCapture(true, 0.8, 20, true), false);
   assert.equal(bridge.barge.phase, 'ducking');
-  assert.equal(bridge.evaluateCapture(true, 0.8, 100, true), true);
+  assert.equal(bridge.evaluateCapture(true, 0.8, 280, true), true);
   bridge.beginTurn();
   output.drain(14400);
-  assert.equal(bridge.evaluateCapture(true, 0.1, 120, true), true, 'the tail expires');
+  assert.equal(bridge.evaluateCapture(true, 0.1, 300, true), true, 'the tail expires');
 });
 
 test('hangup detaches immediately but waits for native start before releasing either stream', async t => {
@@ -594,8 +616,10 @@ test('live PCM ramps down/up, cuts through the existing protocol, and cleans up 
   await waitFor(() => device.voiceAudio.routes.output === 'wired_headset');
   input.emitRead(pcm(320, 5000));
   assert.equal(play(), 1500);
-  input.emitRead(pcm(1280, 0));
+  input.emitRead(pcm(2240, 0)); // 140 ms of silence: the voice comes back up.
   assert.equal(play(), 10000);
+  input.emitRead(pcm(4480, 5000)); // 280 ms: ducked, not cut.
+  assert.equal(stream.sent.filter(s => s.type === 'interrupt').length, 0);
   input.emitRead(pcm(1920, 5000));
   input.emitRead(pcm(1920, 5000));
   assert.equal(stream.sent.filter(s => s.type === 'interrupt').length, 1);
