@@ -145,7 +145,7 @@ func TestCodexRemoteRefusalWordsStayInTheirTurn(t *testing.T) {
 			}
 			waitFor(t, "the refusals and their words", func() bool {
 				return f.replyCount() == tc.asks && f.count("turn/steer") == tc.asks && f.count("turn/start") == tc.messages &&
-					strings.Count(said.String(), "without its reason") == tc.lines
+					strings.Count(said.String(), "may have gone without its reason") == tc.lines
 			})
 			f.mu.Lock()
 			defer f.mu.Unlock()

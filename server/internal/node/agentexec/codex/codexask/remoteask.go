@@ -346,7 +346,8 @@ const keptFor = time.Hour
 
 // KeptAnswers has the answers to commands and file changes until Codex says that it has them. When the connection went
 // before that, it asks the next one the same question in the same words, start time included, and is told then. The
-// owner is not asked twice. The zero value is ready.
+// owner is not asked twice. The zero value is ready;
+// nil keeps nothing.
 type KeptAnswers struct {
 	mu   sync.Mutex
 	kept map[string]keptAnswer // by the question's thread and id: Codex names it so when it has the answer
@@ -360,6 +361,9 @@ type keptAnswer struct {
 
 // Keep keeps res for the question r, asked as id with these parameters.
 func (k *KeptAnswers) Keep(r RemoteRequest, id string, question json.RawMessage, res proto.Resolution) {
+	if k == nil {
+		return
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.kept == nil {
@@ -371,6 +375,9 @@ func (k *KeptAnswers) Keep(r RemoteRequest, id string, question json.RawMessage,
 
 // Answer is what the owner has already said to this very question.
 func (k *KeptAnswers) Answer(r RemoteRequest, id string, question json.RawMessage) (proto.Resolution, bool) {
+	if k == nil {
+		return proto.Resolution{}, false
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	a, ok := k.kept[r.ThreadID+" "+id]
@@ -379,6 +386,9 @@ func (k *KeptAnswers) Answer(r RemoteRequest, id string, question json.RawMessag
 
 // Settled drops the answer to the question id of a thread: Codex has it, or needs none any more.
 func (k *KeptAnswers) Settled(thread, id string) {
+	if k == nil {
+		return
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	delete(k.kept, thread+" "+id)
@@ -390,13 +400,13 @@ func RemoteUnanswered(reqErr, ctxErr error, res proto.Resolution, fromSupervisor
 	switch {
 	case ValidRemoteResolution(reqErr, ctxErr, res, fromSupervisor, ix, declineSupported...):
 		return "", false
-	case ctxErr != nil:
-		return "nobody answered in time", false
-	case reqErr != nil:
+	case reqErr != nil && !errors.Is(reqErr, context.DeadlineExceeded) && !errors.Is(reqErr, context.Canceled):
 		return "the hub did not take the card", false
+	case reqErr != nil || ctxErr != nil:
+		return "nobody answered in time", false
 	case res.AnsweredBy == proto.AnsweredByTerminal || res.Dismiss && res.AnsweredBy == "" && res.Reason == "":
 		return "it is left to its terminal", false
-	case res.Dismiss && res.AnsweredBy == "" && !strings.ContainsAny(res.Reason, " \n"): // a word of the hub's, never what somebody wrote
+	case res.Dismiss && res.AnsweredBy == "" && strings.Trim(res.Reason, "abcdefghijklmnopqrstuvwxyz_") == "": // a word of the hub's
 		return "its card was closed (" + res.Reason + ")", false
 	case res.Dismiss:
 		return "its card was closed by the hub", false
@@ -408,24 +418,45 @@ func RemoteUnanswered(reqErr, ctxErr error, res proto.Resolution, fromSupervisor
 	return "the answer does not fit the question", true
 }
 
-// RefusalWords is what Codex is told besides a refusal: what the owner wrote, or what a rule of the session says, which is
-// shown as Persona's words and never as the owner's.
-func RefusalWords(res proto.Resolution) string {
-	if res.Reason != "" {
-		return prompts.RenderRefusedByRule(strings.TrimSpace(res.Message))
+// RefusalWords is what Codex is told besides a refusal, and whether the owner wrote it. What a rule of the session or a
+// supervisor says is shown as Persona's words, never as the owner's.
+func RefusalWords(res proto.Resolution) (text string, owners bool) {
+	if text = strings.TrimSpace(res.Message); res.Reason != "" || res.AnsweredBy != "" {
+		return prompts.RenderRefusedByPersona(text), false
 	}
-	return prompts.RenderRefused(strings.TrimSpace(res.Message))
+	return prompts.RenderRefused(text), true
 }
 
-// TellTurn says text within the turn that r belongs to; it fails once that has ended. What a rule of the session has to say
-// is never a message instead: a rule refuses as often as Codex asks, and each refusal would be one more turn, with nobody
-// watching.
-func TellTurn(ctx context.Context, call func(ctx context.Context, method string, params, result any) error, r RemoteRequest, text string) error {
+// TellTurn says text within the turn that r belongs to. When Codex does not answer it says it once more: twice in one turn is
+// better than not at all. unsaid: the words are surely not in the conversation, because Codex refused them or it was read and
+// they are not there. The owner's words are a message then. A rule's never are: a rule refuses as often as Codex asks, and each
+// refusal would be one more turn, with nobody watching.
+func TellTurn(ctx context.Context, call func(ctx context.Context, method string, params, result any) error, r RemoteRequest, text string) (unsaid bool, err error) {
 	if r.TurnID == "" {
-		return errors.New("the request names no turn")
+		return true, errors.New("the request names no turn")
 	}
-	return call(ctx, "turn/steer", map[string]any{"threadId": r.ThreadID, "expectedTurnId": r.TurnID,
-		"input": []any{map[string]any{"type": "text", "text": text, "text_elements": []any{}}}}, nil)
+	ask := func(method string, params map[string]any, result any) error {
+		ctx, stop := context.WithTimeout(ctx, 10*time.Second)
+		defer stop()
+		return call(ctx, method, params, result)
+	}
+	steer := map[string]any{"threadId": r.ThreadID, "expectedTurnId": r.TurnID,
+		"input": []any{map[string]any{"type": "text", "text": text, "text_elements": []any{}}}}
+	var refused interface{ RPCCode() int }
+	if err = ask("turn/steer", steer, nil); err == nil || errors.As(err, &refused) {
+		return err != nil, err
+	}
+	if ask("turn/steer", steer, nil) == nil {
+		return false, nil
+	}
+	var thread any
+	if ask("thread/read", map[string]any{"threadId": r.ThreadID, "includeTurns": true}, &thread) != nil {
+		return false, err
+	}
+	if strings.Contains(string(marshalJSON(thread)), string(marshalJSON(text))) {
+		return false, nil
+	}
+	return true, err
 }
 
 // RefusedFollowUp reports whether a non-legacy permission denial with feedback

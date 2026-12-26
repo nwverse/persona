@@ -143,13 +143,11 @@ func (c *codexRemote) request(m codexMessage, second bool) {
 		}
 		// Legacy denials carry their own feedback.
 		if codexask.RefusedFollowUp(m.Method, ix, res) {
-			sctx, stop := context.WithTimeout(c.ctx, 20*time.Second)
-			defer stop()
-			said := codexask.RefusalWords(res)
-			if err := codexask.TellTurn(sctx, c.wire.call, r, said); err != nil && res.Reason == "" {
-				c.sendDecision(sctx, t.publicID, said) // the owner's words: a message then
+			said, owners := codexask.RefusalWords(res)
+			if unsaid, err := codexask.TellTurn(c.ctx, c.wire.call, r, said); unsaid && owners {
+				c.sendDecision(t.publicID, said)
 			} else if err != nil {
-				c.n.logf("codex %s: the refusal went without its reason: %v", t.publicID, err)
+				c.n.logf("codex %s: the refusal may have gone without its reason: %v", t.publicID, err)
 			}
 		}
 	}()
@@ -313,10 +311,10 @@ func (c *codexRemote) verifyPlan(ctx context.Context, t remoteThread, plan *remo
 	return d, nil
 }
 
-func (c *codexRemote) sendDecision(ctx context.Context, id, text string) {
-	if ctx.Err() == nil {
-		if err := c.n.sendCodex(ctx, id, text, nil); err != nil {
-			c.n.logf("codex %s: send decision follow-up: %v", id, err)
-		}
+func (c *codexRemote) sendDecision(id, text string) {
+	ctx, stop := context.WithTimeout(c.ctx, 20*time.Second)
+	defer stop()
+	if err := c.n.sendCodex(ctx, id, text, nil); err != nil {
+		c.n.logf("codex %s: send decision follow-up: %v", id, err)
 	}
 }

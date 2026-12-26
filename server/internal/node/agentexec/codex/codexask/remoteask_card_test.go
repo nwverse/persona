@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -286,7 +287,7 @@ func TestAskHubAgainWhileItCannotTakeTheCard(t *testing.T) {
 	}{
 		"takes it at once":     {0, nil, 1, 0, ""},
 		"takes it after a few": {4, away, 5, 1, ""},
-		"never takes it":       {1000, away, 20, 1, "nobody answered in time"},
+		"never takes it":       {1000, away, 20, 1, "the hub did not take the card"},
 		"its link has gone":    {1000, rpc.ErrClosed, 1, 0, "the hub did not take the card"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -303,5 +304,78 @@ func TestAskHubAgainWhileItCannotTakeTheCard(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+type codexSaidNo struct{}
+
+func (codexSaidNo) Error() string { return "no active turn to steer" }
+func (codexSaidNo) RPCCode() int  { return -32600 }
+
+// What the owner wrote is never lost and never starts a turn that is not needed: it goes into the running turn, there a second
+// time when Codex does not answer, and is a message only when it is known not to be in the conversation.
+func TestTellTurnNeitherLosesNorRepeatsInATurnOfItsOwn(t *testing.T) {
+	const words = `Use "the other" <folder> & 另一个。` // i18n-ignore: what somebody wrote
+	silent := context.DeadlineExceeded
+	for name, tc := range map[string]struct {
+		steers []error // what comes of each turn/steer
+		thread string  // what thread/read shows; "" when it does not answer either
+		noTurn bool
+		unsaid bool
+		failed bool
+	}{
+		"taken":                                 {steers: []error{nil}},
+		"the turn is over":                      {steers: []error{codexSaidNo{}}, unsaid: true, failed: true},
+		"no answer, then taken":                 {steers: []error{silent, nil}},
+		"no answer, but it is there":            {steers: []error{silent, silent}, thread: words},
+		"no answer, the turn over, it is there": {steers: []error{silent, codexSaidNo{}}, thread: words},
+		"no answer, and it is not there":        {steers: []error{silent, codexSaidNo{}}, thread: "something else", unsaid: true, failed: true},
+		"nothing answers any more":              {steers: []error{silent, silent}, failed: true},
+		"the request names no turn":             {noTurn: true, unsaid: true, failed: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			steers := tc.steers
+			r := RemoteRequest{Request: Request{ThreadID: "thread-1", TurnID: "turn-7"}}
+			if tc.noTurn {
+				r.TurnID = ""
+			}
+			unsaid, err := TellTurn(t.Context(), func(_ context.Context, method string, params, result any) error {
+				if method == "thread/read" {
+					if tc.thread == "" {
+						return silent
+					}
+					raw, _ := json.Marshal(map[string]any{"thread": map[string]any{"turns": []any{map[string]any{"text": tc.thread}}}})
+					return json.Unmarshal(raw, result)
+				}
+				if raw := string(marshalJSON(params)); method != "turn/steer" || !strings.Contains(raw, string(marshalJSON(words))) || !strings.Contains(raw, "turn-7") {
+					t.Fatalf("%s %s", method, raw)
+				}
+				err := steers[0]
+				steers = steers[1:]
+				return err
+			}, r, words)
+			if unsaid != tc.unsaid || (err != nil) != tc.failed || len(steers) != 0 {
+				t.Fatalf("unsaid %v, %v, %d steers left", unsaid, err, len(steers))
+			}
+		})
+	}
+}
+
+// Whose words a refusal has: the owner's stay theirs, a rule's, a supervisor's and a cancelled task's are Persona's.
+func TestRefusalWordsNameWhoRefused(t *testing.T) {
+	no := false
+	for name, tc := range map[string]struct {
+		res    proto.Resolution
+		owners bool
+	}{
+		"the owner":        {proto.Resolution{Allow: &no, Message: "Not here."}, true},
+		"a rule":           {proto.Resolution{Allow: &no, Message: "Not here.", Reason: "readonly_write"}, false},
+		"a supervisor":     {proto.Resolution{Allow: &no, Message: "Not here.", Reason: "Out of scope.", AnsweredBy: proto.AnsweredByAssistant}, false},
+		"a cancelled task": {proto.Resolution{Allow: &no, Message: "Not here.", AnsweredBy: proto.AnsweredByAssistant}, false},
+	} {
+		text, owners := RefusalWords(tc.res)
+		if shown := prompts.ParseInjected(text) != nil; owners != tc.owners || shown == tc.owners || !strings.Contains(text, "Not here.") {
+			t.Errorf("%s: %q, the owner's %v, shown as Persona's %v", name, text, owners, shown)
+		}
 	}
 }
