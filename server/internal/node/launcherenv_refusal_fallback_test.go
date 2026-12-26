@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -25,16 +26,11 @@ func envEntries(env []string, k string) []string {
 	return out
 }
 
-// lackingList is a model list without Claude Code's fallback models, servingList one with all of them (the gateway's
-// own model besides).
-var (
-	lackingList = []proto.ProviderModel{{ID: "m1"}}
-	servingList = []proto.ProviderModel{{ID: "m1"}, {ID: "claude-opus-4-8"}, {ID: "claude-opus-5"}, {ID: "claude-sonnet-5"}}
-)
-
 // refusalLaunchers are the providers the start-path tests below run: "gw" lacks the fallback models, "emptied" lacks
 // them too but empties the variable in its own environment, "listed" serves them all and "official" is Anthropic's API.
 func refusalLaunchers() []proto.ManagedLauncher {
+	lackingList := []proto.ProviderModel{{ID: "m1"}}
+	servingList := []proto.ProviderModel{{ID: "m1"}, {ID: "claude-opus-4-8"}, {ID: "claude-opus-5"}, {ID: "claude-sonnet-5"}}
 	return []proto.ManagedLauncher{
 		{Name: "gw", Kind: "api", BaseURL: "https://gw.example.com", APIKey: "sk-test-1", Model: "m1", Models: lackingList},
 		{Name: "emptied", Kind: "api", BaseURL: "https://gw.example.com", APIKey: "sk-test-1", Model: "m1", Models: lackingList, Env: refusalFallbackOff + "="},
@@ -71,8 +67,8 @@ func TestRefusalFallbackReachesPersonadLaunch(t *testing.T) {
 			if got := envEntries(env, refusalFallbackOff); len(got) != 0 {
 				t.Errorf("%s: launch env sets %s=%q", tc.launcher, refusalFallbackOff, got)
 			}
-			c, e := launchEnvFor(clear, env, false)
-			if got := envEntries(append(withoutEnv(shell, c), e...), refusalFallbackOff); len(got) != 1 || got[0] != "0" {
+			c, e := modelswitch.LaunchEnvFor(clear, env, false)
+			if got := envEntries(append(modelswitch.WithoutEnv(shell, c), e...), refusalFallbackOff); len(got) != 1 || got[0] != "0" {
 				t.Errorf("%s: the shell's %s became %q", tc.launcher, refusalFallbackOff, got)
 			}
 			if _, set := managedSettingsEnv(mustManaged(t, n, tc.launcher))[refusalFallbackOff]; set {
@@ -81,8 +77,8 @@ func TestRefusalFallbackReachesPersonadLaunch(t *testing.T) {
 			continue
 		}
 		for _, assistant := range []bool{false, true} {
-			c, e := launchEnvFor(clear, env, assistant)
-			final := append(withoutEnv(shell, c), e...) // as Launch builds it
+			c, e := modelswitch.LaunchEnvFor(clear, env, assistant)
+			final := append(modelswitch.WithoutEnv(shell, c), e...) // as Launch builds it
 			got := envEntries(final, refusalFallbackOff)
 			if len(got) == 0 || got[len(got)-1] != tc.want || tc.replaced && len(got) != 1 {
 				t.Errorf("%s (assistant %v): claude gets %s=%q, want %q last (only: %v)", tc.launcher, assistant, refusalFallbackOff, got, tc.want, tc.replaced)

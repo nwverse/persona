@@ -68,12 +68,17 @@ func TestBuiltinPresetsAreComplete(t *testing.T) {
 		if !slices.Contains([]string{"cn", "global", "both"}, b.Region) {
 			t.Errorf("%s: region %q", p.ID, b.Region)
 		}
-		if p.KeyHint != "" || p.Description != "" || p.DisplayName != "" {
+		if p.KeyHint != "" || p.Description != "" || p.DisplayName != "" || p.GroupName != "" || p.GroupDescription != "" || p.VariantName != "" {
 			t.Errorf("%s: texts come from the catalog (assistant-models_presets)", p.ID)
 		}
 		key := strings.ReplaceAll(PresetSlug(p.ID), "-", "_")
+		keys := []string{"name_" + key, "desc_" + key}
+		if p.Group != "" {
+			gkey := strings.ReplaceAll(p.Group, "-", "_")
+			keys = append(keys, "group_"+gkey, "group_desc_"+gkey, "variant_"+key)
+		}
 		for _, l := range i18n.Langs {
-			for _, k := range []string{"name_" + key, "desc_" + key} {
+			for _, k := range keys {
 				full := "assistant-models_presets." + k
 				if v := i18n.T(l, full); v == full || v == "" {
 					t.Errorf("%s: %s has no %s text", p.ID, l, k)
@@ -88,6 +93,38 @@ func TestBuiltinPresetsAreComplete(t *testing.T) {
 		in.DisplayName = &p.DisplayName
 		if err := in.Check(); err != nil {
 			t.Errorf("%s: %v", p.ID, err)
+		}
+	}
+}
+
+func TestBuiltinPresetGroupsAreLocalized(t *testing.T) {
+	for _, l := range i18n.Langs {
+		byGroup := map[string][]LauncherPreset{}
+		for _, p := range builtinLauncherPresets(l) {
+			if p.Group != "" {
+				byGroup[p.Group] = append(byGroup[p.Group], p)
+				if p.VariantName == "" || p.VariantName == "assistant-models_presets.variant_"+strings.ReplaceAll(PresetSlug(p.ID), "-", "_") {
+					t.Errorf("%s: %s has no variant text: %q", p.ID, l, p.VariantName)
+				}
+			}
+		}
+		for group, presets := range byGroup {
+			if len(presets) < 2 {
+				t.Errorf("%s: group %q has %d preset(s), want at least 2", l, group, len(presets))
+			}
+			if presets[0].GroupName == "" || presets[0].GroupDescription == "" {
+				t.Errorf("%s: group %q has no localized group name or description", l, group)
+			}
+			variants := map[string]bool{}
+			for _, p := range presets {
+				variants[p.VariantName] = true
+			}
+			if len(variants) != len(presets) {
+				t.Errorf("%s: group %q has repeated variant names", l, group)
+			}
+		}
+		if len(byGroup["volcengine"]) != 3 {
+			t.Errorf("%s: builtin preset group volcengine has %d presets, want 3", l, len(byGroup["volcengine"]))
 		}
 	}
 }

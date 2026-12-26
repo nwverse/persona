@@ -38,12 +38,6 @@ vi.mock("../../../lib/ui-placements-client", async (importOriginal) => {
 
 vi.mock("../../../lib/message-reactions", () => ({
   useReactions: () => reactionState,
-  useReactionCanWrite: (
-    source: { mid: string; sid: string; item: string; fingerprint?: string } | undefined,
-    _history: string | undefined,
-    _manager: string | undefined,
-    enabled: boolean,
-  ) => Boolean(enabled && source && reactionState.view.canWrite),
 }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

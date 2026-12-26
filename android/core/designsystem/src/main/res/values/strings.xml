@@ -152,6 +152,8 @@
     </plurals>
     <!-- A herdr tab of several agents (#2320) -->
     <string name="designsystem_tab_launcher">Lead</string>
+    <!-- Marks a bot's session when it stays in the Agents session list (#42034) -->
+    <string name="designsystem_row_bot">Bot</string>
     <!-- An Agents row's third line on Glass (#4338 A9): the to-do chip and the muted bell, for TalkBack -->
     <string name="designsystem_row_todo">To-do: %1$s</string>
     <string name="designsystem_row_muted">Notifications muted</string>
@@ -187,6 +189,7 @@
     <string name="designsystem_repository">Repository</string>
     <string name="designsystem_main_worktree">Main worktree</string>
     <string name="designsystem_worktree">Worktree</string>
+    <string name="designsystem_worktree_empty">No sessions</string>
     <string name="designsystem_worktree_primary">Primary</string>
     <string name="designsystem_worktree_detached">Detached HEAD</string>
     <string name="designsystem_worktree_offline">This computer is offline</string>

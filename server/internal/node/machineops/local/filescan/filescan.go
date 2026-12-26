@@ -12,7 +12,6 @@ import (
 	"bytes"
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"time"
 
@@ -28,8 +27,8 @@ const (
 	GitBudget = 10 * time.Second
 )
 
-// SkipDirs are the directories a walk does not enter: version control and build caches.
-var SkipDirs = map[string]bool{
+// skipDirs are the directories a walk does not enter: version control and build caches.
+var skipDirs = map[string]bool{
 	".git": true, ".hg": true, ".svn": true, "node_modules": true, "__pycache__": true, ".cache": true,
 	".gradle": true, ".tox": true, ".mypy_cache": true, ".pytest_cache": true, ".ruff_cache": true,
 	".next": true, ".nuxt": true, ".turbo": true, ".parcel-cache": true, ".venv": true, "DerivedData": true,
@@ -39,14 +38,10 @@ var SkipDirs = map[string]bool{
 // Result is one file listing. Fields are unexported so the application package adds no exported
 // record; the node projects them onto its JSON wire shape.
 type Result struct {
-	cwd       string
 	files     []string
 	truncated bool
 	source    string // "git" or "walk"
 }
-
-// Cwd is the directory the listing was requested for.
-func (r *Result) Cwd() string { return r.cwd }
 
 // Files are the relative paths.
 func (r *Result) Files() []string { return r.files }
@@ -60,56 +55,36 @@ func (r *Result) Source() string { return r.source }
 // OffLimits reports whether a canonical path must not be listed. A nil predicate allows everything.
 type OffLimits func(canonical string) error
 
-// Option configures a Scanner.
-type Option func(*Scanner)
-
-// WithGitCommand overrides the git command builder (tests).
-func WithGitCommand(fn func(ctx context.Context, dir string, args ...string) *exec.Cmd) Option {
-	return func(s *Scanner) { s.gitCmd = fn }
-}
-
 // Scanner lists files under one canonical directory.
 type Scanner struct {
-	home   string
-	guard  OffLimits
-	gitCmd func(ctx context.Context, dir string, args ...string) *exec.Cmd
+	home  string
+	guard OffLimits
 }
 
 // NewScanner builds a scanner for the user's home and the node's off-limits predicate.
-func NewScanner(home string, guard OffLimits, opts ...Option) *Scanner {
-	s := &Scanner{home: home, guard: guard}
-	for _, opt := range opts {
-		opt(s)
-	}
-	return s
+func NewScanner(home string, guard OffLimits) *Scanner {
+	return &Scanner{home: home, guard: guard}
 }
 
 func (s *Scanner) guarded(p string) bool {
 	return s.guard != nil && s.guard(p) != nil
 }
 
-func (s *Scanner) gitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
-	if s.gitCmd != nil {
-		return s.gitCmd(ctx, dir, args...)
-	}
-	return local.GitCmd(ctx, dir, args...)
-}
-
 // List returns the git listing when the directory is inside a work tree and git succeeds, otherwise
 // the bounded breadth-first walk.
 func (s *Scanner) List(ctx context.Context, real string, limit int) *Result {
-	if res := s.GitFiles(ctx, real, limit); res != nil {
+	if res := s.gitFiles(ctx, real, limit); res != nil {
 		return res
 	}
-	return s.WalkFiles(ctx, real, limit)
+	return s.walkFiles(ctx, real, limit)
 }
 
-// GitFiles is git ls-files for a directory inside a work tree, or nil when it is not one (or git is
+// gitFiles is git ls-files for a directory inside a work tree, or nil when it is not one (or git is
 // unavailable).
-func (s *Scanner) GitFiles(ctx context.Context, real string, limit int) *Result {
+func (s *Scanner) gitFiles(ctx context.Context, real string, limit int) *Result {
 	ctx, cancel := context.WithTimeout(ctx, GitBudget)
 	defer cancel()
-	cmd := s.gitCommand(ctx, real, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	cmd := local.GitCmd(ctx, real, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil
@@ -159,8 +134,8 @@ func (s *Scanner) GitFiles(ctx context.Context, real string, limit int) *Result 
 	return res
 }
 
-// WalkFiles lists real breadth first, so a tree too big for the caps keeps its shallow files.
-func (s *Scanner) WalkFiles(ctx context.Context, real string, limit int) *Result {
+// walkFiles lists real breadth first, so a tree too big for the caps keeps its shallow files.
+func (s *Scanner) walkFiles(ctx context.Context, real string, limit int) *Result {
 	ctx, cancel := context.WithTimeout(ctx, WalkBudget)
 	defer cancel()
 	res := &Result{source: "walk", files: []string{}}
@@ -188,7 +163,7 @@ func (s *Scanner) WalkFiles(ctx context.Context, real string, limit int) *Result
 				continue
 			}
 			if e.IsDir() { // a link to a directory is not IsDir: listed as a file and not entered
-				if !SkipDirs[name] && !(rel == "" && s.home != "" && real == filepath.Clean(s.home) && name == "Library") {
+				if !skipDirs[name] && !(rel == "" && s.home != "" && real == filepath.Clean(s.home) && name == "Library") {
 					dirs = append(dirs, child)
 				}
 				continue

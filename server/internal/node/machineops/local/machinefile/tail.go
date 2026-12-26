@@ -6,13 +6,13 @@ import (
 	"io"
 )
 
-// TailBlockSize is the backward-read block size for log tailing.
-const TailBlockSize int64 = 32 << 10
+// tailBlockSize is the backward-read block size for log tailing.
+const tailBlockSize int64 = 32 << 10
 
 // TailWindow reads the last bounded window of a size-byte file and trims it to the requested number
 // of lines. It returns the selected bytes, the absolute offset of buf[0] in the file and whether the
 // trim landed on an exact line boundary. The read is bounded by maxBytes and walks backwards in
-// TailBlockSize chunks.
+// tailBlockSize chunks.
 func TailWindow(r io.ReaderAt, size int64, lines, maxBytes int) (buf []byte, offset int64, trimmedByLines bool, err error) {
 	maxBytes64 := int64(maxBytes)
 	readStart := max(int64(0), size-maxBytes64)
@@ -25,7 +25,7 @@ func TailWindow(r io.ReaderAt, size int64, lines, maxBytes int) (buf []byte, off
 	targetNewlines := lines
 
 	for pos > readStart {
-		step := min(TailBlockSize, pos-readStart)
+		step := min(tailBlockSize, pos-readStart)
 		pos -= step
 		chunk := make([]byte, step)
 		nr, rerr := r.ReadAt(chunk, pos)

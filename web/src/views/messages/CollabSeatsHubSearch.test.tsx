@@ -11,7 +11,7 @@ vi.hoisted(() => {
 import { initI18n, t } from "../../i18n";
 import { getState } from "../../lib/store";
 import type { Session } from "../../lib/types";
-import { CollabGroupModal } from "./CollabGroupModal";
+import { CollabGroupModal, seatCandidates } from "./CollabGroupModal";
 
 const api = vi.hoisted(() => vi.fn());
 vi.mock("../../lib/api", async (load) => ({ ...await load<typeof import("../../lib/api")>(), api: (path: string, init?: RequestInit) => api(path, init) }));
@@ -83,5 +83,30 @@ describe("the Collab group's seat picker and the hub's search", () => {
     await type("");
     expect(candidates()).toContain("coding:mac/older");
     expect(document.querySelector<HTMLInputElement>('[data-collab-candidate="coding:mac/older"] input')!.checked).toBe(true);
+  });
+
+  it("omits a bot.home coding candidate when personal Agents already list that sendable bot (#42034)", () => {
+    const botHome: Session = {
+      ...agent("home-1", "Release home", 2),
+      bot: { id: "bot_1", name: "Release bot", home: true },
+    };
+    const plain = agent("work-1", "Fix build", 3);
+    const sendableBot = {
+      id: "bot_1:endpoint",
+      source: "bot_1",
+      sessionKey: "endpoint",
+      provider: "bot",
+      title: "Release bot",
+      canSend: true,
+      unreadCount: 0,
+      rankTimeMs: Date.now(),
+      bot: { machineId: "mac", sessionId: "home-1", status: "idle" as const },
+    };
+
+    const withBot = seatCandidates([], { mac: [botHome, plain] }, [sendableBot]);
+    expect(withBot.map((c) => c.key)).toEqual(["coding:mac/work-1", "ensemble:bot_1:endpoint"]);
+
+    const offlineBot = seatCandidates([], { mac: [botHome, plain] }, [{ ...sendableBot, canSend: false }]);
+    expect(offlineBot.map((c) => c.key)).toEqual(["coding:mac/home-1", "coding:mac/work-1"]);
   });
 });

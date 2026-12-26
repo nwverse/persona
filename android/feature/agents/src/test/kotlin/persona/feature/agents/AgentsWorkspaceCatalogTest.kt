@@ -95,6 +95,27 @@ class AgentsWorkspaceCatalogTest {
         assertEquals(listOf("workspace"), catalog.listed.first().map { it.sourceId })
     }
 
+    @Test fun staleAndAmbiguousPinsCannotAuthorizeAWorktreeChange() = runTest {
+        val machine = Machine("computer", "Computer", online = true, engine = "orca")
+        val pin = AgentWorkspace(machineId = machine.id, source = "orca", sourceId = "id", cwd = "/code/app", pinOrder = 1)
+        val service = PaseoCatalogTestService().apply { rows = listOf(pin) }
+        val catalog = AgentsWorkspaceCatalog()
+        suspend fun refresh(): WorktreeGate {
+            catalog.refresh(service, emptyList(), orcaOnly = listOf(machine.id to true))
+            return WorktreeGates.resolve(WorktreeTarget.of(pin), catalog.orcaRows.value, listOf(machine), WorktreeAccess.Full)
+        }
+        service.failedSources = setOf("orca")
+        assertFalse(refresh().writable)
+        assertEquals(pin.sourceId, catalog.listed.first().single().sourceId)
+        service.failedSources = emptySet()
+        assertTrue(refresh().writable)
+        service.failure = IllegalStateException("offline")
+        assertFalse(refresh().writable)
+        service.failure = null
+        service.rows = listOf(pin, pin.copy(cwd = "/code/other"))
+        assertFalse(refresh().writable)
+    }
+
     @Test fun partialReadsRetainOnlyTheFailingSourcesRows() = runTest {
         val paseo = workspace()
         val herdr = paseo.copy(source = "herdr")

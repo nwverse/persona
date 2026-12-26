@@ -37,7 +37,7 @@ func TestSameCacheWarmExecution(t *testing.T) {
 		{"visitor flag", func(e *Execution) { e.Visitor = true }},
 		{"supervision policy", func(e *Execution) { e.SupervisionInstructions = "policy revised" }},
 		{"session profile", func(e *Execution) { e.SessionProfile = "" }},
-		{"inbox origin class", func(e *Execution) { e.Origin = OriginInbox }},
+		{"inbox origin class", func(e *Execution) { e.Origin = originInbox }},
 		{"style card", func(e *Execution) { e.StyleInstructions = "new card" }},
 		{"system prompt", func(e *Execution) { e.SystemPrompt = "new prompt" }},
 	} {
