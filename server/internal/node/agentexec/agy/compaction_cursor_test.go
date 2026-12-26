@@ -100,4 +100,13 @@ func TestCompactionEligibilityAndConversationID(t *testing.T) {
 	if _, ok := agy.CompactionConversationIDForRuntime("claude-11111111-2222-4333-8444-555555555555", "agy-work", validUUID); ok {
 		t.Fatal("mismatched runtime prefix accepted")
 	}
+	if !agy.IsLocalCompactionRuntime("agy", "agy-work", "", false) || !agy.IsLocalCompactionRuntime("", "agy", "", false) {
+		t.Fatal("local agy runtimes rejected")
+	}
+	if agy.IsLocalCompactionRuntime("agy", "agy-remote", "", false) ||
+		agy.IsLocalCompactionRuntime("agy", "antigravity-desktop", "", false) ||
+		agy.IsLocalCompactionRuntime("agy", "agy-work", "", true) ||
+		agy.IsLocalCompactionRuntime("agy", "agy-work", "daemon-1", false) {
+		t.Fatal("non-local agy runtime accepted")
+	}
 }
