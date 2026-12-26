@@ -245,6 +245,8 @@ const (
 	RolePipelineNoReadonlyAgent = "no_readonly_agent"
 	// RolePipelineStartRefused: any other refusal before an Agent had the stage.
 	RolePipelineStartRefused = "start_refused"
+	// RolePipelineAgentNotTaken: an Agent is there, but failed its check after it started or did not get the message.
+	RolePipelineAgentNotTaken = "agent_not_taken"
 )
 
 // NoReadonlyAgentError is the refusal of read-only work that was tried on every Agent of its computer.
@@ -269,8 +271,8 @@ type RolePipelineAttempt struct {
 	Findings        []string              `json:"findings,omitempty"`
 	Accepted        bool                  `json:"accepted"`
 	Reason          string                `json:"reason,omitempty"`
-	// NotStarted: why the manager could not start the stage at all (RolePipelineNoReadonlyAgent, RolePipelineStartRefused),
-	// on a blocked one.
+	// NotStarted: why the manager could not start the stage at all (RolePipelineNoReadonlyAgent, RolePipelineStartRefused,
+	// RolePipelineAgentNotTaken), on a blocked one.
 	NotStarted string `json:"not_started,omitempty"`
 	// Supervisor: the supervising conversation that handed in this result; empty when the stage's own Agent did.
 	Supervisor RolePipelineSessionID `json:"supervisor,omitempty"`

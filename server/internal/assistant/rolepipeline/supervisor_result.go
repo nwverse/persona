@@ -88,7 +88,7 @@ func taskAllowsResult(ctx context.Context, h ManagerHost, todoID string, p *assi
 		return fmt.Errorf("%w: the task is waiting for something else; end that wait first", ErrNotAllowed)
 	}
 	seated := slices.ContainsFunc(p.Stages[p.Current].VerifySeats, func(seat assistantwire.RolePipelineVerifySeat) bool { return seat.SessionID != "" })
-	if source, ok := host.(SessionSource); ok && (seated || boundThisRound(p)) {
+	if source, ok := host.(SessionSource); ok && (seated || currentBoundStage(p)) { // one of an earlier round or role too
 		sessions, known := source.StageSessions(ctx, p)
 		if !known {
 			return fmt.Errorf("%w: it cannot be read whether the stage's Agent still works; try again once its computer answers", ErrNotAllowed)
@@ -184,8 +184,12 @@ func stageNotStarted(p *assistantwire.RolePipeline) bool {
 	if last.StageIndex != p.Current || last.Kind != assistantwire.RoleReceiptBlocked || !last.At.Equal(p.BlockedAt) {
 		return false
 	}
-	if last.NotStarted != "" {
+	switch last.NotStarted {
+	case "":
+	case assistantwire.RolePipelineNoReadonlyAgent, assistantwire.RolePipelineStartRefused:
 		return !boundThisRound(p)
+	default:
+		return false
 	}
 	// A document from before the reason was kept: past the first stage, an Agent that may report is one that is bound. A
 	// personal Agent never is, and signs its own attempts.

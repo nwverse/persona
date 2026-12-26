@@ -400,6 +400,11 @@ func TestReviewerOutOfRoundsKeepsItsStage(t *testing.T) {
 	if !stageNotStarted(p) {
 		t.Fatal("the new role never started")
 	}
+	h := newSupervisorHost(p)
+	h.sessions = []proto.Session{{MachineID: "box", SessionID: "s_review", State: proto.StateWorking}}
+	if _, err := h.hand(pass()); err == nil || !strings.Contains(err.Error(), "still working") {
+		t.Fatalf("beside the old reviewer: %v", err)
+	}
 }
 
 func TestSupervisorAnswersAParallelStageNobodyStarted(t *testing.T) {
@@ -460,8 +465,21 @@ func TestAStageThatCouldNotStartSaysSo(t *testing.T) {
 	if err := FinishDelivery(t.Context(), h.Delivery("t1"), p.Delivery, "s_new", "", errors.New("wrong permissions"), time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if p, _ = h.snapshot(); last(p) != "" {
+	if p, _ = h.snapshot(); last(p) != assistantwire.RolePipelineAgentNotTaken || stageNotStarted(p) {
 		t.Fatalf("an Agent that started counts as none: %+v", p.Attempts)
+	}
+	// The message to an Agent that is there was refused.
+	h = atReview(t)
+	p, _ = h.snapshot()
+	if err := PrepareDelivery(p, assistantwire.RolePipelineStageSession{StageIndex: 2, MachineID: "box", SessionID: "s_dev"}, "", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	h.pipeline = p
+	if err := FinishDelivery(t.Context(), h.Delivery("t1"), p.Delivery, "", "", errors.New("the computer refused"), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ = h.snapshot(); last(p) != assistantwire.RolePipelineAgentNotTaken || stageNotStarted(p) {
+		t.Fatalf("an Agent that is there counts as none: %+v", p.Attempts)
 	}
 }
 
@@ -554,7 +572,8 @@ func TestSupervisorResultAmongOtherWriters(t *testing.T) {
 					Findings:   []string{"fix this"}, ArtifactRef: "doc.md",
 				}
 				may := p.HandedOffToSupervisor && p.State != assistantwire.RolePipelinePendingReview || refused && !had[[2]int{p.Current, p.ReworkRounds + 1}]
-				repeated := supervisorRecorded(p, supervisorID, &in)
+				waiting := may && in.StageIndex == p.Current && in.Round == p.ReworkRounds+1
+				repeated := !waiting && supervisorRecorded(p, supervisorID, &in)
 				before, _ := json.Marshal(p)
 				_, err := SupervisorResult(t.Context(), h, "t1", supervisorID, &in, func() bool { return true }, now)
 				after := h.doc(t)
