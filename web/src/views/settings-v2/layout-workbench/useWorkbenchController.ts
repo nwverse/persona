@@ -639,15 +639,16 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
       overrideCount,
       dormantCount,
       regionCount: serverRegionSummaries.size + ((serverRecPlan.timeline_changes?.length ?? 0) > 0 ? 1 : 0),
-      digest: serverRecPlan.plan_digest,
+      digest: snapshot?.recommendation.digest ?? "",
       scope: serverRecPlan.scope,
     };
-  }, [serverRecPlan, serverRegionSummaries.size, useServerPlan]);
+  }, [serverRecPlan, serverRegionSummaries.size, snapshot?.recommendation.digest, useServerPlan]);
 
+  const activeDismissDigest = snapshot?.recommendation.digest;
   const overallAdoptionDismissed = useDismissedRecommendationDigest(
     snapshot?.layout.owner,
     effectiveScope,
-    useServerPlan ? (serverRecPlan?.plan_digest ?? snapshot?.recommendation.digest) : undefined,
+    useServerPlan ? activeDismissDigest : undefined,
   );
   const overallSafeCount = useServerPlan ? (serverOverallSummary?.safeCount ?? 0) : 0;
   const canShowOverallAdoptionBanner =
@@ -749,14 +750,13 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
   }, []);
 
   const handleDismissOverallAdopt = useCallback(() => {
-    const digest = serverRecPlan?.plan_digest ?? snapshot?.recommendation.digest;
-    if (!snapshot || !digest) return;
-    dismissRecommendationDigest(snapshot.layout.owner, effectiveScope, digest);
+    if (!snapshot || !activeDismissDigest) return;
+    dismissRecommendationDigest(snapshot.layout.owner, effectiveScope, activeDismissDigest);
     setOverallAdoptOpen(false);
     setOverallAdoptConflictNotice(null);
     setPendingAdoptionRegionId(null);
     setRegionAdoptConflictNotice(null);
-  }, [effectiveScope, serverRecPlan?.plan_digest, snapshot]);
+  }, [activeDismissDigest, effectiveScope, snapshot]);
 
   const handleConfirmServerOverallPlan = useCallback(
     async (plan: UIPlacementPlan, selectedKeys: ReadonlySet<string>) => {

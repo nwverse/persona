@@ -4658,7 +4658,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // 1. Discovery banner appears with total change count (5 changes across 2 regions: 4 safe + 1 custom).
     const banner = host.querySelector<HTMLElement>('[data-testid="uil-overall-adopt-banner"]')!;
     expect(banner).not.toBeNull();
-    expect(banner.dataset.overallAdoptDigest).toBe("overall-plan-v1");
+    expect(banner.dataset.overallAdoptDigest).toBe("rec-digest-v1");
     expect(banner.dataset.overallAdoptTotal).toBe("5");
 
     // 2. Open lazy-loaded multi-region preview dialog.
@@ -4770,7 +4770,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     await vi.waitFor(() =>
       expect(host.querySelector<HTMLElement>('[data-testid="uil-overall-adopt-banner"]')?.dataset.overallAdoptDigest).toBe(
-        "overall-plan-v4",
+        "rec-digest-v2",
       ),
     );
   });

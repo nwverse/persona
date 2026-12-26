@@ -23,16 +23,16 @@ import { WorkbenchStatusBanner } from "./layout-workbench/WorkbenchStatusBanner"
 import { WorkbenchToolbar } from "./layout-workbench/WorkbenchToolbar";
 import "./interface-layout.css";
 
-const RegionAdoptionDialog = lazyPage(() =>
-  import("./layout-workbench/RegionAdoptionDialog").then((m) => m.RegionAdoptionDialog),
+const ServerRegionAdoptionDialog = lazyPage(() =>
+  import("./layout-workbench/ServerPlanDialogs").then((m) => m.ServerRegionAdoptionDialog),
 );
 
-const OverallAdoptionDialog = lazyPage(() =>
-  import("./layout-workbench/OverallAdoptionDialog").then((m) => m.OverallAdoptionDialog),
+const ServerOverallAdoptionDialog = lazyPage(() =>
+  import("./layout-workbench/ServerPlanDialogs").then((m) => m.ServerOverallAdoptionDialog),
 );
 
-const PresetApplyDialog = lazyPage(() =>
-  import("./layout-workbench/PresetApplyDialog").then((m) => m.PresetApplyDialog),
+const ServerPresetApplyDialog = lazyPage(() =>
+  import("./layout-workbench/ServerPlanDialogs").then((m) => m.ServerPresetApplyDialog),
 );
 
 const LayoutTransferDialog = lazyPage(() =>
@@ -43,12 +43,16 @@ const TimelineWorkbenchScene = lazyPage(() =>
   import("./layout-workbench/BackgroundScene").then((m) => m.TimelineWorkbenchScene),
 );
 
+const BackgroundTakeoverDialog = lazyPage(() =>
+  import("./layout-workbench/BackgroundTakeoverDialog").then((m) => m.TimelineTakeoverDialog),
+);
+
 export type { InterfaceLayoutPageProps } from "./layout-workbench/useWorkbenchNavigation";
 
 export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
   const controller = useWorkbenchController({ onNavigate });
   const [transferMode, setTransferMode] = useState<LayoutTransferMode | null>(null);
-  const { navigation, layout, sidebar, restore, status, undo, protectedUndo, adoption, overallAdoption, preset, edits } = controller;
+  const { navigation, layout, sidebar, restore, status, undo, protectedUndo, adoption, overallAdoption, preset, timelineTakeover, edits } = controller;
   const {
     formFactor,
     scene,
@@ -361,53 +365,75 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
         onUndo={() => void undo.execute()}
         onDismiss={undo.dismiss}
       />
-      {adoption.activeServerPlan && adoption.activeResolved && (
-        <Suspense fallback={null}>
-          <RegionAdoptionDialog
-            serverPlan={adoption.activeServerPlan}
-            resolved={adoption.activeResolved}
-            canWrite={canWritePlacements}
-            busy={status.busy}
-            conflictNotice={adoption.conflictNotice}
-            onConfirmServerPlan={(plan, selectedKeys) => void adoption.confirmServerPlan(plan, selectedKeys)}
-            onCancel={adoption.closePreview}
-            onDismiss={overallAdoption.dismiss}
-          />
-        </Suspense>
-      )}
-      {overallAdoption.open && (
-        <Suspense fallback={null}>
-          <OverallAdoptionDialog
-            serverPlan={overallAdoption.serverPlan}
-            loading={overallAdoption.loading}
-            loadError={overallAdoption.loadError}
-            regionsById={regionsById}
-            canWrite={canWritePlacements}
-            busy={status.busy}
-            conflictNotice={overallAdoption.conflictNotice}
-            onConfirmServerPlan={(plan, selectedKeys) => void overallAdoption.confirmServerPlan(plan, selectedKeys)}
-            onRetryLoad={overallAdoption.retryLoad}
-            onCancel={overallAdoption.closePreview}
-          />
-        </Suspense>
-      )}
-      {preset.open && (
-        <Suspense fallback={null}>
-          <PresetApplyDialog
-            serverPlan={preset.serverPlan}
-            loading={preset.loading}
-            loadError={preset.loadError}
-            scope={layout.effectiveScope}
-            presetId={preset.presetId}
-            canWrite={canWritePlacements}
-            busy={status.busy}
-            conflictNotice={preset.conflictNotice}
-            onConfirmServerPlan={(plan, selectedKeys) => void preset.confirmServerPlan(plan, selectedKeys)}
-            onRetryLoad={preset.retryLoad}
-            onCancel={preset.closePreview}
-          />
-        </Suspense>
-      )}
+      {adoption.activeServerPlan && adoption.activeResolved && typeof document !== "undefined" &&
+        createPortal(
+          <Suspense fallback={null}>
+            <ServerRegionAdoptionDialog
+              serverPlan={adoption.activeServerPlan}
+              resolved={adoption.activeResolved}
+              canWrite={canWritePlacements}
+              busy={status.busy}
+              conflictNotice={adoption.conflictNotice}
+              onConfirmServerPlan={(plan, selectedKeys) => void adoption.confirmServerPlan(plan, selectedKeys)}
+              onCancel={adoption.closePreview}
+              onDismiss={overallAdoption.dismiss}
+            />
+          </Suspense>,
+          document.body,
+        )}
+      {overallAdoption.open && typeof document !== "undefined" &&
+        createPortal(
+          <Suspense fallback={null}>
+            <ServerOverallAdoptionDialog
+              serverPlan={overallAdoption.serverPlan}
+              loading={overallAdoption.loading}
+              loadError={overallAdoption.loadError}
+              regionsById={regionsById}
+              canWrite={canWritePlacements}
+              busy={status.busy}
+              conflictNotice={overallAdoption.conflictNotice}
+              onConfirmServerPlan={(plan, selectedKeys) => void overallAdoption.confirmServerPlan(plan, selectedKeys)}
+              onRetryLoad={overallAdoption.retryLoad}
+              onCancel={overallAdoption.closePreview}
+            />
+          </Suspense>,
+          document.body,
+        )}
+      {preset.open && typeof document !== "undefined" &&
+        createPortal(
+          <Suspense fallback={null}>
+            <ServerPresetApplyDialog
+              serverPlan={preset.serverPlan}
+              loading={preset.loading}
+              loadError={preset.loadError}
+              scope={layout.effectiveScope}
+              presetId={preset.presetId}
+              canWrite={canWritePlacements}
+              busy={status.busy}
+              conflictNotice={preset.conflictNotice}
+              onConfirmServerPlan={(plan, selectedKeys) => void preset.confirmServerPlan(plan, selectedKeys)}
+              onRetryLoad={preset.retryLoad}
+              onCancel={preset.closePreview}
+            />
+          </Suspense>,
+          document.body,
+        )}
+      {timelineTakeover.pending && layout.snapshot && typeof document !== "undefined" &&
+        createPortal(
+          <Suspense fallback={null}>
+            <BackgroundTakeoverDialog
+              snapshot={layout.snapshot}
+              scope={timelineTakeover.pending.scope}
+              pendingOps={timelineTakeover.pending.followUpOps}
+              canWrite={canWritePlacements}
+              busy={status.busy}
+              conflictNotice={timelineTakeover.conflictNotice}
+              onConfirm={(keepInactive) => void timelineTakeover.confirm(keepInactive)}
+              onCancel={timelineTakeover.cancel}
+            />
+          </Suspense>,
+          document.body,
+        )}
       {transferMode && typeof document !== "undefined" &&
         createPortal(
           <Suspense fallback={null}>

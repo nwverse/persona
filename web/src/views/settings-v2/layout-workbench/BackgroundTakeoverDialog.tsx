@@ -2,7 +2,6 @@
 // Explains that unified timeline rules apply to all assistants, previews the resulting layout, and lets the
 // user choose whether to keep or discard previously saved inactive timeline choices before submitting `take_over_timeline`.
 import { useEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import { t } from "../../../i18n";
 import type { PublicPlacements } from "../../../lib/ui-placements-client";
 import {
@@ -159,7 +158,7 @@ export function TimelineTakeoverDialog({
     if (e.target === e.currentTarget) onCancel();
   };
 
-  return createPortal(
+  return (
     <div
       ref={backdrop}
       className="uil-copy-dialog-backdrop"
@@ -403,7 +402,6 @@ export function TimelineTakeoverDialog({
           </div>
         </div>
       </div>
-    </div>,
-    document.body,
+    </div>
   );
 }

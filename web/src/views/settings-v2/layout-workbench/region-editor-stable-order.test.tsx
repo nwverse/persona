@@ -71,7 +71,7 @@ import {
 } from "../interface-layout-model";
 import { PrivateSavedPromptsEditor } from "./PrivateSavedPromptsEditor";
 import { createWorkbenchProjection, selectFeedDomains, type FeedFilter } from "./projection";
-import { RegionAdoptionDialog } from "./RegionAdoptionDialog";
+import { ServerRegionAdoptionDialog } from "./ServerPlanDialogs";
 import { RegionEditorBody } from "./RegionEditorBody";
 import { RegionQuickPopover } from "./RegionQuickPopover";
 import { SidebarPagesEditor } from "./SidebarPagesEditor";
@@ -1512,7 +1512,7 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
     const headerResolved = resolveWorkbenchRegion(headerDef, withSafeSnap, REGULAR_SCOPE, "regular");
     act(() => {
       root.render(
-        <RegionAdoptionDialog
+        <ServerRegionAdoptionDialog
           serverPlan={safePlan}
           resolved={headerResolved}
           canWrite={true}
