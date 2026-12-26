@@ -56,7 +56,7 @@ func ForkToWorktree(ctx context.Context, p Port, session string, turn int64, cwd
 	}
 	unlock := p.Lock(commonDir)
 	defer unlock()
-	refs, err := refsOf(ctx, p.Git, sourceRoot, session)
+	refs, err := Refs(ctx, p.Git, sourceRoot, session)
 	if err != nil {
 		return res, unreadable(err)
 	}

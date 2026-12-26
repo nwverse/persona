@@ -375,11 +375,7 @@ func (n *Node) gitSignature(ctx context.Context, cwd string) string {
 	}
 	h := fnv.New64a()
 	h.Write([]byte(out))
-	var st gitops.GitStatus
-	for i, f := range gitops.ParseStatusV2(out, &st) {
-		if i >= maxGitStat {
-			break
-		}
+	for _, f := range gitops.FirstStatusFiles(out, maxGitStat) {
 		if info, err := os.Lstat(filepath.Join(root, f.Path)); err == nil {
 			fmt.Fprintf(h, "%s\x00%d\x00%d\x00", f.Path, info.Size(), info.ModTime().UnixNano())
 		}
