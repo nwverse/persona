@@ -336,26 +336,28 @@ func (w *answersWorld) drawRequest() {
 		w.mu.Lock()
 		w.reqs = append(w.reqs, ansRequest{itemID: fmt.Sprintf("it-%d", w.nextReq), revision: 1, kind: kind})
 		w.mu.Unlock()
-	case op == "clear_one":
-		w.mu.Lock()
-		if len(w.reqs) > 0 {
-			idx := rapid.IntRange(0, len(w.reqs)-1).Draw(w.rt, "which")
-			w.reqs = slices.Delete(w.reqs, idx, idx+1)
-		}
-		w.mu.Unlock()
 	case op == "clear_all":
 		w.mu.Lock()
 		w.reqs = nil
 		w.mu.Unlock()
-	case op == "bump_rev":
-		w.mu.Lock()
-		if len(w.reqs) > 0 {
-			idx := rapid.IntRange(0, len(w.reqs)-1).Draw(w.rt, "which")
-			w.reqs[idx].revision++
-		}
-		w.mu.Unlock()
+	case op == "clear_one" || op == "bump_rev":
+		w.changeRequest(op)
 	}
 	w.syncRequests()
+}
+
+func (w *answersWorld) changeRequest(op string) {
+	w.mu.Lock()
+	defer w.mu.Unlock() // a draw can unwind the action while rapid shrinks a failure
+	if len(w.reqs) == 0 {
+		return
+	}
+	idx := rapid.IntRange(0, len(w.reqs)-1).Draw(w.rt, "which")
+	if op == "clear_one" {
+		w.reqs = slices.Delete(w.reqs, idx, idx+1)
+	} else {
+		w.reqs[idx].revision++
+	}
 }
 
 func (w *answersWorld) drawOwner() {
@@ -421,11 +423,16 @@ func (w *answersWorld) drawOutage() {
 
 func (w *answersWorld) drawOrcaRestart() {
 	w.orcaRuns(false)
+	w.drawRuntime("restarted")
+}
+
+func (w *answersWorld) drawRuntime(when string) {
+	personOnly := rapid.Bool().Draw(w.rt, when+" person-only")
+	dropProbe := rapid.IntRange(0, 3).Draw(w.rt, when+" probe drops") == 0
 	w.mu.Lock()
-	w.personOnly = rapid.Bool().Draw(w.rt, "restarted person-only")
-	w.dropProbe = rapid.IntRange(0, 3).Draw(w.rt, "restarted probe drops") == 0
+	w.personOnly, w.dropProbe = personOnly, dropProbe
 	w.mu.Unlock()
-	w.o.With(func(c *orcaisotest.Chats) { c.PersonOnly = w.personOnly })
+	w.o.With(func(c *orcaisotest.Chats) { c.PersonOnly = personOnly })
 	w.orcaRuns(true)
 }
 
@@ -459,12 +466,7 @@ func (w *answersWorld) drawHubCardEnd() {
 
 func (w *answersWorld) comeBack() {
 	if !w.runs && rapid.IntRange(0, 3).Draw(w.rt, "orca back") > 0 {
-		w.mu.Lock()
-		w.personOnly = rapid.Bool().Draw(w.rt, "orca back person-only")
-		w.dropProbe = rapid.IntRange(0, 3).Draw(w.rt, "orca back probe drops") == 0
-		w.mu.Unlock()
-		w.o.With(func(c *orcaisotest.Chats) { c.PersonOnly = w.personOnly })
-		w.orcaRuns(true)
+		w.drawRuntime("orca back")
 	}
 	if w.bridge == nil && rapid.IntRange(0, 3).Draw(w.rt, "node back") > 0 {
 		w.nodeRuns(true)
