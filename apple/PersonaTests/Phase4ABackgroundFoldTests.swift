@@ -738,7 +738,7 @@ struct Phase4ABackgroundFoldTests {
         let items = patrol + relay + failedPatrol + pendingRound + unconfirmedPatrol + unknownPatrol + liveTail + uncertifiedPatrol
         let blocks = ChatStore.rebuild(items, settled: nil).blocks
         let liveID = blocks.first(where: {
-            if case .turn(let turn) = $0 { return turn.ordered.contains { $0.seq == 15 } }
+            if case .turn(let turn) = $0 { return turn.ordered.contains { $0.id == "s15#0" } }
             return false
         }).flatMap { if case .turn(let turn) = $0 { turn.id } else { nil } }
         let lines = ChatLines(
@@ -790,13 +790,13 @@ struct Phase4ABackgroundFoldTests {
 
         // Feed receipts fold only when feed timeline_entries certify them as movable; fallback/locked or uncertified stay outside.
         let movableFeed = try JSON.decoder.decode(FeedItem.self, from: Data(#"""
-        {"id":"feed-ok","conversation":"main","kind":"message","text":"Inbox auto-forward (ok)","at":"2026-12-26T00:00:01Z","sent_by_persona":true,"inbox_forward_status":"forwarded"}
+        {"id":"feed-ok","conversation":"main","kind":"routed","text":"Inbox auto-forward (ok)","at":"2026-12-26T00:00:01Z","body":{"from":"assistant","todo_forward_status":"forwarded"}}
         """#.utf8))
         let lockedFeed = try JSON.decoder.decode(FeedItem.self, from: Data(#"""
-        {"id":"feed-fallback","conversation":"main","kind":"message","text":"Inbox auto-forward (fallback)","at":"2026-12-26T00:00:02Z","sent_by_persona":true,"inbox_forward_status":"fallback"}
+        {"id":"feed-fallback","conversation":"main","kind":"routed","text":"Inbox auto-forward (fallback)","at":"2026-12-26T00:00:02Z","body":{"from":"assistant","todo_forward_status":"fallback"}}
         """#.utf8))
         let missingMetaFeed = try JSON.decoder.decode(FeedItem.self, from: Data(#"""
-        {"id":"feed-uncertified","conversation":"main","kind":"message","text":"Inbox auto-forward (no meta)","at":"2026-12-26T00:00:03Z","sent_by_persona":true,"inbox_forward_status":"forwarded"}
+        {"id":"feed-uncertified","conversation":"main","kind":"routed","text":"Inbox auto-forward (no meta)","at":"2026-12-26T00:00:03Z","body":{"from":"assistant","todo_forward_status":"forwarded"}}
         """#.utf8))
         let feedEntries = [
             TimelineEntryMeta(id: TimelineEntryID("fd:1"), classId: .inboxAutoForward, eligibility: .movable,
@@ -806,7 +806,7 @@ struct Phase4ABackgroundFoldTests {
                               anchor: TimelineAnchor(sourceKind: .feed, itemId: TimelineItemID("feed-fallback"))),
         ]
         let movableFeed2 = try JSON.decoder.decode(FeedItem.self, from: Data(#"""
-        {"id":"feed-ok-2","conversation":"main","kind":"message","text":"Inbox auto-forward (ok 2)","at":"2026-12-26T00:00:01.5Z","sent_by_persona":true,"inbox_forward_status":"forwarded"}
+        {"id":"feed-ok-2","conversation":"main","kind":"routed","text":"Inbox auto-forward (ok 2)","at":"2026-12-26T00:00:01.5Z","body":{"from":"assistant","todo_forward_status":"forwarded"}}
         """#.utf8))
         let feedEntriesAll = feedEntries + [
             TimelineEntryMeta(id: TimelineEntryID("fd:3"), classId: .inboxAutoForward, eligibility: .movable,
@@ -828,7 +828,7 @@ struct Phase4ABackgroundFoldTests {
         } else { Issue.record("expected uncertified feed receipt to remain outside") }
     }
 
-    @Test func replySpeechBehaviorRemainsUnchangedRegardlessOfTimelineAdoption() throws {
+    @Test func replySpeechBehaviorRemainsUnchangedRegardlessOfTimelineAdoption() async throws {
         let store = ChatStore()
         let user = Item(id: "u1#0", seq: 1, role: "user", kind: .text, text: "Status?")
         let answer = Item(id: "a2#0", seq: 2, role: "assistant", kind: .text, text: "All green.")
@@ -839,6 +839,9 @@ struct Phase4ABackgroundFoldTests {
         let turns = ReplySpeechTurns(key: key, last: user, session: nil)
         turns.received([answer], backlog: false)
         turns.sessionChanged(session)
+        // The store builds its rows a moment after `apply`.
+        let deadline = ContinuousClock.now + .seconds(4)
+        while store.isRebuilding || !store.backlogBuilt, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         let spoken = turns.take(from: store, foldBackground: true, foldRelay: false, needsAttention: false)
         #expect(spoken?.id == answer.id)
     }
