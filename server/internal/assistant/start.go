@@ -1439,7 +1439,7 @@ func (s *Service) sendParams(ctx context.Context, p SendParams) (map[string]any,
 
 // sendParamsOwn is sendParams, and whether the message's text holds only the sender's own words as it goes (own,
 // workspace_mention.go fillWorkspaces): no context block an app put in it, workspace mentions aside where they were
-// filled in, and not what the old main conversation left (handoffForAgent). A text that is not filled in (a guest's, a
+// filled in, and not what the old main conversation left (mainchat's FirstMessage). A text that is not filled in (a guest's, a
 // conversation the manager does not list) is the sender's only with no context block at all.
 func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]any, bool, error) {
 	params := p.Params

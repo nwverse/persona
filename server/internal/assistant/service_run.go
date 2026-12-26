@@ -54,25 +54,26 @@ func (s *Service) Run(ctx context.Context) {
 	if !s.schedule().RestoreDelayedWaits(ctx) {
 		go s.schedule().DelayedWaitsRecoveryLoop(ctx) // usage-limit retries, pending dispatches and task receipt rechecks left by the previous manager
 	}
-	go s.failedStartBatchRecoveryLoop(ctx)  // deferred leader failures, including when every failed to-do is closed
-	go s.taskCloseLoop(ctx)                 // the agents of finished tasks (tasks_close.go)
-	go s.projectReviewLoop(ctx)             // owner input and task events to the configured review session (project_review.go)
-	go s.runSuperviseLoop(ctx)              // immediate startup sweep, then periodic superviseLoop (supervise_signals.go)
-	go s.autopullIdleDirectionsLoop(ctx)    // opt-in idle direction autopull under autonomous (orchestration_autopull.go)
-	go s.runWorkLoop(ctx)                   // immediate startup sweep, then periodic workLoop (agents_work_tick.go)
-	go s.clubAgentRunLoop(ctx)              // personal Agent runs followed on to-dos (club_agent_runs.go)
-	go s.replyLoop(ctx)                     // questions the user looked at and left unanswered (agents_reply.go)
-	go s.nudgeLoop(ctx)                     // the Lark bot's cards left unanswered (the lark module's nudge.go)
-	go s.sourceReportLoop(ctx)              // the reports back to where a todo was asked (todo_source.go)
-	close(recovered)                        // the Core reminder loop can now start
-	go s.attentionLoop(ctx)                 // the attention mode's end (attention.go)
-	go s.channelLoop(ctx)                   // the channels' runs that lost their watcher (channels.go)
-	go s.mainConversation().RotateLoop(ctx) // archiving idle main chats with a summary handoff, off by default
-	go s.viewsComp().ViewActionLoop(ctx)    // durable card reply outbox
-	go s.viewsComp().PagesLoop(ctx)         // the taps on pages and the pages' upkeep (views/pages_actions.go)
-	go s.acceptLoop(ctx)                    // "Please verify" cards that did not go out, and reminders each morning (acceptance.go)
-	go s.admissionQueueLoop(ctx)            // plan tasks the admission gate parked: timed retries until they start or time out (task_queue.go)
-	go s.placementFallbackLoop(ctx)         // plan tasks waiting for automatic machine placement (placement_queue.go)
+	go s.failedStartBatchRecoveryLoop(ctx) // deferred leader failures, including when every failed to-do is closed
+	go s.taskCloseLoop(ctx)                // the agents of finished tasks (tasks_close.go)
+	go s.projectReviewLoop(ctx)            // owner input and task events to the configured review session (project_review.go)
+	go s.runSuperviseLoop(ctx)             // immediate startup sweep, then periodic superviseLoop (supervise_signals.go)
+	go s.autopullIdleDirectionsLoop(ctx)   // opt-in idle direction autopull under autonomous (orchestration_autopull.go)
+	go s.runWorkLoop(ctx)                  // immediate startup sweep, then periodic workLoop (agents_work_tick.go)
+	go s.clubAgentRunLoop(ctx)             // personal Agent runs followed on to-dos (club_agent_runs.go)
+	go s.replyLoop(ctx)                    // questions the user looked at and left unanswered (agents_reply.go)
+	go s.nudgeLoop(ctx)                    // the Lark bot's cards left unanswered (the lark module's nudge.go)
+	go s.sourceReportLoop(ctx)             // the reports back to where a todo was asked (todo_source.go)
+	close(recovered)                       // the Core reminder loop can now start
+	go s.attentionLoop(ctx)                // the attention mode's end (attention.go)
+	go s.channelLoop(ctx)                  // the channels' runs that lost their watcher (channels.go)
+	// archiving idle main chats with a summary handoff, off by default
+	go s.mainConversation().RotateLoop(ctx)
+	go s.viewsComp().ViewActionLoop(ctx) // durable card reply outbox
+	go s.viewsComp().PagesLoop(ctx)      // the taps on pages and the pages' upkeep (views/pages_actions.go)
+	go s.acceptLoop(ctx)                 // "Please verify" cards that did not go out, and reminders each morning (acceptance.go)
+	go s.admissionQueueLoop(ctx)         // plan tasks the admission gate parked: timed retries until they start or time out (task_queue.go)
+	go s.placementFallbackLoop(ctx)      // plan tasks waiting for automatic machine placement (placement_queue.go)
 	// The leaders' tasks that got stuck (leader_reports.go).
 	go s.leaderReportsLoop(ctx)
 	go s.models().UpkeepLoop(ctx)                                                  // launchers' health, reference prices (models)

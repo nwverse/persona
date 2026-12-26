@@ -11,7 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Replacing the main conversation via newMain, clearMain, or settings carries over its
+// Replacing the main conversation via Renew, Clear, or settings carries over its
 // "Always allow in this conversation" grants once to the new main conversation (#16158).
 // Revocations on the new main stick even after periodic handOverFormerMainTasks runs,
 // and leader or Inbox-origin conversations never copy grants onto the main conversation.
