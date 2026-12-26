@@ -24,7 +24,7 @@ func Project(items []proto.Item, lang i18n.Lang, taskByTitle func(string) string
 		it := &items[i]
 		if transcript.IsRefusedNotice(*it) {
 			// A notice would go into the work between two messages. This line is drawn where a message would be, as all of Persona's are.
-			in := &proto.Injected{Kind: proto.InjectedSystem, State: "refused"}
+			in := &proto.Injected{Kind: proto.InjectedSystem, State: "refused", Line: it.Text}
 			in.Line = Line(lang, in)
 			it.Role, it.Kind, it.Text, it.Queued, it.Injected = "user", proto.KindText, in.Line, true, in
 			continue
