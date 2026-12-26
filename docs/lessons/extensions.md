@@ -1,5 +1,10 @@
 # Lessons: extension settings lifecycle
 
+- The GitHub comparison endpoint returns a diff from the common ancestor
+  (#42487). Check that ancestor against the submitted review before using the
+  files. Test a force push with a convincing patch, a renamed path reused by
+  another file and a credential refresh between the review and the comparison.
+
 - Tool text and client views have separate privacy boundaries (#42467). Check the
   serialized `no_cache` field and the generic fallback on every view with private
   labels. Test both an explicit request and the same call on a text-only host.

@@ -69,11 +69,6 @@ func UnfinishedInstall(dir string) string {
 	return ""
 }
 
-// EdgeStartAdmission is the result of admitting an Edge start of binary at build.
-type edgeStartAdmission struct {
-	Controlled bool
-}
-
 // AdmitEdgeStart decides whether the Edge may start binary against the install journal. The only program allowed to
 // start from a prepared attempt is the staged switch's bound candidate; an ordinary start uses just the install
 // journal's absent-directory probe.
@@ -237,8 +232,5 @@ type buildInfo struct {
 	MinHubProtocol int
 }
 
-// Exported aliases to the unexported admission/build shapes.
-type (
-	EdgeStartAdmission = edgeStartAdmission
-	BuildInfo          = buildInfo
-)
+// BuildInfo is the exported alias of the unexported build shape.
+type BuildInfo = buildInfo

@@ -110,6 +110,9 @@ func (q *aliasQuery) hasAll(lowered string) bool {
 // original or derived layer. Only the curation's distilled project/topic pages are derived; every other searched
 // file is a primary record or a per-source profile.
 func searchLayerOf(rel string) int {
+	if isProjectLogShardRel(rel) {
+		return layerDerived
+	}
 	parts := strings.Split(filepath.ToSlash(rel), "/")
 	if len(parts) == 3 && (parts[0] == KindProject || parts[0] == KindTopic) {
 		if parts[2] == "summary.md" || parts[2] == "log.md" {

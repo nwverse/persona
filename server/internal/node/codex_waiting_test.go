@@ -583,8 +583,12 @@ func TestCodexWaitPromotionPreservesExistingTargetAndGrant(t *testing.T) {
 	saved := map[string]sessionState{}
 	n.state.persist = func(id string, v sessionState) { saved[id] = v }
 	tok := bindReadonlyReport(t, n, "w1:p2", w.id)
-	if w == nil || !n.attachCodexWait(t.Context(), w, startThread, "existing target") {
-		t.Fatal("waiting row did not promote")
+	listed := map[string]bool{w.id: true} // as a list being built holds it
+	n.mu.Lock()
+	n.agents[w.id], n.onAgentsList = host.Agent{Agent: "codex", PaneID: w.pane}, listed
+	n.mu.Unlock()
+	if !n.attachCodexWait(t.Context(), w, startThread, "existing target") || !listed[w.id] || listed[startThread] {
+		t.Fatalf("waiting row did not promote, or the map a build holds was edited: %v", listed)
 	}
 	got, _ := n.state.get(startThread)
 	if got.SegmentRetired != target.SegmentRetired || got.RetiredAtEpoch != 7 || got.MinSegmentEpoch != 5 || got.SegmentOperation != "op" || !slices.Equal(got.SegmentInputs, target.SegmentInputs) || got.Compaction != target.Compaction || got.IdleCompaction != target.IdleCompaction || len(got.AutomaticCompacts) != 1 || got.DiscussionLedger != "ledger" || got.CodexGoalPause != target.CodexGoalPause || got.AgyIdleUncompactable != target.AgyIdleUncompactable || got.AgyIdleCompacted != target.AgyIdleCompacted || got.CreationID != "creation" || got.Incarnation != "inc" || got.TodoCreationID != "todo" || got.StopCause != proto.StopUser || got.StopCauseAt != 11 || !got.RemoteAgent || !slices.Equal(got.Guest, target.Guest) || got.GuestKind != "meeting" || got.GuestWebRead == nil || got.GuestRoomID != "room" || got.RevokedGuestRoomID != "revoked" || !got.ExternalResume || got.LaunchTranscript != "transcript" || got.StartOpID != "start" || !got.IsSubagent || got.ParentSessionID != "parent" || got.ParentMachineID != "machine" || got.SubagentOrigin != "origin" || got.Pane != "w1:p2" {

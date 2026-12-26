@@ -851,6 +851,260 @@ class PublisherTests(CatalogFixture, unittest.TestCase):
     def test_report_without_plan_is_non_fatal(self):
         self.assertEqual(publisher.report_failures(self.directory / "missing.json", fail=True), 0)
 
+    def _build_multi_extension_fixture(self, specs):
+        """Create signed catalog, source mocks, and plan for multiple extensions.
+
+        `specs` is a list of `(extension_id, old_version, new_version)` tuples; when `new_version`
+        is None the extension is unchanged in the plan.
+        """
+        servers = {}
+        catalog_entries = []
+        plan_entries = []
+        source_manifests = {}
+        tags_map = {}
+        for extension_id, old_version, new_version in specs:
+            server = fake_oci.FakeRegistry()
+            servers[extension_id] = server
+
+            def register(manifest, srv=server):
+                data = archive(manifest)
+                encoded = oci.manifest_bytes(oci.manifest(
+                    manifest["id"], manifest["version"], oci.digest(data), len(data)))
+                ref = oci.digest(encoded)
+                srv.blobs.update({oci.digest(data): data, oci.digest(oci.EMPTY_CONFIG): oci.EMPTY_CONFIG})
+                srv.manifests.update({manifest["version"]: encoded, ref: encoded})
+                return {"url": oci.package_url(manifest["id"], ref),
+                        "sha256": oci.digest(data)[7:], "size": len(data)}
+
+            old_manifest = dict(self.entry["manifest"], id=extension_id, version=old_version,
+                                name=extension_id.title())
+            old_pkg = register(old_manifest)
+            old_entry = {"manifest": old_manifest, "tags": ["synthetic"], "packages": [old_pkg]}
+            catalog_entries.append(old_entry)
+            tags_map[extension_id] = ["synthetic"]
+            if new_version is not None:
+                new_manifest = dict(old_manifest, version=new_version)
+                new_pkg = register(new_manifest)
+                plan_entries.append({"manifest": new_manifest, "tags": ["synthetic"], "packages": [new_pkg]})
+                source_manifests[extension_id] = new_manifest
+            else:
+                source_manifests[extension_id] = old_manifest
+
+        body = copy.deepcopy(self.body)
+        body["extensions"] = catalog_entries
+        raw, _ = self.write_signed(body)
+        plan = {
+            "repository_id": publisher.SOURCE_REPOSITORY_ID,
+            "head_sha": SHA,
+            "mode": "versions",
+            "base_payload_sha256": oci.digest(raw),
+            "entries": plan_entries,
+            "release_receipts": [],
+            "removed_ids": [],
+            "catalog_update_required": bool(plan_entries),
+        }
+        return servers, plan, source_manifests, tags_map
+
+    def test_generate_payload_single_failure_reraises_original_exception_unchanged(self):
+        for case, setup, expected_type, expected_message in (
+            ("private-403", lambda srv: setattr(srv, "failure", 403), ValueError,
+             "OCI GET failed (HTTP 403: package may be private or not yet public)"),
+            ("missing-404", lambda srv: srv.manifests.clear(), oci.Missing,
+             "OCI resource not found"),
+            ("bad-archive", lambda srv: None, ValueError,
+             "archive is missing a regular platform binary"),
+        ):
+            with self.subTest(case=case):
+                servers, plan, source_manifests, tags_map = self._build_multi_extension_fixture([
+                    ("demo", "1.0.0", "1.1.0"),
+                    ("other", "1.0.0", "1.1.0"),
+                ])
+                if case == "bad-archive":
+                    bad_manifest = dict(source_manifests["other"],
+                                        runtime={"command": {"linux-amd64": "bin/other"}})
+                    data = archive(bad_manifest)
+                    encoded = oci.manifest_bytes(oci.manifest(
+                        "other", "1.1.0", oci.digest(data), len(data)))
+                    ref = oci.digest(encoded)
+                    servers["other"].blobs[oci.digest(data)] = data
+                    servers["other"].manifests[ref] = encoded
+                    source_manifests["other"] = bad_manifest
+                    plan["entries"][1]["manifest"] = bad_manifest
+                    plan["entries"][1]["packages"] = [{
+                        "url": oci.package_url("other", ref),
+                        "sha256": oci.digest(data)[7:], "size": len(data),
+                    }]
+                else:
+                    setup(servers["other"])
+
+                def factory(path):
+                    ext_id = path.removeprefix(oci.PREFIX)
+                    return oci.Registry(path, transport=servers[ext_id])
+
+                with mock.patch.object(publisher.manifests, "ids", return_value=["demo", "other"]), \
+                     mock.patch.object(publisher.manifests, "packaged",
+                                       side_effect=lambda eid: source_manifests[eid]), \
+                     mock.patch.object(publisher.manifests, "tags",
+                                       side_effect=lambda eid: tags_map[eid]):
+                    with self.assertRaises(expected_type) as caught:
+                        publisher.generate_payload(plan, self.catalog_path, SHA, factory)
+                self.assertEqual(str(caught.exception), expected_message)
+                self.assertNotIn("anonymous OCI verification failed for", str(caught.exception))
+
+    def test_generate_payload_aggregates_multiple_failures_in_sorted_order(self):
+        servers, plan, source_manifests, tags_map = self._build_multi_extension_fixture([
+            ("alpha", "1.0.0", "1.1.0"),
+            ("beta", "1.0.0", "1.1.0"),
+            ("gamma", "1.0.0", "1.1.0"),
+            ("zeta", "1.0.0", "1.1.0"),
+        ])
+        # alpha: missing platform binary in archive.
+        bad_alpha = dict(source_manifests["alpha"], runtime={"command": {"linux-amd64": "bin/alpha"}})
+        alpha_data = archive(bad_alpha)
+        alpha_encoded = oci.manifest_bytes(oci.manifest(
+            "alpha", "1.1.0", oci.digest(alpha_data), len(alpha_data)))
+        alpha_ref = oci.digest(alpha_encoded)
+        servers["alpha"].blobs[oci.digest(alpha_data)] = alpha_data
+        servers["alpha"].manifests[alpha_ref] = alpha_encoded
+        source_manifests["alpha"] = bad_alpha
+        plan["entries"][0]["manifest"] = bad_alpha
+        plan["entries"][0]["packages"] = [{
+            "url": oci.package_url("alpha", alpha_ref),
+            "sha256": oci.digest(alpha_data)[7:], "size": len(alpha_data),
+        }]
+        # gamma: missing OCI manifest (404 -> oci.Missing).
+        servers["gamma"].manifests.clear()
+        # zeta: private package (403).
+        servers["zeta"].failure = 403
+
+        # Downloads ordering puts zeta first and alpha last; failures must still aggregate sorted by id.
+        metadata = {
+            "downloads_updated_at": "2026-01-02T03:04:05Z",
+            "downloads": {"zeta": 400, "gamma": 300, "beta": 200, "alpha": 100},
+        }
+        visited = []
+
+        def factory(path):
+            ext_id = path.removeprefix(oci.PREFIX)
+            visited.append(ext_id)
+            return oci.Registry(path, transport=servers[ext_id])
+
+        with mock.patch.object(publisher.manifests, "ids",
+                               return_value=["alpha", "beta", "gamma", "zeta"]), \
+             mock.patch.object(publisher.manifests, "packaged",
+                               side_effect=lambda eid: source_manifests[eid]), \
+             mock.patch.object(publisher.manifests, "tags",
+                               side_effect=lambda eid: tags_map[eid]):
+            with self.assertRaises(ValueError) as caught:
+                publisher.generate_payload(plan, self.catalog_path, SHA, factory, metadata=metadata)
+        # Every extension is checked despite zeta failing first.
+        self.assertEqual(visited, ["zeta", "gamma", "beta", "alpha"])
+        self.assertEqual(
+            str(caught.exception),
+            "anonymous OCI verification failed for 3 extensions: "
+            "alpha (archive is missing a regular platform binary); "
+            "gamma (OCI resource not found); "
+            "zeta (OCI GET failed (HTTP 403: package may be private or not yet public))",
+        )
+        self.assertNotIn("beta", str(caught.exception))
+
+    def test_verify_catalog_packages_multi_platform_and_multi_release_report_once_per_extension(self):
+        # Multi-platform private package fails on its first platform without duplicate reports or extra requests.
+        alpha_server = fake_oci.FakeRegistry()
+        alpha_manifest = dict(self.entry["manifest"], id="alpha", version="1.0.0", name="Alpha",
+                              runtime={"command": {"linux-amd64": "bin/linux", "darwin-arm64": "bin/mac"}})
+        alpha_packages = []
+        for platform, path in alpha_manifest["runtime"]["command"].items():
+            data = archive(alpha_manifest, [(path, b"bin", 0o755)])
+            encoded = oci.manifest_bytes(oci.manifest("alpha", "1.0.0", oci.digest(data), len(data), platform))
+            ref = oci.digest(encoded)
+            alpha_packages.append({"url": oci.package_url("alpha", ref),
+                                   "sha256": oci.digest(data)[7:], "size": len(data),
+                                   "platforms": [platform]})
+        alpha_server.failure = 403
+        alpha_entry = {"manifest": alpha_manifest, "tags": [], "packages": alpha_packages}
+
+        # Multi-release extension: historical baseline succeeds, newer release archive fails.
+        beta_server = fake_oci.FakeRegistry()
+        beta_old = dict(self.entry["manifest"], id="beta", version="1.0.0", name="Beta")
+        beta_old_data = archive(beta_old)
+        beta_old_encoded = oci.manifest_bytes(oci.manifest("beta", "1.0.0", oci.digest(beta_old_data), len(beta_old_data)))
+        beta_old_ref = oci.digest(beta_old_encoded)
+        beta_server.blobs.update({oci.digest(beta_old_data): beta_old_data,
+                                  oci.digest(oci.EMPTY_CONFIG): oci.EMPTY_CONFIG})
+        beta_server.manifests[beta_old_ref] = beta_old_encoded
+        beta_new = dict(self.entry["manifest"], id="beta", version="2.0.0", name="Beta",
+                        runtime={"command": {"linux-amd64": "bin/beta"}})
+        beta_new_data = archive(beta_new)
+        beta_new_encoded = oci.manifest_bytes(oci.manifest("beta", "2.0.0", oci.digest(beta_new_data), len(beta_new_data)))
+        beta_new_ref = oci.digest(beta_new_encoded)
+        beta_server.blobs[oci.digest(beta_new_data)] = beta_new_data
+        beta_server.manifests[beta_new_ref] = beta_new_encoded
+        beta_entry = {
+            "manifest": beta_old,
+            "tags": [],
+            "packages": [{"url": oci.package_url("beta", beta_old_ref),
+                          "sha256": oci.digest(beta_old_data)[7:], "size": len(beta_old_data)}],
+            "releases": [{
+                "manifest": beta_new,
+                "packages": [{"url": oci.package_url("beta", beta_new_ref),
+                              "sha256": oci.digest(beta_new_data)[7:], "size": len(beta_new_data)}],
+            }],
+        }
+
+        servers = {"alpha": alpha_server, "beta": beta_server}
+        factory = lambda path: oci.Registry(path, transport=servers[path.removeprefix(oci.PREFIX)])
+        with self.assertRaises(ValueError) as caught:
+            publisher.verify_catalog_packages([beta_entry, alpha_entry], factory)
+        self.assertEqual(
+            str(caught.exception),
+            "anonymous OCI verification failed for 2 extensions: "
+            "alpha (OCI GET failed (HTTP 403: package may be private or not yet public)); "
+            "beta (archive is missing a regular platform binary)",
+        )
+        # alpha stopped on its first platform after 403 instead of hammering the second platform.
+        manifest_calls = [c for c in alpha_server.calls if "/manifests/" in c[1]]
+        self.assertEqual(len(manifest_calls), 1)
+
+    def test_unchanged_catalog_aggregates_multiple_failures_and_preserves_single_failure(self):
+        servers, plan, source_manifests, tags_map = self._build_multi_extension_fixture([
+            ("zeta", "1.0.0", None),
+            ("beta", "1.0.0", None),
+            ("alpha", "1.0.0", None),
+        ])
+        factory = lambda path: oci.Registry(path, transport=servers[path.removeprefix(oci.PREFIX)])
+        with mock.patch.object(publisher.manifests, "ids", return_value=["alpha", "beta", "zeta"]), \
+             mock.patch.object(publisher.manifests, "packaged",
+                               side_effect=lambda eid: source_manifests[eid]), \
+             mock.patch.object(publisher.manifests, "tags",
+                               side_effect=lambda eid: tags_map[eid]):
+            # Single failure re-raises verbatim.
+            servers["zeta"].failure = 401
+            with self.assertRaises(ValueError) as single:
+                publisher.unchanged_catalog(plan, self.catalog_path, SHA, factory)
+            self.assertEqual(
+                str(single.exception),
+                "OCI GET failed (HTTP 401: package may be private or not yet public)",
+            )
+            # Multiple failures aggregate in sorted extension_id order regardless of catalog order.
+            servers["alpha"].failure = 403
+            visited = []
+
+            def tracking_factory(path):
+                ext_id = path.removeprefix(oci.PREFIX)
+                visited.append(ext_id)
+                return oci.Registry(path, transport=servers[ext_id])
+
+            with self.assertRaises(ValueError) as multi:
+                publisher.unchanged_catalog(plan, self.catalog_path, SHA, tracking_factory)
+            self.assertEqual(visited, ["zeta", "beta", "alpha"])
+            self.assertEqual(
+                str(multi.exception),
+                "anonymous OCI verification failed for 2 extensions: "
+                "alpha (OCI GET failed (HTTP 403: package may be private or not yet public)); "
+                "zeta (OCI GET failed (HTTP 401: package may be private or not yet public))",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
