@@ -319,22 +319,22 @@ func TestQuietTaskPushesOnlyASharedCodexPlan(t *testing.T) {
 		return ix
 	}
 	plan, question := card("ix_0a1b2c3d4e5f6071", proto.IxPlan, "ExitPlanMode"), card("codex-quiet", proto.IxQuestion, "request_user_input")
+	rang := func(id string) []Notification {
+		return slices.DeleteFunc(e.f.pushed(), func(p Notification) bool { return p.CardID != id && (p.Interaction == nil || p.Interaction.ID != id) })
+	}
 	waitFor(t, "the task is quiet", func() bool { return e.s.quietSession("mac", "worker-1") })
 	e.raise(question)
 	e.raise(plan)
-	waitFor(t, "the plan is pushed", func() bool { return e.pushesOf(plan.ID) == 1 })
+	waitFor(t, "the plan is pushed", func() bool { return len(rang(plan.ID)) == 1 })
 	setMutes(e.s, Pins{Sessions: []string{"mac/worker-1"}})
 	muted := card("ix_1a1b2c3d4e5f6071", proto.IxPlan, "ExitPlanMode")
 	e.raise(muted)
 	e.settle()
-	if e.pushesOf(plan.ID) != 1 || e.pushesOf(question.ID, muted.ID) != 0 {
-		t.Fatalf("the plan rang %d times, the question or the muted plan %d times", e.pushesOf(plan.ID), e.pushesOf(question.ID, muted.ID))
+	if got := rang(plan.ID); len(got) != 1 || len(rang(question.ID))+len(rang(muted.ID)) != 0 || got[0].Interaction != nil ||
+		!strings.Contains(got[0].Body, todo.Title) || strings.Contains(string(mustJSON(got)), "Read the notes") {
+		t.Fatalf("pushed for the plan %+v, for the question %+v, for the muted plan %+v", got, rang(question.ID), rang(muted.ID))
 	}
-	for _, p := range e.f.pushed() {
-		if raw := string(mustJSON(p)); strings.Contains(raw, "Read the notes") || !strings.Contains(raw, todo.Title) {
-			t.Fatalf("the push says too much, or not which task: %s", raw)
-		}
-	}
+	e.noticeWith("conv1", "interaction_id="+muted.ID)
 }
 
 func TestNativeCodexChildCardFollowsDirectionTask(t *testing.T) {

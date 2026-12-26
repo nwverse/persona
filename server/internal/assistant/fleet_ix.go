@@ -419,16 +419,29 @@ func (s *Service) tell(ix proto.Interaction) {
 		return
 	}
 	if s.quietSession(ix.MachineID, ix.SessionID) {
-		_, hushed := s.cardBurstTracker().ShouldSuppressNotification(ix.ID)
-		if plan, ok := cardpolicy.QuietPlan(ix); ok && !hushed && !s.muted(ix.MachineID, ix.SessionID) { // the one exception, with no reminder
-			s.notifyInteraction(plan, s.machineName(ix.MachineID), s.fleetLive().LinkCovers(ix))
-			return
-		}
 		// A quiet task's question is no push, bot card or channel message: the main conversation is told (#1731).
-		go s.InteractionRaised(context.Background(), InteractionRaised{Interaction: ix})
+		go func() {
+			if !s.quietPlanRang(ix) {
+				s.InteractionRaised(context.Background(), InteractionRaised{Interaction: ix})
+			}
+		}()
 		return
 	}
 	s.tellUser(ix, true)
+}
+
+// quietPlanRang is the one push of a quiet task's card (cardpolicy.QuietPlan): once, with no button and no reminder, and taken back
+// with the card. False when there is none, or no device took it: the main conversation is told then. Without this function
+// and its call every card of a quiet task is quiet.
+func (s *Service) quietPlanRang(ix proto.Interaction) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	title, body, ok := cardpolicy.QuietPlan(s.lang(ctx), ix)
+	if _, hushed := s.cardBurstTracker().ShouldSuppressNotification(ix.ID); !ok || hushed || s.muted(ix.MachineID, ix.SessionID) {
+		return false
+	}
+	res, err := s.pushResult(withCard(ctx, cardAgentCardsToOwner), Notification{CardID: ix.ID, DeviceID: ix.MachineID, SessionID: ix.SessionID, Subtitle: s.machineName(ix.MachineID), Title: title, Body: body})
+	return err == nil && !res.Held && (res.Devices == nil || *res.Devices+res.Kept > 0)
 }
 
 // tellApps makes card ix the user's on the apps (pending.told), named with its task; the card as told.
