@@ -7739,6 +7739,18 @@ test('Send now pressed again right after a message went out: both are read once,
   assert.equal(fx.row().queued, undefined)
 })
 
+test('Send now pressed twice at once: both go out, in the order of the presses', async t => {
+  const { fx, call, taken, record, shown } = await realQueue(t, { hold: ['Opening turn', 'First'] })
+  await call('session.queue.send_now')
+  await until('the first is on its way, not written yet', () => fx.row()?.queued?.join() === 'Second', SLOW)
+  assert.deepEqual(taken(), ['Opening turn'])
+  await call('session.queue.send_now')
+  await until('the second is answered', () => record().includes('Second') && fx.runtime.idle(), SLOW)
+  assert.deepEqual(taken(), ['Opening turn', 'First', 'Second'])
+  assert.deepEqual(record(), ['Opening turn', 'First', 'Second'])
+  assert.deepEqual(await shown(), ['open', 'one', 'two'])
+})
+
 test('a cut that comes just as the turn ends does not hit the message after it', async t => {
   const { fx, call, taken, record, shown } = await realQueue(t, { endsBeforeCut: true, strayMs: 60 })
   await call('session.queue.send_now')
@@ -7822,4 +7834,58 @@ test('Send now on the next message, pressed while the first is still being prepa
   history.respond(0)
   await until('the first follows', () => history.prompts().length === 2, SLOW)
   assert.equal(history.prompts()[1], 'First message')
+})
+
+test('Stop right after a cut does not wait either, when the record never comes', async t => {
+  const { fx, call, taken, cuts } = await realQueue(t, { hidden: 'First' })
+  await call('session.queue.send_now')
+  await until('the first is out', () => taken().includes('First'), SLOW)
+  fx.setControl({ real: { recordMs: 5000 } })
+  const pressed = call('session.queue.send_now').catch(() => {})
+  await until('the second cut', () => cuts() === 2, SLOW)
+  const before = Date.now()
+  await call('session.interrupt')
+  await until('stopped', () => fx.runtime.idle(), SLOW)
+  assert.ok(Date.now() - before < 600, `${Date.now() - before} ms`)
+  await pressed
+})
+
+test('Send now waits a second for the record of a turn, before and after the cut together', async t => {
+  const { call, taken } = await realQueue(t, { hidden: 'First' })
+  await call('session.queue.send_now')
+  await until('the first is out', () => taken().includes('First'), SLOW)
+  const before = Date.now()
+  await call('session.queue.send_now')
+  await until('the second is out', () => taken().includes('Second'), SLOW)
+  assert.ok(Date.now() - before < 1700, `${Date.now() - before} ms`)
+})
+
+test('a message withdrawn while Send now waits for the record cuts nothing', async t => {
+  const { fx, call, taken, cuts } = await realQueue(t, { hold: ['Opening turn', 'First'] })
+  fx.setControl({ real: { recordMs: 400, hold: ['First'] } })
+  await call('session.queue.send_now')
+  await until('the first is out', () => taken().includes('First'), SLOW)
+  const pressed = call('session.queue.send_now')
+  await new Promise(resolve => setTimeout(resolve, 100))
+  await call('session.queue.edit', { keep: [] })
+  await pressed
+  assert.equal(cuts(), 1)
+  assert.equal(fx.row().status, 'working')
+})
+
+test('a message cut before it was written keeps its place over a restart', async t => {
+  const fx = await startFixture(t)
+  heldPromptExport(fx)
+  await fx.n.peer.call('session.start', { cwd: fx.dir, assistant: true })
+  fx.setControl({ setModeDelayMs: 400 })
+  const send = (text, client_msg_id) => fx.n.peer.call('session.send', { session_id: fx.pid, assistant: true, text, client_msg_id, mode: 'plan' })
+  const first = send('First', 'one')
+  await until('the first is being prepared', () => fx.calls().some(c => c.method === 'session/set_mode'), SLOW)
+  await send('Second', 'two')
+  await send('Third', 'three')
+  await fx.n.peer.call('session.queue.send_now', { session_id: fx.pid })
+  await first
+  await until('the first waits before the third', () => fx.row()?.queued?.join() === 'First,Third', SLOW)
+  await fx.restart()
+  assert.deepEqual(fx.row().queued.filter(text => text !== 'Second'), ['First', 'Third'])
 })

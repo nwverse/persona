@@ -1907,7 +1907,7 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     const pid = toPersonaId(rawId), { seq } = turn;
     // agy can take the message as long as its turn runs, or a request of it is still open after a hand-over.
     const running = () => promptTurns.get(pid)?.seq === seq || !!activeTurns.get(pid)?.nativePrompt?.open;
-    (turn.sent ??= []).push(entry);
+    if (!turn.sent?.includes(entry)) (turn.sent ??= []).push(entry);
     if (!entry.input) {
       queuedInputs.sentDirectly(rawId, entry.params?.text ?? turn.userText, entry.images ?? [], running, entry);
       return;
@@ -1973,21 +1973,28 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     return turn.sent.slice(steps.filter(step => step.step_index > turn.exportedBaseMax && explicitInput(step)).length);
   }
   // A message that is cut within some 20 ms never gets into Antigravity's export, although the model reads it.
+  // One that Send now was pressed for before is also let out first, so that messages go in the order of the presses.
+  // One second for a turn, before and after its cut together. Reading a huge export takes a while: look less often then.
   async function awaitExported(rawId, turn) {
-    for (const until = workClock() + 1_000; !stopped && turn.written && promptTurns.get(toPersonaId(rawId)) === turn &&
-        workClock() < until && notExported(rawId, turn).length;) await waitBounded(new Promise(() => {}), 10);
+    const pid = toPersonaId(rawId);
+    turn.exportedBy ??= workClock() + 1_000;
+    for (let at; at = workClock(), !stopped && !turn.discardPending && at < turn.exportedBy &&
+        (turn.written ? promptTurns.get(pid) === turn && notExported(rawId, turn).length : turn.asked && activeTurns.get(pid)?.turn === turn);)
+      await waitBounded(new Promise(() => {}), 10 + 4 * (workClock() - at));
   }
   // Behind the message that Send now was pressed for, before the rest.
   function putBack(pid, turn, back) {
-    const asked = entry => entry === turn.cutFor, queue = queuedTurns.get(pid) ?? [];
+    const asked = entry => entry === turn.cutFor, queue = (queuedTurns.get(pid) ?? []).filter(entry => !back.includes(entry));
+    const next = [...queue.filter(asked), ...back, ...queue.filter(entry => !asked(entry))];
     const fresh = back.filter(entry => !entry.input && entry.params.client_msg_id);
     for (const entry of fresh) entry.input = acceptedInput(toAgyId(pid), entry);
     try {
-      if (fresh.length) queuedInputs.replace(toAgyId(pid), [], fresh.map(entry => entry.input));
+      const inputs = next.map(entry => entry.input).filter(Boolean);
+      if (fresh.length) queuedInputs.replace(toAgyId(pid), inputs, inputs); // saved in this order
     } catch { // the saved queue cannot be written: they wait here all the same
       for (const entry of fresh) entry.input = undefined;
     }
-    queuedTurns.set(pid, [...queue.filter(asked), ...back, ...queue.filter(entry => !asked(entry))]);
+    queuedTurns.set(pid, next);
     rt.sessionsChanged(0);
   }
   function steerQueuedIntoTurn(rawId, pid, turn) {
@@ -5815,20 +5822,23 @@ async function runQueue(rawId, pid, runner, entry) {
   const abandoned = () => stopped || runner.parkQueue || archived.has(rawId) || unreadableSessions.has(rawId);
   try {
     while (entry) {
-      let refusal;
+      let refusal, told = false;
       try {
         // only with a change waiting: an await here would move the setup window steers land in
         if (!entry.pin && !entry.continuation && pendingModels.waiting(rawId)) await applyPendingBeforeTurn(rawId, entry);
         await runTurn(rawId, pid, runner, entry);
       } catch (error) {
         entry.reject?.(error);
+        told = !!entry.reject && entry.timing?.ready === undefined;
         if (!error.acpFailureLogged) log(`agy prompt setup failed (${pid})`);
         if (definiteRefusal(error)) refusal = error;
       }
       if (refusal && !runner.turn?.written && !stopped && !archived.has(rawId)) {
         refuseQueued(rawId, pid, entry, refusal);
-      } else if (runner.turn?.cutFor && !runner.turn.written && !runner.turn.discardPending && !stopped && !archived.has(rawId) && sendable(entry)) {
-        putBack(pid, runner.turn, [entry]); // Send now cut the turn before anything was written
+      } else if (runner.turn?.cutFor && !runner.turn.written && !runner.turn.discardPending && !stopped && !archived.has(rawId) && sendable(entry) &&
+          !told && !entry.pin && (entry.queueText || entry.images.length)) {
+        // Send now cut the turn before anything was written. Not one whose sender heard that it failed, and nothing of the runtime's own.
+        putBack(pid, runner.turn, [entry]);
       } else if (entry.input && !entry.continuation && !runner.turn?.written && !stopped &&
           !archived.has(rawId) && queuedInputs.contains(rawId, entry.input)) {
         // A synthetic echo can precede setup. Park an unacknowledged head ahead of
@@ -5929,7 +5939,7 @@ async function runQueue(rawId, pid, runner, entry) {
 async function runTurn(rawId,pid,runner,entry){const{params,images,cwd,isAsst,hasPolicy,prevPolicy,resolve:readyResolve,reject:readyReject,continuation}=entry;markEntry(entry,"turn");let{nextPolicy}=entry;const blocks=buildPromptBlocks(params,images);const userText=cleanUserText(params.text||"");
 const compaction = isCompactCommand(userText) ? { state: "running", started_at: new Date().toISOString() } : undefined;
 const { pin } = entry;
-const turn={pin,seq:nextTurnSeq++,historySeq:void 0,userText,compaction,clientMsgId:typeof params.client_msg_id=="string"&&params.client_msg_id?params.client_msg_id:void 0,streamingText:"",liveSteps:[],activeThoughtStep:null,pendingThought:"",liveToolsById:new Map,nextToolNum:0,thoughtTimer:void 0,priorPending:[],exportedBaseMax:void 0,baseMaxIndex:void 0,nextStepIndex:void 0,startedIso:"",failed:!1,newMessage:!1,startedAt:Date.now(),bgSettledIndex:void 0,pollTimer:void 0,cancelled:!1};runner.turn=turn,runner.exportPoll=void 0,runner.setupPending=!0,runner.pendingSteers=[];
+const turn={pin,seq:nextTurnSeq++,historySeq:void 0,userText,compaction,clientMsgId:typeof params.client_msg_id=="string"&&params.client_msg_id?params.client_msg_id:void 0,streamingText:"",liveSteps:[],activeThoughtStep:null,pendingThought:"",liveToolsById:new Map,nextToolNum:0,thoughtTimer:void 0,priorPending:[],exportedBaseMax:void 0,baseMaxIndex:void 0,nextStepIndex:void 0,startedIso:"",failed:!1,newMessage:!1,startedAt:Date.now(),bgSettledIndex:void 0,pollTimer:void 0,cancelled:!1,asked:entry.asked};runner.turn=turn,runner.exportPoll=void 0,runner.setupPending=!0,runner.pendingSteers=[];
 if (!continuation) {
 const cur=isAsst?assistantAcps.get(rawId):void 0;runner.acp=void 0,runner.nativePrompt=void 0,runner.activeIsAsst=isAsst,runner.activePolicy=nextPolicy,runner.activeEnvKey=isAsst?envKey(desiredEnv(cur,cleanEnv(params.env),entry.envSeq)??cur?.assistantEnv):"",runner.activeChannelKey=params.channel?normalizeChannel(params.channel,providerEnv,agyDir).key:(isAsst?cur?.channelSpec?.key:acpPool.sessionPools.has(rawId)?acpOf(rawId)?.channelSpec?.key:void 0)||(personaSessions.get(rawId)?.channel?savedChannelKey(rawId):defaultChannel.key),runner.activeGuest=!1,runner.activeInbox=!1,runner.activeGuestPolicyKey="",runner.activeInboxPolicyKey="",runner.heldSince=void 0,runner.activeModel=params.model||sessionModels.get(rawId)||readStoredModel(rawId)||configuredModel()||"",runner.activeMode=params.mode||effectiveModeOf(rawId),runner.activeEffort=params.effort||readStoredMode(rawId)?.effort||"";try{const g=wantGuestOf(rawId,params.guest_policy,params.origin),i=!g&&(params.origin!==void 0?params.origin===INBOX_ORIGIN:isInboxSession(rawId));runner.activeGuest=g,runner.activeInbox=i,g&&(runner.activeGuestPolicyKey=JSON.stringify(normalizeGuestPolicy(params.guest_policy??guestSessions.get(rawId)?.rawPolicy??personaSessions.get(rawId)?.guest_policy))),i&&(runner.activeInboxPolicyKey=JSON.stringify(normalizeInboxPolicy(params.inbox_policy??inboxSessions.get(rawId)?.rawPolicy??personaSessions.get(rawId)?.inbox_policy,agyDir,home)))}catch{}try{runner.activeOrchestrator=validateOrchestratorParam(params.orchestrator)}catch{runner.activeOrchestrator={planner:"",executor:""}}
 }
@@ -6181,7 +6191,7 @@ const { result: nativeResult, failure, semantic } = await nativePrompt.run(block
     },
   });
   // Cut before the export had it: it may have been read, so it stays in the queue as unconfirmed, for the user.
-  if (nativeResult?.stopReason === "cancelled" && !turn.discardPending) {
+  if (nativeResult?.stopReason === "cancelled" && turn.cutFor && !turn.discardPending) {
     await awaitExported(rawId, turn);
     const hidden = notExported(rawId, turn).filter(each => each.input && queuedInputs.contains(rawId, each.input));
     if (hidden.length && !turn.discardPending) {
@@ -6384,8 +6394,10 @@ async function sendNow(params) {
   const { turn } = runner;
   if (turn) {
     await awaitExported(rawId, turn);
-    if (activeTurns.get(pid) === runner && runner.turn === turn && !turn.cancelled) {
+    // Not when it ended or was stopped meanwhile, nor when the message was withdrawn.
+    if (activeTurns.get(pid) === runner && runner.turn === turn && !turn.cancelled && queuedTurns.get(pid)?.includes(head)) {
       turn.cutFor = head;
+      head.asked = true;
       await cancelPrompt(rawId, turn);
     }
   }

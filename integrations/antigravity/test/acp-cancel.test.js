@@ -413,6 +413,28 @@ for (const failPreparation of [false, true]) {
   })
 }
 
+test('requests that wait after a cut go out in their order', async () => {
+  const client = new AgyAcpClient({ agyBin: '/usr/bin/false', log() {} })
+  const sent = new Map()
+  client.notify = () => {}
+  client.call = async (_, { sessionId, prompt }) => { sent.set(sessionId, (sent.get(sessionId) ?? '') + prompt) }
+  await Promise.all(Array.from({ length: 300 }, async (_, i) => {
+    const id = `s${i}`, waits = [], later = ms => new Promise(resolve => setTimeout(resolve, ms)), at = performance.now()
+    client.cancel(id)
+    if (i % 3 === 0) setTimeout(() => client.cancel(id), i % 50)
+    for (const text of ['A', 'B', 'C', 'D']) {
+      waits.push(client.prompt(id, text))
+      await later((i * 7) % 45)
+    }
+    await Promise.all(waits)
+    assert.equal(sent.get(id), 'ABCD')
+    assert.ok(performance.now() - at >= 95)
+  }))
+  const at = performance.now()
+  await client.prompt('never cut', 'A')
+  assert.ok(performance.now() - at < 50)
+})
+
 test('start with empty image entries opens an idle session without prompting', async (t) => {
   const { n, record, idle } = await agyRuntime(t)
   const { session } = await n.peer.call('session.start', { images: [{ mime: 'image/png' }] })

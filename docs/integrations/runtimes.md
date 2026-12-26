@@ -1705,14 +1705,17 @@ after they were sent (CLI 1.6.4), all 118 were in its own database, and the mode
 missing from its export for good, because an input is written there only 20 to 60 ms after it was sent. The companion reads
 the export, so such a message would vanish from the conversation although it was read. Two rules keep that from happening:
 
-- Before Send Now cuts, it waits until the export shows every message of the running turn, at most one second
-  (`awaitExported` in `lib/runtime.js`). A turn that ends meanwhile is not cut. Stop never waits.
-- After any cut, the next request waits until 100 ms have passed (`prompt` in `src/acp.js`). A cut that arrives just as the
-  turn ends hits the request that follows within some 10 ms.
+- Before Send Now cuts, it waits until the export shows every message of the running turn (`awaitExported` in
+  `lib/runtime.js`), at most one second for a turn, before and after its cut together. A turn that ends or is stopped
+  meanwhile is not cut, and neither is one when the message Send Now was pressed for was withdrawn. Stop never waits.
+  A message that Send Now was pressed for before is let out first in the same second, so messages go in the order of the presses.
+- After any cut, the next requests wait until 100 ms have passed, and go out in their order (`prompt` in `src/acp.js`). A cut
+  that arrives just as the turn ends hits the request that follows within some 10 ms.
 
-A cut message that the export still does not show stays in `queued_unconfirmed`: it was probably read, so it is not sent
-again, and the next ones go on. A message that Send Now cut before it was written goes back to the queue, behind the one
-Send Now was pressed for.
+A message from the queue that was cut and that the export still does not show stays in `queued_unconfirmed`: it was
+probably read, so it is not sent again, and the next ones go on. One that was sent directly is not listed there. A message
+that Send Now cut before it was written goes back to the queue, behind the one Send Now was pressed for, unless its sender
+heard that it was not sent.
 
 An explicit native user input with a matching client ID clears the marker and payload. Without a client ID, a
 completed input is recognized by what it says and when (`claimSteps` in `src/queued-inputs.ts`): the same normalized
