@@ -12,6 +12,7 @@ import { formatDate, t } from "../../i18n";
 import { ApiError, credentialOwner, errorText, getToken, subscribeCredentialOwner } from "../../lib/api";
 import { answerTaken, blockedChoice, recordedRefusal } from "../../lib/answer-taken";
 import { ago, safeWebURL } from "../../lib/format";
+import { plannedTaskForTodo, useFeed } from "../../lib/feed";
 import { openFromPage } from "../../lib/handoff";
 import { lazyPage } from "../../lib/lazy-page";
 import { TaskDetailSections, type DetailTab } from "./TaskDetailSections";
@@ -37,7 +38,8 @@ import { ONE_PANE, useMedia } from "../../lib/viewport";
 import { onTodoReadsChanged } from "../../lib/todo-read-changes";
 import { useTodoLookup } from "../../lib/todo-owner-needs";
 import { reviewState } from "../../lib/supervision";
-import { askOptions, askTake, laterRound, openAsk, type AskResponse, type Todo, type TodoAgent, type TodoAsk, type TodoImage } from "../../lib/todos";
+import { askOptions, laterRound, openAsk, type AskResponse, type Todo, type TodoAgent, type TodoAsk, type TodoImage } from "../../lib/todos";
+import { askTake } from "../../lib/todos-ask";
 import {
   deliveryGateSettingsHref,
   findPRAuthReadFailure,
@@ -891,6 +893,7 @@ export function TaskDetailView({
     if (offersHandOver) void HandoverDialog.preload();
   }, [offersHandOver]);
   const machines = useStore((s) => s.machines);
+  const plans = useFeed((s) => s.plans);
   const machineName = (id: string) => machines.find((m) => m.id === id)?.name ?? id;
   const now = useNow(60_000);
   // its supervisor waits for another task's result: that task by its name, a link once it was read (it may be gone)
@@ -2025,7 +2028,8 @@ export function TaskDetailView({
     </span>
   ) : null;
   const lead = primaryActiveAgent && agentLookup(primaryActiveAgent.machine_id, primaryActiveAgent.session_id);
-  const glance = coreTaskGlance(task, criteria, { now, machines, session: agentLookup, lead });
+  const planned = plannedTaskForTodo(plans, task.id, task.plan_id);
+  const glance = coreTaskGlance(task, criteria, { now, machines, session: agentLookup, lead, planned });
   const storyTodo = taskDetailStoryTodo(task);
   const legacyStory = taskStory({ todo: storyTodo, glance, now });
   const saidWait = WAIT_SAID.has(glance.state) || (tabbed && showProgressTimeline && progress?.latest.trim() === waitReasonText);

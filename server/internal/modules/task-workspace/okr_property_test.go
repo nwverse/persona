@@ -311,7 +311,7 @@ func TestRapidDirectionScopeResolutionInvariants(t *testing.T) {
 		if liveManager != "" {
 			emptyTenure = liveManager
 		}
-		emptyKey := collectionKey(direction, emptyTenure)
+		emptyKey := legacyTenureCollectionKey(direction, emptyTenure)
 		bindOp, err := okrPut(okrStateCollection, emptyKey, 0, []byte(emptyKey), collectionBinding{
 			Direction: direction, Tenure: emptyTenure, Task: "task-empty", Generation: 1,
 		})
@@ -524,6 +524,168 @@ func TestRapidMissingObservationNeverFallsBackToBaseline(t *testing.T) {
 		}
 		if _, ok := m["net_change"]; ok {
 			rt.Fatalf("JSON unexpectedly contains net_change: %s", raw)
+		}
+	})
+}
+
+// TestRapidDirectionCollectionScopeAndUniqueness verifies across randomized
+// multi-tenure direction states, legacy tenure bindings, and lead rotations:
+//  1. At most one enabled collection task exists per direction.
+//  2. A direction gets an enabled task iff it is active (not ended, has a live
+//     lead) and its resolved scope (resolveTenure) has an active cycle with
+//     CollectionAuthorized == true.
+//  3. Every legacy tenure-scoped binding is retired without migrating approval.
+//  4. Rotating the lead preserves the direction-owned task identity and never
+//     drops the active cycle or spawns duplicate tasks.
+func TestRapidDirectionCollectionScopeAndUniqueness(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		ctx := context.Background()
+		base := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+		records := newMemoryRecords()
+		port := newFakeSchedulePort()
+		s := newOKRStore(records)
+		s.now = func() time.Time { return base }
+		s.schedules = port
+		s.owned = port
+
+		dirCount := rapid.IntRange(1, 3).Draw(rt, "dir_count")
+		dirMap := map[modapi.WorkspaceDirectionID]modapi.WorkspaceDirection{}
+		tenurePool := []string{"current", "tenure-a", "tenure-b"}
+		legacyKeys := map[string]bool{}
+
+		for d := 0; d < dirCount; d++ {
+			dirID := modapi.WorkspaceDirectionID(fmt.Sprintf("dir-%d", d))
+			ended := rapid.Bool().Draw(rt, fmt.Sprintf("ended_%d", d))
+			hasLead := rapid.Bool().Draw(rt, fmt.Sprintf("has_lead_%d", d))
+			liveTenure := ""
+			if hasLead {
+				liveTenure = rapid.SampledFrom([]string{"tenure-a", "tenure-b", "tenure-c"}).Draw(rt, fmt.Sprintf("live_%d", d))
+			}
+			var endedAt time.Time
+			if ended {
+				endedAt = base.Add(-time.Hour)
+			}
+			dirMap[dirID] = modapi.WorkspaceDirection{
+				ID:       dirID,
+				TenureID: modapi.WorkspaceTenureID(liveTenure),
+				EndedAt:  endedAt,
+			}
+
+			// Seed random historical/current tenure OKR states.
+			for ti, ten := range tenurePool {
+				mode := rapid.IntRange(0, 3).Draw(rt, fmt.Sprintf("state_%d_%d", d, ti))
+				s.now = func() time.Time { return base.Add(time.Duration(ti+1) * time.Hour) }
+				switch mode {
+				case 0: // nothing
+				case 1: // active cycle with random authorization
+					auth := rapid.Bool().Draw(rt, fmt.Sprintf("auth_%d_%d", d, ti))
+					if _, err := s.setControls(ctx, okrwire.ControlsPatch{
+						DirectionID: okrwire.DirectionID(dirID), TenureID: okrwire.TenureID(ten),
+						TargetAccepted: okrBool(true), CollectionAuthorized: okrBool(auth),
+					}); err != nil {
+						rt.Fatalf("controls: %v", err)
+					}
+					req := okrCycleRequest(string(dirID), ten, fmt.Sprintf("c-%d-%d", d, ti), okrwire.CycleStatusActive)
+					req.Measurement = testMeasurementForMetrics(req.Metrics)
+					if _, err := s.saveCycle(ctx, req); err != nil {
+						rt.Fatalf("save active: %v", err)
+					}
+				case 2: // draft cycle
+					req := okrCycleRequest(string(dirID), ten, fmt.Sprintf("d-%d-%d", d, ti), okrwire.CycleStatusDraft)
+					if _, err := s.saveCycle(ctx, req); err != nil {
+						rt.Fatalf("save draft: %v", err)
+					}
+				case 3: // legacy tenure-scoped binding
+					lKey := legacyTenureCollectionKey(string(dirID), ten)
+					task, err := port.EnsureTask(ctx, okrOwnedTaskSpec(string(dirID), lKey, 60))
+					if err != nil {
+						rt.Fatalf("ensure legacy: %v", err)
+					}
+					if _, err := port.SetEnabled(ctx, lKey, true); err != nil {
+						rt.Fatalf("enable legacy: %v", err)
+					}
+					b := collectionBinding{Direction: string(dirID), Tenure: ten, Task: string(task.TaskID), Generation: task.Generation}
+					op, err := okrPut(okrStateCollection, lKey, 0, []byte(lKey), b)
+					if err != nil {
+						rt.Fatalf("encode legacy: %v", err)
+					}
+					if err := s.commit(ctx, []modapi.RecordOperation{op}); err != nil {
+						rt.Fatalf("commit legacy: %v", err)
+					}
+					legacyKeys[lKey] = true
+				}
+			}
+		}
+
+		directory := &leadChangeDirectory{dirs: dirMap}
+		s.directions = directory
+		s.directionLister = directory
+		s.lead = directory
+
+		assertInvariants := func(step string) map[string]modapi.OwnedScheduleID {
+			if err := s.reconcileCollections(ctx); err != nil {
+				rt.Fatalf("%s reconcile: %v", step, err)
+			}
+			// Every legacy tenure-scoped binding must be disabled.
+			for lKey := range legacyKeys {
+				if port.enabled[lKey] {
+					rt.Fatalf("%s legacy key %q remained enabled", step, lKey)
+				}
+			}
+			enabledByDir := map[string][]string{}
+			for key, on := range port.enabled {
+				if !on {
+					continue
+				}
+				for dirID := range dirMap {
+					if key == directionCollectionKey(string(dirID)) {
+						enabledByDir[string(dirID)] = append(enabledByDir[string(dirID)], key)
+					}
+				}
+			}
+			taskIDs := map[string]modapi.OwnedScheduleID{}
+			for dirID, dir := range dirMap {
+				enabled := enabledByDir[string(dirID)]
+				if len(enabled) > 1 {
+					rt.Fatalf("%s direction %s has %d enabled tasks: %v", step, dirID, len(enabled), enabled)
+				}
+				wantEnabled := false
+				if dir.EndedAt.IsZero() && dir.TenureID != "" {
+					scope, err := s.resolveTenure(ctx, string(dirID), "")
+					if err != nil {
+						rt.Fatalf("%s resolveTenure(%s): %v", step, dirID, err)
+					}
+					if _, err := s.activeCollectionCycle(ctx, string(dirID), scope); err == nil {
+						wantEnabled = true
+					}
+				}
+				if wantEnabled && len(enabled) != 1 {
+					rt.Fatalf("%s direction %s expected 1 enabled task, got %v", step, dirID, enabled)
+				}
+				if !wantEnabled && len(enabled) != 0 {
+					rt.Fatalf("%s direction %s expected 0 enabled tasks, got %v", step, dirID, enabled)
+				}
+				if len(enabled) == 1 {
+					taskIDs[string(dirID)] = port.tasks[enabled[0]].TaskID
+				}
+			}
+			return taskIDs
+		}
+
+		beforeTasks := assertInvariants("initial")
+
+		// Rotate leads on all non-ended directions with a lead and verify task identity is preserved.
+		for dirID, dir := range dirMap {
+			if dir.EndedAt.IsZero() && dir.TenureID != "" {
+				dir.TenureID = modapi.WorkspaceTenureID(string(dir.TenureID) + "-next")
+				dirMap[dirID] = dir
+			}
+		}
+		afterTasks := assertInvariants("after-rotation")
+		for dirID, beforeID := range beforeTasks {
+			if afterTasks[dirID] != beforeID {
+				rt.Fatalf("lead rotation changed task for %s: %q -> %q", dirID, beforeID, afterTasks[dirID])
+			}
 		}
 	})
 }
