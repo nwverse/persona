@@ -636,21 +636,19 @@ export function useTranscript(mid: string, sid: string, opts: {
   const liveShown = useRef("");
   const coalescer = useRef<ItemCoalescer | null>(null);
 
-  /** `before`: the batch goes above that row. Rows that start further on by the time it is drawn have a hole there. */
-  const apply = useCallback((batch: Item[], after?: () => void, before = Infinity) => {
+  const apply = useCallback((batch: Item[], after?: () => void) => {
     if (!batch.length) {
       after?.();
       return;
     }
-    const add = (have: Item[]) => have[0]?.seq > before ? have : mergeItems(have, batch);
     if (isLargeItemsBatch(batch)) {
       startTransition(() => {
-        setItems(add);
+        setItems((have) => mergeItems(have, batch));
         after?.();
       });
       return;
     }
-    setItems(add);
+    setItems((have) => mergeItems(have, batch));
     after?.();
   }, []);
 
@@ -797,7 +795,10 @@ export function useTranscript(mid: string, sid: string, opts: {
     coalescer.current = itemCoalescer;
     // Older pages and folds still on their way were asked for from what is shown now: they must not land on what replaces it.
     /** Goes with the setItems that puts rows from `first` on in the place of the ones there. */
-    const comes = (first?: number) => setDrawn(coming.current = { first });
+    const comes = (first?: number) => {
+      landed.current = undefined;
+      setDrawn(coming.current = { first });
+    };
     const disownReads = (clearExpanded = true, waiting = false) => {
       invalidateHistoryReads(clearExpanded, waiting);
       setEarlierPage(undefined);
@@ -1059,7 +1060,14 @@ export function useTranscript(mid: string, sid: string, opts: {
       if (!(holed || shownHoled && !reading) || fallback || !page.length) return "";
       return !(itemsRef.current[0]?.seq < page[0].seq) ? "covers" : reading ? "keep" : "replace";
     };
-    const saveShown = () => { latest = itemsRef.current; holed = shownHoled; };
+    // What came in last can still wait to be drawn as a rewrite begins: `unread` has it.
+    let unread: Item[] = [];
+    const saveShown = () => {
+      latest = mergeItems(itemsRef.current, unread);
+      apply(unread);
+      unread = [];
+      holed = shownHoled;
+    };
     const boundLatestWindow = () => {
       if (latest.length <= FEED_CACHE_MAX_SESSION_ITEMS) return;
       let start = latest.length - FEED_CACHE_MAX_SESSION_ITEMS;
@@ -1197,6 +1205,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       setReplacing(true);
       setAuthoritative(false);
       ready = false;
+      if (latest.length) unread = latest;
       latest = [];
       prefixReplay = undefined;
       clearPending(nextHistory);
@@ -2167,7 +2176,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       if (replace || mends) holed = false;
       if (replace || mends === "covers") shownHoled = false;
       const buffered = replace ? (itemCoalescer.cancel(), []) : itemCoalescer.drain();
-      const gap = active && !replace && batch.length > 0 && batch[0].seq > covered.current + 1;
+      const gap = (active || (everAuthoritative && covered.current > 0)) && !replace && batch.length > 0 && batch[0].seq > covered.current + 1;
       if (replace) disownReads();
       if (replacing.current || changed || clearChanged || skips || (replace && !batch.length && !isFallback && itemsRef.current.length > 0)) {
         setReplaceEpoch((n) => n + 1);
@@ -2377,6 +2386,7 @@ export function useTranscript(mid: string, sid: string, opts: {
               forgetCachedPage();
               seedItems = []; latest = []; latestMore = false;
               history.current = ""; clearFloor.current = undefined; covered.current = 0;
+              disownReads();
               setItems([]); updateHasMore(false);
               setAuthoritative(false); // a page that came over the socket meanwhile is gone with it
             } else {
@@ -2571,6 +2581,7 @@ export function useTranscript(mid: string, sid: string, opts: {
         latest = mergeItems(withoutFolded(latest, earlier), earlier);
         latestMore = livePage.hasMore;
         updateHasMore(livePage.hasMore);
+        landed.current = { before: currentFirst, rows: earlier };
         apply(earlier);
       }, () => {});
     }
@@ -2786,7 +2797,7 @@ export function useTranscript(mid: string, sid: string, opts: {
           coalescer.current?.flush();
           trimAfterPush.current = false;
           landed.current = { before, rows: older };
-          apply(older, commitEarlierPage, include ? undefined : before); // past the clear there is a break anyway
+          apply(older, commitEarlierPage);
         } else {
           commitEarlierPage();
         }
