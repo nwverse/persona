@@ -392,7 +392,7 @@ func (c *codexRemote) startEffortModels(ctx context.Context) map[string]codexMod
 
 func checkCodexStartEffort(models map[string]codexModelEfforts, model, effort string) error {
 	m, ok := models[model]
-	if !ok {
+	if !ok && effort != proto.CodexPersistentEffort {
 		return nil
 	}
 	return codexstart.CheckEffort(m.levels, model, effort)

@@ -77,7 +77,7 @@ func validModesFor(launcher, mode, effort string) error {
 func ValidEngineEffort(to, effort string) error {
 	switch to {
 	case "codex":
-		if effort != "" && effort != effortAuto && !slices.Contains(CodexEffortLevels, effort) {
+		if !proto.ValidModelRunEffort("codex", effort) {
 			return fmt.Errorf("unknown effort level %q", effort)
 		}
 		return nil

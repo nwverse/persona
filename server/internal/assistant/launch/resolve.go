@@ -480,6 +480,12 @@ func Resolve(draft LaunchDraft, facts LaunchFacts) (out outcome.Of[ResolvedLaunc
 				supported = EffortList{}
 			}
 			unsupportedLevel := len(supported.effortList) > 0 && !containsEffort(supported.effortList, eff)
+			// This mode must be advertised by the selected native model. Runtime
+			// fallback levels alone cannot authorize it, even for passthrough.
+			if eff == EffortPersistent() {
+				requireSupported = true
+				unsupportedLevel = rtDecl.name.runtimeName != "codex" || chDecl.kind != ChannelKindNative() || !containsEffort(modelEfforts.effortList, eff)
+			}
 			if noEffortSupport && eff == EffortNone() && effortSrc == SourcePreset() {
 				// A preset can explicitly select no reasoning on a model with no effort parameter.
 				wireEffort = opt.None[Effort]()

@@ -21,6 +21,7 @@ func TestCodexAssistantAliasDeliversNativeEffort(t *testing.T) {
 		name, explicit, configured string
 	}{
 		{"explicit ultra", "ultra", "ultra"},
+		{"advertised persistent", "persistent", "persistent"},
 		{"explicit minimal", "minimal", "minimal"},
 		{"configured ultra", "", "ultra"},
 		{"configured minimal", "", "minimal"},
@@ -32,6 +33,11 @@ func TestCodexAssistantAliasDeliversNativeEffort(t *testing.T) {
 			cwd := t.TempDir()
 			p, c, f := newFakeCodex(t, n, cwd)
 			f.results["thread/start"] = map[string]any{"thread": map[string]any{"id": testThread}, "model": "example"}
+			if tc.configured == "persistent" {
+				f.results["model/list"] = map[string]any{"data": []any{map[string]any{
+					"model": "example", "supportedReasoningEfforts": []any{map[string]any{"reasoningEffort": "persistent"}},
+				}}}
+			}
 			f.results["turn/start"] = map[string]any{"turn": map[string]any{"id": "turn-1", "status": "inProgress"}}
 			if err := c.start(context.Background(), "", cwd, false); err != nil {
 				t.Fatal(err)
@@ -83,6 +89,19 @@ func TestCodexAssistantAliasDeliversNativeEffort(t *testing.T) {
 				t.Fatalf("follow-up lost the native effort or restarted the thread: %v", turn)
 			}
 		})
+	}
+}
+
+func TestPersistentEffortNeedsModelCatalog(t *testing.T) {
+	if err := checkCodexStartEffort(nil, "unknown", "persistent"); err == nil {
+		t.Fatal("missing catalog accepted persistent")
+	}
+	if err := checkCodexStartEffort(nil, "unknown", "ultra"); err != nil {
+		t.Fatalf("ordinary fallback changed: %v", err)
+	}
+	models := map[string]codexModelEfforts{"standard": {levels: []string{"medium", "ultra"}}}
+	if err := checkCodexStartEffort(models, "standard", "persistent"); err == nil {
+		t.Fatal("unadvertised persistent accepted")
 	}
 }
 
