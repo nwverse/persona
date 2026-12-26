@@ -260,7 +260,7 @@ func (c *Component) ownerSaid(ctx context.Context, machine, self, quote string, 
 // ownerWrote is ownerSaid's check over a conversation's items.
 func ownerWrote(items []proto.Item, quote string, now time.Time) bool {
 	for _, it := range items {
-		if it.Role != "user" || it.Kind != proto.KindText || it.From != "" || prompts.ItemSource(it) != nil {
+		if it.Role != "user" || it.Kind != proto.KindText || it.From != "" || prompts.ItemSource(it) != nil || prompts.IsRefusalLine(it) {
 			continue
 		}
 		if !it.TS.IsZero() && now.Sub(it.TS) > QuoteWindow {

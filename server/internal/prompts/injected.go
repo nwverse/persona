@@ -113,6 +113,16 @@ func ContinuesOwnWork(in *proto.Injected) bool {
 // SaidWithinTurn says whether in opens nothing at all: the turn it stands in is still whoever's it was.
 func SaidWithinTurn(in *proto.Injected) bool { return in != nil && in.State == "refused" }
 
+// IsRefusalLine says whether it is Persona's word on an action that was refused in the middle of a turn
+// (assistant/refused_by_persona): a user line to the runtime, and neither the owner's word nor the start or the end of anything.
+func IsRefusalLine(it proto.Item) bool {
+	in := it.Injected
+	if in == nil && it.Role == "user" && it.Kind == proto.KindText && it.ClientMsgID == "" && it.From == "" {
+		in = ParseInjected(it.Text)
+	}
+	return SaidWithinTurn(in)
+}
+
 // ParseInjected says what text is when it is one of the messages Persona writes for the model; nil for anything
 // else (what the user wrote stays theirs: only the templates' exact shapes are taken).
 func ParseInjected(text string) *proto.Injected {

@@ -102,6 +102,9 @@ func Verify(ctx context.Context, session string, readItems ReadItems, readSender
 func latestTurnStart(items []proto.Item) int {
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
+		if prompts.IsRefusalLine(it) {
+			continue
+		}
 		if it.Wake || it.Injected != nil || it.Role == "user" && it.Kind != proto.KindToolResult && it.ToolUseID == "" {
 			for i > 0 && isTrailingLocalUserImage(items[i]) && sameMultipartUserInput(items[i-1], items[i]) {
 				i--

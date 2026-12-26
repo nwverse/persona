@@ -192,7 +192,7 @@ func (c *Component) verifyTypedQuote(ctx context.Context, machine, session, quot
 	zeroOcc := make([]int, len(res.Items))
 	seenNorm := map[string]int{}
 	for i, it := range res.Items {
-		if it.Role != "user" || it.Kind != proto.KindText || it.From != "" || prompts.ItemSource(it) != nil {
+		if it.Role != "user" || it.Kind != proto.KindText || it.From != "" || prompts.ItemSource(it) != nil || prompts.IsRefusalLine(it) {
 			continue
 		}
 		if it.Seq == 0 && it.TS.IsZero() {
@@ -203,7 +203,7 @@ func (c *Component) verifyTypedQuote(ctx context.Context, machine, session, quot
 	}
 	for i := len(res.Items) - 1; i >= 0; i-- {
 		it := res.Items[i]
-		if it.Role != "user" || it.Kind != proto.KindText || it.From != "" || prompts.ItemSource(it) != nil {
+		if it.Role != "user" || it.Kind != proto.KindText || it.From != "" || prompts.ItemSource(it) != nil || prompts.IsRefusalLine(it) {
 			continue
 		}
 		if !it.TS.IsZero() && now.Sub(it.TS) > urgentcall.QuoteWindow {

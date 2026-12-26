@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -192,7 +193,7 @@ func MatchQuestion(interactions []proto.Interaction, machine, session string, in
 func FindInput(items []proto.Item, inputID string) (proto.Item, bool) {
 	var input proto.Item
 	for _, it := range items {
-		if it.Role != "user" {
+		if it.Role != "user" || prompts.IsRefusalLine(it) {
 			continue
 		}
 		if it.ClientMsgID == inputID {
@@ -222,7 +223,7 @@ func Observe(items []proto.Item, inputID string, c proto.Session) (state, reply,
 		switch {
 		case it.Role == "user" && it.ClientMsgID == inputID:
 			seen, replyItem, hasEvidence, activityTS, active, ended = true, proto.Item{}, false, it.TS, false, false
-		case !seen:
+		case !seen || prompts.IsRefusalLine(it):
 			continue
 		case it.Role == "user" && it.Kind == proto.KindText:
 			return "", "", "", false

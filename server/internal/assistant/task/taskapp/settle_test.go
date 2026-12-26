@@ -845,6 +845,16 @@ func TestTaskTurnSourceKeepsATurnWithARefusal(t *testing.T) {
 			t.Errorf("%s: the turn is (%q, %q)", name, from, src)
 		}
 	}
+	at := time.Date(2026, 12, 27, 1, 0, 0, 0, time.UTC)
+	line.TS = at.Add(time.Minute)
+	turn := []proto.Item{{ID: "u0#0", Role: "user", Kind: proto.KindText, Text: "Look.", TS: at}, line, {ID: "a#0", Role: "assistant", Kind: proto.KindText, Text: "Done by reading.", TS: at.Add(2 * time.Minute)}}
+	if !TurnInRound(turn, at, at.Add(time.Hour)) || TurnInRound(turn, at.Add(time.Second), at.Add(time.Hour)) {
+		t.Error("the round of a turn depends on the refusal in it")
+	}
+	turn[1].Text = "And the other one."
+	if TurnInRound(turn, at, at.Add(time.Hour)) {
+		t.Error("a turn with two inputs is not one of the round")
+	}
 	line.From = "OtherAgent"
 	if _, src := TaskTurnSource("Lead", []proto.Item{line}, own); src != "peer" {
 		t.Errorf("another Agent's message with the same words: %q", src)

@@ -413,3 +413,18 @@ func TestA2AObserveToolResultImageAndMultipartInputs(t *testing.T) {
 		}
 	})
 }
+
+// Why an action was refused ends no turn of the receiving session, whoever marked the line.
+func TestA2ABoundaryPassesARefusal(t *testing.T) {
+	said := proto.Item{ID: "r", Role: "user", Kind: proto.KindText, Text: prompts.RenderRefusedByPersona("Read only.")}
+	marked := said
+	marked.Injected = prompts.ParseInjected(said.Text)
+	other := proto.Item{ID: "o", Role: "user", Kind: proto.KindText, Text: "Something else."}
+	for i, items := range [][]proto.Item{{said}, {marked}, {other}} {
+		for _, episode := range []bool{false, true} {
+			if got := a2aBoundary(items, 0, episode); got != (i == 2) {
+				t.Errorf("%d, episode %v: a boundary %v", i, episode, got)
+			}
+		}
+	}
+}

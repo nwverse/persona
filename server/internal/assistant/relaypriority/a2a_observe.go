@@ -73,9 +73,13 @@ func a2aInputStart(items []proto.Item, id string) int {
 
 // A delegated answer is a tool-side notice in the open turn. If it
 // arrived after the native close, preserve that close and ignore any later
-// acknowledgement. Other notices and real user messages remain boundaries.
+// acknowledgement. Why an action was refused is said within the open turn as well. Other notices and real user messages remain
+// boundaries.
 func a2aBoundary(items []proto.Item, i int, episode bool) bool {
 	item := items[i]
+	if prompts.IsRefusalLine(item) {
+		return false
+	}
 	if cardreceipt.IsAttribution(item) {
 		// Late receipts are distinguishable only when the engine emits a native turn end or interruption.
 		key, _ := transcript.LastTurnEnd(items[:i])

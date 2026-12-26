@@ -1129,6 +1129,22 @@ func TaskTurnSource(
 	return from, ""
 }
 
+// TurnInRound says whether the turn in items is one of the round between start and done: one input, given in that time. A linked
+// session can have history before the task, and can keep working after it closes.
+func TurnInRound(items []proto.Item, start, done time.Time) bool {
+	var prompt time.Time
+	for _, it := range items {
+		if (it.Role != "user" || it.Kind != proto.KindText) && !it.Wake || prompts.IsRefusalLine(it) {
+			continue
+		}
+		if !prompt.IsZero() || it.TS.IsZero() || it.TS.Before(start) || it.TS.After(done) {
+			return false
+		}
+		prompt = it.TS
+	}
+	return !prompt.IsZero()
+}
+
 // FreshTaskDoneReport verifies that a side turn still submitted a fresh, successful, task-scoped
 // report_to_supervisor(kind="done") matching the live progress record and current criteria.
 func FreshTaskDoneReport(

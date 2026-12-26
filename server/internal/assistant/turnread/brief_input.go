@@ -14,8 +14,8 @@ func SelectBriefInput(items []proto.Item, stripContext func(string) string) (int
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
 		resumedWake := skippedContinuation && it.Wake && !it.Queued
-		if !resumedWake && (it.Role != "user" || it.Kind != proto.KindText || it.Task != nil && !it.Wake) {
-			continue // a tool result, a picture, a background task's notice inside the turn
+		if !resumedWake && (it.Role != "user" || it.Kind != proto.KindText || it.Task != nil && !it.Wake || prompts.IsRefusalLine(it)) {
+			continue // a tool result, a picture, a background task's notice or a refusal inside the turn
 		}
 		source := prompts.ItemSource(it)
 		if source != nil && source.Kind == proto.SourceAutoContinue && !it.Wake {

@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -34,7 +35,7 @@ func (s *Service) sourceFinalReply(ctx context.Context, t Todo) (text string, wa
 			continue
 		}
 		_, side := taskTurnSource(t, items)
-		if side != "" || !sourceTurnInRound(items, start, *t.DoneAt) {
+		if side != "" || !taskapp.TurnInRound(items, start, *t.DoneAt) {
 			continue
 		}
 		reply, pending := sourceReplyItems(items)
@@ -50,21 +51,6 @@ func (s *Service) sourceFinalReply(ctx context.Context, t Todo) (text string, wa
 		wait = sourceReportWait
 	}
 	return "", wait
-}
-
-// A linked session can have history before the task, and can keep working after it closes.
-func sourceTurnInRound(items []proto.Item, start, done time.Time) bool {
-	var prompt time.Time
-	for _, it := range items {
-		if (it.Role != "user" || it.Kind != proto.KindText) && !it.Wake {
-			continue
-		}
-		if !prompt.IsZero() || it.TS.IsZero() || it.TS.Before(start) || it.TS.After(done) {
-			return false
-		}
-		prompt = it.TS
-	}
-	return !prompt.IsZero()
 }
 
 func (s *Service) sourceMainReply(ctx context.Context, t Todo) (text string, wait time.Duration) {

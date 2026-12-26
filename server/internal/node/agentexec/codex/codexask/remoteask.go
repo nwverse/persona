@@ -468,7 +468,7 @@ func TellTurn(ctx context.Context, call func(ctx context.Context, method string,
 		if strings.Contains(string(marshalJSON(items)), string(marshalJSON(text))) {
 			return false, nil
 		}
-		return turn.Status != "inProgress", err
+		return turn.Status == "completed" || turn.Status == "failed", err // stopped by the owner, it needs no words
 	}
 	return false, err
 }
