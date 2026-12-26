@@ -472,8 +472,6 @@ func (s *Service) interceptAgentWaitReview(g superviseSignal) bool {
 	return true
 }
 
-// sweepAgentWaits performs timeout fan-out and retries the exact worker wake without holding the supervision lock
-// across a node RPC. It runs from the existing minute watch, so no model call and no new scheduler is involved.
 func (s *Service) startAgentWaitSweep(ctx context.Context, now time.Time) {
 	if ctx.Err() != nil || s.tasks.turns.judging.Stopped() {
 		return
@@ -492,6 +490,9 @@ func (s *Service) startAgentWaitSweep(ctx context.Context, now time.Time) {
 	}()
 }
 
+// sweepAgentWaits handles timeouts on the minute watch. It retries transient wake failures
+// for the same worker but stops on an explicit refusal. It makes no model call and never
+// holds the supervision lock across node RPCs.
 func (s *Service) sweepAgentWaits(ctx context.Context, now time.Time) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return

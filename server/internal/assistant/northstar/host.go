@@ -19,27 +19,25 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 )
 
-// Host is what the north star takes from the rest of the assistant: the platform's base and routes, and what it asks
-// of the other parts, each the root Service's member it names (docs/server/architecture.md "The assistant root
-// package"). kernel/assembly implements it with narrow root callbacks.
+// Host supplies the assistant services used by North Star reporting.
+// The implementation lives in kernel/assembly/reporting.go
+// (docs/server/architecture.md "The assistant root package").
 type Host interface {
 	platform.Base
 	platform.Routes
 
-	// Build is this manager's version (Service.build), which a record keeps; "" in tests (2 uses).
+	// Build is this manager's version (Service.build), which a record keeps; "" in tests.
 	Build() string
 	// HistoryTimeout is the root's historyTimeout: how long one read of the roles, or one try at saving when recording
-	// began, may take before a record goes on without it (2 uses).
+	// began, may take before a record goes on without it.
 	HistoryTimeout() time.Duration
 	// SessionTodo is the id of the to-do machine's session works on (Service.todoOfSession), which a notify_user
-	// call's record names (1 uses).
+	// call's record names.
 	SessionTodo(ctx context.Context, machine string, session string) (string, bool)
-	// StartEventWrite is Service.startEventWrite: a record written in the background, which the Service lets finish
-	// before it stops (1 uses).
+	// StartEventWrite tracks background writes for teardown and skips new writes after cancellation.
 	StartEventWrite(write func())
-	// WorkEvent is Service.workEvent (1 uses).
 	WorkEvent(machine string, session string, kind string, detail map[string]any)
-	// WorkEventNow is Service.workEventNow: the record written before it returns (1 uses).
+	// WorkEventNow attempts the write synchronously and logs store errors.
 	WorkEventNow(ctx context.Context, machine string, session string, kind string, detail map[string]any)
 }
 

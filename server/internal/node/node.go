@@ -657,9 +657,8 @@ type assistantState struct {
 	ctxTools             map[string][]string                                 // tools the assistant process last started with
 }
 
-// activeAskTable returns the process-long ask table for a resident Node, or the
-// Node-private table for standalone/test Nodes. It is nil-safe: a zero Node
-// still gets a usable value table.
+// activeAskTable uses the resident process's shared table when available.
+// A zero-value Node has its own table. The receiver must be non-nil.
 func (n *Node) activeAskTable() *hooks.ActiveAsks {
 	if n != nil && n.activeAsksShared != nil {
 		return n.activeAsksShared
@@ -667,10 +666,9 @@ func (n *Node) activeAskTable() *hooks.ActiveAsks {
 	return &n.activeAsks
 }
 
-// nodeRPC adapts domains that still live on Node. Each connection binds its
-// own receiver, using the same table and name checks as the command's bindings.
 var nodeBindings = map[methodName]func(*Node, *Methods){}
 
+// nodeRPC registers a handler with the command's name checks. Each connection binds its own Node.
 func nodeRPC[P, R any](name methodName, fn func(*Node, context.Context, P) (R, error)) {
 	name.mustAllow(false, fn != nil)
 	register(&nodeBindings, name, func(n *Node, methods *Methods) {

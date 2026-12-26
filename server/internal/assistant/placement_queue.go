@@ -427,7 +427,6 @@ func (s *Service) placementFallbackLoop(ctx context.Context) {
 	}
 }
 
-// sweepPendingPlacement runs one pass over persisted pending_placement tasks and returns when the next check is due.
 func placementBatchIndex(q *TaskQueue) int {
 	if q != nil && q.Placement != nil {
 		return q.Placement.BatchIndex
@@ -435,6 +434,7 @@ func placementBatchIndex(q *TaskQueue) int {
 	return 0
 }
 
+// sweepPendingPlacement checks persisted pending_placement tasks and returns the delay until the next check.
 func (s *Service) sweepPendingPlacement(ctx context.Context) time.Duration {
 	cctx, cancel := context.WithTimeout(ctx, taskFailTimeout)
 	defer cancel()

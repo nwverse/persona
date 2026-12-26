@@ -580,9 +580,6 @@ func ReadOnlyStageActive(p *assistantwire.RolePipeline) bool {
 	return activeReadOnlyStage(p)
 }
 
-// activeReworkTarget is the writable producing stage an active review/verify stage returns to when task_review
-// reworks it. It returns false for a writable stage (whose normal rework goes through the task's working agent) or
-// when no earlier writable stage exists.
 func activeReadOnlyStage(p *assistantwire.RolePipeline) bool {
 	if p == nil || p.Current < 0 || p.Current >= len(p.Stages) {
 		return false
@@ -591,6 +588,9 @@ func activeReadOnlyStage(p *assistantwire.RolePipeline) bool {
 	return st.Kind == assistantwire.RoleStageReview || st.Kind == assistantwire.RoleStageVerify || st.Contract.Verdict
 }
 
+// activeReworkTarget finds the nearest earlier writable stage for task_review. A read-only
+// stage with no such target blocks rework. A writable current stage returns false because
+// its rework goes through the task's working Agent.
 func activeReworkTarget(p *assistantwire.RolePipeline) (int, bool) {
 	if !activeReadOnlyStage(p) {
 		return -1, false

@@ -328,8 +328,6 @@ func (n *Node) forkMCPPolicy(recorded bool, source *agentMCPPolicy, launcher, cw
 	return &policy
 }
 
-// claudeRawMCPConfig keeps every server field as raw JSON. The display-oriented CLI capability parser deliberately
-// drops arguments, headers and environment values and must not be used to launch a server.
 type claudeRawProject struct {
 	Servers  map[string]json.RawMessage `json:"mcpServers"`
 	Disabled []string                   `json:"disabledMcpServers"`
@@ -339,6 +337,8 @@ type claudeRawProject struct {
 	EnableAllJSON bool     `json:"enableAllProjectMcpServers"`
 }
 
+// claudeRawMCPConfig preserves server definitions for launch. Never launch from the display parser,
+// which drops arguments, headers and environment values.
 type claudeRawMCPConfig struct {
 	Servers  map[string]json.RawMessage  `json:"mcpServers"`
 	Projects map[string]claudeRawProject `json:"projects"`

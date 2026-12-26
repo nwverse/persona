@@ -309,7 +309,7 @@ func (j *extJob) failed(method string, err error) error {
 	return transcriptionError(assistantwire.CodeTranscriptionFailed, "%s: the transcription's connection ended", method)
 }
 
-// lookup is job id of extension ext while it runs; its calls are serialized (the caller unlocks calls).
+// extTranscribeJob returns the extension's live job with calls locked. The caller must defer extTranscribeCallDone.
 func (c *Component) extTranscribeJob(method, ext, id string) (*extJob, error) {
 	t := c.host.Jobs()
 	t.mu.Lock()

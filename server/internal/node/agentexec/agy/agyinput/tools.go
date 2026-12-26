@@ -10,7 +10,6 @@ import (
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
-// ToolInput normalizes an Antigravity tool call name and arguments the same way as the companion projection.
 var toolNames = map[string]string{
 	"exit_plan_mode": "ExitPlanMode",
 	"run_command":    "Bash", "view_file": "Read", "read_file": "Read", "write_to_file": "Write", "write_file": "Write",
@@ -21,8 +20,7 @@ var toolNames = map[string]string{
 	"web_fetch": "WebFetch", "web_search": "WebSearch", "todo_write": "TodoWrite",
 }
 
-// agyDecodeArgString decodes one JSON string, closing a clipped prefix after
-// dropping any escape the exporter cut in half.
+// decodeArgString drops a partial escape before closing a clipped JSON string.
 func decodeArgString(value string, clipped bool) (string, bool) {
 	if !strings.HasPrefix(value, `"`) {
 		return "", false
@@ -284,6 +282,7 @@ func normalizeMultiEditArgs(args map[string]json.RawMessage) {
 	}
 }
 
+// ToolInput normalizes an Antigravity tool call name and arguments the same way as the companion projection.
 func ToolInput(name string, raw json.RawMessage, truncated bool) (string, json.RawMessage) {
 	if name == "" {
 		name = "tool"

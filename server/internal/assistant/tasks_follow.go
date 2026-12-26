@@ -62,13 +62,6 @@ func (s *Service) taskAgentsIn(ctx context.Context, t Todo, lists machineSession
 		s.sessions)
 }
 
-// sessionsReachedState lists machine's sessions, retrying a dropped or offline link a bounded number of times within
-// ctx. reached is false when the node could not be asked after the retries: the caller must not read that as
-// "the machine has no sessions". ErrNoDevice is deliberately different: the hub itself answers that it has no
-// such machine (it was removed from the hub's configuration), a definite answer rather than a flaky node — an
-// agent registered on a machine the hub no longer knows cannot still be waiting, so it answers with an empty
-// list and reached true. Retrying it would spend the budget and wrongly keep a needs notice for a machine gone
-// for good.
 func (s *Service) reachBounds() (int, time.Duration, time.Duration) {
 	return cmp.Or(max(s.tasks.reachAttempts, 0), agentReachAttempts),
 		cmp.Or(max(s.tasks.reachBackoff, 0), agentReachBackoff),
@@ -79,6 +72,9 @@ func (s *Service) machineFresh(machine string) bool {
 	return logicalhistory.CurrentConnectionFresh(s.devs, machine)
 }
 
+// sessionsReachedState returns reached=false for a stale connection or exhausted retries.
+// The session list remains unknown. A missing machine or ErrNoDevice is definitive
+// (reached=true, gone=true), so it must not keep a needs notice alive.
 func (s *Service) sessionsReachedState(ctx context.Context, machine string) (list []proto.Session, reached, gone bool) {
 	if s.devs != nil {
 		if _, ok := s.devs.Summary(machine); !ok {

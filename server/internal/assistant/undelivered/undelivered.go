@@ -254,9 +254,6 @@ func (c *Component) saveUndeliveredLocked() error {
 	return store.PutSetting(ctx, undeliveredKey, c.undelivered.st)
 }
 
-// KeepUndelivered is assistant.keep_undelivered: the hub could not deliver the owner's message p (nothing was typed),
-// or SendParams kept it behind older ones. It is kept and sent again later; the same message kept twice (the app
-// retried the same id) is kept once.
 type conversationDisabledHost interface {
 	ConversationDisabled(ctx context.Context, machine, session string) bool
 }
@@ -266,6 +263,9 @@ func conversationDisabled(ctx context.Context, host any, machine, session string
 	return ok && gate.ConversationDisabled(ctx, machine, session)
 }
 
+// KeepUndelivered handles assistant.keep_undelivered when the hub cannot deliver a message
+// or SendParams queues it behind older messages.
+// Retries with the same client_msg_id in the same session reuse the queued message.
 func (c *Component) KeepUndelivered(ctx context.Context, p assistantwire.KeepUndeliveredParams) (proto.UndeliveredMessage, error) {
 	id, _ := p.Params["client_msg_id"].(string)
 	if id == "" || p.SessionID == "" || p.MachineID == "" {
@@ -1191,16 +1191,14 @@ func (c *Component) dropKeptLocked(sid, mid string) {
 	}
 }
 
-// deliverKept sends kept message k as the owner sent it: SendParams again (what it runs on now, the live snapshot of
-// now), then the node's session.send under its own client_msg_id. A try that may have gone in before (the owner's
-// Retry after one in doubt) is looked for first. doubt: the send failed but may have gone in (no answer in time, the
-// link dropped, the manager stopping during it) and its line is not in the conversation yet; a failure before the
-// send, or a refusal, is no doubt.
 func paramString(p map[string]any, key string) string {
 	s, _ := p[key].(string)
 	return s
 }
 
+// deliverKept checks for prior delivery before retrying session.send with current parameters
+// and the original client_msg_id. After a send error, it reports doubt if the error is ambiguous
+// or the call context has ended, unless a lookup of the last three turns confirms delivery.
 func (c *Component) deliverKept(ctx context.Context, k KeptMessage) (doubt bool, resolvedLauncher string, err error) {
 	if !k.TriedAt.IsZero() && c.undeliveredLanded(k) {
 		c.host.RelayLaterOwnerOutcome(ctx, k.Session, k.ID, true)

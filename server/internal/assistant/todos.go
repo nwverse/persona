@@ -1242,7 +1242,6 @@ func (s *Service) todoView(ctx context.Context, id string) (json.RawMessage, err
 	return json.Marshal(s.withBrief(formatOwnedTodo(t)))
 }
 
-// taskOf is the task (a todo opened from an assistant conversation, still open) the agent mid/sid works for.
 // Cancelled reports whether the task is cancelled (by review, cancellation marker, or interaction). A legacy cancellation
 // is the compatible review marker plus its supervision verdict (#5732), or a failed start its supervisor cancelled after
 // it failed, from before #5322 closed one at the review (projection.CancelledFailedStart, #24264).
@@ -1280,6 +1279,7 @@ func (t Todo) AgentAborted(machineID, sessionID string) bool {
 	return false
 }
 
+// taskOf finds the open task that owns the Agent session (mid, sid) and has a nonempty Origin.
 func (s *Service) taskOf(ctx context.Context, mid, sid string) (Todo, bool) {
 	if s.ensureTodosLoaded(ctx) != nil {
 		return Todo{}, false
@@ -2323,9 +2323,6 @@ func (s *Service) linkTodoAgent(ctx context.Context, todoID, mid, sid, title, cw
 	return s.linkTodoAgentWithSourceAllowingDone(ctx, todoID, mid, sid, title, cwd, agent, "", "manual", "", false, runs...)
 }
 
-// linkTodoAgentOfDoneTask links the agent of a task that started while the user finished it, to that done todo: the
-// task keeps the agent (and shows it) instead of the start reading as failed, and the close loop (tasks_close.go)
-// retires it. Unlike linkTodoAgent, a finished todo is not refused.
 // newLinkedTodo files a quiet to-do with no conversation, title and notes, and links agent session sid on machine to
 // it (a launcher repair's): its id, "" when it could not be filed.
 func (s *Service) newLinkedTodo(ctx context.Context, title, notes, machine, sid, cwd, agent string) (string, error) {
@@ -2336,6 +2333,8 @@ func (s *Service) newLinkedTodo(ctx context.Context, title, notes, machine, sid,
 	return todo.ID, err
 }
 
+// linkTodoAgentOfDoneTask handles a task finishing while its Agent starts.
+// Keep the Agent visible for the close loop to retire instead of reporting a failed start.
 func (s *Service) linkTodoAgentOfDoneTask(ctx context.Context, todoID, mid, sid, title, cwd, agent string, runs ...*db.TodoRun) error {
 	return s.linkTodoAgentWithSourceAllowingDone(ctx, todoID, mid, sid, title, cwd, agent, "", "manual", "", true, runs...)
 }

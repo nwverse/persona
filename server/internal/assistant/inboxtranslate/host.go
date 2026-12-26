@@ -17,24 +17,22 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// Host is what translation takes from the rest of the assistant: the platform's base and routes, and what it asks of
-// the other parts, each the root Service's member it names (docs/server/architecture.md "The assistant root package").
-// kernel/assembly/workflows.go implements it.
+// Host supplies the assistant services used by Inbox translation.
+// The implementation lives in kernel/assembly/workflows.go
+// (docs/server/architecture.md "The assistant root package").
 type Host interface {
 	platform.Base
 	platform.Routes
 
-	// MailBody is Service.inboxMailBody: one mail read in full by the hub (1 uses).
+	// MailBody reads the full message through Service.inboxMailBody.
 	MailBody(ctx context.Context, ref assistantwire.InboxMailRef) (assistantwire.InboxMailMessage, error)
-	// MailGeneration is the root host's folder generation, which goes up each time the server renumbers its
-	// messages, so a translation kept by a message's UID is never another message's (1 uses).
+	// MailGeneration returns the folder generation used in MailFresh's cache key.
+	// It advances when a known UIDVALIDITY changes to another known value.
 	MailGeneration(folder string) uint32
-	// ModelJSON is Service.inboxModelJSON: purpose's model asked for a JSON object into out (2 uses).
+	// ModelJSON decodes the selected model's JSON reply into out (Service.inboxModelJSON).
 	ModelJSON(ctx context.Context, purpose string, system string, input string, maxTokens int, out any) error
-	// Models is Service.models (2 uses).
 	Models() *models.Component
-	// StoredMailTranslation is the root host's translation an inbox item keeps of this mail, made by the model
-	// fingerprint names (1 uses).
+	// StoredMailTranslation looks up the Inbox item's translation for the given model fingerprint.
 	StoredMailTranslation(ctx context.Context, ref assistantwire.InboxMailRef, target string, fingerprint string) (MailTranslation, bool)
 }
 

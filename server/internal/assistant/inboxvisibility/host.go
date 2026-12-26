@@ -17,23 +17,21 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// Host is what the visibility boundary takes from the rest of the assistant: the platform's base, and what it asks of
-// the other parts, each the root Service's member it names, narrowed to the values the boundary reads
-// (docs/server/architecture.md "The assistant root package"). The root's inbox_visibility.go implements it.
+// Host supplies the assistant services used by Inbox visibility checks.
+// The assistant root implements it in inbox_visibility.go
+// (docs/server/architecture.md "The assistant root package").
 type Host interface {
 	platform.Base
 
-	// InboxConfigFresh is Service.inboxConfigFresh: the Inbox's configuration read now, not the display cache's, since
-	// the boundary authorizes a read with it (2 uses).
+	// InboxConfigFresh reads the current settings because they authorize access. The display cache can be stale.
 	InboxConfigFresh(ctx context.Context) (assistantwire.InboxConfig, error)
-	// IsInboxModelCall is Service.isInboxModelCall: whether the call comes from a conversation the Inbox started
-	// (2 uses).
+	// IsInboxModelCall returns true for Inbox origins and when the origin book cannot be read.
 	IsInboxModelCall(ctx context.Context, machine string, session string, originHint string) bool
 	// ToolPreflight says whether the provider of tool name declares the boundary's own group-type preflight (the
-	// extension manager's InboxVisibilityPreflight); false when the manager cannot say (2 uses).
+	// extension manager's InboxVisibilityPreflight); false when the manager cannot say.
 	ToolPreflight(name string) bool
 	// ToolSource is the source an extension's tool reads, as the extension manager resolves it (its
-	// InboxVisibilitySource); false when the manager cannot resolve it (1 use).
+	// InboxVisibilitySource); false when the manager cannot resolve it.
 	ToolSource(name string) (source string, ok bool)
 }
 

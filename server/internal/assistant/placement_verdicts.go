@@ -251,14 +251,14 @@ func placementSchedulerWarnings(tasks []PlanTask) []string {
 	return out
 }
 
-// enforcePlacementMachineVerdict applies scheduler policy before a session start. Existing machine health and
-// reachability checks remain independent. Only an explicit, justified force can override blocked; throttled is advisory.
 // preflightPlacementMachineVerdict refuses a blocked request before planning can reroute it. A justified force is
 // audited only if the plan actually starts, not when a card is merely created.
 func (s *Service) preflightPlacementMachineVerdict(ctx context.Context, t *PlanTask, machine string, collectWarning bool) error {
 	return s.enforcePlacementMachineVerdictMode(ctx, t, machine, collectWarning, false)
 }
 
+// enforcePlacementMachineVerdict checks the machine before launch. Throttling is advisory.
+// Only an explicit, justified force can override a block. Health and reachability checks still apply.
 func (s *Service) enforcePlacementMachineVerdict(ctx context.Context, t *PlanTask, machine string, collectWarning bool) error {
 	return s.enforcePlacementMachineVerdictMode(ctx, t, machine, collectWarning, true)
 }

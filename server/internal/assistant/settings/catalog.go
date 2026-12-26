@@ -96,11 +96,10 @@ func ManagerEntry(key string, actions []string) assistantwire.Setting {
 	return entry
 }
 
-// CatalogKeys returns every key described by the manager settings catalog, sorted. It lets guards verify that each
-// catalog entry is actually bound to the settings tool instead of remaining catalog-only.
 // RequireOwnerAcceptanceKey makes every accepted task review wait for the owner's own Pass (#38708).
 const RequireOwnerAcceptanceKey = "tasks.require_owner_acceptance"
 
+// CatalogKeys returns sorted keys so guards can check that every entry is bound to the settings tool.
 func CatalogKeys() []string {
 	catalog := managerCatalog()
 	keys := make([]string, 0, len(catalog))

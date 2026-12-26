@@ -75,14 +75,15 @@ func skillArtifactID(target skillImportTarget, name string) assistantwire.Proven
 	return assistantwire.BuildProvenanceArtifactID(assistantwire.ArtifactKindSharedSkill, skillProvenanceScope(target), name)
 }
 
-// ImportSkill answers POST /api/v1/skills/import, which the skill-import kernel module registers: a full-access caller's preview, install,
-// cancel, undo or status of a skill ZIP on the assistant's computer, in the assistant's directory there.
 // RoutesOn registers the web import route through r. Production supplies the kernel-backed route port; component
 // tests supply their fake Host.
 func (c *Component) RoutesOn(r platform.Routes) {
 	r.Handle("POST /api/v1/skills/import", c.ImportSkill)
 }
 
+// ImportSkill handles POST /api/v1/skills/import for full-access callers. It supports preview,
+// install, cancellation, undo and status checks for a skill ZIP
+// in the assistant's directory on its computer.
 func (c *Component) ImportSkill(w http.ResponseWriter, r *http.Request) {
 	if !requestrole.Full(r) {
 		apierr.Write(w, http.StatusForbidden, errors.New(http.StatusText(http.StatusForbidden)))
