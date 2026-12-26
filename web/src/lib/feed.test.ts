@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { t } from "../i18n";
 import {
+  applyDraftReceipt,
   answeredItems,
   cardFiled,
   cardSent,
@@ -14,13 +15,13 @@ import {
   loadEarlierFeed,
   loadFeed,
   loadToday,
+  markDraftSent,
   mergeInto,
   onFeedClearFloor,
   quickResult,
   receiptState,
   recordPlanDecision,
   sendRouted,
-  receiveFeedItems,
   setFeedClearFloor,
   setRoute,
   startFailure,
@@ -330,9 +331,9 @@ describe("negotiated feed windows", () => {
 
   describe("a chat that was cleared, with a hub that counts its cards", () => {
     const floor = at("35");
-    const open = async (conversation: string, after: FeedItem[]) => {
+    const open = async (conversation: string, after: FeedItem[], tie: Partial<FeedItem> = {}) => {
       const counted = (id: string, minute: string, causal_seq: number, causal_epoch: number): FeedItem => ({ ...item(conversation, id, minute), causal_seq, causal_epoch });
-      const before = counted("before", "30", 1, 1), rows = after.map((card) => ({ ...card, conversation }));
+      const before = { ...counted("before", "30", 1, 1), ...tie }, rows = after.map((card) => ({ ...card, conversation }));
       let cleared = false;
       setup(conversation, (query) => Response.json(!cleared ? { items: [before], watermark: at("31") }
         : query.has("before_clear") ? { items: [before], next_cursor: "", clear_floor_at: floor, clear_floor_seq: 9 }
@@ -355,9 +356,27 @@ describe("negotiated feed windows", () => {
 
     it.each([["a card that names no row", {}], ["a card that names its row", { after_item_id: "u1", turn_id: "u1" }]])("leaves out %s from before the clear when it is pushed again", async (_, tie) => {
       const conversation = `tail-clear-again-${Object.keys(tie).length}`;
-      const { before, shown } = await open(conversation, [later]);
+      const { before, shown } = await open(conversation, [later], tie);
       await loadFeed(conversation);
-      receiveFeedItems([{ ...before, ...tie, body: { sent_at: at("50") } }, { ...later, conversation, id: "new", at: at("50"), causal_seq: 4 }]);
+      expect(shown()).toEqual(["later"]);
+      let socket!: { onmessage?: (message: { data: string }) => void };
+      vi.stubGlobal("location", { protocol: "http:", host: "localhost" });
+      vi.stubGlobal("WebSocket", class {
+        onmessage?: (message: { data: string }) => void;
+        constructor() { socket = this; }
+        close() {}
+      });
+      connect();
+      try {
+        for (const pushed of [{ ...before, body: { sent_at: at("50") } }, { ...later, conversation, id: "new", at: at("50"), causal_seq: 4 }]) {
+          socket.onmessage?.({ data: JSON.stringify({ type: "assistant_feed", item: pushed, manager: manager.id }) });
+        }
+      } finally {
+        disconnect();
+      }
+      expect(shown()).toEqual(["later", "new"]);
+      markDraftSent(before, "Sent from the part before the clear");
+      applyDraftReceipt(before, before.body, { ...before, body: { sent_at: at("51") } }, manager.id);
       expect(shown()).toEqual(["later", "new"]);
       await loadFeed(conversation);
       expect(shown()).toEqual(["later", "new"]);

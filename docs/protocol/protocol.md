@@ -8430,8 +8430,8 @@ duplicates, pagination and reconnect converge on one server-assigned sequence an
 `after_item_id` anchors a card to the turn or item that caused it; a card anchored to the turn's user item renders
 after the assistant reply of that turn and before the next user item (`U7-CAUSAL-PRECEDENCE`). Cards whose anchor is
 not in the loaded transcript window stay held until the page that contains it arrives (`U7-ANCHOR-RESOLUTION`), or
-until the transcript has settled with nothing left to load (`U7-SETTLED-LIVENESS`). Few cards name an item: notices
-about a turn do, task and plan cards do not. A card without an anchor keeps its place by its time, like a legacy one,
+until the transcript has settled with nothing left to load (`U7-SETTLED-LIVENESS`). Few cards that a chat draws
+name an item: notices about a turn do, task and plan cards do not. A card without an anchor keeps its place by its time, like a legacy one,
 whether or not it carries `causal_seq`; a client neither holds it nor moves it after a newer message.
 
 #### Clear floor and branch rewind for the feed

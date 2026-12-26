@@ -652,8 +652,8 @@ export function useFeedClearFloorSeq(conversation: string | undefined): number |
 }
 
 /** Whether a card says which row of the transcript it belongs after. Its counter alone (causal_seq) gives it no place: a
- *  hub counts every card, and few name a row; no task or plan card does. A card that names none stands where its time puts
- *  it and is never held. */
+ *  hub counts every card, and few that the chat draws name a row; no task or plan card does. A card that names none stands
+ *  where its time puts it and is never held. */
 const namesItsRow = (item: FeedItem): boolean => Boolean(item.after_item_id);
 
 /** Reset the default and expanded cursors and snapshots when a newer clear boundary becomes known. The cards
