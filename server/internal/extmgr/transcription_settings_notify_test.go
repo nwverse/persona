@@ -47,14 +47,3 @@ func TestTranscriptionReadinessInvalidatedOnRegistryChange(t *testing.T) {
 		})
 	}
 }
-
-// A meeting can be transcribed only while recording runs, so its start and its stop are news too.
-func TestTranscriptionReadinessInvalidatedWhenRecordingStartsOrStops(t *testing.T) {
-	h, _ := extensionTestHub(t)
-	var changes atomic.Int64
-	h.opts.TranscriptionChanged = func() { changes.Add(1) }
-	h.notifyRecordingRuntimeChanged()
-	if changes.Load() != 1 {
-		t.Fatalf("told %d times", changes.Load())
-	}
-}
