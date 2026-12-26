@@ -197,7 +197,7 @@ func TestNodeResources(t *testing.T) {
 	}
 }
 
-// builtVersions are what the build scripts make of a version: git describe's, and the minute of the build.
+// builtVersions are what the builds make of a version: git describe's and the minute of the build, or a channel's.
 var builtVersions = []string{
 	"v0.27.0", "v0.27.0-beta.1", "v0.27.0-beta.12-202612260559",
 	"v0.27.0-beta.1-903-g5ba965eb08e-202612250711",
@@ -205,6 +205,7 @@ var builtVersions = []string{
 	"v0.27.0-beta.1-1321-g202a39ab29f-202612260559",
 	"v0.27.0-beta.1-10000-g1234567890-202701010000",
 	"v0.27.0-beta.1-10000-gabcdefabcd-dirty-202701010000",
+	"web-dev-202a39ab297c-202612260559", "master-202a39ab297c-202612260559",
 }
 
 // Everything a program sends says which build sent it, however many commits it is past its tag. A node's spans say the
@@ -241,11 +242,15 @@ func TestBuiltVersionLeaves(t *testing.T) {
 	if got := e.Text("asked for " + long); strings.Contains(got, "g202a39ab297") {
 		t.Errorf("free text left with it: %q", got)
 	}
-	for _, not := range []string{long + "-" + userName, "v0.27.0-beta.1-1321-g202a39ab297-13800138000", "v0.27.0-1321-gsk1234567890abcdef-202612260559",
-		"0.27.0-beta.1-1321-g202a39ab297-202612260559"} {
+	for _, not := range []string{long + "-" + userName, long + "-13800138000", "v0.27.0-1321-gsk1234567890abcdef-202612260559",
+		"0.27.0-beta.1-1321-g202a39ab297-202612260559", "nightly-202a39ab297c-202612260559"} {
 		var r Run
-		if got, ok := r.resource("persona-hub", not, "", none).Set().Value("service.version"); ok && got.AsString() == not && !e.String("service.version", not) {
-			t.Errorf("%q left as a version", not)
+		if got, ok := r.resource("persona-hub", not, "", none).Set().Value("service.version"); ok {
+			t.Errorf("%q left as the hub's version %q", not, got.AsString())
+		}
+		var n nodeResources
+		if got := resourceText(n.of(resource.NewSchemaless(), not)); got != "service.name=persona-node" {
+			t.Errorf("%q left as a node's version: %s", not, got)
 		}
 	}
 }

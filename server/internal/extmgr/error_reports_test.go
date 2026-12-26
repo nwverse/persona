@@ -116,6 +116,12 @@ func TestErrorReports(t *testing.T) {
 	if code, out := call(t, mux, "POST", "/api/v1/error-reports", master, report); code != 202 || out["accepted"] != float64(0) {
 		t.Fatalf("the same id again is a retry: %d %v", code, out)
 	}
+	for _, source := range ownErrorSources { // an app that says it is one of Persona's own programs, to have its text let through
+		claim := `{"reports": [{"id": "claims-` + source + `", "release": "` + built + `", "source": "` + source + `", "kind": "log", "level": "error", "message": "an app cannot speak for it"}]}`
+		if code, out := call(t, mux, "POST", "/api/v1/error-reports", master, claim); code != 202 || out["accepted"] != float64(0) {
+			t.Errorf("an app's report as %s: %d %v", source, code, out)
+		}
+	}
 	hub, _ := json.Marshal(extwire.ErrorReports{Reports: []wire.ErrorReport{
 		{ID: "h1", Release: built, Source: "hub", Kind: "log", Level: "error", Time: "2026-11-06T09:00:01Z", Message: "inbox: round failed: dial tcp 198.51.100.20:443: timeout"},
 		{ID: "h2", Source: "web", Kind: "log", Level: "error", Time: "2026-11-06T09:00:01Z", Message: "the hub cannot speak for an app"}}})
