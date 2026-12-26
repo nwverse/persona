@@ -6749,7 +6749,7 @@ final class AppModel {
         _ = applySwitchPlan(to: &msg, key: key, isOwnerComposer: isOwnerComposer)
         #endif
         store.pending.append(msg)
-        saveOutbox()
+        saveSent()
         Haptics.tap()
         if msg.state == .waiting { flushOutbox() } else { deliver(key, msg) }
         return true
@@ -7602,7 +7602,7 @@ final class AppModel {
         let store = chat(key)
         store.pending.append(msg)
         store.beginSendFeedback(msg)
-        saveOutbox()
+        saveSent()
         let outcome = await sendPending(key, msg, clearDraft: clearDraft)
         let settled = settleSend(key, msg.id, outcome) ?? outcome
         if settled == .sent {

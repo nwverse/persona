@@ -121,6 +121,29 @@ struct UnsentMessageTests {
         #expect(next.chat(key).pending.map(\.state) == [.sent])
     }
 
+    /// Killed the moment after Send, before a save that waits for more changes would run: the next launch has the message and
+    /// sends it, once.
+    @Test(arguments: [false, true]) func aMessageIsKeptFromTheMomentItIsSent(handOff: Bool) async throws {
+        let chat = Transcript(), hub = hub(chat), first = try app(hub)
+        if handOff {
+            let sending = Task { await first.sendForHandOff(key, text: "继续") }
+            defer { sending.cancel() }
+            while first.chat(key).pending.isEmpty { await Task.yield() }
+        } else {
+            #expect(first.sendNow(key, text: "继续"))
+        }
+        let written = try #require(first.chat(key).pending.first)
+        await CacheWrites.drain() // what was handed to the disk by now, and nothing a timer would still add
+
+        let next = try app(hub)
+        defer { finish(first, next) }
+        next.restoreOutbox()
+        try #require(next.chat(key).pending.map(\.id) == [written.id], "killed right after Send, the app lost the message")
+        first.outboxRetry.values.forEach { $0.cancel() }
+        try await reconnect(next, hub)
+        #expect(hub.sent("POST", messages).count == 1 && next.chat(key).pending.map(\.state) == [.sent])
+    }
+
     /// The chat is open: its backlog comes before the outbox goes (`ConnectionStatus.onCaughtUp`).
     @Test(arguments: [false, true]) func anOpenChatsBacklogDoesNotTakeIt(killed: Bool) async throws {
         let shown = #"{"from":"user","text":"Plan a weekend trip.","state":"shown"},{"from":"agent","text":"Saturday hike, Sunday museum."}"#

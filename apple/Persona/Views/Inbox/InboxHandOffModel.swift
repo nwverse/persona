@@ -679,7 +679,7 @@ extension AppModel {
                                      sourcePairing: registry.primary(group)?.id)
         }
         chat(key).pending.append(msg)
-        saveOutbox()
+        saveSent()
         let outcome = await sendPending(key, msg)
         settleSend(key, msg.id, outcome)
         if outcome == .sent { return handOffSent(key, msg) }

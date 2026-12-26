@@ -414,6 +414,14 @@ extension AppModel {
         outboxWriter.run { [weak self] in self?.writeOutbox() }
     }
 
+    /// A message the person just sent is written at once, not with the burst's one save 0.3 s later (`outboxWriter`): the app
+    /// killed in between came back without it, gone from the chat with nothing to send again. The main actor only lists what
+    /// waits; the encoding and the file are the cache queue's (`CacheWrites`).
+    func saveSent() {
+        saveOutbox()
+        outboxWriter.flush()
+    }
+
     /// The first dispatch and debounced saves must reach disk in order, even for a large outbox.
     func writeOutbox() {
         let list = Set(chats.keys).union(echoed.keys).flatMap { key in outboxMessages(key).map { OutboxEntry(key: key, message: $0) } }
