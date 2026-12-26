@@ -13222,6 +13222,15 @@ type RepoPRStatusParams struct {
 	CanonicalURL string `json:"canonical_url"`
 }
 
+// RepoPRReadiness: whether an open pull request is still a draft or ready to be reviewed and merged.
+const (
+	RepoPRReadinessDraft = "draft"
+	RepoPRReadinessReady = "ready"
+)
+
+// RepoPRReadinesses are the values of RepoPRReadiness, in order.
+var RepoPRReadinesses = []string{"draft", "ready"}
+
 // RepoPRStatusResult: the pull request's state; the rest when the source says it. A value that breaks its rule is
 // dropped, a state outside the enum fails the answer.
 type RepoPRStatusResult struct {
@@ -13238,6 +13247,11 @@ type RepoPRStatusResult struct {
 	Author string `json:"author,omitempty"`
 	// Whether the account the program uses opened it; left out when it cannot tell.
 	ViewerIsAuthor *bool `json:"viewer_is_author,omitempty"`
+	// Whether an open request is a draft; left out when the source does not say, which leaves it unknown. Dropped on one
+	// that is closed or merged.
+	Readiness string `json:"readiness,omitempty"`
+	// When it merged, an RFC 3339 time (merged only).
+	MergedAt string `json:"merged_at,omitempty"`
 }
 
 // DeployErrorCode: error.code a verifier answers besides the base ErrorCode: not_found (target environment or

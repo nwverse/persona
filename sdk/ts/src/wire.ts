@@ -13664,6 +13664,12 @@ export interface RepoPRStatusParams {
 }
 
 /**
+ * Whether an open pull request is still a draft or ready to be reviewed and merged.
+ */
+export type RepoPRReadiness = "draft" | "ready" | (string & {});
+export const REPO_PRREADINESSES = ["draft", "ready"] as const;
+
+/**
  * The pull request's state; the rest when the source says it. A value that breaks its rule is dropped, a state
  * outside the enum fails the answer.
  */
@@ -13681,6 +13687,13 @@ export interface RepoPRStatusResult {
   author?: string;
   /** Whether the account the program uses opened it; left out when it cannot tell. */
   viewer_is_author?: boolean;
+  /**
+   * Whether an open request is a draft; left out when the source does not say, which leaves it unknown. Dropped on
+   * one that is closed or merged.
+   */
+  readiness?: RepoPRReadiness;
+  /** When it merged, an RFC 3339 time (merged only). */
+  merged_at?: string;
 }
 
 /**

@@ -142,6 +142,18 @@ func serveRepositoryProviderExtensionForTest() {
 							BaseRef: "main", Author: "someone\nelse", ViewerIsAuthor: &yes}, nil
 					case "8":
 						return wire.RepoPRStatusResult{State: "draft"}, nil
+					case "10":
+						return wire.RepoPRStatusResult{State: "open", Readiness: "draft", MergedAt: "2026-12-01T08:00:00Z"}, nil
+					case "11":
+						return wire.RepoPRStatusResult{State: "open", Readiness: "ready"}, nil
+					case "12":
+						return wire.RepoPRStatusResult{State: "merged", Readiness: "draft", MergedAt: "2026-12-01T08:00:00.5+08:00"}, nil
+					case "13":
+						return wire.RepoPRStatusResult{State: "merged", MergedAt: "yesterday"}, nil
+					case "15":
+						return wire.RepoPRStatusResult{State: "open", Readiness: "blocked"}, nil
+					case "14":
+						return wire.RepoPRStatusResult{State: "closed", Readiness: "draft", MergedAt: "2026-12-01T08:00:00Z"}, nil
 					}
 					return wire.RepoPRStatusResult{State: "open", MergeCommit: "abc1234"}, nil
 				}
@@ -681,6 +693,35 @@ func TestRepositoryProviderPRStatus(t *testing.T) {
 	}
 	if repoCalls(out) != sent {
 		t.Fatal("a link off its hosts was sent")
+	}
+}
+
+// repo.pr_status's optional readiness and merged_at (#38391): each counts only in the state it belongs to, a time that is not
+// one is dropped, and a program that leaves both out answers as it did before they existed
+// (TestRepositoryProviderPRStatus: the whole status, compared).
+func TestRepositoryProviderPRStatusReadinessAndMergeTime(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	installRepositoryProviderPackage(t, h, h.routes(), prStatusCapability)
+	waitRepositoryProviderUp(t, h)
+	for _, c := range []struct {
+		name, number string
+		want         repository.ReviewStatus
+	}{
+		{"a draft, not merged yet", "10", repository.ReviewStatus{State: "open", Draft: true, DraftKnown: true}},
+		{"open and not a draft", "11", repository.ReviewStatus{State: "open", DraftKnown: true}},
+		{"open with a word outside the set", "15", repository.ReviewStatus{State: "open"}},
+		{"open, nothing said about a draft", "9", repository.ReviewStatus{State: "open"}},
+		{"merged", "12", repository.ReviewStatus{State: "merged", TerminalAt: time.Date(2026, 12, 1, 0, 0, 0, 5e8, time.UTC)}},
+		{"merged at no time", "13", repository.ReviewStatus{State: "merged"}},
+		{"closed", "14", repository.ReviewStatus{State: "closed"}},
+	} {
+		got, err := h.RepositoryPRStatus(context.Background(), acmeProvider, "https://code.acme.test/team/ok/-/merge_requests/"+c.number)
+		if !got.TerminalAt.IsZero() {
+			got.TerminalAt = got.TerminalAt.UTC()
+		}
+		if err != nil || !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: %+v %v, want %+v", c.name, got, err, c.want)
+		}
 	}
 }
 
