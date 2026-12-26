@@ -1701,8 +1701,11 @@ export class ClientConnectionController {
           const transport = repo.transport;
           const current = (): boolean => this.model.owns(generation, scope) && this.repository === repo &&
             repo.transport === transport && this.model.connected && this.model.viewerRole === 'full';
-          void this.host.placementReads().connect(data, this.model.profile.hubId, async (view: string, timeline?: boolean): Promise<Record<string, Object> | undefined> => {
-            const value = current() ? await repo.publicUIPlacements(view, timeline === true) : undefined;
+          void this.host.placementReads().connect(data, this.model.profile.hubId, async (view: string,
+            timelineOrResolvedHost?: boolean | string, resolvedHost?: string): Promise<Record<string, Object> | undefined> => {
+            const timeline = timelineOrResolvedHost === true;
+            const host = typeof timelineOrResolvedHost === 'string' ? timelineOrResolvedHost : resolvedHost;
+            const value = current() ? await repo.publicUIPlacements(view, timeline, host ?? '') : undefined;
             return current() ? value : undefined;
           }, async (patch: UIPlacementPatch, view: string, timeline?: boolean): Promise<Record<string, Object> | undefined> => {
             const value = current() ? await repo.patchPublicUIPlacements(patch, view, timeline === true) : undefined;

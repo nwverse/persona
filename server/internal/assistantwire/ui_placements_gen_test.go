@@ -144,6 +144,38 @@ func TestUIPlacementConvergenceFixturesRoundTrip(t *testing.T) {
 					Rejection UIPlacementRejection `json:"rejection"`
 				}
 				roundTrip(t, sample.Expected, &expected)
+				keys := map[string]struct{}{}
+				for _, change := range expected.Plan.Changes {
+					if !change.Leaf.Valid() {
+						t.Fatalf("invalid plan change leaf %q", change.Leaf)
+					}
+					if _, dup := keys[change.Key]; dup {
+						t.Fatalf("duplicate plan key %q", change.Key)
+					}
+					keys[change.Key] = struct{}{}
+					switch change.Leaf {
+					case UIPlacementLeafVariant:
+						if change.Target.Variant == "" || change.Target.EntryVariant != "" {
+							t.Fatalf("region variant change must use typed Variant only: %+v", change.Target)
+						}
+					case UIPlacementLeafEntryVariant:
+						if change.Target.EntryVariant == "" || change.Target.Variant != "" {
+							t.Fatalf("entry variant change must use typed EntryVariant only: %+v", change.Target)
+						}
+					}
+				}
+				for _, change := range expected.Plan.TimelineChanges {
+					if !change.ClassID.Valid() || !change.Target.Valid() || !change.State.Valid() {
+						t.Fatalf("invalid timeline plan change: %+v", change)
+					}
+					if change.Current != "" && !change.Current.Valid() {
+						t.Fatalf("invalid timeline plan current position: %+v", change)
+					}
+					if _, dup := keys[change.Key]; dup {
+						t.Fatalf("duplicate timeline plan key %q", change.Key)
+					}
+					keys[change.Key] = struct{}{}
+				}
 				if expected.Rejection.Code != UIPlacementRejectCodePlanConflict || !expected.Rejection.Reread {
 					t.Fatalf("unexpected plan rejection: %+v", expected.Rejection)
 				}

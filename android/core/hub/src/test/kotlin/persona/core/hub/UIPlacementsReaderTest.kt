@@ -1098,11 +1098,33 @@ class UIPlacementsReaderTest {
         assertNoRequests()
     }
 
+    @Test fun publicTimelineV2NegotiatesTimelineQueryAndMarksSnapshot() = withHub(
+        presentation = true,
+        extraFeatures = listOf("ui_placements_timeline_v2"),
+    ) {
+        val query = "?view=ui_placements_entry_presentation_v1&timeline=1"
+        request("GET", query)
+        val snap = ready()
+        assertTrue(snap.entryPresentation)
+        assertTrue(snap.timelineV2)
+        assertNoRequests()
+    }
+
+    @Test fun publicTimelineV1WithoutV2RequestsTimelineButDoesNotSetTimelineV2() = withHub(
+        extraFeatures = listOf("ui_placements_timeline_v1"),
+    ) {
+        request("GET", "?timeline=1")
+        val snap = ready()
+        assertEquals(false, snap.timelineV2)
+        assertNoRequests()
+    }
+
     private fun withHub(
         capable: Boolean = true,
         privateManager: String? = null,
         announceOwner: Boolean = capable,
         presentation: Boolean = false,
+        extraFeatures: List<String> = emptyList(),
         block: suspend LiveHub.() -> Unit,
     ) = runBlocking(RequestManager("shown-assistant")) {
         val requests = Channel<RecordedRequest>(Channel.UNLIMITED)
@@ -1114,6 +1136,7 @@ class UIPlacementsReaderTest {
         val features = JsonCodec.encodeToString(buildList {
             if (capable) add("ui_placements_v1")
             if (presentation) add("ui_placements_entry_presentation_v1")
+            addAll(extraFeatures)
         })
         val ownerField = if (announceOwner) ""","ui_placements_owner":${ownerJson(owner)}""" else ""
         MockWebServer().use { server ->

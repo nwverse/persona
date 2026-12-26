@@ -6,7 +6,8 @@ import { buildOverallAdoptionPatch, COMPACT_FOCUS_PRESET_ID, planOverallLayoutAd
 import type { OverallAdoptionIdentity, UIPlacementFormFactor, UIPlacementRegion } from './UIPlacementProjection';
 import type { UIPlacementConfirmation, UIPlacementLayout, UIPlacementOp, UIPlacementPatch, UIPlacementPresetID, UIPlacementRecommendation } from '../models/UIPlacementsWire';
 
-type FetchPlacement = (view: string, timeline?: boolean) => Promise<Record<string, Object> | undefined>;
+type FetchPlacement = (view: string, timelineOrResolvedHost?: boolean | string,
+  resolvedHost?: string) => Promise<Record<string, Object> | undefined>;
 type PatchPlacement = (patch: UIPlacementPatch, view: string, timeline?: boolean) => Promise<Record<string, Object> | undefined>;
 type PlacementWriteOutcome = 'ready' | 'conflict' | 'failed';
 // 'blocked' is a precondition failure (no live writable read or stale revision); 'unavailable' covers
@@ -40,6 +41,7 @@ function cacheKey(access: UIPlacementAccess): string {
     access.view ?? '',
     access.timeline ? '1' : '',
     access.timelineV2 ? '2' : '',
+    access.resolvedHost ?? '',
   ]);
 }
 
@@ -91,6 +93,7 @@ export class UIPlacementReads {
       view: access.owner.kind === 'hub_public' ? access.view : '',
       timeline: access.owner.kind === 'hub_public' && access.timeline === true,
       timelineV2: access.owner.kind === 'hub_public' && access.timelineV2 === true,
+      resolvedHost: access.owner.kind === 'hub_public' && access.view ? access.resolvedHost : undefined,
       reading: false, writing: false, invalidated: false };
     this.active = connection;
     if (connection.available) await this.refresh(connection);
@@ -120,6 +123,7 @@ export class UIPlacementReads {
       view: connection.view,
       timeline: connection.timeline,
       timelineV2: connection.timelineV2,
+      resolvedHost: connection.resolvedHost,
       reading: false, writing: false, invalidated: false };
     this.active = replacement;
     if (available) await this.refresh(replacement);
@@ -263,9 +267,11 @@ export class UIPlacementReads {
 
   private accept(connection: PlacementConnection, value: UIPlacementRead): void {
     if (connection.view) value.entryPresentation = true;
+    else delete value.effective;
     if (connection.timelineV2) value.timelineV2 = true;
     else delete value.timelineV2;
     if (!connection.timeline) delete value.effectiveTimeline;
+    if (!connection.resolvedHost) delete value.resolved;
     connection.current = value;
     if (connection.owner.kind === 'hub_public') this.publicCache.set(cacheKey(connection), value);
     this.publish(value);
@@ -284,7 +290,9 @@ export class UIPlacementReads {
         let value: UIPlacementRead | undefined;
         let fallback: UIPlacementEditorStatus = 'unavailable';
         try {
-          value = decodePlacementRead(await connection.read(connection.view ?? '', connection.timeline), connection.owner);
+          const timelineOrResolvedHost = connection.timeline ? true : connection.resolvedHost;
+          const raw = await connection.read(connection.view ?? '', timelineOrResolvedHost, connection.resolvedHost);
+          value = decodePlacementRead(raw, connection.owner);
         } catch (error) {
           const status = (error as PlacementFailure | undefined)?.status;
           if (status === 404 || status === 405 || status === 501) fallback = 'legacy';

@@ -290,6 +290,10 @@ export struct ConversationLayoutSettings {
   }
 
   private onCancel(): void {
+    if (this.timelineTakeoverOpen) {
+      this.timelineTakeoverOpen = false;
+      this.timelinePendingEdit = undefined;
+    }
     this.overallOpen = false;
   }
 
@@ -311,6 +315,10 @@ export struct ConversationLayoutSettings {
   }
 
   private async onConfirm(): Promise<void> {
+    if (this.timelineTakeoverOpen) {
+      await this.confirmTimelineTakeover();
+      return;
+    }
     const plan = this.overallRecommendationPlan;
     if (!plan || this.overallApplying || this.overallSelected.length === 0) {
       this.overallError = 'conversation_layout_recommendation_empty';
@@ -899,24 +907,22 @@ export struct ConversationLayoutSettings {
           Row({ space: Tokens.gap }) {
             this.rowTitle(tr('timeline_takeover_keep_inactive'))
             Blank().layoutWeight(1)
-            Toggle({ type: ToggleType.Switch, isOn: this.timelineKeepInactive })
+            Checkbox({ name: 'settings.timeline-takeover.keep-inactive' })
+              .select(this.timelineKeepInactive)
               .selectedColor(Colors.action)
               .enabled(!this.timelineApplying)
               .accessibilityText(tr('timeline_takeover_keep_inactive'))
-              .onChange((isOn: boolean) => { this.timelineKeepInactive = isOn; })
+              .onChange((selected: boolean) => { this.timelineKeepInactive = selected; })
               .id('settings.timeline-takeover.keep-inactive')
           }.width('100%').padding(Tokens.inset).backgroundColor(Colors.surface).borderRadius(Tokens.card)
         }
         Row({ space: Tokens.gap }) {
           Button(tr('cancel')).attributeModifier(ButtonStyles.secondary).layoutWeight(1)
             .enabled(!this.timelineApplying)
-            .onClick(() => {
-              this.timelineTakeoverOpen = false;
-              this.timelinePendingEdit = undefined;
-            })
+            .onClick(() => this.onCancel())
           Button(tr('timeline_takeover_confirm')).attributeModifier(ButtonStyles.primary).layoutWeight(1)
             .enabled(!this.timelineApplying)
-            .onClick(() => { void this.confirmTimelineTakeover(); })
+            .onClick(() => { void this.onConfirm(); })
             .id('settings.timeline-takeover.confirm')
         }.width('100%')
       }.width('100%').padding({ left: Tokens.page, right: Tokens.page, bottom: Tokens.page + this.timelineTakeoverInset })
