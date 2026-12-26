@@ -564,7 +564,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   }, [tabLinkPath, linkAt, linkParent, linkWorker, linkSide, linkChild, linkSubagentMid, linkSubagentSid, targetMid]);
   // a tab not among the page's rows (a paged hub lists only active and pinned ones): asked of the hub before it is gone
   const tabRoute = route.name === "tab" ? route : undefined;
-  const lookup = useTabLookup(tabRoute, !!tabRoute && loaded && !target?.sid);
+  const lookup = useTabLookup(tabRoute, !!tabRoute && loaded && !target?.sid, conn === "online");
   const found = lookup.state === "found" ? { mid: lookup.mid, sid: lookup.sid } : undefined;
   const pane = target?.sid ? { mid: target.mid, sid: target.sid } : found;
   const launch = useStore((s) => (pane ? s.launches[pane.sid] : undefined));
@@ -903,7 +903,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
     case "tab": {
       const detail = (terminalAvailable?: boolean) =>
         route.name === "session" && target?.link === "ambiguous" ? <SessionChoices mid={route.mid} sid={route.sid} onToggleSidebar={toggle} />
-          : !pane ? (loaded && route.name === "tab" && lookup.state === "missing" ? <TabGone onToggleSidebar={toggle} /> : <Loading />)
+          : !pane ? (loaded && route.name === "tab" && lookup.state === "missing" ? <TabGone onToggleSidebar={toggle} /> : lookup.state === "failed" ? <TabUnread onToggleSidebar={toggle} onRetry={lookup.retry} /> : <Loading />)
           : launch ? <StartingAgent launch={launch} onToggleSidebar={toggle} />
           : <ChatView key={`${pane.mid}/${pane.sid}`} mid={pane.mid} sid={pane.sid} starting={starting} onToggleSidebar={terminalAvailable === undefined ? toggle : undefined} inPage terminalAvailable={terminalAvailable} landAt={route.at} />;
       main = inWorkView(route)
@@ -1291,6 +1291,18 @@ function TabGone({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   return (
     <NoticePage onToggleSidebar={onToggleSidebar}>
       <p className="text-[13px] text-ink-2">{t("app.tab_gone")}</p>
+    </NoticePage>
+  );
+}
+
+// The hub could not be asked whether the tab is there (#42348): not the same as gone, and asked again on a tap.
+function TabUnread({ onToggleSidebar, onRetry }: { onToggleSidebar: () => void; onRetry: () => void }) {
+  return (
+    <NoticePage onToggleSidebar={onToggleSidebar}>
+      <div role="status" className="flex flex-col items-center gap-3">
+        <p className="text-[13px] text-ink-2">{t("app.tab_unread")}</p>
+        <Button tone="secondary" icon="retry" onClick={onRetry}>{t("app.retry")}</Button>
+      </div>
     </NoticePage>
   );
 }
