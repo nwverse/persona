@@ -2945,7 +2945,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         if (!flight.unheard() || flight.settled()) return;
         const mine = flight.request.tokenOwner === credentialOwner(), seen = pendingRef.current.find((x) => x.id === id);
         if (!seen && !outboxEntry(mid, sid, id)) return;
-        if (mine && (queued || seen?.queueAccepted || seen?.handoff)) return setPending((ps) => ps.map((x) => (x.id === id ? { ...x, posting: false } : x)));
+        // As for an answer that is heard: the server has it, so Delete and Edit must ask the server.
+        if (mine && (queued || seen?.queueAccepted || seen?.handoff)) return setPending((ps) => ps.map((x) => (x.id === id
+          ? { ...x, posting: false, queued: !x.handoff || x.queued, acceptedAt: x.acceptedAt ?? Date.now() } : x)));
         if (mine) keepFailed(mid, sid, pendingRecord(p), new ApiError(502, "", { delivered: "unknown" }));
         setPending((ps) => ps.filter((x) => x.id !== id));
       };
