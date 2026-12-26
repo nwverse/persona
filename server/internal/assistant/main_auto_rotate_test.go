@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/mainchat"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -157,8 +158,8 @@ func TestMainAutoRotateGates(t *testing.T) {
 				return proto.UserInputIndex{Total: tc.turns}, nil
 			})
 			old, err := ft.s.mainConversation().RotateIfIdle(t.Context(), now, &mainchat.RotationHistory{})
-			if err != nil || (old == "conv1") != tc.want || ft.s.isArchived("conv1") != tc.want {
-				t.Fatalf("rotation = %q, archived = %v, err = %v, want rotated %v", old, ft.s.isArchived("conv1"), err, tc.want)
+			if err != nil || (old == "conv1") != tc.want || ft.s.archive().Has("conv1") != tc.want {
+				t.Fatalf("rotation = %q, archived = %v, err = %v, want rotated %v", old, ft.s.archive().Has("conv1"), err, tc.want)
 			}
 			if !tc.want && ft.s.settings(t.Context()).Main != "conv1" {
 				t.Fatal("guarded main chat changed")
@@ -197,7 +198,7 @@ func TestMainAutoRotateCarriesSummaryTasksAndGrants(t *testing.T) {
 	}
 	readBack := probeProfileWrite(t, st)
 	old, err := s.mainConversation().RotateIfIdle(ctx, now, &mainchat.RotationHistory{})
-	if err != nil || old != row.SessionID || !s.isArchived(old) || s.settings(ctx).Main != "" {
+	if err != nil || old != row.SessionID || !s.archive().Has(old) || s.settings(ctx).Main != "" {
 		t.Fatalf("rotation: %q, %v, active main = %q", old, err, s.settings(ctx).Main)
 	}
 	if saved := readBack(); saved.Main != "" || saved.MainRotatedFrom == nil || saved.MainRotatedFrom.SessionID != old {
@@ -266,7 +267,7 @@ func TestMainAutoRotateYieldsToInputDuringHistoryRead(t *testing.T) {
 	if err != nil || params["text"] != "A new message" {
 		t.Fatalf("concurrent input was not admitted: %v %v", params, err)
 	}
-	if err := <-result; rotationErrorCode(err) != "busy" || s.settings(ctx).Main != row.SessionID || s.isArchived(row.SessionID) {
+	if err := <-result; rotationErrorCode(err) != "busy" || s.settings(ctx).Main != row.SessionID || s.archive().Has(row.SessionID) {
 		t.Fatalf("rotation did not yield: %v", err)
 	}
 }
@@ -317,7 +318,7 @@ func TestMainAutoRotateCommitRefusesInputWithNoDelivery(t *testing.T) {
 			t.Errorf("input refusal = %d %s", rec.Code, rec.Body)
 		}
 	}
-	if err := <-result; !errors.Is(err, writeErr) || s.settings(ctx).Main != row.SessionID || s.isArchived(row.SessionID) || leftMainHandoff(t, s).From != "older" {
+	if err := <-result; !errors.Is(err, writeErr) || s.settings(ctx).Main != row.SessionID || s.archive().Has(row.SessionID) || leftMainHandoff(t, s).From != "older" {
 		t.Fatalf("failed transaction left a partial rotation: %v", err)
 	}
 	if p, err := s.SendParams(ctx, message); err != nil || p["text"] != "Retry me" {
@@ -325,86 +326,20 @@ func TestMainAutoRotateCommitRefusesInputWithNoDelivery(t *testing.T) {
 	}
 }
 
-// The archive's row commits with the rotation, on what is stored, and never over a book that could not be read.
-func TestMainAutoRotateArchiveInvariants(t *testing.T) {
-	const older = `"older":{"machine_id":"server","at":"2026-01-02T03:04:05Z","by":"assistant"}`
-	setup := func(t *testing.T, unreadable error) (*Service, *memOver, time.Time) {
-		st := &memOver{memStore: &memStore{}}
-		st.SetRaw(archivedKey, []byte("{"+older+"}"))
-		st.FailKey(archivedKey, unreadable)
-		f := newFakeHub().withMachine()
-		s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
-		now := time.Now().UTC().Truncate(time.Second)
-		row := idleRotationFixture(t, s, f, now)
-		row.SetStartedAt(now.Add(-8 * 24 * time.Hour))
-		f.setSessions("server", row)
-		return s, st, now
+func TestMainAutoRotateRefusesAnUnreadableArchive(t *testing.T) {
+	st := &memStore{}
+	st.FailKey(archive.Key, errors.New("archive unavailable"))
+	f := newFakeHub().withMachine()
+	s := newServiceOn(t, f, st)
+	now := time.Now().UTC().Truncate(time.Second)
+	row := idleRotationFixture(t, s, f, now)
+	row.SetStartedAt(now.Add(-8 * 24 * time.Hour))
+	f.setSessions("server", row)
+	before, puts := profileStoreSnapshot(st)
+	if old, err := s.mainConversation().RotateIfIdle(t.Context(), now, &mainchat.RotationHistory{}); old != "" || !errors.Is(err, archive.ErrUnread) {
+		t.Fatalf("rotation = %q, %v", old, err)
 	}
-	rotate := func(t *testing.T, s *Service, now time.Time) (string, error) {
-		return s.mainConversation().RotateIfIdle(t.Context(), now, &mainchat.RotationHistory{})
-	}
-	t.Run("unreadable", func(t *testing.T) {
-		s, st, now := setup(t, errors.New("archive unavailable"))
-		before, puts := profileStoreSnapshot(st.memStore)
-		if old, err := rotate(t, s, now); old != "" || err == nil || err.Error() != "archived conversations could not be read" {
-			t.Fatalf("rotation = %q, %v", old, err)
-		}
-		requireProfileStoreUnchanged(t, st.memStore, before, puts)
-		st.FailKey(archivedKey, nil)
-		if old, err := rotate(t, s, now); old != "conv1" || err != nil {
-			t.Fatalf("rotation = %q, %v", old, err)
-		}
-		raw, _ := st.Raw(archivedKey)
-		at := s.settings(t.Context()).Former[0].Until.Format(time.RFC3339Nano)
-		if want := `{"conv1":{"machine_id":"server","at":"` + at + `","by":"user"},` + older + "}"; string(raw) != want {
-			t.Fatalf("stored %s, want %s", raw, want)
-		}
-	})
-	t.Run("failed save", func(t *testing.T) {
-		s, st, now := setup(t, nil)
-		if !s.isArchived("older") {
-			t.Fatal("not archived")
-		}
-		st.FailPuts(errors.New("write failed"))
-		if _, err := rotate(t, s, now); err == nil {
-			t.Fatal("saved")
-		}
-		st.FailPuts(nil)
-		st.SetRaw(archivedKey, []byte("{}"))
-		if !s.isArchived("older") || s.isArchived("conv1") {
-			t.Fatal("a failed rotation changed the book")
-		}
-	})
-	t.Run("beside an archive", func(t *testing.T) {
-		s, st, now := setup(t, nil)
-		done := make(chan error, 1)
-		st.putSettings = func(ctx context.Context, values map[string]any) error {
-			if _, rotating := values[mainHandoffKey]; rotating {
-				if len(values) != 3 || values[settingsKey] == nil || values[archivedKey] == nil {
-					t.Errorf("the rotation saved %d rows", len(values))
-				}
-				go func() {
-					_, err := s.setArchived(context.Background(), "server", "side", true, titleByUser)
-					done <- err
-				}()
-				time.Sleep(20 * time.Millisecond)
-			}
-			return st.memStore.PutSettings(ctx, values)
-		}
-		if old, err := rotate(t, s, now); old != "conv1" || err != nil {
-			t.Fatalf("rotation = %q, %v", old, err)
-		}
-		mustDo(t, <-done)
-		var stored map[string]any
-		if _, err := st.Setting(t.Context(), archivedKey, &stored); err != nil || len(stored) != 3 {
-			t.Fatalf("stored %v, %v", stored, err)
-		}
-		for id := range stored {
-			if !s.isArchived(id) {
-				t.Errorf("%s is stored and not shown", id)
-			}
-		}
-	})
+	requireProfileStoreUnchanged(t, st, before, puts)
 }
 
 func rotationErrorCode(err error) string {
