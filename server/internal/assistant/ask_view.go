@@ -35,7 +35,7 @@ func (s *Service) ixRoute(ctx context.Context, ix proto.Interaction) assistantwi
 // ixSensitive protects automatic broadcasts when a card is sensitive or its supporting content cannot be tagged in full.
 func (s *Service) ixSensitive(ctx context.Context, ix proto.Interaction) bool {
 	text := interactionText(ix)
-	return ((len(ix.ContextView) > 0 || ix.HasQuestionBody()) && infoTagClip(text) != text) || s.exitPolicy(ctx, text, ix.SessionID, s.ixSpace(ctx, ix)).Redact
+	return ((len(ix.ContextView) > 0 || ix.HasQuestionBody()) && infoTagClip(text) != text) || s.exitPolicy(ctx, text, ix.SessionID, s.ixSpace(ctx, ix)).Redacts()
 }
 
 func (s *Service) interactionRuns(ix proto.Interaction) (private, topic *channel.Run) {

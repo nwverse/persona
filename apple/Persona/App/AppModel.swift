@@ -6812,7 +6812,9 @@ final class AppModel {
         _ = applySwitchPlan(to: &msg, key: key, isOwnerComposer: isOwnerComposer)
         #endif
         store.pending.append(msg)
-        saveOutbox()
+        // On its way to the disk before this turn of the main thread ends. A request, if one goes now, starts in a later one,
+        // after the screen was drawn anew, and writes the message once more as dispatched (`pendingDelivery`).
+        saveSent()
         Haptics.tap()
         if msg.state == .waiting { flushOutbox() } else { deliver(key, msg) }
         return true
@@ -6946,7 +6948,7 @@ final class AppModel {
         guard !store.pending.contains(where: { $0.id == msg.id }),
               !store.items.contains(where: { PendingMessage.tied($0, to: msg.id) == true }) else { return }
         store.pending.insert(msg, at: min(i, store.pending.count))
-        saveOutbox()
+        saveSent()
         if msg.state == .waiting { flushOutbox() }
     }
 
@@ -8933,6 +8935,7 @@ final class AppModel {
         // shows here when the user comes back.
         if assistantConfig != nil { Task { await refreshAssistant() } }
         for link in links { Task { await refreshManagerRoster(link.group) } }
+        for link in links { if let api = self.api(link.group) { Task { await TranslationSwitch.shared.read(api) } } }
         Task {
             let writes = muteWrites, saves = notifyPrefsWrites
             if let p = try? await api.notifyPrefs(device: PushRegistrar.deviceID) {

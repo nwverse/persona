@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/nwverse/persona/sdk/go/ext"
 )
 
 func TestCheckGitHubRedirectNeverReplaysAWrite(t *testing.T) {
@@ -243,14 +245,17 @@ func TestCanonicalHostStripsBracketsAndRootDots(t *testing.T) {
 		"[api.github.com]":     "api.github.com",
 	}
 	for input, want := range cases {
-		if got := canonicalHost(input); got != want {
-			t.Fatalf("canonicalHost(%q) = %q, want %q", input, got, want)
+		if got := ext.CanonicalHost(input); got != want {
+			t.Fatalf("CanonicalHost(%q) = %q, want %q", input, got, want)
 		}
 	}
 
-	host, port := splitHostAndPort("[api.github.com]:443")
-	if host != "api.github.com" || port != "443" {
-		t.Fatalf("splitHostAndPort bracket form = (%q, %q), want (api.github.com, 443)", host, port)
+	// The shared origin comparison treats an explicit default port as the same
+	// origin; bracket stripping is covered by CanonicalHost above.
+	explicitPort := httptest.NewRequest(http.MethodGet, "https://api.github.com:443/x", nil).URL
+	plain := httptest.NewRequest(http.MethodGet, "https://api.github.com/y", nil).URL
+	if !ext.SameOrigin(explicitPort, plain) {
+		t.Fatal("host with explicit :443 was not same origin")
 	}
 }
 
