@@ -804,7 +804,7 @@ describe("Toolbar limit overflow parity across secondary scenes", () => {
     expect(host.querySelector(`[data-uil-slot="${overviewRegionId}"]`)?.textContent).not.toContain("+");
   });
 
-  it("keeps directory-terminal-history visible in AgentsScene at limit 0 without spending the budget, while explicit hidden hides it", () => {
+  it("keeps directory-terminal-history visible in AgentsScene at limit 0 and preserves projectAgentsDirectory counting, while explicit hidden hides it", () => {
     const onSelectZone = vi.fn();
     const onSelectItem = vi.fn();
     const render = (node: ReactElement) => act(() => root.render(node));
@@ -832,11 +832,12 @@ describe("Toolbar limit overflow parity across secondary scenes", () => {
     expect(host.querySelector('[data-ui-placement="core/agents.directory-filters"]')).toBeNull();
     expect(host.querySelector('[data-testid="uil-agents-dir-more"]')?.textContent).toContain("+2");
 
-    // 2. Limit 1 keeps one non-exempt pinned item plus directory-terminal-history (exempt from counting).
+    // 2. Limit 1 keeps the first pinned item plus directory-terminal-history (which never spills past limit),
+    //    matching projectAgentsDirectory (#42371) counting rules for the remaining items.
     const oneRegions = withVisibility(buildRegions(agentsRegionId, [], "regular", 1), agentsRegionId, [
-      { id: "core/agents.directory-terminal-history", visibility: "pinned" },
       { id: "core/agents.directory-search", visibility: "pinned" },
       { id: "core/agents.directory-filters", visibility: "pinned" },
+      { id: "core/agents.directory-terminal-history", visibility: "pinned" },
     ], 1);
     render(
       <AgentsScene
@@ -849,8 +850,8 @@ describe("Toolbar limit overflow parity across secondary scenes", () => {
         onSelectItem={onSelectItem}
       />,
     );
-    expect(host.querySelector('[data-ui-placement="core/agents.directory-terminal-history"]')).not.toBeNull();
     expect(host.querySelector('[data-ui-placement="core/agents.directory-search"]')).not.toBeNull();
+    expect(host.querySelector('[data-ui-placement="core/agents.directory-terminal-history"]')).not.toBeNull();
     expect(host.querySelector('[data-ui-placement="core/agents.directory-filters"]')).toBeNull();
     expect(host.querySelector('[data-testid="uil-agents-dir-more"]')?.textContent).toContain("+1");
 

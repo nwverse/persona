@@ -4893,6 +4893,8 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     }
     expect(host.querySelector('[data-testid="uil-limit-core/agents.directory-actions"]')).not.toBeNull();
     expect(patches).toHaveLength(0);
+    // Saved limit overrides remain intact in the snapshot and are not cleared or rewritten.
+    expect(snapshot.layout.overrides.filter((b) => b.limit === 1)).toHaveLength(4);
 
     // Switch editing scope to HarmonyOS compact: inbox.list-toolbar and tasks.board-toolbar retain limit controls.
     await act(async () => {
