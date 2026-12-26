@@ -644,13 +644,15 @@ func (w *rewoundWorld) agent(todo, id, failed string) {
 // A signal names the one of a task's Agents it is about. What another one does, or is told, settles nothing about it.
 func TestARewoundSignalOfOneOfTwoAgents(t *testing.T) {
 	for name, c := range map[string]struct {
-		works string
-		wrote bool // the supervisor wrote to the one that works
-		want  int
+		works    string
+		wrote    bool // the supervisor wrote to the one that works
+		reviewed bool // or reviewed the task before that
+		want     int
 	}{
-		"the other one works":               {"agent-b", false, 1},
-		"the other one works as it is told": {"agent-b", true, 1},
-		"it works again":                    {"agent-a", false, 0},
+		"the other one works":               {"agent-b", false, false, 1},
+		"the other one works as it is told": {"agent-b", true, false, 1},
+		"the task was reviewed":             {"agent-b", true, true, 0},
+		"it works again":                    {"agent-a", false, false, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -669,6 +671,9 @@ func TestARewoundSignalOfOneOfTwoAgents(t *testing.T) {
 					if s := &w.hub.sessions[i]; s.SessionID == c.works {
 						s.Status, s.State, s.UpdatedAt, s.TurnError = proto.StatusWorking, proto.StateWorking, now, ""
 					}
+				}
+				if c.reviewed {
+					w.reviews("todo_task", map[string]any{"verdict": "rework", "at": now})
 				}
 				if c.wrote {
 					w.supervise("todo_task", func(r *db.TodoSupervisionRow) { r.FollowedUpAt = &now })
@@ -749,7 +754,7 @@ func (w *rewoundWorld) busy(in bool) {
 // A review that says what the rewound one said, and takes its place or joins it on its way through the queue, does not bring the words
 // back, and the task is told of once.
 func TestANewerSignalOnItsWayThroughTheQueueBringsNoWordsBack(t *testing.T) {
-	for _, name := range []string{"queued", "joins another message", "the rewound one is queued", "the rewound one comes back"} {
+	for _, name := range []string{"queued", "joins another message", "the rewound one is queued", "the rewound one comes back", "the rewound one comes back while it waits"} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				w := newRewoundWorld(t, map[string]string{"todo_task": "pending_review", "todo_other": ""})
@@ -773,18 +778,26 @@ func TestANewerSignalOnItsWayThroughTheQueueBringsNoWordsBack(t *testing.T) {
 					w.queue(false, other)
 				case "the rewound one is queued":
 					w.liveFor(9, func(*assistant.Service) {})
-				case "the rewound one comes back":
+				case "the rewound one comes back", "the rewound one comes back while it waits":
 					w.queue(true, w.pending("todo_task|review"))
 				}
 				newer := time.Now().UTC()
 				w.supervise("todo_task", func(r *db.TodoSupervisionRow) { r.UpdatedAt = newer })
-				if name == "the rewound one comes back" {
-					g := signalOf("todo_task", "review", "")
-					g["Key"] = newer.Format(time.RFC3339Nano)
-					w.raise(g)
-					w.busy(false)
+				g, waits := signalOf("todo_task", "review", ""), name == "the rewound one comes back while it waits"
+				g["Key"] = newer.Format(time.RFC3339Nano)
+				if waits {
+					g["NotBefore"] = newer.Add(time.Minute)
 				}
-				w.liveFor(9, func(*assistant.Service) {})
+				if waits || name == "the rewound one comes back" {
+					w.raise(g)
+					w.busy(waits)
+				}
+				w.liveFor(9, func(svc *assistant.Service) {
+					if waits {
+						w.busy(false)
+						w.wait(svc, 9)
+					}
+				})
 				if kept := string(w.st.rawSetting(relaySettingKey)); strings.Contains(kept, refusedText) {
 					t.Errorf("the words wait in the queue: %s", kept)
 				}

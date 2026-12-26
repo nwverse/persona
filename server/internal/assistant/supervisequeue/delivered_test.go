@@ -36,3 +36,15 @@ func TestDeferredCheckpoint(t *testing.T) {
 		}
 	})
 }
+
+// The newer signal stays, and takes over what the deferred one leaves it.
+func TestADeferredSignalIsTakenOver(t *testing.T) {
+	newer, older := testSignal{todo: "a", kind: "review", key: "2"}, testSignal{todo: "a", kind: "review", key: "1"}
+	next, staged := WithDeferred(map[string]testSignal{newer.id(): newer}, []testSignal{older}, testSignal.id, func(newer, older testSignal) testSignal {
+		newer.key += " after " + older.key
+		return newer
+	})
+	if len(staged) != 0 || len(next) != 1 || next[newer.id()].key != "2 after 1" {
+		t.Fatalf("next %v, staged %v", next, staged)
+	}
+}

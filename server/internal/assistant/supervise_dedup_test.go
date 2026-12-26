@@ -383,28 +383,3 @@ func TestSupervisionAskRemindKeysAreNotDeduplicatedWithinWindow(t *testing.T) {
 	out, kept, _, err := s.reserveSupervision(t.Context(), entries, []superviseSignal{{Todo: "todo_1", Kind: sigAsk, To: "conv1", Machine: "m1", Session: "s1", Key: "ix_1@remind3"}}, base.Add(5*time.Minute))
 	failSupervisionIf(t, err != nil || len(out) != 0 || len(kept) != 0, "dup remind3: %v", err)
 }
-
-// A rewound signal that is put back, or moves to another queue, beside a newer one of its task leaves that one what it says of the old one.
-func TestARewoundSignalPutBackBesideANewerOne(t *testing.T) {
-	old := superviseSignal{Todo: "todo", Kind: sigReport, Key: "old", At: time.Now().Add(-time.Hour), Rewound: time.Now(), Untold: true}
-	newer := superviseSignal{Todo: "todo", Kind: sigReport, Key: "newer", At: time.Now()}
-	for name, meet := range map[string]func(s *Service, outbox map[string]superviseSignal){
-		"put back": func(s *Service, _ map[string]superviseSignal) {
-			s.restoreDigest([]superviseSignal{old}, time.Now(), time.Time{})
-		},
-		"background supervisor": func(s *Service, _ map[string]superviseSignal) { s.requeueBackgroundLostSignals([]superviseSignal{old}) },
-		"outbox": func(s *Service, outbox map[string]superviseSignal) {
-			mergePendingSignalNewer(outbox, old)
-			s.supervise.pending = outbox
-		},
-		"handover": func(s *Service, _ map[string]superviseSignal) {
-			s.supervise.pending[newer.id()] = mergeSignals([]superviseSignal{old}, []superviseSignal{newer})[0]
-		},
-	} {
-		s := New(Options{Hub: newFakeHub(), Logf: testLogf(t)})
-		s.supervise.pending = map[string]superviseSignal{newer.id(): newer}
-		if meet(s, map[string]superviseSignal{newer.id(): newer}); !s.supervise.pending[newer.id()].Untold || s.supervise.pending[newer.id()].Key != "newer" || !s.supervise.pending[newer.id()].Rewound.IsZero() {
-			t.Errorf("%s: %+v", name, s.supervise.pending[newer.id()])
-		}
-	}
-}
