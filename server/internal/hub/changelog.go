@@ -33,8 +33,7 @@ func (h *Hub) changelogDeps() updateprogram.ChangelogDeps {
 		},
 		RequestLang: h.requestLang,
 		AutoPopup:   h.changelogAutoPopup,
-		Head:        func() string { return update.DeployedHead(h.version, h.build.Commit) },
-		BuildCommit: func() string { return h.build.Commit },
+		Head:        func() (string, string) { return update.DeployedHead(h.version, h.build.Commit), h.build.Commit },
 		DataDir:     func() string { return h.cfg.dir },
 		History:     func() *update.DeploymentFiles { return &h.changelog.history },
 		Summary: func(path string, count int, start bool, generate func(context.Context) (assistantwire.ChangelogSummaryDraft, error)) (assistantwire.ChangelogSummaryDraft, bool) {

@@ -384,8 +384,7 @@ func (u *updater) start(ctx context.Context) {
 		u.pruneDownloads(p.ToBuild)
 		go finish(ctx, p)
 	} else {
-		updateprogram.InstallDeployedHistory(u.h.cfg.dir, u.dir, u.stagedDir(0), u.h.build.Commit, nil, u.h.logf)
-		u.pruneDownloads(0)
+		updateprogram.StartupHistoryAndPrune(u.h.cfg.dir, u.dir, u.h.build.Commit, 0, u.removeDownloads, u.h.logf)
 		if !ok && u.edgeRefresh != nil && u.h.slot != nil && u.h.slot.Serving() && (loadErr != nil || u.hasRefreshProof()) {
 			go u.refreshEdgeWhenIdle(ctx, true)
 		}

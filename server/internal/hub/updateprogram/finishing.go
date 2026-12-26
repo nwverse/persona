@@ -21,7 +21,7 @@ type finishDeps struct {
 	ConfigDir string
 	Commit    string
 	Logf      func(string, ...any)
-	Text  func(name string) string // a hub-selfupdate text in the owner's language
+	Text      func(name string) string // a hub-selfupdate text in the owner's language
 	// Active reports an update or a confirmation under way: that goroutine finishes its own update.
 	Active        func() bool
 	Load          func(context.Context) error // reads the settings, which say whether packages are wanted

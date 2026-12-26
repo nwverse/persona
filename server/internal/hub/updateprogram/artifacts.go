@@ -23,6 +23,7 @@ type Artifacts struct {
 	hub, nodes       string            // the personad binary; the computers' packages, "" when none are staged
 	programs         map[string]string // the programs beside personad: name -> binary
 	preflightProgram string
+	deployedCommits  *update.File // verified release-history sidecar staged for this build, nil when unavailable
 }
 
 // Files are where the installer finds the personad binary, the programs beside it, the computers' packages and the
@@ -30,6 +31,10 @@ type Artifacts struct {
 func (a Artifacts) Files() (hub string, programs map[string]string, nodes, preflightProgram string) {
 	return a.hub, a.programs, a.nodes, a.preflightProgram
 }
+
+// DeployedCommits is the verified deployed-commits manifest staged beside the artifacts, or nil when the release has
+// none or it could not be fetched; the pending record carries it to confirmation.
+func (a Artifacts) DeployedCommits() *update.File { return a.deployedCommits }
 
 // prepareDeps are the updater's state and effects that Prepare needs.
 type prepareDeps struct {
@@ -212,6 +217,8 @@ func (a *Artifacts) stage(ctx context.Context, p SourcePolicy, d prepareDeps) er
 			a.preflightProgram = a.programs["persona-hub"]
 		}
 	}
+	// The optional release history is verified alongside the binaries; a failure only leaves it nil.
+	a.deployedCommits = StageHubDeployedHistory(ctx, d.Client, r, staged, d.InstallSource, d.Logf)
 	return nil
 }
 

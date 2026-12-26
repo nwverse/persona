@@ -53,3 +53,10 @@ func StageHubDeployedHistory(ctx context.Context, client *http.Client, release *
 func InstallDeployedHistory(configDir, updateDir, stagedDir, commit string, asset *update.File, logf func(string, ...any)) {
 	update.InstallReleaseHistory(deployedHistoryDir(configDir, updateDir), stagedDir, commit, asset, logf)
 }
+
+// StartupHistoryAndPrune installs the embedded fallback history when no update is confirmed and prunes downloads
+// other than the one still running (keep 0 at startup).
+func StartupHistoryAndPrune(configDir, updateDir, commit string, keep int64, remove func(string), logf func(string, ...any)) {
+	InstallDeployedHistory(configDir, updateDir, StagedDir(updateDir, 0), commit, nil, logf)
+	PruneDownloads(updateDir, keep, remove, logf)
+}
