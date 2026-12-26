@@ -206,12 +206,31 @@ func (c *Component) hiddenNames(ctx context.Context) (list []string, err error) 
 	return list, err
 }
 
+type scheduledDefaultKey struct{}
+
+// WithScheduledDefault notes that the start is a scheduled task's that names no launcher, model, effort or tier of its own:
+// it runs on what the owner's setting of purpose (TaskDefaultPurpose) says.
+func WithScheduledDefault(ctx context.Context, purpose string) context.Context {
+	return context.WithValue(ctx, scheduledDefaultKey{}, purpose)
+}
+
+// scheduledDefault says whether launcher is the one of the setting WithScheduledDefault noted, and not a substitute.
+func (c *Component) scheduledDefault(ctx context.Context, launcher string) bool {
+	purpose, _ := ctx.Value(scheduledDefaultKey{}).(string)
+	if purpose == "" {
+		return false
+	}
+	b, err := c.ResolveModel(ctx, purpose)
+	return err == nil && b.Provider == LauncherProvider(launcher)
+}
+
 // VisitorStartLauncher resolves the route and the node capabilities needed to keep a visitor start. For a runtime that
 // takes the id it is given it answers that runtime as the agent. A launcher the owner hid is refused, whoever names it,
-// unless the setting the start is under (WithVisitorStart) runs on it.
+// unless the setting the start is under (WithVisitorStart, WithScheduledDefault) runs on it.
 func (c *Component) VisitorStartLauncher(ctx context.Context, machine, name, engine string, old, piStart, binding bool, announced func(capability string) bool) (string, string, bool) {
 	purpose, _ := ctx.Value(visitorStartKey{}).(string)
-	if hidden, err := c.hiddenNames(ctx); err != nil || slices.Contains(hidden, cmp.Or(name, "claude")) && !c.visitorsLauncher(ctx, purpose, machine, cmp.Or(name, "claude")) {
+	shown := cmp.Or(name, "claude")
+	if hidden, err := c.hiddenNames(ctx); err != nil || slices.Contains(hidden, shown) && !c.visitorsLauncher(ctx, purpose, machine, shown) && !c.scheduledDefault(ctx, shown) {
 		return "", engine, true
 	}
 	ctx = WithUnhidden(ctx, name) // what follows is told by what the launcher is, which hiding it does not change

@@ -3,6 +3,7 @@ package integration_test
 import (
 	"cmp"
 	"errors"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -21,6 +22,12 @@ type noGivenIDDevices struct{ busDevices }
 
 func (noGivenIDDevices) NodeAnnounced(_, capability string) bool {
 	return capability != nodeproto.VisitorGivenID
+}
+
+type noVisitorCodexDevices struct{ busDevices }
+
+func (noVisitorCodexDevices) NodeAnnounced(_, capability string) bool {
+	return capability != nodeproto.VisitorCodex
 }
 
 type noOpencodeDevices struct{ busDevices }
@@ -282,6 +289,69 @@ func TestVisitorsUseAHiddenLauncherOnlyWhereTheOwnerSetIt(t *testing.T) {
 				if ran, text := start("owner-main", launcher); ran != launcher {
 					t.Errorf("the owner's Agent on %s runs on %q: %s", launcher, ran, text)
 				}
+			}
+		})
+	}
+}
+
+// A visitor's follow-up in a conversation of its own runs on the owner's default for scheduled tasks, hidden or not, where it
+// names nothing. One that names a hidden launcher is refused, and so is one that names an effort alone, with which the
+// default's launcher is saved as if it were named. A computer that cannot hold a visitor's session is refused all the same.
+func TestAVisitorsFollowUpRunsOnTheOwnersHiddenDefault(t *testing.T) {
+	for _, c := range []struct {
+		name, launcher, args string
+		old, runs            bool
+	}{
+		{"claude, nothing named", "claude", `{"title":"t","prompt":"look again"}`, false, true},
+		{"codex, nothing named", "codex", `{"title":"t","prompt":"look again"}`, false, true},
+		{"the default by name", "codex", `{"title":"t","prompt":"look again","launcher":"codex"}`, false, false},
+		{"another by name", "claude", `{"title":"t","prompt":"look again","launcher":"codex"}`, false, false},
+		{"an effort alone", "codex", `{"title":"t","prompt":"look again","effort":"high"}`, false, false},
+		{"a computer that is too old, nothing named", "codex", `{"title":"t","prompt":"look again"}`, true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w, devices, _ := refusalWorld(t)
+			names := []string{"claude", "codex"}
+			w.hub.fleetTestHub.mu.Lock()
+			w.hub.launchers["server"] = []proto.Launcher{{Name: "kiro", Source: "kiro", Agent: "kiro", Assistant: true, PromptOptional: true}}
+			allowed := []proto.DiscoveredOptInEntry{{Machine: "server", Launcher: "kiro", Enabled: true}}
+			for _, name := range names {
+				w.hub.launchers["server"] = append(w.hub.launchers["server"], proto.Launcher{Name: name, Source: "path", Agent: name, Assistant: true, PromptOptional: true, PermissionModes: proto.PermissionModeSetOf("default", "bypassPermissions")})
+				allowed = append(allowed, proto.DiscoveredOptInEntry{Machine: "server", Launcher: name, Enabled: true})
+			}
+			w.hub.fleetTestHub.mu.Unlock()
+			must(t, w.db.PutSetting(t.Context(), "execution.discovered_opt_in", map[string]any{"initialized": true, "version": 1, "enabled": allowed}))
+			must(t, w.db.PutSetting(t.Context(), models.LaunchersHiddenKey, names))
+			for purpose, launcher := range map[string]string{models.PurposeScheduleDefault: c.launcher, models.PurposeLarkxGuest: "kiro"} {
+				must(t, w.db.PutSetting(t.Context(), models.ModelRecordKey(purpose), models.ModelRecord{Revision: 1, Binding: assistantwire.ModelBinding{Provider: "launcher." + launcher}}))
+			}
+			var on assistant.Devices = piVisitorDevices{devices}
+			if c.old {
+				on = noVisitorCodexDevices{devices}
+			}
+			w.devices = func() assistant.Devices { return on }
+			w.restart(w.db)
+			start := func(who string) (sent, body string) {
+				id, out := w.followUp(who, c.args)
+				if id == "" {
+					t.Fatalf("%s: not scheduled: %s", who, out)
+				}
+				w.hub.on(func(method, session string) {
+					if method == assistant.DeviceAssistantSend {
+						sent = session
+					}
+				}, nil)
+				_, body = w.request(http.MethodPost, "/api/v1/assistant/tasks/"+id+"/run", "")
+				w.hub.settle()
+				return sent, body
+			}
+			if sent, body := start(w.full); (sent != "") != c.runs || !c.runs && !strings.Contains(body, "visitor") {
+				t.Errorf("a visitor's ran as %q, want it run: %v (%s)", sent, c.runs, body)
+			} else if c.runs && w.keptStart(sent) == "" {
+				t.Errorf("%q is not kept as the visitor's", sent)
+			}
+			if sent, body := start("owner-main"); sent == "" {
+				t.Errorf("the owner's did not run: %s", body)
 			}
 		})
 	}
