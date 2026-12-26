@@ -317,6 +317,21 @@ describe("the computer Auto picks", () => {
     expect(tower().textContent).not.toContain("Antigravity");
   });
 
+  it("says of the computer Auto is held on what it says of that computer, not of the engine the start has left", async () => {
+    offers = { tower: ["claude"], mini: ["claude"], studio: ["claude"] };
+    blocksAgy = true;
+    await open(); // Auto, on the first computer, which nobody recommends
+    await vi.waitFor(async () => { await flush(); expect(problem()).not.toBeNull(); });
+    const trigger = () => q<HTMLButtonElement>('[data-testid="new-agent-machine-trigger"]')!;
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-other-ways"]')!.click());
+    await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-way-0"]')!.click());
+    await vi.waitFor(async () => { await flush(); expect(problem()).toBeNull(); });
+    act(() => trigger().click());
+    const words = [trigger().title, ...[...document.body.querySelectorAll("[data-machine-chip]")].map((chip) => chip.textContent ?? "")].join("|");
+    expect(words).toContain("Tower");
+    expect(words).not.toMatch(/launcher missing|Antigravity/);
+  });
+
   it("offers no computer beside a start on a route picked by hand that runs here", async () => {
     blocksAgy = true;
     offers.tower = ["claude", "agy"];

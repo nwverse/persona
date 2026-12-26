@@ -1342,7 +1342,7 @@ export function StagedNewAgentPage({
           online: true,
           isAutoChoice: true,
           eligible: true,
-          headroom: formatRecommendationSummary(dispatchRecs?.find((r) => r.machine_id === autoTargetId)),
+          headroom: recommendationText(computerRecs?.find((r) => r.machine_id === autoTargetId)),
         } as MachineChipOption]
       : []),
     ...rankedMachines.map((m) => {
@@ -1354,8 +1354,8 @@ export function StagedNewAgentPage({
       };
     }),
   ];
-  const activeAutoRec = autoTargetId ? dispatchRecs?.find((r) => r.machine_id === autoTargetId) : undefined;
-  const activeAutoSummary = formatRecommendationSummary(activeAutoRec);
+  const activeAutoRec = autoTargetId ? computerRecs?.find((r) => r.machine_id === autoTargetId) : undefined;
+  const activeAutoSummary = recommendationText(activeAutoRec);
   const selectedRec = computerRecs?.find((r) => r.machine_id === mid);
   const selectedRecSummary = recommendationText(selectedRec);
   const showMachineRecommendation = !(workspace && !workspacePicked);
