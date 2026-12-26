@@ -39,9 +39,9 @@ func requireNoMirroredFoldInWire(t *testing.T, value any) {
 // oldServerStoredTimeline models the exact pre-Slice-4 storedTimelineSection (without MirroredFold)
 // to keep an executable CI proof that an older server preserves mirrored_fold as an unknown member.
 type oldServerStoredTimeline struct {
-	Adopted   bool                             `json:"adopted,omitempty"`
-	Baseline  []settingshape.Preserving[any]   `json:"baseline"`
-	Overrides []settingshape.Preserving[any]   `json:"overrides"`
+	Adopted   bool                           `json:"adopted,omitempty"`
+	Baseline  []settingshape.Preserving[any] `json:"baseline"`
+	Overrides []settingshape.Preserving[any] `json:"overrides"`
 }
 
 type oldServerStoredLayout struct {

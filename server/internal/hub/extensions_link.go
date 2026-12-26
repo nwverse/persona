@@ -335,7 +335,7 @@ func (h *Hub) features() []string {
 			continue // only the Hub's opt-in enables the local terminal protocol
 		case assistantwire.CapabilityUIPlacementsV1,
 			assistantwire.CapabilityUIPlacementsEntryPresentationV1,
-			assistantwire.CapabilityUIPlacementsTimelineV1,
+			assistantwire.CapabilityUIPlacementsTimelineV1, assistantwire.CapabilityUIPlacementsTimelineV2,
 			assistantwire.CapabilityUIPlacementsComposerSlotsV1, assistantwire.CapabilityUIPlacementsUsageV1:
 			continue // only the public owner's current Manager capability enables the Hub contract
 		case assistantwire.CapabilityNavigationSidebarVisibilityV1, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityTaskSearch, assistantwire.CapabilityTaskSummaryV2, assistantwire.CapabilityTaskConversationFilter, assistantwire.CapabilityTaskRounds, assistantwire.CapabilityTaskWriteAckV2, assistantwire.CapabilityTodoListNotes, assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, assistantwire.CapabilityHandoffImages, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityAssistantTimelineV1, assistantwire.CapabilityQuickActions:
@@ -380,7 +380,7 @@ func (h *Hub) appendDefaultManagerFeatures(out []string) []string {
 			continue // keep the Hub's opt-in authoritative
 		case assistantwire.CapabilityUIPlacementsV1,
 			assistantwire.CapabilityUIPlacementsEntryPresentationV1,
-			assistantwire.CapabilityUIPlacementsTimelineV1,
+			assistantwire.CapabilityUIPlacementsTimelineV1, assistantwire.CapabilityUIPlacementsTimelineV2,
 			assistantwire.CapabilityUIPlacementsComposerSlotsV1, assistantwire.CapabilityUIPlacementsUsageV1:
 			continue // the default Manager does not determine the public layout capability
 		case assistantwire.CapabilityNavigationSidebarVisibilityV1, assistantwire.CapabilityAssistantNewSegment, assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityTaskSearch, assistantwire.CapabilityTaskSummaryV2, assistantwire.CapabilityTaskConversationFilter, assistantwire.CapabilityTaskRounds, assistantwire.CapabilityTaskWriteAckV2, assistantwire.CapabilityTodoListNotes, assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, assistantwire.CapabilityHandoffImages, assistantwire.CapabilityFeatureChannels:

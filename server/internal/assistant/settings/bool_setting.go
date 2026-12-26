@@ -102,15 +102,23 @@ func PrepareAdoptedFoldChange[S any](
 
 // AdoptedFoldInput carries the layout-side fold preparation result into PrepareBackgroundFoldSetting.
 type AdoptedFoldInput struct {
-	Adopted   bool
-	Unchanged bool
-	Before    bool
-	After     bool
-	Changed   bool
-	LayoutKey string
-	LayoutRaw json.RawMessage
-	Stored    json.RawMessage
-	Publish   func(context.Context)
+	adopted   bool
+	unchanged bool
+	before    bool
+	after     bool
+	changed   bool
+	layoutKey string
+	layoutRaw json.RawMessage
+	stored    json.RawMessage
+	publish   func(context.Context)
+}
+
+// NewAdoptedFoldInput builds an AdoptedFoldInput for PrepareBackgroundFoldSetting.
+func NewAdoptedFoldInput(adopted, unchanged, before, after, changed bool, layoutKey string, layoutRaw, stored json.RawMessage, publish func(context.Context)) AdoptedFoldInput {
+	return AdoptedFoldInput{
+		adopted: adopted, unchanged: unchanged, before: before, after: after, changed: changed,
+		layoutKey: layoutKey, layoutRaw: layoutRaw, stored: stored, publish: publish,
+	}
 }
 
 // PrepareBackgroundFoldSetting prepares persona_settings writes to assistant.main_background_folded, routing
@@ -146,8 +154,8 @@ func PrepareBackgroundFoldSetting[S, Stored any](
 	if err != nil {
 		return PreparedChange[S]{}, nil, false, err
 	}
-	if tool.Adopted {
-		val := tool.After
+	if tool.adopted {
+		val := tool.after
 		commit := func(ctx context.Context) error {
 			var publish func(context.Context)
 			if err := updateProfile(ctx, func(v *S, w ProfileEdit) error {
@@ -163,15 +171,15 @@ func PrepareBackgroundFoldSetting[S, Stored any](
 			changed(ctx)
 			return nil
 		}
-		prep, err := PrepareAdoptedFoldChange(tool.Unchanged, tool.Before, tool.After, hasStore(), card, func(v *S) error { *field(v) = &val; return nil }, applied, commit)
+		prep, err := PrepareAdoptedFoldChange(tool.unchanged, tool.before, tool.after, hasStore(), card, func(v *S) error { *field(v) = &val; return nil }, applied, commit)
 		if err != nil {
 			return PreparedChange[S]{}, nil, true, err
 		}
 		var stage func(*BatchRows) error
-		if tool.Changed {
+		if tool.changed {
 			stage = func(b *BatchRows) error {
-				b.AfterCommit(tool.Publish)
-				return b.Replace(tool.LayoutKey, tool.LayoutRaw, tool.Stored)
+				b.AfterCommit(tool.publish)
+				return b.Replace(tool.layoutKey, tool.layoutRaw, tool.stored)
 			}
 		}
 		return prep, stage, true, nil
@@ -180,6 +188,13 @@ func PrepareBackgroundFoldSetting[S, Stored any](
 		"assistant.main_background_folded is unchanged", card, readRaw,
 		func(v *S, next *bool) error { *field(v) = next; return nil }, applied, hasStore, saveLegacy, changed)
 	return prep, nil, false, err
+}
+
+// ChangeCard builds the standard before -> after localized approval card text for a boolean setting.
+func ChangeCard(cardKey string) func(i18n.Lang, string, string) string {
+	return func(l i18n.Lang, before, after string) string {
+		return i18n.T(l, "assistant-settings_tool."+cardKey, i18n.Args{"before": before, "after": after})
+	}
 }
 
 // PrepareStrictBoolSetting validates a strict non-null boolean setting (rejecting null with badKey) before delegating

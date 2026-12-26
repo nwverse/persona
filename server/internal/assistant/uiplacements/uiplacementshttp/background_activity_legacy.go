@@ -44,14 +44,20 @@ func ResolveLegacyFold(ctx context.Context, st Store, layoutKey string, profileF
 
 // LegacyFoldPlan is the result of applying the single legacy fold write rule to a stored public layout row.
 type LegacyFoldPlan struct {
-	Adopted      bool
-	Changed      bool
-	Diverged     bool
-	DerivedFold  bool
-	LayoutKey    string
-	Stored       json.RawMessage
-	Invalidation assistantwire.UIPlacementInvalidation
+	adopted      bool
+	changed      bool
+	diverged     bool
+	derivedFold  bool
+	layoutKey    string
+	stored       json.RawMessage
+	invalidation assistantwire.UIPlacementInvalidation
 }
+
+func (p LegacyFoldPlan) Adopted() bool                                       { return p.adopted }
+func (p LegacyFoldPlan) Changed() bool                                       { return p.changed }
+func (p LegacyFoldPlan) DerivedFold() bool                                   { return p.derivedFold }
+func (p LegacyFoldPlan) Stored() json.RawMessage                             { return p.stored }
+func (p LegacyFoldPlan) Invalidation() assistantwire.UIPlacementInvalidation { return p.invalidation }
 
 // PlanLegacyFoldWrite applies the unified legacy fold rule to layoutRaw: before takeover Adopted=false; after
 // takeover a same-value write leaves the timeline untouched (Changed=false), while a different value moves all seven
@@ -78,15 +84,15 @@ func PlanLegacyFoldWrite(
 		derived = *updated.TargetFold
 	}
 	plan := LegacyFoldPlan{
-		Adopted:     updated.TimelineAdopted,
-		Changed:     updated.TimelineChanged,
-		Diverged:    updated.TimelineDiverged,
-		DerivedFold: derived,
-		LayoutKey:   settingKey(owner),
-		Stored:      updated.Stored,
+		adopted:     updated.TimelineAdopted,
+		changed:     updated.TimelineChanged,
+		diverged:    updated.TimelineDiverged,
+		derivedFold: derived,
+		layoutKey:   settingKey(owner),
+		stored:      updated.Stored,
 	}
 	if updated.TimelineChanged {
-		plan.Invalidation = assistantwire.UIPlacementInvalidation{
+		plan.invalidation = assistantwire.UIPlacementInvalidation{
 			Owner: owner, Revision: nextRev, Scopes: updated.Scopes,
 		}
 	}
@@ -95,13 +101,20 @@ func PlanLegacyFoldWrite(
 
 // LegacyFoldToolPlan describes a validated persona_settings change to assistant.main_background_folded after takeover.
 type LegacyFoldToolPlan struct {
-	Adopted   bool
-	Unchanged bool
-	Before    bool
-	After     bool
-	Layout    LegacyFoldPlan
-	LayoutRaw json.RawMessage
+	adopted   bool
+	unchanged bool
+	before    bool
+	after     bool
+	layout    LegacyFoldPlan
+	layoutRaw json.RawMessage
 }
+
+func (p LegacyFoldToolPlan) Adopted() bool              { return p.adopted }
+func (p LegacyFoldToolPlan) Unchanged() bool            { return p.unchanged }
+func (p LegacyFoldToolPlan) Before() bool               { return p.before }
+func (p LegacyFoldToolPlan) After() bool                { return p.after }
+func (p LegacyFoldToolPlan) Layout() LegacyFoldPlan     { return p.layout }
+func (p LegacyFoldToolPlan) LayoutRaw() json.RawMessage { return p.layoutRaw }
 
 // PrepareLegacyFoldTool validates a persona_settings write to assistant.main_background_folded against an adopted
 // timeline row. When the timeline is unadopted, Adopted=false and the caller falls back to its legacy bool path.
@@ -118,11 +131,11 @@ func PrepareLegacyFoldTool(
 		profileFold,
 	)
 	if err != nil || !reconciled.TimelineAdopted {
-		return LegacyFoldToolPlan{Adopted: false}, nil
+		return LegacyFoldToolPlan{adopted: false}, nil
 	}
 	var next *bool
 	if err := json.Unmarshal(raw, &next); err != nil {
-		return LegacyFoldToolPlan{Adopted: true}, errors.New("value must be true or false")
+		return LegacyFoldToolPlan{adopted: true}, errors.New("value must be true or false")
 	}
 	if next == nil && !auto {
 		next = new(bool)
@@ -136,18 +149,18 @@ func PrepareLegacyFoldTool(
 		before = *reconciled.TargetFold
 	}
 	if after == before && !reconciled.TimelineDiverged {
-		return LegacyFoldToolPlan{Adopted: true, Unchanged: true, Before: before, After: after}, nil
+		return LegacyFoldToolPlan{adopted: true, unchanged: true, before: before, after: after}, nil
 	}
 	plan, err := PlanLegacyFoldWrite(layoutRaw, owner, profileFold, after)
 	if err != nil {
-		return LegacyFoldToolPlan{Adopted: true}, err
+		return LegacyFoldToolPlan{adopted: true}, err
 	}
 	return LegacyFoldToolPlan{
-		Adopted:   true,
-		Before:    before,
-		After:     plan.DerivedFold,
-		Layout:    plan,
-		LayoutRaw: layoutRaw,
+		adopted:   true,
+		before:    before,
+		after:     plan.derivedFold,
+		layout:    plan,
+		layoutRaw: layoutRaw,
 	}, nil
 }
 
@@ -179,17 +192,17 @@ func ApplyProfileLegacyFold(
 	if err != nil {
 		return nil, err
 	}
-	if !plan.Adopted {
+	if !plan.adopted {
 		*currentPtr = target
 		return nil, nil
 	}
-	derived := plan.DerivedFold
+	derived := plan.derivedFold
 	*currentPtr = &derived
-	if !plan.Changed {
+	if !plan.changed {
 		return nil, nil
 	}
-	stage(key, plan.Stored)
-	return func(ctx context.Context) { publish(ctx, plan.Invalidation) }, nil
+	stage(key, plan.stored)
+	return func(ctx context.Context) { publish(ctx, plan.invalidation) }, nil
 }
 
 // LoadAndPrepareLegacyFoldTool loads the public layout row (preferring a batch snapshot if present) and runs

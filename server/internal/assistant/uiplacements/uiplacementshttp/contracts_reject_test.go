@@ -76,31 +76,6 @@ func TestUnimplementedContractOperationsAndResolvedQueryAreRejected(t *testing.T
 				},
 			},
 		},
-		{
-			name: "take_over_timeline_only",
-			ops: []assistantwire.UIPlacementOp{{
-				Op:                   assistantwire.UIPlacementOpTakeOverTimeline,
-				Revision:             initial.Layout.Revision,
-				RecommendationDigest: initial.Recommendation.Digest,
-				KeepInactiveChoices:  true,
-			}},
-		},
-		{
-			name: "take_over_timeline_followed_by_timeline_edit",
-			ops: []assistantwire.UIPlacementOp{
-				{
-					Op:                   assistantwire.UIPlacementOpTakeOverTimeline,
-					Revision:             initial.Layout.Revision,
-					RecommendationDigest: initial.Recommendation.Digest,
-				},
-				{
-					Op:       assistantwire.UIPlacementOpSetTimelinePosition,
-					Scope:    "global",
-					ClassID:  assistantwire.UIPlacementTimelineClassIDSupervision,
-					Position: assistantwire.UIPlacementTimelinePositionOutside,
-				},
-			},
-		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

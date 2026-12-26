@@ -71,6 +71,7 @@ func hasTimelineOperations(operations []assistantwire.UIPlacementOp) bool {
 	for _, op := range operations {
 		switch op.Op {
 		case assistantwire.UIPlacementOpAdoptTimelineBaseline,
+			assistantwire.UIPlacementOpTakeOverTimeline,
 			assistantwire.UIPlacementOpSetTimelinePosition,
 			assistantwire.UIPlacementOpSetTimelineScene,
 			assistantwire.UIPlacementOpClearTimelineOverride:
@@ -82,7 +83,7 @@ func hasTimelineOperations(operations []assistantwire.UIPlacementOp) bool {
 
 func hasTimelineAdoption(operations []assistantwire.UIPlacementOp) bool {
 	for _, op := range operations {
-		if op.Op == assistantwire.UIPlacementOpAdoptTimelineBaseline {
+		if op.Op == assistantwire.UIPlacementOpAdoptTimelineBaseline || op.Op == assistantwire.UIPlacementOpTakeOverTimeline {
 			return true
 		}
 	}

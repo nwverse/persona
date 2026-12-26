@@ -120,7 +120,10 @@ func (h settingsHost) ReadCopyPreferences(ctx context.Context) (settings.CopyPre
 }
 func (h settingsHost) UpdateCopyPreferences(ctx context.Context, fn func(settings.CopyPreferences) error) error {
 	return settings.ApplyCopyWithFold(ctx,
-		func(ctx context.Context, edit func(*Settings, settings.ProfileEdit) error) error { _, err := h.s.updateProfile(ctx, edit, profileEditOptions{}); return err },
+		func(ctx context.Context, edit func(*Settings, settings.ProfileEdit) error) error {
+			_, err := h.s.updateProfile(ctx, edit, profileEditOptions{})
+			return err
+		},
 		func(v *Settings) **bool { return &v.MainBackgroundFolded },
 		func(ctx context.Context, p *bool) bool { return h.s.resolvedMainBackgroundFolded(ctx, quietOn(p)) },
 		func(v *Settings, folded bool) settings.CopyPreferences { return v.copyPreferences(folded) },

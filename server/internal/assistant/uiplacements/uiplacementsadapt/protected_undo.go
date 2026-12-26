@@ -45,7 +45,7 @@ func OperationScopes(operations []assistantwire.UIPlacementOp) []assistantwire.U
 			}
 			continue
 		}
-		if op.Op == assistantwire.UIPlacementOpAdoptTimelineBaseline {
+		if op.Op == assistantwire.UIPlacementOpAdoptTimelineBaseline || op.Op == assistantwire.UIPlacementOpTakeOverTimeline {
 			// The recommendation baseline can name every inherited layer; invalidate all shared projections.
 			add("global")
 			add("compact")
@@ -66,11 +66,12 @@ func OperationScopes(operations []assistantwire.UIPlacementOp) []assistantwire.U
 	return scopes
 }
 
-// hasGroupedAdoption reports whether the batch carries an explicit recommendation or timeline baseline adoption.
+// hasGroupedAdoption reports whether the batch carries an explicit recommendation, timeline baseline adoption, or takeover.
 func hasGroupedAdoption(operations []assistantwire.UIPlacementOp) bool {
 	return slices.ContainsFunc(operations, func(op assistantwire.UIPlacementOp) bool {
 		return op.Op == assistantwire.UIPlacementOpAdoptRecommendation ||
-			op.Op == assistantwire.UIPlacementOpAdoptTimelineBaseline
+			op.Op == assistantwire.UIPlacementOpAdoptTimelineBaseline ||
+			op.Op == assistantwire.UIPlacementOpTakeOverTimeline
 	})
 }
 

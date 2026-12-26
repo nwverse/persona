@@ -172,13 +172,10 @@ func (s Setting) Prepare(ctx context.Context, action string, value json.RawMessa
 			return nil, err
 		}
 		p.stored = rebound.Stored
-		if restoredRec, resolvedFold, restoredAdopted, recErr := reconcileReadWithFold(p.stored, view, beforeFold); recErr == nil && restoredAdopted {
+		if restoredRec, recErr := uiplacementsadapt.DerivedTimelineRecord(view.record(p.stored), timelineRecommendationForView(view)); recErr == nil && restoredRec.TimelineAdopted {
 			p.adopted = true
-			f := resolvedFold
-			p.targetFold = &f
-			if restoredRec.TimelineDiverged {
-				p.stored = restoredRec.Stored
-			}
+			p.targetFold = restoredRec.TargetFold
+			p.stored = restoredRec.Stored
 		}
 	} else {
 		req := w.UIPlacementPatch{Owner: p.owner, Revision: p.base, Operations: ops}

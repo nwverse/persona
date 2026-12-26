@@ -1682,21 +1682,15 @@ func (s *Service) setDaemonAlertTargets(ctx context.Context, raw json.RawMessage
 }
 
 func (s *Service) setMainTasksQuiet(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setBoolSetting(ctx, v, s.mainTasksQuiet, "「主对话派的任务只在主对话里通知」没有变化", func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_main_tasks_quiet", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.MainTasksQuiet },
-		"assistant.main_tasks_quiet is %v for tasks opened from now on (existing ones keep theirs).")
+	return s.setBoolSetting(ctx, v, s.mainTasksQuiet, "「主对话派的任务只在主对话里通知」没有变化", settings.ChangeCard("change_main_tasks_quiet"), func(v *Settings) **bool { return &v.MainTasksQuiet }, "assistant.main_tasks_quiet is %v for tasks opened from now on (existing ones keep theirs).")
 }
 
 func (s *Service) setSupervisedTasksQuietUnread(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	prep, err := settings.PrepareStrictBoolSetting[Settings](ctx, v, "assistant-settings_tool.bad_supervised_tasks_quiet_unread", s.supervisedTasksQuietUnread, i18n.T(s.lang(ctx), "assistant-settings_tool.supervised_tasks_quiet_unread_unchanged"),
-		func(l i18n.Lang, b, a string) string { return i18n.T(l, "assistant-settings_tool.change_supervised_tasks_quiet_unread", i18n.Args{"before": b, "after": a}) },
-		func(v Settings) any { return v.SupervisedTasksQuietUnread }, func(v *Settings, on bool) { v.SupervisedTasksQuietUnread = &on },
-		"assistant.supervised_tasks_quiet_unread is %v now.", func() bool { return s.store() != nil }, s.updatePreparedSetting, s.settingsChanged)
-	if err != nil {
-		return nil, err
+	var value *bool
+	if err := json.Unmarshal(v, &value); err != nil || value == nil {
+		return nil, i18n.Err("assistant-settings_tool.bad_supervised_tasks_quiet_unread")
 	}
-	return s.preparedOwnChange(ctx, prep), nil
+	return s.setBoolSetting(ctx, v, s.supervisedTasksQuietUnread, i18n.T(s.lang(ctx), "assistant-settings_tool.supervised_tasks_quiet_unread_unchanged"), settings.ChangeCard("change_supervised_tasks_quiet_unread"), func(v *Settings) **bool { return &v.SupervisedTasksQuietUnread }, "assistant.supervised_tasks_quiet_unread is %v now.")
 }
 
 func (s *Service) setExtensionInstructionsMode(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
@@ -1886,22 +1880,17 @@ func (s *Service) boolSettingRow(key, cardKey string, field func(*Settings) **bo
 		Setting: settings.ManagerEntry(key, []string{"get", "set"}),
 		get:     func(ctx context.Context) (string, error) { return fmt.Sprint(read(ctx)), nil },
 		set: func(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-			return s.setBoolSetting(ctx, v, read, key+" is unchanged", func(l i18n.Lang, before, after string) string {
-				return i18n.T(l, "assistant-settings_tool."+cardKey, i18n.Args{"before": before, "after": after})
-			}, field, applied)
+			return s.setBoolSetting(ctx, v, read, key+" is unchanged", settings.ChangeCard(cardKey), field, applied)
 		},
 	}
 }
 
 func (s *Service) setRecentTaskChats(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setReversibleBoolSetting(ctx, v, false, s.recentTaskChats, "assistant.recent_task_chats is unchanged", func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_recent_task_chats", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.RecentTaskChats },
-		"assistant.recent_task_chats is %v; the apps' sidebar Recent follows it on every device.")
+	return s.setReversibleBoolSetting(ctx, v, false, s.recentTaskChats, "assistant.recent_task_chats is unchanged", settings.ChangeCard("change_recent_task_chats"), func(v *Settings) **bool { return &v.RecentTaskChats }, "assistant.recent_task_chats is %v; the apps' sidebar Recent follows it on every device.")
 }
 
 func (s *Service) setKBTopics(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setBoolSetting(ctx, v, s.kbTopics, "assistant.kb_topics is unchanged", func(l i18n.Lang, b, a string) string { return i18n.T(l, "assistant-settings_tool.change_kb_topics", i18n.Args{"before": b, "after": a}) }, func(v *Settings) **bool { return &v.KBTopics }, "assistant.kb_topics is %v from the knowledge base's next round on.")
+	return s.setBoolSetting(ctx, v, s.kbTopics, "assistant.kb_topics is unchanged", settings.ChangeCard("change_kb_topics"), func(v *Settings) **bool { return &v.KBTopics }, "assistant.kb_topics is %v from the knowledge base's next round on.")
 }
 
 func parseRetentionDays(v json.RawMessage) (int, bool) {

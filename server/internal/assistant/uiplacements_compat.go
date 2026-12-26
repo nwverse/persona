@@ -97,9 +97,12 @@ func (s *Service) setMainBackgroundFolded(ctx context.Context, raw json.RawMessa
 		func(v Settings) json.RawMessage { return reversibleSettingJSON(v.MainBackgroundFolded) }, func(v *Settings) **bool { return &v.MainBackgroundFolded }, func() bool { return s.store() != nil },
 		func(ctx context.Context, snap func(string) json.RawMessage) (settings.AdoptedFoldInput, error) {
 			t, key, err := uiplacementshttp.LoadAndPrepareLegacyFoldTool(ctx, s.hello(ctx), s.managerIdentity(), s.uiPlacementsStore(), snap, quietOn(saved.MainBackgroundFolded), raw, auto)
-			return settings.AdoptedFoldInput{Adopted: t.Adopted, Unchanged: t.Unchanged, Before: t.Before, After: t.After, Changed: t.Layout.Changed, LayoutKey: key, LayoutRaw: t.LayoutRaw, Stored: t.Layout.Stored, Publish: func(ctx context.Context) { s.publishPlacements(ctx, t.Layout.Invalidation) }}, err
+			return settings.NewAdoptedFoldInput(t.Adopted(), t.Unchanged(), t.Before(), t.After(), t.Layout().Changed(), key, t.LayoutRaw(), t.Layout().Stored(), func(ctx context.Context) { s.publishPlacements(ctx, t.Layout().Invalidation()) }), err
 		},
-		func(ctx context.Context, fn func(*Settings, settings.ProfileEdit) error) error { _, err := s.updateProfile(ctx, fn, profileEditOptions{}); return err },
+		func(ctx context.Context, fn func(*Settings, settings.ProfileEdit) error) error {
+			_, err := s.updateProfile(ctx, fn, profileEditOptions{})
+			return err
+		},
 		s.applyLegacyBackgroundFold, s.updatePreparedSetting, s.settingsChanged)
 	if err != nil {
 		return nil, err

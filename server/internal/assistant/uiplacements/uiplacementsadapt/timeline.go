@@ -307,6 +307,7 @@ func requestTouchesTimeline(operations []assistantwire.UIPlacementOp) bool {
 	for _, op := range operations {
 		switch op.Op {
 		case assistantwire.UIPlacementOpAdoptTimelineBaseline,
+			assistantwire.UIPlacementOpTakeOverTimeline,
 			assistantwire.UIPlacementOpSetTimelinePosition,
 			assistantwire.UIPlacementOpSetTimelineScene,
 			assistantwire.UIPlacementOpClearTimelineOverride:
@@ -323,6 +324,7 @@ func timelineOnlyOperations(operations []assistantwire.UIPlacementOp) bool {
 	for _, op := range operations {
 		switch op.Op {
 		case assistantwire.UIPlacementOpAdoptTimelineBaseline,
+			assistantwire.UIPlacementOpTakeOverTimeline,
 			assistantwire.UIPlacementOpSetTimelinePosition,
 			assistantwire.UIPlacementOpSetTimelineScene,
 			assistantwire.UIPlacementOpClearTimelineOverride:
@@ -398,6 +400,51 @@ func inspectTimeline(raw json.RawMessage) (adopted bool, mirroredFold *bool, err
 		mirroredFold = &v
 	}
 	return val.Adopted, mirroredFold, nil
+}
+
+// DerivedTimelineRecord derives the legacy fold boolean directly from an adopted layout row without comparing
+// mirrored_fold against an external profile value. Use this when restoring a pre-image (audit restore / undo)
+// so the restored timeline's own positions determine the derived fold and mirrored_fold.
+func DerivedTimelineRecord(current Record, recommendation assistantwire.UIPlacementRecommendation) (Record, error) {
+	out := current
+	out.TimelineAdopted = false
+	out.TargetFold = nil
+	if len(current.Stored) == 0 {
+		return out, nil
+	}
+	adopted, mirrored, err := inspectTimeline(current.Stored)
+	if err != nil || !adopted {
+		return out, err
+	}
+	decodeRec := current
+	decodeRec.IncludeTimeline = true
+	row, layout, err := decodeRow(decodeRec)
+	if err != nil {
+		return out, err
+	}
+	rec, err := readRecommendation(recommendation)
+	if err != nil {
+		return out, err
+	}
+	derived, err := derivedLegacyFoldBool(layout, rec)
+	if err != nil {
+		return out, err
+	}
+	out.TimelineAdopted = true
+	out.TargetFold = &derived
+	if mirrored == nil || *mirrored != derived {
+		stored := row.Value()
+		section := stored.Timeline.Value()
+		section.MirroredFold = &derived
+		updated := stored.Timeline.With(section)
+		stored.Timeline = &updated
+		encoded, err := json.Marshal(row.With(stored))
+		if err != nil {
+			return out, err
+		}
+		out.Stored = encoded
+	}
+	return out, nil
 }
 
 // ReconcileTimelineFold inspects an existing layout record against the profile's legacy main_background_folded boolean.
