@@ -239,6 +239,7 @@ type superviseSignal struct {
 	stalledShell string              // current stall identity, recomputed at final screening only
 	Rewound      time.Time           `json:"rewound,omitzero"` // when it was told in a message a rewind took out: it is told once more, without the words (rewoundEntry)
 	Untold       bool                `json:"untold,omitzero"`  // it, or one it took the place of (over), is Rewound: no fingerprint says it was told
+	Apart        string              `json:"apart,omitempty"`  // the Agent of a rewound one, which has a slot apart from those of the task's other Agents (id)
 	hold         supervisequeue.Hold // a put-back's wait before it is taken again; the same Key raised again keeps it
 	askOnly      bool                // signalAgain asks whether raising it would add it to the outbox; it is not added
 	queuedCopy   bool                // read from the queue: marked as told when that took it, which its own check looks past
@@ -302,27 +303,6 @@ func (g superviseSignal) level() string {
 	return supervisionTriage
 }
 
-// userLevel reports whether a supervision signal is an action-level event rather than an info/monitoring update.
-func (g superviseSignal) userLevel() bool {
-	if g.level() == supervisionInfo {
-		return false
-	}
-	switch g.Kind {
-	case sigAcceptanceRecheck, sigReview, sigHandoffResult, sigAgentSendReplies, sigCardlessWait, sigPRMerged, sigParentCloseout, sigCoveredByDone,
-		sigNeedsYou, sigAsk, sigDecide, sigEscalated, sigDecisionReply, sigRecheck,
-		sigUndecidable, sigDeliveryHold, sigOwnerCannot, sigNeedsUserExternalInfo, sigStaleTodo,
-		sigParkDecided, sigParkedDue, sigFailed, sigInterrupted, sigOrphaned, sigTimedOut, sigAllStopped, sigStuck, sigStuckEscalated:
-		return true
-	case sigStalled:
-		return g.reportedBlock()
-	case sigReport:
-		return g.Report == upReportQuestion || g.Report == upReportBlocked || g.Report == upReportDone
-	case sigCheck:
-		return g.Report == checkDecidedReport
-	}
-	return false
-}
-
 // prConflictURL returns the PR URL carried by a sigPRConflict signal, falling back to the prefix before "@" in Key
 // for signals queued without PRURL before multi-PR conflict tracking (#15611).
 func (g superviseSignal) prConflictURL() string {
@@ -338,6 +318,10 @@ func (g superviseSignal) prConflictURL() string {
 // id names what a newer signal replaces while it waits: the task's signal of that kind (a report: of that kind of
 // report, so a progress report does not push out a question).
 func (g superviseSignal) id() string {
+	if at := g.Apart; at != "" {
+		g.Apart = ""
+		return g.id() + "@" + at
+	}
 	if g.Kind == truth.Escalated {
 		return g.Kind + "@" + g.Key
 	}
@@ -418,8 +402,21 @@ func (g superviseSignal) id() string {
 	return g.Todo + "|" + g.Kind
 }
 
+// own is the slot g would have if each Agent of its task had one.
+func (g superviseSignal) own() string { g.Apart = g.Session; return g.id() }
+
+// sameAgent says g and cur are of one task and kind, and not of two Agents.
+func (g superviseSignal) sameAgent(cur superviseSignal) bool {
+	g.Apart, cur.Apart = "", ""
+	return g.id() == cur.id() && (g.Session == cur.Session || g.Session == "" || cur.Session == "")
+}
+
 // over is g in the place of cur, which was not told: that cur was rewound goes on with g, also when g is the watch's sight of cur itself.
+// Another Agent's was not rewound.
 func (g superviseSignal) over(cur superviseSignal) superviseSignal {
+	if !g.sameAgent(cur) {
+		return g
+	}
 	g.Untold = g.Untold || cur.Untold
 	if cur.Key == g.Key {
 		g.Rewound = cmp.Or(g.Rewound, cur.Rewound)
@@ -1415,6 +1412,8 @@ func (s *Service) queueSignalReplacing(old *superviseSignal, g superviseSignal) 
 		b.mu.Unlock()
 		return true
 	}
+	rewound, _ := s.waitingSignal(context.Background(), func(q superviseSignal) bool { return q.Apart != "" && q.sameAgent(g) })
+	g.Apart = cmp.Or(g.Apart, rewound.Apart) // it takes the place of its Agent's rewound one
 	var absorbedIDs []string
 	if cur, ok := b.pending[g.id()]; ok {
 		g = s.mergeAgentSendReplyPoliciesLocked(cur, g)

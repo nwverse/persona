@@ -39,6 +39,7 @@ type superviseFingerprint struct {
 }
 
 func digestFingerprint(e prompts.SuperviseEntry, g superviseSignal) (string, string) {
+	g.Apart = "" // the slot it waits in says nothing about what is told
 	if j := g.BgJob; j != nil {
 		key, _ := json.Marshal([]string{"bgjob", string(j.JobID), g.Kind, g.To})
 		payload, _ := json.Marshal([]any{g.Key, j.IncidentSeq, j.Reminder})
@@ -227,12 +228,12 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 		return nil, signals, nil, errors.New("load supervision outbox")
 	}
 	pending := maps.Clone(r.st.SupervisePending)
-	queued, waiting := make(map[[3]string]bool), map[string]bool{} // waiting: a rewound one is on its way in the queue
+	queued, onWay := make(map[[3]string]bool), []superviseSignal{}
 	for msg, batch := range r.queuedSupervision() {
 		for _, g := range batch {
 			if g.Key != "" && !msg.Withdrawn {
 				queued[queuedSignalKey(g)] = true
-				waiting[g.id()] = waiting[g.id()] || !g.Rewound.IsZero()
+				onWay = append(onWay, g)
 			}
 		}
 	}
@@ -253,7 +254,7 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 			continue
 		}
 		current, undelivered := pending[signals[i].id()]
-		short := "rewound|" + signals[i].id()
+		short := "rewound|" + signals[i].own()
 		if !signals[i].Rewound.IsZero() { // the message that left the fingerprint is gone: this one leaves its key, as it has no words
 			next[short] = superviseFingerprint{Hash: signals[i].Key, At: now.UTC(), Todo: signals[i].Todo}
 			out, kept, outKeys = append(out, entry), append(kept, signals[i]), append(outKeys, "")
@@ -296,9 +297,22 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 				continue
 			}
 		}
-		if again || (!ok || seen.Hash == hash) && (current.Untold || waiting[signals[i].id()]) { // the words are, or may be, those of the message that is gone
+		other := signals[i]
+		other.Key += "'"
+		otherKey, _ := digestFingerprint(entry, other)
+		news := ok && seen.Hash != hash || !ok && otherKey != key // a kind that remembers each key apart was never told of this one
+		onItsWay := func(q superviseSignal) bool { return !q.Rewound.IsZero() && q.sameAgent(signals[i]) }
+		if again || !news && (current.Untold || slices.ContainsFunc(onWay, onItsWay)) { // the words are, or may be, those of the message that is gone
 			entry, signals[i].Detail, signals[i].Rewound = entry.AfterRewind(), "", now.UTC() // also where it is written anew: in the queue, or put back
 			next[short] = superviseFingerprint{Hash: signals[i].Key, At: now.UTC(), Todo: signals[i].Todo}
+		} else if current.Untold { // news: nothing about it was rewound, also when it is put back or this manager ends
+			signals[i].Untold = false
+			s.updateSupervisePending(func(pending map[string]superviseSignal) {
+				if cur := pending[signals[i].id()]; cur.Key == signals[i].Key {
+					cur.Untold = false
+					pending[cur.id()] = cur
+				}
+			})
 		}
 		id := [2]string{key, hash}
 		if _, ok := b.resuming[id]; ok && delivery != digestDelivery {
