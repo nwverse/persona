@@ -162,23 +162,14 @@ export function RegionEditorBody({
     ? resolved.items.filter((entry) => entry.item.id !== "core/message.background-activity")
     : resolved.items;
   const variants = visibleRegionVariants(resolved);
-  const serverRegionSummary = !onlyHidden && adoption.useServerPlan
-    ? adoption.serverRegionsById.get(region.id)
-    : undefined;
-  const adoptionPlan = !onlyHidden && !adoption.useServerPlan ? adoption.plansByRegion.get(region.id) : undefined;
+  const serverRegionSummary = !onlyHidden ? adoption.serverRegionsById?.get(region.id) : undefined;
   const adoptionBannerSummary = serverRegionSummary
     ? {
         totalCount: serverRegionSummary.totalChanges,
         safeCount: serverRegionSummary.safeCount,
         overrideCount: serverRegionSummary.overrideCount + serverRegionSummary.dormantCount,
       }
-    : adoptionPlan
-      ? {
-          totalCount: adoptionPlan.changes.length,
-          safeCount: adoptionPlan.safeCount,
-          overrideCount: adoptionPlan.overrideCount,
-        }
-      : undefined;
+    : undefined;
   const canShowAdoptionBanner = Boolean(
     adoptionBannerSummary &&
     adoptionBannerSummary.safeCount > 0 &&
