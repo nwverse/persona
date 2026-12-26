@@ -130,7 +130,7 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 		for i := range list {
 			sinks[list[i].ID] = &list[i].TodoLifecycle
 		}
-		overviewdigest.ApplyLifecycleRows(ctx, reader, sinks)
+		overviewdigest.ApplySelectedLifecycleRows(ctx, reader, sinks, ids)
 	}
 	// Work out the decision freshness group once on the server so Web, digest and other clients read
 	// the same current/recheck split. The read is observation only; it never closes or edits a row.

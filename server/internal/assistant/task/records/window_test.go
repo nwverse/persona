@@ -113,3 +113,13 @@ func TestTodoWindowCountDuringPageIn(t *testing.T) {
 		}
 	}
 }
+
+func TestTodoWindowLiveSweepSkipsHistory(t *testing.T) {
+	var w Window[int]
+	var mu sync.RWMutex
+	var gen atomic.Uint64
+	w.Bind(&inventoryStub{}, &mu, &gen, map[string]*int{}, nil, nil)
+	if rows, err := w.Missing(ForLiveWork(t.Context()), nil); err != nil || len(rows) != 0 {
+		t.Fatal("live work requested cold history", err)
+	}
+}

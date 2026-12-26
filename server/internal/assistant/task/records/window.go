@@ -120,11 +120,19 @@ func (w *Window[T]) ColdCountLocked() func(context.Context) (int, error) {
 	return func(ctx context.Context) (int, error) { return s.store.ColdTodoCount(ctx, ids) }
 }
 
+type residentOnly struct{}
+
+// ForLiveWork limits operational sweeps to open, recent and protected
+// tasks. Explicit history requests retain the normal keyset reader.
+func ForLiveWork(ctx context.Context) context.Context {
+	return context.WithValue(ctx, residentOnly{}, true)
+}
+
 // Missing returns request-local rows. The caller merges resident rows last.
 // A full legacy read walks the primary key in bounded batches.
 func (w *Window[T]) Missing(ctx context.Context, selected map[string]bool) (map[string]*T, error) {
 	s := w.state.Load()
-	if s == nil {
+	if s == nil || selected == nil && ctx.Value(residentOnly{}) == true {
 		return nil, nil
 	}
 	out := map[string]*T{}
