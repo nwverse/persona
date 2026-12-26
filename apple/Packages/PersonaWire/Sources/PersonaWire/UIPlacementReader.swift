@@ -516,7 +516,8 @@ public final class UIPlacementReader {
 
     @discardableResult
     private func rereadForPlanRevisionMismatch(from currentRevision: UIPlacementRevision) -> Task<Void, Never>? {
-        guard planRevisionRereadFrom != currentRevision, status != .saving else { return nil }
+        if planRevisionRereadFrom == currentRevision { return refresh }
+        guard status != .saving else { return nil }
         planRevisionRereadFrom = currentRevision
         return reread()
     }
