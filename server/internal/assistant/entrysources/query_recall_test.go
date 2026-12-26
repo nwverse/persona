@@ -116,8 +116,9 @@ func TestDecisionsQueryOptionalQueryRoutingAndBounds(t *testing.T) {
 		if !strings.Contains(raw, `"memory-extension:act-1"`) || strings.Contains(raw, "legacy-only") {
 			t.Fatalf("unexpected response: %s", raw)
 		}
-		if len(base.host.journaled) != 1 || base.host.journaled[0].ID != "memory-extension:act-1" || base.host.journaled[0].MemoryExtension != "qa-mem" {
-			t.Fatalf("journaled = %+v", base.host.journaled)
+		wantJournal := `JournalMemory conv-main "" recall [memory-extension:act-1/qa-mem]`
+		if !slices.Contains(base.host.calls, wantJournal) {
+			t.Fatalf("calls = %v, want %q", base.host.calls, wantJournal)
 		}
 	})
 
@@ -145,8 +146,8 @@ func TestDecisionsQueryOptionalQueryRoutingAndBounds(t *testing.T) {
 			if len(decoded.Memory) != 0 || decoded.MemoryOmitted != reason {
 				t.Fatalf("%s: decoded = %+v (raw=%s)", reason, decoded, raw)
 			}
-			if len(base.host.journaled) != 0 {
-				t.Fatalf("%s must not journal empty result", reason)
+			if strings.Contains(strings.Join(base.host.calls, "\n"), "JournalMemory ") {
+				t.Fatalf("%s must not journal empty result: %v", reason, base.host.calls)
 			}
 			if strings.Contains(strings.Join(base.host.calls, "\n"), "RecallExtensionMemory ") {
 				t.Fatalf("%s fell back to legacy RecallExtensionMemory", reason)

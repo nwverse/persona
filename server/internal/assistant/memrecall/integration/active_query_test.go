@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -89,18 +90,40 @@ func TestDecisionsQueryActiveMemoryRecallEndToEnd(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	makeKindCfg := func(domain string, projects ...string) []byte {
+		t.Helper()
+		b, err := json.Marshal(assistantwire.TrackKindConfig{
+			Schema:            assistantwire.TrackKindSchema,
+			Template:          "space",
+			Context:           "track",
+			Domain:            domain,
+			Projects:          projects,
+			Assembly:          "track",
+			Supervision:       "none",
+			DefaultCategories: []string{},
+			TagFocus:          []string{},
+			Rhythms:           []assistantwire.TrackRhythm{},
+			Attention:         assistantwire.TrackAttention{PushCap: assistantwire.LevelP0, DeepDefault: "quick", EnterMode: "none"},
+			Usage:             []assistantwire.TrackUsageRule{},
+			Channels:          []string{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
 	st := &activeQueryTestStore{
 		recallTestStore: &recallTestStore{
 			MemStore: mem,
 			kinds: []db.TrackKind{
-				{ID: "work-kind", Name: "Work", MemoryDomain: "work"},
-				{ID: "life-kind", Name: "Life", MemoryDomain: "life"},
-				{ID: "health-kind", Name: "Health", MemoryDomain: "health"},
+				{Slug: "work-kind", Title: "Work", Config: makeKindCfg("work", "ops-core"), Revision: 1},
+				{Slug: "life-kind", Title: "Life", Config: makeKindCfg("life"), Revision: 1},
+				{Slug: "health-kind", Title: "Health", Config: makeKindCfg("health"), Revision: 1},
 			},
 			tracks: []db.Track{
-				{Slug: "ops-space", Name: "Ops", Kind: "work-kind", MemoryProjects: []string{"ops-core"}},
-				{Slug: "life", Name: "Life", Kind: "life-kind"},
-				{Slug: "health", Name: "Health", Kind: "health-kind"},
+				{Slug: "ops-space", Kind: "work-kind", Title: "Ops", Template: "space"},
+				{Slug: "life", Kind: "life-kind", Title: "Life", Template: "space"},
+				{Slug: "health", Kind: "health-kind", Title: "Health", Template: "space"},
 			},
 			spaces: map[string]string{
 				"qa-work":   "ops-space",

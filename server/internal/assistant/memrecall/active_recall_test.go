@@ -219,7 +219,7 @@ func TestTurnRecallLedgerBidirectionalDedup(t *testing.T) {
 		},
 	}
 	own := NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("main")
-	out := ExecuteActiveRecall(t.Context(), caller, ledger, NewActiveRecallInput(session, "rules", own), nil, nil)
+	out := ExecuteActiveRecall(t.Context(), caller, ledger, NewActiveRecallInput(wire.MemoryBriefSessionID(session), "rules", own), nil, nil)
 	if len(out.Items()) != 1 || out.Items()[0].ID() != "active-1" {
 		t.Fatalf("accepted = %+v, want only active-1", out.Items())
 	}
@@ -247,7 +247,7 @@ func TestTurnRecallLedgerBidirectionalDedup(t *testing.T) {
 
 	// Dual-write check 3: unopened session does not prematurely flip unified.opened.
 	unopened := "sess-unopened"
-	out2 := ExecuteActiveRecall(t.Context(), caller, ledger, NewActiveRecallInput(unopened, "rules", own), nil, nil)
+	out2 := ExecuteActiveRecall(t.Context(), caller, ledger, NewActiveRecallInput(wire.MemoryBriefSessionID(unopened), "rules", own), nil, nil)
 	if len(out2.Items()) == 0 {
 		t.Fatalf("expected items on unopened session")
 	}
@@ -300,7 +300,7 @@ func TestExecuteActiveRecallConcurrentZeroDuplicates(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			out := ExecuteActiveRecall(t.Context(), caller, ledger, NewActiveRecallInput(session, "shared rule", own), nil, nil)
+			out := ExecuteActiveRecall(t.Context(), caller, ledger, NewActiveRecallInput(wire.MemoryBriefSessionID(session), "shared rule", own), nil, nil)
 			mu.Lock()
 			for _, it := range out.Items() {
 				counts[it.ID()]++
@@ -351,7 +351,7 @@ func TestExecuteActiveRecallVisibilityZeroRelaxation(t *testing.T) {
 			{"work asking health", workOwn, "health"},
 		} {
 			caller := makeCaller()
-			out := ExecuteActiveRecall(t.Context(), caller, NewTurnRecallLedger(16), NewActiveRecallInput("s-"+tc.name, "labs", tc.own).WithDomain(tc.dom), nil, nil)
+			out := ExecuteActiveRecall(t.Context(), caller, NewTurnRecallLedger(16), NewActiveRecallInput(wire.MemoryBriefSessionID("s-"+tc.name), "labs", tc.own).WithDomain(tc.dom), nil, nil)
 			if len(out.Items()) != 0 || len(caller.snapshot()) != 0 {
 				t.Fatalf("%s: got items=%v calls=%d, want 0", tc.name, out.Items(), len(caller.snapshot()))
 			}
