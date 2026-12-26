@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
 func TestCodexShellRestoresAssistantBinAfterStartupFiles(t *testing.T) {
@@ -61,9 +63,7 @@ func TestCodexShellZsh(t *testing.T) {
 			}
 			// Print NUL-delimited values so spaces and empty arguments remain observable.
 			fake := "#!/bin/sh\nprintf '%s\\0' \"${LAUNCH_MARK-}\" \"$@\"\n"
-			if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(fake), 0o700); err != nil {
-				t.Fatal(err)
-			}
+			fakeexe.WriteMode(t, filepath.Join(bin, "codex"), fake, 0o700)
 			// Only a guard against a hang: on macOS the first run of the fresh fake codex waits for the system's checks,
 			// up to 10 s while go test ./... links its test binaries (#2307).
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -103,9 +103,7 @@ func TestCodexShellBashFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	fake := "#!/bin/sh\nprintf '%s\\0' \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(fake), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	fakeexe.WriteMode(t, filepath.Join(bin, "codex"), fake, 0o700)
 	for _, tt := range []struct {
 		name, launcher string
 		flags          []string

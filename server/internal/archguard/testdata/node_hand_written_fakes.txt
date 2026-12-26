@@ -12,7 +12,6 @@ agydesktopbridge_test.go 1
 agyhooks_test.go 1
 archive_test.go 1
 assistant_codex_rewind_test.go 1
-assistant_codex_shell_test.go 2
 assistant_config_dir_resume_test.go 1
 assistant_config_dir_test.go 1
 assistant_control_test.go 1
