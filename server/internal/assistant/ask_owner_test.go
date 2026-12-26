@@ -328,13 +328,13 @@ func TestQuietTaskPushesOnlyASharedCodexPlan(t *testing.T) {
 	waitFor(t, "the plan is pushed", func() bool { return len(rang(plan.ID)) == 1 })
 	setMutes(e.s, Pins{Sessions: []string{"mac/worker-1"}})
 	muted := card("ix_1a1b2c3d4e5f6071", proto.IxPlan, "ExitPlanMode")
+	muted.Plan = "1. Sort the pages"
 	e.raise(muted)
-	e.settle()
+	e.noticeWith("lead1", "Sort the pages") // nobody rang: its supervisor is told, as of any card of a quiet task
 	if got := rang(plan.ID); len(got) != 1 || len(rang(question.ID))+len(rang(muted.ID)) != 0 || got[0].Interaction != nil ||
 		!strings.Contains(got[0].Body, todo.Title) || strings.Contains(string(mustJSON(got)), "Read the notes") {
 		t.Fatalf("pushed for the plan %+v, for the question %+v, for the muted plan %+v", got, rang(question.ID), rang(muted.ID))
 	}
-	e.noticeWith("conv1", "interaction_id="+muted.ID)
 }
 
 func TestNativeCodexChildCardFollowsDirectionTask(t *testing.T) {
