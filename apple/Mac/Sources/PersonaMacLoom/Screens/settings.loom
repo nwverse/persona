@@ -15,13 +15,18 @@ state recommendation = ["available": false, "summary": "", "reviewing": false, "
                         "reassurance": "", "customSettings": "", "applyTitle": "", "title": "", "status": "",
                         "busy": false, "undoAvailable": false, "undoTitle": "", "undoHint": "", "undoButton": "",
                         "undoBusy": false, "undoDisabled": true]
-state timelineLayout = ["available": false, "adopted": false, "status": "loading", "feedback": "",
+state timelineLayout = ["available": false, "adopted": false, "scope": "macos:regular", "revision": "", "digest": "",
+                        "status": "loading", "feedback": "",
                         "canEdit": false, "canRetry": false, "hasAnyOverride": false, "hasInactiveChoices": false,
-                        "inactiveCount": 0, "disclosure": "collapsed", "grouping": "single",
+                        "inactiveCount": 0, "inactiveChoices": [], "disclosure": "collapsed", "grouping": "single",
                         "entryIDs": [], "entries": []]
 state pendingTimelineKind = ""
 state pendingTimelineID = ""
 state pendingTimelineValue = ""
+state pendingTimelineScope = ""
+state pendingTimelineRevision = ""
+state pendingTimelineDigest = ""
+state pendingTimelineNotice = ""
 state keepInactiveTimeline = true
 let placementChoices = ["pinned", "more", "hidden"]
 let timelinePositionChoices = ["inside", "outside"]
@@ -80,6 +85,10 @@ exclusive on close() {
         pendingTimelineKind = ""
         pendingTimelineID = ""
         pendingTimelineValue = ""
+        pendingTimelineScope = ""
+        pendingTimelineRevision = ""
+        pendingTimelineDigest = ""
+        pendingTimelineNotice = ""
     } else {
         app.closeRecommendationReview()
     }
@@ -94,6 +103,10 @@ exclusive on approve(id) {
             pendingTimelineKind = "position"
             pendingTimelineID = id
             pendingTimelineValue = "inside"
+            pendingTimelineScope = timelineLayout.scope ?? ""
+            pendingTimelineRevision = timelineLayout.revision ?? ""
+            pendingTimelineDigest = timelineLayout.digest ?? ""
+            pendingTimelineNotice = ""
             keepInactiveTimeline = true
         }
     } else {
@@ -110,6 +123,10 @@ exclusive on cancel(id) {
             pendingTimelineKind = "position"
             pendingTimelineID = id
             pendingTimelineValue = "outside"
+            pendingTimelineScope = timelineLayout.scope ?? ""
+            pendingTimelineRevision = timelineLayout.revision ?? ""
+            pendingTimelineDigest = timelineLayout.digest ?? ""
+            pendingTimelineNotice = ""
             keepInactiveTimeline = true
         }
     } else {
@@ -119,10 +136,35 @@ exclusive on cancel(id) {
 exclusive on dismiss() { app.ignoreRecommendation() }
 exclusive on confirm() {
     if pendingTimelineKind != "" {
-        let result = await app.editTimeline(pendingTimelineKind, pendingTimelineID, pendingTimelineValue, keepInactiveTimeline)
-        pendingTimelineKind = ""
-        pendingTimelineID = ""
-        pendingTimelineValue = ""
+        if timelineLayout.adopted == true
+            || (timelineLayout.scope ?? "") != pendingTimelineScope
+            || (timelineLayout.revision ?? "") != pendingTimelineRevision
+            || (timelineLayout.digest ?? "") != pendingTimelineDigest {
+            pendingTimelineKind = ""
+            pendingTimelineID = ""
+            pendingTimelineValue = ""
+            pendingTimelineScope = ""
+            pendingTimelineRevision = ""
+            pendingTimelineDigest = ""
+            pendingTimelineNotice = ""
+        } else {
+            let result = await app.editTimeline(pendingTimelineKind, pendingTimelineID, pendingTimelineValue, keepInactiveTimeline)
+            if result == nil || result.close == true
+                || timelineLayout.adopted == true
+                || (timelineLayout.scope ?? "") != pendingTimelineScope
+                || (timelineLayout.revision ?? "") != pendingTimelineRevision
+                || (timelineLayout.digest ?? "") != pendingTimelineDigest {
+                pendingTimelineKind = ""
+                pendingTimelineID = ""
+                pendingTimelineValue = ""
+                pendingTimelineScope = ""
+                pendingTimelineRevision = ""
+                pendingTimelineDigest = ""
+                pendingTimelineNotice = ""
+            } else {
+                pendingTimelineNotice = result.notice ?? ""
+            }
+        }
     } else {
         let applied = await app.applyRecommendationSelection()
     }
@@ -304,8 +346,15 @@ ZStack {
                             Text(l10n("Layout.Timeline.AppliesToAll")).font(.body).bold().padding(h: 14, top: 6)
                             Text(l10n("Layout.Timeline.TakeoverNote")).font(.caption).color(.secondary).padding(h: 14, bottom: 8)
                         }
-                        if pendingTimelineKind != "" {
+                        if pendingTimelineKind != ""
+                            && timelineLayout.adopted != true
+                            && (timelineLayout.scope ?? "") == pendingTimelineScope
+                            && (timelineLayout.revision ?? "") == pendingTimelineRevision
+                            && (timelineLayout.digest ?? "") == pendingTimelineDigest {
                             VStack(spacing: 6, alignment: .leading) {
+                                if pendingTimelineNotice != "" {
+                                    Row(title: l10n("Layout.\(pendingTimelineNotice)")).id("timeline-takeover-notice")
+                                }
                                 Text(l10n("Layout.Timeline.AppliesToAll")).font(.body).bold()
                                 Text(l10n("Layout.Timeline.TakeoverConfirmNote")).font(.caption).color(.secondary)
                                 if timelineLayout.hasInactiveChoices == true {
@@ -323,6 +372,13 @@ ZStack {
                                         }.padding(h: 8, v: 6).background(.surface).cornerRadius(8).fillWidth()
                                             .onTap { emit("approve", "timeline:keep-inactive") }
                                             .id("timeline-keep-inactive")
+                                    }
+                                    for choice in slice(timelineLayout.inactiveChoices, 0, 20) key choice.id {
+                                        HStack(spacing: 8) {
+                                            Text(l10n("Layout.Timeline.Class.\(choice.classId)")).font(.caption).grow()
+                                            Text(choice.scopeTitle).font(.caption).color(.secondary)
+                                            Text(choice.position == "inside" ? l10n("Layout.Timeline.Fold") : l10n("Layout.Timeline.Show")).font(.caption).color(.secondary)
+                                        }.padding(h: 8, v: 2)
                                     }
                                 }
                                 HStack(spacing: 8) {

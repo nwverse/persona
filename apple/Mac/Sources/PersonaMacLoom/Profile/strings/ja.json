@@ -350,5 +350,17 @@
   "Layout.Timeline.Class.dynamic_view_report": "動的ビューレポート",
   "Layout.Timeline.Class.compaction_recap": "コンテキスト圧縮要約",
   "Layout.Timeline.Class.mode_change": "モード変更",
-  "Layout.Timeline.Class.device_handoff": "デバイス引き継ぎ"
+  "Layout.Timeline.Class.device_handoff": "デバイス引き継ぎ",
+  "Layout.Timeline.Scope.global": "すべてのデバイス",
+  "Layout.Timeline.Scope.compact": "コンパクト",
+  "Layout.Timeline.Scope.regular": "ワイド",
+  "Layout.Timeline.Scope.ios:compact": "iPhone",
+  "Layout.Timeline.Scope.ios:regular": "iPad",
+  "Layout.Timeline.Scope.macos:regular": "Mac",
+  "Layout.Timeline.Scope.web:compact": "Web（コンパクト）",
+  "Layout.Timeline.Scope.web:regular": "Web（ワイド）",
+  "Layout.Timeline.Scope.android:compact": "Android（コンパクト）",
+  "Layout.Timeline.Scope.android:regular": "Android（ワイド）",
+  "Layout.Timeline.Scope.harmony:compact": "HarmonyOS（コンパクト）",
+  "Layout.Timeline.Scope.harmony:regular": "HarmonyOS（ワイド）"
 }

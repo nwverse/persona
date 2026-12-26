@@ -155,6 +155,9 @@ public final class UIPlacementReader {
     public struct TimelineEditorState: Equatable, Sendable {
         public let available: Bool
         public let adopted: Bool
+        public let scope: UIPlacementScope
+        public let revision: UIPlacementRevision?
+        public let recommendationDigest: String?
         public let status: Status
         public let feedback: Feedback?
         public let canEdit: Bool
@@ -169,12 +172,125 @@ public final class UIPlacementReader {
         public var hasInactiveChoices: Bool { !inactiveChoices.isEmpty }
 
         public static let unavailable = TimelineEditorState(
-            available: false, adopted: false, status: .loading, feedback: nil,
+            available: false, adopted: false, scope: UIPlacementScope("global"),
+            revision: nil, recommendationDigest: nil,
+            status: .loading, feedback: nil,
             canEdit: false, canRetry: false, entries: [],
             disclosure: .collapsed, grouping: .single,
             disclosures: [], groupings: [],
             hasAnyOverride: false, inactiveChoices: []
         )
+    }
+
+    /// Pending first-edit timeline takeover confirmation bound to the scope, revision, and recommendation digest
+    /// captured when the confirmation opened.
+    public struct TimelineTakeoverSession: Equatable, Sendable {
+        public enum Notice: String, Equatable, Sendable {
+            case loading
+            case saving
+            case legacyHub
+            case unavailable
+            case readOnly
+            case conflict
+            case saveFailed
+        }
+
+        public enum Resolution: Equatable, Sendable {
+            case close
+            case keepOpen(Notice?)
+        }
+
+        public let scope: UIPlacementScope
+        public let revision: UIPlacementRevision
+        public let recommendationDigest: String
+        public let edits: [TimelineEdit]
+
+        public init(scope: UIPlacementScope, revision: UIPlacementRevision,
+                    recommendationDigest: String, edits: [TimelineEdit]) {
+            self.scope = scope
+            self.revision = revision
+            self.recommendationDigest = recommendationDigest
+            self.edits = edits.map { edit in
+                switch edit {
+                case .setPosition(let classId, let position, let customScope):
+                    return .setPosition(classId, position, scope: customScope ?? scope)
+                case .setScene(let disclosure, let grouping, let customScope):
+                    return .setScene(initialDisclosure: disclosure, grouping: grouping, scope: customScope ?? scope)
+                case .clearOverride(let leaf, let classId, let customScope):
+                    return .clearOverride(leaf: leaf, classId: classId, scope: customScope ?? scope)
+                }
+            }
+        }
+
+        /// Captures a new takeover session from `state` when `!state.adopted` and revision/digest are known.
+        public static func open(from state: TimelineEditorState, edits: [TimelineEdit],
+                                scope: UIPlacementScope? = nil) -> TimelineTakeoverSession? {
+            guard state.available, !state.adopted,
+                  let revision = state.revision,
+                  let digest = state.recommendationDigest else { return nil }
+            return TimelineTakeoverSession(
+                scope: scope ?? state.scope,
+                revision: revision,
+                recommendationDigest: digest,
+                edits: edits
+            )
+        }
+
+        /// True only while the editor still needs takeover and matches the captured scope, revision, and digest.
+        public func isStillCurrent(state: TimelineEditorState, currentScope: UIPlacementScope? = nil) -> Bool {
+            state.available
+                && !state.adopted
+                && (currentScope ?? state.scope) == scope
+                && state.revision == revision
+                && state.recommendationDigest == recommendationDigest
+        }
+
+        /// Maps editor status + optional write outcome to an inline notice.
+        /// Reports `.saveFailed` ONLY when a write was actually sent and failed (`outcome == .failed`), never when
+        /// submission was skipped or blocked by read-only/offline/legacy/loading state.
+        public static func notice(for status: Status, feedback: Feedback? = nil,
+                                  outcome: TimelineEditOutcome? = nil) -> Notice? {
+            if let outcome {
+                switch outcome {
+                case .saved: return nil
+                case .failed: return .saveFailed
+                case .conflict: return .conflict
+                case .readOnly: return .readOnly
+                case .unavailable:
+                    switch status {
+                    case .loading: return .loading
+                    case .saving: return .saving
+                    case .legacyHub: return .legacyHub
+                    case .readOnly: return .readOnly
+                    case .unavailable, .ready: return .unavailable
+                    }
+                }
+            }
+            switch status {
+            case .loading: return .loading
+            case .saving: return .saving
+            case .legacyHub: return .legacyHub
+            case .unavailable: return .unavailable
+            case .readOnly: return .readOnly
+            case .ready:
+                switch feedback {
+                case .conflict: return .conflict
+                case .saveFailed: return .saveFailed
+                case nil: return nil
+                }
+            }
+        }
+
+        /// Decides whether the takeover confirmation should close or stay open with pending edits preserved for
+        /// manual retry after `editTimeline(_:keepInactiveChoices:)` returns.
+        public func resolveOutcome(_ outcome: TimelineEditOutcome, latestState: TimelineEditorState,
+                                   currentScope: UIPlacementScope? = nil) -> Resolution {
+            if outcome == .saved { return .close }
+            if isStillCurrent(state: latestState, currentScope: currentScope) {
+                return .keepOpen(Self.notice(for: latestState.status, feedback: latestState.feedback, outcome: outcome))
+            }
+            return .close
+        }
     }
 
     /// One atomic timeline layout edit submitted through `editTimeline(_:keepInactiveChoices:)`.
@@ -875,9 +991,12 @@ public final class UIPlacementReader {
         hasWriter: Bool,
         scope: AppleUIPlacementScope
     ) -> TimelineEditorState {
+        let currentScope = UIPlacementScope(scope.rawValue)
         guard timelineV2Supported, let document, let recommendation = document.recommendation.timeline else {
             return TimelineEditorState(
-                available: false, adopted: false, status: status, feedback: feedback,
+                available: false, adopted: false, scope: currentScope,
+                revision: document?.layout.revision, recommendationDigest: document?.recommendation.digest,
+                status: status, feedback: feedback,
                 canEdit: false, canRetry: status == .unavailable && canRead, entries: [],
                 disclosure: .collapsed, grouping: .single,
                 disclosures: [], groupings: [],
@@ -935,6 +1054,9 @@ public final class UIPlacementReader {
         return TimelineEditorState(
             available: available,
             adopted: adopted,
+            scope: currentScope,
+            revision: document.layout.revision,
+            recommendationDigest: document.recommendation.digest,
             status: status == .ready && !hasWriter ? .readOnly : status,
             feedback: feedback,
             canEdit: available && status == .ready && hasWriter,

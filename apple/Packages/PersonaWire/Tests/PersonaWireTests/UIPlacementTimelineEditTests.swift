@@ -264,4 +264,106 @@ import Testing
             Issue.record("expected take_over_timeline in discard fixture")
         }
     }
+
+    @Test func takeoverSessionBindsOpeningScopePreservesEditsOnRetryableFailureAndMapsNoticesAccurately() async throws {
+        let reader = UIPlacementReader(scope: .iPhone, region: UIPlacementRegion(id: regionID, entries: [tasks]))
+        let hello = UIPlacementHello(features: [UIPlacementHello.feature, UIPlacementHello.timelineV2Feature], owner: owner)
+
+        final class WriteState: @unchecked Sendable {
+            var failNextWrite = true
+            var writeCount = 0
+            var lastPatch: UIPlacementPatch?
+            var currentRevision = "r1"
+            var currentAdopted = false
+        }
+        let state = WriteState()
+        let multiScopeOverrides = [
+            UIPlacementTimelineBucket(scope: UIPlacementScope("global"),
+                                      entries: [UIPlacementTimelineEntry(classId: .patrolFollowup, position: .outside)]),
+            UIPlacementTimelineBucket(scope: UIPlacementScope("ios:regular"),
+                                      entries: [UIPlacementTimelineEntry(classId: .supervision, position: .outside)]),
+        ]
+
+        await reader.hello(hello, write: { patch in
+            state.writeCount += 1
+            state.lastPatch = patch
+            if state.failNextWrite {
+                throw URLError(.networkConnectionLost)
+            }
+            state.currentRevision = "r2"
+            state.currentAdopted = true
+            let nextLayout = UIPlacementLayout(
+                owner: owner,
+                revision: UIPlacementRevision(state.currentRevision),
+                baseline: [],
+                overrides: [],
+                timeline: UIPlacementTimelineSection(adopted: true)
+            )
+            return try JSON.encoder.encode(UIPlacementReceipt(layout: nextLayout))
+        }, read: {
+            try stateData(revision: state.currentRevision, adopted: state.currentAdopted,
+                          overrides: state.currentAdopted ? [] : multiScopeOverrides)
+        })?.value
+
+        // 1. Inactive choices keep each entry's scope so the UI can show localized scope per row.
+        let initial = reader.timelineEditor
+        #expect(initial.scope == UIPlacementScope("ios:compact"))
+        #expect(initial.revision == UIPlacementRevision("r1"))
+        #expect(initial.recommendationDigest == "timeline-recommendation-v2")
+        #expect(initial.inactiveChoices.map(\.scope) == [UIPlacementScope("global"), UIPlacementScope("ios:regular")])
+
+        // 2. Session captures opening scope/revision/digest and binds edits to that scope.
+        let session = try #require(UIPlacementReader.TimelineTakeoverSession.open(
+            from: initial,
+            edits: [.setPosition(.supervision, .outside)],
+            scope: UIPlacementScope("ios:compact")
+        ))
+        #expect(session.edits == [.setPosition(.supervision, .outside, scope: UIPlacementScope("ios:compact"))])
+        #expect(session.isStillCurrent(state: initial, currentScope: UIPlacementScope("ios:compact")))
+
+        // 3. Idle width switch (iPhone/iPad compact <-> regular) marks the session stale -> caller closes & clears.
+        #expect(!session.isStillCurrent(state: initial, currentScope: UIPlacementScope("ios:regular")))
+
+        // 4. Write failure with unchanged scope/revision/digest stays open (preserving edits & toggle) with .saveFailed,
+        //    and a subsequent manual retry succeeds and closes.
+        let firstOutcome = await reader.editTimeline(session.edits, keepInactiveChoices: false)
+        #expect(firstOutcome == .failed)
+        #expect(state.writeCount == 1)
+        let afterFail = session.resolveOutcome(firstOutcome, latestState: reader.timelineEditor,
+                                               currentScope: UIPlacementScope("ios:compact"))
+        #expect(afterFail == .keepOpen(.saveFailed))
+
+        // Mid-flight width switch on failure closes once the write returns instead of retrying against the new scope.
+        let midFlightFail = session.resolveOutcome(firstOutcome, latestState: reader.timelineEditor,
+                                                   currentScope: UIPlacementScope("ios:regular"))
+        #expect(midFlightFail == .close)
+
+        // Manual retry while still on opening scope succeeds and closes.
+        state.failNextWrite = false
+        let retryOutcome = await reader.editTimeline(session.edits, keepInactiveChoices: false)
+        #expect(retryOutcome == .saved)
+        #expect(state.writeCount == 2)
+        let afterRetry = session.resolveOutcome(retryOutcome, latestState: reader.timelineEditor,
+                                                currentScope: UIPlacementScope("ios:compact"))
+        #expect(afterRetry == .close)
+        if case .takeOverTimeline(let op) = state.lastPatch?.operations.first {
+            #expect(op.keepInactiveChoices == false)
+        } else {
+            Issue.record("expected take_over_timeline on manual retry")
+        }
+
+        // 5. Status-to-notice mapping NEVER fabricates .saveFailed unless an actual write returned .failed.
+        typealias Session = UIPlacementReader.TimelineTakeoverSession
+        #expect(Session.notice(for: .loading, outcome: nil) == .loading)
+        #expect(Session.notice(for: .saving, outcome: nil) == .saving)
+        #expect(Session.notice(for: .legacyHub, outcome: nil) == .legacyHub)
+        #expect(Session.notice(for: .unavailable, outcome: nil) == .unavailable)
+        #expect(Session.notice(for: .readOnly, outcome: nil) == .readOnly)
+        #expect(Session.notice(for: .ready, feedback: .conflict, outcome: nil) == .conflict)
+        #expect(Session.notice(for: .ready, feedback: nil, outcome: nil) == nil)
+        #expect(Session.notice(for: .ready, outcome: .readOnly) == .readOnly)
+        #expect(Session.notice(for: .unavailable, outcome: .unavailable) == .unavailable)
+        #expect(Session.notice(for: .ready, outcome: .conflict) == .conflict)
+        #expect(Session.notice(for: .ready, outcome: .failed) == .saveFailed)
+    }
 }

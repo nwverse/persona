@@ -350,5 +350,17 @@
   "Layout.Timeline.Class.dynamic_view_report": "Dynamic View Reports",
   "Layout.Timeline.Class.compaction_recap": "Compaction Recaps",
   "Layout.Timeline.Class.mode_change": "Mode Changes",
-  "Layout.Timeline.Class.device_handoff": "Device Handoffs"
+  "Layout.Timeline.Class.device_handoff": "Device Handoffs",
+  "Layout.Timeline.Scope.global": "All Devices",
+  "Layout.Timeline.Scope.compact": "Compact",
+  "Layout.Timeline.Scope.regular": "Regular",
+  "Layout.Timeline.Scope.ios:compact": "iPhone",
+  "Layout.Timeline.Scope.ios:regular": "iPad",
+  "Layout.Timeline.Scope.macos:regular": "Mac",
+  "Layout.Timeline.Scope.web:compact": "Web (Compact)",
+  "Layout.Timeline.Scope.web:regular": "Web (Regular)",
+  "Layout.Timeline.Scope.android:compact": "Android (Compact)",
+  "Layout.Timeline.Scope.android:regular": "Android (Regular)",
+  "Layout.Timeline.Scope.harmony:compact": "HarmonyOS (Compact)",
+  "Layout.Timeline.Scope.harmony:regular": "HarmonyOS (Regular)"
 }

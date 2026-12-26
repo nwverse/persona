@@ -293,6 +293,23 @@ public struct UIPlacementTimelinePolicy: Equatable, Hashable, Sendable {
         }
     }
 
+    /// Stable reload trigger derived solely from the hub's timeline policy.
+    /// Deliberately ignores `viewingBranchHistory` so opening or closing an edited message's historical branch never
+    /// triggers a transcript reload or discards previously loaded older pages.
+    public static func reloadFingerprint(policy: UIPlacementTimelinePolicy?,
+                                         viewingBranchHistory: Bool = false) -> String {
+        _ = viewingBranchHistory
+        return policy?.fingerprint ?? ""
+    }
+
+    /// Effective timeline policy applied during transcript rendering.
+    /// Viewing a read-only historical edit branch suppresses timeline folding at the rendering layer only while
+    /// keeping the hub policy reload fingerprint unchanged.
+    public static func renderedPolicy(policy: UIPlacementTimelinePolicy?,
+                                      viewingBranchHistory: Bool) -> UIPlacementTimelinePolicy? {
+        viewingBranchHistory ? nil : policy
+    }
+
     private static func configurableClass(from wireClass: UIPlacementTimelineClassID) -> TimelineEntryClass? {
         if case .unknown = wireClass { return nil }
         let mapped = TimelineEntryClass(rawValue: wireClass.rawValue)

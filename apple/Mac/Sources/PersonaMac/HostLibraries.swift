@@ -106,8 +106,8 @@ final class HostLibraries {
             }
             let keepInactive = args[3].asBool ?? true
             Task { @MainActor in
-                await controller.editTimeline(kind: kind, id: id, value: value, keepInactive: keepInactive)
-                call.reply(.null)
+                let outcome = await controller.editTimeline(kind: kind, id: id, value: value, keepInactive: keepInactive)
+                call.reply(outcome)
             }
         }
         libs.implementAction("app.openRecommendationReview") { [weak self] _, _ in

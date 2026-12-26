@@ -926,6 +926,9 @@ final class AppController {
         return .record([
             "available": .bool(state.available),
             "adopted": .bool(state.adopted),
+            "scope": .string(state.scope.rawValue),
+            "revision": .string(state.revision?.rawValue ?? ""),
+            "digest": .string(state.recommendationDigest ?? ""),
             "status": .string(state.status.rawValue),
             "feedback": .string(state.feedback?.rawValue ?? ""),
             "canEdit": .bool(state.canEdit),
@@ -933,6 +936,15 @@ final class AppController {
             "hasAnyOverride": .bool(state.hasAnyOverride),
             "hasInactiveChoices": .bool(state.hasInactiveChoices),
             "inactiveCount": .int(state.inactiveChoices.count),
+            "inactiveChoices": .list(state.inactiveChoices.map { choice in
+                .record([
+                    "id": .string(choice.id),
+                    "classId": .string(choice.classId.rawValue),
+                    "scope": .string(choice.scope.rawValue),
+                    "scopeTitle": .string(timelineScopeTitle(choice.scope)),
+                    "position": .string(choice.position.rawValue),
+                ])
+            }),
             "disclosure": .string(state.disclosure.rawValue),
             "grouping": .string(state.grouping.rawValue),
             "entryIDs": .list(state.entries.map { .string($0.classId.rawValue) }),
@@ -946,27 +958,68 @@ final class AppController {
         ])
     }
 
-    func editTimeline(kind: String, id: String, value: String, keepInactive: Bool) async {
-        let keep: Bool? = uiPlacements.timelineEditor.hasInactiveChoices ? keepInactive : nil
+    private func timelineScopeTitle(_ scope: UIPlacementScope) -> String {
+        switch scope.rawValue {
+        case "global": l10n("Layout.Timeline.Scope.global")
+        case "compact": l10n("Layout.Timeline.Scope.compact")
+        case "regular": l10n("Layout.Timeline.Scope.regular")
+        case "ios:compact": l10n("Layout.Timeline.Scope.ios:compact")
+        case "ios:regular": l10n("Layout.Timeline.Scope.ios:regular")
+        case "macos:regular": l10n("Layout.Timeline.Scope.macos:regular")
+        case "web:compact": l10n("Layout.Timeline.Scope.web:compact")
+        case "web:regular": l10n("Layout.Timeline.Scope.web:regular")
+        case "android:compact": l10n("Layout.Timeline.Scope.android:compact")
+        case "android:regular": l10n("Layout.Timeline.Scope.android:regular")
+        case "harmony:compact": l10n("Layout.Timeline.Scope.harmony:compact")
+        case "harmony:regular": l10n("Layout.Timeline.Scope.harmony:regular")
+        default: scope.rawValue
+        }
+    }
+
+    func editTimeline(kind: String, id: String, value: String, keepInactive: Bool) async -> Value {
+        let before = uiPlacements.timelineEditor
+        let keep: Bool? = before.hasInactiveChoices ? keepInactive : nil
+        let edits: [UIPlacementReader.TimelineEdit]
         switch kind {
         case "retry":
             uiPlacements.retry()
+            window.timelineLayoutChanged()
+            return .record(["close": .bool(true), "notice": .string("")])
         case "restore":
             _ = await uiPlacements.restoreTimelineDefaults()
+            window.timelineLayoutChanged()
+            return .record(["close": .bool(true), "notice": .string("")])
         case "position":
             let classId = UIPlacementTimelineClassID(rawValue: id)
             let position = UIPlacementTimelinePosition(rawValue: value)
-            _ = await uiPlacements.editTimeline([.setPosition(classId, position)], keepInactiveChoices: keep)
+            edits = [.setPosition(classId, position)]
         case "disclosure":
             let disclosure = UIPlacementTimelineDisclosure(rawValue: value)
-            _ = await uiPlacements.editTimeline([.setScene(initialDisclosure: disclosure)], keepInactiveChoices: keep)
+            edits = [.setScene(initialDisclosure: disclosure)]
         case "grouping":
             let grouping = UIPlacementTimelineGrouping(rawValue: value)
-            _ = await uiPlacements.editTimeline([.setScene(grouping: grouping)], keepInactiveChoices: keep)
+            edits = [.setScene(grouping: grouping)]
         default:
-            break
+            return .record(["close": .bool(true), "notice": .string("")])
         }
+        let session = UIPlacementReader.TimelineTakeoverSession.open(from: before, edits: edits)
+        guard before.canEdit else {
+            let notice = UIPlacementReader.TimelineTakeoverSession.notice(
+                for: before.status, feedback: before.feedback, outcome: nil
+            )?.rawValue ?? ""
+            return .record(["close": .bool(session == nil), "notice": .string(notice)])
+        }
+        let outcome = await uiPlacements.editTimeline(session?.edits ?? edits, keepInactiveChoices: keep)
         window.timelineLayoutChanged()
+        if let session {
+            switch session.resolveOutcome(outcome, latestState: uiPlacements.timelineEditor) {
+            case .close:
+                return .record(["close": .bool(true), "notice": .string("")])
+            case .keepOpen(let notice):
+                return .record(["close": .bool(false), "notice": .string(notice?.rawValue ?? "")])
+            }
+        }
+        return .record(["close": .bool(outcome == .saved), "notice": .string("")])
     }
 
     private func applySettings() {

@@ -350,5 +350,17 @@
   "Layout.Timeline.Class.dynamic_view_report": "动态视图报告",
   "Layout.Timeline.Class.compaction_recap": "上下文压缩摘要",
   "Layout.Timeline.Class.mode_change": "模式切换",
-  "Layout.Timeline.Class.device_handoff": "设备交接"
+  "Layout.Timeline.Class.device_handoff": "设备交接",
+  "Layout.Timeline.Scope.global": "所有设备",
+  "Layout.Timeline.Scope.compact": "窄屏",
+  "Layout.Timeline.Scope.regular": "宽屏",
+  "Layout.Timeline.Scope.ios:compact": "iPhone",
+  "Layout.Timeline.Scope.ios:regular": "iPad",
+  "Layout.Timeline.Scope.macos:regular": "Mac",
+  "Layout.Timeline.Scope.web:compact": "网页（窄屏）",
+  "Layout.Timeline.Scope.web:regular": "网页（宽屏）",
+  "Layout.Timeline.Scope.android:compact": "Android（窄屏）",
+  "Layout.Timeline.Scope.android:regular": "Android（宽屏）",
+  "Layout.Timeline.Scope.harmony:compact": "鸿蒙（窄屏）",
+  "Layout.Timeline.Scope.harmony:regular": "鸿蒙（宽屏）"
 }
