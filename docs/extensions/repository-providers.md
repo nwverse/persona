@@ -33,6 +33,26 @@ GitHub and GitLab stay built in and work exactly as before (`server/internal/ass
   installation keeps its hosts while its row carries the current or a retired official key; any other row loads with a
   problem and claims none of them. A package that holds one cannot be attached to a running program. A claim only
   registers the provider: Persona still reads addresses on these hosts with its built-in rules.
+- **Hosts from a setting** (#38391): `config:<field>` stands for the host of the address the user writes in configuration
+  field `<field>`, for a platform people run themselves (GitLab, Gitea). It may stand beside exact names. The field is a
+  string of `format: uri` with no `default`, and the same `config:<field>` is in `permissions.network`.
+  - What is claimed is the exact host of an `https` address, worked out from the saved settings; the port and path stay
+    the program's business. No address, an `http` one (an instance on this machine) or an IP address claims nothing, and
+    the extension's other features go on.
+  - An address on a reserved host that the manifest does not name, or on a host another extension claims (from its
+    manifest or its settings, on or off), is refused on that field (400 `invalid_config`) and nothing is saved. A package
+    that names a host held through another extension's settings fails the preview, the install and the upgrade.
+  - The digest holds `config:<field>`, not the address. The install and upgrade pages and the extension's page name the
+    setting and the host there now.
+  - **Another address is agreed to again**: an address with another host or port, or none, deletes the extension's fixed
+    secrets and switches the extension off, in the write that saves it. The answer lists `secrets_cleared` and says why
+    in `warnings`. Its program stops and it claims the new host as off until the user, who sees the new host among the
+    permissions, switches it on. No save can do both, and the assistant's card says what it costs before it is approved.
+  - The first address was agreed to at the install and moves nothing, unless the contribution also names exact hosts and
+    a secret is saved: that secret was for those, so it is deleted and the extension is switched off as above.
+  - A server from before this cannot read the manifest, so set `engines.persona` to `>=` the first published build that
+    takes it. The publisher then keeps the previous release for older servers, which stay on it. A manifest with a
+    reserved host or `config:<field>` and no such bound fails `scripts/extensions/manifest.py check` and is not published.
 - `link_kinds` only relabels the two kinds every client knows, `issue` and `pull_request` (at most one label each, 1–24
   characters): there are no new kinds.
 - `capabilities` (optional) names the optional answers beyond `repo.describe`: `pr_status`, the program answers

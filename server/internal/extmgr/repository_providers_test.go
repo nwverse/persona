@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	pserve "github.com/nwverse/persona/server/internal/extension/serve"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -733,5 +734,70 @@ func TestRepositoryProviderPRStatusNeedsTheCapability(t *testing.T) {
 	_, err := h.RepositoryPRStatus(context.Background(), acmeProvider, "https://code.acme.test/team/ok/-/merge_requests/7")
 	if pe := providerErr(t, err); pe.Code != "failed" || repoCalls(out) != sent {
 		t.Fatalf("asked without the capability: %+v", pe)
+	}
+}
+
+// A provider whose host is an address in its settings (#38391), through the routes the apps use: the install page names
+// the setting, the program is asked about the address's host only, and another address deletes the secret, stops the
+// program and says so, until the extension is switched on again.
+func TestRepositoryProviderHostFromASetting(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	mux, ctx := h.routes(), context.Background()
+	dir := repositoryProviderPackage(t, "acme-code", filepath.Join(t.TempDir(), "calls.jsonl"),
+		`"configuration": {"type": "object", "properties": {"instance_url": {"type": "string", "title": "Instance address", "format": "uri"}}}`,
+		`"secrets": [{"name": "access_token", "title": "Token"}]`, `"permissions": {"network": ["config:instance_url"]}`)
+	manifest := filepath.Join(dir, extension.ManifestFile)
+	raw := strings.Replace(readFile(t, manifest), `["code.acme.test", "ssh.acme.test"]`, `["config:instance_url"]`, 1)
+	if err := os.WriteFile(manifest, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c, pv := call(t, mux, "POST", "/api/v1/plugins/-/preview", h.cfg.Token, `{"source": "dir:`+dir+`"}`)
+	if c != 200 || strings.Count(fmt.Sprint(pv["permissions"]), "Instance address") != 2 {
+		t.Fatalf("the install page names the setting for the network and the repositories: %d %v", c, pv)
+	}
+	if c, body := call(t, mux, "POST", "/api/v1/plugins/-/install", h.cfg.Token, fmt.Sprintf(`{"preview_id": %q, "permissions_digest": %q}`, pv["preview_id"], pv["permissions_digest"])); c != 200 {
+		t.Fatalf("install: %d %v", c, body)
+	}
+	const base = "/api/v1/extensions/acme-code/-/"
+	put := func(what, body string) map[string]any {
+		t.Helper()
+		c, out := call(t, mux, "PUT", base+what, h.cfg.Token, body)
+		if c != 200 {
+			t.Fatalf("%s: %d %v", what, c, out)
+		}
+		return out
+	}
+	on := func(host string) repository.Identity {
+		return repository.Identity{Provider: acmeProvider, InstanceURL: "https://" + host, Path: "team/ok", CanonicalURL: "https://" + host + "/team/ok"}
+	}
+	put("config", `{"config": {"instance_url": "https://one.example.test"}}`)
+	put("secrets/access_token", `{"value": "synthetic"}`)
+	waitLong(t, "the provider answering", func() bool { return h.RepositoryCheck(ctx, on("one.example.test")) == nil })
+	if info, ok := h.RepositoryProviderForHost("one.example.test"); !ok || info.ID != acmeProvider || !slices.Equal(info.Hosts, []string{"one.example.test"}) {
+		t.Fatalf("claimed: %+v", info)
+	}
+
+	if c, out := call(t, mux, "PUT", base+"config", h.cfg.Token, `{"config": {"instance_url": "https://gitlab.com"}}`); c != 400 ||
+		out["code"] != "invalid_config" || out["field"] != "instance_url" {
+		t.Fatalf("a host Persona reads itself: %d %v", c, out)
+	}
+	change, err := h.setExtensionSettings("acme-code", "Acme Code", json.RawMessage(`{"instance_url": "https://two.example.test"}`))
+	if err != nil || !strings.Contains(change.summary, i18n.T(h.userLang(), "extension-status.repository_address_warning")) {
+		t.Fatalf("the assistant's card says what it costs: %+v %v", change, err)
+	}
+	out := put("config", `{"config": {"instance_url": "https://two.example.test"}}`)
+	if out["enabled"] != false || !slices.Equal(toStrings(out["secrets_cleared"]), []string{"access_token"}) || secretSet(out, "access_token") ||
+		!strings.Contains(fmt.Sprint(out["permissions"]), "two.example.test") || len(toStrings(out["warnings"])) == 0 {
+		t.Fatalf("another address: %v", out)
+	}
+	for _, host := range []string{"one.example.test", "two.example.test"} {
+		if err := h.RepositoryCheck(ctx, on(host)); err == nil {
+			t.Errorf("%s is answered before the user switched it on", host)
+		}
+	}
+	put("enabled", `{"enabled": true}`)
+	waitLong(t, "the provider answering again", func() bool { return h.RepositoryCheck(ctx, on("two.example.test")) == nil })
+	if err := h.RepositoryCheck(ctx, on("one.example.test")); err == nil {
+		t.Error("the old address is still answered")
 	}
 }
