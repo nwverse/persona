@@ -239,6 +239,11 @@ func (s *Service) countTodosLight(ctx context.Context) error {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return err
 	}
+	defer s.todos.window.Pin()()
+	absent, err := s.todos.window.Count(ctx)
+	if err != nil {
+		return err
+	}
 	cfg, _ := s.settingsLastGood(ctx)
 	now, loc := s.todoViewNow(), zoneOf(cfg.Timezone)
 	lister, _ := s.store().(traytell.CanonicalLifecycleLister)
@@ -292,7 +297,7 @@ func (s *Service) countTodosLight(ctx context.Context) error {
 	if p.taskListErr == nil && writes == s.trevision.writes.Load() && gen == s.todoViewGen() {
 		counts := p.counts()
 		// Every excluded cold row is closed-for-good beyond LiveWindow with no live parent/dep/agent link, so it belongs strictly to Sections.Done.
-		counts.Sections.Done += coldDone
+		counts.Sections.Done += coldDone + absent
 		s.todosCountedWith(gen, writes, counts, p, list, now)
 	}
 	return nil

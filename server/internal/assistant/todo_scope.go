@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
@@ -281,7 +282,7 @@ func (s *Service) todoVerdictsWithCopies(ctx context.Context, ids []string, gone
 // todoEvidenceNow is the evidence of the to-dos to decide: ids, and to each its steps and the to-dos on its brief (kin), until
 // none is new. nil is one not kept.
 func (s *Service) todoEvidenceNow(ids []string, gone, copied map[string]Todo) (ev map[string]*todoEvidence, kin func(id string, each func(string))) {
-	briefs := s.briefLinksNow()
+	briefs := s.briefLinksWith(gone)
 	ev = map[string]*todoEvidence{}
 	var steps map[string][]string // by the to-do they are steps of
 	kin = func(id string, each func(string)) {
@@ -431,7 +432,7 @@ func (s *Service) extensionRows(ctx context.Context, list []listedTodo, p todoPr
 	for i := range list {
 		ids[i] = list[i].ID
 	}
-	verdicts, storeErr := s.todoVerdictsRead(ctx, ids, nil, read)
+	verdicts, storeErr := s.todoVerdictsRead(ctx, ids, historicalRows(list), read)
 	out := make([]listedTodo, 0, len(list))
 	for _, t := range list {
 		switch v, decided := verdicts[t.ID]; {
@@ -536,11 +537,16 @@ func (s *Service) todoScoped(fn http.HandlerFunc) http.HandlerFunc {
 
 func (s *Service) todoScopedWith(fn http.HandlerFunc, allowed func(http.ResponseWriter, *http.Request, string, bool) bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		ctx, id := r.Context(), r.PathValue("id")
+		defer s.todos.window.Pin()()
+		if !s.todosReadable(ctx, w) {
+			return
+		}
+		if err := s.todos.window.Ensure(ctx, id); err != nil {
+			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+			return
+		}
 		if r.Header.Get(RoleHeader) == roleExtension {
-			ctx, id := r.Context(), r.PathValue("id")
-			if !s.todosReadable(ctx, w) {
-				return
-			}
 			s.todos.mu.RLock()
 			_, kept := s.todos.todos[id]
 			s.todos.mu.RUnlock()

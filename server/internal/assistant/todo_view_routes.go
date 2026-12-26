@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/overviewoutline"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
@@ -82,7 +83,18 @@ func (s *Service) collectTodoReadRows(ctx context.Context, briefs, resultReports
 	if err != nil {
 		return nil, err
 	}
+	records.ExtraSteps(list, func(t listedTodo) string { return t.PartOf }, func(t listedTodo) string { return t.ID }, func(t *listedTodo) { t.hasChildren = true })
 	return s.hydrateTodoReadRows(ctx, list, briefs, resultReports, true, ids, loc)
+}
+
+func historicalRows(rows []listedTodo) map[string]Todo {
+	out := map[string]Todo{}
+	for _, r := range rows {
+		if r.historical != nil {
+			out[r.ID] = r.Todo
+		}
+	}
+	return out
 }
 
 func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, briefs, resultReports, lifecycle bool, ids map[string]bool, loc *time.Location) ([]listedTodo, error) {
@@ -121,7 +133,7 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 	}
 	var links briefLinks
 	if briefs {
-		links = s.briefLinksNow() // every lineage below is read from these, not from all the links each time
+		links = s.briefLinksWith(historicalRows(list)) // every lineage below is read from these, not from all the links each time
 		var err error
 		links.batch, err = links.history.Batch(ctx, &s.tbriefs.mu, links.hot, links.Of, ids)
 		if err != nil {
@@ -349,6 +361,9 @@ func (s *Service) viewedTodoRuns(ctx context.Context, id string, extension, lega
 		return listedTodo{}, nil, false, err
 	}
 	cfg, _ := s.settingsLastGood(ctx)
+	if err := s.todos.window.Ensure(ctx, id); err != nil {
+		return listedTodo{}, nil, false, err
+	}
 	// Always build the direction neighborhood: the Core task detail projects effective_direction_* too.
 	ids, hierarchy := s.todoDetailNeighborhood(id, true)
 	if ids == nil {

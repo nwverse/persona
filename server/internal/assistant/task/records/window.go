@@ -1,0 +1,288 @@
+package records
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/db"
+)
+
+const (
+	ResidentAge = 7 * 24 * time.Hour
+	windowBatch = 128
+)
+
+type WindowStore interface {
+	briefReader
+	TodoReader
+	ResidentTodoIDs(context.Context, time.Time) ([]string, error)
+	TodoGroup(context.Context, string) ([]string, error)
+	TodoHistoryPage(context.Context, string, []string, int) ([]string, error)
+	ColdTodoCount(context.Context, []string) (int, error)
+	VisitColdTodos(context.Context, time.Time, []string, func(string, int64, time.Time, time.Time, bool)) error
+	TodoStagesByID(context.Context, []string, any) error
+	PutTodoStage(context.Context, string, any, map[string]any) error
+}
+
+type windowState[T any] struct {
+	store   WindowStore
+	mu      *sync.RWMutex
+	gen     *atomic.Uint64
+	hot     map[string]*T
+	load    func(context.Context, []string, bool) (map[string]*T, error)
+	publish func(map[string]*T) bool
+}
+
+// Window keeps only the resident map and one sweep cursor. Readers borrow
+// the sweep fence across a request, never the book lock across database I/O.
+type Window[T any] struct {
+	state atomic.Pointer[windowState[T]]
+	sweep sync.Mutex
+	fence sync.RWMutex
+	after string
+}
+
+func (w *Window[T]) Bind(st any, mu *sync.RWMutex, gen *atomic.Uint64, rows map[string]*T, load func(context.Context, []string, bool) (map[string]*T, error), publish func(map[string]*T) bool) {
+	if store, ok := st.(WindowStore); ok {
+		w.state.Store(&windowState[T]{store, mu, gen, rows, load, publish})
+	}
+}
+
+func (w *Window[T]) Enabled() bool { return w.state.Load() != nil }
+
+func (w *Window[T]) Pin() func() {
+	w.fence.RLock()
+	return w.fence.RUnlock
+}
+
+var errInventoryChanged = errors.New("task inventory changed during history read")
+
+// Ensure restores the related rows as a unit. Never resurrect a task deleted
+// during the read or replace a newer edit with an earlier snapshot.
+func (w *Window[T]) Ensure(ctx context.Context, id string) error {
+	s := w.state.Load()
+	if s == nil || id == "" {
+		return nil
+	}
+	for range 4 {
+		s.mu.RLock()
+		found, gen := s.hot[id] != nil, s.gen.Load()
+		s.mu.RUnlock()
+		if found {
+			return nil
+		}
+		ids, err := s.store.TodoGroup(ctx, id)
+		if err != nil || len(ids) == 0 {
+			return err
+		}
+		rows, err := s.load(ctx, ids, false)
+		if err != nil {
+			return err
+		}
+		s.mu.Lock()
+		if s.hot[id] != nil {
+			s.mu.Unlock()
+			return nil
+		}
+		if gen == s.gen.Load() && len(rows) == len(ids) && rows[id] != nil && s.publish(rows) {
+			s.mu.Unlock()
+			return nil
+		}
+		s.mu.Unlock()
+	}
+	return errInventoryChanged
+}
+
+func (s *windowState[T]) resident() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ids := make([]string, 0, len(s.hot))
+	for id := range s.hot {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func (w *Window[T]) Count(ctx context.Context) (int, error) {
+	if s := w.state.Load(); s != nil {
+		return s.store.ColdTodoCount(ctx, s.resident())
+	}
+	return 0, nil
+}
+
+// Missing returns request-local rows. The caller merges resident rows last.
+// A full legacy read walks the primary key in bounded batches.
+func (w *Window[T]) Missing(ctx context.Context, selected map[string]bool) (map[string]*T, error) {
+	s := w.state.Load()
+	if s == nil {
+		return nil, nil
+	}
+	out := map[string]*T{}
+	if selected != nil {
+		s.mu.RLock()
+		var ids []string
+		for id := range selected {
+			if s.hot[id] == nil {
+				ids = append(ids, id)
+			}
+		}
+		s.mu.RUnlock()
+		for page := range slices.Chunk(ids, windowBatch) {
+			rows, err := s.load(ctx, page, true)
+			if err != nil {
+				return nil, err
+			}
+			maps.Copy(out, rows)
+		}
+		return out, nil
+	}
+	resident := s.resident()
+	after := ""
+	for {
+		ids, err := s.store.TodoHistoryPage(ctx, after, resident, windowBatch)
+		if err != nil || len(ids) == 0 {
+			return out, err
+		}
+		rows, err := s.load(ctx, ids, true)
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(out, rows)
+		if len(ids) < windowBatch {
+			return out, nil
+		}
+		after = ids[len(ids)-1]
+	}
+}
+
+type version struct {
+	revision            int64
+	updated, supervised time.Time
+	leader              bool
+}
+
+type tryLocker interface {
+	TryLock() bool
+	Unlock()
+}
+
+// TryAll never waits on another writer while holding a book lock.
+func TryAll(apply func(), locks ...tryLocker) bool {
+	for _, l := range locks {
+		if !l.TryLock() {
+			return false
+		}
+		defer l.Unlock()
+	}
+	apply()
+	return true
+}
+
+// Sweep rechecks the same durable version and writer locks before dropping
+// references. No delete, change notification, or lifecycle write is involved.
+func (w *Window[T]) Sweep(ctx context.Context, now time.Time, done func(*T) *time.Time,
+	match func(*T, int64, time.Time, time.Time) bool, drop func(string, *T, bool), locks ...tryLocker) error {
+	s := w.state.Load()
+	if s == nil || !w.sweep.TryLock() {
+		return nil
+	}
+	defer w.sweep.Unlock()
+	cutoff := now.Add(-ResidentAge)
+	s.mu.RLock()
+	gen := s.gen.Load()
+	var ids []string
+	for id, t := range s.hot {
+		if at := done(t); id > w.after && at != nil && at.Before(cutoff) {
+			ids = append(ids, id)
+		}
+	}
+	s.mu.RUnlock()
+	slices.Sort(ids)
+	w.after = ""
+	if len(ids) > windowBatch {
+		ids = ids[:windowBatch]
+		w.after = ids[len(ids)-1]
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	candidates := map[string]version{}
+	err := s.store.VisitColdTodos(ctx, cutoff, ids, func(id string, rev int64, updated, supervised time.Time, leader bool) {
+		candidates[id] = version{rev, updated, supervised, leader}
+	})
+	if err != nil || len(candidates) == 0 {
+		return err
+	}
+	if !w.fence.TryLock() {
+		return nil
+	}
+	defer w.fence.Unlock()
+	TryAll(func() {
+		if ctx.Err() != nil || s.gen.Load() != gen {
+			return
+		}
+		for id, v := range candidates {
+			if t := s.hot[id]; t == nil || !match(t, v.revision, v.updated, v.supervised) {
+				return
+			}
+		}
+		for id, v := range candidates {
+			drop(id, s.hot[id], v.leader)
+		}
+	}, append(locks, s.mu)...)
+	return ctx.Err()
+}
+
+func (w *Window[T]) Schedule(ctx context.Context, now time.Time, run func(context.Context, time.Time) error, logf func(string, ...any)) {
+	if !w.Enabled() {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+		if err := run(ctx, now); err != nil && ctx.Err() == nil {
+			logf("task window: %v", err)
+		}
+	}()
+}
+
+func MergeRows[T any](hot, extra map[string]*T) map[string]*T {
+	if len(extra) == 0 {
+		return hot
+	}
+	maps.Copy(extra, hot)
+	return extra
+}
+
+func (h *TodoHistory[T]) ReadPage(ctx context.Context, ids []string, apply func(string, string, *T)) error {
+	if HeaderOnly(ctx) || len(ids) == 0 {
+		return nil
+	}
+	batch, err := h.fetch(ctx, ids, true, func(ctx context.Context, missing []string, keep keepRecord[todoDetail[T]]) error {
+		return h.load(ctx, h.reader, missing, keep)
+	})
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if d := batch[id]; d != nil {
+			apply(id, d.notes, d.ledger)
+		} else {
+			return errors.New("missing historical task detail")
+		}
+	}
+	return nil
+}
+
+func SelectInventory(ctx context.Context, st any) (context.Context, []string, error) {
+	if w, ok := st.(WindowStore); ok {
+		ids, err := w.ResidentTodoIDs(ctx, time.Now().Add(-ResidentAge))
+		return db.WithTodoSelection(ctx, ids, false), ids, err
+	}
+	return ctx, nil, nil
+}

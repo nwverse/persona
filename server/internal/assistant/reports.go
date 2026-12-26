@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/linkroles"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -432,12 +433,12 @@ const reportStagesKey = db.TodoStagesKey
 
 // putStages keeps the tasks' stages through the gate of task supervision's writes (roundbind.Judging.Write): none
 // once stopped for good, whatever context the caller has (stopTasks).
-func (s *Service) putStages(ctx context.Context, stages map[string]todoStage) error {
+func (s *Service) putStages(ctx context.Context, id string, stages map[string]todoStage) error {
 	st := s.store()
 	if st == nil {
 		return nil
 	}
-	return s.tasks.turns.judging.Write(ctx, func(ctx context.Context) error { return st.PutSetting(ctx, reportStagesKey, stages) })
+	return s.tasks.turns.judging.Write(ctx, func(ctx context.Context) error { return records.SaveStage(ctx, st, id, stages, nil) })
 }
 
 // empty: st keeps nothing (its row can go).
@@ -767,7 +768,7 @@ func (s *Service) loadStagesLocked(ctx context.Context) bool {
 	}
 	stages := map[string]todoStage{}
 	if st := s.store(); st != nil {
-		if _, err := st.Setting(ctx, reportStagesKey, &stages); err != nil {
+		if err := records.ReadStages(ctx, st, &stages); err != nil {
 			s.logf("todo stages: %v", err)
 			return false
 		}

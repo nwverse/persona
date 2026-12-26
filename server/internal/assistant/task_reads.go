@@ -108,7 +108,7 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 			related = todolist.RelatedConversationIDs(rows, conversation, taskConversationFields)
 		}
 		s.todos.mu.RLock()
-		hasCold := s.todos.history.HasCold()
+		hasCold := s.todos.window.Enabled() || s.todos.history.HasCold()
 		s.todos.mu.RUnlock()
 		shown, cardCtx := taskview.ShownTo(ext, rows, func(row listedTodo) string { return row.ID }), context.WithoutCancel(ctx)
 		return routes.BuildSnapshot(rows, revision, page.NeedsColdDetails() || !hasCold, fullRole(r), wantCards,
