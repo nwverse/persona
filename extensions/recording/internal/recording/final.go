@@ -378,7 +378,7 @@ func (f *finalCoordinator) finalize(ctx context.Context, id string, t *docwriter
 		}
 	}
 	now := time.Now().UTC()
-	_ = f.app.updateTranscription(ctx, id, func(tr *docwriter.TranscriptionInfo) (bool, error) {
+	if err := f.app.finishTranscription(ctx, id, func(tr *docwriter.TranscriptionInfo) {
 		tr.State = "final"
 		if len(segs) == 0 {
 			tr.State = "failed"
@@ -389,8 +389,9 @@ func (f *finalCoordinator) finalize(ctx context.Context, id string, t *docwriter
 		if tr.FinalFrom.IsZero() {
 			tr.FinalFrom = now
 		}
-		return true, nil
-	})
+	}); err != nil && !errors.Is(err, docwriter.ErrNotFound) {
+		return // the text is stored: only this is done again on the next tick
+	}
 	if f.app.capture != nil && len(segs) > 0 {
 		_ = f.app.capture.FinalizeAudio(ctx, id)
 	}
@@ -654,6 +655,16 @@ func (a *runtimeApp) updateTranscription(ctx context.Context, id string, fn func
 		return docwriter.ErrNotFound
 	}
 	return st.UpdateTranscription(ctx, id, fn)
+}
+
+func (a *runtimeApp) finishTranscription(ctx context.Context, id string, end func(*docwriter.TranscriptionInfo)) error {
+	st, ok := a.docs.(interface {
+		FinishTranscription(context.Context, string, func(*docwriter.TranscriptionInfo)) error
+	})
+	if !ok {
+		return docwriter.ErrNotFound
+	}
+	return st.FinishTranscription(ctx, id, end)
 }
 
 func (a *runtimeApp) readHubTranscript(ctx context.Context, id string) (docwriter.HubTranscript, error) {

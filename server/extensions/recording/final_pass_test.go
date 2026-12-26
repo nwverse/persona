@@ -174,6 +174,13 @@ func (d *finalDocs) UpdateTranscription(_ context.Context, _ string, fn func(*do
 	return err
 }
 
+func (d *finalDocs) FinishTranscription(_ context.Context, _ string, end func(*docwriter.TranscriptionInfo)) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	end(&d.tr)
+	return nil
+}
+
 func (d *finalDocs) MergeTranscriptionTimeline(context.Context, string, *docwriter.MeetingTimeline) error {
 	return nil
 }

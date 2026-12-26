@@ -527,6 +527,9 @@ type hostModel struct {
 // one call (model.complete's timeout_seconds). An hour of talk is minutes of writing.
 const longModelCallSeconds = 600
 
+// stopMaxTokens is model.complete's stop_reason of an answer cut off at its length limit.
+const stopMaxTokens = "max_tokens"
+
 func (m *hostModel) CompleteJSON(ctx context.Context, purpose, system, user string, maxTokens int) ([]byte, error) {
 	slot, seconds := "", 0
 	switch purpose {
@@ -551,6 +554,9 @@ func (m *hostModel) CompleteJSON(ctx context.Context, purpose, system, user stri
 	})
 	if err != nil {
 		return nil, classifyModelError(err)
+	}
+	if res.StopReason == stopMaxTokens {
+		return nil, fmt.Errorf("%w at %d tokens", summarywriter.ErrModelTruncated, maxTokens)
 	}
 	if len(res.JSON) > 0 {
 		return res.JSON, nil
