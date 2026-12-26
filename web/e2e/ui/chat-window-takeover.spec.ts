@@ -71,11 +71,11 @@ async function openReading(openApp: OpenAppFn, warm = false) {
 }
 
 /** How far the question being read is under the view's top. */
-const place = (page: Page) => page.evaluate((question) => {
+const place = (page: Page, turn = READ) => page.evaluate((question) => {
   const view = document.querySelector("[data-chat-scroll]")!;
   const row = [...view.querySelectorAll("[data-user-bubble]")].find((el) => el.textContent?.includes(question));
   return row ? row.getBoundingClientRect().top - view.getBoundingClientRect().top : NaN;
-}, `Question ${READ}:`);
+}, `Question ${turn}:`);
 const takenOver = async (page: Page) => {
   await expect(page.locator("[data-virtual-transcript]")).toHaveCount(1);
   await page.waitForTimeout(700); // the rows are measured
@@ -101,14 +101,17 @@ for (const warm of [false, true]) test(`an older page while reading up${warm ? "
   expect(Math.abs(await place(page) - before - up)).toBeLessThanOrEqual(2);
 });
 
-test("older pages one after another, for the search", async ({ openApp }) => {
-  const { page, hub } = await openReading(openApp), before = await place(page);
+// 56: less than an older page above the end, where a scroll is cut unless the window's new height counts at once.
+for (const turn of [READ, 56]) test(`older pages one after another, for the search, with question ${turn} being read`, async ({ openApp }) => {
+  const { page, hub } = await openReading(openApp);
+  if (turn !== READ) await readUpTo(page, turn);
+  const before = await place(page, turn);
   await page.locator("header").getByRole("button", { name: /more/i }).last().click();
   await page.getByRole("menuitem", { name: "Search in chat" }).click();
   await page.locator("[data-chat-search] input").fill("no such words");
   await expect(page.locator("[data-chat-search]")).toContainText("0 matches");
   await page.getByRole("button", { name: "Load earlier and keep searching" }).click();
-  await expect.poll(() => hub.older).toBe(6);
+  await expect.poll(() => hub.older, { timeout: 20_000 }).toBe(6);
   await takenOver(page);
-  expect(Math.abs(await place(page) - before)).toBeLessThanOrEqual(2);
+  expect(Math.abs(await place(page, turn) - before)).toBeLessThanOrEqual(2);
 });
