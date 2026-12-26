@@ -6749,8 +6749,10 @@ final class AppModel {
         _ = applySwitchPlan(to: &msg, key: key, isOwnerComposer: isOwnerComposer)
         #endif
         store.pending.append(msg)
-        // One that leaves at once is written before its request does (`pendingDelivery`), which waits for that write alone.
-        if msg.state != .waiting, socket(key.group)?.takesWrites == true { saveOutbox() } else { saveSent() }
+        // One that leaves at once is written before its request does (`pendingDelivery`), which waits for that write alone. One
+        // that goes with an Agent switch reads the session first.
+        let leaves = msg.state != .waiting && msg.switchIntent == nil && socket(key.group)?.takesWrites == true
+        if leaves { saveOutbox() } else { saveSent() }
         Haptics.tap()
         if msg.state == .waiting { flushOutbox() } else { deliver(key, msg) }
         return true
