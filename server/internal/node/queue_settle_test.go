@@ -4,18 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/testkit"
@@ -114,10 +110,6 @@ func appendTranscriptLine(t *testing.T, path, line string) {
 	}
 }
 
-type zhClient struct{ *httptest.ResponseRecorder }
-
-func (zhClient) Lang() i18n.Lang { return i18n.ZhHans }
-
 func TestEditQueueUsesFreshMetaAndReconcilesSettle(t *testing.T) {
 	n, f, home := herdrNode(t)
 	rec := attachQueuePushRecorder(t, n)
@@ -138,12 +130,9 @@ func TestEditQueueUsesFreshMetaAndReconcilesSettle(t *testing.T) {
 	if q := cached(); !slices.Equal(q, []string{"first"}) {
 		t.Fatalf("expected cached queue inside metaMinInterval, got %v", q)
 	}
-	// The app still shows only the first: nothing is pressed, or the second would go with it.
-	_, err := request(t, n, "session.queue.edit", map[string]any{"session_id": sidA, "keep": []int{}, "expected_queue": []string{"first"}})
-	answer := httptest.NewRecorder()
-	apierr.Call(zhClient{answer}, err)
-	if refusalCode(err) != "queue_changed" || !strings.Contains(answer.Body.String(), "排队消息在此期间已有变化") { // i18n-ignore
-		t.Fatalf("an edit of the queue before the second = %v, answered %s; want queue_changed in the client's language", err, answer.Body)
+	// The app still shows only the first: nothing is pressed, or the second would go with it. The reason words the answer.
+	if _, err := request(t, n, "session.queue.edit", map[string]any{"session_id": sidA, "keep": []int{}, "expected_queue": []string{"first"}}); refusalJSON(err) != `{"delivered":"none","reason":"queue_changed"}` {
+		t.Fatalf("an edit of the queue before the second = %v, want queue_changed", err)
 	}
 	pushesBefore := rec.count()
 	res, err := request(t, n, "session.queue.edit", map[string]any{"session_id": sidA, "keep": []int{1}, "expected_queue": []string{"first", "second"}})
