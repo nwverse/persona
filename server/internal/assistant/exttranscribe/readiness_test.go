@@ -71,6 +71,12 @@ func (f *readinessFixture) announced() int {
 	return f.told
 }
 
+// pass moves a synctest bubble's clock on by d and lets everything due by then run.
+func pass(d time.Duration) {
+	<-time.After(d)
+	synctest.Wait()
+}
+
 func TestReadinessTakesOnlyAContributionThatTranscribesLive(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -109,7 +115,7 @@ func TestReadinessAnswerStands(t *testing.T) {
 		}
 		check("first", true, 1)
 		f.set(usableInfo, errors.New("offline"))
-		time.Sleep(readinessFresh - time.Second)
+		pass(readinessFresh - time.Second)
 		check("still fresh", true, 1)
 		f.c.Changed()
 		if !f.c.Cached() {
@@ -118,7 +124,7 @@ func TestReadinessAnswerStands(t *testing.T) {
 		check("changed", false, 2)
 		f.set(usableInfo, nil)
 		check("fresh again", false, 2)
-		time.Sleep(readinessFresh)
+		pass(readinessFresh)
 		check("expired", true, 3)
 		f.c.Choose("|")
 		check("the same choice", true, 3)
@@ -213,8 +219,7 @@ func TestReadinessLoop(t *testing.T) {
 		go func() { defer close(done); f.c.Loop(ctx, f.asker()) }()
 		check := func(when string, wait time.Duration, ready bool, asks, told int) {
 			t.Helper()
-			time.Sleep(wait)
-			synctest.Wait()
+			pass(wait)
 			if f.c.Cached() != ready || f.asks() != asks || f.announced() != told {
 				t.Fatalf("%s: ready = %v, %d asks, told %d times; want %v, %d, %d", when, f.c.Cached(), f.asks(), f.announced(), ready, asks, told)
 			}
@@ -224,7 +229,7 @@ func TestReadinessLoop(t *testing.T) {
 		f.set(usableInfo, errors.New("offline"))
 		f.c.Look(ctx, f.asker()) // fresh: the loop has just asked
 		check("the service broke", 0, true, 7, 1)
-		time.Sleep(readinessFresh)
+		pass(readinessFresh)
 		if !f.c.Look(ctx, f.asker()) {
 			t.Fatal("a look waited for the answer")
 		}
@@ -251,11 +256,9 @@ func TestReadinessLoopOfAServiceNeverSetUp(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan struct{})
 		go func() { defer close(done); f.c.Loop(ctx, f.asker()) }()
-		time.Sleep(time.Hour)
-		synctest.Wait()
+		pass(time.Hour)
 		first := f.asks()
-		time.Sleep(24 * time.Hour)
-		synctest.Wait()
+		pass(24 * time.Hour)
 		if day := f.asks() - first; first > 12 || day != 144 || f.announced() != 0 {
 			t.Fatalf("%d asks in the first hour, %d in the next day, told %d times", first, day, f.announced())
 		}
