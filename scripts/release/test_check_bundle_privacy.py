@@ -750,7 +750,7 @@ class GoDependenciesTests(unittest.TestCase):
         return subprocess.run([command, "-cq19", "--check"], input=data, stdout=subprocess.PIPE, check=True).stdout
 
     def test_zstd_frames_in_a_binary_are_scanned_unpacked(self):
-        # The runtime packages' parts are zstd tars, whatever their name says (server/internal/runtimepkg).
+        # The runtime packages are a zstd tar, whatever its name says (server/internal/runtimepkg).
         def part(text):
             archive = io.BytesIO()
             with tarfile.open(fileobj=archive, mode="w") as tar:
@@ -766,10 +766,7 @@ class GoDependenciesTests(unittest.TestCase):
         cases = {"alone": part("export const key = '" + key + "'"), "inside a binary": binary + part("// " + key) + b"\x00junk" * 8,
                  "after another frame": plain + part("// " + key), "after a constant that looks like one": cbp.ZSTD_MAGIC + b"\x00\x00" + binary + part("// " + key),
                  "cut short": long[:len(long) // 2]}
-        readers = [("the library", cbp.zstd)] if cbp.zstd is not None else []
-        if shutil.which("zstd"):
-            readers.append(("the command", None))
-        for reader, library in readers:
+        for reader, library in self.zstd_readers():
             for name, data in cases.items():
                 with self.subTest(reader=reader, name=name), patch.object(cbp, "zstd", library):
                     self.assertNotIn(key.encode(), data)
@@ -801,6 +798,52 @@ class GoDependenciesTests(unittest.TestCase):
                     code, output = self.scan(packed, words=(key,))
                 self.assertNotEqual(code, 0)
                 self.assertIn("zstd frame nothing here can unpack", output)
+
+    def zstd_readers(self):
+        readers = [("the library", cbp.zstd)] if cbp.zstd is not None else []
+        if shutil.which("zstd"):
+            readers.append(("the command", None))
+        return readers
+
+    @unittest.skipUnless(shutil.which("go"), "needs go")
+    def test_the_runtime_packages_a_build_embeds_are_read(self):
+        # What go generate really writes, with a key in one runtime's own file, one in the SDK and one in an asset.
+        repo = Path(cbp.pc.ROOT)
+        keys = {name: "sk-" + name.split("/")[0] + "-placeholder-that-is-not-real" for name in
+                ("pi/lib/planted.js", "runtime-sdk/lib/planted.js", "claude-code-plugin/hooks/planted.ts")}
+        with tempfile.TemporaryDirectory() as folder:
+            source, dist = Path(folder) / "integrations", Path(folder) / "dist"
+            shutil.copytree(repo / "integrations", source, ignore=shutil.ignore_patterns("node_modules", "test", "e2e"))
+            for name, key in keys.items():
+                (source / name).write_text("export const key = '" + key + "'\n")
+            subprocess.run(["go", "run", "./internal/runtimepkg/gen", "-src", str(source), "-out", str(dist)],
+                           cwd=repo / "server", check=True, stdout=subprocess.DEVNULL)
+            archive, = dist.glob("*.tar.gz")
+            packed = archive.read_bytes()
+        start = packed.index(cbp.ZSTD_MAGIC) + len(cbp.ZSTD_MAGIC)
+        names = b"dist/README.mddist/index.jsondist/" + archive.name.encode()
+        binary = b"\x7fELF\x00" * 64 + names + b"\x00junk" * 8
+        # A form the check cannot read: the frame names a dictionary, its content is not all there, or it is no zstd.
+        unread = {"names a dictionary": packed[:start] + bytes([packed[start] | 1]) + packed[start + 1:],
+                  "cut short": packed[:len(packed) // 2], "another format": packed[start:], "not there": b""}
+        for reader, library in self.zstd_readers():
+            with patch.object(cbp, "zstd", library):
+                for name, key in keys.items():
+                    with self.subTest(reader=reader, planted=name):
+                        self.assertNotIn(key.encode(), packed)
+                        code, output = self.scan(binary + packed, words=(key,))
+                        self.assertNotEqual(code, 0)
+                        self.assertIn("private value", output)
+                        self.assertNotIn(cbp.ARCHIVE_UNREAD, output)
+                        self.assertNotIn(key, output)
+                with self.subTest(reader=reader, name="clean"):
+                    code, output = self.scan(binary + packed, words=("sk-another-key",))
+                    self.assertEqual(code, 0, output)
+                for name, data in unread.items():
+                    with self.subTest(reader=reader, unread=name):
+                        code, output = self.scan(binary + data, words=("sk-another-key",))
+                        self.assertNotEqual(code, 0)
+                        self.assertIn(cbp.ARCHIVE_UNREAD, output)
 
     def test_app_accepts_only_the_exact_configured_public_relay_url(self):
         relay = "https://relay.example.test/relay"

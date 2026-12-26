@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -84,8 +85,8 @@ func TestGenerate(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// What an earlier run left: a tree of the layout before parts and a part no package takes now. README.md stays.
-	for _, stale := range []string{"persona-dsh-runtime/dsh/lib/a.js", "dsh-0000000000000000.tar.gz", "README.md"} {
+	// What earlier runs left: a package's tree, a directory's archive and an archive of other files. README.md stays.
+	for _, stale := range []string{"persona-dsh-runtime/dsh/lib/a.js", "dsh-0000000000000000.tar.gz", "packages-0000000000000000.tar.gz", "README.md"} {
 		_ = os.MkdirAll(filepath.Join(out, filepath.Dir(stale)), 0o755)
 		if err := os.WriteFile(filepath.Join(out, stale), []byte("old"), 0o644); err != nil {
 			t.Fatal(err)
@@ -103,36 +104,39 @@ func TestGenerate(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("copied %v, want %v", got, want)
 	}
-	// One part per directory: the six packages that take runtime-sdk share one blob. The stale files are gone.
-	parts, _ := filepath.Glob(filepath.Join(out, "*"+partSuffix))
-	if entries, _ := os.ReadDir(out); len(parts) != 8 || len(entries) != 10 || string(mustRead(t, filepath.Join(out, "README.md"))) != "old" {
-		t.Fatalf("wrote %d parts, %d entries", len(parts), len(entries))
+	// One archive, with each file once. The stale files are gone.
+	archives, _ := filepath.Glob(filepath.Join(out, "*"+archiveSuffix))
+	if entries, _ := os.ReadDir(out); len(archives) != 1 || len(entries) != 3 || string(mustRead(t, filepath.Join(out, "README.md"))) != "old" {
+		t.Fatalf("wrote %d archives, %d entries", len(archives), len(entries))
 	}
-	// Released programs find a part by this name inside a new program, or refuse to install it (partSuffix).
-	for _, part := range parts {
-		if name := filepath.Base(part); !regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*-[0-9a-f]{16}\.tar\.gz$`).MatchString(name) {
-			t.Errorf("a released program does not know the part name %s", name)
-		}
+	packed, err := readArchive(os.DirFS(out), filepath.Base(archives[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Released programs find the archive by this form of its name inside a new program, or refuse to install it, and the
+	// release's privacy scan compares the hash in it with the files it read (archiveSuffix).
+	if name := filepath.Base(archives[0]); !regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*-[0-9a-f]{16}\.tar\.gz$`).MatchString(name) || name != "packages-"+Hash(packed)[:16]+".tar.gz" {
+		t.Errorf("a released program or the privacy scan does not know the name %s", name)
 	}
 	again := t.TempDir()
 	if _, err := Generate(src, again); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range append(parts, filepath.Join(out, indexFile)) {
+	for _, name := range append(archives, filepath.Join(out, indexFile)) {
 		name = filepath.Base(name)
 		if !bytes.Equal(mustRead(t, filepath.Join(out, name)), mustRead(t, filepath.Join(again, name))) {
 			t.Fatalf("%s differs between two runs", name)
 		}
 	}
-	// Loading one package unpacks its own parts only.
+	// Loading one package keeps its own files only.
 	d := &dist{fsys: os.DirFS(out), root: "."}
 	p, err := d.load("persona-dsh-runtime")
 	if err != nil || p == nil || p.Hash != Hash(files["persona-dsh-runtime"]) || len(p.Files) != 5 {
 		t.Fatalf("load: %+v %v", p, err)
 	}
-	for part, dp := range d.parts {
-		if unpacked := dp.files != nil; unpacked != (strings.HasPrefix(part, "dsh-") || strings.HasPrefix(part, "runtime-sdk-")) {
-			t.Fatalf("%s unpacked: %v", part, unpacked)
+	for name, other := range d.pkgs {
+		if other.pkg != nil && name != "persona-dsh-runtime" {
+			t.Fatalf("%s is unpacked too", name)
 		}
 	}
 	got = got[:0]
@@ -398,18 +402,36 @@ func TestAntigravityBuildManifestSync(t *testing.T) {
 	}
 }
 
-// A part that is damaged, cut short, too large or of another kind is an error, never a package with other files.
-func TestReadPartRefusesABadPart(t *testing.T) {
-	good, err := pack([]File{{Path: "pi/a.js", Data: bytes.Repeat([]byte("let a = 1\n"), 400)}, {Path: "pi/b.js", Data: []byte("let b = 2\n")}}, nil)
+// A package gets all of its directories back, so two packages cannot take different files under one directory.
+func TestCombineRefusesTwoVersionsOfADirectory(t *testing.T) {
+	sdk, own := File{Path: "runtime-sdk/index.js", Data: []byte("s")}, File{Path: "pi/index.js", Data: []byte("p")}
+	other := File{Path: "dsh/index.js", Data: []byte("d")}
+	files, dirs, err := combine(map[string][]File{"pi": {own, own, sdk}, "dsh": {other, sdk}}) // two patterns match pi/index.js
+	if want := []File{other, sdk, own}; err != nil || !reflect.DeepEqual(files, want) ||
+		!reflect.DeepEqual(dirs, map[string][]string{"dsh": {"dsh", "runtime-sdk"}, "pi": {"pi", "runtime-sdk"}}) {
+		t.Fatalf("combined %v, %v, %v", files, dirs, err)
+	}
+	for name, theirs := range map[string][]File{
+		"other content": {{Path: sdk.Path, Data: []byte("S")}}, "one more file": {sdk, {Path: "runtime-sdk/more.js"}}, "another file": {{Path: "runtime-sdk/main.js", Data: sdk.Data}},
+	} {
+		if _, _, err := combine(map[string][]File{"pi": {own, sdk}, "dsh": append([]File{other}, theirs...)}); err == nil || !strings.Contains(err.Error(), "runtime-sdk/") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// An archive that is damaged, cut short, too large or of another kind is an error, never a package with other files.
+func TestReadArchiveRefusesABadOne(t *testing.T) {
+	good, err := pack([]File{{Path: "pi/a.js", Data: bytes.Repeat([]byte("let a = 1\n"), 400)}, {Path: "pi/b.js", Data: []byte("let b = 2\n")}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	read := func(data []byte) ([]File, error) { return readPart(fstest.MapFS{"p": {Data: data}}, "p", nil) }
+	read := func(data []byte) ([]File, error) { return readArchive(fstest.MapFS{"p": {Data: data}}, "p") }
 	if files, err := read(good); err != nil || len(files) != 2 || files[1].Path != "pi/b.js" {
-		t.Fatalf("a good part: %v, %d files", err, len(files))
+		t.Fatalf("a good archive: %v, %d files", err, len(files))
 	}
 	pack := func(files ...File) []byte {
-		data, err := pack(files, nil)
+		data, err := pack(files)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -418,19 +440,16 @@ func TestReadPartRefusesABadPart(t *testing.T) {
 	flipped := bytes.Clone(good)
 	flipped[len(flipped)-1] ^= 1 // the checksum
 	for name, data := range map[string][]byte{
-		"empty": {}, "not zstd": []byte("not a part at all"), "gzip": {0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff},
+		"empty": {}, "not zstd": []byte("not an archive at all"), "gzip": {0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff},
 		"another checksum": flipped, "something behind it": append(bytes.Clone(good), "tail"...),
 		"over the limit":          pack(File{Path: "pi/big.js", Data: make([]byte, MaxSize+1)}),
 		"over the limit together": pack(File{Path: "pi/a.js", Data: make([]byte, MaxSize/2+1)}, File{Path: "pi/b.js", Data: make([]byte, MaxSize/2+1)}),
 		"a path outside":          pack(File{Path: "../a.js", Data: []byte("x")}),
+		"a path twice":            pack(File{Path: "pi/a.js", Data: []byte("x")}, File{Path: "pi/a.js", Data: []byte("y")}),
 	} {
 		if files, err := read(data); err == nil {
 			t.Errorf("%s: read %d files", name, len(files))
 		}
-	}
-	// The packages of an older checkout have the same names: the error says what to do.
-	if _, err := read([]byte{0x1f, 0x8b, 8, 0}); err == nil || !strings.Contains(err.Error(), "go generate") {
-		t.Errorf("a gzip part: %v", err)
 	}
 	for cut := range len(good) {
 		if files, err := read(good[:cut]); err == nil {
@@ -439,55 +458,71 @@ func TestReadPartRefusesABadPart(t *testing.T) {
 	}
 }
 
-// A runtime's own part refers to the SDK's files. Read with others, or with none, it is an error, never other code.
-func TestPartNeedsTheSDKItWasPackedWith(t *testing.T) {
-	var sdk []File
-	for i := range 4 {
-		sdk = append(sdk, File{Path: fmt.Sprintf("runtime-sdk/lib/%d.js", i), Data: fmt.Appendf(nil, "export function shared%d(session, options) { return session.append(options.items ?? []) }\n", i)})
-	}
-	own := []File{{Path: "pi/a.js", Data: bytes.Join([][]byte{sdk[2].Data, sdk[1].Data, []byte("let own = 1\n")}, nil)}}
-	part, err := pack(own, dictionary(sdk))
+// A package whose directory the archive does not hold is an error, never a package without those files.
+func TestLoadNeedsEveryDirectory(t *testing.T) {
+	data, err := pack([]File{{Path: "pi/a.js", Data: []byte("x")}, {Path: "pi-more/b.js", Data: []byte("y")}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	alone, err := pack(own, nil)
-	if err != nil || len(part) >= len(alone) {
-		t.Fatalf("%d bytes with the SDK, %d without: %v", len(part), len(alone), err)
+	const archive = "packages-0123456789abcdef.tar.gz"
+	load := func(index string) (*Package, error) {
+		return (&dist{fsys: fstest.MapFS{indexFile: {Data: []byte(index)}, archive: {Data: data}}, root: "."}).load("pi")
 	}
-	read := func(shared []byte) ([]File, error) { return readPart(fstest.MapFS{"p": {Data: part}}, "p", shared) }
-	slices.Reverse(sdk) // their order in the package does not matter
-	if got, err := read(dictionary(sdk)); err != nil || Hash(got) != Hash(own) {
-		t.Fatalf("with its SDK: %d files, %v", len(got), err)
+	if p, err := load(`{"` + archive + `":{"pi":["pi"]}}`); err != nil || len(p.Files) != 1 || p.Files[0].Path != "pi/a.js" {
+		t.Fatalf("its own directory: %+v, %v", p, err)
 	}
-	other := slices.Clone(sdk)
-	other[0].Data = bytes.ReplaceAll(other[0].Data, []byte("session"), []byte("SESSION"))
-	for name, shared := range map[string][]byte{"none": nil, "another": dictionary(other), "a shorter one": dictionary(sdk[1:])} {
-		if got, err := read(shared); err == nil {
-			t.Errorf("%s: read %d files", name, len(got))
+	for name, index := range map[string]string{
+		"a directory the archive lacks": `{"` + archive + `":{"pi":["pi","runtime-sdk"]}}`,
+		"an archive that is not there":  `{"other-0123456789abcdef.tar.gz":{"pi":["pi"]}}`,
+		"a path as the archive's name":  `{"x/` + archive + `":{"pi":["pi"]}}`,
+	} {
+		if p, err := load(index); err == nil {
+			t.Errorf("%s: loaded %+v", name, p)
 		}
+	}
+	// What an older checkout left has another index: the error says what to do.
+	if _, err := load(`{"pi":["pi-0123456789abcdef.tar.gz"]}`); err == nil || !strings.Contains(err.Error(), "go generate") {
+		t.Errorf("an older checkout's index: %v", err)
 	}
 }
 
-// Whatever a package's files are, unpacking a part gives them back, and the order they came in does not matter.
+// Whatever the packages' files are, each package gets its own back, and the order they came in does not matter.
 func TestPackProperties(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
-		shared := rapid.SliceOfN(rapid.Byte(), 0, 300).Draw(t, "shared")
-		data := rapid.MapOfN(rapid.StringMatching(`[a-z]{1,8}(/[a-z]{1,8}){0,2}\.js`), rapid.SliceOfN(rapid.Byte(), 0, 5000), 1, 8).Draw(t, "files")
-		var files []File
-		for path, b := range data {
-			files = append(files, File{Path: path, Data: b})
+		dirs := rapid.MapOfN(rapid.StringMatching(`[a-z]{1,3}(-[a-z])?`), rapid.MapOfN(rapid.StringMatching(`[a-z]{1,8}(/[a-z]{1,8}){0,2}\.js`),
+			rapid.SliceOfN(rapid.Byte(), 0, 3000), 1, 4), 1, 5).Draw(t, "directories")
+		names := slices.Sorted(maps.Keys(dirs))
+		pkgs, reversed := map[string][]File{}, map[string][]File{}
+		for i := range rapid.IntRange(1, 4).Draw(t, "packages") {
+			var files []File
+			for _, dir := range rapid.SliceOfNDistinct(rapid.SampledFrom(names), 1, len(names), rapid.ID).Draw(t, "takes") {
+				for p, data := range dirs[dir] {
+					files = append(files, File{Path: dir + "/" + p, Data: data})
+				}
+			}
+			name := fmt.Sprintf("package-%d", i)
+			pkgs[name], reversed[name] = files, slices.Clone(files)
+			slices.Reverse(reversed[name])
 		}
-		part, err := pack(files, shared)
+		files, index, err := combine(pkgs)
 		if err != nil {
 			t.Fatal(err)
 		}
-		slices.SortFunc(files, func(a, b File) int { return strings.Compare(b.Path, a.Path) })
-		if again, err := pack(files, shared); err != nil || !bytes.Equal(part, again) {
-			t.Fatalf("another order gives another part (%v)", err)
+		data, err := pack(files)
+		if err != nil {
+			t.Fatal(err)
 		}
-		got, err := readPart(fstest.MapFS{"p": {Data: part}}, "p", shared)
-		if err != nil || len(got) != len(files) || Hash(got) != Hash(files) {
-			t.Fatalf("unpacked %d of %d files: %v", len(got), len(files), err)
+		if files, _, err := combine(reversed); err != nil {
+			t.Fatal(err)
+		} else if again, err := pack(files); err != nil || !bytes.Equal(data, again) {
+			t.Fatalf("another order gives another archive (%v)", err)
+		}
+		d := &dist{fsys: fstest.MapFS{"p": {Data: data}}, root: "."}
+		for name, want := range pkgs {
+			got, err := d.unpack(name, "p", index[name])
+			if err != nil || len(got.Files) != len(want) || got.Hash != Hash(want) {
+				t.Fatalf("%s: unpacked %v of %d files: %v", name, got, len(want), err)
+			}
 		}
 	})
 }
@@ -513,20 +548,20 @@ func TestDistEmbeddedNames(t *testing.T) {
 		}
 	})
 
-	t.Run("index with empty parts returns nil", func(t *testing.T) {
+	t.Run("a package without directories is not listed", func(t *testing.T) {
 		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir, indexFile), []byte(`{"persona-antigravity-runtime":[]}`+"\n"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, indexFile), []byte(`{"packages-0123456789abcdef.tar.gz":{"persona-antigravity-runtime":[]}}`+"\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		d := &dist{fsys: os.DirFS(dir), root: "."}
 		if got := d.embeddedNames(); got != nil {
-			t.Fatalf("empty-part index embeddedNames() = %v, want nil", got)
+			t.Fatalf("embeddedNames() = %v, want nil", got)
 		}
 	})
 
 	t.Run("populated dist returns sorted package names without unpacking", func(t *testing.T) {
 		dir := t.TempDir()
-		index := `{"persona-pi-runtime":["pi-0123456789abcdef.tar.gz"],"persona-antigravity-runtime":["antigravity-0123456789abcdef.tar.gz"]}` + "\n"
+		index := `{"packages-0123456789abcdef.tar.gz":{"persona-pi-runtime":["pi"],"persona-antigravity-runtime":["antigravity"]}}` + "\n"
 		if err := os.WriteFile(filepath.Join(dir, indexFile), []byte(index), 0o644); err != nil {
 			t.Fatal(err)
 		}
