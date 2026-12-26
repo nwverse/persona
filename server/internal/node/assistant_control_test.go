@@ -11,8 +11,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -425,5 +428,161 @@ func TestAssistantControlCancellationAndLateResponses(t *testing.T) {
 	p.controlResponse(assistantControlResponse{RequestID: second, Subtype: "error", Error: "duplicate"})
 	if err := <-done; err != nil {
 		t.Fatalf("matching success: %v", err)
+	}
+}
+
+func TestAssistantControlMCPDeadlines(t *testing.T) {
+	for subtype, budget := range map[string]time.Duration{
+		"mcp_status":    mcpcatalog.DefaultClaudeStartupWait,
+		"mcp_reconnect": mcpcatalog.DefaultClaudeReloadWait,
+	} {
+		for _, state := range []string{"warm", "cold", "ready_during_request"} {
+			t.Run(subtype+"/"+state, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					p := &assistantProc{stdin: discardControlWriter{}, exited: make(chan struct{}), ready: make(chan struct{}), born: time.Now()}
+					if state == "warm" {
+						p.started()
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), budget)
+					defer cancel()
+					done := make(chan error, 1)
+					go func() {
+						_, err := p.controlAnswer(ctx, map[string]any{"subtype": subtype})
+						done <- err
+					}()
+					synctest.Wait()
+					if state == "ready_during_request" {
+						p.started()
+						synctest.Wait()
+					}
+					err := <-done
+					var timeout *assistantControlTimeoutError
+					if !errors.As(err, &timeout) || !errors.Is(err, context.DeadlineExceeded) || timeout.wait != budget {
+						t.Fatalf("control ended after %v, want %v: %v", time.Since(p.born), budget, err)
+					}
+					if state == "ready_during_request" && timeout.stage != "control_response_timeout" {
+						t.Fatalf("readiness transition missed, stage = %s", timeout.stage)
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestAssistantMCPStartupCallerEndsBeforeDelivery(t *testing.T) {
+	for _, cause := range []error{context.DeadlineExceeded, context.Canceled} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			f := cliTestHome(t, func(t *testing.T, script string) {
+				// Keep servicing other controls but leave the probe unanswered.
+				fakeClaudeHomeBash(t, strings.Replace(script, `*'"type":"control_request"'*)`,
+					`*'"subtype":"mcp_status"'*) continue ;;
+    *'"type":"control_request"'*)`, 1))
+			})
+			f.n.hubPersonaContracts.Store(true)
+			var ctx context.Context
+			var finish func()
+			if cause == context.DeadlineExceeded {
+				ctx, finish = newManualDeadlineContext(context.Background())
+			} else {
+				ctx, finish = context.WithCancel(context.Background())
+			}
+			defer finish()
+			id := newUUID()
+			params, err := json.Marshal(map[string]any{
+				"new_session_id": id, "cwd": t.TempDir(), "launcher": "claude",
+				"text": "first", "client_msg_id": "first", "origin_known": true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := f.n.handle(ctx, "assistant.send", params)
+				done <- err
+			}()
+			cliWait(t, "MCP probe", func() bool { return strings.Contains(f.file("stdin.jsonl"), `"subtype":"mcp_status"`) })
+			p := f.proc(id)
+			if p == nil {
+				t.Fatal("missing process during probe")
+			}
+			finish()
+			select {
+			case err := <-done:
+				var re *rpc.Error
+				var data map[string]any
+				if !errors.Is(err, cause) || !errors.As(err, &re) || re.Code != "deadline" ||
+					json.Unmarshal(re.Data, &data) != nil || data["delivered"] != "none" ||
+					data["retryable"] != (cause == context.DeadlineExceeded) {
+					t.Fatalf("unexpected refusal: %v, data=%v", err, data)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("send did not finish after the caller ended")
+			}
+			if receipt, _ := f.n.execution().Deliveries().Completed("first"); receipt != nil {
+				t.Fatal("a refused send must not retain a receipt")
+			}
+			select {
+			case <-p.exited:
+			case <-time.After(10 * time.Second):
+				t.Fatal("refused process did not exit")
+			}
+			if f.proc(id) != nil || strings.Contains(f.file("stdin.jsonl"), `"type":"user"`) {
+				t.Fatal("refused process remained registered or received a user turn")
+			}
+		})
+	}
+}
+
+func TestAssistantMCPStartupReusedProcessEOF(t *testing.T) {
+	f := cliTestHome(t, func(t *testing.T, script string) {
+		fakeClaudeHomeBash(t, strings.Replace(script, `*'"type":"control_request"'*)`,
+			`*'"subtype":"mcp_status"'*) exit 0 ;;
+    *'"type":"control_request"'*)`, 1))
+	})
+	f.n.hubPersonaContracts.Store(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cwd := t.TempDir()
+	id, err := f.n.assistantSend(ctx, "", cwd, "claude", "", nil, "default", "medium", cliExec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := f.proc(id)
+	if p == nil || strings.Contains(f.file("stdin.jsonl"), "mcp_status") {
+		t.Fatal("expected allocation without a probe")
+	}
+	_, err = f.n.assistantSend(ctx, id, cwd, "claude", "first", nil, "default", "medium", cliExec())
+	if !errors.Is(err, io.EOF) || !sessionexec.ConfirmedNotDelivered(err) {
+		t.Fatalf("want confirmed pre-delivery EOF, got %#v", err)
+	}
+	if p.alive() || f.proc(id) != nil || strings.Contains(f.file("stdin.jsonl"), `"type":"user"`) {
+		t.Fatal("reused process survived or received user input")
+	}
+}
+
+func TestAssistantMCPStartupExemptions(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		legacy, disabled, wantProbe bool
+	}{
+		{name: "current", wantProbe: true},
+		{name: "legacyMCP", legacy: true},
+		{name: "TurnResumeToolsDisabled", disabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := cliTestBash(t)
+			f.n.hubPersonaContracts.Store(!tc.legacy)
+			execution := cliExec()
+			execution.TurnResumeToolsDisabled = tc.disabled
+			id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "first", nil, "", "", execution)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.idle(t, id)
+			input := f.file("stdin.jsonl")
+			if strings.Contains(input, `"subtype":"mcp_status"`) != tc.wantProbe || strings.Count(input, `"type":"user"`) != 1 {
+				t.Fatalf("unexpected startup input: %s", input)
+			}
+		})
 	}
 }

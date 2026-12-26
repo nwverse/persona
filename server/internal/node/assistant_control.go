@@ -59,10 +59,8 @@ func (p *assistantProc) control(ctx context.Context, request map[string]any) err
 func (p *assistantProc) controlAnswer(ctx context.Context, request map[string]any) (json.RawMessage, error) {
 	started := time.Now()
 	baseWait := assistantControlTimeout
-	if request["subtype"] == "mcp_reconnect" {
-		if d, ok := ctx.Deadline(); ok {
-			baseWait = max(baseWait, time.Until(d))
-		}
+	if d, ok := ctx.Deadline(); ok && (request["subtype"] == "mcp_reconnect" || request["subtype"] == "mcp_status") {
+		baseWait = max(baseWait, time.Until(d))
 	}
 	wait := baseWait
 	var ready <-chan struct{}

@@ -8,7 +8,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -28,6 +30,8 @@ for a in "$@"; do
 done
 STATE_DIR="` + stateDir + `"
 MODE="` + mode + `"
+if [ -f "$STATE_DIR/recovered" ]; then MODE=healthy; fi
+printf '%s\n' "$$" >> "$STATE_DIR/starts"
 while IFS= read -r line; do
   case "$line" in
     *'"type":"control_request"'*)
@@ -94,11 +98,14 @@ func TestClaudeMCPStartupFailClosedAndRecoveryEndToEnd(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		var out map[string]any
-		err := h.peer.Call(ctx, "assistant.send", map[string]any{
-			"cwd":      h.cwd,
-			"launcher": "claude",
-			"text":     "do not run with zero persona tools",
-		}, &out)
+		req := map[string]any{
+			"cwd":            h.cwd,
+			"launcher":       "claude",
+			"new_session_id": "00000000-0000-4000-8000-000000000042",
+			"client_msg_id":  "retry-first-turn",
+			"text":           "deliver once tools are ready",
+		}
+		err := h.peer.Call(ctx, "assistant.send", req, &out)
 		var re *rpc.Error
 		if !errors.As(err, &re) {
 			t.Fatalf("assistant.send err = %v, want *rpc.Error", err)
@@ -119,6 +126,33 @@ func TestClaudeMCPStartupFailClosedAndRecoveryEndToEnd(t *testing.T) {
 		}
 		if _, statErr := os.Stat(filepath.Join(stateDir, "delivered-users")); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("user message must NOT be delivered when Persona MCP has 0 tools")
+		}
+		starts, err := os.ReadFile(filepath.Join(stateDir, "starts"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(starts)))
+		if err != nil || pid <= 0 {
+			t.Fatalf("expected one process, got %q", starts)
+		}
+		waitUntil(t, "refused process exit", func() bool { return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) })
+		if err := os.WriteFile(filepath.Join(stateDir, "recovered"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.peer.Call(ctx, "assistant.send", req, &out); err != nil {
+			t.Fatalf("same message should succeed on a new process: %v", err)
+		}
+		waitUntil(t, "recovered delivery", func() bool {
+			delivered, _ := os.ReadFile(filepath.Join(stateDir, "delivered-users"))
+			return strings.Contains(string(delivered), req["text"].(string))
+		})
+		delivered, err := os.ReadFile(filepath.Join(stateDir, "delivered-users"))
+		if err != nil || strings.Count(string(delivered), `"type":"user"`) != 1 {
+			t.Fatalf("expected one delivery across both sends, got %q, err=%v", delivered, err)
+		}
+		controls, err := os.ReadFile(filepath.Join(stateDir, "controls"))
+		if err != nil || string(controls) != "mcp_status\nmcp_reconnect\nmcp_status\n" {
+			t.Fatalf("expected a fresh status check on retry, got %q, err=%v", controls, err)
 		}
 	})
 

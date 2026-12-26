@@ -2211,15 +2211,17 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			}
 			space := mcpcatalog.RequiresSpaceTools(identity.InSpace(p.cwd), p.origin == originInbox, p.guest || p.visitor, execution.Source.Routine, p.toolSet)
 			if err := p.mcpStartup.EnsureReady(ctx, space, p.controlAnswer); err != nil {
-				if errors.Is(err, io.EOF) {
+				if fresh && errors.Is(err, io.EOF) && ctx.Err() == nil {
 					controlErr = err
 				} else {
-					n.stopAssistantProcess(id)
-					tuisubmit.ReleaseOwner(p.inputJournal, in.recoverID)
-					if rewindBackupPath != "" {
-						n.restorePendingRewindReset(id, rewindOrigPath, rewindBackupPath)
+					if ctx.Err() != nil {
+						err = nodekit.PreStartContextError(ctx, timing.Start())
 					}
-					return "", err
+					n.stopAssistantProcess(id)
+					n.notifySessionsSoon()
+					tuisubmit.ReleaseOwner(p.inputJournal, in.recoverID)
+					n.restorePendingRewindReset(id, rewindOrigPath, rewindBackupPath)
+					return "", assistantStartupRefusal(err)
 				}
 			}
 		} else if proto.IsExternalLauncher(launcher) && ctx.Err() != nil {

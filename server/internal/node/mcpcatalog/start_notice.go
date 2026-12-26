@@ -22,7 +22,7 @@ func (g *MissingGuard) ObserveStart(id string, tools []string, eligible, space b
 	label := id[:min(len(id), 8)]
 	if eligible && !HasPersonaTool(tools) {
 		u := &Unavailable{reason: "startup_failed", detail: "no Persona MCP tools"}
-		if g.Observe(id, tools, true) {
+		if g.Observe(id, tools, true) && logf != nil {
 			logf("assistant %s: event=missing_persona_mcp persona_tools=0 action=rebuild_on_idle", label)
 			logf("assistant %s: %s action=rebuild_on_idle", label, u.Event("claude", space))
 		}
@@ -31,7 +31,9 @@ func (g *MissingGuard) ObserveStart(id string, tools []string, eligible, space b
 	if eligible && space {
 		if missing := MissingSpaceTools(tools); len(missing) > 0 {
 			u := &Unavailable{reason: "missing_tools", missing: missing}
-			logf("assistant %s: %s action=rebuild_on_idle", label, u.Event("claude", true))
+			if logf != nil {
+				logf("assistant %s: %s action=rebuild_on_idle", label, u.Event("claude", true))
+			}
 			g.Observe(id, nil, true)
 			return i18n.T(i18n.Default, "node-codex-assistant.persona_tools_unavailable", i18n.Args{"reason": u.Error()})
 		}

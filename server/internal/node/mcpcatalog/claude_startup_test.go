@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -351,5 +352,103 @@ func TestObserveStartNonSpaceZeroPersonaToolsProducesNotice(t *testing.T) {
 	// Healthy non-Space start with at least one Persona MCP tool must stay silent.
 	if notice := g.ObserveStart("healthy-non-space", []string{"Bash", "mcp__persona__kb_search"}, true, false, logf); notice != "" || len(events) != 0 {
 		t.Fatalf("healthy session must stay silent: notice=%q events=%v", notice, events)
+	}
+}
+
+func TestClaudeStartupControlRefusals(t *testing.T) {
+	for _, message := range []string{"unsupported", "Unsupported control request: mcp_status", "UNKNOWN control subtype",
+		"Unrecognized subtype", "mcp_status is not supported", "mcp_status not implemented"} {
+		t.Run(message, func(t *testing.T) {
+			if !isClaudeControlUnsupported(&rpc.Error{Code: "assistant_control_failed", Message: message}) {
+				t.Fatal("expected an unsupported control")
+			}
+		})
+	}
+	for _, message := range []string{"", "Permission denied", "Unknown server", "Connection failed",
+		"mcp_status failed: unknown server", "Unsupported authentication method"} {
+		t.Run(message, func(t *testing.T) {
+			var events []string
+			s := armedClaude(&events)
+			f := &fakeClaudeControl{statusErr: fmt.Errorf("wrapped: %w", &rpc.Error{Code: "assistant_control_failed", Message: message})}
+			err := s.EnsureReady(context.Background(), false, f.call)
+			var re *rpc.Error
+			var data struct{ Retryable bool }
+			if !errors.As(err, &re) || re.Code != "persona_tools_startup_failed" || !sessionexec.ConfirmedNotDelivered(err) ||
+				json.Unmarshal(re.Data, &data) != nil || !data.Retryable {
+				t.Fatalf("want a retryable pre-delivery failure, got %#v", err)
+			}
+			if len(events) != 1 || !strings.Contains(events[0], fmt.Sprintf("detail=%q", message)) {
+				t.Fatalf("expected the original failure detail, got %v", events)
+			}
+			f.statusErr = nil
+			f.statuses = []json.RawMessage{claudeStatusPayload("connected", "", "kb_search")}
+			if err := s.EnsureReady(context.Background(), false, f.call); err != nil || len(f.calls) != 2 {
+				t.Fatalf("refusal must not cache readiness: calls=%v err=%v", f.calls, err)
+			}
+		})
+	}
+	if isClaudeControlUnsupported(&rpc.Error{Code: "other", Message: "unknown control subtype"}) {
+		t.Fatal("an unrelated error cannot prove a legacy CLI")
+	}
+}
+
+func TestClaudeStartupReconnectSharesDeadline(t *testing.T) {
+	for _, stalled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stalled=%t", stalled), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var s ClaudeStartup
+				s.Arm(nil)
+				start := time.Now()
+				var reloadDeadline time.Time
+				calls := 0
+				err := s.Await(context.Background(), false, func(ctx context.Context, req map[string]any) (json.RawMessage, error) {
+					calls++
+					deadline, ok := ctx.Deadline()
+					if !ok {
+						t.Fatal("missing control deadline")
+					}
+					switch calls {
+					case 1:
+						if deadline.Sub(start) != 65*time.Second {
+							t.Fatalf("initial budget = %v", deadline.Sub(start))
+						}
+						<-time.After(time.Until(deadline) - time.Second)
+						return claudeStatusPayload("failed", "old failure"), nil
+					case 2:
+						if req["subtype"] != "mcp_reconnect" || time.Until(deadline) != 45*time.Second {
+							t.Fatalf("reconnect request = %v, budget = %v", req, time.Until(deadline))
+						}
+						reloadDeadline = deadline
+						if stalled {
+							<-ctx.Done()
+							return nil, ctx.Err()
+						}
+						<-time.After(time.Until(deadline) - time.Second)
+						return nil, nil
+					default:
+						if stalled || req["subtype"] != "mcp_status" || !deadline.Equal(reloadDeadline) {
+							t.Fatalf("unexpected post-reconnect request %v, deadline %v", req, deadline)
+						}
+						return claudeStatusPayload("pending", ""), nil
+					}
+				})
+				var u *Unavailable
+				if !errors.As(err, &u) || u.reason != "startup_timeout" || strings.Contains(u.detail, "old failure") {
+					t.Fatalf("want timeout without stale detail, got %v", err)
+				}
+				if !time.Now().Equal(reloadDeadline) || time.Since(start) > 110*time.Second {
+					t.Fatalf("elapsed = %v, recovery deadline = %v", time.Since(start), reloadDeadline)
+				}
+			})
+		})
+	}
+}
+
+func TestObserveStartWithoutLogger(t *testing.T) {
+	var guard MissingGuard
+	for id, tools := range map[string][]string{"empty": {"Bash"}, "partial": {"mcp__persona__kb_search"}} {
+		if guard.ObserveStart(id, tools, true, true, nil) == "" || !guard.RebuildPending(id) {
+			t.Fatalf("missing notice or rebuild for %s", id)
+		}
 	}
 }

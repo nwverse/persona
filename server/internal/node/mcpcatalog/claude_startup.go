@@ -116,7 +116,25 @@ func claudeServerToolNames(rawTools []json.RawMessage) []string {
 
 func isClaudeControlUnsupported(err error) bool {
 	var re *rpc.Error
-	return errors.As(err, &re) && re.Code == "assistant_control_failed"
+	if !errors.As(err, &re) || re.Code != "assistant_control_failed" {
+		return false
+	}
+	// A server or transport failure can also say "unknown". Only a rejection
+	// of the control itself identifies a CLI without mcp_status support.
+	msg := strings.TrimRight(strings.ToLower(strings.TrimSpace(re.Message)), ".!")
+	switch msg {
+	case "unsupported", "not supported", "not implemented":
+		return true
+	}
+	for _, subject := range []string{"mcp_status", "subtype", "control subtype", "control request", "request type"} {
+		for _, marker := range []string{"unsupported", "unknown", "unrecognized", "not supported", "not implemented"} {
+			if strings.Contains(msg, marker+" "+subject) || strings.HasSuffix(msg, subject+" is "+marker) ||
+				strings.HasSuffix(msg, subject+" "+marker) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func claudePollPause(fixed time.Duration, step int) time.Duration {
@@ -181,6 +199,10 @@ func (s *ClaudeStartup) Await(parent context.Context, space bool, call ClaudeCal
 			case errors.Is(statusErr, context.DeadlineExceeded):
 				return &Unavailable{reason: "startup_timeout", detail: firstText(lastDetail, statusErr.Error())}
 			default:
+				var re *rpc.Error
+				if errors.As(statusErr, &re) && re.Code == "assistant_control_failed" {
+					return &Unavailable{reason: "startup_failed", detail: re.Message}
+				}
 				return &Unavailable{reason: "startup_failed", detail: statusErr.Error()}
 			}
 		}
@@ -222,26 +244,29 @@ func (s *ClaudeStartup) Await(parent context.Context, space bool, call ClaudeCal
 		switch {
 		case failed && !reloaded:
 			reloaded = true
-			rctx, rcancel := context.WithTimeout(parent, reloadWait)
+			lastStatus, lastDetail = "", ""
+			// Reconnect and the status probes that follow share one recovery budget.
+			reloadDeadline := time.Now().Add(reloadWait)
+			if limit := deadline.Add(reloadWait); reloadDeadline.After(limit) {
+				reloadDeadline = limit
+			}
+			deadline = reloadDeadline
+			rctx, rcancel := context.WithDeadline(parent, reloadDeadline)
 			_, rerr := call(rctx, map[string]any{"subtype": "mcp_reconnect", "serverName": server.Name})
+			expired := rctx.Err() != nil
 			rcancel()
 			if perr := parent.Err(); perr != nil {
 				return perr
+			}
+			if expired || errors.Is(rerr, context.DeadlineExceeded) || !time.Now().Before(deadline) {
+				return &Unavailable{reason: "startup_timeout", detail: "mcp_reconnect"}
 			}
 			if rerr != nil {
 				if errors.Is(rerr, io.EOF) {
 					return rerr
 				}
-				if errors.Is(rerr, context.DeadlineExceeded) {
-					return &Unavailable{reason: "startup_timeout", detail: firstText(lastDetail, rerr.Error())}
-				}
-				detail := firstText(strings.TrimSpace(server.Error), rerr.Error(), "no tools")
-				if emptyConnected {
-					detail = firstText(strings.TrimSpace(server.Error), "connected with 0 Persona MCP tools", rerr.Error())
-				}
-				return &Unavailable{reason: "startup_failed", detail: detail}
+				return &Unavailable{reason: "startup_failed", detail: rerr.Error()}
 			}
-			deadline = time.Now().Add(reloadWait)
 			continue
 		case failed:
 			detail := firstText(strings.TrimSpace(server.Error), lastDetail, "status="+status)
@@ -264,7 +289,7 @@ func (s *ClaudeStartup) Await(parent context.Context, space bool, call ClaudeCal
 			}
 		}
 		pause := min(claudePollPause(poll, step), time.Until(deadline))
-		tick.Reset(max(pause, time.Millisecond))
+		tick.Reset(pause)
 		select {
 		case <-tick.C:
 		case <-parent.Done():
