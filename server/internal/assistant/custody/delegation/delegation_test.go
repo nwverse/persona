@@ -121,6 +121,10 @@ func TestWhatClosesEachWay(t *testing.T) {
 	noted := func(id, space string) func(*world) {
 		return func(w *world) { w.noted = map[string]string{id: space} }
 	}
+	// callerIn is a caller everything agrees is in space, so only what the space allows is left to decide.
+	callerIn := func(space string) func(*world) {
+		return func(w *world) { w.space = space; row("home/lead", func(r *proto.Session) { r.Space = space })(w) }
+	}
 	for _, c := range []change{
 		{"nothing", func(*world) {}, true, true},
 
@@ -143,10 +147,11 @@ func TestWhatClosesEachWay(t *testing.T) {
 		{"the caller is an Agent", row("home/lead", func(r *proto.Session) { r.Assistant = false }), false, true},
 		{"the caller is seen in another space", row("home/lead", func(r *proto.Session) { r.Space = "other" }), false, true},
 		{"the caller's space is not known", func(w *world) { w.unknown = true }, false, true},
-		{"the caller is in the main space", func(w *world) { w.space = "" }, false, true},
-		{"the caller's space confirms", func(w *world) { w.space = "confirm" }, false, true},
-		{"the caller's space redacts", func(w *world) { w.space = "redact" }, false, true},
-		{"the caller's space is kept from the main conversation", func(w *world) { w.space = "restricted" }, false, true},
+		{"the caller is in the main space", callerIn(""), false, true},
+		{"the caller is in another open space", callerIn("other"), true, true},
+		{"the caller's space confirms", callerIn("confirm"), false, true},
+		{"the caller's space redacts", callerIn("redact"), false, true},
+		{"the caller's space is kept from the main conversation", callerIn("restricted"), false, true},
 		{"the main conversation is noted in a space", noted("main", "plain"), false, true},
 		{"the caller is noted in another space", noted("lead", "other"), false, true},
 		{"the caller is noted in its own space", noted("lead", "plain"), true, true},
