@@ -53,7 +53,7 @@ func tokenLines(src []byte) (found []tokenLine, ok bool) {
 		case tt == js.WhitespaceToken, tt == js.LineTerminatorToken, isComment(tt) && !keptComment(text):
 			return
 		case tt == js.DivToken, tt == js.DivEqToken, tt == js.RegExpToken:
-			sure = sure && !unsureSlash(code)
+			sure = sure && !unsureSlash(code, line)
 		}
 		found = append(found, at)
 		if !isComment(tt) {
@@ -63,25 +63,36 @@ func tokenLines(src []byte) (found []tokenLine, ok bool) {
 	return found, lexed && sure
 }
 
-// unsureSlash: a `/` after these tokens may be read either way. A `)` ends `if (a)` or a call, a `}` a block or an object, a `>` a
-// comparison or a type; a `!` stands before a value or after one, and a word like `in` can be the name of a property.
-func unsureSlash(code []tokenLine) bool {
+// unsureSlash: a `/` on line after these tokens may be read either way. A `)` ends `if (a)` or a call, a `}` a block or an object, a
+// `>` a comparison or a type; a `!` stands before a value or after one, a word like `in` can be the name of a property and `of` that
+// of a variable; and what stands first on its line can go on with the line above or start a statement.
+func unsureSlash(code []tokenLine, line int) bool {
 	before := func(n int) tokenLine { // the n-th last token
 		if n > len(code) {
-			return tokenLine{kind: js.ErrorToken}
+			return tokenLine{kind: js.ErrorToken, line: line}
 		}
 		return code[len(code)-n]
 	}
-	property := func(n int) bool { return before(n+1).kind == js.DotToken || before(n+1).kind == js.OptChainToken }
-	keyword := func(n int) bool { return regexKeywords[before(n).text] && !property(n) }
-	switch last := before(1); last.kind {
-	case js.CloseParenToken, js.CloseBraceToken, js.GtToken, js.GtGtToken, js.GtGtGtToken:
+	closes := func(tt js.TokenType) bool {
+		return tt == js.CloseParenToken || tt == js.CloseBraceToken || tt == js.CloseBracketToken || tt == js.IncrToken || tt == js.DecrToken
+	}
+	goesOn := func(tt js.TokenType) bool { return (js.IsPunctuator(tt) || js.IsOperator(tt)) && !closes(tt) }
+	keyword := func(n int) bool { // and not a name
+		return regexKeywords[before(n).text] && before(n).kind != js.OfToken && before(n+1).kind != js.DotToken && before(n+1).kind != js.OptChainToken
+	}
+	last := before(1)
+	if last.line != line && !goesOn(last.kind) {
+		return true
+	}
+	switch last.kind {
+	case js.CloseParenToken, js.CloseBraceToken, js.GtToken, js.GtGtToken, js.GtGtGtToken, js.DefaultToken:
 		return true
 	case js.NotToken:
-		value := before(2)
-		closes := value.kind == js.CloseParenToken || value.kind == js.CloseBraceToken || value.kind == js.CloseBracketToken
-		return closes || value.kind != js.ErrorToken && !js.IsPunctuator(value.kind) && !js.IsOperator(value.kind) && !keyword(2)
-	default:
-		return regexKeywords[last.text] && property(1)
+		n := 2
+		for before(n).kind == js.NotToken {
+			n++
+		}
+		return before(n).kind != js.ErrorToken && !goesOn(before(n).kind) && !keyword(n)
 	}
+	return regexKeywords[last.text] && !keyword(1)
 }

@@ -34,14 +34,20 @@ func TestPackedTypeScript(t *testing.T) {
 		"pct(usage.in / total, 'a/b', 'http://x') // y": false,
 		"pct(usage?.of / total) // y":                   false,
 		"if (raw) /[//]+$/.exec(raw) // y":              false,
-		"{ a() } /b/.test(c) // y":                      false,
-		"a = b as C<D> / e // y":                        false,
-		"a = b / c / (d) // y":                          true,
-		"a = !/b/.test(c) || !/d/ // y":                 true,
-		"return !/b/.test(c) // y":                      true,
-		"return /b/.test(c) // y":                       true,
-		"/b/.test(c) // y":                              true,
-		"a = b[0] / c // y":                             true,
+		"pct(of / total, 'a/b', 'http://x') // y":       false,
+		"a!! / b // y":                         false,
+		"!!/b/.test(c) // y":                   true,
+		"export default /[/*]x/ // y":          false,
+		"let a: string[]\n/[/*]/.test(b) // y": false,
+		"a = b ||\n  /c/.test(d) // y":         true,
+		"{ a() } /b/.test(c) // y":             false,
+		"a = b as C<D> / e // y":               false,
+		"a = b / c / (d) // y":                 true,
+		"a = !/b/.test(c) || !/d/ // y":        true,
+		"return !/b/.test(c) // y":             true,
+		"return /b/.test(c) // y":              true,
+		"/b/.test(c) // y":                     true,
+		"a = b[0] / c // y":                    true,
 	} {
 		want := strings.TrimSuffix(src, " // y")
 		if !safe {
@@ -59,7 +65,7 @@ func TestPackedTypeScript(t *testing.T) {
 }
 
 // Every TypeScript file of the assets is packed without its comments: one that falls back would be packed as it is without
-// anyone noticing. When this fails for a `/` that can be read in two ways, put the value before it in a variable. Token for token, line for line, the packed file is the source.
+// anyone noticing. Token for token, line for line, the packed file is the source.
 func TestAssetsStripCleanly(t *testing.T) {
 	root := filepath.Join("..", "..", "..", "integrations")
 	if _, err := os.Stat(filepath.Join(root, "claude-code-plugin", "hooks", "hooks.json")); err != nil {
@@ -81,7 +87,7 @@ func TestAssetsStripCleanly(t *testing.T) {
 				t.Fatal(err)
 			}
 			if out, ok := stripTSComments(src); !ok || !bytes.Equal(out, f.Data) {
-				t.Errorf("%s (%s): it could not be packed safely without its comments; see tscomments.go", f.Path, name)
+				t.Errorf("%s (%s): it could not be packed safely without its comments; for a `/` that can be read in two ways, put the value before it in a variable (tscomments.go)", f.Path, name)
 			}
 			if want, got := jsTokens(src), jsTokens(f.Data); !slices.Equal(want, got) {
 				t.Errorf("%s: %d tokens and line breaks, packed %d", f.Path, len(want), len(got))
