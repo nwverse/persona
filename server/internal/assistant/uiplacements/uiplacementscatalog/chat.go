@@ -1,0 +1,559 @@
+package uiplacementscatalog
+
+import (
+	"slices"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+)
+
+// Chat region and entry IDs shared across server packages.
+const (
+	ConversationHeader   assistantwire.UIPlacementRegionID = "core/conversation.header"
+	ConversationTasks    assistantwire.UIPlacementID       = "core/conversation.tasks"
+	ConversationLocate   assistantwire.UIPlacementID       = "core/conversation.locate-in-sidebar"
+	ConversationOverview assistantwire.UIPlacementID       = "core/conversation.session-overview"
+	ConversationFiles    assistantwire.UIPlacementID       = "core/conversation.files"
+	ConversationNewChat  assistantwire.UIPlacementID       = "core/conversation.new-chat"
+	ConversationShare    assistantwire.UIPlacementID       = "core/conversation.share"
+	ConversationFind     assistantwire.UIPlacementID       = "core/conversation.find"
+	ConversationTopics   assistantwire.UIPlacementID       = "core/conversation.topics"
+	ConversationTerminal assistantwire.UIPlacementID       = "core/conversation.terminal"
+)
+
+const (
+	MessageFooter             assistantwire.UIPlacementRegionID = "core/message.footer"
+	MessageCopy               assistantwire.UIPlacementID       = "core/message.copy"
+	MessageFork               assistantwire.UIPlacementID       = "core/message.fork"
+	MessageQuote              assistantwire.UIPlacementID       = "core/message.quote"
+	MessageEdit               assistantwire.UIPlacementID       = "core/message.edit"
+	MessageBackgroundActivity assistantwire.UIPlacementID       = "core/message.background-activity"
+	MessageProcessBlocks      assistantwire.UIPlacementRegionID = "core/message.process-blocks"
+)
+
+func webHeaderReleasedOrder(includeChatWidth bool) []assistantwire.UIPlacementID {
+	// Matches BUNDLED_HEADER_ORDER in web/src/views/chat/conversation-header-placements.ts:
+	// locate, overview, files, new-chat precede tasks; chat-width is web:regular only.
+	order := []assistantwire.UIPlacementID{
+		ConversationLocate,
+		ConversationOverview,
+		ConversationFiles,
+		ConversationNewChat,
+		ConversationTasks,
+		ConversationShare,
+		ConversationFind,
+		"core/conversation.knowledge",
+		"core/conversation.ask-on-side",
+		"core/conversation.rename",
+		"core/conversation.auto-rename",
+		"core/conversation.export",
+		"core/conversation.archive",
+		ConversationTerminal,
+		"core/conversation.compact",
+		"core/conversation.new-segment",
+		"core/conversation.clear",
+		"core/conversation.new-main",
+		"core/conversation.pin",
+		"core/conversation.group",
+		"core/conversation.mute",
+		"core/conversation.git",
+		"core/conversation.review-changes",
+		"core/conversation.copy-session-id",
+		"core/conversation.delete",
+		"core/conversation.move-direction",
+		"core/conversation.background-activity",
+		"core/conversation.direction-handoff",
+		"core/conversation.rewind-list",
+	}
+	if includeChatWidth {
+		order = append(order, "core/conversation.chat-width")
+	}
+	return order
+}
+
+func chatRegionDecls() []regionDecl {
+	return []regionDecl{
+		{
+			id: ConversationHeader, domain: "chat", countRule: CountRuleOverflow, globalLimit: limitPtr(4),
+			releasedOrders: map[assistantwire.UIPlacementScope][]assistantwire.UIPlacementID{
+				"web:compact": webHeaderReleasedOrder(false),
+				"web:regular": webHeaderReleasedOrder(true),
+				"ios:compact": {
+					ConversationTerminal, ConversationNewChat, "core/conversation.rename",
+					ConversationOverview, ConversationShare, ConversationFiles, "core/conversation.knowledge",
+				},
+				"ios:regular": {
+					"core/conversation.rename", ConversationShare, ConversationOverview,
+					ConversationFiles, ConversationTerminal, "core/conversation.knowledge",
+				},
+				"harmony:compact": {
+					ConversationNewChat, ConversationShare, "core/conversation.ask-on-side",
+					"core/conversation.export", ConversationTopics, ConversationFiles, ConversationTerminal,
+				},
+			},
+			entries: []entryDecl{
+				webEntry(ConversationTasks, pinned).recAt("compact", more).webVariant("icon"),
+				webEntry(ConversationLocate, pinned).recAt("compact", more).releasedAt("web:compact", pinned).webVariant("icon"),
+				hostedEntry(ConversationOverview, pinned, "web", "android", "ios").
+					recAt("compact", more).releasedAt("web:compact", pinned).
+					recAt("android:regular", more).recAt("ios:compact", pinned).webVariant("icon"),
+				hostedEntry(ConversationFiles, pinned, "web", "android", "ios").
+					recAt("compact", more).
+					recAt("android:regular", more).
+					recAt("harmony:compact", more, "harmony").
+					recAt("ios:regular", more).webVariant("icon"),
+				hostedEntry(ConversationNewChat, pinned, "web", "android", "harmony").
+					recAt("compact", more).releasedAt("web:compact", pinned).
+					recAt("android:compact", pinned).
+					recAt("harmony:compact", pinned).
+					recAt("ios:compact", pinned, "ios").webVariant("icon"),
+				hostedEntry(ConversationShare, more, "web", "android", "harmony", "ios"),
+				hostedEntry(ConversationFind, more, "web", "android"),
+				hostedEntry("core/conversation.knowledge", more, "web", "android", "ios"),
+				hostedEntry("core/conversation.ask-on-side", more, "web", "harmony"),
+				hostedEntry("core/conversation.rename", more, "web", "android", "ios"),
+				webEntry("core/conversation.auto-rename", hidden),
+				hostedEntry("core/conversation.export", more, "web", "harmony"),
+				webEntry("core/conversation.archive", more),
+				hostedEntry(ConversationTopics, more, "android", "harmony").recAtBoth("android", pinned),
+				hostedEntry(ConversationTerminal, more, "web", "android", "ios", "macos").
+					recAt("harmony:compact", more, "harmony").
+					recAt("macos:regular", pinned).webVariant("icon"),
+				webEntry("core/conversation.compact", more),
+				webEntry("core/conversation.new-segment", more),
+				webEntry("core/conversation.clear", more),
+				webEntry("core/conversation.new-main", more),
+				webEntry("core/conversation.pin", more),
+				webEntry("core/conversation.group", hidden),
+				webEntry("core/conversation.mute", more),
+				webEntry("core/conversation.git", more),
+				webEntry("core/conversation.review-changes", more),
+				webEntry("core/conversation.copy-session-id", more),
+				webEntry("core/conversation.delete", more),
+				webEntry("core/conversation.move-direction", more),
+				webEntry("core/conversation.background-activity", more),
+				webEntry("core/conversation.direction-handoff", hidden),
+				webEntry("core/conversation.rewind-list", hidden),
+				scopedOnlyEntry("core/conversation.chat-width", "web:regular", hidden, "web"),
+			},
+		},
+		{
+			id: "core/conversation.header-actions", domain: "chat", countRule: CountRuleNone,
+			entries: []entryDecl{
+				webEntry("core/conversation.team", hidden).webFixedMount(pinned),
+				webEntry("core/conversation.screen", hidden).webFixedMount(pinned),
+				webEntry("core/conversation.open-spatial", hidden).webFixedMount(pinned),
+				webEntry("core/conversation.terminal-switch", hidden).webFixedMount(pinned),
+				webEntry("core/conversation.takeover-button", hidden).webFixedMount(pinned),
+				webEntry("core/conversation.space-actions", hidden).webFixedMount(pinned),
+				webEntry("core/conversation.module-actions", hidden).webFixedMount(pinned),
+				webEntry("core/conversation.panel-open-page", hidden).webFixedMount(pinned),
+				webEntry("core/conversation.panel-beside", hidden).webFixedMount(pinned),
+				webEntry("core/conversation.panel-lead", hidden).webFixedMount(pinned),
+			},
+		},
+		{
+			id: "core/conversation.header-overflow", domain: "chat", countRule: CountRuleNone,
+			entries: []entryDecl{
+				webEntry("core/conversation.panel-open-window", hidden).webFixedMount(more),
+				webEntry("core/conversation.panel-remove-task", hidden).webFixedMount(more),
+				webEntry("core/conversation.mark-read", hidden).webFixedMount(more),
+				webEntry("core/conversation.space-agents", hidden).webFixedMount(more),
+				webEntry("core/conversation.assistant-profile", hidden).webFixedMount(more),
+				webEntry("core/conversation.assistant-info-copy", hidden).webFixedMount(more),
+				webEntry("core/conversation.manage-reviews", hidden).webFixedMount(more),
+				webEntry("core/conversation.todo-detail", hidden).webFixedMount(more),
+				webEntry("core/conversation.link-todo", hidden).webFixedMount(more),
+				webEntry("core/conversation.relink-todo", hidden).webFixedMount(more),
+				webEntry("core/conversation.unlink-todo", hidden).webFixedMount(more),
+				webEntry("core/conversation.attach-live", hidden).webFixedMount(more),
+				webEntry("core/conversation.side-sessions", hidden).webFixedMount(more),
+				webEntry("core/conversation.resume-terminal", hidden).webFixedMount(more),
+				webEntry("core/conversation.take-over", hidden).webFixedMount(more),
+				webEntry("core/conversation.continue-takeover", hidden).webFixedMount(more),
+				webEntry("core/conversation.review-session", hidden).webFixedMount(more),
+				webEntry("core/conversation.review-session-with", hidden).webFixedMount(more),
+				webEntry("core/conversation.compare-runs", hidden).webFixedMount(more),
+				webEntry("core/conversation.preview", hidden).webFixedMount(more),
+				webEntry("core/conversation.open-in-lark", hidden).webFixedMount(more),
+				webEntry("core/conversation.important-turns", hidden).webFixedMount(more),
+				webEntry("core/conversation.session-info", hidden).webFixedMount(more),
+				webEntry("core/conversation.rename-space", hidden).webFixedMount(more),
+				webEntry("core/conversation.copy-folder", hidden).webFixedMount(more),
+				webEntry("core/conversation.copy-resume-command", hidden).webFixedMount(more),
+				webEntry("core/conversation.restore", hidden).webFixedMount(more),
+				webEntry("core/conversation.close", hidden).webFixedMount(more),
+				webEntry("core/conversation.project", hidden).webFixedMount(more),
+				webEntry("core/conversation.back-to-main", hidden).webFixedMount(more),
+				webEntry("core/conversation.mark-seen", hidden).webFixedMount(more),
+			},
+		},
+		{
+			id: "core/conversation.chrome", domain: "chat", countRule: CountRuleNone,
+			entries: []entryDecl{
+				webEntry("core/conversation.nav-rail", pinned),
+				webEntry("core/conversation.relation-bar", pinned),
+				webEntry("core/conversation.topics-bar", pinned),
+				webEntry("core/conversation.pinned-anchor-bar", pinned),
+				webEntry("core/conversation.goal-bar", pinned),
+				webEntry("core/conversation.running-status-bar", pinned),
+				webEntry("core/conversation.queue-strip", pinned),
+				webEntry("core/conversation.question-outline", hidden),
+			},
+		},
+		{
+			id: "core/conversation.checkpoint-fork", domain: "chat", countRule: CountRuleNone,
+			entries: []entryDecl{
+				webEntry("core/conversation.checkpoint-fork-adopt", hidden).webPreAdoptionMount(pinned),
+				webEntry("core/conversation.checkpoint-fork-discard", hidden).webPreAdoptionMount(pinned),
+			},
+		},
+		{
+			id: "core/conversation.rewind", domain: "chat", countRule: CountRuleNone,
+			entries: []entryDecl{
+				webEntry("core/conversation.rewind-turn", hidden),
+			},
+		},
+		{
+			id: "core/conversation.compact-window", domain: "chat", countRule: CountRuleNone,
+			entries: []entryDecl{
+				webEntry("core/conversation.compact-window-override", hidden),
+				webEntry("core/conversation.compact-window-apply-global", hidden),
+			},
+		},
+		{
+			id: "core/conversation.background-drawer", domain: "chat", countRule: CountRuleNone,
+			entries: []entryDecl{
+				webEntry("core/conversation.background-mark-seen", hidden).webPreAdoptionMount(pinned),
+				webEntry("core/conversation.background-open-routines", hidden).webPreAdoptionMount(pinned),
+			},
+		},
+		{
+			id: "core/model.agy-accounts", domain: "chat", countRule: CountRuleNone,
+			entries: []entryDecl{
+				hostedEntry("core/model.agy-manage-accounts", hidden, "web", "ios").webPreAdoptionMount(pinned),
+			},
+		},
+		{
+			id: "core/conversation.task-tray", domain: "chat", countRule: CountRuleTruncate,
+			entries: []entryDecl{
+				webEntry("core/conversation.task-tray-bar", pinned),
+				webEntry("core/conversation.task-tray-needs", pinned),
+				webEntry("core/conversation.task-tray-running", pinned),
+				webEntry("core/conversation.task-tray-verify", pinned),
+				webEntry("core/conversation.task-tray-parked", pinned),
+				webEntry("core/conversation.task-tray-review", pinned),
+				webEntry("core/conversation.task-tray-finished", pinned),
+				webEntry("core/conversation.task-tray-wrapup", pinned),
+				webEntry("core/conversation.task-tray-summary", pinned),
+			},
+		},
+		{
+			id: MessageFooter, domain: "chat", countRule: CountRuleOverflow,
+			releasedOrders: map[assistantwire.UIPlacementScope][]assistantwire.UIPlacementID{
+				"android:compact": {
+					MessageCopy, "core/message.translate", "core/message.select-text", MessageQuote,
+					"core/message.forward", "core/message.share-image", "core/message.star", "core/message.react",
+					"core/message.use-as-context", MessageEdit, MessageFork, "core/message.rewind-conversation",
+					"core/message.rewind-code", "core/message.delete", "core/message.turn-usage",
+					"core/message.select-messages", "core/message.export-image",
+				},
+				"android:regular": {
+					MessageCopy, "core/message.translate", "core/message.select-text", MessageQuote,
+					"core/message.forward", "core/message.share-image", "core/message.star", "core/message.react",
+					"core/message.use-as-context", MessageEdit, MessageFork, "core/message.rewind-conversation",
+					"core/message.rewind-code", "core/message.delete", "core/message.turn-usage",
+					"core/message.select-messages", "core/message.export-image",
+				},
+				"harmony:compact": {
+					MessageCopy, "core/message.use-as-context", "core/message.translate", "core/message.turn-usage",
+					MessageEdit, "core/message.star", MessageFork, "core/message.rewind-conversation",
+					"core/message.rewind-code", MessageQuote, "core/message.forward", "core/message.select-text",
+					"core/message.ask-on-side", "core/message.send-to-main",
+				},
+				"harmony:regular": {
+					MessageCopy, "core/message.use-as-context", "core/message.translate", "core/message.turn-usage",
+					MessageEdit, "core/message.star", MessageFork, "core/message.rewind-conversation",
+					"core/message.rewind-code", MessageQuote, "core/message.forward", "core/message.select-text",
+					"core/message.ask-on-side", "core/message.send-to-main",
+				},
+				"ios:compact": {
+					MessageCopy, MessageFork, MessageQuote, "core/message.translate", "core/message.turn-usage",
+					"core/message.forward", "core/message.share-image", "core/message.star", "core/message.react",
+					MessageEdit, "core/message.select-text", "core/message.rewind-conversation",
+					"core/message.rewind-code", "core/message.delete", "core/message.select-messages",
+				},
+				"ios:regular": {
+					MessageCopy, MessageFork, MessageQuote, "core/message.translate", "core/message.turn-usage",
+					"core/message.forward", "core/message.share-image", "core/message.star", "core/message.react",
+					MessageEdit, "core/message.select-text", "core/message.rewind-conversation",
+					"core/message.rewind-code", "core/message.delete", "core/message.select-messages",
+				},
+			},
+			entries: []entryDecl{
+				hostedEntry(MessageCopy, pinned, "web", "android", "harmony", "ios").recAtBoth("harmony", more).recAtBoth("ios", more),
+				hostedEntry(MessageFork, pinned, "web", "android", "harmony", "ios").recAtBoth("harmony", more).recAtBoth("ios", more),
+				hostedEntry(MessageQuote, pinned, "web", "android", "harmony", "ios").recAtBoth("harmony", more).recAtBoth("ios", more),
+				hostedEntry("core/message.translate", pinned, "web", "android", "harmony", "ios").recAtBoth("android", hidden),
+				hostedEntry("core/message.turn-usage", pinned, "web", "android", "harmony", "ios").webVariant("summary"),
+				webEntry("core/message.pin", more),
+				hostedEntry("core/message.forward", more, "web", "android", "harmony", "ios"),
+				hostedEntry("core/message.share-image", more, "web", "android", "ios"),
+				hostedEntry("core/message.star", more, "web", "android", "harmony", "ios"),
+				webEntry("core/message.save-as-prompt", more),
+				hostedEntry(MessageEdit, pinned, "web", "android", "harmony", "ios").recAtBoth("harmony", more).recAtBoth("ios", more),
+				hostedEntry("core/message.select-text", more, "web", "android", "harmony", "ios"),
+				webEntry("core/message.scroll-to-top", pinned),
+				hostedEntry("core/message.use-as-context", more, "web", "android", "harmony"),
+				hostedEntry("core/message.rewind-conversation", more, "web", "android", "harmony", "ios"),
+				hostedEntry("core/message.rewind-code", more, "web", "android", "harmony", "ios"),
+				webEntry("core/message.rewind-fork", hidden),
+				webEntry("core/message.add-to-outline", hidden),
+				hostedEntry("core/message.react", hidden, "web", "android", "ios"),
+				hostedEntry("core/message.delete", more, "web", "android", "ios"),
+				hostedEntry("core/message.select-messages", hidden, "android", "ios"),
+				hostedEntry("core/message.export-image", hidden, "android"),
+				hostedEntry("core/message.ask-on-side", hidden, "harmony"),
+				hostedEntry("core/message.send-to-main", hidden, "harmony"),
+			},
+		},
+		{
+			id: "core/message.more", domain: "chat", countRule: CountRuleNone,
+			entries: []entryDecl{
+				webEntry("core/message.read-side-threads", hidden).webMounts(map[string]MountState{
+					"desktop": mountState(more), "context": mountState(more), "side": mountState(more),
+				}),
+				webEntry("core/message.send-to-parent", hidden).webMounts(map[string]MountState{
+					"desktop": mountState(pinned), "context": mountState(more), "side": mountState(more),
+				}),
+				webEntry("core/message.promote-side-question", hidden).webMounts(map[string]MountState{
+					"desktop": mountState(pinned), "context": mountState(hidden), "side": mountState(hidden),
+				}),
+				webEntry("core/message.publish-review", hidden).webMounts(map[string]MountState{
+					"desktop": mountState(more), "context": mountState(more), "side": mountState(more),
+				}),
+				webEntry("core/message.pick-for-forward", hidden).webMounts(map[string]MountState{
+					"desktop": mountState(hidden), "context": mountState(more), "side": mountState(hidden),
+				}),
+			},
+		},
+		{
+			id: MessageProcessBlocks, domain: "chat", countRule: CountRuleNone,
+			entries: []entryDecl{
+				hostedEntry(MessageBackgroundActivity, hidden, "web", "ios", "macos", "android", "harmony"),
+				hostedEntry("core/message.thinking-block", pinned, "web", "ios"),
+				hostedEntry("core/message.work-steps", pinned, "web", "ios"),
+				hostedEntry("core/message.answer-body", pinned, "web", "ios", "macos").withVisibilityLocked(),
+				webEntry("core/message.turn-sources", pinned),
+				hostedEntry("core/message.turn-changes", pinned, "web", "ios"),
+			},
+		},
+		{
+			id: "core/message.selection-toolbar", domain: "chat", countRule: CountRuleTruncate,
+			entries: []entryDecl{
+				webEntry("core/message.selection-copy", pinned),
+				webEntry("core/message.selection-share", pinned),
+				webEntry("core/message.selection-translate", pinned),
+				webEntry("core/message.selection-ask-on-side", pinned),
+				webEntry("core/message.selection-add-image", pinned),
+			},
+		},
+		{
+			id: "core/composer.actions", domain: "chat", countRule: CountRuleOverflow,
+			releasedOrders: map[assistantwire.UIPlacementScope][]assistantwire.UIPlacementID{
+				"android:compact": {
+					"core/composer.open-attachments", "core/composer.attach-local", "core/composer.reference-file",
+					"core/composer.reference-session", "core/composer.expand", "core/composer.model",
+					"module/voice/dictation",
+				},
+				"android:regular": {
+					"core/composer.open-attachments", "core/composer.attach-local", "core/composer.reference-file",
+					"core/composer.reference-session", "core/composer.expand", "core/composer.model",
+					"module/voice/dictation",
+				},
+			},
+			entries: []entryDecl{
+				hostedEntry("core/composer.open-attachments", pinned, "web", "android", "harmony", "ios").webSlot("in-composer-left"),
+				hostedEntry("core/composer.model", pinned, "web", "android", "harmony", "ios").webSlot("in-composer-right").webVariant("full").mobileVariant("full"),
+				hostedEntry("module/voice/dictation", pinned, "web", "android", "harmony", "ios").webSlot("in-composer-right"),
+				webEntry("core/composer.context-meter", pinned).webSlot("bottom-bar").webVariant("bar"),
+				hostedEntry("core/composer.expand", pinned, "android", "harmony", "ios"),
+				hostedEntry("core/composer.attach-local", more, "web", "android", "harmony", "ios").webSlot("in-composer-right"),
+				webEntry("core/composer.attach-plan", more).webSlot("in-composer-right"),
+				hostedEntry("core/composer.reference-file", more, "web", "android", "harmony", "ios").webSlot("in-composer-right"),
+				hostedEntry("core/composer.reference-session", more, "web", "android", "harmony", "ios").webSlot("in-composer-right"),
+				webEntry("core/composer.reference-skill", more).webSlot("in-composer-right"),
+				webEntry("core/composer.permission-mode", pinned).webSlot("in-composer-left").webVariant("label"),
+				webEntry("core/composer.follow-up-mode", hidden).webSlot("in-composer-right"),
+				hostedEntry("core/composer.reference-knowledge", hidden, "harmony", "ios"),
+				hostedEntry("core/composer.reference-todo", hidden, "harmony", "ios"),
+				hostedEntry("core/composer.reference-inbox", hidden, "harmony", "ios"),
+				hostedEntry("core/composer.ask-on-side", hidden, "harmony"),
+				hostedEntry("core/composer.mention", hidden, "harmony"),
+				hostedEntry("core/composer.camera", hidden, "ios"),
+				hostedEntry("core/composer.scan-document", hidden, "ios"),
+				hostedEntry("module/glasses/photo", hidden, "ios"),
+				hostedEntry("core/composer.extension-prompts", hidden, "ios"),
+				hostedEntry("module/voice/call", hidden, "ios"),
+				hostedEntry("core/composer.pin-conversation-model", hidden, "ios"),
+			},
+		},
+		{
+			id: "core/composer.draft-tools", domain: "chat", countRule: CountRuleNone,
+			entries: []entryDecl{
+				webEntry("core/composer.draft-preview", hidden),
+			},
+		},
+		{
+			id: "core/composer.trailing-actions", domain: "chat", countRule: CountRuleNone,
+			entries: []entryDecl{
+				webEntry("module/voice/call", hidden).webSlot("in-composer-right").webFixedMount(pinned),
+			},
+		},
+		{
+			id: "core/composer.attachments-menu", domain: "chat", countRule: CountRuleNone,
+			entries: []entryDecl{
+				webEntry("core/composer.reference-role", hidden).webFixedMount(more),
+				webEntry("core/composer.reference-workspace", hidden).webFixedMount(more),
+				webEntry("core/composer.reference-direction", hidden).webFixedMount(more),
+				webEntry("core/composer.reference-repository", hidden).webFixedMount(more),
+			},
+		},
+		{
+			id: "core/composer.status-bar", domain: "chat", countRule: CountRuleNone,
+			entries: []entryDecl{
+				webEntry("core/composer.status-source", pinned).webSlot("bottom-bar").webVariant("label"),
+				webEntry("core/composer.status-workspace", pinned).webSlot("bottom-bar").webVariant("workspace-branch"),
+				webEntry("core/composer.status-quota", pinned).webSlot("bottom-bar").webVariant("summary"),
+			},
+		},
+	}
+}
+
+// BuildPresentationRecommendation constructs the negotiated entry-presentation catalog from a hub-public
+// recommendation. Callers pass the composer normalization callbacks so uiplacementscatalog remains a pure
+// library without importing uiplacementsadapt.
+func BuildPresentationRecommendation(
+	public assistantwire.UIPlacementRecommendation,
+	composerSlots bool,
+	composerBaseline func([]assistantwire.UIPlacementBucket) []assistantwire.UIPlacementBucket,
+	canonicalComposerSlots func([]assistantwire.UIPlacementBucket) []assistantwire.UIPlacementBucket,
+) assistantwire.UIPlacementRecommendation {
+	const composerRegion = "core/composer.actions"
+	rec := assistantwire.UIPlacementRecommendation{
+		Baseline:      composerBaseline(public.Baseline),
+		IndentChoices: NavigationIndentChoices(),
+		Presets:       public.Presets,
+	}
+	if composerSlots {
+		rec.Presets = slices.Clone(public.Presets)
+		for i := range rec.Presets {
+			rec.Presets[i].Overrides = canonicalComposerSlots(rec.Presets[i].Overrides)
+		}
+	}
+	menu := []assistantwire.UIPlacementVisibility{pinned, more, hidden}
+	toggle := []assistantwire.UIPlacementVisibility{pinned, hidden}
+	docks := []assistantwire.UIPlacementSlotID{"in-composer", "bottom-bar"}
+	if composerSlots {
+		docks = []assistantwire.UIPlacementSlotID{"in-composer-left", "in-composer-right", "bottom-bar"}
+	}
+	add := func(defaults *assistantwire.UIPlacementBucket, id assistantwire.UIPlacementID, slot assistantwire.UIPlacementSlotID,
+		visibilities []assistantwire.UIPlacementVisibility, variants ...assistantwire.UIPlacementEntryVariantID) {
+		entry := assistantwire.UIPlacementEntry{ID: id, Slot: slot}
+		if len(variants) != 0 {
+			entry.Variant = variants[0]
+		}
+		defaults.Entries = append(defaults.Entries, entry)
+		choice := assistantwire.UIPlacementEntryChoices{
+			Scope: defaults.Scope, RegionID: defaults.RegionID, ID: id,
+			Variants: slices.Clone(variants), Visibilities: visibilities,
+		}
+		if choice.Variants == nil {
+			choice.Variants = []assistantwire.UIPlacementEntryVariantID{}
+		}
+		if slot != "" {
+			choice.Slots = docks
+		}
+		rec.EntryChoices = append(rec.EntryChoices, choice)
+	}
+	sidebarVariants := []assistantwire.UIPlacementVariantID{"default", "compact", "three-column"}
+	for _, scope := range []assistantwire.UIPlacementScope{"web:regular", "web:compact"} {
+		rec.VariantChoices = append(rec.VariantChoices, assistantwire.UIPlacementVariantChoices{
+			Scope:    scope,
+			RegionID: "core/navigation.sidebar-conversations",
+			Variants: sidebarVariants,
+		})
+		composer := assistantwire.UIPlacementBucket{Scope: scope, RegionID: composerRegion}
+		call := assistantwire.UIPlacementBucket{Scope: scope, RegionID: "core/composer.trailing-actions"}
+		if composerSlots {
+			add(&composer, "core/composer.open-attachments", "in-composer-left", menu)
+			add(&composer, "core/composer.model", "in-composer-right", menu, "full", "model", "compact")
+			add(&composer, "module/voice/dictation", "in-composer-right", menu)
+			add(&composer, "core/composer.context-meter", "bottom-bar", menu, "bar", "ring", "percent")
+			add(&composer, "core/composer.attach-local", "in-composer-right", menu)
+			add(&composer, "core/composer.attach-plan", "in-composer-right", menu)
+			add(&composer, "core/composer.reference-file", "in-composer-right", menu)
+			add(&composer, "core/composer.reference-session", "in-composer-right", menu)
+			add(&composer, "core/composer.reference-skill", "in-composer-right", menu)
+			add(&composer, "core/composer.status-quota", "bottom-bar", menu, "summary", "percent")
+			add(&composer, "core/composer.status-workspace", "bottom-bar", menu, "workspace-branch", "branch", "compact")
+			add(&composer, "core/composer.status-source", "bottom-bar", menu, "label", "icon")
+			add(&composer, "core/composer.permission-mode", "in-composer-left", menu, "label", "compact")
+			add(&composer, "core/composer.follow-up-mode", "in-composer-right", menu)
+			add(&call, "module/voice/call", "in-composer-right", menu)
+		} else {
+			add(&composer, "core/composer.context-meter", "bottom-bar", menu, "bar", "ring", "percent")
+			add(&composer, "core/composer.model", "in-composer", menu, "full", "model", "compact")
+			add(&composer, "core/composer.status-quota", "bottom-bar", menu, "summary", "percent")
+			add(&composer, "core/composer.status-workspace", "bottom-bar", menu, "workspace-branch", "branch", "compact")
+			add(&composer, "core/composer.status-source", "bottom-bar", menu, "label", "icon")
+			add(&composer, "core/composer.permission-mode", "in-composer", menu, "label", "compact")
+		}
+
+		footer := assistantwire.UIPlacementBucket{Scope: scope, RegionID: MessageFooter}
+		add(&footer, "core/message.turn-usage", "", menu, "summary", "compact")
+		header := slices.IndexFunc(rec.Baseline, func(bucket assistantwire.UIPlacementBucket) bool {
+			return bucket.Scope == scope && bucket.RegionID == ConversationHeader
+		})
+		if header < 0 {
+			header = len(rec.Baseline)
+			rec.Baseline = append(rec.Baseline, assistantwire.UIPlacementBucket{Scope: scope, RegionID: ConversationHeader})
+		}
+		for _, id := range []assistantwire.UIPlacementID{
+			ConversationTasks, ConversationLocate, ConversationOverview, ConversationFiles, ConversationNewChat, ConversationTerminal,
+		} {
+			add(&rec.Baseline[header], id, "", menu, "icon", "icon-label")
+		}
+		sidebarHeader := assistantwire.UIPlacementBucket{Scope: scope, RegionID: "core/navigation.sidebar-header"}
+		add(&sidebarHeader, "core/navigation.search-chats", "", toggle, "icon", "icon-label")
+		add(&sidebarHeader, "core/navigation.open-split", "", toggle, "icon", "icon-label")
+		add(&sidebarHeader, "core/navigation.theme", "", menu, "icon", "icon-label")
+		add(&sidebarHeader, "core/navigation.fullscreen", "", menu, "icon", "icon-label")
+		sidebarFooter := assistantwire.UIPlacementBucket{Scope: scope, RegionID: "core/navigation.sidebar-footer"}
+		add(&sidebarFooter, "core/navigation.sidebar-spaces", "", toggle, "icon-label", "icon", "icon-badge")
+		add(&sidebarFooter, "core/navigation.sidebar-usage", "", toggle, "summary", "compact", "icon")
+		if composerSlots {
+			rec.Baseline = append(rec.Baseline, composer, call, footer, sidebarHeader, sidebarFooter)
+		} else {
+			rec.Baseline = append(rec.Baseline, composer, footer, sidebarHeader, sidebarFooter)
+		}
+	}
+	harmonySidebarVariants := []assistantwire.UIPlacementVariantID{"default", "three-column"}
+	for _, scope := range []assistantwire.UIPlacementScope{"harmony:compact", "harmony:regular"} {
+		rec.VariantChoices = append(rec.VariantChoices, assistantwire.UIPlacementVariantChoices{
+			Scope:    scope,
+			RegionID: "core/navigation.sidebar-conversations",
+			Variants: harmonySidebarVariants,
+		})
+	}
+	for _, scope := range []assistantwire.UIPlacementScope{
+		"android:compact", "android:regular", "harmony:compact", "harmony:regular", "ios:compact", "ios:regular",
+	} {
+		rec.EntryChoices = append(rec.EntryChoices, assistantwire.UIPlacementEntryChoices{
+			Scope: scope, RegionID: composerRegion, ID: "core/composer.model",
+			Variants:     []assistantwire.UIPlacementEntryVariantID{"full", "compact"},
+			Visibilities: menu,
+		})
+	}
+	rec.EntryChoices = append(rec.EntryChoices, BackgroundActivityChoice())
+	return WithDigest(rec)
+}
