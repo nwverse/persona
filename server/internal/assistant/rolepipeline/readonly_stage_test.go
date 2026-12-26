@@ -168,10 +168,10 @@ func TestReviewThatCouldNotStartSaysWhy(t *testing.T) {
 			if !strings.Contains(got, tc.want) || strings.Contains(got, again) != tc.lasting || strings.Contains(got, "readonly false") || last.Reason != "blocked" || last.NotStarted != tc.kind || (last.StartRefusal == assistantwire.RolePipelineStartRefusalAgentNotReadonly) != tc.lasting {
 				t.Fatalf("reason = %q (%s), want %q (%s)", got, last.NotStarted, tc.want, tc.kind)
 			}
+			if tc.kind != "" && stageNotStarted(p) != (tc.kind != assistantwire.RolePipelineAgentNotTaken) {
+				t.Fatalf("its supervisor can hand in the result: %v", stageNotStarted(p))
+			}
 			if tc.status != 0 {
-				if !stageNotStarted(p) {
-					t.Fatal("its supervisor cannot hand in the result")
-				}
 				rec := httptest.NewRecorder()
 				WriteHTTPError(rec, err, "en")
 				var body struct{ Code, Error string }
