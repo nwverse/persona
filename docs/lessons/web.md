@@ -52,7 +52,8 @@
   transition of its own gets one on all its properties, so a height set in a commit is still the old one when a layout
   effect measures it or scrolls by it. The scroll that keeps the reader's place was cut at the old end and stayed there.
 - What script lays out and measures in one step sets `transition: "none"` itself, on the box and on what is placed in it.
-  With only one of the two, a message jumped to moved by all that the row above it grew.
+  With the box alone, a message jumped to moved by all that the row above it grew. With the rows alone, the scroll was
+  still cut.
 - The chat's window cases ran without reduced motion, and the one that ran with it failed only on a busy machine. Run a
   case for anything measured in a commit with reduced motion on (`e2e/ui/chat-virtual-scroll.spec.ts`).
 
