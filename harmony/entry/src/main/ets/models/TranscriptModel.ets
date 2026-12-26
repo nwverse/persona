@@ -714,16 +714,19 @@ export class TranscriptModel {
         try {
           const snapshot = JSON.parse(cached) as TranscriptSnapshot;
           const snapshotFoldMode = snapshot.foldMode ?? transcriptFoldModeKey(true, undefined);
+          this.observeHistory(snapshot.history);
+          await this.driver.openChat(snapshot);
+          this.pendingHistory = null;
           if (snapshotFoldMode === expectedFoldMode) {
-            this.observeHistory(snapshot.history);
-            await this.driver.openChat(snapshot);
-            this.pendingHistory = null;
             this.lastPersistedPayload = cached;
-            this.emit();
-            restored = true;
           } else {
-            this.memoryCache().delete(this.key);
+            // Keep the cached transcript visible for offline reading, but replace it wholesale
+            // once the first authoritative network page arrives under the new fold mode.
+            this.lastPersistedPayload = '';
+            this.pendingAuthoritativeReplace = true;
           }
+          this.emit();
+          restored = true;
         } catch (_) {
           this.memoryCache().delete(this.key);
         }
@@ -1478,7 +1481,7 @@ export class TranscriptModel {
     if ((this.liveText || this.pacer.pendingText(this.deltaPacerKey()) !== undefined) && this.previewLanded()) this.clearPreview();
     this.publish(this.publishedItems, this.currentHasMore() === true, this.historyReady);
     if (!this.liveSubscription) return; // The visible chat owns its cache and WebSocket subscription.
-    if (this.deferringCatchupPersist || ((!this._anchored || this._partial) && !allowUnanchoredPersist)) return; // Never persist unanchored, fallback, or mid-catch-up views.
+    if (this.deferringCatchupPersist || this.pendingAuthoritativeReplace || ((!this._anchored || this._partial) && !allowUnanchoredPersist)) return; // Never persist unanchored, fallback, mismatched-mode, or mid-catch-up views.
     // Serialize the snapshot only when what it would hold changed, and write it at most every throttle period.
     const stamp = JSON.stringify([this.publishedVersion, this.currentHistory(), this.currentCovered(), this.currentHasMore(), this.currentLoadedOnce(), this.currentFoldModeKey()]);
     if (stamp === this.cachedStamp && !this.persistDirty) return;

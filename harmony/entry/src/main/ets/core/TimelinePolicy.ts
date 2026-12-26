@@ -1,4 +1,4 @@
-// Read-only unified timeline policy and fail-closed projection for HarmonyOS (#37328).
+// Read-only unified timeline policy and query gating for HarmonyOS (#37328).
 //
 // Activation follows parallel contract 2.3 and convergence design 8.4:
 //   - public placements must advertise `ui_placements_timeline_v2`;
@@ -7,96 +7,20 @@
 //   - the surface must be a main conversation or direction session (never full log, notification drawer,
 //     detached-to-notifications main chat, or ordinary agent session).
 // When any condition is absent, callers stay on the legacy `fold_background` path unchanged.
-// Failed, pending/unconfirmed, live/running, protected, and unknown entries always stay visible outside groups.
+// Actual grouping and fail-visible protection (failed, pending, unconfirmed, running, protected, unknown)
+// are enforced by the server history fold path (`FoldBackgroundSelected` + `timelinewire.Decide`).
 
 import { parseUIPlacementTimelineClassID } from '../models/UIPlacementsWire';
 import type {
   UIPlacementOwnerRef,
   UIPlacementTimelineBucket,
-  UIPlacementTimelineClassID,
   UIPlacementTimelineDisclosure,
   UIPlacementTimelineGrouping,
   UIPlacementTimelineStyle,
 } from '../models/UIPlacementsWire';
-import type { TranscriptItem } from './Domain';
 import type { UIPlacementFormFactor } from './UIPlacementProjection';
 import type { UIPlacementRead } from './UIPlacementsLegacyCompat';
 import { ASSISTANT_TIMELINE_V1_FEATURE } from './UIPlacementsLegacyCompat';
-import {
-  buildResultMap,
-  hasOwnerSource,
-  isTerminalAssistantText,
-  isTerminalFailVisibleNotice,
-  roundSignal,
-  type ActivePendingSignals,
-} from './UnifiedBackgroundFold';
-
-export type TimelineSafetyReason =
-  | 'legacy'
-  | 'boundary'
-  | 'missing_metadata'
-  | 'incomplete_metadata'
-  | 'unknown_class'
-  | 'protected_class'
-  | 'unknown_eligibility'
-  | 'locked_outside'
-  | 'inconsistent_lock'
-  | 'fail_visible_item'
-  | 'live_tail'
-  | 'no_policy'
-  | 'invalid_policy'
-  | 'position_outside'
-  | 'movable';
-
-export interface TimelineProjectionInput<T = Object> {
-  readonly key?: string;
-  readonly id?: string;
-  readonly meta?: Object;
-  readonly timeline?: Object;
-  readonly timeline_entry?: Object;
-  readonly item?: TranscriptItem;
-  readonly boundary?: boolean;
-  readonly breakBefore?: boolean;
-  readonly breakAfter?: boolean;
-  readonly data?: T;
-}
-
-export interface TimelineAssessment {
-  readonly disposition: 'inside' | 'outside' | 'legacy';
-  readonly reason: TimelineSafetyReason;
-  readonly classId?: UIPlacementTimelineClassID | 'protected' | 'unknown';
-}
-
-export interface TimelineProjectedEntry<T = Object> extends TimelineAssessment {
-  readonly key: string;
-  readonly input: TimelineProjectionInput<T>;
-  readonly index: number;
-}
-
-export interface TimelineGroup<T = Object> {
-  readonly kind: 'group';
-  readonly key: string;
-  readonly entries: TimelineProjectedEntry<T>[];
-  readonly classId?: UIPlacementTimelineClassID;
-  readonly disclosure: UIPlacementTimelineDisclosure;
-  readonly grouping: UIPlacementTimelineGrouping;
-  readonly style: UIPlacementTimelineStyle;
-}
-
-export interface TimelineOutsideRow<T = Object> {
-  readonly kind: 'entry';
-  readonly entry: TimelineProjectedEntry<T>;
-}
-
-export type TimelineRow<T = Object> = TimelineOutsideRow<T> | TimelineGroup<T>;
-
-export interface TimelineProjection<T = Object> {
-  readonly mode: 'timeline' | 'legacy';
-  readonly rows: TimelineRow<T>[];
-  readonly entries: TimelineProjectedEntry<T>[];
-  readonly groups: TimelineGroup<T>[];
-  readonly outside: TimelineProjectedEntry<T>[];
-}
 
 export interface ResolvedTimelinePolicy {
   readonly scope: string;
@@ -143,14 +67,6 @@ export interface TimelineScopeContext {
   readonly detachMainBackground?: boolean;
 }
 
-export interface TimelineTranscriptGuard {
-  readonly running?: boolean;
-  readonly active?: ActivePendingSignals;
-  readonly results?: ReadonlyMap<string, TranscriptItem>;
-}
-
-const VALID_SOURCE_KINDS: ReadonlySet<string> = new Set<string>(['transcript', 'feed', 'autofresh', 'mode_change']);
-
 function asRecord(value: Object | undefined | null): Record<string, Object> | undefined {
   return value !== null && value !== undefined && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, Object> : undefined;
@@ -158,10 +74,6 @@ function asRecord(value: Object | undefined | null): Record<string, Object> | un
 
 function nonEmptyString(value: Object | undefined | null): value is string {
   return typeof value === 'string' && value.length > 0;
-}
-
-function finiteNumber(value: Object | undefined | null): value is number {
-  return typeof value === 'number' && Number.isFinite(value);
 }
 
 /** Exact scope lookup on already-resolved server buckets: harmony:<formFactor> -> <formFactor> -> global. */
@@ -348,170 +260,4 @@ export function transcriptFoldModeKey(
     return 'timeline:' + (timeline.policyKey ?? timeline.foldClasses) + ':' + (timeline.timelineMeta === true ? '1' : '0');
   }
   return 'legacy:' + (backgroundFoldEnabled ? '1' : '0') + ':' + (timeline?.timelineMeta === true ? '1' : '0');
-}
-
-function validAnchor(value: Object | undefined | null): boolean {
-  const anchor = asRecord(value);
-  if (!anchor || !nonEmptyString(anchor['source_kind']) || !VALID_SOURCE_KINDS.has(anchor['source_kind'])) return false;
-  for (const key of ['seq', 'through_seq', 'boundary_ordinal', 'source_rank']) {
-    if (anchor[key] !== undefined && !finiteNumber(anchor[key])) return false;
-  }
-  for (const key of ['item_id', 'event_id', 'at']) {
-    if (anchor[key] !== undefined && !nonEmptyString(anchor[key])) return false;
-  }
-  return finiteNumber(anchor['seq']) || finiteNumber(anchor['through_seq']) ||
-    finiteNumber(anchor['boundary_ordinal']) || nonEmptyString(anchor['item_id']) || nonEmptyString(anchor['event_id']);
-}
-
-function metadataOf<T>(input: TimelineProjectionInput<T>): Object | undefined {
-  if (input.meta !== undefined) return input.meta;
-  if (input.timeline !== undefined) return input.timeline;
-  if (input.timeline_entry !== undefined) return input.timeline_entry;
-  const itemRecord = asRecord(input.item as Object | undefined);
-  if (!itemRecord) return undefined;
-  return itemRecord['timeline'] ?? itemRecord['timeline_entry'];
-}
-
-/**
- * Validate a single entry's timeline wire metadata. Failed, pending, unconfirmed, owner-locked,
- * protected, incomplete, or unknown entries always resolve to `outside`.
- */
-export function assessTimelineEntry(
-  meta: Object | undefined,
-  policy: ResolvedTimelinePolicy | undefined,
-): TimelineAssessment {
-  const raw = asRecord(meta);
-  if (!raw) return { disposition: 'outside', reason: 'missing_metadata' };
-  const id = raw['id'];
-  const rawClass = raw['class_id'];
-  const rawEligibility = raw['eligibility'];
-  if (!nonEmptyString(id) || !nonEmptyString(rawClass) || !nonEmptyString(rawEligibility) || raw['anchor'] === undefined) {
-    return { disposition: 'outside', reason: 'incomplete_metadata' };
-  }
-  if (rawClass === 'protected') return { disposition: 'outside', reason: 'protected_class', classId: 'protected' };
-  if (rawClass === 'unknown') return { disposition: 'outside', reason: 'unknown_class', classId: 'unknown' };
-  const parsedClass = parseUIPlacementTimelineClassID(rawClass);
-  if (typeof parsedClass !== 'string') return { disposition: 'outside', reason: 'unknown_class' };
-  if (rawEligibility === 'locked_outside') return { disposition: 'outside', reason: 'locked_outside', classId: parsedClass };
-  if (rawEligibility !== 'movable') return { disposition: 'outside', reason: 'unknown_eligibility', classId: parsedClass };
-  if (raw['lock_reason'] !== undefined) return { disposition: 'outside', reason: 'inconsistent_lock', classId: parsedClass };
-  if (!validAnchor(raw['anchor'])) return { disposition: 'outside', reason: 'incomplete_metadata', classId: parsedClass };
-  if (!policy || !policy.valid) return { disposition: 'outside', reason: 'invalid_policy', classId: parsedClass };
-  const position = policy.positions.get(parsedClass);
-  if (!position) return { disposition: 'outside', reason: 'no_policy', classId: parsedClass };
-  if (position === 'invalid') return { disposition: 'outside', reason: 'invalid_policy', classId: parsedClass };
-  if (position === 'outside') return { disposition: 'outside', reason: 'position_outside', classId: parsedClass };
-  return { disposition: 'inside', reason: 'movable', classId: parsedClass };
-}
-
-function itemIsFailVisible(item: TranscriptItem, guard: TimelineTranscriptGuard): boolean {
-  if (isTerminalFailVisibleNotice(item) || isTerminalAssistantText(item)) return true;
-  if (hasOwnerSource([item])) return true;
-  const results = guard.results ?? new Map<string, TranscriptItem>();
-  return roundSignal([item], results, guard.active) === 'owner';
-}
-
-function inputKey<T>(input: TimelineProjectionInput<T>, index: number): string {
-  return input.key ?? input.id ?? input.item?.id ?? ('timeline-row-' + String(index));
-}
-
-/**
- * Deterministically project chronological entries under an adopted timeline bucket.
- * - Without a valid bucket, returns `mode: 'legacy'` and leaves every entry ungrouped.
- * - With a valid bucket, failed, pending, unconfirmed, running-tail, protected, boundary, and
- *   unknown entries always stay visible outside groups and split adjacent groups.
- */
-export function projectTimeline<T = Object>(
-  inputs: readonly TimelineProjectionInput<T>[],
-  bucket?: UIPlacementTimelineBucket,
-  guard?: TimelineTranscriptGuard,
-): TimelineProjection<T> {
-  const policy = resolveTimelinePolicy(bucket);
-  const entries: TimelineProjectedEntry<T>[] = [];
-  const groups: TimelineGroup<T>[] = [];
-  const outside: TimelineProjectedEntry<T>[] = [];
-  const rows: TimelineRow<T>[] = [];
-  let current: TimelineGroup<T> | undefined;
-  let breakAfter = false;
-
-  const transcriptItems: TranscriptItem[] = [];
-  for (const input of inputs) {
-    if (input.item) transcriptItems.push(input.item);
-  }
-  const effectiveGuard: TimelineTranscriptGuard = {
-    running: guard?.running,
-    active: guard?.active,
-    results: guard?.results ?? (transcriptItems.length > 0 ? buildResultMap(transcriptItems) : undefined),
-  };
-
-  const flush = (): void => {
-    if (current) {
-      groups.push(current);
-      rows.push(current);
-      current = undefined;
-    }
-  };
-
-  for (let index = 0; index < inputs.length; index++) {
-    const input = inputs[index];
-    const key = inputKey(input, index);
-    if (!policy) {
-      const entry: TimelineProjectedEntry<T> = {
-        key, input, index, disposition: 'legacy', reason: 'legacy',
-      };
-      entries.push(entry);
-      rows.push({ kind: 'entry', entry });
-      continue;
-    }
-    if (input.breakBefore || breakAfter) flush();
-    breakAfter = input.breakAfter === true;
-
-    let assessment: TimelineAssessment;
-    if (input.boundary) {
-      assessment = { disposition: 'outside', reason: 'boundary' };
-    } else if (effectiveGuard.running === true && index === inputs.length - 1) {
-      assessment = { disposition: 'outside', reason: 'live_tail' };
-    } else if (input.item && itemIsFailVisible(input.item, effectiveGuard)) {
-      assessment = { disposition: 'outside', reason: 'fail_visible_item' };
-    } else {
-      assessment = assessTimelineEntry(metadataOf(input), policy);
-    }
-
-    const entry: TimelineProjectedEntry<T> = {
-      key, input, index,
-      disposition: assessment.disposition,
-      reason: assessment.reason,
-      classId: assessment.classId,
-    };
-    entries.push(entry);
-    if (entry.disposition !== 'inside') {
-      flush();
-      outside.push(entry);
-      rows.push({ kind: 'entry', entry });
-      if (breakAfter) flush();
-      continue;
-    }
-
-    const movableClass = entry.classId as UIPlacementTimelineClassID;
-    const joins = current !== undefined && (
-      policy.grouping === 'adjacent' ||
-      (policy.grouping === 'same_class' && current.classId === movableClass)
-    );
-    if (!joins) {
-      flush();
-      current = {
-        kind: 'group',
-        key: 'timeline-group-' + String(index) + '-' + key,
-        entries: [],
-        classId: movableClass,
-        disclosure: policy.disclosure,
-        grouping: policy.grouping,
-        style: policy.style,
-      };
-    }
-    current!.entries.push(entry);
-    if (policy.grouping === 'single' || input.breakAfter) flush();
-  }
-  flush();
-  return { mode: policy ? 'timeline' : 'legacy', rows, entries, groups, outside };
 }

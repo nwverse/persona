@@ -47,15 +47,17 @@ registerHooks({
 });
 
 const {
-  assessTimelineEntry,
   effectiveTimelineForFormFactor,
   isTimelineEligibleConversation,
-  projectTimeline,
   resolveHarmonyTimelineReadPolicy,
   sessionHistorySupportsFoldClasses,
   timelineFoldClasses,
   transcriptFoldQueryParams,
 } = await import('../entry/src/main/ets/core/TimelinePolicy.ts');
+const {
+  projectUnifiedBackgroundGroups,
+  selectStandaloneServerFolds,
+} = await import('../entry/src/main/ets/core/UnifiedBackgroundFold.ts');
 const {
   ASSISTANT_TIMELINE_V1_FEATURE,
   UI_PLACEMENTS_FEATURE,
@@ -230,57 +232,11 @@ test('publicPlacementAccess and UIPlacementReads negotiate timeline=1 and preven
 });
 
 // ---------------------------------------------------------------------------
-// 2. Protected, failed, pending/unconfirmed, running, and unknown stay visible
+// 2. Real read & render path: protected/failed/pending/running/unknown stay visible
 // ---------------------------------------------------------------------------
 
-test('protected, failed, pending/unconfirmed, live tail, and unknown entries always remain outside groups', () => {
-  const bucket = effectiveTimelineForFormFactor(EFFECTIVE_BUCKETS, 'compact');
-  const movableMeta = (id, classId, seq) => ({
-    id, class_id: classId, eligibility: 'movable', anchor: { source_kind: 'transcript', seq },
-  });
-
-  const rows = [
-    // Movable inside class -> groups inside.
-    { id: 'm1', meta: movableMeta('t1', 'patrol_followup', 1) },
-    // Failed entry (locked_outside + failure_or_alert) -> outside, splits group.
-    { id: 'fail-meta', meta: { id: 't2', class_id: 'patrol_followup', eligibility: 'locked_outside', lock_reason: 'failure_or_alert', anchor: { source_kind: 'transcript', seq: 2 } } },
-    // Pending / unconfirmed entry -> outside.
-    { id: 'pending-meta', meta: { id: 't3', class_id: 'patrol_followup', eligibility: 'locked_outside', lock_reason: 'unconfirmed', anchor: { source_kind: 'transcript', seq: 3 } } },
-    // Protected class -> outside.
-    { id: 'protected-row', meta: { id: 't4', class_id: 'protected', eligibility: 'movable', anchor: { source_kind: 'transcript', seq: 4 } } },
-    // Unknown class (explicit unknown or future unrecognized class) -> outside.
-    { id: 'unknown-row', meta: { id: 't5', class_id: 'unknown', eligibility: 'movable', anchor: { source_kind: 'transcript', seq: 5 } } },
-    { id: 'future-row', meta: { id: 't6', class_id: 'future_unregistered_class', eligibility: 'movable', anchor: { source_kind: 'transcript', seq: 6 } } },
-    // Missing metadata -> outside.
-    { id: 'no-meta' },
-    // Terminal error transcript item even if metadata falsely claims movable -> fail-closed outside.
-    { id: 'terminal-err', meta: movableMeta('t8', 'patrol_followup', 8), item: { id: '8#0', seq: 8, role: 'assistant', kind: 'text', is_error: true, text: 'API Error: timeout' } },
-    // Unpaired (still running / incomplete) tool call even with movable metadata -> fail-closed outside.
-    { id: 'unpaired-tool', meta: movableMeta('t9', 'patrol_followup', 9), item: { id: '9#0', seq: 9, role: 'assistant', kind: 'tool_use', tool_use_id: 'call-open', tool_name: 'mcp_persona_task_review' } },
-    // Movable inside class followed by a live running tail -> m2 groups inside, live tail stays outside.
-    { id: 'm2', meta: movableMeta('t10', 'scheduled_task', 10) },
-    { id: 'live-tail', meta: movableMeta('t11', 'scheduled_task', 11) },
-  ];
-
-  const projection = projectTimeline(rows, bucket, { running: true });
-  assert.equal(projection.mode, 'timeline');
-  const byId = new Map(projection.entries.map(e => [e.key, e]));
-  assert.equal(byId.get('m1').disposition, 'inside');
-  assert.equal(byId.get('m2').disposition, 'inside');
-  for (const visibleId of ['fail-meta', 'pending-meta', 'protected-row', 'unknown-row', 'future-row', 'no-meta', 'terminal-err', 'unpaired-tool', 'live-tail']) {
-    assert.equal(byId.get(visibleId).disposition, 'outside', `${visibleId} must stay outside`);
-  }
-  assert.equal(byId.get('fail-meta').reason, 'locked_outside');
-  assert.equal(byId.get('protected-row').reason, 'protected_class');
-  assert.equal(byId.get('unknown-row').reason, 'unknown_class');
-  assert.equal(byId.get('future-row').reason, 'unknown_class');
-  assert.equal(byId.get('terminal-err').reason, 'fail_visible_item');
-  assert.equal(byId.get('unpaired-tool').reason, 'fail_visible_item');
-  assert.equal(byId.get('live-tail').reason, 'live_tail');
-  assert.equal(projection.groups.length, 2, 'protected/failed rows split groups cleanly');
-});
-
-test('timelineFoldClasses excludes protected, unknown, and invalid policies', () => {
+test('real read & render pipeline keeps failed, pending, running, owner/protected, and unknown items standalone outside background groups', async () => {
+  // Read side: timelineFoldClasses never emits protected, unknown, unregistered classes, or invalid policies into fold_classes.
   assert.equal(timelineFoldClasses({
     scope: 'harmony:compact',
     initial_disclosure: 'collapsed',
@@ -295,17 +251,65 @@ test('timelineFoldClasses excludes protected, unknown, and invalid policies', ()
       { class_id: 'supervision', position: 'outside' },
     ],
   }), 'patrol_followup,scheduled_task');
-
-  // Unknown scene value invalidates the policy fail-closed.
-  const invalid = {
+  assert.equal(timelineFoldClasses({
     scope: 'harmony:compact',
     style: 'future_style',
     entries: [{ class_id: 'patrol_followup', position: 'inside' }],
+  }), '');
+
+  // Render side: when TranscriptModel delivers a server-folded page alongside failed, pending,
+  // unpaired/in-progress, owner/protected, and unknown/unclassified items, the real HarmonyOS
+  // grouping pass (projectUnifiedBackgroundGroups + selectStandaloneServerFolds) keeps every one
+  // of those items outside background groups and independently visible.
+  const serverFold = {
+    id: 'fold:bg-1#0', seq: 10, role: 'assistant', kind: 'fold',
+    fold: { through_seq: 12, through_id: '12#0', scope: 'background', rounds: 2, categories: [{ kind: 'patrol', count: 2 }] },
   };
-  assert.equal(timelineFoldClasses(invalid), '');
-  assert.equal(assessTimelineEntry({
-    id: 'x', class_id: 'patrol_followup', eligibility: 'movable', anchor: { source_kind: 'transcript', seq: 1 },
-  }, { scope: 'harmony:compact', positions: new Map([['patrol_followup', 'inside']]), disclosure: 'collapsed', grouping: 'single', style: 'card', valid: false }).disposition, 'outside');
+  const ownerMessage = { id: '20#0', seq: 20, role: 'user', kind: 'text', text: 'Owner question' };
+  const ownerReply = { id: '21#0', seq: 21, role: 'assistant', kind: 'text', text: 'Direct answer' };
+  const failedNotice = { id: '22#0', seq: 22, role: 'assistant', kind: 'text', is_error: true, text: 'API Error: timeout' };
+  const pendingApproval = { id: '23#0', seq: 23, role: 'assistant', kind: 'tool_use', tool_use_id: 'call-pending', tool_name: 'mcp_persona_ask_user' };
+  const unknownItem = { id: '24#0', seq: 24, role: 'assistant', kind: 'text', text: 'Unclassified update' };
+  const liveRunningTail = { id: '25#0', seq: 25, role: 'assistant', kind: 'text', text: 'Streaming live reply' };
+
+  const { model } = transcriptFixture((path) => {
+    if (path.includes('limit=80')) {
+      return {
+        items: [serverFold, ownerMessage, ownerReply, failedNotice, pendingApproval, unknownItem, liveRunningTail],
+        history: 'h1',
+        to_seq: 25,
+        has_more: false,
+      };
+    }
+    return { items: [], history: 'h1' };
+  }, {
+    backgroundFold: true,
+    timeline: { foldClasses: 'patrol_followup', timelineMeta: true, policyKey: 'k1' },
+  });
+
+  await model.latest();
+  const renderedItems = model.reducer.items;
+  assert.deepEqual(renderedItems.map(i => i.id), ['fold:bg-1#0', '20#0', '21#0', '22#0', '23#0', '24#0', '25#0']);
+
+  const groups = projectUnifiedBackgroundGroups(renderedItems, {
+    running: true,
+    active: { pendingToolUseIds: new Set(['call-pending']) },
+  });
+  const groupedItemIds = new Set();
+  for (const g of groups) {
+    if (g.collapsed) {
+      for (const itemId of g.itemIds) groupedItemIds.add(itemId);
+    }
+  }
+  for (const standaloneId of ['20#0', '21#0', '22#0', '23#0', '24#0', '25#0']) {
+    assert.equal(groupedItemIds.has(standaloneId), false, `${standaloneId} must remain standalone outside collapsed background groups`);
+  }
+  const renderedFoldIds = new Set();
+  for (const g of groups) {
+    for (const fid of g.serverFoldIds) renderedFoldIds.add(fid);
+  }
+  assert.equal(renderedFoldIds.has('fold:bg-1#0') || selectStandaloneServerFolds(renderedItems, groups, renderedFoldIds).some(f => f.id === 'fold:bg-1#0'), true);
+  await model.close();
 });
 
 // ---------------------------------------------------------------------------
@@ -515,7 +519,7 @@ test('policy change resets loaded folds, clears expansion cache, and fences in-f
   await model.close();
 });
 
-test('cached transcript snapshots are tagged with foldMode and rejected on open when timeline policy differs', async () => {
+test('mismatched cached snapshot stays readable offline and is replaced wholesale on first network page; legacy fold-off stays readable offline', async () => {
   const store = new Map();
   const local = {
     async get(k) { return store.get(k) || ''; },
@@ -526,29 +530,37 @@ test('cached transcript snapshots are tagged with foldMode and rejected on open 
 
   // Seed disk with an untagged legacy folded snapshot.
   const legacyPayload = JSON.stringify({
-    items: [{
-      id: 'fold:legacy#0', seq: 10, role: 'assistant', kind: 'fold',
-      fold: { through_seq: 12, through_id: '12#0', scope: 'background', rounds: 1, categories: [{ kind: 'patrol', count: 1 }] },
-    }],
-    covered: 12,
+    items: [
+      {
+        id: 'fold:legacy#0', seq: 10, role: 'assistant', kind: 'fold',
+        fold: { through_seq: 12, through_id: '12#0', scope: 'background', rounds: 1, categories: [{ kind: 'patrol', count: 1 }] },
+      },
+      { id: '20#0', seq: 20, role: 'assistant', kind: 'text', text: 'cached-answer' },
+    ],
+    covered: 20,
     history: 'h1',
     hasMore: false,
     loadedOnce: true,
   });
   store.set('transcript:cache-key', legacyPayload);
 
-  // Opening under an adopted timeline policy must reject the untagged legacy snapshot and fetch fresh items.
+  // 1. Offline cold start under an adopted timeline policy: mismatched local snapshot remains readable.
+  let online = false;
   const publishedTimeline = [];
   const timelineModel = new TranscriptModel(
     row,
     {
       transport: { send() {} },
       async call(path) {
+        if (!online) throw new Error('offline');
         if (path.includes('limit=80')) {
           return {
-            items: [{ id: '11#0', seq: 11, role: 'assistant', kind: 'text', text: 'fresh-timeline' }],
+            items: [
+              { id: '11#0', seq: 11, role: 'assistant', kind: 'text', text: 'fresh-unfolded' },
+              { id: '20#0', seq: 20, role: 'assistant', kind: 'text', text: 'cached-answer' },
+            ],
             history: 'h1',
-            to_seq: 11,
+            to_seq: 20,
             has_more: false,
           };
         }
@@ -565,50 +577,52 @@ test('cached transcript snapshots are tagged with foldMode and rejected on open 
     {
       autoRetry: false,
       backgroundFold: true,
-      timeline: { foldClasses: 'patrol_followup', timelineMeta: true, policyKey: 'k1' },
+      timeline: { foldClasses: '', timelineMeta: true, policyKey: 'k1' },
     },
   );
   await timelineModel.open();
-  // Wait for persistSnapshot to flush (first emit writes immediately since lastPersistAt === 0).
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(publishedTimeline.some(ids => ids.includes('fold:legacy#0')), false, 'incompatible legacy snapshot must not be restored');
-  assert.deepEqual(timelineModel.reducer.items.map(i => i.id), ['11#0']);
+  assert.deepEqual(
+    timelineModel.reducer.items.map(i => i.id),
+    ['fold:legacy#0', '20#0'],
+    'offline cold start with mismatched foldMode must still show local cached snapshot',
+  );
+  // Disk cache must NOT be overwritten with mismatched rows tagged as k1 while offline.
+  assert.equal(JSON.parse(store.get('transcript:cache-key')).foldMode, undefined);
 
-  // Persisted snapshot is tagged with the active foldMode.
-  const persisted = JSON.parse(store.get('transcript:cache-key'));
-  assert.equal(persisted.foldMode, 'timeline:k1:1');
+  // 2. Once network returns, first authoritative page replaces old fold placeholders wholesale (no merge).
+  online = true;
+  await timelineModel.latest();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(
+    timelineModel.reducer.items.map(i => i.id),
+    ['11#0', '20#0'],
+    'authoritative network page must replace old fold placeholder instead of merging',
+  );
+  assert.equal(JSON.parse(store.get('transcript:cache-key')).foldMode, 'timeline:k1:1');
   await timelineModel.close();
 
-  // Reopening under a different policy k2 must reject the k1 snapshot too.
-  const publishedK2 = [];
-  const k2Model = new TranscriptModel(
+  // 3. Existing user who disabled background folding (legacy:0:0) cold-starting offline with an untagged snapshot stays readable.
+  store.set('transcript:fold-off-key', legacyPayload);
+  const foldOffModel = new TranscriptModel(
     row,
     {
       transport: { send() {} },
-      async call() {
-        return {
-          items: [{ id: '12#0', seq: 12, role: 'assistant', kind: 'text', text: 'fresh-k2' }],
-          history: 'h1',
-          to_seq: 12,
-          has_more: false,
-        };
-      },
+      async call() { throw new Error('offline'); },
     },
     local,
-    'cache-key',
-    items => publishedK2.push(items.map(i => i.id)),
+    'fold-off-key',
+    () => {},
     () => {},
     () => {},
     () => {},
     true,
-    {
-      autoRetry: false,
-      backgroundFold: true,
-      timeline: { foldClasses: '', timelineMeta: true, policyKey: 'k2' },
-    },
+    { autoRetry: false, backgroundFold: false },
   );
-  await k2Model.open();
-  assert.equal(publishedK2.some(ids => ids.includes('11#0')), false, 'mismatched timeline snapshot must not be restored');
-  assert.deepEqual(k2Model.reducer.items.map(i => i.id), ['12#0']);
-  await k2Model.close();
+  await foldOffModel.open();
+  assert.deepEqual(
+    foldOffModel.reducer.items.map(i => i.id),
+    ['fold:legacy#0', '20#0'],
+    'legacy fold-off user cold-starting offline must still read cached transcript',
+  );
+  await foldOffModel.close();
 });
