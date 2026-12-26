@@ -159,6 +159,9 @@ func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error
 	if req.MaxBytes != 0 && (req.MaxBytes < 128 || req.MaxBytes > memsrc.RecallDefaultTotalBytes) {
 		return nil, &ext.Error{Code: "invalid", Message: "max_bytes out of range"}
 	}
+	if req.ExitQuarantine == nil {
+		req.ExitQuarantine = a.currentExitQuarantine()
+	}
 
 	idx := a.recallIndex.Load()
 	if idx == nil || !idx.IncludesSidecars() {
@@ -1712,7 +1715,7 @@ func queryLiveRecallCandidatesWithDerived(ctx context.Context, in RecallProjecti
 			if scanned&1023 == 0 && ctx != nil && ctx.Err() != nil {
 				return nil, nil
 			}
-			if !liveEligibleEntry(in.State, e, derived.entityNames, derived.excluded, allowLife) {
+			if !liveEligibleEntry(in.State, e, derived.entityNames, derived.excluded, allowLife) || req.ExitQuarantine.Has(e.ID) {
 				continue
 			}
 			totalDocs++
@@ -1725,7 +1728,7 @@ func queryLiveRecallCandidatesWithDerived(ctx context.Context, in RecallProjecti
 	}
 	for i := range derived.sidecars {
 		cls := derived.sidecarCls[i]
-		if cls == memsrc.RecallPrivacyBlock || (cls == memsrc.RecallPrivacyOwnerPrivate && !allowLife) {
+		if cls == memsrc.RecallPrivacyBlock || (cls == memsrc.RecallPrivacyOwnerPrivate && !allowLife) || req.ExitQuarantine.Has(derived.sidecars[i].ID) {
 			continue
 		}
 		totalDocs++

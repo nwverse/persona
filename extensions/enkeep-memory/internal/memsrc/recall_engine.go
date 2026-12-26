@@ -478,6 +478,9 @@ func filterRecallDomain(items []RecallItem, req RecallRequest) []RecallItem {
 	allowLife := RecallRequestAllowsLife(req)
 	out := make([]RecallItem, 0, len(items))
 	for _, it := range items {
+		if req.ExitQuarantine.Has(it.ID) {
+			continue
+		}
 		spBuf := [1]string{it.OriginSpace}
 		var spaces []string
 		if it.OriginSpace != "" {

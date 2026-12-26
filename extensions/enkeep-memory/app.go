@@ -230,6 +230,10 @@ type app struct {
 	wirePlaces wirePlacesState
 	// tensionBrief holds lock-free lazy read-only snapshots and concurrency bounds for memory.tension_brief.
 	tensionBrief tensionBriefState
+	// exitQuarantine holds a temporary throttled read-only loader for exit-quarantine.json.
+	exitQuarantineMu  sync.Mutex
+	exitQuarantineDir string
+	exitQuarantine    *entry.ExitQuarantineLoader
 	// recallIndex is the bounded value-free hot projection backing memory.recall.
 	// It is rebuilt after Publish and swapped atomically; nil before the first build.
 	recallIndex   atomic.Pointer[memsrc.RecallIndex]

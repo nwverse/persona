@@ -963,6 +963,22 @@ func (a *app) buildExtrasKeyWithSnapshots(st *store.State, includeAllLedger bool
 	return key, ov, ovSt, led, pt
 }
 
+func (a *app) exitQuarantineLoader() *entry.ExitQuarantineLoader {
+	dir := strings.TrimSpace(a.stateDir())
+	if dir == "" {
+		return nil
+	}
+	a.exitQuarantineMu.Lock()
+	defer a.exitQuarantineMu.Unlock()
+	if a.exitQuarantine == nil || a.exitQuarantineDir != dir {
+		a.exitQuarantine = entry.NewExitQuarantineLoader(dir)
+		a.exitQuarantineDir = dir
+	}
+	return a.exitQuarantine
+}
+
+func (a *app) currentExitQuarantine() *entry.ExitQuarantine { return a.exitQuarantineLoader().Current() }
+
 func (a *app) stateDir() string {
 	if a == nil {
 		return ""
@@ -1709,6 +1725,9 @@ func (a *app) memoryPageCtx(ctx context.Context, p memsrc.Params) (memsrc.Result
 		} else {
 			p.SelfCardSurface = surface
 		}
+	}
+	if p.ExitQuarantine == nil {
+		p.ExitQuarantine = a.currentExitQuarantine()
 	}
 	res, counts, err := memsrc.HubPageWithContext(ctx, eff, snap.Profile, extras, p)
 	if err == nil && active && counts.WireAudit != nil {
