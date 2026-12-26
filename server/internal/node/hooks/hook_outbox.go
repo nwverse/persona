@@ -22,11 +22,14 @@ import (
 // what the hook does next (a card it asks the phone for) reaches the manager after it, as when the hook wrote it itself.
 var EventWait = time.Second
 
-// Observer is a Node's queue of hook events and its one sender, running while there is something to send.
+// Observer is a Node's queue of hook events and its one sender, running while there is something to send. The
+// notifications on their way (notices.go) are counted in it.
 type Observer struct {
 	mu      sync.Mutex
 	queue   []*hookOut
 	sending chan struct{} // closed when the sender returns; nil while none runs
+	notices int           // on their way
+	quiet   chan struct{} // closed when notices is 0 again; nil while nobody waits for it
 }
 
 // hookOut is one hook event: what the node tells the manager, and what the spool keeps if the connection never sends it.
@@ -69,18 +72,23 @@ func (o *Observer) send(sp *Spool, peer *rpc.Peer, done chan struct{}) {
 	}
 }
 
-// wait waits, at most d, for the sender to be done: once the connection ended, so that what it could not send is in
-// the spool before the next connection's Node replays it.
+// Wait waits, at most d, for the sender and the notifications to be done: once the connection ended, so that what it
+// could not send is in the spool before the next connection's Node replays it.
 func (o *Observer) Wait(d time.Duration) {
 	o.mu.Lock()
-	done := o.sending
+	sending := o.sending
 	o.mu.Unlock()
-	if done == nil {
-		return
-	}
-	select {
-	case <-done:
-	case <-time.After(d):
+	end := time.NewTimer(d)
+	defer end.Stop()
+	for _, done := range []<-chan struct{}{sending, o.noticesDone()} {
+		if done == nil {
+			continue
+		}
+		select {
+		case <-done:
+		case <-end.C:
+			return
+		}
 	}
 }
 

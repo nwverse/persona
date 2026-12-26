@@ -1,0 +1,231 @@
+package hooks
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"pgregory.net/rapid"
+
+	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/rpc"
+)
+
+const never = time.Duration(-1)
+
+// noticeRun is one notification and what happens around it, in times since the command asked. Its connection is as
+// rpc.Peer's: a call waits through a lost transport, reaches the manager once it is resumed, and fails when it ends.
+type noticeRun struct {
+	lost, resumed, ended time.Duration // of the transport; never: it does not happen
+	think                time.Duration // how long the manager takes to answer
+	refuse               []string      // the codes the manager answers first, one a try
+	leave                time.Duration // when the command goes away
+}
+
+// noticeEnd is what came of it.
+type noticeEnd struct {
+	told    nodeclient.NotifyReply
+	toldAt  time.Duration
+	taken   int // how often the manager took it as new
+	refused int
+	ids     map[string]bool // the ids the manager was given
+	kept    []spoolEntry
+}
+
+type runLink struct {
+	start time.Time
+	run   noticeRun
+	done  chan struct{}
+}
+
+func (l *runLink) Lost() bool {
+	at := time.Since(l.start)
+	return l.run.lost != never && at >= l.run.lost && (l.run.resumed == never || at < l.run.resumed) && !l.over()
+}
+
+func (l *runLink) Done() <-chan struct{} { return l.done }
+
+func (l *runLink) over() bool {
+	select {
+	case <-l.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// up waits until something can go over the connection; false when it ended first, or ctx did.
+func (l *runLink) up(ctx context.Context) bool {
+	for l.Lost() {
+		select {
+		case <-time.After(time.Millisecond):
+		case <-l.done:
+			return false
+		case <-ctx.Done():
+			return false
+		}
+	}
+	return !l.over() && ctx.Err() == nil
+}
+
+func (run noticeRun) play(t *testing.T) (end noticeEnd) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		l := &runLink{start: start, run: run, done: make(chan struct{})}
+		session, endSession := context.WithCancel(t.Context())
+		defer endSession()
+		if run.ended != never {
+			time.AfterFunc(run.ended, func() { close(l.done); endSession() }) // as Node.Serve: the peer first
+		}
+		command, leave := context.WithCancel(session)
+		defer leave()
+		if run.leave != never {
+			time.AfterFunc(run.leave, leave)
+		}
+		sp := OpenSpool(filepath.Join(t.TempDir(), SpoolFile))
+		end.ids = map[string]bool{}
+		known := map[string]bool{}
+		call := func(ctx context.Context, _ nodeclient.Request, id string) (nodeclient.NotifyReply, error) {
+			gone := func() error {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return errors.New("rpc: not resumed within 1m0s") // the end's cause, as a call reports it
+			}
+			if !l.up(ctx) {
+				return nodeclient.NotifyReply{}, gone()
+			}
+			end.ids[id] = true
+			if end.refused < len(run.refuse) {
+				end.refused++
+				return nodeclient.NotifyReply{Error: "refused"}, &rpc.Error{Code: run.refuse[end.refused-1], Message: "refused"}
+			}
+			if !known[id] {
+				known[id] = true
+				end.taken++
+			}
+			select {
+			case <-time.After(run.think):
+			case <-l.done:
+			case <-ctx.Done():
+			}
+			if !l.up(ctx) {
+				return nodeclient.NotifyReply{}, gone()
+			}
+			return nodeclient.NotifyReply{Sent: true}, nil
+		}
+		var o Observer
+		input := json.RawMessage(`{"title":"Build done"}`)
+		sent := nodeclient.Request{Kind: "notify", Input: input, Pane: "as it came"}
+		end.told = o.Notify(WithCall(command, sent), l, sp, nodeclient.Request{Kind: "notify", Input: input, Pane: "resolved"}, call)
+		end.toldAt = time.Since(start)
+		time.Sleep(time.Hour) // whatever else was to happen has
+		o.Wait(time.Second)
+		end.kept = sp.Load()
+		if !l.over() {
+			close(l.done)
+		}
+	})
+	return end
+}
+
+func (e noticeEnd) check(fail func(string, ...any), run noticeRun) {
+	if len(e.kept) > 1 || len(e.ids) > 1 {
+		fail("kept %d times under %d ids", len(e.kept), len(e.ids))
+	}
+	kept := len(e.kept) == 1
+	if e.taken == 0 && !kept && e.told.Queued && len(run.refuse) == 0 {
+		fail("told kept, and nobody has it")
+	}
+	if kept && run.ended == never {
+		fail("kept although the connection goes on")
+	}
+	if kept && !e.told.Queued {
+		fail("kept, and the command was told %+v", e.told)
+	}
+	if e.told.Sent && (e.taken != 1 || kept) {
+		fail("told sent: taken %d times, kept %t", e.taken, kept)
+	}
+	if kept {
+		if got := e.kept[0]; got.Request.Pane != "as it came" || got.Kind != "notify" || len(e.ids) == 1 && !e.ids[got.ID] {
+			fail("kept %+v, the manager was given %v", got, e.ids)
+		}
+	}
+	if e.toldAt > NoticeWait {
+		fail("the command waited %s", e.toldAt)
+	}
+	seen := run.lost != never && run.lost < NoticeWait && (run.resumed == never || run.resumed > run.lost+lostCheck)
+	if seen && e.told.Queued && e.toldAt > run.lost+lostCheck {
+		fail("lost after %s, told after %s", run.lost, e.toldAt)
+	}
+}
+
+// What becomes of a notification in each situation around a dropped connection.
+func TestNoticeOutlivesTheCommandAndTheConnection(t *testing.T) {
+	const s = time.Second
+	for _, tc := range []struct {
+		name  string
+		run   noticeRun
+		told  nodeclient.NotifyReply
+		taken int
+		kept  bool
+	}{
+		{"answered", noticeRun{never, never, never, s, nil, never}, nodeclient.NotifyReply{Sent: true}, 1, false},
+		{"refused", noticeRun{never, never, never, s, []string{"muted"}, never}, nodeclient.NotifyReply{Error: "refused"}, 0, false},
+		{"lost before, taken back", noticeRun{0, 40 * s, never, s, nil, never}, nodeclient.NotifyReply{Queued: true}, 1, false},
+		{"lost before, not taken back", noticeRun{0, never, 60 * s, s, nil, never}, nodeclient.NotifyReply{Queued: true}, 0, true},
+		{"lost with the answer on its way, taken back", noticeRun{2 * s, 40 * s, never, 3 * s, nil, never}, nodeclient.NotifyReply{Queued: true}, 1, false},
+		{"lost with the answer on its way, not taken back", noticeRun{2 * s, never, 60 * s, 3 * s, nil, never}, nodeclient.NotifyReply{Queued: true}, 1, true},
+		{"replaced at once", noticeRun{never, never, 2 * s, 3 * s, nil, never}, nodeclient.NotifyReply{Queued: true}, 1, true},
+		{"the manager is slow", noticeRun{never, never, never, 5 * time.Minute, nil, never}, nodeclient.NotifyReply{Queued: true}, 1, false},
+		{"the command leaves", noticeRun{never, never, 60 * s, 30 * s, nil, 2 * s}, nodeclient.NotifyReply{Error: context.Canceled.Error()}, 1, false},
+		{"the command leaves after it was told", noticeRun{0, 40 * s, never, s, nil, 2 * s}, nodeclient.NotifyReply{Queued: true}, 1, false},
+		{"the hub is away for a moment", noticeRun{never, never, never, s, []string{nodeproto.ErrHubAway, nodeproto.ErrSpoolBusy}, never}, nodeclient.NotifyReply{Queued: true}, 1, false},
+		{"the hub is away, then the connection ends", noticeRun{never, never, 20 * s, s, []string{nodeproto.ErrHubAway}, never}, nodeclient.NotifyReply{Queued: true}, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			end := tc.run.play(t)
+			end.check(t.Errorf, tc.run)
+			if end.told != tc.told || end.taken != tc.taken || (len(end.kept) == 1) != tc.kept {
+				t.Fatalf("told %+v, taken %d times, kept %v; want %+v, %d, %t", end.told, end.taken, end.kept, tc.told, tc.taken, tc.kept)
+			}
+		})
+	}
+}
+
+func TestNoticeInAnyOrderOfEvents(t *testing.T) {
+	rapid.Check(t, func(r *rapid.T) {
+		at := func(name string, from time.Duration) time.Duration {
+			if !rapid.Bool().Draw(r, name+" happens") {
+				return never
+			}
+			return from + time.Duration(rapid.IntRange(0, 700).Draw(r, name))*100*time.Millisecond
+		}
+		run := noticeRun{lost: at("lost", 0), resumed: never, ended: never, leave: at("leave", 0)}
+		if run.lost == never {
+			run.ended = at("replaced", 0)
+		} else if run.resumed = at("resumed", run.lost); run.resumed == never {
+			run.ended = run.lost + time.Minute // the window ran out
+		}
+		run.think = time.Duration(rapid.IntRange(0, 400).Draw(r, "think")) * 100 * time.Millisecond
+		run.refuse = rapid.SliceOfN(rapid.SampledFrom([]string{nodeproto.ErrHubAway, nodeproto.ErrSpoolBusy, "muted"}), 0, 3).Draw(r, "refuse")
+		end := run.play(t)
+		end.check(func(format string, args ...any) { r.Errorf(format+" (%+v)", append(args, end)...) }, run)
+	})
+}
+
+func TestNoticeProblem(t *testing.T) {
+	for input, want := range map[string]string{
+		`{"title":"x"}`: "", `{"body":"x"}`: "", `{"title":" ","body":""}`: "the notification is empty", `[]`: "bad request",
+	} {
+		if got := NoticeProblem(json.RawMessage(input)); got != want {
+			t.Errorf("%s: %q, want %q", input, got, want)
+		}
+	}
+}

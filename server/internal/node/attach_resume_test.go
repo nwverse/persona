@@ -414,14 +414,38 @@ func sessionsOf(events []map[string]any) []string {
 
 // While the connection waits for the manager to resume it, a hook does not wait with it: its event goes out, in order,
 // once the connection is resumed. One whose connection is never resumed is kept, and the next connection gets it
-// (#10829's review).
+// (#10829's review). So does a notification (#42030).
 func TestAttachHookEventsDoNotWaitForAResume(t *testing.T) {
 	was := resumeWindow
 	resumeWindow = 3 * time.Second
 	t.Cleanup(func() { resumeWindow = was })
-	r := startResidentAttach(t)
+	notes := make(chan string, 8) // "<title> <spool id>" of what a manager was given
+	take := func(_ context.Context, method string, raw json.RawMessage) (any, error) {
+		if method == "notify" {
+			var note struct{ Title, Spool_ID string }
+			_ = json.Unmarshal(raw, &note)
+			notes <- note.Title + " " + note.Spool_ID
+		}
+		return map[string]any{"sent": true}, nil
+	}
+	r := startResidentAttachWithRequests(t, take)
 	cctx, ccancel := context.WithTimeout(r.ctx, time.Minute)
 	defer ccancel()
+	notify := func(title string) {
+		t.Helper()
+		start := time.Now()
+		rep, err := nodeclient.NotifyNode(cctx, nodeclient.Dial, nodeclient.NotifyRequest{Title: title}, "")
+		if took := time.Since(start); err != nil || !rep.Queued || took > hooks.EventWait+time.Second/2 {
+			t.Fatalf("a notification while the connection is lost: %+v, %v, after %v", rep, err, took)
+		}
+	}
+	arrived := func(title string) {
+		t.Helper()
+		waitFor(t, title, func() bool { return len(notes) > 0 })
+		if got := <-notes; !strings.HasPrefix(got, title+" ") || got == title+" " || len(notes) != 0 {
+			t.Fatalf("the manager was given %q and %d more, want %s once, with its id", got, len(notes), title)
+		}
+	}
 	if took := sendHook(t, "Stop", hookSessionID(0)); took > hooks.EventWait {
 		t.Fatalf("a hook on a working connection took %v", took)
 	}
@@ -434,6 +458,7 @@ func TestAttachHookEventsDoNotWaitForAResume(t *testing.T) {
 			t.Fatalf("hook %d waited %v for the transport", i, took)
 		}
 	}
+	notify("taken-back")
 	m2, n2 := net.Pipe()
 	r.extra <- n2
 	if err := r.hub.Resume(cctx, m2, m2); err != nil {
@@ -443,6 +468,7 @@ func TestAttachHookEventsDoNotWaitForAResume(t *testing.T) {
 	if got, want := sessionsOf(r.hooks.all()), []string{hookSessionID(0), hookSessionID(1), hookSessionID(2), hookSessionID(3)}; !slices.Equal(got, want) {
 		t.Fatalf("events %v, want %v", got, want)
 	}
+	arrived("taken-back")
 
 	// Lost again, and not resumed: what the hooks sent meanwhile goes to the next connection.
 	m2.Close()
@@ -452,14 +478,15 @@ func TestAttachHookEventsDoNotWaitForAResume(t *testing.T) {
 			t.Fatalf("hook %d waited %v for the transport", i, took)
 		}
 	}
+	notify("next-connection")
 	// The events are kept only once the window runs out: waitFor's time counts from there, not from the loss.
-	waitWithin(t, resumeWindow+5*time.Second, "the kept events", func() bool { return len(hooks.OpenSpool(hooks.SpoolPath()).Load()) == 2 })
+	waitWithin(t, resumeWindow+5*time.Second, "the kept events", func() bool { return len(hooks.OpenSpool(hooks.SpoolPath()).Load()) == 3 })
 	m3, n3 := net.Pipe()
 	r.extra <- n3
 	next := rpc.New("h2", m3)
 	var replayed hookEvents
 	next.OnEvent = replayed.record
-	next.OnRequest = func(context.Context, string, json.RawMessage) (any, error) { return map[string]any{}, nil }
+	next.OnRequest = take
 	go func() { _ = next.Serve(r.ctx, m3) }()
 	if err := next.Call(cctx, "ping", map[string]any{}, nil); err != nil {
 		t.Fatal(err)
@@ -474,6 +501,7 @@ func TestAttachHookEventsDoNotWaitForAResume(t *testing.T) {
 	if !slices.Equal(sessionsOf(got), []string{hookSessionID(4), hookSessionID(5)}) || got[0]["spool_id"] == nil {
 		t.Fatalf("replayed %v", got)
 	}
+	arrived("next-connection")
 	if r.made.Load() != 2 {
 		t.Fatalf("%d Nodes made", r.made.Load())
 	}
