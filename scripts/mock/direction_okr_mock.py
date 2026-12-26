@@ -3,7 +3,7 @@
 With MOCK_LEADERS=1 every direction answers GET /api/v1/modules/task-workspace/okr/directions/{id} with the same made-up
 cycle and two metrics, shaped as the hub answers (server/internal/modules/task-workspace/okr/okrwire/api.go), and
 GET /api/v1/modules/task-workspace/board has the first direction with one task. GET /mock/direction_okr says how many times the OKR route
-was read since /mock/reset: `DirectionOKRUITests` checks that the app asks, since a board that never loads looks the same
+was read since /mock/reset: `DirectionRowsUITests` checks that the app asks, since a board that never loads looks the same
 as a direction without one.
 """
 import os
