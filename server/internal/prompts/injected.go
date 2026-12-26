@@ -103,10 +103,24 @@ var noticeStates = map[string]string{"做完了": "done", "在等用户": "needs
 var noticeLines = map[string]string{"done": "做完了", "needs": "在等你", "interrupted": "被打断了", "failed": "没开起来"}
 
 // ContinuesOwnWork says whether in is Persona going on with the conversation's own work: the continuation once a
-// usage limit reset (agents/limit_continue) or on a backup launcher (agents/limit_fallback_continue), or a wake for
-// what it waits on (agents/wake). Such a message starts neither another task nor a background round.
+// usage limit reset (agents/limit_continue) or on a backup launcher (agents/limit_fallback_continue), a wake for
+// what it waits on (agents/wake), or why an action was refused, said within the turn that asked for it
+// (assistant/refused_by_persona). Such a message starts neither another task nor a background round.
 func ContinuesOwnWork(in *proto.Injected) bool {
-	return in != nil && (in.State == "limit_continue" || in.State == "limit_fallback" || in.State == "wake")
+	return in != nil && (in.State == "limit_continue" || in.State == "limit_fallback" || in.State == "wake") || SaidWithinTurn(in)
+}
+
+// SaidWithinTurn says whether in opens nothing at all: the turn it stands in is still whoever's it was.
+func SaidWithinTurn(in *proto.Injected) bool { return in != nil && in.State == "refused" }
+
+// IsRefusalLine says whether it is Persona's word on an action that was refused in the middle of a turn
+// (assistant/refused_by_persona): a user line to the runtime, and neither the owner's word nor the start or the end of anything.
+func IsRefusalLine(it proto.Item) bool {
+	in := it.Injected
+	if in == nil && it.Role == "user" && it.Kind == proto.KindText && it.ClientMsgID == "" && it.From == "" && it.Source == nil {
+		in = ParseInjected(it.Text)
+	}
+	return SaidWithinTurn(in)
 }
 
 // ParseInjected says what text is when it is one of the messages Persona writes for the model; nil for anything
@@ -148,6 +162,8 @@ func ParseInjected(text string) *proto.Injected {
 		return nil
 	case !hasSrcMeta && (strings.HasPrefix(head, "Approval ") || strings.HasPrefix(head, "Question ")):
 		return parseLegacyApprovalResult(text)
+	case !hasSrcMeta && head == personaRefusedHead && strings.HasPrefix(rest, personaRefusedLine):
+		return &proto.Injected{Kind: proto.InjectedSystem, State: "refused", Line: "Persona 拦下了一个操作，没有执行"} // i18n-ignore: the hub words it for each reader
 	case head == "<persona-answer-again />" && strings.TrimSpace(rest) != "":
 		return &proto.Injected{Kind: proto.InjectedSystem, State: "answer_again", Line: "Persona 正在补问"}
 	case strings.HasPrefix(head, "<persona-wake"):

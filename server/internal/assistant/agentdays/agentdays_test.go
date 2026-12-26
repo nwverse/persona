@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -93,6 +94,16 @@ func TestTurnsOfADay(t *testing.T) {
 		"11:06 Only narration came out of this turn. | 12:12 The real answer."
 	if got != want {
 		t.Fatalf("turns:\n got %s\nwant %s", got, want)
+	}
+
+	// Why an action was refused is said within the turn, and starts none.
+	refusal := user(3, at(9, 11), prompts.RenderRefusedByPersona("Read only."))
+	refusal.Queued = true // as Codex's transcript is read
+	refused := []proto.Item{
+		user(1, at(9, 0), "First."), narrate(2, at(9, 10), "Trying to write."), refusal, reply(4, at(9, 20), "Only read it."), turnEnd(5, at(9, 21)),
+	}
+	if got := lines(turnsOf(refused, day, day.AddDate(0, 0, 1), true)); got != "09:21 Only read it." {
+		t.Fatalf("a turn with a refusal: %s", got)
 	}
 
 	// No turn-end marker (another runtime): the next typed line ends the turn; the last one ends with the session's

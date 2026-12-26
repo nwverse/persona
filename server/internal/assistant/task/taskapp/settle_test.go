@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -859,6 +860,33 @@ func TestTaskAgentSettledWithLeftOverShells(t *testing.T) {
 				t.Errorf("after a done report: settled %v, want %v", got, tc.onEarly)
 			}
 		})
+	}
+}
+
+// A rule may refuse a task's Agent something in the middle of its turn. Persona says so there, and the turn stays the task's.
+func TestTaskTurnSourceKeepsATurnWithARefusal(t *testing.T) {
+	own := func(proto.Item, *proto.MessageSource) bool { return false }
+	line := proto.Item{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: prompts.RenderRefusedByPersona("This Agent may only read.")}
+	marked := line
+	marked.Injected = prompts.ParseInjected(line.Text)
+	for name, item := range map[string]proto.Item{"as the node reads it": line, "as the hub marks it": marked} {
+		if from, src := TaskTurnSource("Lead", []proto.Item{item}, own); from != "" || src != "" {
+			t.Errorf("%s: the turn is (%q, %q)", name, from, src)
+		}
+	}
+	at := time.Date(2026, 12, 27, 1, 0, 0, 0, time.UTC)
+	line.TS = at.Add(time.Minute)
+	turn := []proto.Item{{ID: "u0#0", Role: "user", Kind: proto.KindText, Text: "Look.", TS: at}, line, {ID: "a#0", Role: "assistant", Kind: proto.KindText, Text: "Done by reading.", TS: at.Add(2 * time.Minute)}}
+	if !TurnInRound(turn, at, at.Add(time.Hour)) || TurnInRound(turn, at.Add(time.Second), at.Add(time.Hour)) {
+		t.Error("the round of a turn depends on the refusal in it")
+	}
+	turn[1].Text = "And the other one."
+	if TurnInRound(turn, at, at.Add(time.Hour)) {
+		t.Error("a turn with two inputs is not one of the round")
+	}
+	line.From = "OtherAgent"
+	if _, src := TaskTurnSource("Lead", []proto.Item{line}, own); src != "peer" {
+		t.Errorf("another Agent's message with the same words: %q", src)
 	}
 }
 

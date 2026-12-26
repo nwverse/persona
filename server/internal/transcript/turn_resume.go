@@ -553,7 +553,13 @@ func AnsweredSince(items []proto.Item, since time.Time) bool {
 	automated, answered := false, false
 	for _, it := range items {
 		if it.Role == "user" && it.ToolUseID == "" && it.Kind == proto.KindText {
-			automated = it.From != "" || it.Injected != nil || prompts.ItemSource(it) != nil || prompts.ParseInjected(it.Text) != nil
+			in := it.Injected
+			if in == nil {
+				in = prompts.ParseInjected(it.Text)
+			}
+			if !prompts.SaidWithinTurn(in) {
+				automated = it.From != "" || in != nil || prompts.ItemSource(it) != nil
+			}
 			continue
 		}
 		switch {
