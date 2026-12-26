@@ -1015,6 +1015,7 @@ func rapidLedgerZeroPIICheck(
 	hits map[string]int,
 	root string,
 	docNum int,
+	pathDelim string,
 	accountScope string,
 	scope visiblewrite.PrivacyScope,
 	origin visiblewrite.ProvenanceOrigin,
@@ -1028,8 +1029,8 @@ func rapidLedgerZeroPIICheck(
 	}
 	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 	ledger := NewDocWriteLedger(dir, func() time.Time { return base })
-	rawKey := fmt.Sprintf("https://docs.example.com/doc/token%04d?secret=SUPERSECRETQUERY%04d#frag", docNum, docNum)
-	expectedNorm := fmt.Sprintf("url:docs.example.com/doc/token%04d", docNum)
+	rawKey := fmt.Sprintf("https://docs.example.com/doc/token%04d%s?secret=SUPERSECRETQUERY%04d#frag", docNum, pathDelim, docNum)
+	expectedNorm := fmt.Sprintf("url:docs.example.com/doc/token%04d%s", docNum, pathDelim)
 	expectedKeyHash := rapidSHA32(expectedNorm)
 	writtenAt := base.Add(time.Duration(docNum%60) * time.Minute)
 
@@ -1049,7 +1050,7 @@ func rapidLedgerZeroPIICheck(
 		t.Fatalf("read ledger file: %v", err)
 	}
 	text := string(raw)
-	for _, forbidden := range []string{"SUPERSECRETQUERY", "#frag", "https://", "docs.example.com", "bad tool / secret", "rev 2/secret"} {
+	for _, forbidden := range []string{"SUPERSECRETQUERY", "#frag", "https://", "docs.example.com", "bad tool / secret", "rev 2/secret", "%3F", "%23"} {
 		if strings.Contains(text, forbidden) {
 			t.Fatalf("ledger file leaked %q: %s", forbidden, text)
 		}
@@ -1136,6 +1137,7 @@ func rapidLedgerZeroPIICheck(
 
 	hits["scope:"+scope.String()]++
 	hits["origin:"+origin.String()]++
+	hits["path_delim:"+pathDelim]++
 	if found {
 		hits["lookup_found"]++
 	} else {
@@ -1156,18 +1158,20 @@ func TestRapidDocWriteLedgerZeroPIIAndLookupIsolation(t *testing.T) {
 	origins := visiblewrite.AllProvenanceOrigins()
 	tools := []string{"doc.write", "lark.doc.write", "bad tool / secret"}
 	revisions := []string{"rev-1", "rev 2/secret"}
+	pathDelims := []string{"%3Fdraft", "%23v2"}
 
 	required := []string{
 		"scope:owner_private", "scope:internal_workspace", "scope:external_shared", "scope:public",
 		"origin:human", "origin:system", "origin:agent",
 		"lookup_found", "lookup_miss", "scope_blocked", "account_blocked",
+		"path_delim:%3Fdraft", "path_delim:%23v2",
 	}
 	witnessHits := map[string]int{}
 	docNum := 1000
 	for _, scope := range scopes {
 		for _, origin := range origins {
 			docNum++
-			rapidLedgerZeroPIICheck(t, witnessHits, root, docNum, accounts[docNum%len(accounts)], scope, origin,
+			rapidLedgerZeroPIICheck(t, witnessHits, root, docNum, pathDelims[docNum%len(pathDelims)], accounts[docNum%len(accounts)], scope, origin,
 				tools[docNum%len(tools)], revisions[docNum%len(revisions)],
 				accounts[(docNum+1)%len(accounts)], scopes[(docNum+2)%len(scopes)])
 		}
@@ -1179,6 +1183,7 @@ func TestRapidDocWriteLedgerZeroPIIAndLookupIsolation(t *testing.T) {
 		reps := rapid.IntRange(1, 2).Draw(rt, "reps")
 		for i := 0; i < reps; i++ {
 			docNum := rapid.IntRange(1, 9999).Draw(rt, fmt.Sprintf("doc%d", i))
+			pathDelim := pathDelims[rapid.IntRange(0, len(pathDelims)-1).Draw(rt, fmt.Sprintf("pathDelim%d", i))]
 			account := accounts[rapid.IntRange(0, len(accounts)-1).Draw(rt, fmt.Sprintf("acct%d", i))]
 			scope := scopes[rapid.IntRange(0, len(scopes)-1).Draw(rt, fmt.Sprintf("scope%d", i))]
 			origin := origins[rapid.IntRange(0, len(origins)-1).Draw(rt, fmt.Sprintf("origin%d", i))]
@@ -1186,7 +1191,7 @@ func TestRapidDocWriteLedgerZeroPIIAndLookupIsolation(t *testing.T) {
 			revision := revisions[rapid.IntRange(0, len(revisions)-1).Draw(rt, fmt.Sprintf("rev%d", i))]
 			targetAccount := accounts[rapid.IntRange(0, len(accounts)-1).Draw(rt, fmt.Sprintf("targetAcct%d", i))]
 			targetScope := scopes[rapid.IntRange(0, len(scopes)-1).Draw(rt, fmt.Sprintf("targetScope%d", i))]
-			rapidLedgerZeroPIICheck(rt, genHits, root, docNum, account, scope, origin, tool, revision, targetAccount, targetScope)
+			rapidLedgerZeroPIICheck(rt, genHits, root, docNum, pathDelim, account, scope, origin, tool, revision, targetAccount, targetScope)
 		}
 	})
 	rapidRequireBranchHits(t, genHits, required)

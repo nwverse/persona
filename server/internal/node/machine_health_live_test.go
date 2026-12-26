@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -25,9 +26,9 @@ import (
 func TestLiveStartHealth(t *testing.T) {
 	n, _ := testNode(t)
 	cwd := t.TempDir()
-	problems := n.refreshHealth(time.Now())
+	problems := n.health.Refresh(time.Now(), n.home, n.dir, n.logf)
 	for _, p := range problems {
-		t.Logf("problem: %s", healthLine(p))
+		t.Logf("problem: %s", netdiag.HealthLine(p))
 	}
 	_, readDisk := n.health.Readers()
 	own, ownFull := readDisk(cwd, proto.DiskHoldsWorkspace)

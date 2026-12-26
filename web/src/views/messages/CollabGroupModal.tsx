@@ -34,11 +34,20 @@ export function seatCandidate(s: Session, kind: "persona" | "coding"): SeatCandi
   return { key: `${kind}:${s.machine_id}/${s.session_id}`, kind, label: sessionTitle({ ...s, cwd: "" }), machine: s.machine_id, session: s.session_id };
 }
 
+function omitBotHomeKeysFor(personal: readonly AgentSession[], keepKey?: string): ReadonlySet<string> {
+  return botRowKeys(personal.filter((s) => {
+    if (!s.id || !s.canSend) return false;
+    if (keepKey && s.bot?.machineId && s.bot.sessionId && `coding:${s.bot.machineId}/${s.bot.sessionId}` === keepKey) return false;
+    return true;
+  }));
+}
+
 export function seatCandidates(
   conversations: readonly Session[],
   sessions: Record<string, Session[]>,
   personal: readonly AgentSession[] = [],
   summaries: readonly Session[] = [],
+  keepKey?: string,
 ): SeatCandidate[] {
   const out: SeatCandidate[] = [];
   const seen = new Set<string>();
@@ -50,13 +59,15 @@ export function seatCandidates(
   };
   for (const s of conversations) if (!s.deleted && !s.archived) add(s, "persona");
   const persona = new Set(conversations.map((s) => `${s.machine_id}/${s.session_id}`));
-  const ensembleBotKeys = botRowKeys(personal.filter((s) => s.id && s.canSend));
+  const ensembleBotKeys = omitBotHomeKeysFor(personal, keepKey);
   for (const s of omitListedBotHomes(collectCodingSessions(sessions, summaries), ensembleBotKeys)) {
     if (s.machine_id && !persona.has(`${s.machine_id}/${s.session_id}`)) add(s, "coding");
   }
   for (const s of personal) {
     const key = `ensemble:${s.id}`;
     if (!s.id || !s.canSend || seen.has(key)) continue;
+    const codingHomeKey = s.bot?.machineId && s.bot.sessionId ? `coding:${s.bot.machineId}/${s.bot.sessionId}` : "";
+    if (codingHomeKey && codingHomeKey === keepKey && seen.has(codingHomeKey)) continue;
     seen.add(key);
     const provider = providerLabel(s.provider);
     const label = s.title && s.title !== provider ? `${provider} · ${s.title}` : provider;
@@ -117,8 +128,8 @@ export function CollabGroupModal({ open, initialMemberKey, onClose, onCreated }:
   useEffect(() => {
     if (open && !personal.loaded) void refreshAgentSessions(false);
   }, [open, personal.loaded]);
-  const candidates = useMemo(() => seatCandidates(conversations, sessions, personal.sessions, summaries),
-    [conversations, sessions, personal.sessions, summaries]);
+  const candidates = useMemo(() => seatCandidates(conversations, sessions, personal.sessions, summaries, initialMemberKey),
+    [conversations, sessions, personal.sessions, summaries, initialMemberKey]);
   const [name, setName] = useState("");
   const [topic, setTopic] = useState("");
   const [search, setSearch] = useState("");
@@ -136,11 +147,11 @@ export function CollabGroupModal({ open, initialMemberKey, onClose, onCreated }:
   }, [candidates, kept]);
   const found = useMemo(() => {
     const persona = new Set(conversations.map((s) => `${s.machine_id}/${s.session_id}`));
-    const ensembleBotKeys = botRowKeys(personal.sessions.filter((s) => s.id && s.canSend));
+    const ensembleBotKeys = omitBotHomeKeysFor(personal.sessions, initialMemberKey);
     return omitListedBotHomes(eligibleCodingSessions(hub.finds.map((f) => f.s)), ensembleBotKeys)
       .filter((s) => s.machine_id && !persona.has(`${s.machine_id}/${s.session_id}`))
       .map((s) => seatCandidate(s, "coding"));
-  }, [hub.finds, conversations, personal.sessions]);
+  }, [hub.finds, conversations, personal.sessions, initialMemberKey]);
   const byKey = useMemo(() => new Map([...found, ...listed].map((c) => [c.key, c])), [found, listed]);
   const query = search.trim().toLowerCase();
   const visible = useMemo(() => {

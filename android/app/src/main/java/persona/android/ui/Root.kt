@@ -420,7 +420,8 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
         showHost = ::showHost,
         allowCompactRoot = true,
     )
-    val sessions by session.sessions.sessions.collectAsStateWithLifecycle()
+    val sessionRows = session.sessions.sessions.collectAsStateWithLifecycle()
+    val sessions by sessionRows
     val assistant by session.assistant.assistant.collectAsStateWithLifecycle()
     val pending by session.interactions.pending.collectAsStateWithLifecycle()
     // A request that just arrived is felt while the app is in front, as on iOS (DESIGN_SYSTEM.md 4.3).
@@ -444,7 +445,9 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
     val homeTerminalEnabled by homeTerminalAvailable.collectAsStateWithLifecycle(false)
     // With several hub groups paired the Persona menu's heading ends with the selected group's name, as on iOS.
     val hubGroups by session.groups.groups.collectAsStateWithLifecycle()
-    val preferences by session.preferences.snapshots.collectAsStateWithLifecycle(AgentsPreferencesSnapshot())
+    val agentPreferences = remember(session.preferences) { session.preferences.snapshots }
+    val agentSettings = agentPreferences.collectAsStateWithLifecycle(AgentsPreferencesSnapshot())
+    val preferences by agentSettings
     LaunchedEffect(session.preferences) {
         session.preferences.watchDisplaySettings(kotlinx.coroutines.flow.flowOf(0))
     }
@@ -487,7 +490,6 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
     val visibleAgentChat = remember { kotlinx.coroutines.flow.MutableStateFlow<SessionKey?>(null) }
     val heldAgentChat = remember { kotlinx.coroutines.flow.MutableStateFlow<SessionKey?>(null) }
     val finishedAgentChat = remember { kotlinx.coroutines.flow.MutableStateFlow<SessionKey?>(null) }
-    val agentPreferences = remember(session) { session.preferences.snapshots }
     val navigator = remember { AppNavigator(stacks, { selected }, { selected = it }, chatTab = { route ->
         currentKind(SessionKey(route.machineId, route.sessionId))?.let { if (it == ConversationKind.Assistant) AppTab.Persona else AppTab.Agents }
     }, openAssistant = { chat, select -> openAssistant(chat, select) }, inboxReturns = saved.inboxReturns,
@@ -633,7 +635,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
         val unread = row?.agentState == AgentState.Unread
         val finished = row?.agentState == AgentState.Idle && row.work?.justFinished == true
         val unseen = row != null && (unread || finished) &&
-            agentPreferences.first().seen[row.key.path] != "${row.updatedAt.orEmpty()}|${row.rev ?: ""}"
+            agentPreferences.first().seen[row.key.path] != row.agentReadVersion
         heldAgentChat.value = agent?.takeIf { unseen && unread }
         finishedAgentChat.value = agent?.takeIf { unseen && finished }
         visibleAgentChat.value = agent
@@ -1261,7 +1263,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
             agentsEntries(navigator, agents, machine, { machine = it },
                 terminalPanes = terminalsAvailable, homeTerminal = homeTerminalAvailable, listNavigator = agentsListNavigator, listOwner = agentsListOwner,
                 listReplacement = if (merged) ({ AgentsEmptyPage(null) }) else null)
-            shellOverviewAndScheduleEntries(navigator, session, services, currentAssistant, sessions, todos, pending, shellNeedsYou, preferences.mutes, extensionSlots, ::showAssistantHome, ::sidebarDestination) { openWithCard(it, fromPage = true) }
+            shellOverviewAndScheduleEntries(navigator, session, services, currentAssistant, sessionRows, todos, pending, shellNeedsYou, agentSettings, extensionSlots, ::showAssistantHome, ::sidebarDestination) { openWithCard(it, fromPage = true) }
             shellWorkspaceBoardEntry(navigator, session, currentAssistant, sessions, todos, pending, preferences.mutes) { dismissSidebar(); settingsSheetStack.clear(); settingsSheetStack.add(SettingsRoute); settingsOpened = true }
             shellPublishedPagesEntry(navigator, session)
             spaceEntries(navigator, agents)

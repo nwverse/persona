@@ -51,6 +51,7 @@
   the layout effect of what replaces them (`views/chat/virtual/row-swap.ts`).
 - A scroll written to keep a row in place is not the reader's. Whoever writes it also moves the baseline of the anchors,
   or the next layout takes it for reading on and gives it back.
+  What the reader scrolled just before, with no event yet to tell, has to move the anchors too, or it is given back.
 - "Did not have to move" and "could not be placed" are different answers. Only the second may fall back to the
   difference in height.
 
@@ -1376,6 +1377,12 @@ Adding Bcc to the request alone leaves Bcc-only edits lost on dismissal and Bcc-
 
 - The approvals list and revoke use manager settings, so render them outside the online/enabled control gates. Display and encode the returned identifier verbatim: it may be a bundle ID, a `name:` identifier or `screen`.
 - Apply the successful DELETE's complete list, and invalidate earlier reads when admitting the write. Aborting a request alone cannot fence a transport that already has a response. Machine routes ignore the manager header in favor of current ownership: a captured header is not a precondition. Enforce `expected_manager` against the hub's single captured routing target before relay; a receiving-manager check cannot protect a handover to an older receiver. Mint the acknowledgement at the hub and retire prior mutation admission on refresh. Use a guarded mutation path that legacy receivers cannot match, so a hub downgrade after the capability read also fails safely. Removing a saved record does not enable `app_approval`; future-prompt copy must be conditional. Bind confirmation, retry and finalizers to the machine, actual manager and credential generation; pass captured credentials with their owner so current 401 recovery still works.
+
+## An empty grouping can hide another grouping (#42116)
+
+The Overview digest returns clusters for one grouping at a time. A to-do without a category can still belong to a
+project or direction chat. Use the manager's `has_named_clusters` across all three groupings to decide whether to
+show the switch. Test a project with only closed items too, since the switch leads to its history.
 
 ## Overview with no computers (2026-11-06, #3729)
 

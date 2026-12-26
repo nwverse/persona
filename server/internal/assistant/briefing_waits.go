@@ -94,7 +94,7 @@ func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lan
 	for _, d := range s.devices(ctx) {
 		reachable[d.ID] = d.Reachable
 	}
-	orphanLists, orphanFailed := map[string]map[string]proto.Session{}, map[string]bool{}
+	orphanCache := taskapp.NewOrphanSessionCache()
 	for _, t := range todos {
 		if isAskTodo(t.ID) { // Questions have their own rows, including legacy ones with an origin.
 			continue
@@ -125,7 +125,7 @@ func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lan
 			continue
 		}
 		agents := s.taskAgentsIn(ctx, t, lists)
-		w, stopped := s.briefTaskWait(ctx, t, agents, card, queue, now, waits, reachable, orphanLists, orphanFailed)
+		w, stopped := s.briefTaskWait(ctx, t, agents, card, queue, now, waits, reachable, orphanCache)
 		if !stopped {
 			d.Active++
 			continue
@@ -164,7 +164,7 @@ func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lan
 }
 
 func (s *Service) briefTaskWait(ctx context.Context, t Todo, agents []proto.Session, card *proto.Interaction, queue *TaskQueue,
-	now time.Time, waits briefingadapt.WaitRules, reachable map[string]bool, lists map[string]map[string]proto.Session, failed map[string]bool) (prompts.BriefWait, bool) {
+	now time.Time, waits briefingadapt.WaitRules, reachable map[string]bool, orphanCache *taskapp.OrphanSessionCache) (prompts.BriefWait, bool) {
 	base := prompts.BriefWait{TodoID: t.ID, Title: clip(oneLine(t.Title), 80)}
 	v := t.Supervision
 	if v != nil {
@@ -224,7 +224,7 @@ func (s *Service) briefTaskWait(ctx context.Context, t Todo, agents []proto.Sess
 		}
 	}
 	if len(t.Agents) > 0 {
-		if oa, known := s.orphanAgents(ctx, t, reachable, lists, failed); known {
+		if oa, known := s.orphanAgents(ctx, t, now, reachable, orphanCache); known {
 			if o, orphan := taskOrphan(t, oa, now); orphan {
 				since := now
 				if old, ok := s.orphanOf(t.ID); ok && !old.Since.IsZero() {

@@ -143,6 +143,41 @@ func validCanonicalURLPath(rawPath string) bool {
 	return true
 }
 
+// escapeCanonicalURLPath percent-encodes bytes that would fail canonical "url:"
+// validation or collide with existing canonical escapes: '%', '?', '#', and ASCII
+// control bytes. All other bytes, including UTF-8, stay unchanged so existing
+// normalized keys remain identical and normalization stays idempotent.
+func escapeCanonicalURLPath(cleanPath string) string {
+	needsEscape := false
+	for i := 0; i < len(cleanPath); i++ {
+		if canonicalURLPathByteNeedsEscape(cleanPath[i]) {
+			needsEscape = true
+			break
+		}
+	}
+	if !needsEscape {
+		return cleanPath
+	}
+	const hexDigits = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(cleanPath) + 8)
+	for i := 0; i < len(cleanPath); i++ {
+		c := cleanPath[i]
+		if canonicalURLPathByteNeedsEscape(c) {
+			b.WriteByte('%')
+			b.WriteByte(hexDigits[c>>4])
+			b.WriteByte(hexDigits[c&0x0f])
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func canonicalURLPathByteNeedsEscape(c byte) bool {
+	return c == '%' || c == '?' || c == '#' || c < 0x20 || c == 0x7f
+}
+
 // NormalizeDocKey normalizes a document URL or canonical doc reference into a deterministic,
 // query/fragment-free key:
 //   - Feishu/Lark `/docx/<token>`, `/docs/<token>`, `/wiki/<token>` URLs normalize to
@@ -196,7 +231,7 @@ func NormalizeDocKey(raw string) string {
 			return "feishu:" + kind + "/" + token
 		}
 	}
-	return "url:" + host + cleanPath
+	return "url:" + host + escapeCanonicalURLPath(cleanPath)
 }
 
 func isLarkDocHost(host string) bool {
