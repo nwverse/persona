@@ -153,3 +153,30 @@ func TestPrivateProjectReceiptCannotUpgradeOnRetry(t *testing.T) {
 		}
 	}
 }
+
+func TestRetainProjectDecisionIsScopedAndCurrent(t *testing.T) {
+	c, e, store, _ := newSourceEventHarness(t)
+	var got []kbwire.RetainMaterial
+	p := sharedSummaryWriter{&retainTestProvider{configured: true, consumer: "writer", write: func(_ kbwire.DurableEvent, m kbwire.RetainMaterial) error { got = append(got, m); return nil }}}
+	c.BindExtensions(p)
+	for _, slug := range []string{"orchard", "restricted"} {
+		var cats []string
+		if slug == "restricted" {
+			cats = []string{"health"}
+		}
+		if _, err := e.ApplyUser(kb.KindProject, slug, kb.UserUpdate{Update: kb.Update{Log: "Do not publish this earlier line."}}); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if _, err := e.ApplyUserWithRetain(kb.KindProject, slug, kb.UserUpdate{Update: kb.Update{Log: "Install drip irrigation."}, OpID: "decision-" + slug, SensitiveCategories: cats}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := consumeRetainTest(t, c, e, store, p.consumer, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || !got[0].SharedWithWorkers || got[0].Project != "orchard" || got[0].Content != "Install drip irrigation." {
+		t.Fatalf("expected one isolated decision, got %d", len(got))
+	}
+}

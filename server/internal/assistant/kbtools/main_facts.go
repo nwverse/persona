@@ -2,14 +2,20 @@ package kbtools
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kb/kbrel"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
@@ -52,10 +58,14 @@ func privateFactText(text string) bool {
 
 // MainFacts is only for an authenticated owner turn in the main conversation.
 // Keep this read separate from shared scene reads and the standing cache.
-func (c *Component) MainFacts(ctx context.Context, query string, screen func(context.Context, string) bool) []memoryapp.Entry {
+func (c *Component) MainFacts(ctx context.Context, query string, screen func(context.Context, string) bool, recent ...func(context.Context) []string) []memoryapp.Entry {
 	reader, ok := c.memorySource.(memorySearchReader)
 	query = strings.TrimSpace(query)
 	if !ok || !reader.PrimaryMemoryConfigured() || c.host.OutwardReader(ctx) || ctx.Err() != nil {
+		return nil
+	}
+	caller := kbrel.CallerFromContext(ctx)
+	if !memoryPersonal(ctx) || requestrole.Outward(ctx) || meetingtools.IsRoomScope(ctx) || caller != nil && (!caller.Known || caller.Guest || caller.Space != "") {
 		return nil
 	}
 	if len(query) > 2048 || !memoryQueryAllowed(query) || skipFactTurn(query) || kb.AutomatedStatus(query) {
@@ -63,6 +73,24 @@ func (c *Component) MainFacts(ctx context.Context, query string, screen func(con
 	}
 	ctx, cancel := context.WithTimeout(ctx, mainFactTimeout)
 	defer cancel()
+	lookup := query
+	if factReference.MatchString(query) {
+		if len(recent) != 1 || recent[0] == nil {
+			return nil
+		}
+		historyCtx, stop := context.WithTimeout(ctx, 200*time.Millisecond)
+		turns := recent[0](historyCtx)
+		valid := historyCtx.Err() == nil
+		stop()
+		if !valid {
+			return nil
+		}
+		subject := recentFactSubject(turns, query)
+		if subject == "" {
+			return nil
+		}
+		lookup = subject + " " + query
+	}
 	local, ok := reader.(interface{ LocalPrimaryMemory() bool })
 	if screen != nil && (!ok || !local.LocalPrimaryMemory()) && (!screen(ctx, query) || ctx.Err() != nil) {
 		return nil
@@ -71,6 +99,14 @@ func (c *Component) MainFacts(ctx context.Context, query string, screen func(con
 	if err != nil || e == nil || e.Store == nil || ctx.Err() != nil {
 		return nil
 	}
+	// Conversation context stays on the hub. Never forward earlier turns.
+	version := e.Store.MutationVersion()
+	var lexical <-chan []memoryapp.Entry
+	if personal, _ := ctx.Value(memoryPersonalKey{}).(bool); personal {
+		results := make(chan []memoryapp.Entry, 1)
+		lexical = results
+		go func() { results <- localMainFacts(ctx, e, lookup) }()
+	}
 	params := wire.MemoryEntriesParams{Query: query, Layers: []string{"fact"}}
 	merged, ok := recallPrimary(ctx, reader, params, true, true)
 	if !ok {
@@ -78,7 +114,7 @@ func (c *Component) MainFacts(ctx context.Context, query string, screen func(con
 	}
 	var chats map[kbwire.SourceID]string
 	var out []memoryapp.Entry
-	for _, entry := range merged.MainRecall(query) {
+	for _, entry := range merged.MainRecall(lookup) {
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -106,5 +142,97 @@ func (c *Component) MainFacts(ctx context.Context, query string, screen func(con
 	if ctx.Err() != nil {
 		return nil
 	}
-	return memoryapp.MainFactCandidates(query, out)
+	out = memoryapp.MainFactCandidates(lookup, out)
+	if lexical == nil {
+		return out
+	}
+	select {
+	case rows := <-lexical:
+		if ctx.Err() != nil {
+			return nil
+		}
+		if version != e.Store.MutationVersion() {
+			return nil
+		}
+		return memoryapp.FuseMainFacts(lookup, rows, out)
+	case <-ctx.Done():
+		return nil
+	}
+}
+
+// Match demonstrative follow-ups, never infer a topic from another session.
+// i18n-ignore: recognizes references in the original user query.
+var factReference = lazyre.New(`(?i)^(?:(?:上次|之前|刚才|前面)?[那这](?:个|件|块|条|两|些|套|边|次|事|份)|(?:what|how|where|when|why|did|does|do|is|was|were|can|could|should)\b.*\b(?:that one|this one|it|those)\b)`)
+
+// RecentMainTurns binds the history read to this authenticated foreground turn.
+func RecentMainTurns(read func(context.Context, string, string) ([]string, string), machine, session string) func(context.Context) []string {
+	return func(ctx context.Context) []string {
+		if machine == "" || session == "" {
+			return nil
+		}
+		asks, _ := read(ctx, machine, session)
+		return asks
+	}
+}
+
+func recentFactSubject(asks []string, query string) string {
+	if len(asks) > 0 && strings.TrimSpace(asks[len(asks)-1]) == query {
+		asks = asks[:len(asks)-1]
+	}
+	var subjects []string
+	for _, ask := range asks[max(0, len(asks)-2):] {
+		ask = strings.TrimSpace(ask)
+		if len(ask) > 360 || !memoryQueryAllowed(ask) || kb.AutomatedStatus(ask) || skipFactTurn(ask) || factReference.MatchString(ask) || !memoryapp.HasFactSubject(ask) {
+			continue
+		}
+		subjects = append(subjects, ask)
+	}
+	return strings.Join(subjects, " ")
+}
+
+func localMainFacts(ctx context.Context, e *kb.Engine, query string) []memoryapp.Entry {
+	if !memoryapp.HasFactSubject(query) {
+		return nil
+	}
+	skip := func(path string) bool {
+		parts := strings.Split(path, "/")
+		return len(parts) != 3 || !(parts[0] == kb.KindProject && (parts[2] == "summary.md" || parts[2] == "log.md") || parts[0] == kb.KindChat && parts[2] == "summary.md")
+	}
+	rows, reason, _, err := e.SearchTieredResultsContextOutcome(ctx, query, "", false, 12, skip, privateFactText)
+	if err != nil || reason != kbwire.SearchStopComplete {
+		return nil
+	}
+	var out []memoryapp.Entry
+	for _, row := range rows {
+		for _, hit := range row.Hits {
+			if ctx.Err() != nil {
+				return nil
+			}
+			if skip(hit.Path) {
+				continue
+			}
+			kind, rest, _ := strings.Cut(hit.Path, "/")
+			id, _, _ := strings.Cut(rest, "/")
+			if e.ArchiveHidden(kind, id) {
+				continue
+			}
+			if kind == kb.KindProject {
+				if !searchEntityVisible(e, kind, id) {
+					continue
+				}
+			} else if !searchChatSourceNotSensitive(e, id, "") {
+				continue
+			}
+			text := strings.TrimSpace(hit.Line)
+			if text == "" || len(text) > memoryapp.HandoffFactMax || !memoryQueryAllowed(text) || kb.AutomatedStatus(text) {
+				continue
+			}
+			key := fmt.Sprintf("archive-%x", sha256.Sum256([]byte(hit.Path+"\x00"+text)))
+			entry, ok, _ := memoryapp.FromWire(wire.MemoryEntry{ID: key, Text: text, SourceRef: hit.Path, Layer: "fact", Status: "active"})
+			if ok {
+				out = append(out, entry.AtSource("archive", true, true))
+			}
+		}
+	}
+	return out
 }

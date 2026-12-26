@@ -90,7 +90,7 @@ func workerProject(e *kb.Engine, slug string) bool {
 		return false
 	}
 	p, ok, err := e.Store.ProjectStrict(slug)
-	return err == nil && ok && p.Slug == slug && p.Live() && p.Status != "ignored" && len(p.SensitiveCategories) == 0
+	return err == nil && ok && p.Slug == slug && !p.LocalOnly && p.Live() && p.Status != "ignored" && len(p.SensitiveCategories) == 0
 }
 
 // Require an explicit grant for the current document. Older shared coordinates may predate revision digests.

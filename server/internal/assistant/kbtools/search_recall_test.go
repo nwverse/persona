@@ -893,3 +893,104 @@ func TestMainFactsLateIncidentalWord(t *testing.T) {
 		t.Fatal("incidental word promoted an unrelated tail result")
 	}
 }
+
+func TestMainFactsLocalFusion(t *testing.T) {
+	h := newHost(t)
+	_, ref := archiveSemanticChat(t, h)
+	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: "Orchard irrigation schedule starts Thursday.", Log: "Orchard irrigation schedule uses gravity."}}); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+		calls++
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "remote", Text: "Orchard irrigation schedule includes inspections.", SourceRef: ref, Layer: "fact", Status: "active"}}}}
+	}))
+	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
+	const query = "orchard irrigation schedule"
+	if got := New(h).MainFacts(ctx, query, nil); len(got) != 0 {
+		t.Fatal("unconfigured recall")
+	}
+	for _, q := range []string{"hello", "where is the private key", "Read-only monitoring errors=0, no automatic rollback"} {
+		if got := c.MainFacts(ctx, q, nil); len(got) != 0 || calls != 0 {
+			t.Fatal("precheck bypass")
+		}
+	}
+	var text string
+	for _, v := range c.MainFacts(ctx, query, nil) {
+		text += v.Assistant("").Text
+	}
+	for _, word := range []string{"Thursday", "gravity", "inspections"} {
+		if !strings.Contains(text, word) {
+			t.Errorf("missing %s", word)
+		}
+	}
+	if got := c.MainFacts(ctx, "Lunar sculpture competition schedule", nil); len(got) != 0 {
+		t.Error("unrelated single term admitted")
+	}
+	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{SensitiveCategories: []string{"health"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.MainFacts(ctx, query, nil); len(got) != 1 || !strings.Contains(got[0].Assistant("").Text, "inspections") {
+		t.Error("sensitivity change ignored")
+	}
+}
+
+func TestMainFactsUnresolvedReferenceSkipsRead(t *testing.T) {
+	calls := 0
+	c := NewWithSync(newHost(t), semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult { calls++; return nil }))
+	c.MainFacts(t.Context(), "What did we decide about that one?", nil)
+	if calls != 0 {
+		t.Fatal("unresolved reference sent to provider")
+	}
+}
+
+func TestMainFactsFollowupUsesOnlyBoundRecentTurns(t *testing.T) {
+	h := newHost(t)
+	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: "Orchard irrigation schedule starts Thursday."}}); err != nil {
+		t.Fatal(err)
+	}
+	const followup = "Did we settle on that one?"
+	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
+	var calls, reads int
+	c := NewWithSync(h, semanticReadFunc(func(p wire.MemoryEntriesParams, _ bool) []wire.MemoryEntriesResult {
+		calls++
+		if p.Query != followup {
+			t.Error("earlier user turn escaped to the provider")
+		}
+		return []wire.MemoryEntriesResult{{Tagged: true}}
+	}))
+	var history []string
+	recent := RecentMainTurns(func(_ context.Context, machine, session string) ([]string, string) {
+		reads++
+		if machine != "device" || session != "current" {
+			t.Fatal("wrong history scope")
+		}
+		return history, "ignored reply"
+	}, "device", "current")
+	for _, history = range [][]string{{"Orchard irrigation schedule", followup}, {"Orchard irrigation schedule", "thanks", followup}} {
+		got := c.MainFacts(ctx, followup, nil, recent)
+		if len(got) != 1 || !strings.Contains(got[0].Assistant("").Text, "Thursday") {
+			t.Errorf("lost subject with %d previous turns", len(history)-1)
+		}
+	}
+	for _, history = range [][]string{{"Orchard irrigation schedule", "thanks", "hello", followup}, {"my private key", followup}, {followup}} {
+		if got := c.MainFacts(ctx, followup, nil, recent); len(got) != 0 {
+			t.Error("reused stale or private context")
+		}
+	}
+	if reads != 5 || calls != 2 {
+		t.Errorf("history reads %d provider calls %d", reads, calls)
+	}
+	history = []string{"Orchard irrigation schedule"}
+	for _, caller := range []kbrel.Caller{{Known: true, Guest: true}, {Known: true, Space: "other"}, {}} {
+		if got := c.MainFacts(kbrel.WithCaller(ctx, caller), followup, nil, recent); len(got) != 0 {
+			t.Error("crossed scope")
+		}
+	}
+	for _, q := range []string{"hello", "what about that one-time password?", "Read-only monitoring errors=0, no automatic rollback"} {
+		c.MainFacts(ctx, q, nil, recent)
+	}
+	if reads != 5 || calls != 2 {
+		t.Fatal("blocked query accessed history or provider")
+	}
+}

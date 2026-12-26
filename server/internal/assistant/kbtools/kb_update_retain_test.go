@@ -13,6 +13,7 @@ import (
 
 func TestKBUpdatePublishesCurrentProjectSummaryRevision(t *testing.T) {
 	h := newHost(t)
+	h.e.Store.RecordSourceEvents = func() bool { return true }
 	tool := New(h)
 	ctx := kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true})
 	const first = `{"kind":"projects","id":"transport","summary":"Desk testing is underway.","op_id":"transport-desk-test"}`
@@ -67,6 +68,7 @@ func TestKBUpdatePrivateArchiveOnlyPublishesFromMainSpace(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			h := newHost(t)
+			h.e.Store.RecordSourceEvents = func() bool { return true }
 			h.outward = tt.outward
 			ctx := kbrel.WithCaller(t.Context(), tt.caller)
 			if _, err := New(h).Tool(ctx, "kb_update", []byte(`{"kind":"projects","id":"transport","summary":"A local summary."}`)); err != nil {
@@ -81,6 +83,7 @@ func TestKBUpdatePrivateArchiveOnlyPublishesFromMainSpace(t *testing.T) {
 
 func TestKBUpdateRetainUsesPersistedSensitivity(t *testing.T) {
 	h := newHost(t)
+	h.e.Store.RecordSourceEvents = func() bool { return true }
 	ctx := WithWriteInspect(t.Context(), func(string) ([]string, error) { return []string{"health"}, nil })
 	if _, err := New(h).Tool(ctx, "kb_update", []byte(`{"kind":"projects","id":"classified","summary":"A classified summary."}`)); err != nil {
 		t.Fatal(err)
@@ -92,5 +95,31 @@ func TestKBUpdateRetainUsesPersistedSensitivity(t *testing.T) {
 	material, status, err := h.e.Store.ReadSummaryRef(events[0].SourceRefs[0])
 	if err != nil || status != kbwire.SourceAvailable || len(material.Categories) != 1 || material.Categories[0] != "health" {
 		t.Fatalf("summary lost its sensitivity classification: %+v, %s, %v", material.Categories, status, err)
+	}
+}
+
+func TestPartitionedEditWithdrawsProjectRecall(t *testing.T) {
+	h := newHost(t)
+	h.e.Store.RecordSourceEvents = func() bool { return true }
+	ctx := kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true, Space: "other"})
+	if _, err := New(h).Tool(ctx, "kb_update", []byte(`{"kind":"projects","id":"orchard","summary":"Local notes."}`)); err != nil {
+		t.Fatal(err)
+	}
+	if workerProject(h.e, "orchard") || workerSource(h.e, "project:orchard", "orchard") {
+		t.Error("partitioned project still eligible for worker recall")
+	}
+	if searchEntityVisible(h.e, kb.KindProject, "orchard") {
+		t.Error("partitioned project still eligible for semantic recall")
+	}
+}
+
+func TestKBUpdateNoWriterLeavesJournalOff(t *testing.T) {
+	h := newHost(t)
+	ctx := kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true})
+	if _, err := New(h).Tool(ctx, "kb_update", []byte(`{"kind":"projects","id":"orchard","summary":"Local notes.","log":"Local decision."}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, head, err := h.e.Store.SourceEventHead(); err != nil || head != 0 {
+		t.Fatal(head, err)
 	}
 }

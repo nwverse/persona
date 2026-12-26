@@ -49,7 +49,10 @@ func (s *Store) publishSummary(kind, id, summary string) error {
 	if !bytes.Equal([]byte(material.Content), replaySummaryBody(kind, summary)) {
 		return nil
 	}
-	ref := material.Ref
+	return s.publishSummaryRef(material.Ref)
+}
+
+func (s *Store) publishSummaryRef(ref kbwire.DurableSourceRef) error {
 	return s.publishSourceEvent(kbwire.DurableEvent{
 		EventID: sourceEventID(ref), Kind: kbwire.SourceUpdated, ObservedAt: ref.ObservedAt,
 		SourceRefs: []kbwire.DurableSourceRef{ref},
@@ -65,7 +68,9 @@ func (s *Store) ReadSummaryRef(ref kbwire.DurableSourceRef) (kbwire.RetainMateri
 	if known, err := s.hasSourceRef(ref); !known || err != nil {
 		return kbwire.RetainMaterial{}, kbwire.SourceUnverified, err
 	}
-	material, err := s.readSummarySource(string(ref.SourceID))
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	material, err := s.currentSummaryLocked(ref)
 	if err != nil || material.Ref.SourceID == "" {
 		return kbwire.RetainMaterial{}, kbwire.SourceUnavailable, err
 	}
@@ -76,18 +81,22 @@ func (s *Store) ReadSummaryRef(ref kbwire.DurableSourceRef) (kbwire.RetainMateri
 }
 
 func (s *Store) readSummarySource(source string) (kbwire.RetainMaterial, error) {
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	return s.readSummaryLocked(source)
+}
+
+func (s *Store) readSummaryLocked(source string) (kbwire.RetainMaterial, error) {
 	kind, id, ok := SummarySourceEntity(source)
 	if !ok {
 		return kbwire.RetainMaterial{}, nil
 	}
-	s.metaMu.Lock()
-	defer s.metaMu.Unlock()
 	ref := kbwire.DurableSourceRef{Kind: kbwire.SourceSummary, SourceID: kbwire.SourceID(source), SourceEpoch: "summary"}
 	material := kbwire.RetainMaterial{ArchiveSource: kbwire.SourceSummary}
 	switch kind {
 	case KindProject:
 		p, ok, err := s.ProjectStrict(id)
-		if err != nil || !ok || SafeID(p.Slug) != id || !p.Live() || p.Status == "ignored" || p.referenceOnly() {
+		if err != nil || !ok || SafeID(p.Slug) != id || !p.Live() || p.Status == "ignored" || p.referenceOnly() || p.LocalOnly {
 			return kbwire.RetainMaterial{}, err
 		}
 		// Older consumers still mirror this receipt and treat it as an unavailable chat. The source ID cannot
@@ -124,4 +133,69 @@ func (s *Store) readSummarySource(source string) (kbwire.RetainMaterial, error) 
 	ref.SourceRevision = kbwire.SourceRevision(fmt.Sprintf("%d-%s", ref.ObservedAt.UnixNano(), ref.Digest))
 	material.Ref, material.Content = ref, string(raw)
 	return material, nil
+}
+
+// Publish only the body of the authenticated edit. Other timeline lines can
+// have different grants. Pin the complete row (including its replay marker)
+// so a retry can never pick up an unrelated edit or a later replacement.
+func (s *Store) publishProjectLog(id string, u UserUpdate) error {
+	if !s.recordEvents() {
+		return nil
+	}
+	src := u.Source
+	if src == "" {
+		src = "Persona"
+	}
+	tail := logSep + src + logSep + sanitizeLogBody(src, u.Log)
+	if u.OpID != "" {
+		tail = keyedProjectLogRecord(src, u.Log, u.OpID).current
+	}
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	mat, err := s.projectLogMaterialLocked(id, tail, "")
+	if err != nil || mat.Ref.SourceID == "" {
+		return err
+	}
+	return s.publishSummaryRef(mat.Ref)
+}
+
+func (s *Store) currentSummaryLocked(ref kbwire.DurableSourceRef) (kbwire.RetainMaterial, error) {
+	if kind, id, ok := SummarySourceEntity(string(ref.SourceID)); ok && kind == KindProject && strings.HasPrefix(string(ref.SourceRevision), "log-") {
+		return s.projectLogMaterialLocked(id, "", ref.SourceRevision)
+	}
+	return s.readSummaryLocked(string(ref.SourceID))
+}
+
+func (s *Store) projectLogMaterialLocked(id, tail string, revision kbwire.SourceRevision) (kbwire.RetainMaterial, error) {
+	p, ok, err := s.ProjectStrict(id)
+	if err != nil || !ok || p.Slug != id || !p.Live() || p.Status == "ignored" || p.referenceOnly() || p.LocalOnly {
+		return kbwire.RetainMaterial{}, err
+	}
+	raw, exists, err := readRegularFileStrict(s.path(KindProject, id, "log.md"))
+	if err != nil || !exists {
+		return kbwire.RetainMaterial{}, err
+	}
+	lines := bytes.Split(raw, []byte{'\n'})
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := string(lines[i])
+		if len(line) <= 18 || !strings.HasPrefix(line, "- ") || tail != "" && line[18:] != tail {
+			continue
+		}
+		rev := kbwire.SourceRevision("log-" + sourceDigest(lines[i]))
+		if revision != "" && revision != rev {
+			continue
+		}
+		stamp, err := time.ParseInLocation("2006-01-02 15:04", line[2:18], s.Zone())
+		if err != nil {
+			continue
+		}
+		_, body, ok := strings.Cut(strings.TrimPrefix(withoutReplayLogMarker(line)[18:], logSep), logSep)
+		if !ok || body == "" || !utf8.ValidString(body) {
+			continue
+		}
+		source := "project:" + id
+		ref := kbwire.DurableSourceRef{Kind: kbwire.SourceSummary, SourceID: kbwire.SourceID(source), SourceEpoch: kbwire.SourceEpoch(p.Created.UTC().Format(time.RFC3339Nano)), ChatID: kbwire.ArchiveChatID("kb-summary-" + sourceDigest([]byte(source))), SourceRevision: rev, Digest: sourceDigest([]byte(body)), ObservedAt: stamp.UTC()}
+		return kbwire.RetainMaterial{Ref: ref, ArchiveSource: kbwire.SourceSummary, Categories: p.SensitiveCategories, Content: body, Context: kbwire.RetainContext("Project timeline", p.Name)}, nil
+	}
+	return kbwire.RetainMaterial{}, nil
 }

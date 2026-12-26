@@ -171,6 +171,8 @@ type Project struct {
 	Parent string `json:"parent,omitempty"`
 	// Milestones: the user's milestone flags on it (project_tree.go).
 	Milestones []Milestone `json:"milestones,omitempty"`
+	// LocalOnly prevents a later refresh from sharing partitioned edits.
+	LocalOnly bool `json:"local_only,omitempty"`
 	// SummaryOrigin records whether summary.md was last written by an automated agent ("agent") or manually by a human ("human").
 	SummaryOrigin string    `json:"summary_origin,omitempty"`
 	Created       time.Time `json:"created"`

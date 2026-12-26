@@ -367,7 +367,8 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			undo = e.TreeUndo(a.ID, a.UserUpdate)
 		}
 		apply := e.ApplyUser
-		if !a.NotOwner && canRetainSummary(ctx) {
+		a.LocalOnly = !canRetainSummary(ctx)
+		if !a.NotOwner && !a.LocalOnly {
 			apply = e.ApplyUserWithRetain
 		}
 		id, err := apply(a.Kind, a.ID, a.UserUpdate)

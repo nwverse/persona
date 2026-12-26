@@ -4,7 +4,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
@@ -39,7 +38,7 @@ func (s *Store) retainClassification(material kbwire.RetainMaterial) ([]string, 
 				return nil, false, nil
 			}
 			p, found, err := s.ProjectStrict(material.Project)
-			if err != nil || !found || p.Slug != material.Project || !p.Live() || p.Status == "ignored" || len(p.SensitiveCategories) > 0 {
+			if err != nil || !found || p.Slug != material.Project || p.LocalOnly || !p.Live() || p.Status == "ignored" || len(p.SensitiveCategories) > 0 {
 				return nil, false, err
 			}
 		}
@@ -54,7 +53,8 @@ func (s *Store) retainClassification(material kbwire.RetainMaterial) ([]string, 
 			if err != nil || !found || !p.Live() || p.Status == "ignored" || p.referenceOnly() {
 				return nil, false, err
 			}
-			return p.SensitiveCategories, kbwire.SourceEpoch(p.Created.UTC().Format(time.RFC3339Nano)) == ref.SourceEpoch, nil
+			current, err := s.currentSummaryLocked(ref)
+			return p.SensitiveCategories, current.Ref.Equal(ref) && !p.LocalOnly, err
 		}
 	}
 	chat, found, err := s.ChatStrict(string(ref.ChatID))

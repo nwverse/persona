@@ -44,7 +44,8 @@ type UserUpdate struct {
 	// conversation that writes to other people) rather than from the owner or the assistant. It may not ask for a
 	// rewrite now (ErrNotOwner), and a merge or unmerge it makes only marks the projects: their rewrite waits for the
 	// cooldown, as an automatic change's does. Not in the JSON: the caller sets it.
-	NotOwner bool `json:"-"`
+	NotOwner  bool `json:"-"`
+	LocalOnly bool `json:"-"`
 	// SensitiveCategories carries sensitive information categories detected by the caller's policy check (not on the
 	// wire). ApplyUser merges them into the add-only Tagging.SensitiveCategories field (separate from user-editable
 	// Tags), and for items (docs, meetings, events) maintains Sensitive=true and monotonic fail-closed Category.
@@ -107,6 +108,11 @@ func (e *Engine) applyUser(kind, id string, u UserUpdate, retain bool) (string, 
 	if err == nil && retain && u.Summary != "" && !u.Unmerge && u.MergeInto == "" {
 		if err := e.Store.publishSummary(kind, saved, u.Summary); err != nil {
 			return saved, fmt.Errorf("saved %s/%s but its durable memory event failed: %w", kind, saved, err)
+		}
+	}
+	if err == nil && retain && kind == KindProject && u.Log != "" && !u.Unmerge && u.MergeInto == "" {
+		if err := e.Store.publishProjectLog(saved, u); err != nil {
+			return saved, fmt.Errorf("saved project log but its durable memory event failed: %w", err)
 		}
 	}
 	return saved, err

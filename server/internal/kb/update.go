@@ -863,6 +863,10 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 		if err != nil {
 			return "", err
 		}
+		// A refresh must not turn a non-owner or partitioned edit into shared material.
+		if (uu.LocalOnly || uu.NotOwner) && (u.Log != "" || u.Summary != "") {
+			p.LocalOnly = true
+		}
 		if uu.ProjectMode != nil {
 			p.Mode = *uu.ProjectMode
 			if p.Mode == "full" {

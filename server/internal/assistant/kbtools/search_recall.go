@@ -288,6 +288,9 @@ func searchSourceNotSensitive(e *kb.Engine, ref string) bool {
 
 // searchEntityVisible hides what the owner deleted or marked sensitive after the engine stored it.
 func searchEntityVisible(e *kb.Engine, kind, id string) bool {
+	if kind == kb.KindProject && !workerProject(e, id) {
+		return false
+	}
 	sensitive, category, exists := e.EntitySensitivity(kind, id)
 	return exists && !kb.DocSensitive(sensitive, category)
 }

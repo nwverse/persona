@@ -171,6 +171,10 @@ func retainParams(grant memoryRetainGrant, event kbwire.DurableEvent, material k
 		topic = slug
 	}
 	coordinate := retainSourceCoordinate(event.StreamID, ref.SourceID, ref.SourceEpoch, ref.Day, event.Position)
+	// Each authorized timeline entry is independent of the replaceable summary.
+	if ref.Kind == kbwire.SourceSummary && strings.HasPrefix(string(ref.SourceRevision), "log-") {
+		coordinate.Segment = retainIdentity(coordinate.Segment, string(ref.SourceRevision))
+	}
 	// Providers bind a document's visibility to (source ID, segment). A new
 	// shared revision must not overwrite or relabel an older private summary.
 	if material.SharedWithWorkers && ref.Kind == kbwire.SourceSummary {

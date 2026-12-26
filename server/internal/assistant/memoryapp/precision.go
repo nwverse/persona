@@ -133,3 +133,56 @@ func ProjectWorkerCandidates(query string, entries []Entry) []Entry {
 		return e.where == nil && !e.matchesRecallSubject(lower) && !scanTerms(sceneFiller.Replace(e.evidenceText()), true, match.hit)
 	})
 }
+
+// HasFactSubject rules out filler and one incidental keyword.
+func HasFactSubject(query string) bool { return len(sceneTerms(query)) >= relevantTerms }
+
+// FuseMainFacts ranks direct, authorized evidence together. Require stronger
+// overlap for local text than for a provider's semantic shortlist.
+func FuseMainFacts(query string, local, semantic []Entry) []Entry {
+	terms := sceneTerms(query)
+	ids := recallNumber.FindAllString(query, -1)
+	scores := map[string]int{}
+	var out []Entry
+	for i, e := range append(local, semantic...) {
+		text := e.evidenceText()
+		seen := map[string]bool{}
+		scanTerms(text, true, func(t string) bool {
+			if _, ok := slices.BinarySearch(terms, t); ok && !memrecall.EntityStopwords[t] {
+				seen[t] = true
+			}
+			return false
+		})
+		if i < len(local) {
+			if len(seen) < max(2, (len(terms)+4)/5) {
+				continue
+			}
+			if len(ids) > 0 && !slices.ContainsFunc(ids, func(id string) bool { return slices.Contains(recallNumber.FindAllString(text, -1), id) }) {
+				continue
+			}
+		} else if len(terms) >= 4 && len(seen) == 1 && !e.matchesRecallSubject(strings.ToLower(query)) && len(ids) == 0 {
+			continue
+		}
+		scores[e.ID()] = len(seen)
+		out = append(out, e)
+	}
+	slices.SortStableFunc(out, func(a, b Entry) int {
+		if a.Inferred() != b.Inferred() {
+			if a.Inferred() {
+				return 1
+			}
+			return -1
+		}
+		return scores[b.ID()] - scores[a.ID()]
+	})
+	unique := map[string]bool{}
+	out = slices.DeleteFunc(out, func(e Entry) bool {
+		key := strings.ToLower(strings.Join(strings.Fields(e.evidenceText()), " "))
+		if unique[key] {
+			return true
+		}
+		unique[key] = true
+		return false
+	})
+	return out[:min(len(out), FactCandidates)]
+}
