@@ -121,6 +121,7 @@ func TestOptionalPlacementCapabilitiesFollowPublicOwner(t *testing.T) {
 		{assistantwire.CapabilityUIPlacementsEntryPresentationV1, "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1},
 		{assistantwire.CapabilityUIPlacementsTimelineV1, "?timeline=1"},
 		{assistantwire.CapabilityUIPlacementsComposerSlotsV1, "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1"},
+		{assistantwire.CapabilityUIPlacementsResolvedV1, "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&resolved=web"},
 	} {
 		hub := newTestHub(t)
 		hub.cfg.UIPlacementsOwner = "layouts"
@@ -143,6 +144,8 @@ func TestOptionalPlacementCapabilitiesFollowPublicOwner(t *testing.T) {
 		requireThat(t, code == http.StatusBadRequest && body["code"] == string(assistantwire.UIPlacementRejectCodeInvalidOperation), "malformed timeline query reached capability gating: %d %v", code, body)
 		code, body = call(t, hub.routes(), http.MethodGet, assistantwire.UIPlacementsPath+"?composer_slots=0", hub.cfg.Token, "")
 		requireThat(t, code == http.StatusBadRequest && body["code"] == string(assistantwire.UIPlacementRejectCodeInvalidOperation), "malformed composer_slots query reached capability gating: %d %v", code, body)
+		code, body = call(t, hub.routes(), http.MethodGet, assistantwire.UIPlacementsPath+"?resolved=desktop", hub.cfg.Token, "")
+		requireThat(t, code == http.StatusBadRequest && body["code"] == string(assistantwire.UIPlacementRejectCodeInvalidOperation), "malformed resolved query reached capability gating: %d %v", code, body)
 	}
 }
 
@@ -171,6 +174,16 @@ func TestOptionalPlacementManagerRelay(t *testing.T) {
 			_, present := rec[tc.member]
 			requireThat(t, code == http.StatusOK && present == (query != ""), "GET %q: status %d, %s present %t", query, code, tc.member, present)
 		}
+	}
+	// Resolved layout capability is offered by the connected public owner and populates top-level "resolved" only when negotiated.
+	hub := newTestHub(t)
+	connectAssistant(t, hub, &platformtest.MemStore{})
+	requireThat(t, slices.Contains(hub.hello().Features, assistantwire.CapabilityUIPlacementsResolvedV1), "connected placement owner did not offer resolved layouts")
+	for _, query := range []string{"", "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1, "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&resolved=web"} {
+		code, out := call(t, hub.routes(), http.MethodGet, assistantwire.UIPlacementsPath+query, hub.cfg.Token, "")
+		_, present := out["resolved"]
+		want := strings.Contains(query, "resolved=")
+		requireThat(t, code == http.StatusOK && present == want, "GET %q: status %d, resolved present %t", query, code, present)
 	}
 }
 

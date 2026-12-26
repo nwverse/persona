@@ -2,6 +2,7 @@ package uiplacementsadapt
 
 import (
 	"errors"
+	"sync"
 
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -15,6 +16,52 @@ type ReleasedSource interface {
 	ReleasedForHost(host assistantwire.UIPlacementHost) []assistantwire.UIPlacementResolvedBucket
 }
 
+type releasedCacheKey struct {
+	source ReleasedSource
+	host   assistantwire.UIPlacementHost
+}
+
+var (
+	releasedCatalogMu    sync.RWMutex
+	releasedCatalogCache = map[releasedCacheKey]uiplacements.ReleasedCatalog{}
+)
+
+func comparableReleasedKey(released ReleasedSource, host assistantwire.UIPlacementHost) (key releasedCacheKey, ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	key = releasedCacheKey{source: released, host: host}
+	_ = key == key
+	return key, true
+}
+
+func cachedReleasedCatalog(released ReleasedSource, host assistantwire.UIPlacementHost) (catalog uiplacements.ReleasedCatalog, err error) {
+	key, comparable := comparableReleasedKey(released, host)
+	if !comparable {
+		return decodeReleasedCatalog(released.ReleasedForHost(host))
+	}
+	releasedCatalogMu.RLock()
+	catalog, ok := releasedCatalogCache[key]
+	releasedCatalogMu.RUnlock()
+	if ok {
+		return catalog, nil
+	}
+	decoded, err := decodeReleasedCatalog(released.ReleasedForHost(host))
+	if err != nil {
+		return catalog, err
+	}
+	releasedCatalogMu.Lock()
+	if existing, exists := releasedCatalogCache[key]; exists {
+		decoded = existing
+	} else {
+		releasedCatalogCache[key] = decoded
+	}
+	releasedCatalogMu.Unlock()
+	return decoded, nil
+}
+
 // ReadResolved extends Read with the server-resolved effective layout for every form factor of host.
 // It fails closed if the released catalog seam is nil or the host is invalid.
 func ReadResolved(current Record, recommendation assistantwire.UIPlacementRecommendation, host assistantwire.UIPlacementHost, released ReleasedSource) (assistantwire.UIPlacementState, error) {
@@ -25,19 +72,11 @@ func ReadResolved(current Record, recommendation assistantwire.UIPlacementRecomm
 	if failure != nil {
 		return assistantwire.UIPlacementState{}, failureError("host", failure)
 	}
-	state, err := Read(current, recommendation)
+	state, layout, rec, err := readDecoded(current, recommendation)
 	if err != nil {
 		return assistantwire.UIPlacementState{}, err
 	}
-	_, layout, err := decodeRow(current)
-	if err != nil {
-		return assistantwire.UIPlacementState{}, err
-	}
-	rec, err := readRecommendation(recommendation)
-	if err != nil {
-		return assistantwire.UIPlacementState{}, err
-	}
-	catalog, err := decodeReleasedCatalog(released.ReleasedForHost(host))
+	catalog, err := cachedReleasedCatalog(released, host)
 	if err != nil {
 		return assistantwire.UIPlacementState{}, err
 	}
@@ -132,15 +171,20 @@ func legacyResolvedComposerSlots(buckets []assistantwire.UIPlacementResolvedBuck
 
 // Read prepares the canonical layout and its effective buckets from one committed setting.
 func Read(current Record, recommendation assistantwire.UIPlacementRecommendation) (assistantwire.UIPlacementState, error) {
+	state, _, _, err := readDecoded(current, recommendation)
+	return state, err
+}
+
+func readDecoded(current Record, recommendation assistantwire.UIPlacementRecommendation) (state assistantwire.UIPlacementState, layout uiplacements.Layout, rec uiplacements.Recommendation, err error) {
 	row, layout, err := decodeRow(current)
 	if err != nil {
-		return assistantwire.UIPlacementState{}, err
+		return state, layout, rec, err
 	}
-	rec, err := readRecommendation(recommendation)
+	rec, err = readRecommendation(recommendation)
 	if err != nil {
-		return assistantwire.UIPlacementState{}, err
+		return state, layout, rec, err
 	}
-	state := assistantwire.UIPlacementState{
+	state = assistantwire.UIPlacementState{
 		Layout: row.Value().receipt(current.EntryPresentation, current.ComposerSlots), Recommendation: recommendation, Effective: []assistantwire.UIPlacementBucket{},
 		ProtectedUndo: ProtectedUndoProjection(row.Value()),
 	}
@@ -171,7 +215,7 @@ func Read(current Record, recommendation assistantwire.UIPlacementRecommendation
 		state.Recommendation.Baseline = legacyComposerSlots(state.Recommendation.Baseline)
 		state.Effective = legacyComposerSlots(state.Effective)
 	}
-	return state, nil
+	return state, layout, rec, nil
 }
 
 // timelineProjectionScopes adds every scope named by accepted or recommended timeline buckets without changing the

@@ -363,3 +363,23 @@ func TestBusUpdatedSourceConsumers(t *testing.T) {
 		}, false, false, false)
 	})
 }
+
+func TestUIPlacementsResolvedCapabilityRequiresInjectedCatalog(t *testing.T) {
+	b := NewBusHub(BusOptions{Hub: "http://127.0.0.1:1", Token: "t"})
+	st := &memStore{}
+	s := New(Options{Hub: b, Store: func() Store { return st }, Modules: []modapi.Module{}})
+	t.Cleanup(s.stopSuperviseTimers)
+	b.svc = s
+
+	if s.uiPlacementsReleased == nil {
+		t.Fatal("New did not inject uiPlacementsReleased")
+	}
+	if caps := b.status.Hello().Capabilities; !slices.Contains(caps, assistantwire.CapabilityUIPlacementsResolvedV1) {
+		t.Fatalf("injected service did not advertise %s: %v", assistantwire.CapabilityUIPlacementsResolvedV1, caps)
+	}
+
+	s.uiPlacementsReleased = nil
+	if caps := b.status.Hello().Capabilities; slices.Contains(caps, assistantwire.CapabilityUIPlacementsResolvedV1) {
+		t.Fatalf("uninjected service unexpectedly advertised %s: %v", assistantwire.CapabilityUIPlacementsResolvedV1, caps)
+	}
+}
