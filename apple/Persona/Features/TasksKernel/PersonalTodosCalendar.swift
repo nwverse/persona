@@ -13,6 +13,8 @@ import TasksKernel
 struct PersonalTodosCalendar: View {
     let session: TasksKernelSession
     let store: PersonalTodosStore
+    /// The assistant confirmed the module: only then is the calendar read, which the phone keeps no copy of.
+    let writable: Bool
     @Binding var mode: TodoCalendarMode
     @Binding var anchor: Date
     /// The page's "+" taps: New To-Do due on the day shown (`TodoCalendarView.newToDo`).
@@ -25,7 +27,7 @@ struct PersonalTodosCalendar: View {
 
     var body: some View {
         let range = TodoCalendarView.shownRange(mode, anchor: anchor)
-        let read = Read(from: TodosLogic.dayKey(range.start), to: TodosLogic.dayKey(range.end), revision: storeRevision)
+        let read = Read(from: TodosLogic.dayKey(range.start), to: TodosLogic.dayKey(range.end), revision: storeRevision, asks: writable)
         let calendar = session.personalCalendar.value
         let items = calendar.map { PersonalCalendarItems.todos($0, pending: pending) } ?? []
         VStack(spacing: Theme.Space.flush) {
@@ -57,6 +59,7 @@ struct PersonalTodosCalendar: View {
         var from: String
         var to: String
         var revision: PersonalCalendarItems.Revision
+        var asks: Bool
     }
 
     private var storeRevision: PersonalCalendarItems.Revision {

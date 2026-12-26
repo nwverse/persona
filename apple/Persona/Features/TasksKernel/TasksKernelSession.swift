@@ -6,9 +6,20 @@ import PersonalTodos
 import TasksKernel
 import TaskWorkspace
 
+/// Why the kept personal list is only to look at, when no request failed.
+private nonisolated struct NotConfirmed: LocalizedError {
+    let offline: Bool
+    var errorDescription: String? {
+        offline ? String(localized: "Reconnect this assistant to view and update tasks. [Tasks Kernel]")
+            : String(localized: "Task capabilities for this assistant couldn't be confirmed yet. Editing stays disabled until the assistant responds. [Tasks Kernel]")
+    }
+}
+
 /// Page-scoped coordinator for TasksKernel (Core Tasks) and PersonalTodos.
 /// Owns capability discovery, transport scoping, store lifecycle (rebuild on scope change, reset on leave),
 /// and write commands. Keeps Core and Personal stores strictly isolated with zero shared item state.
+/// The personal list starts from the copy this phone kept (`PersonalTodosKept`), to look at only, until the hub confirms
+/// the module.
 ///
 /// P3 compliance: all stored property defaults and `init()` are trivial (no calls or side effects).
 @Observable
@@ -26,6 +37,8 @@ final class TasksKernelSession {
     private(set) var resolvedManager: TaskManagerID? = nil
     private(set) var activeScope: TaskScope = .all
     private(set) var managerNames: [TaskManagerID: String] = [:]
+    /// Whose hub, account and assistant everything here is for; nil before the page asked for one and after it was left.
+    private(set) var scopeKey: TasksKernelScopeKey? = nil
     private(set) var discoveryLoaded = false
     private(set) var state: TasksKernelState = .capabilityUnknown
 
@@ -44,7 +57,9 @@ final class TasksKernelSession {
     private(set) var personalWriteBusy = false
 
     @ObservationIgnored private var deps: Deps? = nil
-    @ObservationIgnored private var currentScopeKey: TasksKernelScopeKey? = nil
+    /// The kept list a scope opened with, before `activate` moved to that scope (`personal(for:)`).
+    @ObservationIgnored private var opened: (scope: TasksKernelScopeKey, store: PersonalTodosStore)? = nil
+    @ObservationIgnored let kept: PersonalTodosKept
     @ObservationIgnored private var transport: TaskTransport? = nil
     @ObservationIgnored private var coreClient: CoreTasksClient? = nil
     @ObservationIgnored private var personalClient: PersonalTodosClient? = nil
@@ -53,30 +68,53 @@ final class TasksKernelSession {
     @ObservationIgnored private var calendarGeneration = 0
     @ObservationIgnored private var workspaceHydrateGeneration = 0
 
-    init() {}
+    init(kept: PersonalTodosKept? = nil) { self.kept = kept ?? .shared }
 
     func configure(_ deps: Deps) {
         self.deps = deps
     }
 
-    /// Reconciles the active Hub/credential/manager scope, runs `TasksDiscovery`, and refreshes stores.
+    /// The personal list to draw for `scope` in this very frame: what this session has for it, else the copy the phone kept
+    /// for it. Never another hub's, account's or assistant's, also while `activate` has not moved on yet.
+    func personal(for scope: TasksKernelScopeKey) -> PersonalTodosStore? {
+        if scopeKey == scope { return personalStore }
+        if let opened, opened.scope == scope { return opened.store }
+        guard let page = kept.page(for: scope) else { return nil }
+        let store = PersonalTodosStore(manager: page.manager, kept: page.page, readAt: page.readAt)
+        opened = (scope, store) // one for the visit: the list keeps its place when the hub's answer comes
+        return store
+    }
+
+    /// The hub confirmed the module for `scope`: until then the kept list is only to look at.
+    func canWritePersonal(in scope: TasksKernelScopeKey) -> Bool {
+        scopeKey == scope && discoveryLoaded && personalAccess == .available && personalStore?.manager == resolvedManager
+    }
+
+    /// Reconciles the active Hub/credential/manager scope, runs `TasksDiscovery`, and refreshes stores: the list of the side
+    /// shown (`first`) is read first, and the other one after it or as soon as it is shown (`shows`).
     func activate(
         scopeKey: TasksKernelScopeKey,
         helloFeatures: Set<String>,
         managerDisplayNames: [TaskManagerID: String] = [:],
-        fallbackManagerID: TaskManagerID? = nil
+        fallbackManagerID: TaskManagerID? = nil,
+        first: TasksKernelSurface = .core
     ) async {
         activationGeneration &+= 1
         let generation = activationGeneration
 
-        let scopeChanged = currentScopeKey != scopeKey
+        let scopeChanged = self.scopeKey != scopeKey
         if scopeChanged {
+            let store = personal(for: scopeKey)
             await teardownStoresOnly()
+            guard generation == activationGeneration else { return }
+            opened = nil
+            personalStore = store
             transport = nil
             coreClient = nil
             discovery = nil
             resolvedManager = nil
-            currentScopeKey = scopeKey
+            self.scopeKey = scopeKey
+            kept.opened(scopeKey)
             activeScope = scopeKey.scope
             discoveryLoaded = false
             state = .capabilityUnknown
@@ -101,17 +139,21 @@ final class TasksKernelSession {
             return
         }
 
+        // Every guard below: not while a newer call runs, nor after the page went to another scope.
+        func current() -> Bool { generation == activationGeneration && self.scopeKey == scopeKey }
         let client = ensureCoreClient(transport: transport)
 
         // Read GET /api/v1/managers; older Hubs without roster fall back to hello features cleanly.
         let roster: TaskManagerRoster?
+        var rosterError: (any Error)?
         do {
             roster = try await client.roster()
         } catch {
             if Task.isCancelled || error is CancellationError { return }
             roster = nil
+            rosterError = error
         }
-        guard generation == activationGeneration, currentScopeKey == scopeKey else { return }
+        guard current() else { return }
 
         let announcedHello = helloFeatures.isEmpty ? nil : helloFeatures
         let nextDiscovery = TasksDiscovery(helloFeatures: announcedHello, roster: roster)
@@ -144,8 +186,32 @@ final class TasksKernelSession {
         state = nextState
         discoveryLoaded = true
 
+        // Personal To-dos store lifecycle (isolated from Core Tasks).
+        if nextPersonalAccess == .available, let manager = effectiveManager {
+            if personalStore?.manager != manager { personalStore = nil }
+            if personalClient == nil || personalStore == nil {
+                let client = PersonalTodosClient(transport: transport, manager: manager)
+                personalClient = client
+                let store = personalStore ?? PersonalTodosStore(client: client)
+                store.connect(client)
+                store.onRead = { [kept] in kept.keep($0, manager: manager, for: scopeKey) }
+                personalStore = store
+            }
+        } else {
+            personalClient = nil
+            personalCalendar = .idle
+            if nextPersonalAccess == .unavailable || personalStore?.list.value == nil {
+                // Off, or nothing to show.
+                if nextPersonalAccess == .unavailable { kept.forget(scopeKey) }
+                personalStore = nil
+            } else {
+                // Not confirmed (the assistant is away, the roster could not be read): the list stays, and says so.
+                personalStore?.disconnect(rosterError ?? NotConfirmed(offline: nextPersonalAccess == .offline))
+            }
+        }
+
         if nextState != .active {
-            await teardownStoresOnly()
+            await teardownCoreOnly()
             return
         }
 
@@ -155,35 +221,16 @@ final class TasksKernelSession {
                 await coreStore?.send(.reset)
                 coreStore = CoreTasksStore(client: client, scope: scopeKey.scope, filter: TasksKernelFormat.rememberedTaskFilter)
             }
-            if scopeChanged || coreStore?.list.value == nil {
-                await coreStore?.send(.refresh)
-            }
         } else if coreStore != nil {
             await coreStore?.send(.reset)
             coreStore = nil
         }
 
-        guard generation == activationGeneration, currentScopeKey == scopeKey else { return }
-
-        // Personal To-dos store lifecycle (isolated from Core Tasks).
-        if nextPersonalAccess == .available, let manager = effectiveManager {
-            if personalStore == nil || personalStore?.manager != manager {
-                await personalStore?.send(.reset)
-                let pClient = PersonalTodosClient(transport: transport, manager: manager)
-                personalClient = pClient
-                personalStore = PersonalTodosStore(client: pClient)
-            }
-            if scopeChanged || personalStore?.list.value == nil {
-                await personalStore?.send(.refresh)
-            }
-        } else if personalStore != nil {
-            await personalStore?.send(.reset)
-            personalStore = nil
-            personalClient = nil
-            personalCalendar = .idle
+        for side in first == .personal ? [TasksKernelSurface.personal, .core] : [.core, .personal] {
+            guard current() else { return }
+            await read(side)
         }
-
-        guard generation == activationGeneration, currentScopeKey == scopeKey else { return }
+        guard current() else { return }
 
         // Task Workspace store lifecycle (isolated from Core Tasks and Personal To-dos).
         // Mounted without an initial /board fetch; the Board view refreshes on demand.
@@ -203,11 +250,32 @@ final class TasksKernelSession {
         }
     }
 
-    /// Resets and releases all retained store data when leaving the page (P9, P11).
+    /// `side` is on screen now: its list is read if nobody asked for it yet, not after the other side's.
+    func shows(_ side: TasksKernelSurface) async {
+        guard discoveryLoaded else { return }
+        await read(side)
+    }
+
+    /// Reads a side's list unless it was read, or is being read, in this visit.
+    private func read(_ side: TasksKernelSurface) async {
+        switch side {
+        case .personal:
+            guard let store = personalStore, personalClient != nil, !store.isRead, !store.list.isLoading else { return }
+            await store.send(.refresh)
+            if let id = store.selectedItem { await store.send(.openDetail(id)) } // opened from the kept list
+        case .core:
+            guard let store = coreStore, store.list.value == nil, !store.list.isLoading else { return }
+            await store.send(.refresh)
+        }
+    }
+
+    /// Releases all retained store data when leaving the page (P9, P11). What the page opens with next time is the one
+    /// bounded copy in `PersonalTodosKept`, not these stores.
     func teardown() async {
         activationGeneration &+= 1
         await teardownStoresOnly()
-        currentScopeKey = nil
+        scopeKey = nil
+        opened = nil
         transport = nil
         coreClient = nil
         discovery = nil
@@ -220,23 +288,29 @@ final class TasksKernelSession {
     }
 
     private func teardownStoresOnly() async {
-        timelineGeneration &+= 1
-        calendarGeneration &+= 1
-        workspaceHydrateGeneration &+= 1
-        await coreStore?.send(.reset)
-        await personalStore?.send(.reset)
-        await workspaceStore?.send(.reset)
-        coreStore = nil
+        let personal = personalStore
         personalStore = nil
         personalClient = nil
+        calendarGeneration &+= 1
+        personalCalendar = .idle
+        await personal?.send(.reset)
+        await teardownCoreOnly()
+    }
+
+    /// The Core Tasks side and its board.
+    private func teardownCoreOnly() async {
+        timelineGeneration &+= 1
+        workspaceHydrateGeneration &+= 1
+        await coreStore?.send(.reset)
+        await workspaceStore?.send(.reset)
+        coreStore = nil
         workspaceStore = nil
         workspaceTaskSummaries = [:]
         coreTimeline = .idle
-        personalCalendar = .idle
     }
 
     private func ensureTransport(for scopeKey: TasksKernelScopeKey) -> TaskTransport? {
-        if let transport, currentScopeKey == scopeKey { return transport }
+        if let transport, self.scopeKey == scopeKey { return transport }
         let created = deps?.makeTransport(scopeKey)
         self.transport = created
         return created
@@ -267,7 +341,7 @@ final class TasksKernelSession {
 
     /// Stable account/Hub fingerprint for strict scope fencing of direction-level read-only panels.
     var accountScopeFingerprint: String? {
-        guard let key = currentScopeKey else { return nil }
+        guard let key = scopeKey else { return nil }
         return "\(key.group)|\(key.hubURL)|\(key.tokenFingerprint)"
     }
 
