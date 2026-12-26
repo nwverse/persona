@@ -54,7 +54,9 @@ func (m providerMemory) parents() []string {
 }
 
 type candidate struct {
-	topic      string
+	Space      string      `json:"space,omitempty"`
+	Project    string      `json:"project,omitempty"`
+	Topic      string      `json:"topic,omitempty"`
 	ID         string      `json:"id"`
 	Text       string      `json:"text"`
 	Kind       string      `json:"kind"`
@@ -82,7 +84,7 @@ func (b *bank) factDocument(a access, m providerMemory) (documentRecord, bool) {
 	d, ok := b.state.Documents[m.DocumentID]
 	// Scope, partition and visibility are the hard boundary; the topic check
 	// below only narrows an already authorized document.
-	return d, ok && d.committed() && a.permits(d.Scope, d.Visibility) && a.topicAllows(d) && (m.kind() == "world" || m.kind() == "experience") && (m.State == "" || m.State == "valid") && d.matchesMetadata(m.Metadata) && hasTags(m.Tags, d.tags())
+	return d, ok && a.allowsDocument(d) && (m.kind() == "world" || m.kind() == "experience") && (m.State == "" || m.State == "valid") && d.matchesMetadata(m.Metadata) && hasTags(m.Tags, d.tags())
 }
 
 func (b *bank) candidate(a access, m providerMemory, facts map[string]providerMemory) (candidate, bool) {
@@ -106,12 +108,13 @@ func (b *bank) candidate(a access, m providerMemory, facts map[string]providerMe
 				return c, false
 			}
 			if i == 0 {
-				c.topic, c.Scope, c.Visibility = d.knowledgeTopic(), d.Scope, d.Visibility
+				c.Project = d.projectID()
+				c.Topic, c.Scope, c.Visibility = d.knowledgeTopic(), d.Scope, d.Visibility
 			}
-			if c.topic != d.knowledgeTopic() {
-				c.topic = ""
+			if c.Topic != d.knowledgeTopic() {
+				c.Topic = ""
 			}
-			if c.Scope != d.Scope || c.Visibility != d.Visibility {
+			if c.Project != d.projectID() || c.Scope != d.Scope || c.Visibility != d.Visibility {
 				return c, false
 			}
 			if !slices.Contains(c.Sources, d.Source) {
@@ -132,7 +135,8 @@ func (b *bank) candidate(a access, m providerMemory, facts map[string]providerMe
 		if m.kind() == "experience" {
 			c.Kind = "experience"
 		}
-		c.topic = d.knowledgeTopic()
+		c.Project = d.projectID()
+		c.Topic = d.knowledgeTopic()
 		c.Scope, c.Visibility, c.Categories, c.Sources = d.Scope, d.Visibility, d.Categories, []sourceRef{d.Source}
 	}
 	c.Revision = b.memoryRevision(m, c.Sources)
@@ -243,6 +247,12 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 	}
 	for _, v := range p.Visibility {
 		visibilityTags = append(visibilityTags, visibilityTag(v))
+		switch v {
+		case "shared":
+			visibilityTags = append(visibilityTags, visibilityTag("shared_with_workers"))
+		case "private":
+			visibilityTags = append(visibilityTags, visibilityTag("assistant_only"), visibilityTag("owner_only"))
+		}
 	}
 	if p.MaxTokens == 0 {
 		p.MaxTokens = 4096
@@ -252,18 +262,26 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 		groups = append(groups, map[string]any{"tags": scopeTags, "match": "any_strict"})
 	}
 	groups = append(groups, map[string]any{"tags": visibilityTags, "match": "any_strict"})
+	if len(p.projects) > 0 || p.globalOnly {
+		tags := []string{}
+		for _, project := range p.projects {
+			tags = append(tags, projectTag(project))
+		}
+		// Global shares and pre-upgrade projects have no native project tag.
+		for id, d := range b.state.Documents {
+			if d.Project == "" && p.allowsDocument(d) {
+				tags = append(tags, documentTag(id))
+			}
+		}
+		if len(tags) == 0 {
+			return result, nil
+		}
+		groups = append(groups, map[string]any{"tags": tags, "match": "any_strict"})
+	}
 	if p.topic != "" {
-		// Older documents have only their source or project coordinate. Match
-		// their document tags before ranking, then verify each returned parent.
-		// Topic-less global shares are explicitly shared records, so a worker
-		// read also selects their document tags; the ledger lineage check below
-		// still rejects every record that does not pass permits/topicAllows.
 		tags := []string{topicTag(p.topic)}
 		for id, d := range b.state.Documents {
-			if !d.committed() || !p.permits(d.Scope, d.Visibility) {
-				continue
-			}
-			if d.knowledgeTopic() == p.topic || p.topicAllows(d) {
+			if d.Topic == "" && p.allowsDocument(d) {
 				tags = append(tags, documentTag(id))
 			}
 		}
@@ -497,21 +515,48 @@ const entriesInteractiveTimeout = 1500 * time.Millisecond
 // opt-in v2 contract fields. They ride the same RPC and stay private to the
 // trusted host experiment; older hosts never send them.
 type entriesEnvelope struct {
-	Scope   audience `json:"scope,omitempty"`
-	Topic   string   `json:"topic,omitempty"`
-	SpaceID string   `json:"space_id,omitempty"`
+	Project    string   `json:"project,omitempty"`
+	Visibility audience `json:"visibility,omitempty"`
+	Scope      audience `json:"scope,omitempty"`
+	Topic      string   `json:"topic,omitempty"`
+	SpaceID    string   `json:"space_id,omitempty"`
 	wire.MemoryEntriesParams
 	ContractVersion      int    `json:"contract_version,omitempty"`
 	DatasetID            string `json:"dataset_id,omitempty"`
 	IncludeAssistantOnly bool   `json:"include_assistant_only,omitempty"`
 }
 
-// entriesAnswer carries the negotiation ack on every successful v2 page.
-// The embedded v1 result keeps every published field and encoding unchanged.
+type entryLabels struct {
+	Space      string `json:"space"`
+	Project    string `json:"project,omitempty"`
+	Visibility string `json:"visibility"`
+}
+
 type entriesAnswer struct {
+	labels []entryLabels
 	wire.MemoryEntriesResult
 	ContractVersion int    `json:"contract_version,omitempty"`
 	DatasetID       string `json:"dataset_id,omitempty"`
+}
+
+// Add private v2 labels without changing the published v1 SDK shape.
+func (a entriesAnswer) MarshalJSON() ([]byte, error) {
+	type plain entriesAnswer
+	if a.labels == nil {
+		return json.Marshal(plain(a))
+	}
+	type labeled struct {
+		wire.MemoryEntry
+		entryLabels
+	}
+	entries := make([]labeled, len(a.Entries))
+	for i, e := range a.Entries {
+		entries[i] = labeled{e, a.labels[i]}
+	}
+	return json.Marshal(struct {
+		plain
+		Entries []labeled `json:"entries"`
+	}{plain(a), entries})
 }
 
 // entries keeps the v1 entry point used by the live integration test and
@@ -557,32 +602,11 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 			return out, nil
 		}
 	}
-	spaceID := p.Space
-	if env.SpaceID != "" {
-		if spaceID != "" && spaceID != env.SpaceID {
-			return out, errDenied
-		}
-		spaceID = env.SpaceID
+	a, err := e.entriesAccess(env)
+	if err != nil {
+		return out, err
 	}
-	if env.Topic != "" && !validCoordinate(env.Topic) {
-		return out, errDenied
-	}
-	if env.Scope != "" {
-		if !v2 {
-			return out, errDenied
-		}
-		var err error
-		spaceID, err = scopeSpace(string(env.Scope), spaceID)
-		if err != nil {
-			return out, err
-		}
-	}
-	if spaceID == "" {
-		spaceID = "main"
-	}
-	if !spacePattern.MatchString(spaceID) {
-		return out, invalid("Invalid memory space.")
-	}
+	spaceID := a.SpaceID
 	query := strings.TrimSpace(p.Query)
 	// A semantic entries page always needs a query. The host's unfiltered pool
 	// refresh sends no query and stays empty; it must not become a broad
@@ -590,40 +614,10 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	if query == "" {
 		return out, nil
 	}
-	mainSpaceGranted := spaceID == "main"
 	// The adapter projects facts only; an explicit non-fact layer cannot be
 	// answered from these records.
 	if len(p.Layers) > 0 && !slices.Contains(p.Layers, "fact") {
 		return out, nil
-	}
-	a := access{partition: e.configuredPartition(spaceID), Visibility: []string{"shared_with_workers"}}
-	a.topic = env.Topic
-	if env.Scope != "" {
-		a.allTopics = len(p.Projects) == 0 && env.Topic == ""
-		if env.Topic != "" {
-			if len(p.Projects) > 0 && !slices.Contains(p.Projects, env.Topic) {
-				return out, errDenied
-			}
-			a.Scopes = append(a.Scopes, scope{"project", env.Topic}, scope{"direction", env.Topic})
-		}
-	}
-	if env.Scope == "owner" || (env.Scope == "" && v2 && mainSpaceGranted && env.IncludeAssistantOnly) {
-		a.Visibility = []string{"shared_with_workers", "assistant_only"}
-	}
-	if mainSpaceGranted || env.Scope != "" {
-		a.Scopes = append(a.Scopes, scope{Kind: "global", ID: "main"})
-	}
-	seenProjects := map[string]bool{}
-	for _, project := range p.Projects {
-		s := scope{Kind: "project", ID: project}
-		if !s.valid() {
-			return out, invalid("Invalid project coordinate.")
-		}
-		if seenProjects[project] || env.Scope != "" && env.Topic != "" {
-			continue
-		}
-		seenProjects[project] = true
-		a.Scopes = append(a.Scopes, s)
 	}
 	if len(a.Scopes) == 0 {
 		return out, nil
@@ -638,6 +632,7 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 		return out, &ext.Error{Code: "not_ready", Message: "Hindsight recall is temporarily unavailable."}
 	}
 	entries := []wire.MemoryEntry{}
+	var labels []entryLabels
 	for i, c := range res.Candidates {
 		// A legacy host can only recheck a single source and cannot
 		// distinguish a synthesis from a fact.
@@ -650,7 +645,7 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 		if origin == "main" {
 			origin = ""
 		}
-		entry := wire.MemoryEntry{Topic: c.topic, ID: "hs-" + digest([]any{a.partition, c.ID}), Text: c.Text, Status: "active", OriginSpace: origin, Categories: c.Categories, Layer: "fact", Domain: "work", Rank: 1000 - i, SourceRef: c.Sources[0].ID}
+		entry := wire.MemoryEntry{Topic: c.Topic, ID: "hs-" + digest([]any{a.partition, c.ID}), Text: c.Text, Status: "active", OriginSpace: origin, Categories: c.Categories, Layer: "fact", Domain: "work", Rank: 1000 - i, SourceRef: c.Sources[0].ID}
 		if observation {
 			entry.Observation = true
 			for _, source := range c.Sources {
@@ -659,17 +654,20 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 				}
 			}
 		}
-		if c.Scope.Kind == "project" {
+		if c.Project != "" {
 			// Project facts keep their explicit applicability line and subject.
-			entry.Where = &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: wire.MemoryPlaceID(c.Scope.ID)}}}
-			if utf8.RuneCountInString(c.Scope.ID) <= 80 {
-				entry.Subjects = []string{c.Scope.ID}
+			entry.Where = &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: wire.MemoryPlaceID(c.Project)}}}
+			if utf8.RuneCountInString(c.Project) <= 80 {
+				entry.Subjects = []string{c.Project}
 			}
 		}
 		entries = append(entries, entry)
+		if v2 {
+			labels = append(labels, entryLabels{spaceID, c.Project, canonicalVisibility(c.Visibility)})
+		}
 	}
 	start := 0
-	fingerprint := digest([]any{env.ContractVersion, env.DatasetID, env.Scope, env.Topic, spaceID, a.Visibility, a.Scopes, p.Query, p.Domain, p.Layers, entries})
+	fingerprint := digest([]any{env.ContractVersion, env.DatasetID, env.Scope, env.Project, env.Visibility, env.Topic, spaceID, a.Visibility, a.Scopes, p.Query, p.Domain, p.Layers, entries, labels})
 	if p.After != "" {
 		version, offset, ok := strings.Cut(p.After, ":")
 		n, err := strconv.Atoi(offset)
@@ -681,6 +679,9 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	// Bound even a page of large UTF-8 entries below the v1 one-megabyte limit.
 	end := min(start+p.Limit, len(entries), start+40)
 	out.Entries = entries[start:end]
+	if v2 {
+		out.labels = labels[start:end]
+	}
 	if end < len(entries) {
 		out.HasMore, out.After = true, fingerprint+":"+strconv.Itoa(end)
 	}
@@ -700,4 +701,146 @@ func validEntryLayer(layer string) bool {
 		return true
 	}
 	return false
+}
+
+// entriesAccess derives the grant once for both v2 read methods.
+func (e *engine) entriesAccess(env entriesEnvelope) (access, error) {
+	p := env.MemoryEntriesParams
+	v2 := env.ContractVersion == 2
+	spaceID := p.Space
+	if env.SpaceID != "" {
+		if spaceID != "" && spaceID != env.SpaceID {
+			return access{}, errDenied
+		}
+		spaceID = env.SpaceID
+	}
+	if env.Topic != "" && !validCoordinate(env.Topic) {
+		return access{}, errDenied
+	}
+	if env.Scope != "" {
+		if !v2 {
+			return access{}, errDenied
+		}
+		var err error
+		spaceID, err = scopeSpace(string(env.Scope), spaceID)
+		if err != nil {
+			return access{}, err
+		}
+	}
+	if spaceID == "" {
+		spaceID = "main"
+	}
+	if !spacePattern.MatchString(spaceID) {
+		return access{}, invalid("Invalid memory space.")
+	}
+	mainSpaceGranted := spaceID == "main"
+	a := access{partition: e.configuredPartition(spaceID), Visibility: []string{"shared"}, topic: env.Topic}
+	a.separate = env.Project != "" || env.Visibility != ""
+	if a.separate && !v2 {
+		return access{}, errDenied
+	}
+	if env.Project != "" {
+		if !validCoordinate(env.Project) || len(p.Projects) > 0 && !slices.Contains(p.Projects, env.Project) {
+			return access{}, errDenied
+		}
+		p.Projects = []string{env.Project}
+	}
+	owner := env.Scope == "owner" || env.Scope == "" && v2 && mainSpaceGranted && env.IncludeAssistantOnly
+	if env.Visibility != "" {
+		switch canonicalVisibility(string(env.Visibility)) {
+		case "shared":
+			owner = false
+		case "private":
+			if env.Scope != "" && env.Scope != "owner" || strings.HasPrefix(spaceID, "guest-") {
+				return access{}, errDenied
+			}
+			owner = true
+		default:
+			return access{}, errDenied
+		}
+	}
+	if owner {
+		a.Visibility = []string{"shared", "private"}
+		if !a.separate && env.Scope == "" {
+			// The legacy assistant flag did not grant owner-only records.
+			a.Visibility = []string{"shared", "assistant_only"}
+		}
+	}
+	if a.separate {
+		a.projects = p.Projects
+		a.globalOnly = !owner && len(a.projects) == 0
+		a.allTopics = owner && len(a.projects) == 0
+	} else if env.Scope != "" {
+		a.allTopics = len(p.Projects) == 0 && env.Topic == ""
+		if env.Topic != "" {
+			if len(p.Projects) > 0 && !slices.Contains(p.Projects, env.Topic) {
+				return access{}, errDenied
+			}
+			a.Scopes = append(a.Scopes, scope{"project", env.Topic}, scope{"direction", env.Topic})
+		}
+	}
+	if mainSpaceGranted || env.Scope != "" || a.separate {
+		a.Scopes = append(a.Scopes, scope{"global", "main"})
+	}
+	seenProjects := map[string]bool{}
+	for _, project := range p.Projects {
+		sc := scope{"project", project}
+		if !sc.valid() {
+			return access{}, invalid("Invalid project coordinate.")
+		}
+		if seenProjects[project] || !a.separate && env.Scope != "" && env.Topic != "" {
+			continue
+		}
+		seenProjects[project] = true
+		a.Scopes = append(a.Scopes, sc)
+	}
+
+	return a, nil
+}
+
+func (e *engine) recallRPC(ctx context.Context, raw json.RawMessage) (any, error) {
+	var header struct {
+		Visibility json.RawMessage `json:"visibility"`
+		OwnerID    string          `json:"owner_id"`
+		MaxTokens  int             `json:"max_tokens"`
+	}
+	if json.Unmarshal(raw, &header) != nil || header.OwnerID != e.cfg.OwnerID {
+		return nil, errDenied
+	}
+	if len(header.Visibility) > 0 && header.Visibility[0] == '[' {
+		// Older lifecycle callers supply explicit arrays of scopes and grants.
+		var legacy struct {
+			recallRequest
+			Space   string `json:"space"`
+			Project string `json:"project"`
+			Topic   string `json:"topic"`
+		}
+		if json.Unmarshal(raw, &legacy) != nil || legacy.Space != "" && legacy.Space != legacy.SpaceID {
+			return nil, errDenied
+		}
+		if legacy.Project != "" {
+			if !validCoordinate(legacy.Project) {
+				return nil, errDenied
+			}
+			legacy.projects = []string{legacy.Project}
+		}
+		legacy.topic = legacy.Topic
+		legacy.separate = legacy.Project != "" || legacy.Topic != ""
+		return e.recall(ctx, legacy.recallRequest)
+	}
+	var env entriesEnvelope
+	if json.Unmarshal(raw, &env) != nil || env.DatasetID != e.cfg.DatasetID || env.Visibility == "" {
+		return nil, errDenied
+	}
+	a, err := e.entriesAccess(env)
+	if err != nil {
+		return nil, err
+	}
+	result, err := e.recall(ctx, recallRequest{access: a, Query: env.Query, Limit: env.Limit, MaxTokens: header.MaxTokens})
+	for i := range result.Candidates {
+		c := &result.Candidates[i]
+		c.Visibility = canonicalVisibility(c.Visibility)
+		c.Space = a.SpaceID
+	}
+	return result, err
 }

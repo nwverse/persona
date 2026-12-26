@@ -30,7 +30,7 @@ var authorManifest []byte
 var manifest = pluginkit.PackagedManifest(authorManifest)
 
 const extensionID = "hindsight-memory"
-const version = "0.1.17"
+const version = "0.1.18"
 
 func protocolManifest(raw []byte) []byte {
 	var fields map[string]json.RawMessage
@@ -140,11 +140,26 @@ func settingsCheck(ctx context.Context, method string, raw json.RawMessage) (any
 }
 
 type receiptRequest struct {
+	Space   string `json:"space,omitempty"`
+	Project string `json:"project,omitempty"`
+	Topic   string `json:"topic,omitempty"`
 	access
 	OperationID string `json:"operation_id"`
 }
 
 func (e *engine) operationReceipt(ctx context.Context, p receiptRequest) (receipt, error) {
+	if p.Space != "" {
+		if p.SpaceID != "" && p.SpaceID != p.Space {
+			return receipt{}, errDenied
+		}
+		p.SpaceID = p.Space
+	}
+	if p.SpaceID == "" {
+		p.SpaceID = "main"
+	}
+	for i, v := range p.Visibility {
+		p.Visibility[i] = canonicalVisibility(v)
+	}
 	if err := p.access.validate(); err != nil {
 		return receipt{}, err
 	}
@@ -158,7 +173,13 @@ func (e *engine) operationReceipt(ctx context.Context, p receiptRequest) (receip
 		return receipt{}, err
 	}
 	defer b.close()
+	matches := func(d documentRecord) bool {
+		return (p.Project == "" || p.Project == d.projectID()) && (p.Topic == "" || p.Topic == d.knowledgeTopic())
+	}
 	if r, ok := b.state.Receipts[p.OperationID]; ok {
+		if !matches(b.state.Documents[r.Result.DocumentID]) {
+			return receipt{}, errDenied
+		}
 		if !p.access.permits(r.Scope, r.Visibility) {
 			return receipt{}, errDenied
 		}
@@ -169,6 +190,9 @@ func (e *engine) operationReceipt(ctx context.Context, p receiptRequest) (receip
 	}
 	in := b.state.Intent
 	if in == nil || in.ID != p.OperationID || !p.access.permits(in.Scope, in.Visibility) {
+		return receipt{}, errDenied
+	}
+	if (p.Project != "" || p.Topic != "") && (in.Document == nil || !matches(*in.Document)) {
 		return receipt{}, errDenied
 	}
 	return b.pending("retry_operation"), nil
@@ -200,7 +224,7 @@ func (e *engine) handleMemory(ctx context.Context, method string, raw json.RawMe
 		return nil, ext.UnknownMethod("memory." + method)
 	}
 	methods := ext.Methods{
-		"forget": safeMethod(e.forget), "retain": e.retainRPC, "recall": safeMethod(e.recall),
+		"forget": safeMethod(e.forgetRPC), "retain": e.retainRPC, "recall": e.recallRPC,
 		"purge": safeMethod(e.purge), "receipt": safeMethod(e.operationReceipt),
 	}
 	return methods.For("memory")(ctx, method, raw)
@@ -216,9 +240,33 @@ func safeMethod[P, R any](f func(context.Context, P) (R, error)) ext.MethodFunc 
 	}
 }
 
+type forgetEnvelope struct {
+	ext.MemoryForgetParams
+	Space   string `json:"space,omitempty"`
+	Project string `json:"project,omitempty"`
+	Topic   string `json:"topic,omitempty"`
+}
+
+func (e *engine) forgetRPC(ctx context.Context, p forgetEnvelope) (ext.MemoryForgetResult, error) {
+	if p.Space != "" {
+		if p.SpaceID != "" && p.SpaceID != p.Space {
+			return ext.MemoryForgetResult{}, errDenied
+		}
+		p.SpaceID = p.Space
+	}
+	if p.SpaceID == "" {
+		p.SpaceID = "main"
+	}
+	return e.forgetScoped(ctx, p.MemoryForgetParams, p.Project, p.Topic)
+}
+
+func (e *engine) forget(ctx context.Context, p ext.MemoryForgetParams) (ext.MemoryForgetResult, error) {
+	return e.forgetScoped(ctx, p, "", "")
+}
+
 // forget translates a portable source coordinate into provider-specific
 // lineage checks. Never report a missing count as zero.
-func (e *engine) forget(ctx context.Context, p ext.MemoryForgetParams) (ext.MemoryForgetResult, error) {
+func (e *engine) forgetScoped(ctx context.Context, p ext.MemoryForgetParams, project, topic string) (ext.MemoryForgetResult, error) {
 	part := partition{p.OwnerID, p.SpaceID, p.DatasetID}
 	src := sourceRef(p.Source)
 	sc := scope(p.Scope)
@@ -235,6 +283,12 @@ func (e *engine) forget(ctx context.Context, p ext.MemoryForgetParams) (ext.Memo
 	doc, known := b.state.Documents[id]
 	active := b.state.Intent != nil && b.state.Intent.DocumentID == id
 	b.close()
+	if known && !doc.Purged && (project != "" && project != doc.projectID() || topic != "" && topic != doc.knowledgeTopic()) {
+		return result, errConflict
+	}
+	if known && canonicalVisibility(doc.Visibility) == canonicalVisibility(p.Visibility) {
+		p.Visibility = doc.Visibility
+	}
 	if known && (doc.Visibility != p.Visibility || doc.Scope != sc || doc.Source.Revision > src.Revision) {
 		return result, errConflict
 	}

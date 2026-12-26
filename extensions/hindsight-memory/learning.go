@@ -14,8 +14,11 @@ import (
 )
 
 type retainRequest struct {
-	Topic string `json:"topic,omitempty"`
-	Async bool   `json:"async,omitempty"`
+	fromRPC       bool
+	legacyProject string
+	Project       string `json:"project,omitempty"`
+	Topic         string `json:"topic,omitempty"`
+	Async         bool   `json:"async,omitempty"`
 	partition
 	OperationID string    `json:"operation_id"`
 	Source      sourceRef `json:"source"`
@@ -30,7 +33,7 @@ type retainRequest struct {
 var categoryPattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
 
 func (p retainRequest) validate() error {
-	if (p.Topic != "" && !validCoordinate(p.Topic)) || !p.Source.valid() || !p.Scope.valid() || !validVisibility(p.Visibility) || len(p.Categories) > 8 || strings.TrimSpace(p.Content) == "" || len(p.Content) > 1<<20 || len(p.Context) > 4096 {
+	if (p.Project != "" && !validCoordinate(p.Project)) || (p.Topic != "" && !validCoordinate(p.Topic)) || !p.Source.valid() || !p.Scope.valid() || !validVisibility(p.Visibility) || len(p.Categories) > 8 || strings.TrimSpace(p.Content) == "" || len(p.Content) > 1<<20 || len(p.Context) > 4096 {
 		return invalid("Retain requires a versioned source, explicit scope, visibility, categories, and bounded content.")
 	}
 	// A nil category list means the caller did not classify the source.
@@ -145,6 +148,9 @@ func (e *engine) retain(ctx context.Context, p retainRequest) (receipt, error) {
 	p.OperationID = ""
 	async := p.Async
 	p.Async = false
+	if p.fromRPC {
+		p = b.normalizeRetain(p, key, id)
+	}
 	fingerprint := digest(p)
 	if saved, ok := b.state.Receipts[key]; ok && saved.Result.Status == "failed" {
 		if saved.Fingerprint != fingerprint || saved.Scope != p.Scope || saved.Visibility != p.Visibility {
@@ -190,9 +196,9 @@ func (e *engine) retain(ctx context.Context, p retainRequest) (receipt, error) {
 			}
 		}
 	}
-	d := documentRecord{Topic: p.Topic, Source: p.Source, Scope: p.Scope, Visibility: p.Visibility, Categories: p.Categories, Digest: fingerprint, ContentHash: fmt.Sprintf("%x", sha256.Sum256([]byte(p.Content)))}
+	d := documentRecord{Project: p.Project, Topic: p.Topic, Source: p.Source, Scope: p.Scope, Visibility: p.Visibility, Categories: p.Categories, Digest: fingerprint, ContentHash: fmt.Sprintf("%x", sha256.Sum256([]byte(p.Content)))}
 	old, exists := b.state.Documents[id]
-	if exists && (old.Purged || old.Source.Revision > p.Source.Revision || old.Scope != p.Scope || old.Visibility != p.Visibility || !slices.Equal(old.Categories, p.Categories) || (old.Source.Revision == p.Source.Revision && old.Digest != fingerprint)) {
+	if exists && (old.Purged || old.Source.Revision > p.Source.Revision || old.Scope != p.Scope || canonicalVisibility(old.Visibility) != canonicalVisibility(p.Visibility) || old.projectID() != d.projectID() || !slices.Equal(old.Categories, p.Categories) || (old.Source.Revision == p.Source.Revision && old.Digest != fingerprint)) {
 		return receipt{}, errConflict
 	}
 	if r, replay, err := b.previous(key, fingerprint, p.Scope, p.Visibility); replay || err != nil {

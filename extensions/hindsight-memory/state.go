@@ -43,12 +43,25 @@ func (s scope) valid() bool {
 func (s scope) tag() string { return "persona-scope:" + digest(s) }
 
 func validVisibility(v string) bool {
-	return v == "assistant_only" || v == "shared_with_workers" || v == "owner_only"
+	return canonicalVisibility(v) != ""
+}
+
+func canonicalVisibility(v string) string {
+	switch v {
+	case "private", "assistant_only", "owner_only":
+		return "private"
+	case "shared", "shared_with_workers":
+		return "shared"
+	}
+	return ""
 }
 
 type access struct {
-	topic     string
-	allTopics bool
+	projects   []string
+	separate   bool
+	globalOnly bool
+	topic      string
+	allTopics  bool
 	partition
 	Scopes     []scope  `json:"scope"`
 	Visibility []string `json:"visibility"`
@@ -72,7 +85,7 @@ func (a access) validate() error {
 }
 
 func (a access) permits(s scope, visibility string) bool {
-	return (slices.Contains(a.Scopes, s) || a.allTopics && (s.Kind == "project" || s.Kind == "direction")) && slices.Contains(a.Visibility, visibility)
+	return (slices.Contains(a.Scopes, s) || a.allTopics && (s.Kind == "project" || s.Kind == "direction")) && (slices.Contains(a.Visibility, visibility) || slices.Contains(a.Visibility, canonicalVisibility(visibility)))
 }
 
 type sourceRef struct {
@@ -88,6 +101,7 @@ func (s sourceRef) valid() bool {
 func (s sourceRef) documentID() string { return "doc-" + digest([]string{s.ID, s.Segment}) }
 
 type documentRecord struct {
+	Project     string    `json:"project,omitempty"`
 	Topic       string    `json:"topic,omitempty"`
 	Source      sourceRef `json:"source"`
 	Scope       scope     `json:"scope"`
@@ -104,6 +118,9 @@ func (d documentRecord) committed() bool { return !d.Uncommitted && !d.Purged }
 
 func (d documentRecord) tags() []string {
 	tags := []string{managedTag, d.Scope.tag(), visibilityTag(d.Visibility), documentTag(d.Source.documentID())}
+	if d.Project != "" {
+		tags = append(tags, projectTag(d.Project))
+	}
 	if d.Topic != "" {
 		tags = append(tags, topicTag(d.Topic))
 	}

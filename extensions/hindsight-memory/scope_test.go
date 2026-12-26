@@ -148,7 +148,7 @@ func TestScopedMemoryObservationParents(t *testing.T) {
 		t.Fatal("mixed-topic observation passed")
 	}
 	a.topic = ""
-	if c, ok := b.candidate(a, obs, facts); !ok || c.topic != "" {
+	if c, ok := b.candidate(a, obs, facts); !ok || c.Topic != "" {
 		t.Fatal("unfiltered observation", c, ok)
 	}
 }
