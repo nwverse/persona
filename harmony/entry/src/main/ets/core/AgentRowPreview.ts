@@ -29,6 +29,47 @@ export function plainPreview(value: string): string {
     .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/!?\[([^\]]+)\]\([^)]*$/g, '$1').replace(/(\*\*|__|`)/g, '').replace(/\s+/g, ' ').trim();
 }
 
+export interface ReadableCardTitle {
+  readonly title: string;
+  readonly usedPreview: boolean;
+}
+
+/** Detects opaque worktree/session slugs (e.g. "agk-eaejlps9jlcfwrck8to9pm-uebaifer372ov-p-5dxu" or raw UUIDs)
+ *  while preserving human branch/PR titles like "fix-oauth-refresh-v2" or "release-2026-12-patch". */
+export function isOpaqueSlugTitle(value: string, sessionId: string = ''): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  if (sessionId && trimmed === sessionId.trim()) return true;
+  if (/\s/.test(trimmed) || trimmed.length < 16) return false;
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmed)) return true;
+  if (!/^[a-z0-9][a-z0-9_-]*$/i.test(trimmed)) return false;
+  const parts = trimmed.split(/[-_]/).filter((part: string) => part.length > 0);
+  if (parts.length < 2) return false;
+  return parts.some((part: string) =>
+    (part.length >= 12 && /[a-z]/i.test(part) && /\d/.test(part)) ||
+    (part.length >= 10 && /^[0-9a-f]+$/i.test(part))
+  );
+}
+
+/** Resolves a human-readable card title, promoting plainPreview when rawTitle is empty or an opaque machine slug. */
+export function readableCardTitle(
+  rawTitle: string,
+  rawPreview: string,
+  fallbackUntitled: string,
+  sessionId: string = ''
+): ReadableCardTitle {
+  const cleanTitle = rawTitle.trim();
+  const opaque = isOpaqueSlugTitle(cleanTitle, sessionId);
+  if (cleanTitle && !opaque) {
+    return { title: cleanTitle, usedPreview: false };
+  }
+  const preview = plainPreview(rawPreview);
+  if (preview) {
+    return { title: preview, usedPreview: true };
+  }
+  return { title: opaque ? fallbackUntitled : (cleanTitle || fallbackUntitled), usedPreview: false };
+}
+
 /** A failure notice without the warning sign some hosts start it with; the row has its own marks. */
 export function failurePreview(reason: string): string {
   return reason.trim().replace(/^[⚠️\s]+/, '').trim();

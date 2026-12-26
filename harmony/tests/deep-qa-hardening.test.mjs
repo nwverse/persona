@@ -232,4 +232,51 @@ test('iOS UI parity: truncated markdown links stripped, knowledge chips unclippe
 
   const subagentCardsSrc = fs.readFileSync(path.join(etsRoot, 'components/WorkflowSubagentCards.ets'), 'utf8');
   assert.match(subagentCardsSrc, /plainPreview\(this\.card\.lastText\)/);
+  assert.match(subagentCardsSrc, /readableCardTitle\(/);
+});
+
+test('Batch B (waves 126-131): readable subagent titles, top scrim, dual tab fades, grouped identity, code canvas & tray gutters', async () => {
+  const { isOpaqueSlugTitle, readableCardTitle } = await import('../entry/src/main/ets/core/AgentRowPreview.ts');
+  assert.equal(isOpaqueSlugTitle('agk-eaejlps9jlcfwrck8to9pm-uebaifer372ov-p-5dxu'), true);
+  assert.equal(isOpaqueSlugTitle('550e8400-e29b-41d4-a716-446655440000'), true);
+  assert.equal(isOpaqueSlugTitle('Fix Bazel cache'), false);
+  assert.equal(isOpaqueSlugTitle('cargo-ohos#6'), false);
+  assert.equal(isOpaqueSlugTitle('fix-oauth-refresh-v2'), false);
+  assert.equal(isOpaqueSlugTitle('feat-wave126-tab-fade'), false);
+  assert.equal(isOpaqueSlugTitle('release-2026-12-patch'), false);
+  assert.equal(isOpaqueSlugTitle('CVE-2026-12345-audit'), false);
+  const promoted = readableCardTitle(
+    'agk-eaejlps9jlcfwrck8to9pm-uebaifer372ov-p-5dxu',
+    '**已交付**可复制的离线验收工具。',
+    'Subagent task'
+  );
+  assert.equal(promoted.title, '已交付可复制的离线验收工具。');
+  assert.equal(promoted.usedPreview, true);
+  const emptyFallback = readableCardTitle('agk-eaejlps9jlcfwrck8to9pm-uebaifer372ov-p-5dxu', '```', 'Subagent task');
+  assert.equal(emptyFallback.title, 'Subagent task');
+  assert.equal(emptyFallback.usedPreview, false);
+  const human = readableCardTitle('Workflow Prompt Generator', 'Details', 'Subagent task');
+  assert.equal(human.title, 'Workflow Prompt Generator');
+  assert.equal(human.usedPreview, false);
+
+  const tabsSrc = fs.readFileSync(path.join(etsRoot, 'components/SessionSpaceTabs.ets'), 'utf8');
+  assert.match(tabsSrc, /canFadeLeading/);
+  assert.match(tabsSrc, /colors:\s*\[\[Colors\.canvas,\s*0\],\s*\[Colors\.canvasFogStart,\s*1\]\]/);
+
+  const transcriptSrc = fs.readFileSync(path.join(etsRoot, 'components/ConversationTranscriptList.ets'), 'utf8');
+  assert.match(transcriptSrc, /\.position\(\{\s*x:\s*0,\s*y:\s*0\s*\}\)/);
+
+  const codeSrc = fs.readFileSync(path.join(etsRoot, 'components/ConversationCode.ets'), 'utf8');
+  assert.match(codeSrc, /\.backgroundColor\(Colors\.codeCanvas\)/);
+  assert.match(codeSrc, /\.scrollBar\(BarState\.Off\)/);
+
+  const gaugeSrc = fs.readFileSync(path.join(etsRoot, 'components/ContextUsageGauge.ets'), 'utf8');
+  assert.match(gaugeSrc, /\.backgroundColor\(Colors\.divider\)/);
+
+  const approvalSrc = fs.readFileSync(path.join(etsRoot, 'components/AssistantApprovalCard.ets'), 'utf8');
+  assert.match(approvalSrc, /reviewVerdictGlyph\(/);
+  assert.match(approvalSrc, /reviewVerdictWash\(/);
+
+  const traySrc = fs.readFileSync(path.join(etsRoot, 'components/AssistantTrayPanel.ets'), 'utf8');
+  assert.match(traySrc, /\.padding\(\{\s*left:\s*Tokens\.page,\s*right:\s*Tokens\.page,\s*top:\s*8,\s*bottom:\s*8\s*\}\)/);
 });
