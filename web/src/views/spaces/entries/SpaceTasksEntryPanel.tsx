@@ -15,7 +15,8 @@ import {
   type SpaceTopicPolicy,
 } from "../../../lib/space-entries";
 import { Button, toast } from "../../../ui/atoms";
-import { Empty, Field, IconTile, Segmented, Switch, Tag, inputClass, textareaClass } from "../../assistant/parts";
+import { Field, IconTile, Segmented, Switch, Tag, inputClass, textareaClass } from "../../assistant/parts";
+import { Empty } from "../../assistant/empty";
 import { TASK_INTERVAL_OPTIONS } from "./labels";
 import { PanelError, PanelLoading } from "./EntryBits";
 

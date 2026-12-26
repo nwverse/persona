@@ -1062,9 +1062,6 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	if schedulesPausedOf(beforeTodoSettings) != schedulesPausedOf(saved) {
 		s.schedule().WakeSchedule() // re-check the due list immediately on pause and resume
 	}
-	if strengthAtlasChanged {
-		s.healthStrengthAtlasChanged(ctx)
-	}
 	if in.OutboundVoiceGate != nil || in.OutboundDocBriefMode != nil || in.ApprovalInlinePreview != nil || in.ApprovalInlinePreviewMaxChars != nil {
 		s.mcpChanges.Notify()
 		_, _ = s.invalidateAssistantLark(ctx)

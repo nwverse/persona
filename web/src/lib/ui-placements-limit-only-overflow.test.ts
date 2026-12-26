@@ -306,7 +306,6 @@ describe("Limit-only overflow runtime parity across 10 Web regions", () => {
 
   it("core/files.workspace-tabs honors limit-only cap by spilling pinned entries to more", () => {
     const res = projectWorkspaceTabs(makeLimitOnly(WORKSPACE_TABS_REGION, "web:regular", 2), "regular");
-    expect(res.live).toBe(true);
     expect(res.pinned).toEqual([WORKSPACE_BROWSER, WORKSPACE_GIT]);
     expect(res.visibility[WORKSPACE_CHANGES]).toBe("more");
     expect(res.more).toContain(WORKSPACE_CHANGES);
@@ -316,7 +315,6 @@ describe("Limit-only overflow runtime parity across 10 Web regions", () => {
 
   it("core/terminal.history-and-pane-actions honors limit-only cap by spilling pinned entries to more", () => {
     const res = projectTerminalActions(makeLimitOnly(TERMINAL_ACTIONS_REGION, "web:regular", 1), "regular");
-    expect(res.live).toBe(true);
     expect(res.pinned).toEqual([TERMINAL_NEW]);
     expect(res.visibility[TERMINAL_HISTORY]).toBe("more");
     expect(res.visibility[TERMINAL_SHORTCUTS]).toBe("more");

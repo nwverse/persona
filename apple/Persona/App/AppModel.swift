@@ -3027,7 +3027,7 @@ final class AppModel {
         if key.sessionID == assistantMain?.sessionID, assistantConfig?.mainBackgroundToNotifications == true {
             return nil
         }
-        guard let target = key.group.flatMap({ link($0) }) ?? hub else { return nil }
+        guard let target = link(key.group) ?? hub else { return nil }
         return target.activeTimelinePolicy(historySupportsFoldClasses: historySupportsFoldClasses(for: key.group))
     }
 
@@ -9076,7 +9076,8 @@ enum AppTab: String, Hashable {
 }
 
 struct Toast: Identifiable, Equatable {
-    enum Style { case info, success, error }
+    /// `later`: it has not happened yet and will by itself.
+    enum Style { case info, success, error, later }
     /// A button on the toast (Undo): it runs, and the toast goes.
     struct Action {
         let title: String

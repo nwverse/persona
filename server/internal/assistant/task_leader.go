@@ -921,10 +921,9 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	var criteriaErr, findingErr, autoReviewErr, resumedErr error
 	var autoDisposition *assistantwire.AutoReviewDisposition
 	var delivery *reviewDelivery
-	var readonly bool
 	if verdict == reviewAccepted {
 		var err error
-		if readonly, err = s.readonlyStage(ctx, t.ID); err != nil {
+		if _, err = s.readonlyReportStage(ctx, t.ID); err != nil {
 			return "", err
 		}
 		if delivery, err = s.qualifyDelivery(ctx, t); err != nil {
@@ -954,7 +953,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	if verdict == reviewAccepted || verdict == reviewCancelled {
 		guard = func(cur Todo) bool {
 			if curOpen = cur.DoneAt == nil; curOpen && verdict == reviewAccepted {
-				if findingErr = cur.requireMatterReport(readonly); findingErr == nil {
+				if findingErr = s.requireMatterReport(ctx, cur); findingErr == nil {
 					findingErr = deliveryHoldAcceptError(cur, "", false, false, true, note, a.Reason)
 				}
 				if findingErr == nil {

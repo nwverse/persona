@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/nwverse/persona-extensions/pluginkit"
 	"github.com/nwverse/persona/sdk/go/ext"
@@ -76,7 +77,7 @@ func runPreview(args []string) error {
 	a.store = openStore(data, log.Printf)
 	mux := http.NewServeMux()
 	mux.Handle("/", a.previewHandler())
-	srv := &http.Server{Addr: *addr, Handler: mux}
+	srv := newPreviewServer(*addr, mux)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	go func() {
@@ -89,4 +90,15 @@ func runPreview(args []string) error {
 		return nil
 	}
 	return err
+}
+
+func newPreviewServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 }

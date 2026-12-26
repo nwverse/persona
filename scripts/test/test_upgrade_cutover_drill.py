@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import re
 import signal
 import stat
 import subprocess
@@ -33,6 +34,49 @@ class UpgradeCutoverDrillTest(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             drill.parse_args(scenario + ["--to-bin", "candidate"])
 
+    def test_protocol_3_takes_stable_binaries_and_builds_its_candidate(self):
+        scenario = ["--scenario", "client-protocol-3"]
+        args = drill.parse_args(scenario + ["--from-bin", "stable", "--bridge-bin", "bridge"])
+        self.assertEqual((args.from_bin, args.bridge_bin), (Path("stable"), Path("bridge")))
+        for bad in (scenario + ["--to-bin", "candidate"], ["--bridge-bin", "bridge"],
+                    ["--scenario", "client-compat", "--bridge-bin", "bridge"]):
+            with self.subTest(bad=bad), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                drill.parse_args(bad)
+
+    def test_protocol_3_uses_the_checkout_as_the_bridge_only_at_floor_2(self):
+        class Building(Exception):
+            """prepare got past its checks."""
+
+        scenario = ["--scenario", "client-protocol-3"]
+        supplied = scenario + ["--bridge-bin", "bridge"]
+        for floor, argv, stops in ((0, scenario, True), (1, scenario, True), (2, scenario, False), (3, scenario, True),
+                                   (0, supplied, False), (3, supplied, False)):
+            expected = (drill.DrillError, f"client floor is {floor}.*--bridge-bin") if stops else (Building, "")
+            with self.subTest(floor=floor, argv=argv), patch.object(drill, "client_floor", return_value=floor), \
+                    patch.object(drill, "clean_environment", side_effect=Building), self.assertRaisesRegex(*expected):
+                drill.prepare(Path("/drill"), drill.parse_args(argv), ("client-protocol-3",))
+
+    def test_a_readmitted_app_is_recorded_once_its_new_protocol_is_saved(self):
+        lab = drill.Lab.__new__(drill.Lab)
+        saved = ["", '{"other": {"client_protocol": 2}}', '{"phone": {"client_protocol": 3}}',
+                 '{"phone": {"client_protocol": 2}}']
+        with patch.object(lab, "sql", side_effect=saved) as read, patch.object(drill.time, "sleep"):
+            lab.wait_recorded({"id": "phone"}, 2)
+        self.assertEqual(read.call_count, len(saved))
+
+    def test_a_supplied_release_must_be_the_build_of_its_own_stable_tag(self):
+        commit = "a" * 40
+
+        def runner(version, detail="channel release, build 209901010000", tagged=commit):
+            return lambda name, argv, **_: f"{version}\n{detail}\n" if name == "release-identity" else tagged + "\n"
+
+        self.assertEqual(drill.stable_release(runner("0.27.0"), Path("personad"), commit),
+                         drill.build_metadata("0.27.0", 209901010000, commit))
+        for run in (runner("0.27.0-beta.1"), runner("0.27.0", "channel dev, build 209901010000"),
+                    runner("0.27.0", tagged="b" * 40)):
+            with self.assertRaises(drill.DrillError):
+                drill.stable_release(run, Path("personad"), commit)
+
     def test_the_hub_accepts_the_app_version_that_the_drill_states(self):
         self.assertGreaterEqual(drill.CLIENT_PROTOCOL, drill.client_floor(), "raise CLIENT_PROTOCOL with the floor")
 
@@ -42,7 +86,7 @@ class UpgradeCutoverDrillTest(unittest.TestCase):
             drill.prepare(Path("/drill"), drill.parse_args(["--scenario", "client-compat"]), ("client-compat",))
 
     def test_every_scenario_states_its_app_version(self):
-        for scenario in (*drill.SCENARIOS, "history", "client-compat"):
+        for scenario in (*drill.SCENARIOS, "history", *drill.CLIENT_FLOORS):
             with self.subTest(scenario=scenario):
                 lab = drill.Lab.__new__(drill.Lab)
                 lab.scenario, lab.token, lab.url = scenario, "token", "http://127.0.0.1:1"
@@ -51,10 +95,11 @@ class UpgradeCutoverDrillTest(unittest.TestCase):
                     lab.api("/api/v1/health")
                     lab.api("/api/v1/health", protocol=1)
                 stated = [call.args[0].get_header("X-persona-client-protocol") for call in sent.call_args_list]
-                self.assertEqual(stated, [str(drill.CLIENT_PROTOCOL), "1"])
+                app = drill.CLIENT_FLOORS.get(scenario, drill.CLIENT_PROTOCOL)
+                self.assertEqual(stated, [str(app), "1"])
                 with patch.object(lab, "spawn") as spawned, patch.object(drill, "wait"):
                     lab.watch()
-                self.assertIn(f"client_protocol={drill.CLIENT_PROTOCOL}&", spawned.call_args.args[1][1])
+                self.assertIn(f"client_protocol={app}&", spawned.call_args.args[1][1])
 
     def test_a_release_may_add_its_client_floor_to_the_policy_and_nothing_else(self):
         self.assertTrue(drill.declares_policy({**drill.POLICY, "client": {"min_client_protocol": 2}}))
@@ -88,10 +133,15 @@ class UpgradeCutoverDrillTest(unittest.TestCase):
 
     def test_client_overlay_only_replaces_protocol_declarations(self):
         source = drill.ROOT / "server/internal/proto/features_protocol.go"
-        with tempfile.TemporaryDirectory() as directory:
-            replacements = drill.read_json(drill.overlay(Path(directory), client=True))["Replace"]
-            self.assertTrue(source.is_file())
-            self.assertEqual(replacements, {str(source): str(drill.FIXTURE / "protocol.go")})
+
+        def constants(path):
+            return dict(re.findall(r"^\s*(\w+)\s*=\s*(\d+)$", path.read_text(), re.MULTILINE))
+
+        for floor, fixture in ((2, "protocol.go"), (3, "protocol3.go")):
+            with self.subTest(floor=floor), tempfile.TemporaryDirectory() as directory:
+                replacements = drill.read_json(drill.overlay(Path(directory), client=floor))["Replace"]
+                self.assertEqual(replacements, {str(source): str(drill.FIXTURE / fixture)})
+                self.assertEqual(constants(drill.FIXTURE / fixture), {**constants(source), "MinClientProtocol": str(floor)})
 
     def test_controlled_overlay_keeps_the_real_step_and_planner(self):
         internal = drill.ROOT / "server/internal"
@@ -143,6 +193,10 @@ class UpgradeCutoverDrillTest(unittest.TestCase):
         status = {"risk": "client_compat_warning", "newly_incompatible_count": 1, "affected_clients": [row]}
         view = {"upgrade": status, "confirm_client_compat": "proof"}
         self.assertEqual(drill.warning(view, ["tablet"]), "proof")
+        both = dict(status, newly_incompatible_count=2, affected_clients=[row, dict(row, name="phone", platform="ios")])
+        self.assertEqual(drill.warning(dict(view, upgrade=both), ["tablet", "phone"], ("android", "ios")), "proof")
+        with self.assertRaises(drill.DrillError):
+            drill.warning(dict(view, upgrade=both), ["tablet", "phone"])
         for change in ({"risk": "hard_block"}, {"newly_incompatible_count": 2}, {"affected_clients": [row, row]},
                        {"affected_clients": [dict(row, name="phone")]}, {"affected_clients": [dict(row, build="146")]}):
             with self.subTest(change=change), self.assertRaises(drill.DrillError):
@@ -156,6 +210,8 @@ class UpgradeCutoverDrillTest(unittest.TestCase):
                  "protocol": 1, "min_client_protocol": 2, "min_app_build": 0}
         refusal, close = {"type": "error", "code": "app_too_old"}, {"close": 1008}
         self.assertTrue(drill.rejection([hello, refusal, close], build))
+        self.assertFalse(drill.rejection([hello, refusal, close], build, 3))
+        self.assertTrue(drill.rejection([dict(hello, min_client_protocol=3), refusal, close], build, 3))
         for frames in ([dict(hello, event_seq=1), refusal, close], [hello, {"type": "read_settings"}, refusal, close],
                        [hello, dict(refusal, code="unauthorized"), close], [hello, refusal, {"close": 1000}],
                        [hello, close], [refusal, hello, close]):
@@ -186,6 +242,13 @@ class UpgradeCutoverDrillTest(unittest.TestCase):
         self.assertEqual(drill.confirmation_history([{"to_build": 1}, retry], 2), before)
         for changed in ([row, retry], [dict(retry, ended="t2")], [dict(retry, result="failed")], []):
             self.assertNotEqual(drill.confirmation_history(changed, 2), before)
+
+    def test_only_a_managers_own_feature_record_may_differ_after_going_back(self):
+        before = {"notes": "kept", "unknown": None, "feature_seen_stage": {"a": "beta"}}
+        restarted = {"notes": "kept", "unknown": None, "feature_seen_stage": {"b": "dev"}, "feature_kept_previous": ["a"]}
+        self.assertEqual(drill.owner_settings(restarted), drill.owner_settings(before))
+        for changed in (dict(before, notes="lost"), {"notes": "kept"}, dict(before, added=1)):
+            self.assertNotEqual(drill.owner_settings(changed), drill.owner_settings(before))
 
     def test_web_cleanup_blocker_releases_detached_directory_after_failure(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -396,16 +396,19 @@ type todoStage struct {
 	ReadonlyAt time.Time `json:"readonly_at,omitzero"`
 	// ReadonlyOrigin marks that this to-do ever started read-only. Unlike Readonly, a writable successor does not
 	// clear it, so later replanning cannot forget the owner-approval history.
-	ReadonlyOrigin bool                   `json:"readonly_origin,omitempty"`
-	Change         bool                   `json:"change,omitempty"`
-	PR             string                 `json:"pr,omitempty"`
-	PRs            []string               `json:"prs,omitempty"`      // the PRs named before PR, newest last, at most stagePRsKept (#6507)
-	Delivery       *TodoDelivery          `json:"delivery,omitempty"` // delivery.go
-	Deploy         *deployWatch           `json:"deploy,omitempty"`   // deploy_check.go: held until the running hub has the work
-	Deployments    map[string]deployWatch `json:"deployments,omitempty"`
-	Verified       bool                   `json:"verified,omitempty"`  // explicit acceptance outranks delivery and reply keywords
-	Check          *TodoCheck             `json:"check,omitempty"`     // task_check.go
-	PRStatus       *TodoPRStatus          `json:"pr_status,omitempty"` // Observed forge facts, not a task state.
+	ReadonlyOrigin bool `json:"readonly_origin,omitempty"`
+	// NoReportChannelSessions lists "<machine>/<session>" keys explicitly confirmed at dispatch to lack a verified
+	// scoped reporting entry (neither MCP nor a verified CLI executable). Omitted or unmarked sessions stay fail-closed.
+	NoReportChannelSessions []string               `json:"no_report_channel_sessions,omitempty"`
+	Change                  bool                   `json:"change,omitempty"`
+	PR                      string                 `json:"pr,omitempty"`
+	PRs                     []string               `json:"prs,omitempty"`      // the PRs named before PR, newest last, at most stagePRsKept (#6507)
+	Delivery                *TodoDelivery          `json:"delivery,omitempty"` // delivery.go
+	Deploy                  *deployWatch           `json:"deploy,omitempty"`   // deploy_check.go: held until the running hub has the work
+	Deployments             map[string]deployWatch `json:"deployments,omitempty"`
+	Verified                bool                   `json:"verified,omitempty"`  // explicit acceptance outranks delivery and reply keywords
+	Check                   *TodoCheck             `json:"check,omitempty"`     // task_check.go
+	PRStatus                *TodoPRStatus          `json:"pr_status,omitempty"` // Observed forge facts, not a task state.
 	// EarlierPRStatus: the same facts for the PRs in PRs, by URL (#7935): work that spans several PRs waits for merge
 	// while any of them is open, not only the last one named.
 	EarlierPRStatus map[string]TodoPRStatus      `json:"prs_status,omitempty"`
@@ -442,7 +445,7 @@ func (s *Service) putStages(ctx context.Context, stages map[string]todoStage) er
 
 // empty: st keeps nothing (its row can go).
 func (st todoStage) empty() bool {
-	return st.Stage == "" && st.Kind == "" && !st.Readonly && !st.ReadonlyOrigin && !st.Change && st.PR == "" && len(st.PRs) == 0 && st.Delivery == nil &&
+	return st.Stage == "" && st.Kind == "" && !st.Readonly && !st.ReadonlyOrigin && len(st.NoReportChannelSessions) == 0 && !st.Change && st.PR == "" && len(st.PRs) == 0 && st.Delivery == nil &&
 		st.Deploy == nil && len(st.Deployments) == 0 && !st.Verified && st.Check == nil && st.PRStatus == nil && len(st.EarlierPRStatus) == 0 && st.CreationRun == nil && !st.hasTaskRuntime()
 }
 
@@ -782,13 +785,20 @@ func (s *Service) loadStagesLocked(ctx context.Context) bool {
 // readonlyStage reads one persisted dispatch flag. A failed load must not
 // silently turn a read-only report into an ordinary one.
 func (s *Service) readonlyStage(ctx context.Context, id string) (bool, error) {
+	st, err := s.readonlyReportStage(ctx, id)
+	return st.Readonly, err
+}
+
+func (s *Service) readonlyReportStage(ctx context.Context, id string) (todoStage, error) {
 	b := &s.reports
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !s.loadStagesLocked(ctx) {
-		return false, fmt.Errorf("could not verify the task mode; retry the report or review")
+		return todoStage{}, fmt.Errorf("could not verify the task mode; retry the report or review")
 	}
-	return b.stages[id].Readonly, nil
+	st := b.stages[id]
+	st.NoReportChannelSessions = slices.Clone(st.NoReportChannelSessions)
+	return st, nil
 }
 
 // todoStages are the kept stages, for the todos as they are read.
