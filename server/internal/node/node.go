@@ -427,8 +427,8 @@ type Node struct {
 	machineFileWriteBeforeVerify func()                // test hook invoked before pre-rename re-verification
 	machineFilePreviewAfterRead  func()                // test hook invoked after preview read before post-read stat verification
 	copyBeforeTreeHook           func()                // test hook invoked in copyOne before copyTree
-	copyEng                      *filelocal.CopyEngine // pinned-root copy engine (filecopy_shell.go), made on first use
-	zipEng                       *filelocal.ZipEngine  // zip archive engine (zip_shell.go), made on first use
+	copyEng                      *filelocal.CopyEngine // pinned-root copy engine (filecopy_shell.go), made by New
+	zipEng                       *filelocal.ZipEngine  // zip archive engine (zip_shell.go), made by New
 
 	// droppedResume: herdr servers (ServerID) found too old to keep a resume command, each warned about once
 	// (herdrresume.go warnDroppedResume).
@@ -754,6 +754,7 @@ func New(version string, args ...any) (*Node, error) {
 		codices:             newCodexRegistry(),
 		runtimes:            newRuntimeRegistry(),
 	}
+	n.initFileEngines()
 	n.boot.node, n.boot.host = time.Now().UTC(), sysmon.BootTime()
 	// The screen-share module's per-node media service (live video, Phone Screen, RFB login). The host reads n's mux,
 	// logger, awake hold and screen sessions lazily (n.streams is built when the node starts serving), so it is safe to

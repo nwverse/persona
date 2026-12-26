@@ -155,6 +155,7 @@ func testNodeBeforePrepareHome(t testing.TB) (*Node, string) {
 		shellSettled: true, readyPoll: 20 * time.Millisecond,
 		// Work a turn leaves behind can log after its test ended (checkTurnUsage, once home is gone).
 		logger: log.New(io.Discard, "", 0)}
+	n.initFileEngines()
 	t.Cleanup(n.resumeWait.Wait)
 	t.Cleanup(n.cursor.hooksWait.Wait)
 	t.Cleanup(n.starts.close)
