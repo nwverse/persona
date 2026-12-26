@@ -270,6 +270,13 @@ func TestResumedRoundStopOtherWorkSinceTheRelease(t *testing.T) {
 			if got := roundStopOf(t, append(slices.Clone(whole), after...), &row, nil, ownerAt(3)); got.Refuses() {
 				t.Errorf("%s, %s, after this round's own end: %q", agent, name, got.reason())
 			}
+			stopHere := stopped
+			stopHere.TS = ownerAt(6)
+			for still, rest := range map[string][]proto.Item{"running": after[:2], "stopped": append(slices.Clone(after[:2]), stopHere), "ended": after} {
+				if got := roundStopOf(t, append([]proto.Item{ownerCall("c2", 1), ownerReply("a2", 1), ownerEnd("d2", "u2", 2)}, rest...), &row, nil, ownerAt(3)); got.Refuses() {
+					t.Errorf("%s, %s, %s now, after this round's own end, its prompt not on the page: %q", agent, name, still, got.reason())
+				}
+			}
 			if got := roundStopOf(t, append(append(slices.Clone(halfway), stop), after...), &row, nil, ownerAt(3)); !strings.Contains(got.reason(), "was interrupted") {
 				t.Errorf("%s, %s, after this round was stopped: %q", agent, name, got.reason())
 			}
@@ -299,10 +306,12 @@ func TestResumedRoundStopOtherWorkSinceTheRelease(t *testing.T) {
 
 // TestRoundStopReadsOnlyTheRoundsOwnTurn draws a worker's whole session: turns that begin with the user's message, a
 // notice that woke it, an image, an injected or typed-ahead message, or by itself, with or without an end, some from
-// before the round and some from after its release, and reads it as the node pages it. Whatever the mix:
+// before the round and some from after its release, and reads it as the node pages it, a turn longer than a page
+// without its beginning. Whatever the mix:
 //   - a round whose own last turn wrote and shows no end, or was stopped, is refused, whatever came after;
 //   - one whose own native end is on the page is accepted, whatever came after;
-//   - once a later message of the user's begins the page, nothing of the round is on it, and it is refused.
+//   - once a later message of the user's begins the page, nothing of the round is on it, and it is refused, as is a
+//     page that begins after the release.
 func TestRoundStopReadsOnlyTheRoundsOwnTurn(t *testing.T) {
 	const native, stopped, none = "native end", "stopped", "no end"
 	rapid.Check(t, func(t *rapid.T) {
@@ -312,6 +321,7 @@ func TestRoundStopReadsOnlyTheRoundsOwnTurn(t *testing.T) {
 			begin    time.Time
 			by, end  string
 			wrote    bool
+			late     bool // the turn before's end is written in it
 		}
 		var items []proto.Item
 		var turns []turn
@@ -369,6 +379,7 @@ func TestRoundStopReadsOnlyTheRoundsOwnTurn(t *testing.T) {
 				named = id
 				if before != "" && turns[n-1].end == none && rapid.Bool().Draw(t, "the turn before's end arrives late") {
 					add(proto.Item{Role: "system", Kind: "turn_duration", TurnDuration: &proto.TurnDuration{UserItemID: before}})
+					cur.late = true
 				}
 			}
 			ends := []string{native, stopped, none}
@@ -399,12 +410,17 @@ func TestRoundStopReadsOnlyTheRoundsOwnTurn(t *testing.T) {
 		}
 		own, later := turns[last], last < len(turns)-1
 
-		// The page: from the user's last message, as the node counts them, then from the last message of any kind.
+		// The page: from the user's last message, as the node counts them, or later when there is more than fits, then
+		// from the last message of any kind.
 		from := 0
 		for i, it := range items {
 			if transcript.IsPagePrompt(it) {
 				from = i
 			}
+		}
+		cut := from <= own.from && own.to-own.from > 1 && rapid.Bool().Draw(t, "the turn is longer than a page")
+		if cut {
+			from = rapid.IntRange(own.from+1, own.to-1).Draw(t, "the page begins with item")
 		}
 		_, page := turnread.SplitLastTurn(items[from:])
 		from = len(items) - len(page)
@@ -423,10 +439,17 @@ func TestRoundStopReadsOnlyTheRoundsOwnTurn(t *testing.T) {
 			wroteBefore = wroteBefore || tn.wrote && tn.to > from
 			openBefore = openBefore || tn.wrote && tn.to > from && tn.end != native
 		}
+		if cut = cut && from < own.to; cut {
+			own.wrote = slices.ContainsFunc(items[from:own.to], func(it proto.Item) bool { return it.Role == "assistant" || it.Kind == proto.KindToolResult })
+		}
 		want, why := false, ""
 		switch {
-		case from > own.from:
+		case from > own.from && !cut:
 			want, why = true, "none of the round's last turn is on the page"
+		case cut && own.late:
+			return // without the prompt on the page, nothing tells the earlier turn's end from this one's
+		case cut && len(released) > 0 && items[from].TS.After(released[0]):
+			want, why = true, "the page begins after the release"
 		case own.end == stopped && own.by == "wake" && !own.wrote:
 			return // settling reads a stop right after an end as the ended turn's, a notice between them or not (IsLateNativeAbortAfterTurnEnd)
 		case own.end == stopped:
