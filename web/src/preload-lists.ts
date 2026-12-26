@@ -1,7 +1,7 @@
 // Which files a lazy import's preload list names (docs/web/web.md "Vite 8 and its chunks"). Beside each lazy import Vite
 // writes the files the page needs, so that they load at once instead of one after the other. A chunk's own static
 // imports are loaded before its code runs, so its lists need not name them again: the browser fetches nothing for them,
-// and App's chunk, on the first screen, holds nearly four hundred lists that each named the same seven files.
+// and App's chunk, on the first screen, holds nearly four hundred lists, most of which named three to six such files.
 // Build time only.
 import type { Plugin } from "vite";
 
