@@ -14,6 +14,8 @@ interface Seen {
 }
 const NONE: ReadonlySet<string> = new Set();
 const rowsOf = (items: Items) => new Set(items.map((item) => item.id));
+/** The same rows, whether or not it is the same list. */
+const sameRows = (a: Items, b: Items) => a === b || a.length === b.length && a.every((item, i) => item.id === b[i]!.id);
 
 /** Rewritten is a transcript with another history token, or one whose last row is not there any more. */
 function follow(was: Seen, sid: string | undefined, items: Items, history: string | undefined): Seen {
@@ -30,7 +32,7 @@ function follow(was: Seen, sid: string | undefined, items: Items, history: strin
 export function useFeedReread(sid: string | undefined, main: boolean, { items, history }: Pick<Transcript, "items" | "history">, feed: readonly FeedItem[]): boolean {
   const [kept, setSeen] = useState<Seen>({ sid, history, items, went: NONE, rewrites: 0 });
   let seen = kept;
-  if (kept.sid !== sid || kept.items !== items || history && kept.history !== history) {
+  if (kept.sid !== sid || history && kept.history !== history || !sameRows(kept.items, items)) {
     // in this render already: a card is not drawn without its row for a moment
     seen = follow(kept, sid, items, history);
     setSeen(seen);
