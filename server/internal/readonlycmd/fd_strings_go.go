@@ -307,6 +307,14 @@ func (policy scope) safeReadonlyGo(args []string, cwd string) bool {
 					strings.ContainsRune(a, '\\') || strings.ContainsRune(a, '\x00') {
 					return false
 				}
+				for _, seg := range strings.Split(normalizeReadonlySlash(a), "/") {
+					if readonlyCredentialSegment(seg) {
+						return false
+					}
+				}
+				if strings.HasPrefix(a, ".") && !policy.readPath(a, cwd, false) {
+					return false
+				}
 				posCount++
 			}
 		}

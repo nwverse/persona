@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -521,8 +522,9 @@ func (r regionDecl) resolveRegion() RegionDef {
 	return def
 }
 
-// PublicCatalog returns the full unified Core UI placement catalog with both released and recommended declarations.
-func PublicCatalog() Catalog {
+var publicCatalogOnce = sync.OnceValue(buildPublicCatalog)
+
+func buildPublicCatalog() Catalog {
 	decls := allRegionDecls()
 	regions := make([]RegionDef, 0, len(decls))
 	for _, decl := range decls {
@@ -533,6 +535,12 @@ func PublicCatalog() Catalog {
 		generatedBy:   "server/internal/assistant/uiplacements/uiplacementscatalog",
 		regions:       regions,
 	}
+}
+
+// PublicCatalog returns the full unified Core UI placement catalog with both released and recommended declarations.
+// The catalog is immutable and built once per process.
+func PublicCatalog() Catalog {
+	return publicCatalogOnce()
 }
 
 // PublicRecommendation builds the hub-public wire recommendation (baseline, presets, and digest) directly

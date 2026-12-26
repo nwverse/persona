@@ -187,7 +187,7 @@ func isSafeAwkProgram(prog string) bool {
 			}
 			ident := prog[start:i]
 			switch ident {
-			case "system", "getline", "ENVIRON", "close":
+			case "system", "getline", "ENVIRON", "ARGV", "ARGC", "close":
 				return false
 			case "print", "printf":
 				inPrint = true
