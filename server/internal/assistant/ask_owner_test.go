@@ -323,7 +323,7 @@ func TestQuietTaskPushesOnlyASharedCodexPlan(t *testing.T) {
 	e.raise(question)
 	e.raise(plan)
 	waitFor(t, "the plan is pushed", func() bool { return e.pushesOf(plan.ID) == 1 })
-	e.s.fleet.withLock(func() { e.s.fleet.mutes = &Pins{Sessions: []string{"mac/worker-1"}} })
+	setMutes(e.s, Pins{Sessions: []string{"mac/worker-1"}})
 	muted := card("ix_1a1b2c3d4e5f6071", proto.IxPlan, "ExitPlanMode")
 	e.raise(muted)
 	e.settle()
