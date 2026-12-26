@@ -10,7 +10,7 @@ Install the extension and configure it in the host settings form.
 - **Enable memory processing** explicitly permits queries and processing at that endpoint. The host must also grant the configured network destination. The access check uses the authenticated bank list without writing data.
 - **API key** is a host-managed secret. It is passed only as a bearer header to the configured origin. Supply it when the service requires authentication.
 - **Owner namespace** is an opaque, stable installation-specific identifier. Choose a distinct value for each owner. The bank prefix defaults to `persona` and the legacy dataset defaults to `default`.
-- **Enable experimental writes** permits the host-only mutation RPCs. It defaults to off. For automatic archive delivery, the Persona manager must pin this installation as the primary writer, set `write: true`, grant the main archive space (`""`) and `assistant_only` write visibility, and use the same `owner_id` as the extension.
+- **Enable experimental writes** permits the host-only mutation RPCs. It defaults to off. For automatic archive delivery, the Persona manager must pin this installation as the primary writer, set `write: true`, grant the main archive space (`""`) and `private` write visibility, and use the same `owner_id` as the extension.
 - **Operation timeout** bounds each operation attempt (120 seconds by default). A timed-out write has a pending receipt and can be resumed. Interactive `memory.entries` reads have a separate 1.5 s adapter ceiling; the host may impose a shorter deadline.
 
 Use dedicated banks and one authorized writer per dataset. The bank ID is derived from the configured prefix and the owner, space and dataset coordinates. Scope and visibility are separate strict tag filters inside each bank. The privileged host must supply coordinates from its authenticated scene and data-processing grant. Unrelated service records, untagged records, and observations without verifiable source lineage are excluded from the adapter's recall.
@@ -23,20 +23,20 @@ For legacy requests without a string scope, a query addressed to the main space 
 
 Recall defaults to the `mid` budget and 4,096 tokens, including the same limit for source facts. One entries read recalls up to 500 candidates and projects at most 40 entries per page; `limit` (1–500) only caps that page. V1 pages contain only original facts. V2 pages also carry observations marked with `observation: true`. The adapter checks every parent against the current ledger and requires a common scope and visibility. The host must recheck every ID in `source_refs` before using an observation. The compatibility field `source_ref` contains only the first ID.
 
-Version `0.1.16` accepts a top-level string `scope` on v2 `memory.entries` and `memory.retain` requests. The host supplies the authenticated audience. An explicit scope takes precedence over the old `include_assistant_only` flag.
+Version `0.1.18` separates project membership from topic labels. The trusted host derives the following v2 fields from the authenticated scene. Each returned entry repeats its labels alongside the legacy `origin_space` and applicability fields.
 
-Version `0.1.17` stops a project or topic filter from hiding topic-less global shares in worker reads. Scope, partition and visibility are still checked first: only a record already inside the grant can match, and a worker request additionally accepts global/main records explicitly shared with workers that carry no project, topic, task or personal coordinate. Owner reads keep exact topic matching, and other topics, private records and other partitions remain excluded.
+| Field | Storage and read behavior |
+| --- | --- |
+| `space` | Empty and `main` select the same bank. Each other space selects its own bank under the configured owner and dataset. Conflicting `space_id` or audience coordinates are rejected. |
+| `project` | Optional Persona project slug, stored as `persona-project:<digest>`. Owners requesting a project see only that project. Shared reads also admit uncategorized global shares without a project. Unbound shared reads see only global shares. |
+| `topic` | Optional Persona topic slug, stored as `persona-topic:<digest>`. A supplied topic must match even on a global share. |
+| `visibility` | New writes use `persona-visibility:private` or `persona-visibility:shared`. The host grants `private` to the owner for both kinds of records. A `shared` grant excludes private and categorized records. |
 
-| Scope | Bank space | Read visibility |
-| --- | --- | --- |
-| `owner` | `main` | `assistant_only` and `shared_with_workers` |
-| `worker` | `main` | `shared_with_workers` |
-| `space:<id>` | `<id>` excluding main and reserved guest spaces | `shared_with_workers` |
-| `guest:<id>` | `guest-<id>` | `shared_with_workers` |
+The digest is the lowercase SHA-256 hex of the JSON-encoded slug. Native strict tag groups filter before ranking. The adapter then verifies each fact and every observation parent against the current bank ledger, including document tags, metadata and project membership. Mixed-project observations are excluded.
 
-The optional string `topic` is a knowledge base project or topic slug. A filtered read matches explicit topics, legacy project and direction coordinates, and recognized knowledge base source IDs, including observation parents. On a worker/shared read, topic-less global/main records explicitly shared with workers also match the filter; they have no project or topic owner, so a bound-project dispatch must still receive them. Owner reads and every non-global record require the exact topic. The topic only narrows an already authorized scope and visibility grant and can never widen it. Without a topic or project list, the new audience can search across topics within its bank and visibility grant.
+Old ledgers stay in place. Reads verify original tags and interpret `assistant_only` and `owner_only` as private and `shared_with_workers` as shared. Legacy project scopes, project source IDs and overloaded topic slugs supply missing project coordinates. Authorized document tags select older records and global shares without a native project tag.
 
-Lifecycle calls require `contribution: "memory"` and `contract_version: 2`. Retain accepts an optional `context` of up to 4,096 bytes. String scopes use the bank's global/main ledger coordinate so existing forget and receipt requests can still address the source. Legacy object scopes, `space_id`, and the v2 main-space `include_assistant_only` read flag remain supported. Without a string scope, only v2 main-space reads with that flag can include private assistant records.
+Lifecycle calls require `contribution: "memory"` and `contract_version: 2`. Retain accepts an optional `context` of up to 4,096 bytes. Legacy object scopes, string audiences, `space_id` and the main-space assistant flag remain supported. An explicit worker, guest or space audience cannot request private reads. Older topic-as-project worker requests retain the topic-less global share exception.
 
 | RPC | Behavior |
 | --- | --- |

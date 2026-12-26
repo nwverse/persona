@@ -972,7 +972,7 @@ func TestHindsightEntriesAssistantOnlyVisibility(t *testing.T) {
 				t.Fatal(err)
 			}
 			wantTexts := []string{tc.wantShared}
-			wantTags := []string{visibilityTag("shared_with_workers")}
+			wantTags := []string{visibilityTag("shared"), visibilityTag("shared_with_workers")}
 			if tc.wantAssistant != "" {
 				wantTexts = append(wantTexts, tc.wantAssistant)
 				wantTags = append(wantTags, visibilityTag("assistant_only"))
