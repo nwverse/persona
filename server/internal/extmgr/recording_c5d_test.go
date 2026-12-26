@@ -81,11 +81,12 @@ func TestRecordingClosesWhenTheRunEndedBeforeItWasWatched(t *testing.T) {
 	if !runtime.Ready() {
 		t.Fatal("recording did not open")
 	}
-	told := 0
-	h := &Manager{opts: Options{RecordingRuntime: runtime, ModuleAliasesChanged: func() { told++ }}}
+	told, transcription := 0, 0
+	h := &Manager{opts: Options{RecordingRuntime: runtime, ModuleAliasesChanged: func() { told++ },
+		TranscriptionChanged: func() { transcription++ }}} // a meeting can be transcribed only while recording runs
 	h.closeRecordingWithRun(new(host.Proc), runtime, "run", 1) // a process without a run
-	if runtime.Ready() || told != 1 {
-		t.Fatalf("recording open %v with no process behind it, told %d times", runtime.Ready(), told)
+	if runtime.Ready() || told != 1 || transcription != 1 {
+		t.Fatalf("recording open %v with no process behind it, told %d and %d times", runtime.Ready(), told, transcription)
 	}
 }
 
