@@ -312,7 +312,7 @@ fun AgentTreeHeader(
                         if (!it) { Spacer(Modifier.width(Tokens.Space.xs)); Text(onlineText, style = type.micro, color = palette.ink3, maxLines = 1) }
                     }
                 }
-                detail?.let { Text(it, style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                detail?.let { Text(it, style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.detailInk, maxLines = 1, overflow = TextOverflow.Ellipsis) }
             }
             StateCounts(counts, waiting, lighter)
             if (onMonitor != null) { Spacer(Modifier.width(Tokens.Space.xs)); HeadingAction(PhIcons.Gauge, stringResource(R.string.designsystem_machine_monitor), onMonitor) }
@@ -389,7 +389,7 @@ fun AgentSpaceHeader(
             )
             flags.forEach { Spacer(Modifier.width(Tokens.Space.xs)); JIcon(it.icon, it.label, size = Caret, tint = palette.ink3) }
         }
-        if (quiet) Text(pluralStringResource(R.plurals.designsystem_sessions, sessions, sessions), style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.ink3, maxLines = 1)
+        if (quiet) Text(pluralStringResource(R.plurals.designsystem_sessions, sessions, sessions), style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.detailInk, maxLines = 1)
         else StateCounts(counts, waiting)
         menu?.invoke()
     }
@@ -554,6 +554,8 @@ fun AgentRow(
     subagent: RowSubagent? = null,
     /** An unread side session keeping this parent row Unread (#13524); null leaves the row unchanged. */
     sideUnread: RowSideUnread? = null,
+    /** Marks a bot's session when it is listed among ordinary Agent sessions (#42034). */
+    bot: Boolean = false,
     end: (@Composable () -> Unit)? = null,
 ) {
     val palette = PersonaTheme.palette
@@ -585,12 +587,12 @@ fun AgentRow(
         } else if (statusText == null) Modifier.semantics { stateDescription = statusLabel } else Modifier)
     val click = Modifier.selectedRow(selected).then(press)
     if (parts.leading == AgentRowLeading.Dot) {
-        TwoLineRow(title, shown, strong, muted, waiting, depth, position, preview, time, statusText, label, launcher, flags, note, facts,
+        TwoLineRow(title, shown, strong, muted, waiting, depth, position, preview, time, statusText, label, launcher, bot, flags, note, facts,
             source, agentMark, place, branch, sideUnread, subagent, onLongClick, modifier.then(click), end)
         return
     }
     if (parts.card) {
-        StateCardRow(title, shown, strong, muted, waiting, depth, preview, time, statusText, label, launcher, flags, note, facts, source,
+        StateCardRow(title, shown, strong, muted, waiting, depth, preview, time, statusText, label, launcher, bot, flags, note, facts, source,
             agentMark, place, selected, sideUnread, subagent, onLongClick, modifier, press, end)
         return
     }
@@ -603,6 +605,7 @@ fun AgentRow(
                         color = if (muted) palette.ink2 else palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                 }
+                if (bot) { Spacer(Modifier.width(Tokens.Space.xs)); JTag(stringResource(R.string.designsystem_row_bot), icon = PersonaIcons.personalAgents) }
                 if (launcher) { Spacer(Modifier.width(Tokens.Space.s - Tokens.Space.xxs)); JTag(stringResource(R.string.designsystem_tab_launcher)) }
                 flags.forEach { flag ->
                     Spacer(Modifier.width(Tokens.Space.xs))
@@ -613,7 +616,7 @@ fun AgentRow(
             agent?.takeIf { !avatar }?.let { Spacer(Modifier.width(Tokens.Space.s)); Text(it, style = type.micro, color = palette.ink2, maxLines = 1) }
             // one line only: the tag goes before the time
             if (compact || boardMetadata) source?.let { Spacer(Modifier.width(Tokens.Space.s)); SourceTag(it) }
-            time?.takeIf { it.isNotEmpty() }?.let { Spacer(Modifier.width(Tokens.Space.s)); Text(it, style = type.micro, color = palette.ink3, maxLines = 1) }
+            time?.takeIf { it.isNotEmpty() }?.let { Spacer(Modifier.width(Tokens.Space.s)); Text(it, style = type.micro, color = palette.detailInk, maxLines = 1) }
         }
         if (!compact) {
             val line = buildAnnotatedString {
@@ -622,7 +625,7 @@ fun AgentRow(
                 preview?.takeIf { it.isNotBlank() }?.let { append(it.replace('\n', ' ')) }
             }
             val lineText: @Composable () -> Unit = {
-                Text(line, style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.ink2, maxLines = wordLines, overflow = TextOverflow.Ellipsis)
+                Text(line, style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.detailInk, maxLines = wordLines, overflow = TextOverflow.Ellipsis)
             }
             if (!boardMetadata || showPreviewWithMetadata) {
                 if (source != null && !placeLine) Row(verticalAlignment = Alignment.CenterVertically) {
@@ -726,7 +729,7 @@ val AgentListDisplay.summary: String @Composable get() = stringResource(when (th
  */
 @Composable
 private fun StyledTitleLine(
-    title: String, strong: Boolean, muted: Boolean, label: String?, launcher: Boolean, flags: List<RowFlag>, agentMark: AgentMarkSpec?,
+    title: String, strong: Boolean, muted: Boolean, label: String?, launcher: Boolean, bot: Boolean, flags: List<RowFlag>, agentMark: AgentMarkSpec?,
     time: String?, leading: (@Composable () -> Unit)? = null,
 ) {
     val palette = PersonaTheme.palette
@@ -741,13 +744,14 @@ private fun StyledTitleLine(
                     color = if (muted) palette.ink2 else palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             }
+            if (bot) { Spacer(Modifier.width(Tokens.Space.xs)); JTag(stringResource(R.string.designsystem_row_bot), icon = PersonaIcons.personalAgents) }
             if (launcher) { Spacer(Modifier.width(Tokens.Space.xs)); JTag(stringResource(R.string.designsystem_tab_launcher)) }
             flags.forEach { flag ->
                 Spacer(Modifier.width(Tokens.Space.xs))
                 JIcon(flag.icon, flag.label, size = Caret, tint = when { flag.caution -> palette.cautionText; flag.ai -> palette.ai; else -> palette.ink3 })
             }
         }
-        time?.takeIf { it.isNotEmpty() }?.let { Spacer(Modifier.width(Tokens.Space.s)); Text(it, style = type.micro, color = palette.ink3, maxLines = 1) }
+        time?.takeIf { it.isNotEmpty() }?.let { Spacer(Modifier.width(Tokens.Space.s)); Text(it, style = type.micro, color = palette.detailInk, maxLines = 1) }
     }
 }
 
@@ -768,7 +772,7 @@ private fun RowStateDot(status: Status, waiting: Boolean) {
 @Composable
 private fun TwoLineRow(
     title: String, shown: Status, strong: Boolean, muted: Boolean, waiting: Boolean, depth: Int, position: GroupPosition,
-    preview: String?, time: String?, statusText: String?, label: String?, launcher: Boolean, flags: List<RowFlag>,
+    preview: String?, time: String?, statusText: String?, label: String?, launcher: Boolean, bot: Boolean, flags: List<RowFlag>,
     note: RowNote?, facts: List<RowFact>, source: RowSource?, agentMark: AgentMarkSpec?, place: RowPlace?, branch: Boolean,
     sideUnread: RowSideUnread?, subagent: RowSubagent?, onLongClick: (() -> Unit)?, modifier: Modifier, end: (@Composable () -> Unit)?,
 ) {
@@ -791,7 +795,7 @@ private fun TwoLineRow(
     ) {
         Row(Modifier.padding(start = start, top = Tokens.Space.s, bottom = if (hasMetadata || hasSubagent) None else Tokens.Space.s), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs)) {
-                StyledTitleLine(title, strong, muted, label, launcher, flags, agentMark, time, leading = {
+                StyledTitleLine(title, strong, muted, label, launcher, bot, flags, agentMark, time, leading = {
                     Box(Modifier.width(Caret), contentAlignment = Alignment.Center) { RowStateDot(shown, waiting) }
                     Spacer(Modifier.width(TwoLineGap))
                 })
@@ -802,7 +806,7 @@ private fun TwoLineRow(
                     said?.let { append(it) }
                 }
                 if (line.isNotEmpty() || place?.muted == true || source != null) Row(Modifier.padding(start = Caret + TwoLineGap), verticalAlignment = Alignment.CenterVertically) {
-                    Text(line, Modifier.weight(1f), style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(line, Modifier.weight(1f), style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.detailInk, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (place?.muted == true) {
                         Spacer(Modifier.width(Tokens.Space.xs))
                         JIcon(PhIcons.Prohibit, stringResource(R.string.designsystem_row_muted), size = Caret, tint = palette.ink3)
@@ -828,7 +832,7 @@ private fun TwoLineRow(
 @Composable
 private fun StateCardRow(
     title: String, shown: Status, strong: Boolean, muted: Boolean, waiting: Boolean, depth: Int, preview: String?, time: String?,
-    statusText: String?, label: String?, launcher: Boolean, flags: List<RowFlag>, note: RowNote?, facts: List<RowFact>, source: RowSource?,
+    statusText: String?, label: String?, launcher: Boolean, bot: Boolean, flags: List<RowFlag>, note: RowNote?, facts: List<RowFact>, source: RowSource?,
     agentMark: AgentMarkSpec?, place: RowPlace?, selected: Boolean, sideUnread: RowSideUnread?, subagent: RowSubagent?, onLongClick: (() -> Unit)?,
     modifier: Modifier, press: Modifier, end: (@Composable () -> Unit)?,
 ) {
@@ -852,11 +856,11 @@ private fun StateCardRow(
         verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.weight(1f)) { StyledTitleLine(title, strong, muted, label, launcher, flags, agentMark, time) }
+            Box(Modifier.weight(1f)) { StyledTitleLine(title, strong, muted, label, launcher, bot, flags, agentMark, time) }
             end?.invoke()
         }
         preview?.takeIf { it.isNotBlank() }?.let {
-            Text(it.replace('\n', ' '), style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.ink2, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(it.replace('\n', ' '), style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.detailInk, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
         if (sideUnread != null) SideUnreadLine(sideUnread, tone)
         if (note != null || facts.isNotEmpty()) RowMetadata(note, facts, None, Modifier.padding(top = None))

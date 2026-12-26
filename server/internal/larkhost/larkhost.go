@@ -465,6 +465,8 @@ type Host interface {
 	AskSensitive(ctx context.Context, ix proto.Interaction) bool
 	// AskDirect admits an eligible owner-decision Assistant write approval independently of all_cards.
 	AskDirect(ctx context.Context, ix proto.Interaction) bool
+	// AskPersonaStarted reports whether ix's session is verified as started by Persona (fail-closed).
+	AskPersonaStarted(ctx context.Context, ix proto.Interaction) bool
 	AskState(id string) (ended, pending bool)
 	// AskStateFor binds the terminal marker and announcement to ix's exact occurrence.
 	AskStateFor(ix proto.Interaction) (ended, pending bool)
