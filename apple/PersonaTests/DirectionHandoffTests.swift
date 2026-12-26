@@ -179,4 +179,174 @@ struct DirectionHandoffTests {
         }
     }
 }
+
+// The oracle tracks the owner's permission for exactly one attempt. No
+// transport failure can recreate that permission. A receipt and a matching
+// read are separate requirements for navigation.
+extension DirectionHandoffTests {
+    private enum Event: Int, CaseIterable {
+        case review, back, cancel, accept, timeout, refuse, switchAssistant
+        case sourcePresent, destinationPresent, readFailure, wrongOwner
+    }
+
+    private struct Oracle {
+        enum State: Equatable { case draft, permission, lostReply, departed, acknowledged, disconnected }
+        var state = State.draft
+        var writes = 0
+        var reads = 0
+        var open = false
+
+        mutating func step(_ event: Event) {
+            switch (state, event) {
+            case (.draft, .review):
+                state = .permission
+            case (.permission, .back):
+                state = .draft
+            case (.permission, .switchAssistant):
+                state = .disconnected
+            case (.permission, .accept):
+                writes += 1
+                state = .acknowledged
+            case (.permission, .timeout):
+                writes += 1
+                state = .lostReply
+            case (.permission, .refuse):
+                writes += 1
+                state = .draft
+            case (.acknowledged, .sourcePresent), (.acknowledged, .destinationPresent),
+                 (.acknowledged, .wrongOwner), (.acknowledged, .readFailure):
+                reads += 1
+                open = event == .destinationPresent
+            case (.lostReply, .sourcePresent), (.lostReply, .destinationPresent),
+                 (.lostReply, .wrongOwner), (.lostReply, .readFailure):
+                reads += 1
+                if event == .destinationPresent { state = .departed }
+            default:
+                break
+            }
+        }
+
+        func matches(_ phase: DirectionHandoffFlow.Phase) -> Bool {
+            switch (state, phase) {
+            case (.draft, .editing), (.permission, .confirming), (.lostReply, .uncertain),
+                 (.departed, .movedElsewhere), (.acknowledged, .received), (.disconnected, .unavailable):
+                true
+            default:
+                false
+            }
+        }
+    }
+
+    private func perform(_ event: Event, on model: DirectionHandoffFlow, hub: FakeHub) async {
+        let api = hub.client.showing("selected")
+        switch event {
+        case .review:
+            model.review()
+        case .back:
+            model.edit()
+        case .cancel:
+            let attempt = Task { @MainActor in
+                // Cancel in the same task, so the outcome does not depend
+                // on how quickly the scheduler starts the submission.
+                withUnsafeCurrentTask { $0?.cancel() }
+                await model.submit(api: api) { true }
+            }
+            await attempt.value
+        case .accept, .timeout, .refuse, .switchAssistant:
+            switch event {
+            case .timeout:
+                hub.on("POST", path) { _ in throw URLError(.timedOut) }
+            case .refuse:
+                hub.on("POST", path) { _ in throw APIError(status: 409, message: "Busy") }
+            default:
+                hub.on("POST", path, json: accepted)
+            }
+            await model.submit(api: api) { event != .switchAssistant }
+        case .sourcePresent, .destinationPresent, .wrongOwner, .readFailure:
+            if event == .readFailure {
+                hub.on("GET", assistant) { _ in throw URLError(.notConnectedToInternet) }
+            } else {
+                let state = snapshot(leaders: [event == .sourcePresent ? "source" : "destination"],
+                                     manager: event == .wrongOwner ? "other" : "selected")
+                hub.on("GET", assistant, json: state)
+            }
+            await model.check(api: api) { true }
+        }
+    }
+
+    @Test func handoffPermissionAndRecoveryMatchBoundedEventTraces() async {
+        // Start with every pair of actions after Review. Continue from each
+        // resulting state with twelve seeded actions, including invalid taps.
+        let events = Event.allCases
+        var random: UInt64 = 32597
+        var coverage = Set<String>()
+        for first in events {
+            for second in events {
+                var trace: [Event] = [.review, first, second]
+                for _ in 0..<12 {
+                    random = random &* 6364136223846793005 &+ 1442695040888963407
+                    trace.append(events[Int(random >> 32) % events.count])
+                }
+                let hub = FakeHub()
+                let model = flow(hub.client.showing("selected"))
+                model.draft.prompt = "Preserve this"
+                var oracle = Oracle()
+                for (index, event) in trace.enumerated() {
+                    let prior = oracle.state
+                    oracle.step(event)
+                    await perform(event, on: model, hub: hub)
+                    let message = "First \(first), second \(second), step \(index), event \(event)"
+                    #expect(oracle.matches(model.phase), "\(message)")
+                    #expect(hub.sent("POST", path).count == oracle.writes, "\(message)")
+                    #expect(hub.sent("GET", assistant).count == oracle.reads, "\(message)")
+                    #expect((model.receipt != nil) == (oracle.state == .acknowledged), "\(message)")
+                    let expected = oracle.open ? SessionKey(machineID: "laptop", sessionID: "destination") : nil
+                    #expect(model.confirmedTarget == expected, "\(message)")
+                    #expect(model.draft.prompt == "Preserve this", "\(message)")
+                    #expect(!model.isBusy, "\(message)")
+                    if prior == .permission && event == .cancel { coverage.insert("cancel") }
+                    if prior == .acknowledged && event == .accept { coverage.insert("duplicate") }
+                    if prior == .lostReply && event == .accept { coverage.insert("lost retry") }
+                    if oracle.writes > 1 { coverage.insert("new permission") }
+                    if oracle.state == .disconnected { coverage.insert("switched") }
+                    if oracle.state == .departed { coverage.insert("departed") }
+                    if oracle.open { coverage.insert("verified") }
+                }
+            }
+        }
+        #expect(coverage == ["cancel", "duplicate", "lost retry", "new permission", "switched", "departed", "verified"])
+    }
+
+    @Test func repeatedActionsDuringTheWriteAndReadCannotReenter() async {
+        let hub = FakeHub()
+        let api = hub.client.showing("selected")
+        let model = flow(api)
+        let response = Data(accepted.utf8)
+        let read = Data(snapshot(leaders: ["destination"]).utf8)
+        hub.onAsync("POST", path) { [weak hub] _ in
+            guard let hub, hub.sent("POST", self.path).count == 1 else { throw URLError(.badServerResponse) }
+            #expect(model.phase == .submitting)
+            #expect(model.isBusy)
+            model.edit()
+            model.review()
+            await model.submit(api: hub.client.showing("selected")) { true }
+            await model.check(api: hub.client.showing("selected")) { true }
+            return response
+        }
+        hub.onAsync("GET", assistant) { [weak hub] _ in
+            guard let hub, hub.sent("GET", self.assistant).count == 1 else { throw URLError(.badServerResponse) }
+            #expect(model.phase == .checking)
+            #expect(model.isBusy)
+            await model.submit(api: hub.client.showing("selected")) { true }
+            await model.check(api: hub.client.showing("selected")) { true }
+            return read
+        }
+        model.review()
+        await model.submit(api: api) { true }
+        await model.check(api: api) { true }
+        #expect(hub.sent("GET", assistant).count == 1)
+        #expect(hub.sent("POST", path).count == 1)
+        #expect(model.confirmedTarget?.sessionID == "destination")
+    }
+}
 #endif
