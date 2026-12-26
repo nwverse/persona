@@ -284,6 +284,7 @@ assistant.ask        GET /api/v1/assistant/capabilities
 -                    GET /api/v1/assistant/capabilities/{kind}/{id}
 -                    GET /api/v1/assistant/capability-matrix
 -                    GET /api/v1/assistant/captures
+-                    GET /api/v1/assistant/captures/export
 -                    GET /api/v1/assistant/cli-capabilities
 -                    GET /api/v1/assistant/collaboration-roles
 -                    GET /api/v1/assistant/conversation-projects
@@ -467,6 +468,9 @@ machines.read        GET /api/v1/execution/topology
 -                    GET /api/v1/extensions/{id}/-/nav-icon
 -                    GET /api/v1/extensions/{id}/-/offload/{cid}/inventory
 -                    GET /api/v1/extensions/{id}/-/offload/{cid}/jobs/{job}
+-                    GET /api/v1/extensions/{id}/-/storage/records
+-                    GET /api/v1/extensions/{id}/-/storage/records/{space}
+-                    GET /api/v1/extensions/{id}/-/storage/records/{space}/export
 -                    GET /api/v1/extensions/{id}/-/storage/retained
 -                    GET /api/v1/extensions/{id}/-/web-bundles/{page}
 -                    GET /api/v1/extensions/{id}/-/web-surfaces/{surface}
@@ -672,6 +676,7 @@ todos.read           GET /api/v1/modules/personal-todos/items
 -                    GET /api/v1/mutes
 -                    GET /api/v1/navigation
 -                    GET /api/v1/navigation/placements
+-                    GET /api/v1/navigation/placements/plan
 -                    GET /api/v1/navigation/placements/usage
 -                    GET /api/v1/ops/{id}
 -                    GET /api/v1/overview/attention-metrics
@@ -1382,6 +1387,7 @@ agents.permission_mode POST /api/v1/sessions/{mid}/{sid}/modes
 -                    POST /api/v1/sessions/{mid}/{sid}/question-reads
 agents.control       POST /api/v1/sessions/{mid}/{sid}/queue
 agents.control       POST /api/v1/sessions/{mid}/{sid}/queue/send-now
+-                    POST /api/v1/sessions/{mid}/{sid}/queue/withdraw
 agents.control       POST /api/v1/sessions/{mid}/{sid}/rename
 -                    POST /api/v1/sessions/{mid}/{sid}/restore-model
 -                    POST /api/v1/sessions/{mid}/{sid}/review

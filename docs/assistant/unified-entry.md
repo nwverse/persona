@@ -1273,6 +1273,10 @@ call; nothing is turned on for the owner without the tap.
   Android draws the suggestion line too (#5802, `docs/android/android.md` "Rule suggestions, held
   decisions, recommended setup and purpose descriptions"). No event is sent for a plan when its suggestion is
   answered, so the Apple apps take the line off the plans they hold themselves (`TasksStore.ruleSuggestionSettled`).
+- **Switched off** (`rule_suggestions_enabled: false` in `PUT /api/v1/assistant`, on by default; Settings › Permissions
+  on the web, `assistant.rule_suggestions_enabled` in `persona_settings`): no card carries a suggestion, and the manager
+  takes the line off the pending cards. Only the suggestions stop: standing authorizations and remembered kinds already
+  made keep working, and the answers are still there to count, so switched back on the line returns.
 - **Two taps on Always at once** make one rule: the grant is stored only if no standing authorization covers the
   directory and action yet, checked under the lock every change of the list takes; the second tap gets 404.
 
@@ -1340,7 +1344,7 @@ permissions and questions go to its supervising conversation (the main conversat
   question, command, warning and option labels, and picks the option itself (`interaction_answer`: answers keyed by the
   question, or `allow` for Yes/No), kept as the assistant's answer and the task's decision; a dialog that trusts a
   folder, accepts Bypass Permissions, may delete files (`Risk: delete`) or acts in the owner's name is the owner's
-  (`userScreen`), and only an explicit `ask_escalate` rings the owner about it. Unparsed screens and password or private
+  (`ownercard.Screen`), and only an explicit `ask_escalate` rings the owner about it. Unparsed screens and password or private
   input keep their existing owner route. Internal cards raised by a direction lead now go to the main conversation. The main
   conversation's own internal cards use an independent background reviewer; if none is registered, the manager starts
   that reviewer through the existing audited conversation lifecycle. Failure to obtain a reviewer closes the request

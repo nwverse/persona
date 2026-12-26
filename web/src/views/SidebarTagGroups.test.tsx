@@ -1535,4 +1535,476 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
     await openMenu("c-plain");
     expect(menuItem(t("conversation-groups.new_group"))).toBeUndefined();
   });
+
+  describe("unpinned directions inside tag groups (#42328)", () => {
+    const under = { hit: null as Element | null };
+    let point: PropertyDescriptor | undefined;
+    const pointer = (target: EventTarget, type: string, x = 10, y = 10) => target.dispatchEvent(new PointerEvent(type, {
+      bubbles: true, cancelable: true, pointerType: "mouse", pointerId: 1, clientX: x, clientY: y,
+    }));
+    const dragRow = async (id: string, hit: () => Element | null, held: boolean) => {
+      preloadHoldArrange();
+      await flush();
+      vi.useFakeTimers();
+      let lifted = false;
+      let marked: string | undefined;
+      try {
+        act(() => {
+          pointer(row(id)!, "pointerdown");
+          if (held) vi.advanceTimersByTime(HOLD_MS);
+          under.hit = hit();
+          pointer(window, "pointermove", 10, 60);
+        });
+        lifted = row(id)?.hasAttribute("data-arrange-lifted") ?? false;
+        marked = document.querySelector<HTMLElement>("[data-arrange-over]")?.dataset.arrangeOver;
+        await act(async () => {
+          pointer(window, "pointerup", 10, 60);
+          await vi.advanceTimersByTimeAsync(0);
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+      await flush();
+      return { lifted, marked };
+    };
+    const recentHead = () => host.querySelector('[data-arrange-group-head=""]');
+    const orderWrites = () => writes.filter((w) => "conversation_order" in (w as object));
+    const groupMoves = () => writes
+      .filter((w) => "move" in (w as object))
+      .map((w) => { const { move, group } = w as { move?: string; group?: string }; return `${move}→${group}`; });
+
+    beforeEach(() => {
+      assistantBody.conversation_pins_supported = true;
+      assistantBody.conversation_pins_orthogonal = true;
+      assistantBody.pinned_conversations = [];
+      assistantBody.conversation_groups = twoGroups();
+      point = Object.getOwnPropertyDescriptor(document, "elementFromPoint");
+      Object.defineProperty(document, "elementFromPoint", { configurable: true, value: () => under.hit });
+    });
+
+    afterEach(() => {
+      if (point) Object.defineProperty(document, "elementFromPoint", point);
+      else Reflect.deleteProperty(document, "elementFromPoint");
+      act(() => { setSidebarTimeSort("off"); });
+    });
+
+    it("gives unpinned direction rows inside tag groups data-arrange-row and supports hold-to-reorder alongside menu Move up/down", async () => {
+      await renderSidebar();
+      expect(groupLinks("planning")).toEqual(["lead-1", "c-both", "c-plan"]);
+      expect(row("lead-1")?.dataset.arrangeRow).toBe("lead-1");
+      expect(row("lead-1")?.dataset.groupRow).toBeUndefined();
+
+      expect(await dragRow("lead-1", () => row("c-plan"), true)).toEqual({ lifted: true, marked: "after" });
+      expect(orderWrites()).toHaveLength(1);
+      expect(groupLinks("planning")).toEqual(["c-both", "c-plan", "lead-1"]);
+
+      await openMenu("lead-1");
+      expect(menuItem(t("conversation-order.menu_move_up"))?.disabled).toBe(false);
+      await choose(t("conversation-order.menu_move_up"));
+      expect(orderWrites()).toHaveLength(2);
+      expect(groupLinks("planning")).toEqual(["c-both", "lead-1", "c-plan"]);
+    });
+
+    it.each(["off", "hour"] as const)("drags an unpinned direction across tag groups and out to Recent (time sort: %s)", async (sort) => {
+      setSidebarTimeSort(sort);
+      await renderSidebar();
+      expect(row("lead-1")?.dataset.arrangeRow).toBe(sort === "off" ? "lead-1" : undefined);
+      expect(row("lead-1")?.dataset.groupRow).toBe(sort === "hour" ? "lead-1" : undefined);
+
+      if (sort === "hour") {
+        expect(await dragRow("lead-1", () => row("c-plan"), true)).toEqual({ lifted: true, marked: undefined });
+        expect(writes).toEqual([]);
+      }
+
+      expect(await dragRow("lead-1", () => groupToggle("trip"), false)).toEqual({ lifted: true, marked: "into" });
+      expect(groupLinks("trip")).toContain("lead-1");
+      expect(groupLinks("planning")).not.toContain("lead-1");
+
+      expect(await dragRow("lead-1", recentHead, false)).toEqual({ lifted: true, marked: "into" });
+      expect(groupLinks("trip")).not.toContain("lead-1");
+      expect(groupMoves()).toEqual(["lead-1→trip", "lead-1→"]);
+      expect(orderWrites()).toEqual([]);
+    });
+
+    it("keeps expanded direction disclosure and child links out of hold-arrange while dragging the direction row works", async () => {
+      writeSidebarConversationTreeEnabled(true);
+      directionTree = {
+        directions: [{
+          id: "lead-1",
+          name: "Pinned direction",
+          running: false,
+          counts: { working: 0, needs_you: 0, stuck: 0, review: 0 },
+          tasks: [{ id: "todo-1", title: "Direction task", state: "working", agents: [] }],
+          sessions: [],
+        }],
+        conversations: [],
+      };
+      await renderSidebar();
+
+      const directionBox = host.querySelector<HTMLElement>('[data-direction="lead-1"]')!;
+      const chevron = directionBox.querySelector<HTMLButtonElement>('button[aria-expanded]')!;
+      expect(chevron.closest("[data-arrange-row], [data-group-row]")).toBeNull();
+      act(() => chevron.click());
+      await flush();
+      expect(chevron.getAttribute("aria-expanded")).toBe("true");
+      const taskLink = directionBox.querySelector<HTMLAnchorElement>('[data-direction-children] a')!;
+      expect(taskLink).not.toBeNull();
+      expect(taskLink.closest("[data-arrange-row], [data-group-row]")).toBeNull();
+
+      preloadHoldArrange();
+      await flush();
+      vi.useFakeTimers();
+      try {
+        act(() => {
+          pointer(chevron, "pointerdown");
+          vi.advanceTimersByTime(HOLD_MS);
+        });
+        expect(row("lead-1")?.hasAttribute("data-arrange-lifted")).toBe(false);
+        act(() => pointer(window, "pointerup"));
+
+        act(() => {
+          pointer(taskLink, "pointerdown");
+          vi.advanceTimersByTime(HOLD_MS);
+        });
+        expect(row("lead-1")?.hasAttribute("data-arrange-lifted")).toBe(false);
+        act(() => pointer(window, "pointerup"));
+      } finally {
+        vi.useRealTimers();
+      }
+
+      expect(await dragRow("lead-1", () => row("c-plan"), true)).toEqual({ lifted: true, marked: "after" });
+      expect(orderWrites()).toHaveLength(1);
+      expect(groupLinks("planning")).toEqual(["c-both", "c-plan", "lead-1"]);
+    });
+
+    it("leaves pinned directions, legacy directions, and non-editable time-sorted rows off hold-arrange", async () => {
+      assistantBody.leaders = ["lead-1", "lead-2"];
+      assistantBody.conversations.push(conv("lead-2", "Second direction", { tags: ["planning"], updated_at: "2026-12-01T10:08:30Z" }));
+      assistantBody.pinned_conversations = [
+        { conversation_id: "lead-1", machine_id: "hub" },
+        { conversation_id: "lead-2", machine_id: "hub" },
+      ];
+      await renderSidebar();
+      expect(row("lead-1")?.matches("[data-arrange-row], [data-group-row]")).toBe(false);
+      expect(row("lead-2")?.matches("[data-arrange-row], [data-group-row]")).toBe(false);
+      expect(host.querySelector('[data-direction-drag-item="lead-1"]')).not.toBeNull();
+      expect(host.querySelector('[data-direction-drag-handle="lead-1"]')).not.toBeNull();
+
+      // Legacy non-orthogonal directions stay in Directions section without hold-arrange attributes.
+      assistantBody.conversation_pins_orthogonal = false;
+      assistantBody.pinned_conversations = [];
+      await renderSidebar();
+      expect(row("lead-1")?.matches("[data-arrange-row], [data-group-row]")).toBe(false);
+      expect(host.querySelector('[data-direction-drag-item="lead-1"]')).not.toBeNull();
+
+      // Read-only hub + time sort: neither manual arrange nor group drag is enabled.
+      assistantBody.conversation_pins_orthogonal = true;
+      delete assistantBody.conversation_groups_conditional;
+      assistantBody.conversation_groups = null;
+      assistantBody.conversation_tag_filters = ["planning"];
+      setSidebarTimeSort("hour");
+      await renderSidebar();
+      expect(row("lead-1")?.matches("[data-arrange-row], [data-group-row]")).toBe(false);
+    });
+  });
+
+  describe("direction row group menu freshness and race safety (#42313)", () => {
+    let socket: WebSocket;
+    beforeEach(() => {
+      assistantBody.conversation_pins_supported = true;
+      assistantBody.conversation_pins_orthogonal = true;
+      assistantBody.pinned_conversations = [];
+      assistantBody.settings_revision = "rev-1";
+      assistantBody.conversation_groups = twoGroups();
+    });
+    afterEach(() => {
+      act(() => { disconnect(); resetManagerChoice(); });
+    });
+
+    const connectSocket = () => {
+      vi.stubGlobal("WebSocket", class {
+        constructor() { socket = this as unknown as WebSocket; }
+        close() {}
+      });
+      act(() => connect());
+    };
+
+    it("refreshes open direction group menu items when settings_revision and groups update in the background", async () => {
+      await renderSidebar(undefined, true);
+      connectSocket();
+      await openMenu("lead-1");
+      expect(menuItem(t("conversation-groups.new_group"))?.disabled).toBe(false);
+      expect(menuItem(t("conversation-groups.move_to_group"))?.disabled).toBe(false);
+      expect(menuItem(t("conversation-groups.remove_from_group"))?.disabled).toBe(false);
+
+      // Background WS assistant_settings advances settings_revision and adds a new group while the menu stays open.
+      const updatedGroups = [...twoGroups(), { tag: "urgent", color: "orange" as const }];
+      assistantBody = {
+        ...assistantBody,
+        settings_revision: "rev-2",
+        conversation_groups: updatedGroups,
+      };
+      await act(async () => {
+        socket.onmessage!(new MessageEvent("message", { data: JSON.stringify({ type: "assistant_settings", manager: "assistant" }) }));
+      });
+      await flush();
+
+      expect(menuItem(t("conversation-groups.new_group"))?.disabled).toBe(false);
+      expect(menuItem(t("conversation-groups.move_to_group"))?.disabled).toBe(false);
+      expect(menuItem(t("conversation-groups.remove_from_group"))?.disabled).toBe(false);
+
+      await choose(t("conversation-groups.move_to_group"));
+      expect(menuItem("urgent")).toBeTruthy();
+      await choose("urgent");
+      expect(writes.at(-1)).toEqual({ move: "lead-1", group: "urgent", expected_conversation_groups: updatedGroups });
+      expect(groupLinks("urgent")).toContain("lead-1");
+    });
+
+    it("submits with the latest revision when settings_revision advances right as a group menu item is clicked", async () => {
+      await renderSidebar(undefined, true);
+      await openMenu("lead-1");
+      await choose(t("conversation-groups.move_to_group"));
+      const tripBtn = menuItem("trip")!;
+      expect(tripBtn).toBeTruthy();
+
+      // Advance settings_revision in the store synchronously right before the click handler resolves,
+      // before React commits a new menu render.
+      assistantBody = { ...assistantBody, settings_revision: "rev-2" };
+      act(() => {
+        patchAssistant({ settings_revision: "rev-2" });
+        tripBtn.click();
+      });
+      await flush();
+
+      expect(writes.at(-1)).toEqual({ move: "lead-1", group: "trip", expected_conversation_groups: twoGroups() });
+      expect(groupLinks("trip")).toContain("lead-1");
+
+      // Clicking Remove from group during a synchronous settings_revision race also succeeds against latest state.
+      await openMenu("lead-1");
+      const removeBtn = menuItem(t("conversation-groups.remove_from_group"))!;
+      expect(removeBtn).toBeTruthy();
+      assistantBody = { ...assistantBody, settings_revision: "rev-3" };
+      act(() => {
+        patchAssistant({ settings_revision: "rev-3" });
+        removeBtn.click();
+      });
+      await flush();
+      expect(writes.at(-1)).toEqual({ move: "lead-1", group: "", expected_conversation_groups: twoGroups() });
+      expect(groupLinks("trip")).not.toContain("lead-1");
+
+      // Clicking New group… during a synchronous settings_revision race opens the editor cleanly against rev-4.
+      await openMenu("lead-1");
+      const newBtn = menuItem(t("conversation-groups.new_group"))!;
+      assistantBody = { ...assistantBody, settings_revision: "rev-4" };
+      act(() => {
+        patchAssistant({ settings_revision: "rev-4" });
+        newBtn.click();
+      });
+      await flush();
+      await flush();
+      expect(editor("new")).not.toBeNull();
+    });
+
+    it("refuses a racing menu click if the chosen group was deleted, the direction was deleted/pinned, or scope/offline holds apply", async () => {
+      await renderSidebar(undefined, true);
+
+      // 1) Target group deleted before click resolves -> refuse without recreating the deleted group.
+      await openMenu("lead-1");
+      await choose(t("conversation-groups.move_to_group"));
+      const tripBtn = menuItem("trip")!;
+      assistantBody = { ...assistantBody, settings_revision: "rev-2", conversation_groups: [twoGroups()[0]!] };
+      act(() => {
+        patchAssistant({ settings_revision: "rev-2", conversation_groups: [twoGroups()[0]!] });
+        tripBtn.click();
+      });
+      await flush();
+      expect(writes).toEqual([]);
+      expect(document.body.textContent).toContain(t("conversation-groups.hold_changed"));
+
+      // 2) Direction pinned right before click resolves -> refuse with pinned hold, zero writes.
+      assistantBody = { ...assistantBody, settings_revision: "rev-3", conversation_groups: twoGroups() };
+      await act(async () => { await refreshAssistant(); });
+      await flush();
+      await openMenu("lead-1");
+      await choose(t("conversation-groups.move_to_group"));
+      const tripBtn2 = menuItem("trip")!;
+      act(() => {
+        patchAssistant({ settings_revision: "rev-4", pinned_conversations: [{ conversation_id: "lead-1", machine_id: "hub" }] });
+        tripBtn2.click();
+      });
+      await flush();
+      expect(writes).toEqual([]);
+      expect(document.body.textContent).toContain(t("conversation-groups.hold_pinned"));
+
+      // 3) Stale scope (re-pair / manager round trip) racing with click -> refuse with changed hold, zero writes.
+      assistantBody = { ...assistantBody, settings_revision: "rev-5", pinned_conversations: [] };
+      await act(async () => { await refreshAssistant(); });
+      await flush();
+      await openMenu("lead-1");
+      await choose(t("conversation-groups.move_to_group"));
+      const tripBtn3 = menuItem("trip")!;
+      act(() => {
+        chooseManager("other");
+        chooseManager(null);
+        tripBtn3.click();
+      });
+      await flush();
+      expect(writes).toEqual([]);
+      expect(document.body.textContent).toContain(t("conversation-groups.hold_changed"));
+
+      // 4) Direction deleted right before click resolves -> refuse cleanly without dirty write.
+      assistantBody = { ...assistantBody, settings_revision: "rev-6" };
+      await act(async () => { await refreshAssistant(); });
+      await flush();
+      await openMenu("lead-1");
+      await choose(t("conversation-groups.move_to_group"));
+      const tripBtn4 = menuItem("trip")!;
+      const liveDir = getState().assistant!.conversations.find((c) => c.session_id === "lead-1")!;
+      act(() => {
+        upsertSession({ ...liveDir, deleted: true });
+        tripBtn4.click();
+      });
+      await flush();
+      expect(writes).toEqual([]);
+    });
+
+    it("preserves offline snapshot loading hold on an unpinned direction and recovers once live profile loads", async () => {
+      setPairedToken("fixture");
+      reset();
+      writeAssistantSnapshot("", "assistant", assistantBody);
+      let releaseRead!: () => void;
+      const readGate = new Promise<void>((resolve) => { releaseRead = resolve; });
+      const baseFetch = vi.mocked(fetch).getMockImplementation()!;
+      vi.mocked(fetch).mockImplementation((url, init) => {
+        const path = new URL(String(url), "http://hub.example.com").pathname;
+        if (path === "/api/v1/assistant" && (init?.method ?? "GET") === "GET") {
+          return readGate.then(() => baseFetch(url, init));
+        }
+        return baseFetch(url, init);
+      });
+      const loading = refreshAssistant();
+      await showSidebar(undefined, true);
+
+      await openMenu("lead-1");
+      expect(menuItem(t("conversation-groups.new_group"))?.disabled).toBe(true);
+      expect(menuItem(t("conversation-groups.move_to_group"))?.disabled).toBe(true);
+      expect(menuItem(t("conversation-groups.new_group"))?.textContent).toContain(t("conversation-groups.hold_loading"));
+
+      releaseRead();
+      await act(async () => { await loading; });
+      await flush();
+
+      expect(menuItem(t("conversation-groups.new_group"))?.disabled).toBe(false);
+      expect(menuItem(t("conversation-groups.move_to_group"))?.disabled).toBe(false);
+      expect(writes).toEqual([]);
+    });
+
+    it("keeps group items when direction machine_id normalizes against assistant.machine_id across refreshes", async () => {
+      assistantBody.conversations = assistantBody.conversations.map((c) =>
+        c.session_id === "lead-1" ? { ...c, machine_id: "" } : c,
+      );
+      await renderSidebar(undefined, true);
+      await openMenu("lead-1");
+      expect(menuItem(t("conversation-groups.move_to_group"))?.disabled).toBe(false);
+
+      // Refresh fills canonical machine_id ("hub") and advances settings_revision.
+      assistantBody = {
+        ...assistantBody,
+        settings_revision: "rev-2",
+        conversations: assistantBody.conversations.map((c) =>
+          c.session_id === "lead-1" ? { ...c, machine_id: "hub" } : c,
+        ),
+      };
+      await act(async () => { await refreshAssistant(); });
+      await flush();
+
+      expect(menuItem(t("conversation-groups.move_to_group"))?.disabled).toBe(false);
+      await choose(t("conversation-groups.move_to_group"));
+      await choose("trip");
+      expect(writes.at(-1)).toEqual({ move: "lead-1", group: "trip", expected_conversation_groups: twoGroups() });
+      expect(groupLinks("trip")).toContain("lead-1");
+    });
+
+    it("hides group items and refuses writes if the open menu target moves to Agents or is deleted via live sessions_delta", async () => {
+      await renderSidebar(undefined, true);
+      connectSocket();
+      await openMenu("c-plain");
+      expect(menuItem(t("conversation-groups.new_group"))).toBeTruthy();
+
+      const target = getState().assistant!.conversations.find((c) => c.session_id === "c-plain")!;
+      await act(async () => {
+        socket.onmessage!(new MessageEvent("message", {
+          data: JSON.stringify({ type: "sessions_delta", machine_id: "hub", upsert: [{ ...target, listed_in_agents: true }], remove: [] }),
+        }));
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      });
+      await flush();
+
+      expect(menuItem(t("conversation-groups.new_group"))).toBeUndefined();
+      expect(menuItem(t("conversation-groups.move_to_group"))).toBeUndefined();
+      expect(writes).toEqual([]);
+    });
+
+    it.runIf(!derived)("blocks a racing task-chat menu move or new-group editor when recent_task_chats flips from true to false before React commits", async () => {
+      assistantBody = {
+        ...assistantBody,
+        recent_task_chats: true,
+        conversations: [
+          ...assistantBody.conversations,
+          conv("c-task", "Morning reminder", { origin: "task", tags: ["planning"] }),
+        ],
+      };
+      await renderSidebar(undefined, true);
+      expect(groupLinks("planning")).toContain("c-task");
+
+      // 1) Move to group racing with recent_task_chats: true -> false -> blocked with task hold, zero writes.
+      await openMenu("c-task");
+      await choose(t("conversation-groups.move_to_group"));
+      const tripBtn = menuItem("trip")!;
+      expect(tripBtn).toBeTruthy();
+      assistantBody = { ...assistantBody, recent_task_chats: false, settings_revision: "rev-2" };
+      act(() => {
+        patchAssistant({ recent_task_chats: false, settings_revision: "rev-2" });
+        tripBtn.click();
+      });
+      await flush();
+      expect(writes).toEqual([]);
+      expect(document.body.textContent).toContain(t("conversation-groups.hold_task"));
+      expect(groupLinks("trip")).not.toContain("c-task");
+
+      // 2) New group… racing with recent_task_chats: true -> false -> editor stays closed with task hold.
+      assistantBody = { ...assistantBody, recent_task_chats: true, settings_revision: "rev-3" };
+      await act(async () => { await refreshAssistant(); });
+      await flush();
+      await openMenu("c-task");
+      const newBtn = menuItem(t("conversation-groups.new_group"))!;
+      expect(newBtn.disabled).toBe(false);
+      assistantBody = { ...assistantBody, recent_task_chats: false, settings_revision: "rev-4" };
+      act(() => {
+        patchAssistant({ recent_task_chats: false, settings_revision: "rev-4" });
+        newBtn.click();
+      });
+      await flush();
+      await flush();
+      expect(editor("new")).toBeNull();
+      expect(writes).toEqual([]);
+      expect(document.body.textContent).toContain(t("conversation-groups.hold_task"));
+
+      // 3) Control: when recent_task_chats stays true across a settings_revision bump, moving the task chat succeeds.
+      assistantBody = { ...assistantBody, recent_task_chats: true, settings_revision: "rev-5" };
+      await act(async () => { await refreshAssistant(); });
+      await flush();
+      await openMenu("c-task");
+      await choose(t("conversation-groups.move_to_group"));
+      const tripBtnOk = menuItem("trip")!;
+      assistantBody = { ...assistantBody, recent_task_chats: true, settings_revision: "rev-6" };
+      act(() => {
+        patchAssistant({ settings_revision: "rev-6" });
+        tripBtnOk.click();
+      });
+      await flush();
+      expect(writes.at(-1)).toEqual({ move: "c-task", group: "trip", expected_conversation_groups: twoGroups() });
+      expect(groupLinks("trip")).toContain("c-task");
+    });
+  });
 });

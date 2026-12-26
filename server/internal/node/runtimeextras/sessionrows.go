@@ -373,6 +373,7 @@ func ApplyRuntimeRowCapabilities(s *proto.Session, rt, agent, cursorAgent, paseo
 		return &sharedFalseBool
 	}
 	agy := agent == agyAgentID && s.Agent == agyAgentID && !daemon
+	localAgy := agy && !remoteAgent && rt != AgyDesktopRuntimeID && rt != "desktop-agy" && rt != "agy-remote"
 	rowCaps := proto.SessionCapabilities{
 		Read:              true,
 		Send:              canSend,
@@ -392,7 +393,7 @@ func ApplyRuntimeRowCapabilities(s *proto.Session, rt, agent, cursorAgent, paseo
 		QueueSendNow:      capBool(queueSendNow && !sub && keeps(own.QueueSendNow)),
 		Model:             capBool(model),
 		ModelQueue:        model && own.ModelQueue,
-		IdleCompactIfFull: own.IdleCompactIfFull && agy && rt == agyAgentID && !remoteAgent && canSend &&
+		IdleCompactIfFull: own.IdleCompactIfFull && localAgy && canSend &&
 			!sub && s.PaneID == "" && !s.Archived && !s.Starting &&
 			(s.Status == proto.StatusIdle || s.Status == proto.StatusDone),
 		PermissionModes: permissionModes,
@@ -671,15 +672,73 @@ func SanitizeAskInteraction(ix proto.Interaction, isAssistantSession bool, sessi
 	return ix
 }
 
+// defaultTabPlaceholder matches unnamed placeholder tab labels (such as "persona", "persona-2", "agent-1", or pure
+// numbers) that older managers may still send in both tab_name and title on session.start.
+var defaultTabPlaceholder = lazyre.New(`^(persona(-\d+)?|\d+|agent-\d+)?$`)
+
+// legacyLocalTabSlug matches the lowercase ASCII kebab slug shape emitted by titlelang.LocalTabName / TabSlug
+// (1-24 ASCII lowercase letters/digits with single inner hyphens, containing at least one 3+ ASCII-letter word).
+// Older managers send that slug in both tab_name and title without title_placeholder for unlinked starts.
+var (
+	legacyLocalTabSlugShape = lazyre.New(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+	legacyLocalTabSlugWord  = lazyre.New(`(?:^|-)[a-z]{3,}(?:-|$)`)
+)
+
+// isLegacyLocalTabPlaceholder reports whether s could have been produced as a local placeholder by an N-1 manager's
+// titlelang.LocalTabName or default tab label fallback.
+func isLegacyLocalTabPlaceholder(s string) bool {
+	if defaultTabPlaceholder.MatchString(s) {
+		return true
+	}
+	return len(s) <= 24 && legacyLocalTabSlugShape.MatchString(s) && legacyLocalTabSlugWord.MatchString(s)
+}
+
+// ExplicitRuntimeTitle returns the caller-supplied title to forward to a runtime on session.start, or "" when no
+// explicit title was given (including when title carries only a placeholder tab label).
+//
+// Rolling-upgrade contract for placeholder:
+//   - *placeholder == true: explicit placeholder from a new manager -> drop ("").
+//   - *placeholder == false: explicit title from a new manager -> preserve even if it matches tab_name or slug shape.
+//   - placeholder == nil: N-1 manager or caller that does not send title_placeholder -> when title equals tab_name and
+//     matches a default tab placeholder or a legacy LocalTabName ASCII slug, treat it as a placeholder so runtimes keep
+//     automatic naming.
+func ExplicitRuntimeTitle(title, tab *string, placeholder *bool) string {
+	if title == nil {
+		return ""
+	}
+	trimmed := strings.TrimSpace(*title)
+	if trimmed == "" {
+		return ""
+	}
+	if placeholder != nil {
+		if *placeholder {
+			return ""
+		}
+		return trimmed
+	}
+	if trimmed == strings.TrimSpace(DerefString(tab)) && isLegacyLocalTabPlaceholder(trimmed) {
+		return ""
+	}
+	return trimmed
+}
+
+// DerefString returns *s, or "" when s is nil.
+func DerefString(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
 // BuildRuntimeStartParams assembles the generic session.start parameters, omitting empty optional fields.
-func BuildRuntimeStartParams(cwd, prompt, launcher, model, permissionMode, effort, workspaceID, resume,
+func BuildRuntimeStartParams(cwd, prompt, launcher, model, permissionMode, effort, title, workspaceID, resume,
 	sessionID, agentType, clientMsgID string, images []proto.Image,
 	shell, openElsewhere, deferMCP, enforceRO bool,
 ) map[string]any {
 	params := map[string]any{"cwd": cwd, "prompt": prompt}
 	for k, v := range map[string]string{
 		"launcher": launcher, "model": model, "permission_mode": permissionMode,
-		"effort": effort, "workspace_id": workspaceID, "resume": resume,
+		"effort": effort, "title": title, "workspace_id": workspaceID, "resume": resume,
 		"session_id": sessionID, "agent_type": agentType, "client_msg_id": clientMsgID,
 	} {
 		if v != "" {

@@ -77,8 +77,7 @@ class TimelineReadPolicyTest {
     fun requiresV2AdoptedAndHistorySupportToActivate() {
         val active = resolveTimelineReadPolicy(snapshot(), compactScopes, historySupportsTimeline = true)
         assertNotNull(active)
-        assertEquals("patrol_followup", active!!.foldClasses)
-        assertEquals(setOf(TimelineEntryClass.PatrolFollowup), active.insideClasses)
+        assertEquals(setOf(TimelineEntryClass.PatrolFollowup), active!!.insideClasses)
 
         // Missing ui_placements_timeline_v2 -> stay on legacy path.
         assertNull(resolveTimelineReadPolicy(snapshot(timelineV2 = false), compactScopes, historySupportsTimeline = true))
@@ -132,12 +131,25 @@ class TimelineReadPolicyTest {
         val policy = resolveTimelineReadPolicy(snap, compactScopes, historySupportsTimeline = true)!!
         assertEquals(UIPlacementScope("android:compact"), policy.scope)
         assertEquals(setOf(TimelineEntryClass.PatrolFollowup), policy.insideClasses)
-        assertEquals("patrol_followup", policy.foldClasses)
     }
 
     @Test
-    fun unknownSceneLeafFailsClosedWithoutRevertingToLegacy() {
-        val snap = snapshot(
+    fun blankScopeAndUnknownSceneValuesFailClosedAndKeepAllEntriesVisible() {
+        val invalidScope = snapshot(
+            effectiveTimeline = listOf(
+                UIPlacementTimelineBucket(
+                    scope = UIPlacementScope(""),
+                    entries = listOf(
+                        UIPlacementTimelineEntry(UIPlacementTimelineClassID.PatrolFollowup, UIPlacementTimelinePosition.Inside),
+                    ),
+                ),
+            ),
+        )
+        val blank = resolveTimelineReadPolicy(invalidScope, listOf(UIPlacementScope("")), historySupportsTimeline = true)!!
+        assertFalse(blank.valid)
+        assertTrue(blank.insideClasses.isEmpty())
+
+        val unknownDisclosure = snapshot(
             effectiveTimeline = listOf(
                 UIPlacementTimelineBucket(
                     scope = UIPlacementScope("global"),
@@ -148,10 +160,39 @@ class TimelineReadPolicyTest {
                 ),
             ),
         )
-        val policy = resolveTimelineReadPolicy(snap, compactScopes, historySupportsTimeline = true)!!
-        assertFalse(policy.valid)
-        assertTrue(policy.insideClasses.isEmpty())
-        assertEquals("", policy.foldClasses)
+        val disclosurePolicy = resolveTimelineReadPolicy(unknownDisclosure, compactScopes, historySupportsTimeline = true)!!
+        assertFalse(disclosurePolicy.valid)
+        assertTrue(disclosurePolicy.insideClasses.isEmpty())
+
+        val unknownGrouping = snapshot(
+            effectiveTimeline = listOf(
+                UIPlacementTimelineBucket(
+                    scope = UIPlacementScope("global"),
+                    grouping = UIPlacementTimelineGrouping.Unknown("by_hour"),
+                    entries = listOf(
+                        UIPlacementTimelineEntry(UIPlacementTimelineClassID.PatrolFollowup, UIPlacementTimelinePosition.Inside),
+                    ),
+                ),
+            ),
+        )
+        val groupingPolicy = resolveTimelineReadPolicy(unknownGrouping, compactScopes, historySupportsTimeline = true)!!
+        assertFalse(groupingPolicy.valid)
+        assertTrue(groupingPolicy.insideClasses.isEmpty())
+
+        val unknownStyle = snapshot(
+            effectiveTimeline = listOf(
+                UIPlacementTimelineBucket(
+                    scope = UIPlacementScope("global"),
+                    style = UIPlacementTimelineStyle.Unknown("banner"),
+                    entries = listOf(
+                        UIPlacementTimelineEntry(UIPlacementTimelineClassID.PatrolFollowup, UIPlacementTimelinePosition.Inside),
+                    ),
+                ),
+            ),
+        )
+        val stylePolicy = resolveTimelineReadPolicy(unknownStyle, compactScopes, historySupportsTimeline = true)!!
+        assertFalse(stylePolicy.valid)
+        assertTrue(stylePolicy.insideClasses.isEmpty())
     }
 
     @Test
@@ -336,6 +377,12 @@ class TimelineReadPolicyTest {
             failedPatrolInput, failedPatrolReply,
             pendingPatrolInput, pendingPatrolAsk,
         )
+        val patrolMeta = TimelineEntryMeta(
+            id = TimelineEntryID("transcript:round:p1"),
+            classId = TimelineEntryClass.PatrolFollowup,
+            eligibility = TimelineEligibility.Movable,
+            anchor = TimelineAnchor(sourceKind = TimelineSourceKind.Transcript, seq = 1L, throughSeq = 2L),
+        )
         val lines = chatLines(items.map(::LineItem), LineOptions(live = true)).lines
         val projected = AssistantConversation.project(
             lines = lines,
@@ -345,6 +392,7 @@ class TimelineReadPolicyTest {
                 unified = true,
                 active = ActivePendingSignals(activeToolUseIds = setOf("ask-1")),
                 timelinePolicy = policy,
+                timelineEntries = listOf(patrolMeta),
             ),
             inline = true,
             supervisingConversation = true,
@@ -390,6 +438,155 @@ class TimelineReadPolicyTest {
         )
         assertTrue(projected.foreground.any { it is ChatLine.Row && it.id == "p1" })
         assertTrue(projected.foreground.none { it is ChatLine.Extra && it.id == BackgroundFolding.lineId("p1") })
+    }
+
+    @Test
+    fun missingTimelineMetadataKeepsTruncatedLiveAndCacheRestoredRoundsVisible() {
+        val policy = resolveTimelineReadPolicy(snapshot(), compactScopes, historySupportsTimeline = true)!!
+        // 1. Truncated final round: round 1 has complete Movable metadata (folds), while final round 2 has no
+        // metadata (server withheld because it could not prove a stable complete range) and MUST remain visible.
+        val completeInput = Item(
+            id = "p1", seq = 10, role = "user", kind = "text", text = "patrol complete",
+            source = MessageSource(kind = "patrol", title = "Nightly check"),
+        )
+        val completeReply = Item(id = "p2", seq = 11, role = "assistant", kind = "text", text = "all good")
+        val truncatedInput = Item(
+            id = "p3", seq = 12, role = "user", kind = "text", text = "patrol truncated",
+            source = MessageSource(kind = "patrol", title = "Tail check"),
+        )
+        val truncatedReply = Item(id = "p4", seq = 13, role = "assistant", kind = "text", text = "partial")
+        val completeMeta = TimelineEntryMeta(
+            id = TimelineEntryID("transcript:round:p1"),
+            classId = TimelineEntryClass.PatrolFollowup,
+            eligibility = TimelineEligibility.Movable,
+            anchor = TimelineAnchor(sourceKind = TimelineSourceKind.Transcript, seq = 10L, throughSeq = 11L),
+        )
+        val truncatedItems = listOf(completeInput, completeReply, truncatedInput, truncatedReply)
+        val truncatedProjected = AssistantConversation.project(
+            lines = chatLines(truncatedItems.map(::LineItem), LineOptions(live = false)).lines,
+            items = truncatedItems,
+            folding = BackgroundFolding(
+                rounds = true,
+                unified = true,
+                timelinePolicy = policy,
+                timelineEntries = listOf(completeMeta),
+            ),
+            inline = true,
+            supervisingConversation = true,
+        )
+        assertTrue(truncatedProjected.foreground.any { it is ChatLine.Extra && it.id == BackgroundFolding.lineId("p1") })
+        assertTrue(truncatedProjected.foreground.any { it is ChatLine.Row && it.id == "p3" })
+        assertTrue(truncatedProjected.foreground.none { it is ChatLine.Extra && it.id == BackgroundFolding.lineId("p3") })
+
+        // 2. Live incremental round (arrived via after_seq without timeline_entries) stays visible.
+        val incrementalInput = Item(
+            id = "inc1", seq = 20, role = "user", kind = "text", text = "patrol increment",
+            source = MessageSource(kind = "patrol", title = "Live update"),
+        )
+        val incrementalReply = Item(id = "inc2", seq = 21, role = "assistant", kind = "text", text = "done")
+        val incItems = listOf(completeInput, completeReply, incrementalInput, incrementalReply)
+        val incProjected = AssistantConversation.project(
+            lines = chatLines(incItems.map(::LineItem), LineOptions(live = false)).lines,
+            items = incItems,
+            folding = BackgroundFolding(
+                rounds = true,
+                unified = true,
+                timelinePolicy = policy,
+                timelineEntries = listOf(completeMeta),
+            ),
+            inline = true,
+            supervisingConversation = true,
+        )
+        assertTrue(incProjected.foreground.any { it is ChatLine.Row && it.id == "inc1" })
+        assertTrue(incProjected.foreground.none { it is ChatLine.Extra && it.id == BackgroundFolding.lineId("inc1") })
+
+        // 3. Cache-restored snapshot (empty timelineEntries) keeps all rounds visible until server metadata arrives.
+        val cachedProjected = AssistantConversation.project(
+            lines = chatLines(listOf(completeInput, completeReply).map(::LineItem), LineOptions(live = false)).lines,
+            items = listOf(completeInput, completeReply),
+            folding = BackgroundFolding(
+                rounds = true,
+                unified = true,
+                timelinePolicy = policy,
+                timelineEntries = emptyList(),
+            ),
+            inline = true,
+            supervisingConversation = true,
+        )
+        assertTrue(cachedProjected.foreground.any { it is ChatLine.Row && it.id == "p1" })
+        assertTrue(cachedProjected.foreground.none { it is ChatLine.Extra && it.id == BackgroundFolding.lineId("p1") })
+    }
+
+    @Test
+    fun indexedTimelineMetadataMatchesByRoundIdSeqIdAndTranscriptAnchor() {
+        val policy = resolveTimelineReadPolicy(snapshot(), compactScopes, historySupportsTimeline = true)!!
+        val r1In = Item("r1", 10, role = "user", kind = "text", text = "one", source = MessageSource(kind = "patrol"))
+        val r1Out = Item("r1-a", 11, role = "assistant", kind = "text", text = "ok")
+        val r2In = Item("r2", 20, role = "user", kind = "text", text = "two", source = MessageSource(kind = "patrol"))
+        val r2Out = Item("r2-a", 21, role = "assistant", kind = "text", text = "ok")
+        val r3In = Item("r3", 30, role = "user", kind = "text", text = "three", source = MessageSource(kind = "patrol"))
+        val r3Out = Item("r3-a", 31, role = "assistant", kind = "text", text = "ok")
+        val r4In = Item("r4", 40, role = "user", kind = "text", text = "four", source = MessageSource(kind = "patrol"))
+        val r4Out = Item("r4-a", 41, role = "assistant", kind = "text", text = "ok")
+
+        val metaById = TimelineEntryMeta(
+            id = TimelineEntryID("transcript:round:r1"),
+            classId = TimelineEntryClass.PatrolFollowup,
+            eligibility = TimelineEligibility.Movable,
+            anchor = TimelineAnchor(sourceKind = TimelineSourceKind.Transcript, seq = 10L, throughSeq = 11L),
+        )
+        val metaBySeqId = TimelineEntryMeta(
+            id = TimelineEntryID("transcript:round:seq:20"),
+            classId = TimelineEntryClass.PatrolFollowup,
+            eligibility = TimelineEligibility.Movable,
+            anchor = TimelineAnchor(sourceKind = TimelineSourceKind.Transcript, seq = 20L, throughSeq = 21L),
+        )
+        val metaByAnchorSeq = TimelineEntryMeta(
+            id = TimelineEntryID("custom:entry:30"),
+            classId = TimelineEntryClass.PatrolFollowup,
+            eligibility = TimelineEligibility.Movable,
+            anchor = TimelineAnchor(sourceKind = TimelineSourceKind.Transcript, seq = 30L, throughSeq = 31L),
+        )
+        // Earliest matching metadata wins when both anchor.seq and round id exist (matching firstOrNull semantics).
+        val r4LockedFirst = TimelineEntryMeta(
+            id = TimelineEntryID("custom:first:40"),
+            classId = TimelineEntryClass.PatrolFollowup,
+            eligibility = TimelineEligibility.LockedOutside,
+            lockReason = TimelineLockReason.Unconfirmed,
+            anchor = TimelineAnchor(sourceKind = TimelineSourceKind.Transcript, seq = 40L, throughSeq = 41L),
+        )
+        val r4MovableSecond = TimelineEntryMeta(
+            id = TimelineEntryID("transcript:round:r4"),
+            classId = TimelineEntryClass.PatrolFollowup,
+            eligibility = TimelineEligibility.Movable,
+            anchor = TimelineAnchor(sourceKind = TimelineSourceKind.Transcript, seq = 40L, throughSeq = 41L),
+        )
+        val items = listOf(r1In, r1Out, r2In, r2Out, r3In, r3Out, r4In, r4Out)
+        val projected = AssistantConversation.project(
+            lines = chatLines(items.map(::LineItem), LineOptions(live = false)).lines,
+            items = items,
+            folding = BackgroundFolding(
+                rounds = true,
+                unified = true,
+                timelinePolicy = policy,
+                timelineEntries = listOf(metaById, metaBySeqId, metaByAnchorSeq, r4LockedFirst, r4MovableSecond),
+            ),
+            inline = true,
+            supervisingConversation = true,
+        )
+        val foldedRoundIds = projected.foreground
+            .filterIsInstance<ChatLine.Extra>()
+            .mapNotNull { it.payload as? UnifiedBackgroundGroup }
+            .flatMap { it.members }
+            .filterIsInstance<UnifiedFoldMember.Round>()
+            .map { it.round.id }
+        assertEquals(
+            listOf(BackgroundFolding.lineId("r1"), BackgroundFolding.lineId("r2"), BackgroundFolding.lineId("r3")),
+            foldedRoundIds,
+        )
+        assertTrue(projected.foreground.none { it is ChatLine.Row && it.id in setOf("r1", "r2", "r3") })
+        assertTrue(projected.foreground.any { it is ChatLine.Row && it.id == "r4" })
+        assertTrue(projected.foreground.none { it is ChatLine.Extra && it.id == BackgroundFolding.lineId("r4") })
     }
 
     @Test

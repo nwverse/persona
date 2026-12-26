@@ -161,6 +161,8 @@ type app struct {
 	warmRunning            bool                  // singleflight guard for standalone warmMemoryPoolAsync
 	warmWG                 sync.WaitGroup        // tracks standalone warmMemoryPoolAsync worker
 	onPublishRefreshHook   func(st *store.State) // optional test observer invoked inside runPublishWorker
+	onPublishWorkerStart   func()                // optional test hook invoked when runPublishWorker starts
+	onWarmMemoryPoolDone   func()                // optional test hook invoked when warmMemoryPoolForSnapshot returns
 	idleReclaimMu          sync.Mutex            // protects one-shot idle memguard.Reclaim timer & shutdown flag
 	idleReclaimTimer       *time.Timer           // single-shot timer fired once after idleReclaimDelay of inactivity
 	idleReclaimClosed      bool                  // set by Close() under idleReclaimMu before waiting on idleReclaimWG
@@ -235,12 +237,26 @@ type app struct {
 	exitQuarantineMu  sync.Mutex
 	exitQuarantineDir string
 	exitQuarantine    *entry.ExitQuarantineLoader
-	// recallIndex is the bounded value-free hot projection backing memory.recall.
-	// It is rebuilt after Publish and swapped atomically; nil before the first build.
-	recallIndex           atomic.Pointer[memsrc.RecallIndex]
+	// recallIndex holds the unified immutable snapshot of both the bounded hot
+	// projection (RecallIndex) and the compact live inverted index built together
+	// in the single-flight background worker (never inside recallDerivedFor).
+	// Swapped via a single atomic store; nil before the first build.
+	recallIndex           atomic.Pointer[recallIndexBundle]
 	recallIndexSnapSeq    uint64 // guarded by memCacheMu; monotonic snapshot seq of stored recallIndex
 	recallIndexDeltaGen   uint64 // guarded by memCacheMu; monotonic LiveDelta gen of stored recallIndex
 	recallIndexBuildGen   uint64 // guarded by memCacheMu; monotonic memCache.gen captured before build
+	recallBuildMu         sync.Mutex
+	recallBuildClosed     bool
+	recallBuildRunning    bool
+	recallBuildPending    bool
+	recallBuildHasVer     bool
+	recallBuildSnapSeq    uint64
+	recallBuildDeltaGen   uint64
+	recallBuildMemGen     uint64
+	recallBuildCancel     context.CancelFunc // cancels active background builder on Close
+	recallBuildDone       chan struct{}      // closed when the active background builder exits
+	recallBuildFallback   *store.State       // optional state for publish callers when Live snapshot is absent
+	recallBuildReclaimFn  func(phase string) bool
 	recallDerived         atomic.Pointer[recallSnapshotDerived]
 	recallRestoredToolMu  sync.Mutex
 	recallRestoredToolIDs []string // bounded FIFO of recently restored/confirmed entry IDs for tool_error before index rebuild
@@ -262,6 +278,8 @@ type app struct {
 	onAfterClaimsSnapshot      func()
 	onBeforeStoreRecallIndex   func()
 	onBeforeStoreRecallDerived func()
+	onRecallIndexBuildStart    func()
+	onRecallIndexBuildStartCtx func(context.Context)
 	convergeAfterStartupFn     func()
 	stateSplitMigrateOpts      func() store.SplitMigrateOptions
 	// Async first-time split migration lifecycle: decoupled from init() readiness so cold starts never
@@ -486,6 +504,11 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	if !deferSplitMigration {
 		memguard.Reclaim("startup")
 	}
+	// Immediately kick the startup publish worker on the same path as regular
+	// publishes so warmMemoryPoolForSnapshot finishes before the background
+	// recall index build starts. If nothing is pending to publish, startup
+	// directly triggers one recall index build.
+	a.kickStartupPublishWorker()
 	if !a.readOnly {
 		bootCtx, bootCancel := context.WithCancel(ctx)
 		a.bootMu.Lock()
@@ -688,6 +711,16 @@ func (a *app) Close() {
 		a.notifyPubWaitersLocked()
 		a.pubMu.Unlock()
 
+		a.recallBuildMu.Lock()
+		a.recallBuildClosed = true
+		a.recallBuildPending = false
+		cancelRecallBuild := a.recallBuildCancel
+		a.recallBuildCancel = nil
+		a.recallBuildMu.Unlock()
+		if cancelRecallBuild != nil {
+			cancelRecallBuild()
+		}
+
 		a.forgetMu.Lock()
 		if a.forgetTimer != nil {
 			a.forgetTimer.Stop()
@@ -747,6 +780,7 @@ func (a *app) Close() {
 			a.splitMigWG.Wait()
 			a.histWG.Wait()
 			a.pubWG.Wait()
+			a.waitRecallIndexBuild()
 			a.warmWG.Wait()
 			a.fastWG.Wait()
 			a.forgetWG.Wait()
@@ -1389,7 +1423,9 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		a.portraitMu.Lock()
 		a.portraitRefOK = false
 		if portraitChanged {
-			a.portraitSnap = nil
+			// Keep serving the previous portrait until the publish refresh rebuilds it.
+			// Dropping the pointer here leaves memory.entries without a portrait carrier
+			// whenever no later state publish occurs, including read-only instances.
 			a.portraitHasFP = false
 			a.portraitSeq++
 		}
@@ -1412,6 +1448,13 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 	}
 	if readChanged {
 		a.invalidateMemoryCaches("config")
+	}
+	publishRefresh := false
+	if refreshCfgChanged && a.c != nil && a.c.Live != nil && a.c.OnPublish != nil {
+		if snap := a.c.Live.Snapshot(); snap != nil && snap.State != nil {
+			a.onPublish(snap.State)
+			publishRefresh = true
+		}
 	}
 	if modelRouteChanged {
 		log.Printf("enkeep-memory: model route updated (mode=%s, primary=%d, fallback=%d)",
@@ -1469,7 +1512,7 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		log.Printf("enkeep-memory: wire_applicability is now %t (active=%t, reincluded=%t)",
 			enabled, active, reincluded)
 	}
-	if (claimsReadChanged || standingProfileChanged || wireApplicabilityChanged) && a.c != nil && a.c.OnPublish != nil {
+	if !publishRefresh && (claimsReadChanged || standingProfileChanged || wireApplicabilityChanged) && a.c != nil && a.c.OnPublish != nil {
 		a.warmMemoryPoolAsync()
 	}
 	if cfg.PauseBackground {

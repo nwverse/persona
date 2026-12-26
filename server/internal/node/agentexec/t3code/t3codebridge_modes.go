@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // The thinking effort and the permission mode a thread Persona starts in T3 Code runs with (docs/integrations/engines.md
@@ -50,13 +49,14 @@ var t3codeRuntimeModes = []string{"approval-required", "auto-accept-edits", "aut
 
 // t3codeStart is what a new thread starts with: the provider and model passed to T3 Code (sel, its options holding the
 // effort; nil: T3 Code's default model), the provider and model it runs with as far as the bridge knows, its effort
-// level as far as the bridge knows (one of proto.EffortWords; "": the model's own default) and the runtime and
-// interaction modes passed ("": T3 Code's default).
+// level as far as the bridge knows (one of proto.EffortWords; "": the model's own default), the runtime and
+// interaction modes passed ("": T3 Code's default) and an explicit title when the caller gave one.
 type t3codeStart struct {
 	sel                          *t3codeModelSelection
 	instance, model              string
 	effort                       string
 	runtimeMode, interactionMode string
+	title                        string // explicit caller-supplied title ("" asks T3 Code to name the thread)
 	generateTitle                bool   // the launch asks T3 Code to name the thread (t3codebridge_titles.go)
 	worktreePath                 string // external Git linked worktree root bound via existing_worktree (t3codebridge_worktree.go)
 }
@@ -69,7 +69,7 @@ func (b *t3codeBridge) startFor(ctx context.Context, p t3codeProject, asked t3co
 	if err != nil {
 		return t3codeStart{}, err
 	}
-	st := t3codeStart{sel: sel}
+	st := t3codeStart{sel: sel, title: asked.title}
 	switch {
 	case sel != nil:
 		st.instance, st.model = sel.InstanceID, sel.Model
@@ -170,7 +170,7 @@ func t3codeEffortOption(m t3codeModelListed, effort string) (id, level string, o
 func t3codeModeFor(mode string, supported []string, instance string) (runtime, interaction string, err error) {
 	m, ok := t3codeModes[mode]
 	if !ok {
-		return "", "", &rpc.Error{Code: "unsupported", Message: "unsupported: T3 Code 没有和权限模式 " + mode + " 对应的模式，没有启动。"}
+		return "", "", refusal("unsupported", "unsupported: T3 Code 没有和权限模式 "+mode+" 对应的模式，没有启动。", nil)
 	}
 	runtime, interaction = m[0], m[1]
 	if len(supported) == 0 || slices.Contains(supported, runtime) {
@@ -181,8 +181,8 @@ func t3codeModeFor(mode string, supported []string, instance string) (runtime, i
 			return t3codeRuntimeModes[i], interaction, nil
 		}
 	}
-	return "", "", &rpc.Error{Code: "unsupported", Message: "unsupported: T3 Code 的 " + agentutil.FirstNonEmpty(instance, "这个 provider") +
-		" 只能以 " + strings.Join(supported, "、") + " 模式运行，都比选的权限模式宽，没有启动。换一个权限模式或启动器再试。"}
+	return "", "", refusal("unsupported", "unsupported: T3 Code 的 "+agentutil.FirstNonEmpty(instance, "这个 provider")+
+		" 只能以 "+strings.Join(supported, "、")+" 模式运行，都比选的权限模式宽，没有启动。换一个权限模式或启动器再试。", nil)
 }
 
 // t3codeEffort is the thinking effort Persona started a thread with, kept for its session's row: T3 Code does not list

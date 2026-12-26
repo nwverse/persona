@@ -205,6 +205,11 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 			// boundary: a successful empty model answer and an older hub are not ordinary-origin attestations.
 			return errAssistantOriginUnknown
 		}
+		if !isGuest && !execution.Visitor && (!answered || (current.Categories == nil && !current.CategoriesUnknown)) {
+			// Cold compaction without a fresh manager categories attestation must not fall back to the directory's
+			// default general categories when this node has no recorded session categories yet.
+			n.failClosedUnattestedSessionCategories(id)
+		}
 		if execution.Visitor && (proto.IsExternalLauncher(launcher) || agentKind != "claude") {
 			n.logVisitorWithoutIsolation(id, cmp.Or(agentKind, launcher))
 		}
@@ -551,7 +556,7 @@ func (n *Node) assistantCompactCommand(id string) string {
 }
 func (n *Node) assistantCompactInstructions(id string) string {
 	if n.peer != nil {
-		if p := n.assistantContext(id).CompactInstructions; p != nil && *p != "" {
+		if p := n.assistantContext(id).CompactInstructions; p != nil {
 			return *p
 		}
 	}

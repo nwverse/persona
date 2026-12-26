@@ -1,5 +1,12 @@
 # larkx changelog
 
+## 0.13.0 - 2026-12-26
+
+- Support the exact single-character wildcard `sender_id: "*"` in `agent_trusted_rules` so any non-owner human sender can invoke the full `/agent` assistant with explicit mention + prefix guardrails (e.g. `@owner /agent <task>`).
+- Enforce fail-closed validation and runtime guards for wildcard rules: only exact `"*"` is accepted in addition to exact sender IDs (patterns such as `ou_*`, `*123`, `**`, or whitespace remain rejected); `"*"` rules must set `require_mention: true`, cannot enable `allow_mention: true` or `allow_bot: true`, and never match bot/agent/system/official senders or 1:1 bot chats.
+- Evaluate exact and wildcard rules by union while giving exact `sender_id` rules precedence over `"*"` when prefixes tie in length; non-matching non-owner DMs continue falling back to `guest_dm_*` unchanged.
+- Update `persona-extension.json` (`sender_id` pattern `^(\*|[A-Za-z0-9_.:-]+)$`), `l10n/{zh-Hans,en,ja}.json`, and `README.md`.
+
 ## 0.12.0 - 2026-12-26
 
 - Add optional `allow_bot` boolean (default `false`) to `agent_trusted_rules` so an explicitly opted-in rule can authorize a specific bot/agent sender (`sender_type` `"bot"`/`"agent"` or a group member marked as `bot`)—including in a 1:1 bot chat—to trigger the full `/agent` assistant.

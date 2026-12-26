@@ -26,7 +26,18 @@ type segmentTurn struct {
 	message             map[string]any // the call's params, never changed here
 	askedModel          string         // the model the message names
 	model, effort, mode string         // the segment's
-	follows             bool           // the conversation follows purpose's default: its segment has no model of its own
+	byDefault           bool           // the conversation is one that follows purpose's default, whatever its segment or a pin says
+	follows             bool           // and it follows it now: no model of the segment's own, no pin
+}
+
+// sameEngine reports whether launcher name runs t's engine. A computer that can't be asked counts as no; a relayed message
+// waits for it (relaying).
+func (t segmentTurn) sameEngine(ctx context.Context, name string) bool {
+	e, err := t.checkEngine(name)
+	if r, ok := ctx.Value(relayingKey{}).(*relaying); ok && err != nil && !definiteRefusal(err) {
+		r.unreachable = err
+	}
+	return err == nil && e == t.engine
 }
 
 // params are t's message for another launcher: on the segment's model and effort where the message names none, an effort
@@ -78,13 +89,13 @@ func (c *Component) segmentInstead(ctx context.Context, t segmentTurn) (map[stri
 // segmentRuns reports whether launcher name can go on with t's segment: another launcher of the same engine, no runtime
 // adapter's (another process's transcript), and in the same private profile. leaves says only the profile is against it.
 func (c *Component) segmentRuns(ctx context.Context, t segmentTurn, name string) (ok, leaves bool) {
-	if name == "" || name == t.cur.Launcher || proto.IsExternalLauncher(name) || t.checkEngine == nil || c.LauncherRuntimeSource(ctx, t.exec, name) != "" {
+	if name == "" || name == t.cur.Launcher || proto.IsExternalLauncher(name) || t.checkEngine == nil || c.LauncherRuntimeSource(WithUnhidden(ctx, name), t.exec, name) != "" {
 		return false, false
 	}
-	if e, err := t.checkEngine(name); err != nil || e != t.engine {
+	if !t.sameEngine(ctx, name) {
 		return false, false
 	}
-	leaves = c.LeavesPrivateProfile(ctx, t.cur, ModelPick{Launcher: name})
+	leaves = c.autoLeavesProfile(ctx, t.cur, ModelPick{Launcher: name}, t.byDefault)
 	return !leaves, leaves
 }
 
@@ -105,16 +116,15 @@ func (c *Component) segmentLauncherRemoved(ctx context.Context, t segmentTurn) b
 
 // resetTakes reports whether clearing the pick of t's conversation may write launcher name. One that follows the default
 // goes to a runtime adapter's launcher of its engine too, as the setting says.
-func (c *Component) resetTakes(ctx context.Context, t segmentTurn, name string, follows bool) bool {
+func (c *Component) resetTakes(ctx context.Context, t segmentTurn, name string) bool {
 	if name == "" || name == t.cur.Launcher || proto.IsExternalLauncher(name) || t.checkEngine == nil || c.ModelPickRefusal(ctx, t.exec, name, c.host.Lang(ctx), false) != nil {
 		return false
 	}
-	if !follows {
+	if !t.byDefault {
 		ok, _ := c.segmentRuns(ctx, t, name)
 		return ok
 	}
-	e, err := t.checkEngine(name)
-	return err == nil && e == t.engine && !c.LeavesPrivateProfile(ctx, t.cur, ModelPick{Launcher: name}) // else a transcript name can't resume
+	return t.sameEngine(ctx, name) && !c.LeavesPrivateProfile(ctx, t.cur, ModelPick{Launcher: name}) // else a transcript name can't resume
 }
 
 // settingDefault is the launcher purpose is set to on machine: a composite's (kind "fallback") as the member it runs now,
@@ -195,14 +205,15 @@ func (c *Component) defaultInstead(ctx context.Context, t segmentTurn, def *Defa
 // there but can't run the assistant, or a managed one that can't run on the computer, gives way to a substitute at once;
 // without one the send itself refuses it in its own words. Neither, when the launcher runs, or nothing proves that it does
 // not (the computer's list can't be read), or the conversation is on its way to another launcher. Only the first message
-// waits, when the conversation then runs on another launcher.
+// waits, when the conversation then runs on another launcher. A deleted launcher (launcherRemoved) is not waited for, and
+// the default may take its place: before any substitute in a conversation that follows it, without substitutes in others.
 func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (map[string]any, error) {
 	name, machine := t.cur.Launcher, t.exec
 	wait, substitutes := c.LauncherRecovery(ctx, machine, name)
 	if _, managed := c.ManagedOn(ctx, machine, name); managed && len(substitutes) == 0 {
 		return nil, nil
 	}
-	r := c.MainChatFitState(ctx, machine, name, false)
+	r, removed := c.fitOrRemoved(ctx, machine, name)
 	if r.Fit == MainChatFits || LocalNodeRefused(r.refusal) {
 		return nil, nil // it runs, or the user updates that computer
 	}
@@ -210,9 +221,9 @@ func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (
 		return nil, nil
 	}
 	missing := r.Fit == MainChatGone && r.Transient
-	if missing && ctx.Value(recoveryWaitedKey{}) == true {
+	if missing && !removed && ctx.Value(recoveryWaitedKey{}) == true {
 		r = c.MainChatFitState(ctx, machine, name, true)
-	} else if missing && wait > 0 && !c.ranInstead(ctx, t, substitutes) {
+	} else if missing && !removed && wait > 0 && !c.ranInstead(ctx, t, substitutes) {
 		c.host.Logf("[%s] switched conversation's launcher %s is missing; refreshing discovery for up to %s", machine, name, wait)
 		r = c.WaitMainChatLauncher(ctx, machine, name, wait)
 		if err := ctx.Err(); err != nil {
@@ -228,8 +239,19 @@ func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (
 		return nil, nil // it is back, or the list can't be read
 	}
 	missing = missing && r.Fit == MainChatGone && r.Transient // else it is back, but can't run it: a substitute takes over
+	d, _ := c.host.Device(ctx, machine)
+	args := i18n.Args{"launcher": name, "machine": textfmt.FirstNonEmpty(d.Name, machine)}
+	t.byDefault = t.byDefault || removed && c.ownedByTask(ctx, t.machine, t.sid)
+	var held string // the default, when only the private profile keeps the conversation from it
+	if removed && (t.byDefault || len(substitutes) == 0) {
+		next, left, err := c.removedInstead(ctx, t, args)
+		if next != nil || err != nil {
+			return next, err
+		}
+		held = left
+	}
 	launchers := r.Launchers
-	if !missing && launchers == nil {
+	if (!missing || removed) && launchers == nil && len(substitutes) > 0 {
 		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		launchers, _ = c.AssistantLaunchers(cctx, machine)
 		cancel()
@@ -239,31 +261,31 @@ func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (
 		return nil, err
 	}
 	if to != "" {
-		return c.substituteInstead(ctx, t, to)
+		return c.substituteInstead(ctx, t, args, to, true)
 	}
-	d, _ := c.host.Device(ctx, machine)
-	args := i18n.Args{"launcher": name, "machine": textfmt.FirstNonEmpty(d.Name, machine)}
 	if !missing {
 		return nil, nil
 	}
-	if t.follows {
+	if t.follows && !removed {
 		if next, err := c.followedInstead(ctx, t, args); next != nil || err != nil {
 			return next, err
 		}
 	}
-	if left != "" {
+	if left = cmp.Or(held, left); left != "" {
 		args["to"] = left
 		return nil, i18n.Err("assistant-start.launcher_substitute_leaves_profile", args)
 	}
-	return nil, noSubstitute(args, !t.follows)
+	return nil, noSubstitute(args, !t.follows && !(removed && t.byDefault))
 }
 
-// substituteInstead is t's message on launcher to in place of the segment's: with the message's or the segment's model
-// where to has it, and the note that says so.
-func (c *Component) substituteInstead(ctx context.Context, t segmentTurn, to string) (map[string]any, error) {
+// substituteInstead is t's message on launcher to in place of args' launcher, which can't run it: with the message's or
+// the segment's model where to has it, else to's own default (picked) or what the purpose is set to on it, and the note
+// that says so.
+func (c *Component) substituteInstead(ctx context.Context, t segmentTurn, args i18n.Args, to string, picked bool) (map[string]any, error) {
 	next := t.params(true)
+	gone, _ := args["launcher"].(string)
 	if err := PreservePermissionMode(next, func() error {
-		_, err := c.runInstead(ctx, t.exec, t.purpose, t.cur.Launcher, to, true, next)
+		_, err := c.runInstead(ctx, t.exec, t.purpose, gone, to, picked, next)
 		return err
 	}); err != nil {
 		return nil, err
@@ -282,7 +304,7 @@ func (c *Component) followedInstead(ctx context.Context, t segmentTurn, args i18
 	to, _ := next["launcher"].(string)
 	if t.askedModel != "" {
 		def.ReleaseProbe()
-		return c.substituteInstead(ctx, t, to)
+		return c.substituteInstead(ctx, t, args, to, true)
 	}
 	args["to"] = to
 	LeaveLauncherNote(ctx, i18n.T(c.host.Lang(ctx), "assistant-start.launcher_swapped", args))

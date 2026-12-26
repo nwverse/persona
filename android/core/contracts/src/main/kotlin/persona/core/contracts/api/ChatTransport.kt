@@ -81,10 +81,11 @@ data class ItemsQuery(
     val timelineMeta: Boolean = false,
     /**
      * Negotiated timeline fold classes (`fold_classes=<csv>`, #37328) on the latest / `before_seq` list read.
-     * `null` keeps the legacy [foldBackground] path; `""` means an adopted timeline with every class outside (neither
-     * `fold_classes` nor `fold_background=1` is sent); a non-empty CSV requests server folding for only those classes.
+     * `null` keeps the legacy [foldBackground] path; an empty set means an adopted timeline with every class outside
+     * (neither `fold_classes` nor `fold_background=1` is sent); a non-empty set is serialized as a sorted CSV only in
+     * the transport layer.
      */
-    val foldClasses: String? = null,
+    val foldClasses: Set<persona.core.contracts.generated.TimelineEntryClass>? = null,
     /**
      * Ask a range read to fold the work inside it (`fold_work=1`) so a lazily expanded server background fold shows
      * inner work folds instead of every raw item. Only meaningful with [fromSeq]/[throughSeq]; ordinary range reads

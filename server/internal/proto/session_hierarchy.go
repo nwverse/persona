@@ -373,8 +373,9 @@ func SameEngineHistory(a, b []EngineLeg) bool {
 	})
 }
 
-// FoldedAsWorker is SessionHierarchy.FoldedAs for a worker of a tab team: another running Agent in the tab whose first
-// pane runs the lead it folds under (docs/protocol/protocol.md "Session hierarchy", #5180).
+// FoldedAsWorker is SessionHierarchy.FoldedAs for a worker of a tab team: another running Agent, one an Agent or Persona
+// introduced, in the tab whose first pane runs the lead it folds under (docs/protocol/protocol.md "Session hierarchy",
+// #5180, #42305).
 const FoldedAsWorker = "worker"
 
 // FoldedAsSide is SessionHierarchy.FoldedAs for a side session (a Claude desktop app's side chat, /btw question or
@@ -1200,6 +1201,12 @@ func (s *Session) Bot() *BotRef {
 
 // IsBot reports whether s belongs to a bot (Session.Bot() != nil).
 func (s *Session) IsBot() bool { return s.Bot() != nil }
+
+// IsBotHome reports whether s is a bot's open Home Chat (Session.Bot() != nil && Session.Bot().Home).
+func (s *Session) IsBotHome() bool {
+	b := s.Bot()
+	return b != nil && b.Home
+}
 
 // SetBot replaces the sparse bot mark copy-on-write (nil or empty id+name clears it and releases an empty Hierarchy).
 func (s *Session) SetBot(bot *BotRef) {

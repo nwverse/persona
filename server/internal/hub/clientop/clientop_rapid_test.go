@@ -273,6 +273,7 @@ func TestRapidPrepareIdentityAndDigest(t *testing.T) {
 func rapidOracleState(kind string, status int, body []byte) string {
 	var reply struct {
 		Delivered string `json:"delivered"`
+		Retryable bool   `json:"retryable"`
 	}
 	_ = json.Unmarshal(body, &reply)
 	if reply.Delivered == "unknown" || (reply.Delivered == "yes" && status >= 400) {
@@ -285,6 +286,9 @@ func rapidOracleState(kind string, status int, body []byte) string {
 	if status == http.StatusBadRequest || status == http.StatusConflict ||
 		(group && (status == http.StatusNotFound || status == http.StatusGone)) {
 		return "failed"
+	}
+	if kind == "assistant_start" && reply.Delivered == "none" && !reply.Retryable {
+		return "failed" // #42570: a start that started nothing failed, whatever its status
 	}
 	return "unknown"
 }
@@ -332,6 +336,9 @@ func rapidCheckReceiptClassification(t *testing.T, hits map[string]int, kind str
 		t.Fatalf("State(%q,%d,%s) = %q, oracle %q", kind, status, body, gotState, wantState)
 	}
 	hits["state:"+gotState]++
+	if kind == "assistant_start" && status != http.StatusBadRequest && status != http.StatusConflict {
+		hits["state:"+gotState+"_start"]++
+	}
 	if kind == "conversation_groups" || kind == "conversation_group" || kind == "conversation_group_rename" {
 		if status == http.StatusNotFound || status == http.StatusGone {
 			hits["state:failed_group"]++
@@ -409,7 +416,7 @@ func rapidCheckReceiptClassification(t *testing.T, hits map[string]int, kind str
 
 func TestRapidReceiptStateAndSendResultClassification(t *testing.T) {
 	required := []string{
-		"state:done", "state:failed", "state:unknown", "state:failed_group",
+		"state:done", "state:failed", "state:unknown", "state:failed_group", "state:failed_start", "state:unknown_start",
 		"delivered:unknown", "delivered:yes", "delivered:none", "delivered:later", "delivered:empty",
 		"result:delivered", "result:kept", "result:unknown", "result:failed",
 		"forget:true", "forget:false", "typed_nothing:true", "typed_nothing:false", "unknown_default",
@@ -434,6 +441,11 @@ func TestRapidReceiptStateAndSendResultClassification(t *testing.T) {
 		{"conversation_group", 410, `{}`},
 		{"message", 503, `{"delivered":"later"}`},
 		{"message", 409, `{"delivered":"none"}`},
+		{"assistant_start", 503, `{"delivered":"none","retryable":false}`},
+		{"assistant_start", 502, `{"code":"launcher_missing","delivered":"none"}`},
+		{"assistant_start", 503, `{"delivered":"none","retryable":true}`},
+		{"assistant_start", 503, `{"error":"x"}`},
+		{"message", 503, `{"delivered":"none","retryable":false}`},
 	}
 	witnessHits := map[string]int{}
 	for _, fx := range fixtures {
@@ -448,7 +460,7 @@ func TestRapidReceiptStateAndSendResultClassification(t *testing.T) {
 			lb := func(name string) string { return rapidLabel(name, i) }
 			caseID := rapid.IntRange(0, len(fixtures)-1).Draw(rt, lb("case"))
 			fx := fixtures[caseID]
-			if caseID == 5 || caseID == 6 || caseID == 7 || caseID == 8 {
+			if caseID == 5 || caseID == 6 || caseID == 7 || caseID == 8 || caseID == 17 {
 				fx.body = strings.Replace(fx.body, "x", rapidString(rt, lb("note"), 6), 1)
 			}
 			rapidCheckReceiptClassification(t, genHits, fx.kind, fx.status, fx.body)
@@ -1038,7 +1050,7 @@ func TestRapidConvergeTerminalAndRecovery(t *testing.T) {
 
 	genHits := map[string]int{}
 	rapid.Check(t, func(rt *rapid.T) {
-		samples := rapid.IntRange(2, 4).Draw(rt, "samples")
+		samples := rapid.IntRange(3, 5).Draw(rt, "samples")
 		for i := 0; i < samples; i++ {
 			caseID := rapid.IntRange(0, 17).Draw(rt, rapidLabel("case", i))
 			rapidCheckConvergeCase(t, genHits, caseID)
@@ -1281,7 +1293,7 @@ func TestRapidSendReceiptBinding(t *testing.T) {
 			} else {
 				store = &rapidClaimOnlyStore{}
 			}
-			steps := rapid.IntRange(3, 8).Draw(rt, lb("steps"))
+			steps := rapid.IntRange(4, 8).Draw(rt, lb("steps"))
 			for step := 0; step < steps; step++ {
 				sl := func(name string) string { return rapidLabel(name, step) }
 				op := rapid.IntRange(0, 4).Draw(rt, sl("op"))
@@ -1519,13 +1531,43 @@ func TestRapidChannelSendClaimAndSettle(t *testing.T) {
 		samples := rapid.IntRange(2, 4).Draw(rt, "samples")
 		for i := 0; i < samples; i++ {
 			lb := func(name string) string { return rapidLabel(name, i) }
-			rowStates := []string{"none", "delivered", "sending", "unknown", "later"}
-			rowState := rowStates[rapid.IntRange(0, len(rowStates)-1).Draw(rt, lb("row"))]
-			targetMode := "same"
-			if rapid.Bool().Draw(rt, lb("other")) {
+			// Draw the scenario directly so each required branch, including
+			// every settlement outcome, has high per-check probability.
+			var rowState, targetMode string
+			var settleCase int
+			switch rapid.IntRange(0, 9).Draw(rt, lb("scenario")) {
+			case 0:
+				rowState, targetMode, settleCase = "none", "same", 0
+			case 1:
+				rowState, targetMode = "none", "same"
+				settleCase = []int{2, 3, 7, 8, 9, 10, 11}[rapid.IntRange(0, 6).Draw(rt, lb("settle_unknown"))]
+			case 2:
+				rowState, targetMode = "none", "same"
+				settleCase = []int{1, 4, 5, 6, 12}[rapid.IntRange(0, 4).Draw(rt, lb("settle_release"))]
+			case 3:
+				rowState, targetMode = "delivered", "same"
+				settleCase = rapid.IntRange(0, 12).Draw(rt, lb("settle"))
+			case 4:
+				rowState, targetMode = "delivered", "other"
+				settleCase = rapid.IntRange(0, 12).Draw(rt, lb("settle"))
+			case 5:
+				rowState, targetMode = "sending", "same"
+				settleCase = rapid.IntRange(0, 12).Draw(rt, lb("settle"))
+			case 6:
+				rowState, targetMode = "unknown", "same"
+				settleCase = rapid.IntRange(0, 12).Draw(rt, lb("settle"))
+			case 7:
+				rowState, targetMode = "later", "same"
+				settleCase = rapid.IntRange(0, 12).Draw(rt, lb("settle"))
+			case 8:
+				rowState = []string{"delivered", "sending", "unknown", "later"}[rapid.IntRange(0, 3).Draw(rt, lb("row"))]
 				targetMode = "other"
+				settleCase = rapid.IntRange(0, 12).Draw(rt, lb("settle"))
+			default:
+				rowState = []string{"sending", "unknown", "later"}[rapid.IntRange(0, 2).Draw(rt, lb("row"))]
+				targetMode = "same"
+				settleCase = rapid.IntRange(0, 12).Draw(rt, lb("settle"))
 			}
-			settleCase := rapid.IntRange(0, 12).Draw(rt, lb("settle"))
 			note := rapidString(rt, lb("note"), 8)
 			rapidCheckChannelSend(t, genHits, rowState, targetMode, settleCase, note)
 		}
