@@ -377,9 +377,7 @@ function QueuePanelBody({
         throw new Error(t("chat-queuepanel.changed"));
       }
       const finish = planEdit(keep);
-      let matched = false;
-      let failed = false;
-      let confirmedQueue: string[] | undefined;
+      let succeeded = false;
       try {
         const result = targetEdit
           ? ((await targetEdit(keep)) ?? undefined)
@@ -392,17 +390,10 @@ function QueuePanelBody({
               },
             });
         // Return the accepted edit result even if a queue-emptying push unmounted QueuePanel before HTTP resolved.
-        matched = result?.queue !== undefined
-          ? result.queue.length === own && result.queue.every((raw, i) => raw === ownRows[i].raw)
-          : Boolean(targetEdit);
-        confirmedQueue = result?.queue;
+        succeeded = true;
         return { sent: true, result };
-      } catch (err) {
-        failed = true;
-        throw err;
       } finally {
-        // `matched=false` on a successful request means its confirming push is late, not that the edit failed.
-        if (mounted.current) finish(failed ? false : matched, failed, confirmedQueue);
+        if (mounted.current) finish(succeeded);
       }
     };
     if (targetEdit) return execute();

@@ -94,10 +94,10 @@ it("keeps a genuine extra queue row from another device after the stale shape re
   const h = renderHook(useHook);
   h.rerender({ s: S(["SS", "SS"]), p: twoSends });
   h.rerender({ s: S(["SS", "SS"]), p: none });
-  let finish!: (ok: boolean, failed?: boolean, confirmedQueue?: string[]) => void;
+  let finish!: (ok: boolean) => void;
   act(() => { finish = h.result.current.planEdit([0]); });
   h.rerender({ s: S(["SS"]), p: none });
-  act(() => finish(true, false, ["SS"]));
+  act(() => finish(true));
   // The pre-edit shape arrives late and must render both occurrences, not be hidden.
   h.rerender({ s: S(["SS", "SS"]), p: none });
   expect(h.result.current.rows).toHaveLength(2);
@@ -114,16 +114,64 @@ it("claims a local resend whose dispatch snapshot is the pre-edit queue", () => 
   const h = renderHook(useHook);
   h.rerender({ s: S(["SS", "SS"]), p: twoSends });
   h.rerender({ s: S(["SS", "SS"]), p: none });
-  let finish!: (ok: boolean, failed?: boolean, confirmedQueue?: string[]) => void;
+  let finish!: (ok: boolean) => void;
   act(() => { finish = h.result.current.planEdit([0]); });
   h.rerender({ s: S(["SS"]), p: none });
-  act(() => finish(true, false, ["SS"]));
+  act(() => finish(true));
   h.rerender({ s: S(["SS", "SS"]), p: none }); // stale pre-edit copy
   const resent: QueueCandidate[] = [{ id: "three", raw: "SS", before: ["SS", "SS"] }];
   h.rerender({ s: S(["SS"]), p: resent });
   h.rerender({ s: S(["SS", "SS"]), p: resent });
   expect(h.result.current.rows.map((r) => r.id)).toEqual(["one", "three"]);
   expect(h.result.current.accepted).toEqual(["three"]);
+});
+
+function deleteSecondRow() {
+  const h = renderHook(useHook);
+  h.rerender({ s: S(["SS", "SS"]), p: twoSends });
+  h.rerender({ s: S(["SS", "SS"]), p: none });
+  let finish!: ReturnType<typeof h.result.current.planEdit>;
+  act(() => { finish = h.result.current.planEdit([0]); });
+  h.rerender({ s: S(["SS"]), p: none });
+  return { ...h, finish: () => act(() => finish(true)) };
+}
+
+function resendAndDeliverFirst(h: ReturnType<typeof deleteSecondRow>) {
+  h.rerender({ s: S(["SS", "SS"]), p: [{ id: "three", raw: "SS", before: ["SS"] }] });
+  expect(h.result.current.accepted).toEqual(["three"]);
+  expect(h.result.current.staleShape).toBe(false);
+  expect(h.result.current.rows.map((r) => r.id)).toEqual(["one", "three"]);
+  h.rerender({ s: S(["SS", "SS"]), p: none });
+  h.rerender({ s: S(["SS"]), p: none });
+}
+
+it("keeps the accepted resend after the first copy is delivered", () => {
+  const h = deleteSecondRow();
+  h.finish();
+  resendAndDeliverFirst(h);
+  expect(h.result.current.rows.map((r) => r.id)).toEqual(["three"]);
+});
+
+it("stops restoring the kept id after the edit window expires", () => {
+  const h = deleteSecondRow();
+  h.finish();
+  h.rerender({ s: S(["SS", "SS"]), p: none });
+  const second = h.result.current.rows[1].id;
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+  try {
+    h.rerender({ s: S(["SS"]), p: none });
+    expect(h.result.current.rows.map((r) => r.id)).toEqual([second]);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it("ignores a late edit response after resend and delivery", () => {
+  const h = deleteSecondRow();
+  resendAndDeliverFirst(h);
+  expect(h.result.current.rows.map((r) => r.id)).toEqual(["three"]);
+  h.finish();
+  expect(h.result.current.rows.map((r) => r.id)).toEqual(["three"]);
 });
 
 /** A real dequeue that shortens the queue must not leave the delivered row's id on a survivor. */
@@ -152,9 +200,9 @@ it("restores the deleted row when the edit is rejected", () => {
   const h = renderHook(useHook);
   h.rerender({ s: S(["SS", "SS"]), p: twoSends });
   h.rerender({ s: S(["SS", "SS"]), p: none });
-  let finish!: (ok: boolean, failed?: boolean) => void;
+  let finish!: (ok: boolean) => void;
   act(() => { finish = h.result.current.planEdit([0]); });
-  act(() => finish(false, true));
+  act(() => finish(false));
   h.rerender({ s: S(["SS", "SS"]), p: none });
   expect(h.result.current.rows.map((r) => r.id)).toEqual(["one", "two"]);
 });

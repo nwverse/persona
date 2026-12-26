@@ -24,19 +24,11 @@ interface QueueEdit {
   kept: QueueEntry[];
 }
 
-/** A pre-edit queue shape observed after an edit. It stays eligible for local resend claims only for a bounded
- *  window. The confirmed kept identities are kept separately until the wire returns to that shape. */
+/** The pre-edit shapes and retained ids expire together on timeout or a new local claim. */
 interface EditFence {
   before: string[][];
   until: number;
-}
-
-/** Identity of the rows the last successful edit kept. When a stale pre-edit push is followed by the kept shape,
- *  reconcile gives these ids back by position; shape equality means a real dequeue (which changes the shape) never
- *  pins a delivered row's id onto a survivor. */
-interface KeptIdentity {
-  raw: string[];
-  entries: QueueEntry[];
+  edit: QueueEdit;
 }
 
 const FENCE_MS = 10_000;
@@ -51,7 +43,6 @@ export interface QueueSnapshot {
   accepted: string[];
   edit?: QueueEdit;
   fence?: EditFence;
-  keptIdentity?: KeptIdentity;
   /** The current push repeats a known pre-edit shape; a delayed copy may show a placeholder briefly. */
   staleShape?: boolean;
 }
@@ -76,7 +67,7 @@ function reconcile(previous: QueueSnapshot, source: string[] | undefined, own: n
   const candidates = pending.filter((p) => p.before && !owned.has(p.id));
   const edit = previous.edit;
   const fence = fenceLive(previous.fence, now) ? previous.fence : undefined;
-  const keptIdentity = previous.keptIdentity;
+
   // When our edit is reflected in the push, prefer the exact retained occurrences over the wire's identical strings.
   const unchanged = edit && matchesRows(rawRows, edit.before);
   const applied = edit && !unchanged && matchesRows(rawRows, edit.kept);
@@ -108,7 +99,7 @@ function reconcile(previous: QueueSnapshot, source: string[] | undefined, own: n
       Boolean(
         fence && p.before &&
         fence.before.some((shape) => sameStrings(p.before!, shape)) &&
-        index >= (keptIdentity?.raw.length ?? 0),
+        index >= fence.edit.kept.length,
       );
     const eligible = (p: QueueCandidate) => occurrence > beforeCount(p) || fenceEligible(p);
     const match = candidates.findIndex((p) => eligible(p) && p.raw === raw && (raw || p.images?.length));
@@ -118,25 +109,22 @@ function reconcile(previous: QueueSnapshot, source: string[] | undefined, own: n
     accepted.push(local.id);
     return { id: local.id, raw, images: local.images };
   });
-  // The wire returned to the confirmed kept shape after a stale predecessor. Occurrence counting may have paired
-  // the surviving local rows with the placeholder from the stale copy; restore their real ids by position. A real
-  // dequeue that changes the shape does not match here, so a delivered row's id is never pinned to a survivor.
-  const returningKept = Boolean(keptIdentity && sameStrings(rawRows, keptIdentity.raw));
-  if (returningKept && keptIdentity) {
-    for (let i = 0; i < keptIdentity.entries.length && i < rows.length; i++) {
-      const kept = keptIdentity.entries[i];
-      if (kept && !kept.id.startsWith("server:")) rows[i] = { ...kept, raw: rawRows[i] };
-    }
+  // A claimed resend can recreate the pre-edit shape. Once it does, a later shrink is a
+  // dequeue, and neither the old identities nor a delayed HTTP reply may relabel the survivor.
+  const live = accepted.length ? undefined : fence;
+  const staleShape = live?.before.some((shape) => sameStrings(rawRows, shape)) ?? false;
+  const kept = live?.edit.kept;
+  const returningKept = kept && matchesRows(rawRows, kept);
+  if (returningKept) {
+    // A delayed snapshot may have paired a retained occurrence with a server placeholder.
+    kept.forEach((entry, i) => {
+      if (!entry.id.startsWith("server:")) rows[i] = entry;
+    });
   }
-  // Keep the identity while the wire repeats either the kept or the pre-edit shape. Any other shape is a real
-  // change (dequeue or a new send), so the old ids no longer describe the queue.
-  const staleShape = fence?.before.some((shape) => sameStrings(rawRows, shape)) ?? false;
-  const nextIdentity = keptIdentity && (returningKept || staleShape) ? keptIdentity : undefined;
   return {
     source, own, rows, next, accepted,
-    edit: unchanged ? edit : applied ? edit : undefined,
-    fence,
-    keptIdentity: nextIdentity,
+    edit: unchanged && !accepted.length ? edit : undefined,
+    fence: returningKept || staleShape ? live : undefined,
     staleShape,
   };
 }
@@ -172,22 +160,22 @@ export function useQueueEntries(session: Session, pending: QueueCandidate[], mem
     const shape = (entries: QueueEntry[]) => entries.map((r) => r.raw);
     const beforeShape = shape(edit.before);
     setPrevious((s) => {
-      const fence = fenceLive(s.fence, Date.now()) ? s.fence : { before: [], until: 0 };
-      const before = fence.before.some((shape) => sameStrings(beforeShape, shape))
-        ? fence.before
-        : [...fence.before, beforeShape];
+      const shapes = fenceLive(s.fence, Date.now()) ? s.fence.before : [];
+      const before = shapes.some((shape) => sameStrings(beforeShape, shape))
+        ? shapes
+        : [...shapes, beforeShape];
       return {
         ...s,
         edit,
-        fence: { before, until: Date.now() + FENCE_MS },
-        keptIdentity: { raw: shape(edit.kept), entries: edit.kept.slice() },
+        fence: { before, until: Date.now() + FENCE_MS, edit },
       };
     });
-    // `failed` means the request was refused/errored: the server queue is unchanged, so drop the edit fence. A
-    // successful response leaves identity/fence for the late pushes; shape reconciliation handles both directions.
-    return (ok: boolean, failed = false, _confirmedQueue?: string[]) => setPrevious((s) => {
+    return (ok: boolean) => setPrevious((s) => {
+      if (!ok && (s.edit === edit || s.fence?.edit === edit)) {
+        return { ...s, edit: undefined, fence: undefined, staleShape: false };
+      }
+      // Only an outstanding edit can still need a same-text reorder on HTTP success.
       if (s.edit !== edit) return s;
-      if (failed) return { ...s, edit: undefined, fence: undefined, keptIdentity: undefined };
       if (matchesRows(s.rows.map((r) => r.raw), edit.kept)) {
         return { ...s, rows: edit.kept, edit: undefined };
       }
