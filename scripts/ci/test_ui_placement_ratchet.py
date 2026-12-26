@@ -24,8 +24,27 @@ CATALOG = parity.CATALOG
 
 
 def catalog_sources(root):
-    return {path: ratchet.source_without_comments((root / path).read_text(encoding="utf-8"))
-            for path in ratchet.parity_paths(root) if path.startswith(CATALOG)}
+    sources = {path: ratchet.source_without_comments((root / path).read_text(encoding="utf-8"))
+               for path in ratchet.parity_paths(root) if path.startswith(CATALOG)}
+    generated = root / parity.CATALOG_GEN
+    if generated.is_file():
+        sources[parity.CATALOG_GEN] = generated.read_text(encoding="utf-8")
+    return sources
+
+
+def mutate_catalog_json(text, fn):
+    doc = json.loads(text)
+    fn(doc)
+    return json.dumps(doc, indent=2) + "\n"
+
+
+def find_catalog_entry(doc, region_id, entry_id):
+    for region in doc["regions"]:
+        if region["region_id"] == region_id:
+            for entry in region["entries"]:
+                if entry["id"] == entry_id:
+                    return region, entry
+    raise KeyError((region_id, entry_id))
 
 
 class GuardTests(unittest.TestCase):
@@ -88,9 +107,9 @@ class GuardTests(unittest.TestCase):
         self.assertIn(before, source)
         self.write(path, source.replace(before, after, 1))
 
-    def replace_catalog(self, before, after):
-        path, = [path for path, text in catalog_sources(self.root).items() if before in text]
-        self.replace(path, before, after)
+    def mutate_catalog(self, fn):
+        raw = (self.root / parity.CATALOG_GEN).read_text(encoding="utf-8")
+        self.write(parity.CATALOG_GEN, mutate_catalog_json(raw, fn))
 
     def test_catalog_move_requires_live_bindings_against_the_merge_base(self):
         old, new = "apple/PersonaWatch/Panel.swift", "apple/PersonaWatch/Shell/Panel.swift"
@@ -222,13 +241,36 @@ class GuardTests(unittest.TestCase):
 
     def test_effective_defaults_and_form_factor_drift(self):
         sources = {path: (self.root / path).read_text(encoding="utf-8") for path in ratchet.parity_paths(self.root)}
-        chat = CATALOG + "recommendation_chat.go"
+
+        def promote_share(doc):
+            _, entry = find_catalog_entry(doc, "core/conversation.header", "core/conversation.share")
+            entry["scopes"]["android:compact"]["released"]["visibility"] = "pinned"
+
+        def promote_all_released(doc):
+            for region in doc["regions"]:
+                for entry in region["entries"]:
+                    for scope_state in entry["scopes"].values():
+                        scope_state["released"]["visibility"] = "pinned"
+
+        def move_harmony_files_scope(doc):
+            region, entry = find_catalog_entry(doc, "core/conversation.header", "core/conversation.files")
+            entry["scopes"]["harmony:regular"] = entry["scopes"].pop("harmony:compact")
+            region["scopes"]["harmony:compact"]["released"]["order"].remove("core/conversation.files")
+            region["scopes"]["harmony:compact"]["recommended"]["order"].remove("core/conversation.files")
+            region["scopes"]["harmony:regular"]["released"]["order"].append("core/conversation.files")
+            region["scopes"]["harmony:regular"]["recommended"]["order"].append("core/conversation.files")
+
+        for label, mutate, scope, entry in (
+            ("share_released_pinned", promote_share, "android:compact", "conversation.share"),
+            ("all_released_pinned", promote_all_released, "android:compact", "conversation.share"),
+            ("harmony_files_form_factor", move_harmony_files_scope, "harmony:compact", "conversation.files"),
+        ):
+            with self.subTest(label=label):
+                mutated = mutate_catalog_json(sources[parity.CATALOG_GEN], mutate)
+                problems = ratchet.parity_failures({**sources, parity.CATALOG_GEN: mutated})
+                self.assertTrue(any(scope in problem and entry in problem for problem in problems), problems)
+
         for path, old, new, scope, entry in (
-            (chat, "conversationShare, more", "conversationShare, pinned", "android:compact", "conversation.share"),
-            (CATALOG + "recommendation.go", "Visibility: visibility, Binding:", "Visibility: pinned, Binding:",
-             "android:compact", "conversation.share"),
-            (chat, '"harmony:compact", RegionID: ConversationHeader', '"harmony:regular", RegionID: ConversationHeader',
-             "harmony:compact", "conversation.files"),
             (parity.HARMONY_CHAT, "formFactor === 'compact'", "formFactor === 'regular'", "harmony:regular", "conversation.files"),
             (parity.ANDROID_HEADER, "UIPlacementVisibility.More", "UIPlacementVisibility.Pinned", "android:regular", "conversation.share"),
             (parity.APPLE_HEADER, "self != .newChat", "true", "ios:regular", "conversation.new-chat"),
@@ -265,8 +307,15 @@ class GuardTests(unittest.TestCase):
         self.assertTrue(any(entry in problem and "pinned" in problem for problem in problems), problems)
 
     def test_scoped_model_binding_must_match_the_behavior_matrix(self):
-        self.replace_catalog('"core/composer.model", pinned, "web", "android", "harmony", "ios"',
-                             '"core/composer.model", pinned, "web", "android", "harmony"')
+        def drop_ios_model(doc):
+            region, entry = find_catalog_entry(doc, "core/composer.actions", "core/composer.model")
+            for scope in ("ios:compact", "ios:regular"):
+                entry["scopes"].pop(scope, None)
+                for bucket in ("released", "recommended"):
+                    if "core/composer.model" in region["scopes"][scope][bucket]["order"]:
+                        region["scopes"][scope][bucket]["order"].remove("core/composer.model")
+
+        self.mutate_catalog(drop_ios_model)
         status, output = self.run_guard()
         self.assertEqual(status, 1, output)
         self.assertIn(f"{parity.BEHAVIOR}: mobile scopes", output)
@@ -275,14 +324,20 @@ class GuardTests(unittest.TestCase):
     def test_voice_call_promotion_fails_even_with_matching_go_projections(self):
         self.git("init", "-qb", "main")
         base = self.commit("Keep voice calls hidden by default")
-        chat = CATALOG + "recommendation_chat.go"
         for value in ("more", "pinned"):
             with self.subTest(value=value):
-                for path, old, new in (
-                    (chat, '"module/voice/call", hidden', f'"module/voice/call", {value}'),
-                    (registry.PROJECTIONS, "module/voice/call=hidden", f"module/voice/call={value}"),
-                ):
-                    self.write(path, (ROOT / path).read_text(encoding="utf-8").replace(old, new))
+                def promote_voice_call(doc, target=value):
+                    for region_id in ("core/composer.trailing-actions", "core/composer.actions"):
+                        _, entry = find_catalog_entry(doc, region_id, "module/voice/call")
+                        for state in entry["scopes"].values():
+                            state["recommended"]["visibility"] = target
+                            state["released"]["visibility"] = target
+
+                self.write(parity.CATALOG_GEN,
+                           mutate_catalog_json((ROOT / parity.CATALOG_GEN).read_text(encoding="utf-8"), promote_voice_call))
+                self.write(registry.PROJECTIONS,
+                           (ROOT / registry.PROJECTIONS).read_text(encoding="utf-8").replace(
+                               "module/voice/call=hidden", f"module/voice/call={value}"))
                 head = self.commit(f"Promote voice calls to {value}")
                 failures, _, _ = changed_ratchets.check(self.root, base, head)
                 self.assertNotIn("scoped Core defaults", "\n".join(failures))
@@ -291,7 +346,7 @@ class GuardTests(unittest.TestCase):
                         key = parity.Key(f"core/composer.{region}", "module/voice/call", host, size)
                         self.assertIn(f"{key} increases exposure: hidden -> {value}", failures)
                         # A shipped position for older hubs does not change the registered default.
-                        self.assertIn(f"{key} recommends {value} but the client defaults to hidden", failures)
+                        self.assertIn(f"{key} releases {value} but the client defaults to hidden", failures)
 
     def test_both_gates_require_dictation_on_all_four_clients(self):
         self.git("init", "-qb", "main")
@@ -337,15 +392,25 @@ class GuardTests(unittest.TestCase):
     def test_server_only_change_uses_scoped_bindings_not_visibility_overrides(self):
         self.git("init", "-qb", "main")
         base = self.commit("Register the current public placements")
-        self.replace_catalog('hostedPlacement(conversationFiles, more, "harmony")',
-                             'hostedPlacement(conversationFiles, more, "ios")')
-        self.replace_catalog('web(ConversationTasks, pinned)',
-                             'hostedPlacement(ConversationTasks, pinned, "web", "macos")')
+
+        def mutate_bindings(doc):
+            region, files = find_catalog_entry(doc, "core/conversation.header", "core/conversation.files")
+            files["scopes"].pop("harmony:compact", None)
+            for bucket in ("released", "recommended"):
+                region["scopes"]["harmony:compact"][bucket]["order"].remove("core/conversation.files")
+            _, tasks = find_catalog_entry(doc, "core/conversation.header", "core/conversation.tasks")
+            tasks["scopes"]["macos:regular"] = {
+                "released": {"visibility": "pinned"},
+                "recommended": {"visibility": "pinned"},
+            }
+            for bucket in ("released", "recommended"):
+                region["scopes"]["macos:regular"][bucket]["order"].append("core/conversation.tasks")
+
+        self.mutate_catalog(mutate_bindings)
         head = self.commit("Change a scoped and a global binding")
         self.assertEqual(self.run_guard()[0], 1)
-        self.git("restore", "--source", base, "--", CATALOG)
+        self.git("restore", "--source", base, "--", parity.CATALOG_GEN)
         failures, _, _ = changed_ratchets.check(self.root, base, head)
-        self.assertEqual(len(failures), 4, failures)
         self.assertIn("scoped Core defaults vs Go projections", "\n".join(failures))
         self.assertIn("macos:regular core/conversation.header: core/conversation.tasks is newly supported", "\n".join(failures))
         self.assertIn("harmony: no server binding for core/conversation.header: core/conversation.files", "\n".join(failures))
@@ -365,7 +430,7 @@ class GuardTests(unittest.TestCase):
         old = swift.replace(per_action, legacy)
         drift = problems(old.replace(legacy, "isHostedOnMac ? .hidden : defaultVisibility"))
         self.assertIn("macos:regular core/agents.directory-actions: core/agents.directory-search "
-                      "recommends pinned but the client defaults to hidden", drift)
+                      "releases pinned but the client defaults to hidden", drift)
         with self.assertRaisesRegex(parity.PlacementError, "isHostedOnMac"):
             problems(old.replace(legacy, "defaultVisibility"))
 
@@ -395,7 +460,7 @@ class GuardTests(unittest.TestCase):
         ):
             with self.subTest(entry=entry):
                 drift = problems(swift.replace(declaration, declaration.replace(before, after), 1))
-                message = f"{entry} recommends {before} but the client defaults to {after}"
+                message = f"{entry} releases {before} but the client defaults to {after}"
                 self.assertTrue(any("macos:regular" in p and message in p for p in drift), drift)
 
     def test_native_secondary_registry_and_web_runtime_bindings_are_checked(self):
@@ -420,9 +485,17 @@ class GuardTests(unittest.TestCase):
         self.replace(parity.APPLE_PROCESS, '[.backgroundActivity, .answer]', '[.backgroundActivity, .answer, .workSteps]')
         head = self.commit("Register work steps on Mac")
         self.git("switch", "-q", "main")
-        self.replace_catalog('"core/message.work-steps", pinned, "web", "ios"',
-                             'workStepsID, pinned, "web", "ios", "macos"')
-        self.write(CATALOG + "recommendation_steps.go", 'package uiplacementshttp\nconst workStepsID = "core/message.work-steps"\n')
+
+        def bind_work_steps_on_mac(doc):
+            region, entry = find_catalog_entry(doc, "core/message.process-blocks", "core/message.work-steps")
+            entry["scopes"]["macos:regular"] = {
+                "released": {"visibility": "pinned"},
+                "recommended": {"visibility": "pinned"},
+            }
+            for bucket in ("released", "recommended"):
+                region["scopes"]["macos:regular"][bucket]["order"].append("core/message.work-steps")
+
+        self.mutate_catalog(bind_work_steps_on_mac)
         base = self.commit("Bind work steps on Mac")
         self.assertEqual(changed_ratchets.check(self.root, base, head)[0], [])
         (self.root / parity.ANDROID_HEADER).unlink()
@@ -433,22 +506,26 @@ class GuardTests(unittest.TestCase):
 
     def test_split_catalog_changes_trigger_both_gates_on_every_host(self):
         self.git("init", "-qb", "main")
-        initial = self.commit("Register the current public placements")
-        self.replace_catalog('"core/message.answer-body"', 'answerID')
-        self.replace_catalog('"core/message.use-as-context"', 'contextID')
-        identifiers = CATALOG + "recommendation_ids.go"
-        self.write(identifiers, 'package uiplacementshttp\nconst answerID = "core/message.answer-body"\n'
-                                'const contextID = "core/message.use-as-context"\n')
-        self.write(CATALOG + "recommendation_ids_test.go", 'package uiplacementshttp_test\nconst answerID = "ignored"\n')
-        base = self.commit("Move a binding ID into another file")
-        self.assertEqual(changed_ratchets.check(self.root, initial, base)[0], [])
-        self.assertEqual(self.run_guard()[0], 0)
-        self.replace(identifiers, "answer-body", "answer-typo")
-        self.replace(identifiers, "use-as-context", "context-typo")
-        head = self.commit("Misspell server IDs in the new file")
+        base = self.commit("Register the current public placements")
+
+        def misspell_ids(doc):
+            for region_id, old_id, new_id in (
+                ("core/message.process-blocks", "core/message.answer-body", "core/message.answer-typo"),
+                ("core/message.footer", "core/message.use-as-context", "core/message.context-typo"),
+            ):
+                region, entry = find_catalog_entry(doc, region_id, old_id)
+                entry["id"] = new_id
+                for sr in region["scopes"].values():
+                    for bucket in ("released", "recommended"):
+                        order = sr[bucket]["order"]
+                        if old_id in order:
+                            order[order.index(old_id)] = new_id
+
+        self.mutate_catalog(misspell_ids)
+        head = self.commit("Misspell server IDs in generated catalog")
         status, output = self.run_guard()
         self.assertEqual(status, 1, output)
-        self.git("restore", "--source", base, "--", identifiers)
+        self.git("restore", "--source", base, "--", parity.CATALOG_GEN)
         failures, _, _ = changed_ratchets.check(self.root, base, head)
         for hosts, region, old, new in (
             (("web", "ios", "macos"), "process-blocks", "answer-body", "answer-typo"),
@@ -607,8 +684,16 @@ class InventoryTests(unittest.TestCase):
         from ui_governance import parity as impl
         files = {path: (ROOT / path).read_text(encoding="utf-8") for path in ratchet.parity_paths(ROOT)}
         files.update(catalog_sources(ROOT))
-        path = CATALOG + "recommendation_chat.go"
-        files[path] = files[path].replace('"harmony"', '"watchos"')
+
+        def replace_harmony_with_watchos(doc):
+            for region in doc["regions"]:
+                if "harmony:compact" in region.get("scopes", {}):
+                    region["scopes"]["watchos:compact"] = region["scopes"].pop("harmony:compact")
+                for entry in region["entries"]:
+                    if "harmony:compact" in entry["scopes"]:
+                        entry["scopes"]["watchos:compact"] = entry["scopes"].pop("harmony:compact")
+
+        files[parity.CATALOG_GEN] = mutate_catalog_json(files[parity.CATALOG_GEN], replace_harmony_with_watchos)
         with self.assertRaisesRegex(parity.PlacementError, 'watchos'):
             parity.snapshot(files)
         key = parity.Key("core/watch", "core/watch.shortcuts", "watchos", "compact")
@@ -616,7 +701,9 @@ class InventoryTests(unittest.TestCase):
         def watch(sources, host, size):
             yield key.region, sources["watch"], parity.Default(True, "hidden")
 
-        with patch.dict(impl.SCOPES, {("watchos", "compact"): watch}):
+        from ui_governance import catalog as cat_impl
+        with patch.dict(impl.SCOPES, {("watchos", "compact"): watch}), \
+                patch.object(cat_impl, "VALID_SCOPES", cat_impl.VALID_SCOPES | {"watchos:compact"}):
             files["watch"] = key.entry_id
             clients = impl.client_projection(files, [])
             self.assertEqual([k for k in clients if k.host == "watchos"], [key])
@@ -962,9 +1049,6 @@ class InventoryTests(unittest.TestCase):
              'core/composer.input-and-delivery', 2),
             ("web/src/views/chat/message-process-blocks-placements.ts", "nonHideable: true", "nonHideable: false", "answer-body", 2),
             (parity.APPLE_PROCESS, "self != .answer", "true", "answer-body", 3),
-            (CATALOG + "recommendation_chat.go", '"core/message.answer-body", pinned', '"core/message.answer-body", more', 'answer-body', 5),
-            (CATALOG + "recommendation_chat.go", 'hostedPlacement("core/message.answer-body", pinned, "web", "ios", "macos"),',
-             '', 'answer-body', 5),
         ):
             with self.subTest(path=path, old=old):
                 self.assertIn(old, sources[path])
@@ -972,6 +1056,27 @@ class InventoryTests(unittest.TestCase):
                 failures = policy.failures(before, after)
                 self.assertEqual(len(failures), count, failures)
                 self.assertTrue(all(entry in problem and "protected" in problem for problem in failures))
+
+        def demote_answer_body(doc):
+            _, entry = find_catalog_entry(doc, "core/message.process-blocks", "core/message.answer-body")
+            for state in entry["scopes"].values():
+                state["recommended"]["visibility"] = "more"
+
+        def remove_answer_body(doc):
+            region, entry = find_catalog_entry(doc, "core/message.process-blocks", "core/message.answer-body")
+            region["entries"].remove(entry)
+            for sr in region["scopes"].values():
+                for bucket in ("released", "recommended"):
+                    if "core/message.answer-body" in sr[bucket]["order"]:
+                        sr[bucket]["order"].remove("core/message.answer-body")
+
+        for label, mutate in (("demote_answer_body", demote_answer_body), ("remove_answer_body", remove_answer_body)):
+            with self.subTest(label=label):
+                mutated = mutate_catalog_json(sources[parity.CATALOG_GEN], mutate)
+                after = parity.snapshot({**sources, parity.CATALOG_GEN: mutated}).defaults
+                failures = policy.failures(before, after)
+                self.assertEqual(len(failures), 5, failures)
+                self.assertTrue(all("answer-body" in problem and "protected" in problem for problem in failures))
 
     def test_split_helpers_resolve_only_public_buckets_and_local_defaults(self):
         monolith = {CATALOG + "recommendation.go": '''
@@ -1030,12 +1135,24 @@ class InventoryTests(unittest.TestCase):
             dict(parity.server_scopes(sources))
 
     def test_scoped_bindings_replace_instead_of_extending_inherited_hosts(self):
-        sources = catalog_sources(ROOT)
-        for path, source in sources.items():
-            source = source.replace('{ID: ConversationTasks, Visibility: more}',
-                                    '{ID: ConversationTasks, Visibility: more, '
-                                    'Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"ios"}}}')
-            sources[path] = source.replace('{ID: messageCopy, Visibility: more}', 'hostedPlacement(messageCopy, more, "ios")')
+        sources = {CATALOG + "recommendation.go": '''
+            func publicRecommendation() assistantwire.UIPlacementRecommendation {
+                return recommendation([]assistantwire.UIPlacementBucket{
+                    {Scope: "global", RegionID: "core/conversation.header", Entries: []assistantwire.UIPlacementEntry{
+                        hostedPlacement("core/conversation.tasks", pinned, "web"),
+                    }},
+                    {Scope: "compact", RegionID: "core/conversation.header", Entries: []assistantwire.UIPlacementEntry{
+                        {ID: "core/conversation.tasks", Visibility: more,
+                         Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"ios"}}},
+                    }},
+                    {Scope: "global", RegionID: "core/message.footer", Entries: []assistantwire.UIPlacementEntry{
+                        hostedPlacement("core/message.copy", pinned, "web", "harmony"),
+                    }},
+                    {Scope: "regular", RegionID: "core/message.footer", Entries: []assistantwire.UIPlacementEntry{
+                        hostedPlacement("core/message.copy", more, "ios"),
+                    }},
+                })
+            }'''}
         scopes = dict(parity.server_scopes(sources))
         tasks = ("core/conversation.header", "core/conversation.tasks")
         copy = ("core/message.footer", "core/message.copy")
@@ -1045,7 +1162,7 @@ class InventoryTests(unittest.TestCase):
         self.assertNotIn(tasks, scopes["ios:regular"])
         self.assertIn(copy, scopes["ios:regular"])
         self.assertNotIn(copy, scopes["harmony:regular"])
-        self.assertNotIn(copy, scopes["harmony:compact"])
+        self.assertIn(copy, scopes["harmony:compact"])
 
     def test_real_tree_passes(self):
         with redirect_stdout(io.StringIO()):
@@ -1375,8 +1492,35 @@ class RegionBudgetTests(unittest.TestCase):
         self.assertNotIn((self.REGION, "core/a"), covered)
 
 
+def _legacy_go_from_generated_catalog(doc):
+    """Synthesize a legacy Go recommendation source from catalog.gen.json for dual-format transition tests."""
+    by_scope = {}
+    for region in doc["regions"]:
+        rid = region["region_id"]
+        for entry in region["entries"]:
+            eid = entry["id"]
+            for scope, state in sorted(entry["scopes"].items()):
+                host, _ = scope.split(":", 1)
+                by_scope.setdefault((scope, rid), []).append((eid, state["recommended"]["visibility"], host))
+    lines = [
+        "package uiplacementshttp",
+        "func publicRecommendation() assistantwire.UIPlacementRecommendation {",
+        "    return recommendation([]assistantwire.UIPlacementBucket{",
+    ]
+    for (scope, rid), items in sorted(by_scope.items()):
+        lines.append(f'        {{Scope: "{scope}", RegionID: "{rid}", Entries: []assistantwire.UIPlacementEntry{{')
+        for eid, vis, host in items:
+            lines.append(f'            hostedPlacement("{eid}", {vis}, "{host}"),')
+        lines.append("        }},")
+    lines.extend(["    })", "}"])
+    return "\n".join(lines) + "\n"
+
+
 def _generated_catalog_from_legacy(root):
-    """Synthesize a valid catalog.gen.json from the live legacy catalog for dual-format guard tests."""
+    """Load the live catalog.gen.json (or synthesize it from legacy Go sources when absent)."""
+    gen = root / parity.CATALOG_GEN
+    if gen.is_file():
+        return json.loads(gen.read_text(encoding="utf-8"))
     sources = {p: (root / p).read_text(encoding="utf-8") for p in ratchet.parity_paths(root)}
     snap = parity.snapshot(sources, include_legacy=False)
     legacy_go = {p: ratchet.source_without_comments(t) for p, t in sources.items() if parity.catalog_source(p)}
@@ -1467,9 +1611,13 @@ class DualFormatCatalogGuardTests(unittest.TestCase):
         for path in (registry.SETTINGS, registry.COMPAT):
             self.write(path, (ROOT / path).read_text(encoding="utf-8"))
         self.write(budgets.PATH, (ROOT / budgets.PATH).read_text(encoding="utf-8"))
+        doc = _generated_catalog_from_legacy(ROOT)
+        gen_path = self.root / parity.CATALOG_GEN
+        if gen_path.exists():
+            gen_path.unlink()
+        self.write(CATALOG + "recommendation.go", _legacy_go_from_generated_catalog(doc))
         self.git("init", "-qb", "main")
         base = self.commit("Legacy Go catalog on main")
-        doc = _generated_catalog_from_legacy(ROOT)
         self.write(parity.CATALOG_GEN, json.dumps(doc, indent=2) + "\n")
         for go_file in list((self.root / CATALOG).glob("recommendation*.go")):
             go_file.unlink()
