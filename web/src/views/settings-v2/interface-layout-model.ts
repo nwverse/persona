@@ -1014,14 +1014,12 @@ function adoptBindings(snapshot: PublicPlacements, regionId: UIPlacementRegionID
 
 /**
  * Emit a single limit leaf write (`set_limit` or `clear_override`) without batch-adopting the region.
- * Once server-resolved layouts or the shared Web runtime resolver are active, limit-only buckets take
- * effect directly against the released baseline without pre-adopting untouched entries.
+ * Web runtime resolvers apply limit-only buckets directly against the released baseline, so editing a
+ * region's limit never needs to pre-adopt untouched entries.
  */
 export function buildLimitOps(
-  _snapshot: PublicPlacements,
   resolved: ResolvedWorkbenchRegion,
   limit: number | "unlimited",
-  _scope: UIPlacementScope,
 ): UIPlacementEdit[] {
   const regionId = uIPlacementRegionID(resolved.region.id);
   return [

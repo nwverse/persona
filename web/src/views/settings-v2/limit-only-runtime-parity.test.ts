@@ -5,6 +5,7 @@
 import { describe, expect, it } from "vitest";
 import type { PublicPlacements } from "../../lib/ui-placements-client";
 import { projectUIPlacements, webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import { WEB_UI_PLACEMENTS_RELEASED } from "../../lib/ui-placements-released.gen";
 import {
   uIPlacementID,
   uIPlacementManagerID,
@@ -14,7 +15,6 @@ import {
   type UIPlacementEntry,
 } from "../../lib/ui-placements-wire";
 import { projectAgentsDirectory } from "../agents/agents-directory-placements";
-import { projectConversationTaskTray } from "../assistant/conversation-task-tray-placements";
 import { projectSchedulesAutomationToolbar } from "../assistant/schedules-automation-placements";
 import { resolveComposerLayout } from "../chat/composer-layout/resolve";
 import {
@@ -29,7 +29,6 @@ import { projectInboxListToolbar } from "../inbox/inbox-list-toolbar-placements"
 import { projectWebPreviewToolbar } from "../link/web-preview-toolbar-placements";
 import { projectDevicesActions } from "../machines/devices-actions-placements";
 import { projectMessagesWorkspaceToolbar } from "../messages/messages-workspace-placements";
-import { projectOverviewHeader } from "../overview-header-placements";
 import { projectMobileTabBar } from "../phone-tab-bar-placements";
 import { projectFileBrowserToolbar } from "../session/files/file-browser-toolbar-placements";
 import { projectFilePreviewToolbar } from "../session/files/file-preview-toolbar-placements";
@@ -133,15 +132,6 @@ const RUNTIME_RESOLVERS: Record<string, RuntimeResolver> = {
       overflow: res.overflow.map((item) => item.key),
       order: [...res.toolbar.map((item) => item.key), ...res.overflow.map((item) => item.key)],
       limit: projected[formFactor].limit,
-    };
-  },
-  "core/conversation.task-tray": (snapshot, formFactor) => {
-    const res = projectConversationTaskTray(snapshot, formFactor);
-    return {
-      visible: res.showBar ? [...res.capsuleOrder] : [],
-      overflow: [],
-      order: [...res.capsuleOrder],
-      extra: { showBar: res.showBar },
     };
   },
   "core/message.footer": (snapshot, formFactor) => {
@@ -272,20 +262,12 @@ const RUNTIME_RESOLVERS: Record<string, RuntimeResolver> = {
       },
     };
   },
-  "core/overview.header": (snapshot, formFactor) => {
-    const res = projectOverviewHeader(snapshot, formFactor);
-    return {
-      visible: res.showFollowAll ? ["core/overview.follow-all"] : [],
-      overflow: [],
-    };
-  },
   "core/tasks.board-toolbar": (snapshot, formFactor) => {
     const res = projectTasksBoardToolbar(snapshot, formFactor);
     return {
       visible: [...res.visible],
       overflow: [],
       order: [...res.visible],
-      limit: res.limit,
     };
   },
   "core/tasks.detail-toolbar": (snapshot, formFactor) => {
@@ -391,13 +373,24 @@ function buildAuditSnapshots(region: WorkbenchRegionDef, formFactor: UIPlacement
     effective: projectUIPlacements(layoutA, recommendation, scope),
   };
 
-  // Layout B: main's pre-adopt + limit (`buildLimitOps` adopts adoptable non-visibilityLocked entries first).
+  // Layout B: pre-adopt + limit using the shipped released order and visibility for that scope,
+  // falling back to the workbench row's visibility only for entries absent from the released catalog.
   const resolvedBefore = resolveWorkbenchRegion(region, untouched, scope, formFactor);
+  const releasedScope = formFactor === "compact" ? "web:compact" : "web:regular";
+  const releasedEntries = WEB_UI_PLACEMENTS_RELEASED[region.id]?.[releasedScope]?.entries ?? [];
+  const releasedRank = new Map(releasedEntries.map((entry, index) => [entry.id, index]));
+  const releasedVisibility = new Map(releasedEntries.map((entry) => [entry.id, entry.visibility]));
   const adoptedEntries: UIPlacementEntry[] = resolvedBefore.items
     .filter((row) => row.source === "adoptable" && !row.item.visibilityLocked)
-    .map((row) => ({
+    .map((row, index) => ({ row, index }))
+    .sort((a, b) => {
+      const ra = releasedRank.get(a.row.item.id) ?? Number.MAX_SAFE_INTEGER;
+      const rb = releasedRank.get(b.row.item.id) ?? Number.MAX_SAFE_INTEGER;
+      return ra !== rb ? ra - rb : a.index - b.index;
+    })
+    .map(({ row }) => ({
       id: uIPlacementID(row.item.id),
-      visibility: row.visibility,
+      visibility: releasedVisibility.get(row.item.id) ?? row.visibility,
       binding: { hosts: ["web"] },
     }));
   const layoutB = {

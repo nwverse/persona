@@ -46,7 +46,7 @@ describe("limit writes", () => {
   it("always emits a single limit leaf write without pre-adopting untouched regions", () => {
     const regionId = "core/message.footer";
     const { snapshot, resolved } = resolve(regionId, []);
-    const ops = buildLimitOps(snapshot, resolved, 2, uIPlacementScope("web:regular"));
+    const ops = buildLimitOps(resolved, 2);
     expect(ops).toEqual([
       { op: "set_limit", target: { region_id: uIPlacementRegionID(regionId) }, limit: 2 },
     ]);
@@ -56,15 +56,15 @@ describe("limit writes", () => {
       snapshot, uIPlacementScope("web:regular"), "regular",
     );
     const afterFirst = { ...live, limit: 2, items: live.items.map((row) => ({ ...row, source: "live" as const })) };
-    expect(buildLimitOps(snapshot, afterFirst, 3, uIPlacementScope("web:regular"))).toEqual([
+    expect(buildLimitOps(afterFirst, 3)).toEqual([
       { op: "set_limit", target: { region_id: uIPlacementRegionID(regionId) }, limit: 3 },
     ]);
-    expect(buildLimitOps(snapshot, afterFirst, "unlimited", uIPlacementScope("web:regular"))).toEqual([
+    expect(buildLimitOps(afterFirst, "unlimited")).toEqual([
       { op: "clear_override", target: { region_id: uIPlacementRegionID(regionId) }, leaf: "limit" },
     ]);
 
     const existing = resolve(SIDEBAR_CONVERSATIONS_REGION, []);
-    expect(buildLimitOps(existing.snapshot, existing.resolved, 3, uIPlacementScope("web:regular"))).toEqual([
+    expect(buildLimitOps(existing.resolved, 3)).toEqual([
       { op: "set_limit", target: { region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION) }, limit: 3 },
     ]);
   });
