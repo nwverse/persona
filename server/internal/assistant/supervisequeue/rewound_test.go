@@ -38,8 +38,8 @@ func TestEverySupervisionKindSaysWhatSettlesIt(t *testing.T) {
 		t.Fatalf("found %d kinds in the assistant's source", len(kinds))
 	}
 	for _, kind := range kinds {
-		if listed := slices.Contains(followedUp, kind); listed != (SettledBy(kind) == ByFollowUp()) {
-			t.Errorf("%s: SettledBy says %+v, listed here as settled by a follow-up: %v", kind, SettledBy(kind), listed)
+		if listed := slices.Contains(followedUp, kind); listed != (SettledBy(kind, false, false) == ByFollowUp()) {
+			t.Errorf("%s: SettledBy says %+v, listed here as settled by a follow-up: %v", kind, SettledBy(kind, false, false), listed)
 		}
 	}
 }

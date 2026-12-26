@@ -799,12 +799,8 @@ func (s *Service) rewoundEntry(ctx context.Context, g superviseSignal, web strin
 		lead, _ := s.session(ctx, cmp.Or(g.Machine, s.directionMachineNow(ctx, g.RaisedBy)), cmp.Or(g.Session, g.RaisedBy))
 		agents = []proto.Session{lead}
 	}
-	by := supervisequeue.SettledBy(g.Kind)
-	if g.Kind == sigIdle && g.Handoff || g.Unreachable || strings.HasPrefix(g.Key, nodeRecoveryKeyPrefix) {
-		by = supervisequeue.ByFollowUp() // what its supervisor has to do itself, or no state says
-	} else if g.inboxForwardFailed() || g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled" {
-		by = supervisequeue.ByState()
-	}
+	by := supervisequeue.SettledBy(g.Kind, g.Kind == sigIdle && g.Handoff || g.Unreachable || strings.HasPrefix(g.Key, nodeRecoveryKeyPrefix),
+		g.inboxForwardFailed() || g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled")
 	v := cmp.Or(t.Supervision, &Supervision{})
 	reviewed := slices.ContainsFunc(v.Reviews, func(r TaskReview) bool { return r.By == "" && r.At.After(g.Rewound) })
 	if by.Settled(reviewed, v.FollowedUpAt != nil && v.FollowedUpAt.After(g.Rewound), agents, s.canonical(g.Machine), g.Session, g.Rewound) {

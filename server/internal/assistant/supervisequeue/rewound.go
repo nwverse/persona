@@ -23,8 +23,14 @@ func ByWork() Settlement { return Settlement{followUp: true, work: true} }
 func ByState() Settlement { return Settlement{} }
 
 // SettledBy says which goes for a kind. Every kind is looked at again before it is told as well: a closed task settles it, for one.
-// The owner's instruction to a direction (owner_words without a task) has no supervision, so nothing settles it.
-func SettledBy(kind string) Settlement {
+// The owner's instruction to a direction (owner_words without a task) has no supervision, so nothing settles it. handed: this one is what
+// its supervisor has to do itself, or no state says. looked: this one is looked at again, though its kind is not.
+func SettledBy(kind string, handed, looked bool) Settlement {
+	if handed {
+		return ByFollowUp()
+	} else if looked {
+		return ByState()
+	}
 	switch kind {
 	case "idle", "unjudged", "interrupted", "stalled", "direction_idle", "leader_down":
 		return ByWork()
