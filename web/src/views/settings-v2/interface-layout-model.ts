@@ -15,6 +15,7 @@ import {
   webUIPlacementScope,
   type UIPlacementFormFactor,
 } from "../../lib/ui-placements-projection";
+import { WEB_UI_PLACEMENTS_RELEASED } from "../../lib/ui-placements-released.gen";
 import {
   UIPLACEMENT_VISIBILITIES,
   uIPlacementEntryVariantID,
@@ -72,7 +73,6 @@ import {
 } from "../sidebar-placements";
 import { DEFAULT_USAGE_POPOVER, USAGE_POPOVER_REGION } from "../usage-popover-placements";
 import {
-  getWorkbenchItem,
   limitConfigForScope,
   OVERVIEW_PLACEMENT_ID_BY_SECTION,
   WORKBENCH_REGIONS,
@@ -309,7 +309,35 @@ export function supportsWorkbenchReorder(regionId: string): boolean {
   return regionId !== CONVERSATION_CHROME_REGION && regionId !== "core/message.more";
 }
 
-function bundledVisibilityOf(item: WorkbenchItemDef, formFactor: UIPlacementFormFactor): UIPlacementVisibility {
+function webReleasedVisibilityOf(
+  regionId: string,
+  entryId: string,
+  scope: UIPlacementScope,
+): UIPlacementVisibility | undefined {
+  const releasedScope = scope === "web:regular" ? "web:regular" : scope === "web:compact" ? "web:compact" : undefined;
+  if (!releasedScope) return undefined;
+  const entry =
+    WEB_UI_PLACEMENTS_RELEASED[regionId]?.[releasedScope]?.entries.find(
+      (candidate) => candidate.id === entryId,
+    ) ??
+    (regionId === COMPOSER_ACTIONS_REGION
+      ? WEB_UI_PLACEMENTS_RELEASED[COMPOSER_STATUS_BAR_REGION]?.[releasedScope]?.entries.find(
+          (candidate) => candidate.id === entryId,
+        )
+      : undefined);
+  // Regions with per-mount defaults (such as core/message.more) expose mount-level defaults in the catalog.
+  if (!entry || entry.mounts) return undefined;
+  return entry.visibility;
+}
+
+function bundledVisibilityOf(
+  regionId: string,
+  item: WorkbenchItemDef,
+  scope: UIPlacementScope,
+  formFactor: UIPlacementFormFactor,
+): UIPlacementVisibility {
+  const webReleased = webReleasedVisibilityOf(regionId, item.id, scope);
+  if (webReleased !== undefined) return webReleased;
   if (item.id === CONVERSATION_TASKS) return bundledConversationTasks(formFactor);
   if (formFactor === "compact" && item.compactVisibility) return item.compactVisibility;
   return item.releasedVisibility ?? item.defaultVisibility;
@@ -365,9 +393,12 @@ function adoptableVisibilityOf(
   item: WorkbenchItemDef,
   recVisibility: UIPlacementVisibility | undefined,
   hasProjectedBucket: boolean,
+  scope: UIPlacementScope,
   formFactor: UIPlacementFormFactor,
 ): UIPlacementVisibility {
-  if (item.releasedVisibility) return bundledVisibilityOf(item, formFactor);
+  const webReleased = webReleasedVisibilityOf(regionId, item.id, scope);
+  if (webReleased !== undefined) return webReleased;
+  if (item.releasedVisibility) return bundledVisibilityOf(regionId, item, scope, formFactor);
   if (recVisibility === "hidden" || RUNTIME_HIDDEN_UNTIL_ADOPTED.has(item.id)) {
     return "hidden";
   }
@@ -383,7 +414,7 @@ function adoptableVisibilityOf(
       return "hidden";
     }
   }
-  return recVisibility ?? bundledVisibilityOf(item, formFactor);
+  return recVisibility ?? bundledVisibilityOf(regionId, item, scope, formFactor);
 }
 
 function recommendedEntriesAt(
@@ -651,7 +682,7 @@ export function resolveWorkbenchRegion(
     if (item.hostProtected) {
       return {
         item,
-        visibility: bundledVisibilityOf(item, formFactor),
+        visibility: bundledVisibilityOf(regionId, item, scope, formFactor),
         source: "protected",
         overridden: false,
       };
@@ -699,6 +730,7 @@ export function resolveWorkbenchRegion(
               item,
               rec.visibility,
               meta.bucket !== undefined,
+              scope,
               formFactor,
             ),
         slot: effectiveSlot,
@@ -709,7 +741,7 @@ export function resolveWorkbenchRegion(
     }
     return {
       item,
-      visibility: item.visibilityLocked ? "pinned" : bundledVisibilityOf(item, formFactor),
+      visibility: item.visibilityLocked ? "pinned" : bundledVisibilityOf(itemRegionId, item, scope, formFactor),
       source: "bundled",
       overridden: false,
     };
@@ -1052,6 +1084,8 @@ export function buildAdoptAndReorderOps(
   fromId: UIPlacementID,
   toId: UIPlacementID,
   position: "before" | "after" = "before",
+  scope?: UIPlacementScope,
+  currentVisibilities?: ReadonlyMap<UIPlacementID, UIPlacementVisibility>,
 ): UIPlacementEdit[] {
   if (!supportsWorkbenchReorder(regionId)) return [];
   const pending = new Set(adoptableIds);
@@ -1061,11 +1095,18 @@ export function buildAdoptAndReorderOps(
   const needed = participants.filter((id) => pending.has(id));
   if (!needed.length) return placementOrderEdits(regionId, participants, desired);
   const liveOrder = participants.filter((id) => !pending.has(id));
-  // Reordering a shipped row must not hide it when adoption seeds a hidden recommendation.
+  // Reordering only changes order: when binding adoption would write a different recommended visibility than
+  // what the user currently sees at this scope, preserve the current displayed visibility explicitly.
   const ops = [adoptBindings(snapshot, regionId, needed)];
-  for (const id of needed) {
-    const visibility = getWorkbenchItem(id)?.item.releasedVisibility;
-    if (visibility) ops.push({ op: "set_visibility", target: { region_id: regionId, id }, visibility });
+  if (scope && currentVisibilities) {
+    const recEntries = recommendedEntriesAt(snapshot, regionId, scope);
+    for (const id of needed) {
+      const currentVis = currentVisibilities.get(id);
+      const seededVis = recEntries.get(id)?.visibility;
+      if (currentVis && seededVis !== currentVis) {
+        ops.push({ op: "set_visibility", target: { region_id: regionId, id }, visibility: currentVis });
+      }
+    }
   }
   return [...ops, ...placementOrderEdits(regionId, liveOrder, desired)];
 }
