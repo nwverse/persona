@@ -39,11 +39,11 @@ describe.each(["task", "plan", "message"])("a %s card", (kind) => {
     });
 
     it("goes when the chat is cleared after it, and shows when it is written after that", () => {
-      const conversation = `clear-${kind}-${fields(1) && Object.keys(fields(1)).length}`;
+      const conversation = `clear-${kind}-${Object.keys(fields(1)).length}`;
       const mine = (n: number) => ({ ...card(kind, n, fields(n)), conversation });
-      receiveFeedItems([mine(2)]);
+      receiveFeedItems([mine(1), mine(2)]);
       setFeedClearFloor(conversation, at(3));
-      receiveFeedItems([mine(1), mine(4)]); // an answer from before the clear, and a new card
+      receiveFeedItems([mine(4)]);
       const kept = getFeedState().feeds[conversation];
       expect(kept.map((item) => item.id)).toEqual([`${kind}4`]);
       expect(order(chat(5).slice(6), kept, { settled: true, clearFloor: 5008 })).toBe(`u4 ${kind}4 u5`);
@@ -58,4 +58,11 @@ it("a card that names its row stands after that row's turn, whatever its time an
   expect(order(chat(4, true), [tied, untied], { settled: false })).toBe("u1 u2 notice9 u3 task3 u4");
   // its row is not loaded yet: it waits for it
   expect(order(chat(4).slice(4), [tied, untied], { settled: true, hasMore: true })).toBe("u3 task3 u4");
+});
+
+it("a card written after a clear shows, though its counter is far below the numbers of the chat's rows", () => {
+  const items = chat(7).slice(8), clearFloor = 5010; // turns 5 to 7 (rows 5010 to 5015), after a clear that left out 1 to 4
+  const cards = [5, 6].map((n) => card("task", n, { causal_seq: n - 2, causal_epoch: 2 })); // the 3rd and 4th card of this chat
+  expect(order(items, cards, { settled: true, clearFloor })).toBe("u5 task5 u6 task6 u7");
+  expect(order(items.slice(0, -1), cards, { settled: false, clearFloor })).toBe("u5 task5 u6 task6 u7");
 });

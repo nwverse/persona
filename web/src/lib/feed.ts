@@ -33,6 +33,7 @@ import {
   u7ClearFloorInclusive,
   u7CompareTime,
   u7EffectiveCausalSeq,
+  u7HasCausalFields,
   u7PositiveInt,
   u7ProjectEntries,
   u7TimeKey,
@@ -651,11 +652,12 @@ export function useFeedClearFloorSeq(conversation: string | undefined): number |
 }
 
 /** Whether a card says which row of the transcript it belongs after. Its counter alone (causal_seq) gives it no place: a
- *  hub counts every card, and few name a row; no task or plan card does. A card that names none goes by its time, also at
- *  a clear, and is never held. */
+ *  hub counts every card, and few name a row; no task or plan card does. A card that names none stands where its time puts
+ *  it and is never held. */
 const namesItsRow = (item: FeedItem): boolean => Boolean(item.after_item_id);
 
-/** Reset the default and expanded cursors and snapshots when a newer clear boundary becomes known. */
+/** Reset the default and expanded cursors and snapshots when a newer clear boundary becomes known. The cards on
+ *  screen from before it go by their time; what the hub sends from then on is kept, whatever its time (see received). */
 export function setFeedClearFloor(conversation: string, at: string) {
   const next = timeNs(at);
   const previous = feedClearFloor(conversation);
@@ -921,7 +923,8 @@ function received(items: FeedItem[], plans?: Record<string, TaskPlan>, beforeCle
   const byConversation = new Map<string, Map<string, FeedItem>>();
   for (const it of items) {
     const floor = feedClearFloor(it.conversation);
-    if (floor !== undefined && !namesItsRow(it) && ((timeNs(it.at) ?? 0n) <= floor) !== beforeClear) continue;
+    // the hub sorts the cards it counts by its own clear fence; only older ones go by time here
+    if (floor !== undefined && !u7HasCausalFields(it) && ((timeNs(it.at) ?? 0n) <= floor) !== beforeClear) continue;
     if (it.kind === "plan") {
       const plan = itemPlan(it);
       const live = plan && currentPlans[plan.id];

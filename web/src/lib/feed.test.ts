@@ -20,6 +20,7 @@ import {
   receiptState,
   recordPlanDecision,
   sendRouted,
+  receiveFeedItems,
   setFeedClearFloor,
   setRoute,
   startFailure,
@@ -325,6 +326,26 @@ describe("negotiated feed windows", () => {
     expect(queries).toEqual(["?tail=200&plans=ref", "?older_cursor=invalidated&plans=ref", "?tail=200&plans=ref", `?paginate=1&since=${encodeURIComponent(at("41"))}`]);
     expect(getFeedState().feeds[conversation]).toEqual([after]);
     expect(getFeedState().plans[beforePlan.id]).toBeUndefined();
+  });
+
+  it("keeps a card the hub counts as written after a clear, though the clock went back and its time is before it", async () => {
+    const conversation = "tail-clear-skew";
+    const floor = at("35");
+    const counted = (id: string, minute: string, causal_seq: number, causal_epoch: number): FeedItem => ({ ...item(conversation, id, minute), causal_seq, causal_epoch });
+    const before = counted("before", "30", 1, 1), early = counted("early", "33", 2, 2), later = counted("later", "40", 3, 2);
+    let cleared = false;
+    setup(conversation, (query) => Response.json(!cleared ? { items: [before], watermark: at("31") }
+      : query.has("tail") ? { items: [early, later], watermark: at("41"), clear_floor_at: floor, clear_floor_seq: 9 }
+        : { items: [], watermark: at("41"), next_cursor: "", clear_floor_at: floor, clear_floor_seq: 9 }));
+    const shown = () => getFeedState().feeds[conversation].map((card) => card.id);
+    await loadFeed(conversation);
+    cleared = true;
+    receiveFeedItems([early]); // written just after the clear, before this page heard of the clear
+    expect(shown()).toEqual(["before", "early"]);
+    for (let refresh = 0; refresh < 3; refresh++) {
+      await loadFeed(conversation);
+      expect(shown()).toEqual(["early", "later"]);
+    }
   });
 
   it("restarts the tail after a clear learned from an incremental response, then drops it on deletion", async () => {
