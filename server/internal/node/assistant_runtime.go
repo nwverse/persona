@@ -403,13 +403,20 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		style = ""
 	}
 	resolvedPolicy := runtimeextras.RuntimeMainPolicy(main && isAgy && supportsPolicy, n.preparedPrompt(cwd).guidedReference, role, policy)
+	if !noOwnerData {
+		n.assistantRuntimeSkillsForSend(cwd) // before the opening record lists them
+	}
 	effFixed, policy, role, roleKnown, style, customPrompt, prevFixed, prevPolicy, nextOpening := nodeassistant.ResolveRuntimeOpening(
 		startedNew, st.Opening, noOwnerData, cwd, h.agent() != "claude", resolvedPolicy, role, roleKnown, style, customPrompt, st.SupervisionInstructions)
+	refreshed := nextOpening.Refreshes(st.Opening)
+	if (startedNew || refreshed) && isAgy && origin != originInbox && h.openingRecord() {
+		nextOpening = nodeassistant.WithRuntimeSkills(nextOpening, cwd, n.logf)
+	}
 	// Only the policy's wording changed for the role the runtime already runs (legacy sessions or post-compaction):
 	// deliver on the running policy while working and apply the new text once idle.
 	revision := supportsPolicy && id != "" && known && roleKnown && prompts.SameRolePolicyRevision(prevPolicy, policy, st.SupervisionRole, role)
 	revisionDeferred := false
-	if supportsPolicy && id != "" && known && (prevFixed != effFixed || prevPolicy != policy || st.StyleInstructions != style || st.SystemPrompt != customPrompt) && n.runtimeStatus(h, id) == proto.StatusWorking {
+	if supportsPolicy && id != "" && known && (refreshed || prevFixed != effFixed || prevPolicy != policy || st.StyleInstructions != style || st.SystemPrompt != customPrompt) && n.runtimeStatus(h, id) == proto.StatusWorking {
 		if prevPolicy != policy && !revision && !(roleKnown && policy != "" && nodeassistant.FirstRegistrationBaseline(st.SupervisionRole, prevPolicy)) {
 			n.logf("assistant %s: refused a message: its task follow-up role changed (%q to %q) while the runtime works", short(id), st.SupervisionRole, role)
 			return "", refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "rpc-errors.assistant_supervision_busy"), nil)
@@ -423,9 +430,13 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	// Fold the effective opening (deferred revisions included) into the execution the warm circuit binds.
 	execMeta.Execution = nodeassistant.EffectiveCacheWarmExecution(execMeta.Execution, policy, style, customPrompt)
 	execMeta.Execution.FixedInstructions = effFixed
-	system := nodeassistant.JoinOpeningSystemLayer(effFixed, policy, style, customPrompt)
+	opening := nextOpening
+	if opening == nil {
+		opening = st.Opening // no record, or a refresh put off until the runtime is idle
+	}
+	system := nodeassistant.JoinOpeningSystemLayer(effFixed, policy, style, customPrompt, opening.SkillList())
 	rotates := runtimePolicyRotates(h.supervisionPolicyRotates(), supportsPolicy && !noOwnerData && id != "" && known, system,
-		nodeassistant.JoinOpeningSystemLayer(prevFixed, prevPolicy, st.StyleInstructions, st.SystemPrompt))
+		nodeassistant.JoinOpeningSystemLayer(prevFixed, prevPolicy, st.StyleInstructions, st.SystemPrompt, st.Opening.SkillList()))
 	originChanged := !noOwnerData && !startedNew && ((known && assistantOriginToolPolicy(st.Origin) != assistantOriginToolPolicy(origin)) || (!known && origin == originInbox))
 	if originChanged {
 		if status := n.runtimeStatus(h, id); status == proto.StatusWorking || status == proto.StatusBlocked {
@@ -489,7 +500,6 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	}
 	var memDir string
 	if !noOwnerData {
-		n.assistantRuntimeSkillsForSend(cwd)
 		if origin != originInbox && !(oneMemory(cwd) && n.assistantLark(ctx).AutoMemoryOff) {
 			memDir = n.memoryForUse(cwd)
 		}
@@ -525,6 +535,12 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		writeboundary.ApplyRuntimeProfile(turn, writeProfile, h.supportsWriteProfiles())
 	}
 	standing := !noOwnerData && origin != originInbox && h.standingMemory()
+	runtimeOpening := func(turn map[string]any, r *nodeassistant.OpeningRecord) {
+		if told := nodeassistant.OpeningForRuntime(r, cwd); told != nil && h.openingRecord() && !noOwnerData && origin != originInbox {
+			turn["opening"] = told
+		}
+	}
+	runtimeOpening(turn, opening)
 	firstMemory := runtimeextras.ApplyRuntimeMemory(turn, memDir, standing)
 	if environment != nil {
 		turn["env"] = environment
@@ -555,6 +571,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			startParams["session_id"] = newIDFrom(ctx)
 		}
 		runtimeextras.CopyStartMemory(startParams, turn)
+		runtimeOpening(startParams, opening)
 		if main && isAgy {
 			writeboundary.ApplyRuntimeProfile(startParams, writeProfile, h.supportsWriteProfiles())
 		}
@@ -1035,12 +1052,16 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if main && isAgy && !writeProfile.Sandboxed() {
 		h.writeSandboxed.Delete(id)
 	}
+	if refreshed && nextOpening != nil {
+		h.toolLists.Drop(id) // the runtime loads the session again (RuntimeOpening): its MCP servers list the current tools
+	}
 	finishAgy := n.runtimes.agyWorkBegin(h, "session.send", id)
 	err := telemetry.NodeSendOf(ctx).Runtime(&said, func() error { return h.peer.Call(cctx, "session.send", params, &said) })
 	if err != nil && revision && !revisionDeferred && supportsPolicy && !noOwnerData && rpcCode(err) == assistantwire.CodeConversationBusy {
 		// The runtime still works although its row did not say so: send on the running policy without advancing opening.
 		policy, style, customPrompt, revisionDeferred, nextOpening = prevPolicy, st.StyleInstructions, st.SystemPrompt, true, nil
-		params["supervision_instructions"] = nodeassistant.JoinOpeningSystemLayer(prevFixed, policy, style, customPrompt)
+		params["supervision_instructions"] = nodeassistant.JoinOpeningSystemLayer(prevFixed, policy, style, customPrompt, st.Opening.SkillList())
+		runtimeOpening(params, st.Opening)
 		n.logf("assistant %s: the runtime refused a revised supervision policy text for the same role (%s) while it works: sent again on the current text", short(id), role)
 		if cerr := checkAssistantSendRO(requestedSendMode); cerr != nil {
 			finishAgy(cerr, false)
@@ -1188,6 +1209,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if !compactCommand && !queued && (st.AwaitingFirstMessage || beforeSend != nil) {
 		n.noteRuntimeWorking(h, id, beforeSend)
 	}
+	nextOpening = nextOpening.WithToolList(h.toolLists.List(id), "") // a new revision loads the session again: no digest to compare
 	openingChanged := !noOwnerData && nextOpening != nil && !st.Opening.Equal(nextOpening)
 	if supportsPolicy && (st.SupervisionInstructions != policy || st.StyleInstructions != style || st.SystemPrompt != customPrompt || roleKnown && st.SupervisionRole != role) || router && st.SessionProfile != string(assistantwire.SessionProfileRouter) || openingChanged {
 		n.state.update(id, func(cur *sessionState) bool {

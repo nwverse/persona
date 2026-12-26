@@ -38,6 +38,9 @@ func TestMain(tests *testing.M) {
 		}
 		os.Exit(0)
 	}
+	if len(os.Args) > 2 && os.Args[1] == "mcp-list" {
+		os.Exit(listToolsOverMCP(os.Args[2]))
+	}
 	os.Exit(tests.Run())
 }
 
@@ -70,6 +73,7 @@ type hubStore struct {
 	states      map[string]json.RawMessage
 	modelReply  map[string]any
 	contextText string
+	tools       []proto.Tool // the manager's catalog; none answers an empty, unfolded one
 }
 
 func newHubStore() *hubStore {
@@ -82,7 +86,7 @@ func newHubStore() *hubStore {
 func (h *hubStore) setState(id string, raw json.RawMessage) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.states[id] = append(json.RawMessage(nil), raw...)
+	h.states[id] = asJSONB(raw)
 }
 
 func (h *hubStore) getState(id string) json.RawMessage {
@@ -146,7 +150,7 @@ func startNodeHarness(t *testing.T, store *hubStore, withRuntimeHost bool, confi
 			}
 			return nil, fmt.Errorf("unknown method %s", method)
 		case "mcp.tools":
-			return map[string]any{"catalog_digest": "stable-catalog", "tools": []proto.Tool{}}, nil
+			return store.discoveryLocked(params), nil
 		default:
 			return map[string]any{}, nil
 		}
@@ -235,6 +239,47 @@ func (h *nodeHarness) mustCall(method string, params, out any) {
 	}
 }
 
+// callOnceSettled is mustCall for a call about session that the node refuses while a turn or a compaction is still
+// settling. It asks again only once the session is idle: a message taken by a working runtime keeps the old opening.
+func (h *nodeHarness) callOnceSettled(session, method string, params, out any) {
+	h.t.Helper()
+	var err error
+	waitUntil(h.t, 15*time.Second, method+" to be taken", func() bool {
+		if err != nil {
+			h.waitIdle(session)
+		}
+		err = h.call(method, params, out)
+		return err == nil || !strings.Contains(err.Error(), "仍在压缩") && !strings.Contains(err.Error(), "Wait for the current turn") // i18n-ignore
+	})
+	if err != nil {
+		h.t.Fatalf("%s: %v", method, err)
+	}
+}
+
+// sendUntilRefreshed sends after a compaction until the record is replaced. A runtime can still be finishing the
+// compaction's turn when a message arrives; it takes that one on the old opening, which deferred checks, and the record
+// keeps waiting for an idle send.
+func (h *nodeHarness) sendUntilRefreshed(session string, send, deferred func()) {
+	h.t.Helper()
+	pending := func() bool { return strings.Contains(string(h.store.getState(session)), `"needs_refresh":true`) }
+	for range 5 {
+		send()
+		h.waitIdle(session)
+		for settle := time.Now().Add(500 * time.Millisecond); pending() && time.Now().Before(settle); { // the state push follows the reply
+			select {
+			case <-h.t.Context().Done():
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		if !pending() {
+			return
+		}
+		deferred()
+	}
+	h.t.Fatal("five idle messages after a compaction left the opening record waiting for its refresh")
+}
+
 func (h *nodeHarness) waitIdle(id string) {
 	h.t.Helper()
 	waitUntil(h.t, 15*time.Second, "session "+id+" idle", func() bool {
@@ -302,6 +347,60 @@ func assertSharedStubOnly(t *testing.T, cwd string) {
 		}
 	}
 }
+
+// fakeClaude records its system prompt and pid, lists the tools through the node like a real one when MCP_LIST names
+// this test binary, and compacts when asked.
+const fakeClaude = `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "--version" ] || [ "$arg" = "-v" ]; then
+    printf '2.1.0 (Claude Code)\n'
+    exit 0
+  fi
+done
+sid=""
+sys=""
+sysfile=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    --session-id|--resume) sid="$arg"; prev="" ;;
+    --append-system-prompt) sys="$arg"; prev="" ;;
+    --append-system-prompt-file) sysfile="$arg"; prev="" ;;
+    *)
+      case "$arg" in
+        --session-id|--resume|--append-system-prompt|--append-system-prompt-file) prev="$arg" ;;
+      esac ;;
+  esac
+done
+if [ -z "$sid" ]; then
+  exit 0
+fi
+seq=$(date +%s%N)-$$
+printf '%s\t%s\n' "$sid" "$$" > "$CAPTURE_DIR/$seq.meta"
+if [ -n "$sysfile" ] && [ -f "$sysfile" ]; then
+  cp "$sysfile" "$CAPTURE_DIR/$seq.sys"
+else
+  printf '%s' "$sys" > "$CAPTURE_DIR/$seq.sys"
+fi
+printf '{"type":"system","subtype":"init","session_id":"%s","model":"claude-test"}\n' "$sid"
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"control_request"'*)
+      req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$req_id"
+      ;;
+    *'/compact'*|*'TRIGGER_COMPACT'*)
+      [ -n "$MCP_LIST" ] && [ -z "$listed" ] && listed=1 && PERSONA_ASSISTANT=1 PERSONA_SESSION_ID="$sid" "$MCP_LIST" mcp-list "$CAPTURE_DIR/$sid.tools"
+      printf '{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","post_tokens":500}}\n'
+      printf '{"type":"result","subtype":"success","session_id":"%s","result":"compacted"}\n' "$sid"
+      ;;
+    *'"type":"user"'*)
+      [ -n "$MCP_LIST" ] && [ -z "$listed" ] && listed=1 && PERSONA_ASSISTANT=1 PERSONA_SESSION_ID="$sid" "$MCP_LIST" mcp-list "$CAPTURE_DIR/$sid.tools"
+      printf '{"type":"result","subtype":"success","session_id":"%s","result":"ok"}\n' "$sid"
+      ;;
+  esac
+done
+`
 
 // claudeCapture represents one fake claude process spawn's exact system prompt bytes and PID.
 type claudeCapture struct {
@@ -377,55 +476,6 @@ func TestClaudeOpeningFrozenAcrossChangesAndRestarts(t *testing.T) {
 
 	// Fake claude records exact --append-system-prompt / --append-system-prompt-file bytes and PID,
 	// handles stream-json input/output, and emits compact_boundary when asked to compact.
-	fakeClaude := `#!/bin/sh
-for arg in "$@"; do
-  if [ "$arg" = "--version" ] || [ "$arg" = "-v" ]; then
-    printf '2.1.0 (Claude Code)\n'
-    exit 0
-  fi
-done
-sid=""
-sys=""
-sysfile=""
-prev=""
-for arg in "$@"; do
-  case "$prev" in
-    --session-id|--resume) sid="$arg"; prev="" ;;
-    --append-system-prompt) sys="$arg"; prev="" ;;
-    --append-system-prompt-file) sysfile="$arg"; prev="" ;;
-    *)
-      case "$arg" in
-        --session-id|--resume|--append-system-prompt|--append-system-prompt-file) prev="$arg" ;;
-      esac ;;
-  esac
-done
-if [ -z "$sid" ]; then
-  exit 0
-fi
-seq=$(date +%s%N)-$$
-printf '%s\t%s\n' "$sid" "$$" > "$CAPTURE_DIR/$seq.meta"
-if [ -n "$sysfile" ] && [ -f "$sysfile" ]; then
-  cp "$sysfile" "$CAPTURE_DIR/$seq.sys"
-else
-  printf '%s' "$sys" > "$CAPTURE_DIR/$seq.sys"
-fi
-printf '{"type":"system","subtype":"init","session_id":"%s","model":"claude-test"}\n' "$sid"
-while IFS= read -r line; do
-  case "$line" in
-    *'"type":"control_request"'*)
-      req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
-      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$req_id"
-      ;;
-    *'/compact'*|*'TRIGGER_COMPACT'*)
-      printf '{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","post_tokens":500}}\n'
-      printf '{"type":"result","subtype":"success","session_id":"%s","result":"compacted"}\n' "$sid"
-      ;;
-    *'"type":"user"'*)
-      printf '{"type":"result","subtype":"success","session_id":"%s","result":"ok"}\n' "$sid"
-      ;;
-  esac
-done
-`
 	fakeexe.Write(t, filepath.Join(binDir, "claude"), fakeClaude)
 
 	store := newHubStore()
@@ -707,6 +757,7 @@ func TestFakeCodexOpeningServer(t *testing.T) {
 		rawThread = strings.TrimSpace(string(b))
 	}
 
+	listed := false
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 64*1024), 4<<20)
 	for sc.Scan() {
@@ -751,6 +802,12 @@ func TestFakeCodexOpeningServer(t *testing.T) {
 			}
 			result = map[string]any{"thread": map[string]any{"id": threadID, "path": rollout}}
 		case "turn/start":
+			if !listed && os.Getenv("MCP_LIST") != "" {
+				listed = true
+				list := exec.Command(os.Getenv("MCP_LIST"), "mcp-list", filepath.Join(traceDir, "tools"))
+				list.Env = append(os.Environ(), "PERSONA_ASSISTANT=1", "PERSONA_SESSION_ID="+rawThread)
+				_ = list.Run()
+			}
 			result = map[string]any{"turn": map[string]any{"id": "turn-1"}}
 		case "mcpServerStatus/list":
 			result = map[string]any{"data": []any{map[string]any{"name": "persona", "tools": map[string]any{"kb_search": 1}}}}
@@ -1000,14 +1057,15 @@ func TestCodexOpeningFrozenAcrossChangesAndRestarts(t *testing.T) {
 	}
 }
 
-// TestAntigravityOpeningFrozenAcrossChangesAndRestarts runs the real integrations/antigravity/lib/runtime.js
-// against a real Node and proves that:
-//   - Opening instructions > 48KB are split across multi-part policy directories (each file <= 24,000 bytes).
-//   - Policy files and additionalDirectories stay byte-for-byte identical across prompt/device/connector
-//     updates, first supervision, tone card edits, and a full Node restart.
-//   - Shared AGENTS.md stays constant SharedAssistantStub and .agents/rules/persona-assistant-*.md is absent.
-//   - New conversations receive v2; compaction refreshes the existing conversation to v2.
-func TestAntigravityOpeningFrozenAcrossChangesAndRestarts(t *testing.T) {
+// agyFixture is a fake agy behind the real companion, for conversations in dir's assistant directory. start runs a
+// companion on a node and returns its stop.
+type agyFixture struct {
+	agyDir, captureLog string
+	start              func(*nodeHarness) func()
+}
+
+func newAgyFixture(t *testing.T, dir string) agyFixture {
+	t.Helper()
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("Node.js is required for Antigravity runtime integration tests")
@@ -1025,13 +1083,6 @@ func TestAntigravityOpeningFrozenAcrossChangesAndRestarts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	dir, err := os.MkdirTemp("/tmp", "of-agy-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	setupIsolatedEnv(t, dir)
-
 	agyDir := filepath.Join(dir, "agy")
 	cwd := identity.AssistantDir(dir)
 	captureLog := filepath.Join(dir, "agy-captures.jsonl")
@@ -1048,6 +1099,7 @@ func TestAntigravityOpeningFrozenAcrossChangesAndRestarts(t *testing.T) {
 	scriptBody := `import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
+import { execFileSync } from 'node:child_process'
 
 const mode = process.argv[2]
 const agyDir = process.env.FIXTURE_AGY_DIR
@@ -1101,6 +1153,14 @@ if (mode === 'runtime') {
     }
     appendFileSync(file, JSON.stringify({ step_index: idx, created_at: new Date().toISOString(), ...s }) + '\n')
   }
+  // A loaded session starts its MCP servers, which list the tools; the first prompt of an unloaded one does.
+  const listed = new Set()
+  const listTools = (rawId) => {
+    if (!process.env.MCP_LIST) return
+    listed.add(rawId)
+    execFileSync(process.env.MCP_LIST, ['mcp-list', join(process.env.CAPTURE_DIR, 'fixture-agy-' + rawId + '.tools')], {
+      env: { ...process.env, PERSONA_ASSISTANT: '1', PERSONA_SESSION_ID: 'fixture-agy-' + rawId } })
+  }
   const recordPolicy = (method, rawId, extra) => {
     const text = readPolicy(policyRoot, rawId)
     appendFileSync(captureLog, JSON.stringify({ method, rawId, text, extra }) + '\n')
@@ -1116,13 +1176,15 @@ if (mode === 'runtime') {
     }
     if (msg.method === 'session/load' || msg.method === 'session/resume') {
       const rawId = msg.params?.sessionId || ''
-      recordPolicy(msg.method, rawId, msg.params?._meta?.additionalDirectories || [])
+      recordPolicy(msg.method, rawId, msg.params?.additionalDirectories || [])
+      listTools(rawId)
       return send({ id: msg.id, result: { currentModeId: 'bypassPermissions' } })
     }
     if (msg.method === 'session/prompt') {
       const rawId = msg.params?.sessionId || ''
       const text = (msg.params?.prompt || []).filter((b) => b.type === 'text').map((b) => b.text || '').join('\n').trim()
       recordPolicy('session/prompt', rawId, text)
+      if (!listed.has(rawId)) listTools(rawId)
       if (text.startsWith('/compact')) {
         writeStep(rawId, { type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE', content: '# Compacted', input_tokens: 1000, cache_read_tokens: 500, output_tokens: 100 })
         writeStep(rawId, { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', content: 'Compacted.' })
@@ -1155,6 +1217,9 @@ if (mode === 'runtime') {
 		"FIXTURE_RUNTIME_URL=" + runtimeURL,
 		"FIXTURE_POLICY_URL=" + policyURL,
 		"FIXTURE_FAKE_BIN=" + fakeBin,
+		"PERSONA_HOME=" + os.Getenv("PERSONA_HOME"),
+		"MCP_LIST=" + os.Getenv("MCP_LIST"),
+		"CAPTURE_DIR=" + os.Getenv("CAPTURE_DIR"),
 	}
 
 	startAgyRuntime := func(h *nodeHarness) func() {
@@ -1197,8 +1262,29 @@ if (mode === 'runtime') {
 			}
 			return false
 		})
+		t.Cleanup(stop)
 		return stop
 	}
+	return agyFixture{agyDir: agyDir, captureLog: captureLog, start: startAgyRuntime}
+}
+
+// TestAntigravityOpeningFrozenAcrossChangesAndRestarts runs the real integrations/antigravity/lib/runtime.js
+// against a real Node and proves that:
+//   - Opening instructions > 48KB are split across multi-part policy directories (each file <= 24,000 bytes).
+//   - Policy files and additionalDirectories stay byte-for-byte identical across prompt/device/connector
+//     updates, first supervision, tone card edits, and a full Node restart.
+//   - Shared AGENTS.md stays constant SharedAssistantStub and .agents/rules/persona-assistant-*.md is absent.
+//   - New conversations receive v2; compaction refreshes the existing conversation to v2.
+func TestAntigravityOpeningFrozenAcrossChangesAndRestarts(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "of-agy-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	setupIsolatedEnv(t, dir)
+
+	fixture := newAgyFixture(t, dir)
+	agyDir, captureLog, startAgyRuntime, cwd := fixture.agyDir, fixture.captureLog, fixture.start, identity.AssistantDir(dir)
 
 	type agyCapture struct {
 		Method string `json:"method"`
@@ -1348,25 +1434,32 @@ if (mode === 'runtime') {
 	wantV2 := promptsB[0].Text
 
 	// 5. Compact conversation A -> wait for compaction turn to go idle -> next send refreshes A to v2 (and cleans up stale p2 dir!).
-	h.mustCall("assistant.compact", map[string]any{"session_id": startA.SessionID}, nil)
+	h.callOnceSettled(startA.SessionID, "assistant.compact", map[string]any{"session_id": startA.SessionID}, nil)
 	waitUntil(t, 10*time.Second, "agy needs_refresh persisted after compact", func() bool {
 		return strings.Contains(string(store.getState(startA.SessionID)), `"needs_refresh":true`)
 	})
 	h.waitIdle(startA.SessionID)
-	h.mustCall("assistant.send", map[string]any{
-		"session_id":               startA.SessionID,
-		"cwd":                      cwd,
-		"launcher":                 "fixture-agy",
-		"text":                     "agy post compaction",
-		"supervision_instructions": safetyV2,
-		"supervision_role":         string(assistantwire.SupervisionRoleSide),
-		"style_instructions":       styleV2,
-	}, nil)
+	h.sendUntilRefreshed(startA.SessionID, func() {
+		h.callOnceSettled(startA.SessionID, "assistant.send", map[string]any{
+			"session_id":               startA.SessionID,
+			"cwd":                      cwd,
+			"launcher":                 "fixture-agy",
+			"text":                     "agy post compaction",
+			"supervision_instructions": safetyV2,
+			"supervision_role":         string(assistantwire.SupervisionRoleSide),
+			"style_instructions":       styleV2,
+		}, nil)
+	}, func() {
+		prompts := readAgyCaptures(rawA, "session/prompt")
+		if got := prompts[len(prompts)-1].Text; got != wantA {
+			t.Fatalf("a message taken before the refresh got neither opening (len=%d)", len(got))
+		}
+	})
 	h.waitIdle(startA.SessionID)
-	promptsA = readAgyCaptures(rawA, "session/prompt")
-	if got := promptsA[len(promptsA)-1].Text; got != wantV2 {
-		t.Fatalf("Agy post-compaction policy mismatch (got len=%d want len=%d)", len(got), len(wantV2))
-	}
+	waitUntil(t, 10*time.Second, "the refreshed Agy policy to be delivered", func() bool {
+		promptsA = readAgyCaptures(rawA, "session/prompt")
+		return promptsA[len(promptsA)-1].Text == wantV2
+	})
 	if _, err := os.Stat(filepath.Join(pDirA, "p2")); !os.IsNotExist(err) {
 		t.Fatalf("expected stale overflow p2 dir to be removed after shrinking to v2, err=%v", err)
 	}

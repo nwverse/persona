@@ -68,6 +68,7 @@ func TestAssistantSendKeepsCompactingProcessForRestart(t *testing.T) {
 	}
 }
 
+// A changed catalog replaces an open conversation's process only after a compaction, and then only an idle one (#42159).
 func TestMCPSchemaStaleResumesOnlyWhenIdle(t *testing.T) {
 	f, cwd := cliTestBash(t), t.TempDir()
 	send := func(id string) string {
@@ -93,6 +94,9 @@ func TestMCPSchemaStaleResumesOnlyWhenIdle(t *testing.T) {
 	checkKept()
 	manual := func(on bool) { p.mu.Lock(); p.manual = on; p.mu.Unlock() }
 	f.fh.setCatalog("second", nil)
+	send(id)
+	checkKept()
+	f.n.contextCompacted(id)
 	manual(true)
 	send(id)
 	checkKept()
