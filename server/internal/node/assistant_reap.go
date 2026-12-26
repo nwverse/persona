@@ -228,10 +228,12 @@ func reaperStopWait() time.Duration { return keeperStopGrace + keeperKillWait + 
 // SIGTERM, so sending SIGTERM to the group kills the current rc-file child and lets the shell continue into launching
 // claude after stop() was called; there is no claude process yet to shut down gracefully.
 func (p *assistantProc) inShellInit() bool {
-	if p.agent != "claude" || p.ready == nil || p.tui || proto.IsExternalLauncher(p.launcher) || p.hasStarted() {
+	if p.agent != "claude" || p.ready == nil || p.tui || proto.IsExternalLauncher(p.launcher) {
 		return false
 	}
-
+	if p.hasStarted() {
+		return false
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.shellReadyAt.IsZero()
@@ -242,13 +244,13 @@ func (p *assistantProc) stop() { p.stopOwned(false) }
 // Only a shutdown that wins the stop race for a registered, busy process
 // may leave restart evidence. Ordinary retirement and warm spares never do.
 func (p *assistantProc) stopOwned(restart bool) {
-	if p.stopped.Swap(true) {
-		return
-	}
+	var trace *nodeassistant.RunnerTrace
+	var pid int
 	if p.runner != nil {
-		nodeassistant.LogStop(p.id, nil, restart, &p.runner.trace, p.runner.childPID)
-	} else {
-		nodeassistant.LogStop(p.id, p.cmd, restart, nil, 0)
+		trace, pid = &p.runner.trace, p.runner.childPID
+	}
+	if !nodeassistant.BeginStop(&p.stopped, p.id, p.cmd, restart, trace, pid) {
+		return
 	}
 	if n := p.owner.Load(); restart && n != nil && p.attributable() {
 		p.mu.Lock()

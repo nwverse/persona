@@ -816,11 +816,7 @@ func (r *runnerProcess) W123CacheEvent(token string, discarded, tripped bool) (c
 }
 
 func (r *runnerProcess) W123StreamHand(stderr bool, seq uint64, data []byte) error {
-	stream := sessionexec.RunnerStdout
-	if stderr {
-		stream = sessionexec.RunnerStderr
-	}
-	return r.trace.Hand(r.conv, r.childPID, stderr, seq, r.streams.Hand(stream, seq, data))
+	return r.trace.Hand(r.conv, r.childPID, stderr, seq, r.streams, data)
 }
 
 func (r *runnerProcess) W123SignalForce(force bool) error { return r.signal(force) }

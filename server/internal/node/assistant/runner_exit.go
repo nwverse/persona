@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -63,7 +64,12 @@ func (t *RunnerTrace) ControlError(conv string, pid int, err error) error {
 	return err
 }
 
-func (t *RunnerTrace) Hand(conv string, pid int, stderr bool, seq uint64, err error) error {
+func (t *RunnerTrace) Hand(conv string, pid int, stderr bool, seq uint64, streams *sessionexec.RunnerStreams, data []byte) error {
+	stream := sessionexec.RunnerStdout
+	if stderr {
+		stream = sessionexec.RunnerStderr
+	}
+	err := streams.Hand(stream, seq, data)
 	if err != nil {
 		log.Printf("runner %s reason=stream_delivery_failed stderr=%t seq=%d error=%s", t.fields(conv, pid), stderr, seq, errorClass(err))
 	}
@@ -93,7 +99,11 @@ func (t *RunnerTrace) Exit(conv string, pid, code int, message string) error {
 	return nil
 }
 
-func LogStop(conv string, cmd *exec.Cmd, restart bool, trace *RunnerTrace, child int) {
+// BeginStop records the winning stop request once, before any signal is sent.
+func BeginStop(stopped *atomic.Bool, conv string, cmd *exec.Cmd, restart bool, trace *RunnerTrace, child int) bool {
+	if stopped.Swap(true) {
+		return false
+	}
 	if trace == nil {
 		trace = &RunnerTrace{}
 		if cmd != nil && cmd.Process != nil {
@@ -105,6 +115,7 @@ func LogStop(conv string, cmd *exec.Cmd, restart bool, trace *RunnerTrace, child
 		reason = "restart"
 	}
 	log.Printf("runner %s reason=%s", trace.fields(conv, child), reason)
+	return true
 }
 
 func WaitRunner(prepared *noderunner.Prepared, meta runnerproto.Metadata) {
