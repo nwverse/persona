@@ -106,9 +106,8 @@ export function projectSidebarHoverCard(
   }
   const detailOrder: SidebarHoverDetailEntryID[] = [];
   for (const nextId of resolved.order) {
-    if (DETAIL_IDS.has(nextId) && visById.get(nextId) !== "hidden") {
-      detailOrder.push(nextId as SidebarHoverDetailEntryID);
-    }
+    if (!DETAIL_IDS.has(nextId)) continue;
+    if (visById.get(nextId) !== "hidden") detailOrder.push(nextId as SidebarHoverDetailEntryID);
   }
 
   return {
