@@ -198,15 +198,21 @@ describe("Sidebar Labs gating (sidebar-derived-nav)", () => {
     await act(async () => { root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />); });
     await flush();
 
-    const recent = host.querySelector('[data-ui-placement="core/navigation.conversation-recent-section"]')!;
-    const order = () => [...recent.querySelectorAll('a[href^="/persona/"]')].map((a) => a.getAttribute("href"));
+    const recent = () => host.querySelector('[data-ui-placement="core/navigation.conversation-recent-section"]')!;
+    const order = () => [...recent().querySelectorAll('a[href^="/persona/"]')].map((a) => a.getAttribute("href"));
     expect(order()).toEqual(["/persona/lead", "/persona/older"]);
-    expect(recent.querySelector("[data-arrange-row]")).toBeNull();
+    expect(recent().querySelector("[data-arrange-row]")).toBeNull();
 
     act(() => { setSidebarTimeSort("off"); });
     await flush();
     expect(order()).toEqual(["/persona/older", "/persona/lead"]);
-    expect(recent.querySelectorAll("[data-arrange-row]")).toHaveLength(1);
+    const rows = recent().querySelectorAll<HTMLElement>("[data-arrange-row]");
+    expect([...rows].map((row) => row.dataset.arrangeRow)).toEqual(["older", "lead"]);
+
+    act(() => { setSidebarTimeSort("hour"); });
+    await flush();
+    expect(order()).toEqual(["/persona/lead", "/persona/older"]);
+    expect(recent().querySelector("[data-arrange-row]")).toBeNull();
   });
 
   it("preserves classic when unset and toggles cleanly between classic Sidebar and 3-tab SidebarDerived", async () => {
