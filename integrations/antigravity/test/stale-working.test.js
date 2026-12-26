@@ -1219,6 +1219,19 @@ for (const [name, kept] of Object.entries({
   })
 }
 
+test('a service that a cut turn left stays on the list when the command is gone', async (t) => {
+  const fx = await setupSession(t, { triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE' })
+  startsBackgroundCommand(fx, {}, ([input, calls, started]) => [
+    input, { ...calls, tool_calls: [...calls.tool_calls, { name: 'run_command', args: { CommandLine: 'serve', IsDaemon: true } }] },
+    started, { ...started, step_index: 7, content: started.content.replace('task-6', 'task-7').replace('make check', 'serve') },
+  ])
+  nativeState(fx, 'IDLE', 8)
+  writeFileSync(join(fx.brainDir, STALE_WORKING), 'p:999991:999992\n')
+  await fx.restart({ ...deadOwner, processes: commandsOf(), cutCommandMs: 40 })
+  await until('it says that the command is gone', () => fx.row()?.turn_error === cutCommandText.ended, SLOW)
+  assert.deepEqual(fx.row().agy_pane_background?.map((task) => task.id), [`${RAW}/task-7`])
+})
+
 for (const [name, setup] of Object.entries({
   'the user stopped it': async (t) => { const fx = await setupSession(t); startsBackgroundCommand(fx); return fx },
   'it waited for nothing': async (t) => {

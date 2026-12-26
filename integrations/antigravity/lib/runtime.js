@@ -2191,7 +2191,7 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     const running = online ? ownedTasks(acp, rawId, tasks) : [];
     const live = running.length > 0;
     if (tasks.running.length) scheduleBackgroundExpiry(tasks.nextExpiry);
-    const left = cutCommands.get(rawId) === "ended" ? tasks.running.filter(task => task.kind !== "shell") : tasks.running;
+    const left = cutCommands.get(rawId) === "ended" ? tasks.running.filter(task => task.kind !== "shell" || task[nonDaemonShell] === false) : tasks.running;
     return {
       ...backgroundRow(live ? { ...tasks, running } : tasks, live),
       ...live && (status === "done" || status === "idle") && { agy_acp_pid: acp.proc.pid },

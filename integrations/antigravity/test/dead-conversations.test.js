@@ -119,6 +119,7 @@ test('a command runs when something runs that started with it, and what else run
   assert.equal(commandLeft([Number.NaN], [], [at]), 'unknown')
   assert.equal(commandLeft([Number.NaN], [at + 3600_000], [at]), 'unknown', 'no service takes what it cannot be told from')
   assert.equal(commandLeft([at], [], [], [at + 900]), 'unknown', 'what started with it may be it, and does not say so')
+  assert.equal(commandLeft([Number.NaN, at], [], [], [at + 900]), 'unknown', 'also beside one without a time')
   assert.equal(commandLeft([at], [], [], [at - hour]), 'ended')
 })
 

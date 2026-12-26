@@ -25,9 +25,9 @@
       "outSha256": "34274cdd6fbe509510bf64fe826c85692b269043f7586f36c49f27277f4d9e80"
     },
     "src/dead-conversations.ts": {
-      "srcSha256": "01ad583ac534ab14a510ca5b5bf42bae34bba111ee0aa0648e92443d89ad1e05",
+      "srcSha256": "ee69e445f00fa5c9fa058b78e4f264caf093bd95e22bdba0e57c56677897377e",
       "out": "lib/dead-conversations.js",
-      "outSha256": "70bed31da9a74303164e1a393499e52b51286e2e32bf9cbc3a267819595de9e3"
+      "outSha256": "b5bff145692aa1760da0e8678e3946f0f4ab0c37faa2d69a571a346555666664"
     },
     "src/desktop-errors.ts": {
       "srcSha256": "abe5c4e07d913937cd54ed5f2d33b08f469beeba92268ca18b95e76f5b8baa8a",
