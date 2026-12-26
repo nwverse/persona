@@ -894,29 +894,23 @@ async function lookAtCutTurn(rawId, mark, before) {
     const steps = exportedTranscriptOf(rawId).steps, tasks = backgroundTasks(rawId, steps);
     const fresh = !before && settleSubagents(tasks.allSubagents, fileMtimeMs(join(brainDirOf(rawId), STALE_WORKING)));
     // true: the turn waited for it; false: it did not; undefined: the record does not say, which counts in this turn alone
-    const startsOf = foreground => tasks.running.filter(task => task.kind === "shell" && task[nonDaemonShell] === foreground).map(task => Date.parse(task.started_at));
+    const startsOf = (foreground, shells = tasks.running) => shells.filter(task => task.kind === "shell" && task[nonDaemonShell] === foreground).map(task => Date.parse(task.started_at));
     const began = Date.parse(steps.findLast(step => step.type === "USER_INPUT")?.created_at);
     const waited = startsOf(true), unsure = startsOf(undefined).filter(at => !(at < began));
     const settled = () => void (fresh || writePrivate(brainDirOf(rawId), CUT_TURN, "")); // the next companion settles fresh ones
     if (!waited.length && !unsure.length) return settled();
     const commands = (await processes())?.commands; // null: it cannot be told here; undefined: not this time
-    const left = cutTurnLeft(waited, unsure, startsOf(false), commands && (commands[rawId.toLowerCase()] ?? []), commands?.[""]);
+    const services = startsOf(false, tasks.running.filter(task => task.command)); // another tool has no process of its own
+    const left = cutTurnLeft(waited, unsure, services, commands && (commands[rawId.toLowerCase()] ?? []), commands?.[""]);
     if (!still()) return;
-    if (!left) {
-      if (before) { // what may have been its command is gone
-        cutCommands.set(rawId, void 0);
-        if (promptFailures.get(rawId)?.cut) promptFailures.delete(rawId);
-        rt.sessionsChanged(0);
-      }
-      return settled();
-    }
     if (left !== before) {
-      cutCommands.set(rawId, left);
-      if ((promptFailures.get(rawId) ?? { cut: true }).cut) promptFailures.set(rawId, { cut: true, input: inputKey(rawId), fields: {
+      cutCommands.set(rawId, left ?? "ended"); // not left, though told before: what may have been its command is gone, and the words with it
+      if ((promptFailures.get(rawId) ?? { cut: true }).cut) promptFailures.set(rawId, { cut: true, input: inputKey(rawId), fields: left && {
         turn_error: cutCommandText[left], turn_error_kind: "user", turn_error_code: "foreground_unconfirmed", turn_error_after_work: true,
       } });
       rt.sessionsChanged(0);
     }
+    if (!left) return settled();
     if (commands !== null && left !== "ended") setTimeout(lookAtCutTurn, options.cutCommandMs ?? 60_000, rawId, mark, left).unref();
   } catch (err) {
     log(`persona: agy cut turn ${rawId}: ${err.message}`);

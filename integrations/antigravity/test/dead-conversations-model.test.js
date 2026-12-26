@@ -57,12 +57,12 @@ test('a conversation is never called dead while whoever wrote to it last lives, 
       if (r() < 0.3) lookSoon()
       for (let left = pick([1, 2, 5, 16, 36]); left > 0; left--) { t.mock.timers.tick(2500); await settle() }
     }
-    assert.deepEqual(wrong, [], `seed ${seed}\n${trace.join('\n')}`)
     // Nothing more happens. What is dead by its times is found soon; what is not stays.
     broken = false
     for (const c of all.values()) c.known = false
     lookSoon()
     for (let i = 0; i < 300; i++) { t.mock.timers.tick(2500); await settle() }
+    assert.deepEqual(wrong, [], `seed ${seed}\n${trace.join('\n')}`)
     for (const c of all.values()) {
       const older = [...agys.values()].some((agy) => agy.at <= c.writtenAt + 5000)
       assert.ok(older, `seed ${seed}: ${c.id} is dead and nobody says so\n${trace.join('\n')}`)
@@ -87,8 +87,11 @@ test('what a cut turn left is never called gone while it runs, and nobody is war
     running.sort(() => r() - 0.5)
     const left = cutTurnLeft(waited, unsure, services, running), told = cutTurnLeft(waited, unsure, services, undefined)
     const world = JSON.stringify({ seed, waited, unsure, services, running })
-    if (runs) assert.ok(left === 'running' || left === 'unknown', `${left}: ${world}`)
-    if (unsureRuns) assert.ok(left === 'running' && waited.length || left === 'unknown', `${left}: ${world}`)
+    const early = r() * 1000, seen = running.map((start) => start - early) // Linux counts from a boot time in whole seconds
+    for (const says of [left, cutTurnLeft(waited, unsure, services, seen)]) {
+      if (runs) assert.ok(says === 'running' || says === 'unknown', `${says}: ${early} ${world}`)
+      if (unsureRuns) assert.ok(says === 'running' && waited.length || says === 'unknown', `${says}: ${early} ${world}`)
+    }
     if (!running.length) assert.equal(left, waited.length ? 'ended' : undefined, world)
     if (!runs && !unsureRuns) assert.notEqual(left, 'running', `a service is not a command: ${world}`)
     assert.equal(told, waited.length || unsure.length ? 'unknown' : undefined, world)
