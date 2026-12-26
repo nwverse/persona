@@ -3930,7 +3930,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [stopGlide, clearKeptPlace, foldKey]);
   const assistantLines = useMemo(() => {
     if (!assistant || holdUnanchoredFeed) return NO_DISPLAY_LINES;
-    const u7ClearFloor = u7ClearFloorInclusive(live.clearFloorSeq ?? feedFloorSeq);
+    // Once the part before the clear is opened, or a window onto it, nothing of it is left out.
+    const u7ClearFloor = live.beforeClear || detached ? 0 : u7ClearFloorInclusive(live.clearFloorSeq ?? feedFloorSeq);
     const rows = displayLines(lines, plain ? plainFeed(quiet.timelineFeed) : quiet.timelineFeed, feedFrom, {
       items: displayItems,
       settled: settledTranscript || viewingHistory || turnFailureActive,
@@ -3943,7 +3944,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       ? section.insertDivider(rows, oldestSectionSeq, section, collapsed, earlierExpanded ? collapse : undefined)
       : rows;
   }, [assistant, holdUnanchoredFeed, lines, plain, quiet.timelineFeed, feedFrom, section, oldestSectionSeq, collapsed, earlierExpanded, collapse,
-    live.clearFloorSeq, feedFloorSeq, displayItems, settledTranscript, viewingHistory, turnFailureActive, tr.hasMore, activeFeedRewind]);
+    live.beforeClear, detached, live.clearFloorSeq, feedFloorSeq, displayItems, settledTranscript, viewingHistory, turnFailureActive, tr.hasMore, activeFeedRewind]);
   const groupedAssistantLines = useMemo(
     () => (assistant
       ? groupAssistantLines(assistantLines, {
