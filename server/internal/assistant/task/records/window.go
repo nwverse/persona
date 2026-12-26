@@ -47,6 +47,8 @@ type windowState[T any] struct {
 type Window[T any] struct {
 	state atomic.Pointer[windowState[T]]
 	sweep sync.Mutex
+	// Pin calls can nest. Writers must use TryLock only, never Lock:
+	// a queued writer would block the inner read lock behind its own caller.
 	fence sync.RWMutex
 	after string
 }

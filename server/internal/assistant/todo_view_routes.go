@@ -112,6 +112,10 @@ func historicalRows(rows []listedTodo) map[string]Todo {
 	return out
 }
 
+func (piece *listedTodo) needsPiecePrerequisites() bool {
+	return piece.PartOf != "" && !(piece.historical != nil && piece.closedForGood())
+}
+
 func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, briefs, resultReports, lifecycle bool, ids map[string]bool, loc *time.Location) ([]listedTodo, error) {
 	asks := s.todoAsksInZone(ctx, loc, ids) // once the todos are let go: it reads them itself
 	observeTodoListInput(ctx, asks, func(ctx context.Context) map[string]todoAsk {
@@ -165,7 +169,7 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 		return nil, err
 	}
 	saved := taskapp.ReadPrerequisites(ctx, s.todoBlockerDB(), len(list), func(i int) (string, bool) {
-		return list[i].ID, list[i].PartOf != "" && (history[list[i].PartOf].RequireAcceptedAfter || s.hasRequestGate(list[i].PartOf))
+		return list[i].ID, list[i].needsPiecePrerequisites() && (history[list[i].PartOf].RequireAcceptedAfter || s.hasRequestGate(list[i].PartOf))
 	})
 	_, cacheBuild := todolist.InputsFromContext(ctx)
 	var reportIDs []string
@@ -179,7 +183,7 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 				reports = append(reports, piece.ResultReport)
 			}
 		}
-		if piece.PartOf != "" {
+		if piece.needsPiecePrerequisites() {
 			if root, ok := s.listParent(piece.PartOf, history); ok && root.RequireAcceptedAfter {
 				task := PlanTask{TodoID: piece.ID, RequestGate: root.ID}
 				if piece.PlanID != "" {
@@ -274,7 +278,7 @@ func (s *Service) planMapForPieces(ctx context.Context, list []listedTodo, histo
 	known := make(map[string]bool)
 	for i := range list {
 		piece := &list[i]
-		if piece.PlanID == "" || piece.PartOf == "" || known[piece.PlanID] {
+		if piece.PlanID == "" || !piece.needsPiecePrerequisites() || known[piece.PlanID] {
 			continue
 		}
 		root, ok := s.listParent(piece.PartOf, history)

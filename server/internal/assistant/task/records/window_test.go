@@ -55,9 +55,20 @@ func TestTodoWindowConcurrentReopen(t *testing.T) {
 	}
 	writer.Unlock()
 	release := w.Pin()
-	if sweep() != nil || rows["old"] == nil {
-		t.Fatal("evicted a pinned request")
+	inner := w.Pin()
+	finished := make(chan error, 1)
+	go func() { finished <- sweep() }()
+	select {
+	case err := <-finished:
+		if err != nil || rows["old"] == nil {
+			t.Fatal("evicted a pinned request", err)
+		}
+	case <-time.After(3 * time.Second):
+		inner()
+		release()
+		t.Fatal("sweep waited for nested pins")
 	}
+	inner()
 	release()
 	started, done := make(chan struct{}), make(chan struct{})
 	st.read = func() { close(started); <-done }

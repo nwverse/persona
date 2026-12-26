@@ -244,3 +244,54 @@ func TestTodoWindowPinnedCoreReads(t *testing.T) {
 		})
 	}
 }
+
+type coldPieceReads struct {
+	*windowStore
+	plans, prerequisites atomic.Int32
+}
+
+func (s *coldPieceReads) TaskPlansByID(ctx context.Context, ids []string) ([]db.TaskPlanRow, error) {
+	for _, id := range ids {
+		if id == "cold_plan" {
+			s.plans.Add(1)
+		}
+	}
+	return s.Store.TaskPlansByID(ctx, ids)
+}
+
+func (s *coldPieceReads) ListTodoReadinessBlockers(ctx context.Context, ids []string) ([]db.TodoBlockerRow, error) {
+	for _, id := range ids {
+		if id == "todo_piece" {
+			s.prerequisites.Add(1)
+		}
+	}
+	return s.Store.ListTodoReadinessBlockers(ctx, ids)
+}
+
+func TestTodoWindowClosedRequestPieceStaysCold(t *testing.T) {
+	st := &coldPieceReads{windowStore: newWindowStore(t)}
+	ctx := t.Context()
+	at := time.Now().UTC().Add(-30 * 24 * time.Hour).Truncate(time.Second)
+	for _, row := range []db.TodoRow{
+		{ID: "todo_request", RequireAcceptedAfter: true},
+		{ID: "todo_piece", PartOf: "todo_request", PlanID: "cold_plan"},
+	} {
+		row.Title, row.ItemType, row.CreatedAt, row.UpdatedAt = row.ID, db.ItemTypeTask, at, at
+		row.DoneAt, row.DoneBy = &at, db.DoneByCancelled
+		mustSeedSetting(t, st.CreateTodo(ctx, row))
+	}
+	svc := newStopGateService(t, newStopGateHub(t), st, nil, nil)
+	for _, path := range []string{"/api/v1/tasks?include=owner_rows", "/api/v1/todos"} {
+		body := windowHTTP(t, svc, "full", http.MethodGet, path, "", 200)
+		if !strings.Contains(body, "todo_piece") || !strings.Contains(body, "todo_request") {
+			t.Fatalf("missing closed request in %s", path)
+		}
+		if st.groups.Load() != 0 || st.plans.Load() != 0 || st.prerequisites.Load() != 0 {
+			t.Fatalf("%s read groups=%d plans=%d prerequisites=%d", path, st.groups.Load(), st.plans.Load(), st.prerequisites.Load())
+		}
+	}
+	windowHTTP(t, svc, "full", http.MethodGet, "/api/v1/tasks/todo_piece/rounds", "", 200)
+	if st.groups.Load() == 0 {
+		t.Fatal("the list left the request resident")
+	}
+}

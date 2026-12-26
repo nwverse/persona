@@ -139,20 +139,16 @@ func (s *Service) reportTodoRecipientInvalid(ctx context.Context, todoID string,
 	}
 }
 
+// On a failed lookup the caller skips cleanup.
 // A persistent round stays available for reconciliation. Only a memory-only
 // book has no durable history to retain after the round ends.
-func (s *Service) finishAskSweepLocked(ctx context.Context, id string, found bool) {
+// A confirmed missing task or obsolete round releases its card in both books.
+func (s *Service) finishAskSweepLocked(ctx context.Context, id string) {
 	b := &s.accept
-	if !found {
-		delete(b.asks, id)
-		s.saveAcceptLocked(ctx)
-	} else if !s.todos.window.Enabled() && s.currentStore() == nil {
-		delete(b.asks, id)
-	}
+	delete(b.asks, id)
+	s.saveAcceptLocked(ctx)
 	b.mu.Unlock()
-	if !found {
-		s.boardChanged()
-	}
+	s.boardChanged()
 }
 
 // retryAcceptance posts unanswered ask cards and daily reminders. Save failures wait for the next tick; stale, ended, offline, quiet-held or expired rounds gain no card, and the existing round keys prevent duplicate sends.
@@ -194,7 +190,7 @@ func (s *Service) retryAcceptance(now time.Time) {
 			}
 			if !ok || acceptAskEndedForPolicy(a, t, policy) || acceptAskStale(a, t) {
 				// Gone, ended, or stale: drop without posting (as remindAcceptance does).
-				s.finishAskSweepLocked(ctx, id, ok)
+				s.finishAskSweepLocked(ctx, id)
 				continue
 			}
 			late := now.Sub(maxTime(a.AskedAt, a.PushedAt)) > acceptPostWindow // PushedAt: held for a briefing first (decision_wait.go)
@@ -321,7 +317,7 @@ func (s *Service) remindAcceptance(now time.Time) {
 			}
 			if !ok || acceptAskEndedForPolicy(a, t, policy) || acceptAskStale(a, t) {
 				// Gone, ended, or stale: stop asking and drop it.
-				s.finishAskSweepLocked(ctx, id, ok)
+				s.finishAskSweepLocked(ctx, id)
 				continue
 			}
 			cp := copyAcceptAsk(a)
