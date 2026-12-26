@@ -139,6 +139,7 @@ import {
   MAIL_MODULE_FEATURE,
   SCREEN_SHARE_MODULE_FEATURE,
   WEEKLY_REVIEW_MODULE_FEATURE,
+  extractPublishedModules,
   hasRegisteredPushRoute,
   isHubModuleAllowed,
   isHubPageHidden,
@@ -691,9 +692,23 @@ export class ClientModel {
   larkModuleAllowed(): boolean {
     return this.demo || isHubModuleAllowed(LARK_MODULE_FEATURE, this.features, this.rememberedHubModules);
   }
-  /** Computers' live screens: off only when this hub publishes module flags without `module.screen-share`. */
+  /** The module flags the default assistant runs with now, from the roster; the hub fills its hello from the same one. */
+  defaultManagerModules(): string[] | null {
+    const entry = this.managers.find((row: ResourceRow): boolean => row.id === this.rosterDefaultId);
+    return entry ? extractPublishedModules(Wire.strings(entry.data(), 'module_features')) : null;
+  }
+  /**
+   * Computers' live screens: off only when this hub publishes module flags without `module.screen-share`. A restarted
+   * assistant changes the roster but sends no new hello, so the roster is read first. While that assistant is offline
+   * its last known flags stand: the hello may be older than them.
+   */
   screenShareModuleAllowed(): boolean {
-    return this.demo || isHubModuleAllowed(SCREEN_SHARE_MODULE_FEATURE, this.features, this.rememberedHubModules);
+    if (this.demo) return true;
+    const running = this.defaultManagerModules();
+    if (running) return running.includes(SCREEN_SHARE_MODULE_FEATURE);
+    const entry = this.managers.find((row: ResourceRow): boolean => row.id === this.rosterDefaultId);
+    const offline = !!entry && !Wire.bool(entry.data(), 'online') && this.rememberedHubModules !== null;
+    return isHubModuleAllowed(SCREEN_SHARE_MODULE_FEATURE, offline ? [] : this.features, this.rememberedHubModules);
   }
   /** The same for one computer, by the hub it belongs to. */
   screenShareAllowedFor(machine: ResourceRow): boolean {

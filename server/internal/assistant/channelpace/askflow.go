@@ -40,6 +40,7 @@ func AskInChannel(ctx context.Context, p AskFlowPort, id string, ix proto.Intera
 	}
 	a := channel.NewAsk(id, ix, now)
 	text, answerable := channel.AskText(p.BotLang(ctx), ix, a)
+	a.Text = text
 	reply := channel.ApprovalReplyTo(p.Runs(id), ix.MachineID, ix.SessionID)
 	if err := p.Send(ctx, id, "ask:"+ix.ID, text, channel.OutAsk, reply); err != nil {
 		return // not asked there (nowhere to send to yet): the app has it
@@ -48,10 +49,14 @@ func AskInChannel(ctx context.Context, p AskFlowPort, id string, ix proto.Intera
 		return
 	}
 	p.Lock()
-	if !p.EndedForLocked(ix) && p.GenerationLocked(id) == generation &&
-		!slices.ContainsFunc(p.Asks(), func(x *channel.Ask) bool {
-			return x.Channel == id && SameAskOccurrence(x, ix)
-		}) {
+	a.At = p.Now() // the chat has it now: several can be on their way at once
+	switch {
+	case p.GenerationLocked(id) != generation || slices.ContainsFunc(p.Asks(), func(x *channel.Ask) bool {
+		return x.Channel == id && SameAskOccurrence(x, ix)
+	}):
+	case p.EndedForLocked(ix): // while its text was on its way: a reply to that is late
+		p.NoteEndedLocked(a)
+	default:
 		// The card asks anew: what is left of the time before it was put away is past.
 		p.SetAsks(append(slices.DeleteFunc(p.Asks(), func(x *channel.Ask) bool {
 			return x.Channel == id && x.ID == ix.ID && !x.AwayAt.IsZero()
@@ -102,9 +107,10 @@ func updateAsks(ctx context.Context, b AskBook, change func(*channel.Ask) bool) 
 	}
 }
 
-// InteractionEnded drops the channel asks naming ix and remembers each as a
-// late-answer marker unless inChat (the owner wrote into the conversation, so
-// their next words are not a late answer). The book is loaded only when the
+// InteractionEnded drops the channel asks naming ix and remembers each, so that
+// a late answer to it is known. With inChat (the owner wrote into the
+// conversation, so their next words are not a late answer) only while other
+// asks of the channel wait, which a late answer must not reach. The book is loaded only when the
 // root has loaded its state; a process that never loaded asks has nothing to
 // drop.
 func InteractionEnded(ctx context.Context, b AskBook, ix proto.Interaction, inChat bool) {
@@ -113,17 +119,20 @@ func InteractionEnded(ctx context.Context, b AskBook, ix proto.Interaction, inCh
 	if !b.StateLoaded() {
 		return
 	}
-	n := len(b.Asks())
+	var gone []*channel.Ask
 	b.SetAsks(slices.DeleteFunc(b.Asks(), func(a *channel.Ask) bool {
 		if !SameAskOccurrence(a, ix) {
 			return false
 		}
-		if !inChat {
-			b.NoteEndedLocked(a)
-		}
+		gone = append(gone, a)
 		return true
 	}))
-	if len(b.Asks()) != n {
+	for _, a := range gone {
+		if !inChat || slices.ContainsFunc(b.Asks(), func(x *channel.Ask) bool { return x.Channel == a.Channel }) {
+			b.NoteEndedLocked(a)
+		}
+	}
+	if len(gone) > 0 {
 		_ = b.SaveStateLocked(ctx)
 	}
 }

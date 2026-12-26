@@ -892,7 +892,9 @@ workbench, topics and pushes, about 10k lines) is moving into the `lark` module 
   chat thread; the core writes the text). Its values are the contract's (`assistantwire.ChannelTarget`,
   `assistantwire.ThreadEvent`) and `internal/botcard`'s. `Layer` (core -> module) embeds the port and grows with each
   move; `Host` (module -> core) is what the moved code reads of the assistant. The module declares its own `Host`
-  with the same methods (`server/internal/modules/lark/layer.go`), so it imports no core service, and
+  with the same methods (`server/internal/modules/lark/layer.go`), so it imports no core service. `Start` is what the
+  module gets once, when its layer is made: the log, the clocks, its times and the offline error. Languages, links and
+  error kinds it works out itself. `TestHostOnlyShrinks` keeps `Host` from growing, and
   `server/internal/modules/all/lark.go` provides its layer under `!persona_without_lark && !persona_core_only`.
 - **The core asks the port**, `s.chat()` (`server/internal/assistant/lark.go`), never a `feishu*.go` function: a
   core file that posts to the chat calls the port. The transport that posts and edits cards (`feishu_transport.go`) still
@@ -909,7 +911,7 @@ workbench, topics and pushes, about 10k lines) is moving into the `lark` module 
   notes (`Host.RunProgress`, `assistantwire.RunProgress`). The progress card, the folded process panel, the pieces note
   and the answer's cards are the module's (`progress.go`, `answer.go`); the core's pushes and mirrors ask the layer for
   the answer's cards and the note (`larkhost.Cards`: none without the module). The module's times (`timings.go`) come through
-  `Host.Timings` from `assistant.Options.LarkTimings` and `LarkTimingLists`, a test and tuning knob as recording's;
+  `Start.Timings` from `assistant.Options.LarkTimings` and `LarkTimingLists`, a test and tuning knob as recording's;
   `Layer.Wait` waits for the agent messages' workers (the service waits for them when its connection ends).
 - **The workbench is the module's** (`server/internal/modules/lark/workbench.go`): `/home`, `/today` and `/inbox`,
   their buttons and the home card, reached through `larkhost.Workbench`. The core gives it what it shows, in the
@@ -922,8 +924,7 @@ workbench, topics and pushes, about 10k lines) is moving into the `lark` module 
   minute at most, what came meanwhile joined), the wording and the post under the topic's latest message. The module
   implements the port's `ThreadPost`, so the host no longer serves it. It reads the to-do's Feishu thread, the bot's
   status, the topic anchors (kept with the chat's state, `server/internal/modules/lark/chat_state.go`),
-  the to-do's link, and the core's clock and timer (`PostNow`, `PostLater`, which a to-do's source report waits on
-  too).
+  and the core's clock and timer (`Start.PostNow`, `Start.PostLater`, which a to-do's source report waits on too).
 - **The chat is the module's** (`server/internal/modules/lark/chat_state.go`, `message.go`, `commands.go`,
   `card_actions.go`, `text_answer.go`, `read.go`, `models.go`, `elsewhere.go`, `thread.go`, `thread_open.go`,
   `nudge.go`): its state (the settings row `bots.feishu.state`, read and written through the host's `Setting` and
@@ -950,8 +951,8 @@ workbench, topics and pushes, about 10k lines) is moving into the `lark` module 
   its direction, the conversation's page, the core's wording of the interaction; built in
   `server/internal/assistant/ask_view.go`), `Host.AskRoute` (`assistantwire.AskRoute`: the runs of the chat on the
   conversation, from the channels' runs), `Host.AskSensitive` (the exit policy of its words, asked only for a card the
-  chat does not drive with "all cards" on, since it may wait for the text to be tagged) and `Host.AskState` (the
-  core's live record: ended, still up). The module reads nothing else of the core for a card.
+  chat does not drive with "all cards" on, since it may wait for the text to be tagged) and `Host.AskStateFor` (the
+  core's live record of this asking: ended, still up). The module reads nothing else of the core for a card.
 - **The standing board, the pinned workbench and the companion bots are the module's**
   (`server/internal/modules/lark/board.go`, `workbench_pin.go`, `companions.go`): when the "waiting for you" card is
   edited (the settle timer and its lock), how it is sent and replaced, the workbench's pin, its loop and the button

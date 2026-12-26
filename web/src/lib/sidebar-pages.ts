@@ -128,6 +128,20 @@ export function projectLegacyHealthPrefs(keys: readonly string[], prefs: Sidebar
   };
 }
 
+/** Project a legacy built-in "health" sidebar omission onto standalone "p:health/home" at read time so upgraded users
+ *  who previously hid Health do not see the replacement extension page reappear unexpectedly (nor see a duplicate
+ *  dormant "health" row once "p:health/home" is installed). If the user has an explicit "p:health/home" placement
+ *  (shown or hidden) or already omits "p:health/home", the explicit state wins. */
+export function projectLegacyHealthOmitted(keys: readonly string[], prefs: SidebarPrefs, omitted?: ReadonlySet<string>): ReadonlySet<string> | undefined {
+  if (!omitted?.size || !omitted.has(LEGACY_HEALTH_PAGE_KEY)) return omitted;
+  if (!keys.includes(HEALTH_EXTENSION_PAGE_KEY) || keys.includes(LEGACY_HEALTH_PAGE_KEY)) return omitted;
+  const next = new Set(omitted);
+  next.delete(LEGACY_HEALTH_PAGE_KEY);
+  const hasExplicit = prefs.shown.includes(HEALTH_EXTENSION_PAGE_KEY) || prefs.hidden.includes(HEALTH_EXTENSION_PAGE_KEY);
+  if (!hasExplicit) next.add(HEALTH_EXTENSION_PAGE_KEY);
+  return next;
+}
+
 /** A page entry (or bare key) accepted by `inList`. */
 export type SidebarPageLike = string | { k: string; modulePage?: boolean; group?: { id: string; title: string }; top?: boolean };
 
@@ -184,8 +198,10 @@ export function pageGroups(pages: readonly { group?: { id: string; title: string
 }
 
 /** The pages split into their groups, in order, and what waits under More (drawn at the end of Pages). */
-export function arrangeSections<T extends { k: string; group?: { id: string; title: string } }>(pages: readonly T[], rawPrefs: SidebarPrefs, omitted?: ReadonlySet<string>): { sections: PageSection<T>[]; more: T[]; keys: string[] } {
-  const prefs = projectLegacyHealthPrefs(pages.map((p) => p.k), rawPrefs);
+export function arrangeSections<T extends { k: string; group?: { id: string; title: string } }>(pages: readonly T[], rawPrefs: SidebarPrefs, rawOmitted?: ReadonlySet<string>): { sections: PageSection<T>[]; more: T[]; keys: string[] } {
+  const pageKeys = pages.map((p) => p.k);
+  const prefs = projectLegacyHealthPrefs(pageKeys, rawPrefs);
+  const omitted = projectLegacyHealthOmitted(pageKeys, rawPrefs, rawOmitted);
   const { shown, more, keys } = arrangePages(pages, prefs);
   const groups = pageGroups(pages, prefs);
   const ids = new Set(groups.map((g) => g.id));
