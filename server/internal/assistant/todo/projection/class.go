@@ -1,6 +1,9 @@
 package projection
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"slices"
 	"strings"
 	"time"
@@ -49,6 +52,7 @@ func (c Class) ForPush(later time.Time, pipeline *assistantwire.RolePipelineSumm
 
 // revisionView is the comparable part of a row's view, with its id, in a JSON-encodable form.
 type revisionView struct {
+	History  string                        `json:"history,omitempty"`
 	ID       string                        `json:"id"`
 	Phase    assistantwire.TodoPhase       `json:"phase"`
 	Section  assistantwire.TodoListSection `json:"section"`
@@ -70,4 +74,29 @@ func (views *RevisionViews) Add(id string, c Class) {
 
 func (views RevisionViews) Sort() {
 	slices.SortFunc(views, func(a, b revisionView) int { return strings.Compare(a.ID, b.ID) })
+}
+
+// HistoryClass represents a set of immutable closed rows with one digest.
+// The empty key is reserved for this internal validator, never a task ID.
+func (views RevisionViews) HistoryClass() Class {
+	views.Sort()
+	raw, _ := json.Marshal(views)
+	digest := sha256.Sum256(raw)
+	return Class{view: revisionView{History: hex.EncodeToString(digest[:])}}
+}
+
+// SnapshotClasses uses the same history boundary as the push tracker.
+func SnapshotClasses(facts []Facts, views []assistantwire.TodoSummary, historical func(int) bool) RevisionViews {
+	var active, cold RevisionViews
+	for i, f := range facts {
+		if historical(i) {
+			cold.Add(f.ID, ClassOf(views[i]))
+		} else {
+			active.Add(f.ID, ClassOf(views[i]))
+		}
+	}
+	if len(cold) > 0 {
+		active.Add("", cold.HistoryClass())
+	}
+	return active
 }

@@ -87,10 +87,25 @@ func (s *Service) collectTodoReadRows(ctx context.Context, briefs, resultReports
 	return s.hydrateTodoReadRows(ctx, list, briefs, resultReports, true, ids, loc)
 }
 
+func fillHistoricalTodo(r *listedTodo, t *Todo) bool {
+	if t.StateRevision != r.StateRevision || !t.UpdatedAt.Equal(r.UpdatedAt) || t.historical.link.BriefID != r.historical.link.BriefID {
+		return false
+	}
+	full := formatOwnedTodo(copyTodoLocked(t))
+	r.Notes, r.Supervision, r.CancelledReason = full.Notes, full.Supervision, full.CancelledReason
+	if b := t.historical.brief; b != nil {
+		v := b.view()
+		r.Brief = &v
+		r.Todo = withoutRequestEcho(r.Todo, v)
+	}
+	return true
+}
+
 func historicalRows(rows []listedTodo) map[string]Todo {
 	out := map[string]Todo{}
 	for _, r := range rows {
 		if r.historical != nil {
+			r.Agents = r.historical.agents
 			out[r.ID] = r.Todo
 		}
 	}
@@ -143,12 +158,13 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 	// The request-gated pieces' plans are read in one batch before the row pass, so a list never makes one plan query
 	// per piece. Storeless, each id still reads the in-memory plan; a missing plan maps to nil, as loadPlan's
 	// errPlanNotFound did, and another read error keeps failing the whole list.
-	plans, err := s.planMapForPieces(ctx, list)
+	history := historicalRows(list)
+	plans, err := s.planMapForPieces(ctx, list, history)
 	if err != nil {
 		return nil, err
 	}
 	saved := taskapp.ReadPrerequisites(ctx, s.todoBlockerDB(), len(list), func(i int) (string, bool) {
-		return list[i].ID, list[i].PartOf != "" && s.hasRequestGate(list[i].PartOf)
+		return list[i].ID, list[i].PartOf != "" && (history[list[i].PartOf].RequireAcceptedAfter || s.hasRequestGate(list[i].PartOf))
 	})
 	_, cacheBuild := todolist.InputsFromContext(ctx)
 	var reportIDs []string
@@ -163,7 +179,7 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 			}
 		}
 		if piece.PartOf != "" {
-			if root, ok := s.todoNow(piece.PartOf); ok && root.RequireAcceptedAfter {
+			if root, ok := s.listParent(piece.PartOf, history); ok && root.RequireAcceptedAfter {
 				task := PlanTask{TodoID: piece.ID, RequestGate: root.ID}
 				if piece.PlanID != "" {
 					plan := plans[piece.PlanID]
@@ -241,11 +257,18 @@ func (s *Service) taskPlanMap(ctx context.Context, ids []string) (map[string]*Ta
 	})
 }
 
+func (s *Service) listParent(id string, history map[string]Todo) (Todo, bool) {
+	if t, ok := history[id]; ok {
+		return t, true
+	}
+	return s.todoNow(id)
+}
+
 // planMapForPieces reads in one batch the plans the request-gated pieces of list name (a piece whose root carries
 // RequireAcceptedAfter). It answers every named id, with nil for a plan that does not exist: the same distinction the
 // row pass used to get per id from loadPlan, whose errPlanNotFound read as nil and any other error failed the list.
 // Storeless, the plans still live in memory and each id is read there.
-func (s *Service) planMapForPieces(ctx context.Context, list []listedTodo) (map[string]*TaskPlan, error) {
+func (s *Service) planMapForPieces(ctx context.Context, list []listedTodo, history map[string]Todo) (map[string]*TaskPlan, error) {
 	ids := make([]string, 0)
 	known := make(map[string]bool)
 	for i := range list {
@@ -253,7 +276,7 @@ func (s *Service) planMapForPieces(ctx context.Context, list []listedTodo) (map[
 		if piece.PlanID == "" || piece.PartOf == "" || known[piece.PlanID] {
 			continue
 		}
-		root, ok := s.todoNow(piece.PartOf)
+		root, ok := s.listParent(piece.PartOf, history)
 		if !ok || !root.RequireAcceptedAfter {
 			continue
 		}

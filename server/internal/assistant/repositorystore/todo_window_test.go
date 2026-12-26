@@ -1,7 +1,6 @@
 package repositorystore
 
 import (
-	"encoding/json"
 	"maps"
 	"slices"
 	"sync"
@@ -169,8 +168,8 @@ func TestTodoWindowStageMerge(t *testing.T) {
 		if err := records.SaveStage(ctx, st, "hot", map[string]string{}, nil); err != nil {
 			t.Fatal(err)
 		}
-		var got map[string]json.RawMessage
-		if _, err := st.Setting(ctx, db.TodoStagesKey, &got); err != nil || len(got) != 1 || string(got["cold"]) != `{"future": 17}` {
+		var got map[string]map[string]int
+		if _, err := st.Setting(ctx, db.TodoStagesKey, &got); err != nil || len(got) != 1 || got["cold"]["future"] != 17 {
 			t.Fatal(got, err)
 		}
 		var claim bool

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +19,7 @@ const (
 )
 
 type WindowStore interface {
+	LatestClosedTodo(context.Context, string, string) (string, error)
 	briefReader
 	TodoReader
 	ResidentTodoIDs(context.Context, time.Time) ([]string, error)
@@ -285,4 +287,35 @@ func SelectInventory(ctx context.Context, st any) (context.Context, []string, er
 		return db.WithTodoSelection(ctx, ids, false), ids, err
 	}
 	return ctx, nil, nil
+}
+
+func (w *Window[T]) EnsureSession(ctx context.Context, machine, session string) error {
+	s := w.state.Load()
+	if s == nil {
+		return nil
+	}
+	id, err := s.store.LatestClosedTodo(ctx, machine, session)
+	if err != nil {
+		return err
+	}
+	return w.Ensure(ctx, id)
+}
+
+func (w *Window[T]) EnsureLinks(ctx context.Context, id string, parent *string, after *[]string) error {
+	if !w.Enabled() {
+		return nil
+	}
+	ids := []string{id}
+	if parent != nil {
+		ids = append(ids, *parent)
+	}
+	if after != nil {
+		ids = append(ids, (*after)...)
+	}
+	for _, ref := range ids {
+		if err := w.Ensure(ctx, strings.TrimSpace(ref)); err != nil {
+			return err
+		}
+	}
+	return nil
 }

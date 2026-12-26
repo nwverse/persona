@@ -812,6 +812,8 @@ func (s *Service) withBriefFrom(t Todo, links briefLinks) Todo {
 	if ok {
 		t.Brief = &v
 		t = withoutRequestEcho(t, v)
+	}
+	if ok || links.Of[t.ID] != "" {
 		t.Lineage = s.lineageOf(t.ID, links.On[links.Of[t.ID]], links.cold)
 	}
 	return t

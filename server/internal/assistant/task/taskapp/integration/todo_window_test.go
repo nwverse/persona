@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -65,5 +66,23 @@ func TestTodoWindowHistoricalAccess(t *testing.T) {
 		if !strings.Contains(get("/api/v1/todos/"+id, "full", 200), "Stored note "+id) {
 			t.Fatal("missing owner detail")
 		}
+	}
+}
+
+func TestTodoWindowPageReadsOnlySelectedDetails(t *testing.T) {
+	var read atomic.Int32
+	do := closedTasksHub(t, 0, 5, 128, func(ids []string) { read.Add(int32(len(ids))) })
+	body := do(http.MethodGet, "/api/v1/todos?limit=1", "").Body
+	var page struct {
+		Todos []struct {
+			ID, Notes string
+			Brief     *struct{ Goal string }
+		}
+	}
+	if err := json.Unmarshal(body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if n := read.Load(); n != 1 || len(page.Todos) != 1 || len(page.Todos[0].Notes) != 128 || page.Todos[0].Brief == nil {
+		t.Fatalf("detail reads %d, rows %+v", n, page.Todos)
 	}
 }

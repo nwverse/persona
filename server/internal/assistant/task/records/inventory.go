@@ -95,12 +95,11 @@ func Inventory[T any](ctx context.Context, st inventoryReader, makeRow func(db.T
 // HistoryRows attaches transient brief and stage data without publishing a
 // second copy of the inventory. A promoted row always gets the full record.
 func HistoryRows[T, B, S any](ctx context.Context, st WindowStore, ids []string, rows map[string]*T, decode func(db.TaskBriefRow) *B, attach func(*T, *B, db.TaskBriefHeader, db.TaskBriefTodoRow, *S)) error {
-	briefs := st
 	since := time.Time{}
 	if HeaderOnly(ctx) {
 		since = time.Now().Add(-ResidentAge)
 	}
-	full, headers, links, err := briefs.TaskBriefWindow(ctx, since)
+	full, headers, links, err := st.TaskBriefWindow(ctx, since)
 	if err != nil {
 		return err
 	}

@@ -798,7 +798,7 @@ func (s *Service) todoStages(ctx context.Context) map[string]todoStage {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !s.loadStagesLocked(ctx) {
-		return map[string]todoStage{}
+		return nil
 	}
 	out := make(map[string]todoStage, len(b.stages))
 	for k, v := range b.stages {

@@ -196,3 +196,45 @@ func LinkRows[L, B any](links []db.TaskBriefTodoRow, history *BriefHistory[B], h
 	}
 	return out
 }
+
+// Evidence follows every link before disclosing a member. Temporary rows
+// and committed rows use the same permission propagation rules.
+func Evidence[T, E, L any](ids []string, live map[string]*T, extra, copied map[string]T, steps map[string][]string,
+	of map[string]string, on map[string]map[string]L, refs map[string][]string,
+	evidence func(*T) *E, merge func(*E, *T), include func(*E, []string)) (map[string]*E, func(string, func(string))) {
+	ev := map[string]*E{}
+	kin := func(id string, each func(string)) {
+		if ev[id] == nil {
+			return
+		}
+		for _, c := range steps[id] {
+			each(c)
+		}
+		for mate := range on[of[id]] {
+			each(mate)
+		}
+	}
+	for queue := slices.Clone(ids); len(queue) > 0; queue = queue[1:] {
+		id := queue[0]
+		if _, ok := ev[id]; ok {
+			continue
+		}
+		t := live[id]
+		if t == nil {
+			row, ok := extra[id]
+			if !ok {
+				ev[id] = nil
+				continue
+			}
+			t = &row
+		}
+		e := evidence(t)
+		ev[id] = e
+		if cp, ok := copied[id]; ok {
+			merge(e, &cp)
+		}
+		include(e, refs[of[id]])
+		kin(id, func(k string) { queue = append(queue, k) })
+	}
+	return ev, kin
+}

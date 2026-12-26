@@ -90,10 +90,11 @@ type TodoAgent struct {
 type TodoResponsible = db.TodoResponsible
 
 type historicalTodo struct {
-	brief *taskBrief
-	head  db.TaskBriefHeader
-	link  db.TaskBriefTodoRow
-	stage *todoStage
+	agents []TodoAgent
+	brief  *taskBrief
+	head   db.TaskBriefHeader
+	link   db.TaskBriefTodoRow
+	stage  *todoStage
 }
 
 type Todo struct {
@@ -469,6 +470,9 @@ func (s *Service) loadTodosLocked(ctx context.Context) error {
 	history := records.NewTodoHistory(st, decodeSupervision)
 
 	stages := s.todoStages(ctx)
+	if _, ok := st.(records.WindowStore); ok && stages == nil {
+		return errTodosUnavailable
+	}
 
 	for id, stage := range stages {
 		if t := tmap[id]; t != nil {
@@ -549,6 +553,10 @@ func (st todoStage) restore(t *Todo) {
 
 func (s *Service) historyRows(ctx context.Context, ids []string, transient bool) (map[string]*Todo, error) {
 	st := s.todoDB()
+	store, ok := st.(records.WindowStore)
+	if !ok {
+		return nil, errTodosUnavailable
+	}
 	ctx = db.WithTodoSelection(ctx, ids, transient)
 	rows, _, _, err := s.inventory(ctx, st)
 	if err != nil {
@@ -563,8 +571,8 @@ func (s *Service) historyRows(ctx context.Context, ids []string, transient bool)
 	if err = s.attachObservations(ctx, rows); err != nil {
 		return nil, err
 	}
-	err = records.HistoryRows(ctx, st.(records.WindowStore), ids, rows, decodeTaskBrief, func(t *Todo, b *taskBrief, h db.TaskBriefHeader, l db.TaskBriefTodoRow, stage *todoStage) {
-		t.historical = &historicalTodo{b, h, l, stage}
+	err = records.HistoryRows(ctx, store, ids, rows, decodeTaskBrief, func(t *Todo, b *taskBrief, h db.TaskBriefHeader, l db.TaskBriefTodoRow, stage *todoStage) {
+		t.historical = &historicalTodo{agents: slices.Clone(t.Agents), brief: b, head: h, link: l, stage: stage}
 		if stage != nil {
 			stage.restore(t)
 		}
@@ -580,7 +588,7 @@ func (s *Service) publishHistory(rows map[string]*Todo) bool {
 				continue
 			}
 			h := t.historical
-			if h.stage != nil {
+			if h.stage != nil && s.reports.stages != nil {
 				s.reports.stages[id] = *h.stage
 			}
 			if l := h.link; h.brief != nil {
@@ -599,16 +607,24 @@ func (s *Service) publishHistory(rows map[string]*Todo) bool {
 
 func (s *Service) sweepTodoHistory(ctx context.Context, now time.Time) error {
 	b, briefs := &s.todos, &s.tbriefs
-	return b.window.Sweep(ctx, now, func(t *Todo) *time.Time { return t.DoneAt }, func(t *Todo, rev int64, updated, supervised time.Time) bool {
+	archived := 0
+	err := b.window.Sweep(ctx, now, func(t *Todo) *time.Time { return t.DoneAt }, func(t *Todo, rev int64, updated, supervised time.Time) bool {
 		return t.closedForGood() && t.StateRevision == rev && t.UpdatedAt.Truncate(time.Microsecond).Equal(updated) &&
 			(t.Supervision == nil && supervised.IsZero() || t.Supervision != nil && t.Supervision.UpdatedAt.Truncate(time.Microsecond).Equal(supervised))
 	}, func(id string, t *Todo, leader bool) {
+		if leader {
+			archived++
+		}
 		b.indexTodoLocked(t, false)
 		b.history.Promote(id)
 		delete(b.todos, id)
 		delete(s.reports.stages, id)
 		records.ForgetLink(briefs.links, briefs.briefs, id, func(l taskBriefLink) string { return l.Brief })
 	}, &b.writing, &s.supervise.writeMu, &briefs.writeMu, &briefs.mu, &s.reports.mu)
+	if archived > 0 {
+		s.logf("task history: archived %d leader tasks", archived)
+	}
+	return err
 }
 
 // openTodoProjects are the project slugs the unfinished todos are filed under, read first when nothing read them
@@ -1498,7 +1514,13 @@ func (s *Service) todoRoutes() {
 			revision := s.trevision.listRevision()
 			w.Header().Set(assistantwire.TodoWriteSeqHeader, strconv.FormatUint(revision.rows, 10))
 			isExtension := r.Header.Get(RoleHeader) == roleExtension
-			snapshot, err := s.readTodoList(ownerReadCloseCtx(ctx, r), true)
+			readCtx := ownerReadCloseCtx(ctx, r)
+			_, window := s.todoDB().(records.WindowStore)
+			bounded := window && (paged || boundedClosed || hot || filtered)
+			if bounded {
+				readCtx = records.WithHeaderOnly(readCtx)
+			}
+			snapshot, err := s.readTodoList(readCtx, true)
 			if err != nil {
 				apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
 				return
@@ -1544,26 +1566,7 @@ func (s *Service) todoRoutes() {
 					}
 				}
 			}
-			if filtered {
-				var related map[string]bool
-				if filterRelatedConvID != "" {
-					related = todolist.RelatedConversationIDs(list, filterRelatedConvID, taskConversationFields)
-				}
-				matched := make([]listedTodo, 0, len(list))
-				for _, row := range list {
-					if filterConvID != "" && row.ConversationID != filterConvID {
-						continue
-					}
-					if filterRelatedConvID != "" && !related[row.ID] {
-						continue
-					}
-					if filterWaitingKind != "" && row.WaitingKind != filterWaitingKind {
-						continue
-					}
-					matched = append(matched, row)
-				}
-				list = matched
-			}
+			list = todolist.Filter(list, filterConvID, filterRelatedConvID, filterWaitingKind, taskConversationFields, func(t listedTodo) string { return t.WaitingKind })
 			var closedNext string
 			var closedHasMore bool
 			if boundedClosed {
@@ -1574,6 +1577,16 @@ func (s *Service) todoRoutes() {
 				list, boundary, closedHasMore = todolist.Select(list, time.Unix(key.closedWindow, 0).UTC(), func(row listedTodo) todolist.Meta { return hotTodoMeta(&row.Todo) })
 				if closedHasMore {
 					closedNext = todolist.ContinueAfter(boundary.CreatedAt, boundary.ID)
+				}
+			}
+			if bounded {
+				if !paged {
+					limit = 0
+				}
+				err = todolist.FillPage(ctx, list, limit, after, func(r listedTodo) (time.Time, string, bool) { return r.CreatedAt, r.ID, r.historical != nil }, s.historyRows, fillHistoricalTodo)
+				if err != nil {
+					apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+					return
 				}
 			}
 			categoriesRead := !fullRole(r) || s.decorateTodoCategories(ctx, list)
@@ -2841,7 +2854,10 @@ func (s *Service) reopenTodo(ctx context.Context, id string) error {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return err
 	}
-	cur, ok := s.todoNow(id)
+	cur, ok, err := s.todo(ctx, id)
+	if err != nil {
+		return err
+	}
 	if !ok {
 		return db.ErrTodoNotFound
 	}
@@ -2862,7 +2878,7 @@ func (s *Service) reopenTodo(ctx context.Context, id string) error {
 		restart := taskapp.RestartWorkTime(time.Now().UTC(), anchors...)
 		edit.RestartWorkAt = &restart
 	}
-	_, err := s.editTodo(ctx, id, edit)
+	_, err = s.editTodo(ctx, id, edit)
 	return err
 }
 

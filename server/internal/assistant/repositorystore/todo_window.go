@@ -2,9 +2,10 @@ package repositorystore
 
 import (
 	"context"
+	"time"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/db/todohistory"
-	"time"
 )
 
 // A brief is a graph vertex, so a shared brief needs two edges per member
@@ -30,11 +31,15 @@ const todoWindow = todoEdges + `
  SELECT t.id FROM todos t LEFT JOIN todo_supervision s ON s.todo_id=t.id
  WHERE t.done_at IS NULL OR t.done_at >= $1 OR t.reopened_at >= t.done_at
  OR coalesce(t.lifecycle,'') NOT IN ('','closed','cancelled')
+ OR (t.lifecycle='closed' AND (t.done_by='cancelled' OR s.state='cancelled'))
+ OR coalesce(t.execution_state,'') NOT IN ('','idle')
  OR (t.lifecycle='cancelled' AND t.done_by <> 'cancelled' AND coalesce(s.state,'') <> 'cancelled')
  OR (t.start_error <> '' AND t.done_by <> 'cancelled' AND NOT (t.done_by='review' AND coalesce(s.state,'')='cancelled'))
  OR coalesce(s.state,'') NOT IN ('','accepted','cancelled')
  OR (s.state='accepted' AND (t.done_by <> 'review' OR s.reviews->-1->>'cannot'='true'))
  OR (s.state='cancelled' AND t.done_by NOT IN ('review','cancelled'))
+ OR (s.waits IS NOT NULL AND s.waits <> 'null'::jsonb)
+ OR jsonb_path_exists(s.reviews,'$[*].handoff ? (!exists(@.result) || @.result == "")')
  OR (s.auto_review->>'id' <> '' AND s.auto_review->>'ended_at' IS NULL)
  OR s.reviews->-1->'delivery_recheck' IS NOT NULL AND s.reviews->-1->'delivery_recheck'->>'queued_at' IS NULL
  OR (t.source IS NOT NULL AND coalesce(t.source->>'reported_at','')='' AND coalesce(t.source->>'no_report','') <> 'true')
@@ -138,4 +143,16 @@ func (d *Store) VisitColdTodos(ctx context.Context, cutoff time.Time, ids []stri
 		}
 		return nil
 	})
+}
+
+// LatestClosedTodo keeps released session provenance available without
+// retaining every past agent binding in the live index.
+func (d *Store) LatestClosedTodo(ctx context.Context, machine, session string) (string, error) {
+	ids, err := d.todoIDs(ctx, `SELECT t.id FROM todo_agents a JOIN todos t ON t.id=a.todo_id
+ WHERE a.machine_id=$1 AND a.session_id=$2 AND t.done_at IS NOT NULL AND t.origin<>''
+ ORDER BY t.done_at DESC,t.updated_at DESC,t.id LIMIT 1`, machine, session)
+	if err != nil || len(ids) == 0 {
+		return "", err
+	}
+	return ids[0], nil
 }
