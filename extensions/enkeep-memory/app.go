@@ -247,10 +247,11 @@ type app struct {
 	claimsLogMu     sync.Mutex
 	claimsLogHealth claimsLogHealthSnapshot
 	// Optional test hooks (nil in production).
-	statCorrectionLog      func(string) (os.FileInfo, error)
-	onAfterClaimsSnapshot  func()
-	convergeAfterStartupFn func()
-	stateSplitMigrateOpts  func() store.SplitMigrateOptions
+	statCorrectionLog        func(string) (os.FileInfo, error)
+	onAfterClaimsSnapshot    func()
+	onBeforeStoreRecallIndex func()
+	convergeAfterStartupFn   func()
+	stateSplitMigrateOpts    func() store.SplitMigrateOptions
 	// Async first-time split migration lifecycle: decoupled from init() readiness so cold starts never
 	// block on migrating a large single-file state.json, while deferring memguard.ConvergeAfterStartup()
 	// until the migration finishes (success, fallback, or cancellation).
