@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -70,8 +69,22 @@ func LinkPersonaSides(list []proto.Session, links map[string]string) {
 	}
 	for i := range list {
 		s := &list[i]
-		if p := parents[s.SessionID]; p != "" && s.ParentAgentID() == "" && !desktop.LoopsBack(s.SessionID, parents) {
+		if p := parents[s.SessionID]; p != "" && s.ParentAgentID() == "" && !loopsBack(s.SessionID, parents) {
 			s.SetParentAgentID(p)
 		}
 	}
+}
+
+func loopsBack(id string, parents map[string]string) bool {
+	seen := map[string]bool{}
+	for p := parents[id]; p != ""; p = parents[p] {
+		if p == id {
+			return true
+		}
+		if seen[p] {
+			return false // a loop above id, which does not contain it
+		}
+		seen[p] = true
+	}
+	return false
 }
