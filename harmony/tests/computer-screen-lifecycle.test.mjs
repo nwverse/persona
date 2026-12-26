@@ -143,6 +143,7 @@ function screenFixture(stream) {
     owns(generation, scope) { return this.connected && generation === 7 && scope === 'hub:work'; },
     screenShare: true,
     screenShareModuleAllowed() { return this.screenShare; },
+    screenShareAllowedFor() { return this.screenShare; },
     repo() { return repository; }
   };
   return { screen: createScreen(), parent, row, repository };
@@ -214,6 +215,44 @@ test('switching screen sharing off ends an open screen with a clear state', asyn
   assert.equal(screen.frameRevision, revision, 'it ends once');
   screen.close();
   assert.equal(screen.endIfModuleOff(), false, 'a closed screen has nothing to end');
+});
+
+test('switching screen sharing back on lets an ended page connect again, only when asked', async () => {
+  for (const openedWhileOff of [false, true]) {
+    const streams = [];
+    const { screen, parent, row, repository } = screenFixture(new TestStream());
+    repository.transport.stream = () => { const stream = new TestStream(); streams.push(stream); return stream; };
+    parent.screenShare = !openedWhileOff;
+    let opening = screen.open(parent, row);
+    if (!openedWhileOff) {
+      await waitFor(() => streams[0]?.onBinary !== undefined);
+      streams[0].receive(serverHandshake());
+      await waitFor(() => screen.phase === 'live');
+      parent.screenShare = false;
+      screen.endIfModuleOff();
+    }
+    await opening;
+    screen.offerAfterModuleOn();
+    assert.equal(screen.moduleOff(), true, 'still off: no Connect button');
+    const dialed = streams.length;
+
+    parent.screenShare = true;
+    screen.offerAfterModuleOn();
+    assert.equal(screen.moduleOff(), false, 'on again: the Connect button is back');
+    assert.notEqual(screen.messageKey, 'computer_screen_module_off');
+    assert.equal(screen.phase, 'failed');
+    assert.equal(screen.validateOwner(), true, 'the page stays');
+    assert.equal(streams.length, dialed, 'nothing connects by itself');
+
+    opening = screen.open(parent, row);
+    await waitFor(() => streams.length === dialed + 1 && streams[dialed].onBinary !== undefined);
+    streams[dialed].receive(serverHandshake());
+    await waitFor(() => screen.phase === 'live');
+    screen.offerAfterModuleOn();
+    assert.equal(screen.phase, 'live', 'a live screen is left alone');
+    screen.close();
+    await opening;
+  }
 });
 
 test('a port-stream failure while connect is pending invalidates the attempt before RFB can start', async () => {
@@ -597,12 +636,13 @@ test('a system touch cancellation with no remaining fingers releases the pointer
 test('an open page and the small window follow the module while they are shown', () => {
   const Page = new Function('return ' + stripTypeScriptTypes('class Page {' + ['featuresChanged', 'isVisible'].map(pageMethod).join('\n') + '}'))();
   const page = new Page();
-  let ended = 0;
-  page.screen = { endIfModuleOff: () => { ended++; return true; } };
+  let ended = 0, offered = 0;
+  page.screen = { endIfModuleOff: () => { ended++; return true; }, offerAfterModuleOn: () => offered++ };
   page.mounted = true; page.active = false; page.featuresChanged();
   assert.equal(ended, 0);
   page.active = true; page.featuresChanged();
   assert.equal(ended, 1);
+  assert.equal(offered, 1);
   const raw = readFileSync(new URL('../entry/src/main/ets/components/ComputerScreenPage.ets', import.meta.url), 'utf8');
   assert.match(raw, /@Monitor\('model\.features'\) featuresChanged\(\)/);
   assert.match(raw, /if \(!this\.screen\.moduleOff\(\)\) Button\(tr\('computer_screen_connect'\)\)\.id\('screen\.retry'\)/, 'no reconnect that cannot work');

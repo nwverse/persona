@@ -179,7 +179,11 @@ export struct ComputerScreenPage {
 
   @Monitor('model.connected') connectionChanged(): void { if (!this.model.connected) this.dismissForOwnerChange(); }
 
-  @Monitor('model.features') featuresChanged(): void { if (this.isVisible()) this.screen.endIfModuleOff(); }
+  @Monitor('model.features') featuresChanged(): void {
+    if (!this.isVisible()) return;
+    this.screen.endIfModuleOff();
+    this.screen.offerAfterModuleOn();
+  }
 
   @Monitor('model.machines') machinesChanged(): void {
     const machine: ResourceRow | undefined = this.model.machines.find((candidate: ResourceRow) => this.sameMachine(candidate));
