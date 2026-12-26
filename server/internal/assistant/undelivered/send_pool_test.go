@@ -69,14 +69,23 @@ func TestKeepUndeliveredUsesPoolSendUnderSaturatedManagerForeground(t *testing.T
 			_, _ = store.ListTodos(c)
 		}(qctx)
 	}
-	waitDeadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(waitDeadline) {
+	lockCtx, stopPoll := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopPoll()
+	poll := time.NewTicker(25 * time.Millisecond)
+	defer poll.Stop()
+	for {
 		var waiting int
-		_ = lockPool.QueryRow(t.Context(), `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND state = 'active'`).Scan(&waiting)
+		if err := lockPool.QueryRow(lockCtx, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND state = 'active'`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
 		if waiting >= 4 {
 			break
 		}
-		time.Sleep(25 * time.Millisecond)
+		select {
+		case <-lockCtx.Done():
+			t.Fatalf("pool did not saturate, waiting connections: %d", waiting)
+		case <-poll.C:
+		}
 	}
 
 	// Confirm Manager PoolForeground is genuinely exhausted right now (even on unlocked settings table).

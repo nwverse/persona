@@ -277,10 +277,13 @@ func (m *mockSlimAssistantNode) connect(t *testing.T, baseURL string) func() {
 		cancel()
 		t.Fatalf("notify fleet.sessions: %v", err)
 	}
-	deadline := time.Now().Add(10 * time.Second)
+	readyCtx, stopReady := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stopReady()
+	poll := time.NewTicker(25 * time.Millisecond)
+	defer poll.Stop()
 	ready := false
-	for time.Now().Before(deadline) {
-		req, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/sessions", nil)
+	for readyCtx.Err() == nil {
+		req, _ := http.NewRequestWithContext(readyCtx, http.MethodGet, baseURL+"/api/v1/sessions", nil)
 		setSlimHeaders(req)
 		resp, err := http.DefaultClient.Do(req)
 		if err == nil {
@@ -291,7 +294,10 @@ func (m *mockSlimAssistantNode) connect(t *testing.T, baseURL string) func() {
 				break
 			}
 		}
-		time.Sleep(25 * time.Millisecond)
+		select {
+		case <-readyCtx.Done():
+		case <-poll.C:
+		}
 	}
 	if !ready {
 		cancel()
@@ -647,14 +653,23 @@ func TestSlimSendTenConsecutiveUnderSaturatedHubPoolPrimaryWithOwnerSubject(t *t
 		}()
 	}
 	// Wait until Hub's 2 PoolPrimary connections are actively waiting on the device_sessions lock in PG.
-	satDeadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(satDeadline) {
+	lockCtx, stopPoll := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopPoll()
+	poll := time.NewTicker(25 * time.Millisecond)
+	defer poll.Stop()
+	for {
 		var waiting int
-		_ = lockPool.QueryRow(t.Context(), `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND state = 'active'`).Scan(&waiting)
+		if err := lockPool.QueryRow(lockCtx, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND state = 'active'`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
 		if waiting >= 2 {
 			break
 		}
-		time.Sleep(25 * time.Millisecond)
+		select {
+		case <-lockCtx.Done():
+			t.Fatalf("pool did not saturate, waiting connections: %d", waiting)
+		case <-poll.C:
+		}
 	}
 
 	// Prove Hub's PoolPrimary is genuinely 100% saturated right now via a 3rd GET /api/v1/devices/dev-lock/sessions probe.

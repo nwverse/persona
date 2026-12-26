@@ -255,35 +255,16 @@ func TestPoolSendIsolatedUnder100PctSaturatedBackgroundAndPrimary(t *testing.T) 
 	}
 	defer d.Close()
 
-	// Saturate PoolPrimary (2), PoolBackground (2), and PoolControl (1) 100% with pg_sleep(5).
-	satCtx, cancelSat := context.WithCancel(t.Context())
+	// Hold every non-send connection until the send assertions complete.
+	satCtx, cancelSat := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancelSat()
-	satRoles := []struct {
-		ctx   context.Context
-		count int
-	}{
-		{satCtx, 2},
-		{Background(satCtx), 2},
-		{Control(satCtx), 1},
-	}
-	ready := make(chan struct{}, 5)
-	var satWG sync.WaitGroup
-	for _, r := range satRoles {
-		for range r.count {
-			satWG.Add(1)
-			go func(qctx context.Context) {
-				defer satWG.Done()
-				ready <- struct{}{}
-				var dummy any
-				_ = d.pool.QueryRow(qctx, `SELECT pg_sleep(5)`).Scan(&dummy)
-			}(r.ctx)
+	for _, ctx := range []context.Context{satCtx, satCtx, Background(satCtx), Background(satCtx), Control(satCtx)} {
+		conn, err := d.pool.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
 		}
+		defer conn.Release()
 	}
-	for range 5 {
-		<-ready
-	}
-	// Allow pg_sleep queries to acquire all non-send pool connections.
-	time.Sleep(150 * time.Millisecond)
 
 	// Confirm non-send foreground pool is genuinely blocked right now.
 	probeCtx, probeCancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
@@ -291,7 +272,7 @@ func TestPoolSendIsolatedUnder100PctSaturatedBackgroundAndPrimary(t *testing.T) 
 	probeErr := d.pool.QueryRow(probeCtx, `SELECT 1`).Scan(&one)
 	probeCancel()
 	if probeErr == nil {
-		t.Fatal("expected PoolPrimary to be saturated by pg_sleep(5)")
+		t.Fatal("expected PoolPrimary to be saturated")
 	}
 
 	// Run 10 consecutive full send-path DB transactions on PoolSend; every one must finish well under 3s.
@@ -321,6 +302,4 @@ func TestPoolSendIsolatedUnder100PctSaturatedBackgroundAndPrimary(t *testing.T) 
 			t.Fatalf("send #%d took %s (>= 3s) under saturated non-send pools", i, elapsed)
 		}
 	}
-	cancelSat()
-	satWG.Wait()
 }
