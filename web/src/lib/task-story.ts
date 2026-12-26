@@ -178,7 +178,7 @@ function summaryClaim(todo: Todo): StoryClaim | undefined {
   if (verification !== "verified" && verification !== "reported") return;
   return {
     id: `criterion:${at}:${criterion}`,
-    text: verification === "verified" ? t("task-story.criterion_verified", { criterion }) : `${t("task-story.criterion_reported_met")}: ${criterion}`,
+    text: verification === "verified" ? t("task-story.criterion_verified", { criterion }) : criterion,
     confidence: verification, verification, at,
   };
 }

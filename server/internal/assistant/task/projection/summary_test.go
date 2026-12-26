@@ -732,7 +732,7 @@ func TestShownToKeepsAHiddenParentFromExtensions(t *testing.T) {
 	id := func(s string) string { return s }
 	child := assistantwire.TaskSummary{ID: "todo_child", Title: "Book the van", PartOf: "todo_move",
 		StoryProgress: &assistantwire.TaskStoryProgress{Criterion: "Private acceptance criterion"},
-		SeenAt: time.Date(2026, 12, 23, 9, 30, 0, 0, time.UTC), EffectiveDirectionID: "dir_home", EffectiveDirectionName: "Home"}
+		SeenAt:        time.Date(2026, 12, 23, 9, 30, 0, 0, time.UTC), EffectiveDirectionID: "dir_home", EffectiveDirectionName: "Home"}
 	if got := ShownTo(false, []string{"todo_child"}, id)(child); got != child {
 		t.Errorf("the owner's summary changed: %+v", got)
 	}
