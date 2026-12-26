@@ -538,6 +538,7 @@
     <string name="settings_layout_recommendation_update_dialog_title">レイアウト更新を確認</string>
     <string name="settings_layout_recommendation_update_dialog_body">安全な更新はすでに選択されています。手動で設定した内容を置き換える変更は、明示的に選択しない限り適用されません。</string>
     <string name="settings_layout_recommendation_update_override">カスタム設定を置き換えます</string>
+    <string name="settings_layout_recommendation_update_dormant">未適用だった保存済みの選択を有効にします</string>
     <string name="settings_layout_recommendation_update_apply">選択した変更を適用</string>
     <string name="settings_layout_recommendation_update_none">変更を1件以上選択してください。</string>
     <string name="settings_layout_recommendation_update_too_many">選択した変更が多すぎます。一部の選択を解除してから適用してください。</string>
@@ -602,4 +603,25 @@
     <string name="settings_layout_recommendation_value_position">%1$d 番目</string>
     <string name="settings_layout_move_up">上へ移動</string>
     <string name="settings_layout_move_down">下へ移動</string>
+    <string name="settings_layout_timeline_title">タイムライン</string>
+    <string name="settings_layout_timeline_position_inside">バックグラウンド組</string>
+    <string name="settings_layout_timeline_position_outside">タイムラインに表示</string>
+    <string name="settings_layout_timeline_class_supervision">進行チェック報告</string>
+    <string name="settings_layout_timeline_class_conversation_relay">会話リレー</string>
+    <string name="settings_layout_timeline_class_patrol_followup">定期巡回フォロー</string>
+    <string name="settings_layout_timeline_class_scheduled_task">スケジュール実行</string>
+    <string name="settings_layout_timeline_class_settled_dispatch">完了済み依頼</string>
+    <string name="settings_layout_timeline_class_settled_approval">解決済み承認</string>
+    <string name="settings_layout_timeline_class_inbox_auto_forward">受信トレイ自動転送</string>
+    <string name="settings_layout_timeline_class_extension_info">拡張機能のお知らせ</string>
+    <string name="settings_layout_timeline_class_task_done_notice">タスク完了通知</string>
+    <string name="settings_layout_timeline_class_auto_rollover">自動ウィンドウ切替</string>
+    <string name="settings_layout_timeline_class_today_briefing">今日のブリーフィング</string>
+    <string name="settings_layout_timeline_class_active_task_card">進行中タスクカード</string>
+    <string name="settings_layout_timeline_class_answered_receipt">回答済み受領証</string>
+    <string name="settings_layout_timeline_class_draft_suggestion">下書き提案</string>
+    <string name="settings_layout_timeline_class_dynamic_view_report">動的ビューレポート</string>
+    <string name="settings_layout_timeline_class_compaction_recap">コンテキスト圧縮区切り</string>
+    <string name="settings_layout_timeline_class_mode_change">モード変更</string>
+    <string name="settings_layout_timeline_class_device_handoff">デバイス引き継ぎ</string>
 </resources>

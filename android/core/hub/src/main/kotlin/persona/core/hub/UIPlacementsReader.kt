@@ -32,6 +32,7 @@ import persona.core.contracts.UIPlacementEditResult
 import persona.core.contracts.UIPlacementEditor
 import persona.core.contracts.UIPlacementEditorState
 import persona.core.contracts.UIPlacementEntryPresentationFeature
+import persona.core.contracts.UIPlacementPlanFeature
 import persona.core.contracts.UIPlacementSnapshot
 import persona.core.contracts.UIPlacementsChangedEvent
 import persona.core.contracts.UIPlacementsFeature
@@ -40,16 +41,21 @@ import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.RequestManager
 import persona.core.contracts.api.SocketHello
 import persona.core.contracts.generated.UIPlacementAdoptRecommendation
+import persona.core.contracts.generated.UIPlacementApplyPlan
 import persona.core.contracts.generated.UIPlacementClearOverride
 import persona.core.contracts.generated.UIPlacementLeaf
 import persona.core.contracts.generated.UIPlacementManagerID
 import persona.core.contracts.generated.UIPlacementOwnerKind
 import persona.core.contracts.generated.UIPlacementOwnerRef
 import persona.core.contracts.generated.UIPlacementPatch
+import persona.core.contracts.generated.UIPlacementPlan
+import persona.core.contracts.generated.UIPlacementPlanSource
+import persona.core.contracts.generated.UIPlacementPlanSourceKind
 import persona.core.contracts.generated.UIPlacementReceipt
 import persona.core.contracts.generated.UIPlacementRejectCode
 import persona.core.contracts.generated.UIPlacementRejection
 import persona.core.contracts.generated.UIPlacementRevision
+import persona.core.contracts.generated.UIPlacementScope
 import persona.core.contracts.generated.UIPlacementSetEntryVariant
 import persona.core.contracts.generated.UIPlacementSetSlot
 
@@ -59,6 +65,7 @@ class UIPlacementsReader internal constructor(
     private val connection: HubConnection,
     private val assistant: StateFlow<AssistantManagerChoice.Choice>?,
     private val write: suspend (SocketHello, UIPlacementOwnerRef, UIPlacementPatch) -> UIPlacementReceipt,
+    private val plan: suspend (SocketHello, UIPlacementOwnerRef, UIPlacementScope, UIPlacementPlanSource) -> UIPlacementPlan? = { _, _, _, _ -> null },
     private val read: suspend (SocketHello, UIPlacementOwnerRef) -> UIPlacementSnapshot?,
 ) : UIPlacementEditor {
     constructor(
@@ -68,6 +75,7 @@ class UIPlacementsReader internal constructor(
     ) : this(
         scope, connection, assistant,
         { socket, owner, patch -> connection.placementRequest(socket, owner, patch) },
+        { socket, owner, targetScope, source -> connection.placementPlanRequest(socket, owner, targetScope, source) },
         { socket, owner -> connection.placementRequest<UIPlacementSnapshot>(socket, owner) },
     )
 
@@ -164,6 +172,11 @@ class UIPlacementsReader internal constructor(
         }
     }
 
+    override suspend fun fetchPlan(scope: UIPlacementScope, source: UIPlacementPlanSource): UIPlacementPlan? {
+        val session = active.value ?: return null
+        return session.fetchPlan(scope, source)
+    }
+
     private sealed interface RefreshKind {
         data object Force : RefreshKind
         data class Revision(val revision: UIPlacementRevision) : RefreshKind
@@ -226,6 +239,7 @@ class UIPlacementsReader internal constructor(
             if (shown.snapshot !== preview) return@withLock UIPlacementEditResult.Conflict
             val patch = change.patch(preview)
             if (!preview.entryPresentation && patch.requiresEntryPresentation()) return@withLock UIPlacementEditResult.Unavailable
+            if (!preview.planSupported && patch.requiresPlan()) return@withLock UIPlacementEditResult.Unavailable
             editor.value = shown.copy(access = UIPlacementAccess.Saving)
             val result = try {
                 val receipt = write(socket, owner, patch)
@@ -275,9 +289,26 @@ class UIPlacementsReader internal constructor(
             result
         }
 
+        suspend fun fetchPlan(scope: UIPlacementScope, source: UIPlacementPlanSource): UIPlacementPlan? {
+            if (!current || !socket.planSupported(owner)) return null
+            val loaded = try {
+                plan(socket, owner, scope, source)
+            } catch (_: IOException) {
+                null
+            } catch (_: SerializationException) {
+                null
+            }
+            if (!current || loaded == null) return null
+            if (loaded.owner != owner || loaded.revision.raw.isBlank() || loaded.planDigest.isBlank()) return null
+            return loaded
+        }
+
         private suspend fun readLatest() {
             val loaded = try {
-                read(socket, owner)?.copy(entryPresentation = socket.entryPresentation(owner))
+                read(socket, owner)?.copy(
+                    entryPresentation = socket.entryPresentation(owner),
+                    planSupported = socket.planSupported(owner),
+                )
             } catch (failure: IOException) {
                 if ((failure as? HubFailure)?.status == 404 && current) {
                     authoritative = false
@@ -321,16 +352,23 @@ private fun HubFailure?.layoutEditResult(): UIPlacementEditResult {
     return when {
         this?.status == 503 -> UIPlacementEditResult.Unavailable
         // reread is the server's explicit instruction to replace the local preview with the newest state. The
-        // protected undo reports it on every revision mismatch; the save loop then reads once and never replays.
+        // protected undo and apply_plan report it on every revision/digest mismatch; the save loop then reads once
+        // and never replays.
         rejection?.reread == true || this?.status == 409 ||
             code == UIPlacementRejectCode.RevisionConflict ||
-            code == UIPlacementRejectCode.RecommendationConflict -> UIPlacementEditResult.Conflict
+            code == UIPlacementRejectCode.RecommendationConflict ||
+            code == UIPlacementRejectCode.PlanConflict -> UIPlacementEditResult.Conflict
         else -> UIPlacementEditResult.Failed
     }
 }
 
 private fun SocketHello.entryPresentation(owner: UIPlacementOwnerRef) =
     owner.kind == UIPlacementOwnerKind.HubPublic && UIPlacementsFeature in hello.features && UIPlacementEntryPresentationFeature in hello.features
+
+private fun SocketHello.planSupported(owner: UIPlacementOwnerRef) =
+    owner.kind == UIPlacementOwnerKind.HubPublic && UIPlacementsFeature in hello.features && UIPlacementPlanFeature in hello.features
+
+private fun UIPlacementPatch.requiresPlan() = operations.any { it is UIPlacementApplyPlan }
 
 private fun UIPlacementPatch.requiresEntryPresentation() = operations.any { operation ->
     when (operation) {
@@ -365,5 +403,43 @@ private suspend inline fun <reified T> OkHttpHubConnection.placementRequest(
     ).use { response ->
         val payload = response.body ?: throw HubFailure(HubError.Protocol)
         JsonCodec.decodeFromString<T>(payload.string())
+    }
+}
+
+private suspend fun OkHttpHubConnection.placementPlanRequest(
+    socket: SocketHello,
+    owner: UIPlacementOwnerRef,
+    scope: UIPlacementScope,
+    source: UIPlacementPlanSource,
+): UIPlacementPlan = withContext(RequestManager("")) {
+    val selected = route.value ?: throw HubFailure(HubError.NoNetwork)
+    if (currentHello.value != socket) throw HubFailure(HubError.NoNetwork)
+    val url = HttpUrl.Builder()
+        .scheme("https")
+        .host("example.com")
+        .addPathSegments("api/v1/navigation/placements/plan")
+        .addQueryParameter("scope", scope.raw)
+        .addQueryParameter("source", source.kind.raw)
+        .apply {
+            val presetId = source.presetId
+            if (source.kind == UIPlacementPlanSourceKind.Preset && presetId != null) {
+                addQueryParameter("preset", presetId.raw)
+            }
+            if (socket.entryPresentation(owner)) {
+                addQueryParameter("view", UIPlacementEntryPresentationFeature)
+            }
+        }
+        .build()
+    val path = buildString {
+        append(url.encodedPath)
+        url.encodedQuery?.let { append('?').append(it) }
+    }
+    request(
+        path,
+        method = "GET",
+        expectedRoute = selected,
+    ).use { response ->
+        val payload = response.body ?: throw HubFailure(HubError.Protocol)
+        JsonCodec.decodeFromString<UIPlacementPlan>(payload.string())
     }
 }
