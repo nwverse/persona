@@ -96,13 +96,14 @@ test("new questions at the end", async ({ openApp }) => {
 });
 
 for (const warm of [false, true]) test(`an older page while reading up${warm ? ", with the window's code loaded before" : ""}`, async ({ openApp }) => {
-  const { page, hub } = await openReading(openApp, warm), before = await place(page), asked = hub.older;
+  // 42 is in view at the end, the question read before is too far down by then to be drawn
+  const { page, hub } = await openReading(openApp, warm), before = await place(page, 42), asked = hub.older;
   const up = await page.evaluate(() => document.querySelector("[data-chat-scroll]")!.scrollTop) - 200; // near the top, not at it
   await page.mouse.move(500, 300);
   await page.mouse.wheel(0, -up);
   await expect.poll(() => hub.older).toBeGreaterThan(asked);
   await takenOver(page);
-  expect(Math.abs(await place(page) - before - up)).toBeLessThanOrEqual(2);
+  expect(Math.abs(await place(page, 42) - before - up)).toBeLessThanOrEqual(2);
 });
 
 // 56: less than an older page above the end, where a scroll is cut unless the window's new height counts at once.
