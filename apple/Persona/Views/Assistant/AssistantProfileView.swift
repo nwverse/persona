@@ -698,7 +698,7 @@ struct AssistantProfileView: View {
 #endif
 
 extension AssistantProfileView {
-    static let relayFooter = String(localized: "Fold routine replies from other chats into one line in the main chat and skip their completion notifications. Questions and replies marked for you stay visible. Turn this off to use your usual display and notification settings.")
+    static let relayFooter = String(localized: "Skip completion notifications for routine replies from other chats in the main chat. Questions and replies marked for you still notify you. Turn this off to use your usual notification settings.")
 }
 
 /// One thing Persona will do on its own: a task's next run.
