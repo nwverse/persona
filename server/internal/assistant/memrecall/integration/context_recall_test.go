@@ -407,16 +407,20 @@ func newBackfillFixture(t *testing.T, nonMainLegacy bool) *backfillFixture {
 
 	// Warm the asynchronous extension cache deterministically with switch off.
 	t.Setenv(memrecall.EnvMemoryRecall, "")
-	deadline := time.Now().Add(2 * time.Second)
+	warmCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
 	for {
 		warm := svc.Context(ctx, assistant.ContextParams{MachineID: "qa-machine", SessionID: "qa-main", Query: "warmup"}).Text
 		if strings.Contains(warm, "Standing rule: keep audit trail intact") {
 			break
 		}
-		if time.Now().After(deadline) {
+		select {
+		case <-warmCtx.Done():
 			t.Fatalf("extension memory cache did not warm in time:\n%s", warm)
+		case <-tick.C:
 		}
-		time.Sleep(5 * time.Millisecond)
 	}
 	ext.resetCalls()
 	return &backfillFixture{svc: svc, ext: ext}
