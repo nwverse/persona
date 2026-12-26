@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "direction-handoff.schema.json",
+  "title": "Direction handoff",
+  "description": "An owner moves a direction to a new or existing conversation on the same Assistant manager (#32597).",
+  "x-out": {
+    "go": "server/internal/assistantwire/direction_handoff_gen.go",
+    "swift": "apple/Packages/PersonaWire/Sources/PersonaWire/DirectionHandoffWire.swift"
+  },
+  "$defs": {
+    "DirectionHandoffCarry": {
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["summary", "none"]
+    },
+    "DirectionHandoffOldPolicy": {
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["archive", "keep"]
+    },
+    "DirectionHandoffRequest": {
+      "type": "object",
+      "description": "Omit the target to create a new conversation. Only a new conversation accepts a starting prompt.",
+      "properties": {
+        "target_conversation_id": {"type": "string", "x-id": "ConversationID"},
+        "carry": {"$ref": "#/$defs/DirectionHandoffCarry"},
+        "old_conversation": {"$ref": "#/$defs/DirectionHandoffOldPolicy"},
+        "prompt": {"type": "string"},
+        "machine_id": {"type": "string", "x-id": "MachineID"},
+        "launcher": {"type": "string"},
+        "model": {"type": "string"},
+        "effort": {"type": "string"},
+        "runtime": {"type": "string"},
+        "channel": {"type": "string"}
+      }
+    },
+    "DirectionHandoffResponse": {
+      "type": "object",
+      "description": "A committed direction change. The manager reports what was actually carried, archived and transferred.",
+      "required": ["ok", "old_conversation_id", "new_conversation_id", "machine_id", "carried", "archived", "transferred_todos"],
+      "properties": {
+        "ok": {"type": "boolean", "x-go-name": "OK"},
+        "old_conversation_id": {"type": "string", "x-id": "ConversationID"},
+        "new_conversation_id": {"type": "string", "x-id": "ConversationID"},
+        "machine_id": {"type": "string", "x-id": "MachineID"},
+        "carried": {"type": "boolean"},
+        "archived": {"type": "boolean"},
+        "transferred_todos": {"type": "integer", "minimum": 0},
+        "direction_name": {"type": "string"},
+        "project": {"type": "string"}
+      }
+    }
+  }
+}
