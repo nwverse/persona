@@ -2,7 +2,7 @@
 // The viewer fits its picture to the room (#11511): one the browser already has (complete before its load event, the
 // first open from the lazy chunk), one whose load lands before the mount's effects and one that loads later, each fitted
 // in every commit it shows in, with a spinner while one is still coming (never for one complete); another picture starts
-// at 1× and is never drawn at the last one's size; two fingers zoom; the round and bar buttons carry the 44 px target.
+// at 1× and is never drawn at the last one's size; two fingers zoom, a trackpad moves and zooms (#42282); the round and bar buttons carry the 44 px target.
 import { act, Profiler, useLayoutEffect, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -135,6 +135,34 @@ it("says a picture that would not load could not be read, without the spinner", 
   await act(async () => picture().dispatchEvent(new Event("error")));
   expect(spinner()).toBeNull();
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain(t("chat-imageviewer.unreadable"));
+});
+
+it("moves a zoomed picture with a scroll and zooms it with a pinch, the page never", async () => {
+  pictures["/a.png"] = { complete: true, width: 256, height: 256 };
+  await open([{ id: "a", src: "/a.png" }]);
+  const wheel = (target: Element, init: WheelEventInit) => {
+    const e = new WheelEvent("wheel", { clientX: 179, clientY: 300, bubbles: true, cancelable: true, ...init });
+    act(() => void target.dispatchEvent(e));
+    return e.defaultPrevented;
+  };
+  const at = () => picture().style.translate.split(" ").map(parseFloat);
+  // at 1× a scroll does nothing, the page behind included
+  expect(wheel(picture(), { deltaX: 20, deltaY: 40 })).toBe(true);
+  expect([picture().style.scale, ...at()]).toEqual(["1", 0, 0]);
+  // fitted at 358 × 358, 121 px down; ×e at the area's middle
+  for (let i = 0; i < 10; i++) expect(wheel(picture(), { deltaY: -10, ctrlKey: true })).toBe(true);
+  expect(Number(picture().style.scale)).toBeCloseTo(Math.E);
+  const [x, y] = at();
+  expect(wheel(picture(), { deltaX: 20, deltaY: 40 })).toBe(true);
+  expect(at()[0]).toBeCloseTo(x - 20);
+  expect(at()[1]).toBeCloseTo(y - 40);
+  expect(wheel(picture(), { deltaX: -5000, deltaY: -5000 })).toBe(true);
+  expect(at(), "its top-left corner stops at the area's").toEqual([0, -121]);
+  // over the bars a pinch does nothing; a scroll there is theirs
+  const close = document.querySelector(`[aria-label="${t("chat-imageviewer.close")}"]`)!;
+  expect(wheel(close, { deltaY: -10, ctrlKey: true })).toBe(true);
+  expect(wheel(close, { deltaY: 40 })).toBe(false);
+  expect(Number(picture().style.scale)).toBeCloseTo(Math.E);
 });
 
 it("zooms the fitted picture with two fingers", async () => {
