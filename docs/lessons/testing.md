@@ -1,5 +1,12 @@
 # Lessons: testing and validation
 
+- A test that runs a deploy, switch or service-install script builds that script's environment from an allow list
+  (#42438): `environment()` in `scripts/test/test_persona_script_identity.py`, or `hub_environment()` in
+  `test_hub_switch_deploy.py` for `hub-systemd.sh`. Starting from `os.environ` and removing names misses some:
+  `PERSONA_HOME`, its former spelling, `_PERSONA_HUB_UNIT` and `XDG_CONFIG_HOME` each choose the program or the unit
+  directory the script uses, and the CI runner clears most of them, so only a developer's shell shows the leak.
+  Test the isolation with a decoy root whose program records that it was called.
+
 - When a fixture writer moves packages, check the regeneration command as well as the file link (#42222).
   A Go test filter can match no tests in the old package and still exit successfully. Check the test name
   against the fixture's recorded source and the package that declares it.
