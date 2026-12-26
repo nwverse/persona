@@ -827,7 +827,13 @@ type RelayRefused struct {
 	Language                       string
 	Tool, ID, Title, Code, Excerpt string
 	Held                           bool // not refused for good: it waits there until what Code names is put right
+	Passing                        bool // and that is expected to pass by itself
 }
+
+// RelayResumed tells a conversation that was told that its messages wait at another (RelayRefused.Held) that they go in.
+type RelayResumed struct{ ID, Title string }
+
+func RenderRelayResumed(d RelayResumed) string { return render("assistant/relay_resumed", d) }
 
 func RenderRelayRefused(d RelayRefused) string {
 	if d.Held {

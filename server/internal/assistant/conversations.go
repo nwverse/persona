@@ -523,6 +523,8 @@ func (s *Service) userSpoke(id string, clientMsgID ...string) {
 		return
 	}
 	b.ownerSpokeLocked(id, time.Now(), clientMsgID...)
+	b.holdsLocked().RetryNow(id)
+	delete(b.msgBackoff, id)
 	delete(b.st.Hops, id)
 	delete(b.st.Handed, id)       // the owner is in it again: what they ask for there starts as they ask (relay_lead_hold.go)
 	b.roundsFrom[id] = time.Now() // the owner is in it again: its round trips count from here (#10400)
@@ -1859,7 +1861,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 			return fmt.Sprintf("%q is running: the message is queued (%d waiting) for a tool result or delivery after the turn.%s", name, n, back), nil
 		}
 		s.drainRelays(c.MachineID, []proto.Session{c}) // deliver eligible messages after the current turn
-		return fmt.Sprintf("%q has messages waiting: the message is queued (%d waiting) and goes in after them.%s", name, n, back), nil
+		return fmt.Sprintf("%q has messages waiting: the message is queued (%d waiting) and goes in after them.%s%s", name, n, s.behindHeld(c.SessionID, self), back), nil
 	}
 	msg.Interject = interject
 	kept, err := s.tryDirectRelayWithHold(ctx, c.MachineID, c.SessionID, &msg)
@@ -1878,7 +1880,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 	}
 	f := relayFailureOf(err)
 	msg.InterruptAttempted = msg.InterruptAttempted || supervisequeue.IsSteerTimeout(err) // persisted for retry; watcher armed in sendRelay (#33624 Q5/Q6)
-	if !msg.DeliveryQueued && f != relayFailedInDoubt && f != relayFailedNotNow && f != supervisequeue.FailureOriginUnavailable && !(interject && f == relayFailedBusy) {
+	if !msg.DeliveryQueued && f != relayFailedInDoubt && !supervisequeue.Paced(f) && f != supervisequeue.FailureOriginUnavailable {
 		return "", err
 	}
 	if !interject && msg.TriedAt.IsZero() && !errors.Is(err, safetyrefusal.ErrWaits) { // waiting is no failure
@@ -1911,7 +1913,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		s.holdConversationInTurn(ctx, c.MachineID, c.SessionID, msg)
 		s.drainIfIdle(ctx, c.MachineID, c.SessionID)
 	} else {
-		s.scheduleQueuedRetry(c.MachineID, c.SessionID, err)
+		s.scheduleQueuedRetry(c.MachineID, c.SessionID, err, self) // the answer below tells self
 	}
 	return fmt.Sprintf("%q could not take the message now (%v): it is queued (%d waiting) and goes in once it can.%s", name, err, n, back), nil
 }
