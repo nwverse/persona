@@ -916,8 +916,9 @@ func useFakeCodexUsageApp(t *testing.T) func() (string, error) {
 
 func writeCodexUsageReply(t *testing.T, home, result string) {
 	t.Helper()
-	if err := os.WriteFile(filepath.Join(home, "fixture-usage-result"), []byte(result), 0o600); err != nil {
-		t.Fatal(err)
+	writeFile(t, filepath.Join(home, "fixture-usage-result"), result)
+	if !isRegularFile(filepath.Join(home, "auth.json")) {
+		writeFile(t, filepath.Join(home, "auth.json"), "{}") // only a home that may hold a login is polled
 	}
 }
 

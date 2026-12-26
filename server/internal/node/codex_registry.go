@@ -677,11 +677,13 @@ func (n *Node) runCodex(ctx context.Context) {
 		activeHomes := slices.DeleteFunc(slices.Clone(cfg.Homes), func(h string) bool {
 			return n.codexDirBlocked(h) || n.codexTemporaryHome(h)
 		})
-		if !slices.Equal(hookHomes, activeHomes) {
-			n.ensureCodexHooks(activeHomes)
-			hookHomes = activeHomes
-		}
 		deadline := time.Now().Add(n.codexHomeListBudget())
+		// The default home is never gone here: installing creates it.
+		gone := func(h string) bool {
+			ok, absent := n.codexHomeStatus(h, deadline)
+			return ok && absent && h != realPath(n.codexHome())
+		}
+		hookHomes = codexhome.InstallOnChange(hookHomes, activeHomes, gone, n.ensureCodexHooks)
 		for _, home := range activeHomes {
 			n.indexCodexHome(home, deadline)
 		}

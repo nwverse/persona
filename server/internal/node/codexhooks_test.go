@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -169,11 +170,9 @@ func TestCodexHooksListTrustDoctor(t *testing.T) {
 func TestCodexHooksDoctorChecksEveryHome(t *testing.T) {
 	t.Setenv("CODEX_HOME", "")
 	n := remoteTestNode(t)
-	other := realPath(t.TempDir())
-	n.configureCodex(proto.CodexConfig{Homes: []string{other}})
-	if err := os.MkdirAll(n.codexHome(), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	other, removed := realPath(t.TempDir()), filepath.Join(n.home, "removed") // both listed, one deleted since
+	n.configureCodex(proto.CodexConfig{Homes: []string{other, removed}})
+	writeFile(t, filepath.Join(n.codexHome(), "config.toml"), "")
 	if _, err := installCodexHooks(filepath.Join(n.codexHome(), "hooks.json"), "personad codex-hook"); err != nil {
 		t.Fatal(err)
 	}
@@ -191,10 +190,11 @@ func TestCodexHooksDoctorChecksEveryHome(t *testing.T) {
 	defer close(release)
 	codexHookHomes.probe(other, time.Now(), func() []string { <-release; return nil })
 	n.bin = "personad"
-	n.ensureCodexHooks([]string{other, realPath(n.codexHome())})
+	n.ensureCodexHooks([]string{other, removed, realPath(n.codexHome())})
+	_, _ = n.fixCodexHooks(context.Background())
 	installed, _ := os.ReadFile(filepath.Join(n.codexHome(), "hooks.json"))
-	if c, _ := n.codexHooksCheckIn(context.Background(), "en"); !strings.Contains(string(installed), "--persona-home") || len(c.Items) != 1 || !strings.Contains(c.Items[0], other) {
-		t.Fatalf("blocked home affected the healthy home: %+v", c)
+	if c, _ := n.codexHooksCheckIn(context.Background(), "en"); !strings.Contains(string(installed), "--persona-home") || len(c.Items) != 1 || !strings.Contains(c.Items[0], other) || !codexhome.Gone(removed) {
+		t.Fatalf("blocked home affected the healthy home, or the removed one came back: %+v", c)
 	}
 	noCodex, home := testNode(t)
 	if _, ok := noCodex.codexHooksCheckIn(context.Background(), "en"); ok {

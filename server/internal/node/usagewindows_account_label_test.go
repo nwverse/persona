@@ -19,9 +19,7 @@ func TestCodexUsageLabelPersistsWithoutCredentials(t *testing.T) {
 	home := t.TempDir()
 	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"email":"seat@example.com"}`))
 	auth := `{"tokens":{"account_id":"account-a","id_token":"header.` + payload + `.signature","access_token":"secret-access","refresh_token":"secret-refresh"}}`
-	if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(auth), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, filepath.Join(home, "auth.json"), auth)
 	writeCodexUsageReply(t, home, `{"accountId":"account-a","rateLimits":{"planType":"prolite","primary":{"usedPercent":25,"windowDurationMins":300}}}`)
 	cli, err := codexCLI()
 	if err != nil {

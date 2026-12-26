@@ -564,6 +564,11 @@ unchanged. Regress with the real tool schema and proxy wire flow; a `tools/call`
   permission even after its metadata is readable. Bound the list's total wait and preserve the last observation
   while a home's rollout and App database scan is pending (#13812).
 
+- Never create a remembered Codex home in order to write into it. A listed home can have been removed, and installing
+  hooks with `os.MkdirAll` brought it back (#32066). Only the default home may be made, before Codex first runs. Compare
+  the homes that exist, not the list, or a configured home created later never gets hooks. Start `codex app-server` for
+  usage only where `codexhome.MayHoldLogin` says a login may be stored.
+
 - Keep Codex app-server ancestry as raw thread IDs until session decoration maps it into home-scoped public IDs
   (#9393). Mapping a secondary home's parent twice leaves the child orphaned. A terminal start already claims its public
   ID from the matched rollout. Bind that ID directly to preserve the source home and native thread for later messages
