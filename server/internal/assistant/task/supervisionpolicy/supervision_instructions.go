@@ -172,6 +172,13 @@ func (s *Component) PutInstructions(ctx context.Context, machine, id string, p m
 			}
 			text = PolicyForRole(role, s.host.Settings(ctx).SupPolicyFor(role))
 			wireRole = assistantwire.SupervisionRole(supervisionroleadapt.Store(role).Role)
+		} else if s.sideStartupEligible(ctx, machine, p) {
+			// Include the fixed side-supervisor safety block from creation for every conversation
+			// that may later supervise, so first supervision never changes its frozen opening content.
+			// Authorization remains a live per-call server check.
+			role := supervisionrole.RoleSide()
+			text = PolicyForRole(role, s.host.Settings(ctx).SupPolicyFor(role))
+			wireRole = assistantwire.SupervisionRole(supervisionroleadapt.Store(role).Role)
 		}
 	}
 	if assistantwire.ResolveCodeModeLevel(codeModeLevel, codeMode).AllowsRead() && s.codeModeGuidanceAllowed(ctx, machine, id, p, wireRole) {
@@ -229,6 +236,44 @@ func (s *Component) ToneSessionBlock(ctx context.Context, machine, id string, p 
 		}
 	}
 	return s.host.ToneBlock(ctx, v)
+}
+
+// sideStartupEligible reports whether a newly created conversation without an explicit startup role
+// may later act as a side supervisor and should therefore carry the fixed safety block from creation.
+// Guests, visitors, Inbox chats, scheduled task executions, router sessions, and conversations on
+// non-assistant machines never qualify.
+func (s *Component) sideStartupEligible(ctx context.Context, machine string, p map[string]any) bool {
+	if p["guest"] != nil || p["visitor"] == true || p["task_execution"] == true {
+		return false
+	}
+	if origin, _ := p["origin"].(string); origin == conversationhistory.OriginInbox || origin == conversationhistory.OriginTask {
+		return false
+	}
+	switch prof := p["session_profile"].(type) {
+	case assistantwire.SessionProfile:
+		if prof.IsRouter() {
+			return false
+		}
+	case string:
+		if assistantwire.SessionProfile(prof).IsRouter() {
+			return false
+		}
+	}
+	cfg := s.host.Settings(ctx)
+	return cfg.SupMachine() != "" && machine == cfg.SupMachine()
+}
+
+// AcceptedStartRole extracts the supervision role accepted on a newly created conversation,
+// either from an explicit Startup context role or from the side safety policy attached at creation.
+func (*Component) AcceptedStartRole(startup any, params map[string]any) (supervisionrole.Role, bool) {
+	if role, ok := startup.(supervisionrole.Role); ok {
+		return role, true
+	}
+	if params["supervision_role"] == string(assistantwire.SupervisionRoleSide) {
+		return supervisionrole.RoleSide(), true
+	}
+	var zero supervisionrole.Role
+	return zero, false
 }
 
 // putDirectLeader tells the node that a leader takes the direct launch (leaderDirectOn), the same decision its

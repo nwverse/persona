@@ -27,6 +27,8 @@ Usage is kept for 400 calendar days in one compact JSON file in the extension's 
 
 Budgets and the record of sent alerts live in a second file in the same directory. The assistant and the extension take the same directory lock before reading and updating this file, so simultaneous changes preserve each other. Read-only queries still use the last complete snapshot. Invalid or unsupported files are left untouched.
 
+If the budget file contains unknown fields or more than one limit for the same model and period, budget edits and alerts pause. Keep a copy of the file before repairing it. Restore a compatible file with one limit per scope. The next read picks up the correction without a restart.
+
 ## Budgets and alerts
 
 A budget alerts through `POST /api/v1/notify` (the `notify` scope) at 80% and at 100%, each once per day. A model whose current hour is more than five times its average for that same hour over the past seven days alerts once that day too. Alerts already sent are remembered, so the same one is not sent again the same day.

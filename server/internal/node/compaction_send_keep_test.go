@@ -39,13 +39,8 @@ func TestAssistantSendKeepsCompactingProcessForRestart(t *testing.T) {
 	p.mu.Unlock()
 	f.n.setCompaction(id, "", &proto.Compaction{State: proto.CompactionRunning, StartedAt: startedAt})
 
-	// The instructions file the process started without now exists with content: instructionsStale() would force a
-	// fresh process on the next send in the ordinary idle path.
-	if err := os.WriteFile(filepath.Join(cwd, "CLAUDE.md"), []byte("# Persona instructions\nnew prompts after upgrade\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := f.n.assistantSend(context.Background(), id, "", "", "owner message while compacting", nil, "", "", cliExec()); err != nil {
+	// A start-only permission mode change would force a fresh process on the next idle send.
+	if _, err := f.n.assistantSend(context.Background(), id, "", "", "owner message while compacting", nil, proto.ModeBypass, "", cliExec()); err != nil {
 		t.Fatalf("send during compaction: %v", err)
 	}
 

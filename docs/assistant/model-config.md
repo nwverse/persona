@@ -1115,10 +1115,14 @@ model is chosen and scanned by a name for people; the name a gateway or runtime 
 - **Session info** has the whole chain: the model picked (name and id), the launcher and channel, the model that
   answered exactly as reported, the effort and the context window.
 - **A tier alias is described by what it runs**: Claude Code describes a tier alias a launcher points at another model
-  by its tier ("Custom Opus model (1M context)" for a gateway's model in the Opus tier). The manager rewrites that
-  description by the model's own family where it is a Claude model ("Custom Sonnet model (…)"), else without a family
-  ("Custom model (…)"), before the rows fold (`assistant/models` `tierDescriptions`), so the picker never calls a model
-  Opus that is not.
+  by its tier ("Custom Opus model (1M context)" for a gateway's model in the Opus tier). On a managed non-Anthropic
+  gateway launcher, the manager replaces that generic boilerplate (and generic "From gateway" placeholders) with the
+  launcher's display name (`assistant/models` `gatewayTierDescriptions`) so tier-bound models match sibling rows from
+  the same gateway, and backfills a model's configured display name when Claude Code reported only a raw ID
+  (`withProviderModels`). Elsewhere (native Anthropic / official `claude` and unmanaged shell launchers), the manager
+  rewrites that description by the model's own family where it is a Claude model ("Custom Sonnet model (…)"), else
+  without a family ("Custom model (…)"), before the rows fold (`assistant/models` `tierDescriptions`), so the picker
+  never calls a model Opus that is not.
 - **Public share pages** name only the picked model by its name (`devices/sharing.go` `sessionShareModel`); a routed
   name a transcript reported, or a share stored before names were kept, is never shown to visitors.
 

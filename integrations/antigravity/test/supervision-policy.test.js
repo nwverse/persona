@@ -6,7 +6,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { toAgyId, workspacePathOf } from '../lib/map.js'
-import { AGY_RULE_MAX_BYTES, isPolicyDir, parsePolicyVersion, POLICY_DIR_NAME, POLICY_META_FILE, policyDigest, policyDirOf, policyTemplateKey, readPolicy, readPolicyMeta, removePolicy, splitPolicy, SUPERVISION_ERROR_CODE, sweepOrphanPolicies, syncPolicy } from '../lib/policy.js'
+import { AGY_RULE_MAX_BYTES, MAX_POLICY_PARTS, isPolicyDir, parsePolicyVersion, POLICY_DIR_NAME, POLICY_META_FILE, policyDigest, policyDirOf, policyDirsOf, policyTemplateKey, readPolicy, readPolicyMeta, removePolicy, splitPolicy, splitPolicyChunks, SUPERVISION_ERROR_CODE, sweepOrphanPolicies, syncPolicy } from '../lib/policy.js'
 import { createAgyRuntime } from '../lib/runtime.js'
 import { AgyAcpClient } from '../lib/acp.js'
 
@@ -342,7 +342,8 @@ test('fail closed on unwritable policyRoot, oversized policy (>48KB), and roll b
   )
   assert.equal(received(badEnv.record).filter((m) => m.method === 'session/prompt').length, 0)
 
-  // 2. Oversized policy (> 48,000 bytes) fails closed and leaves prior policy intact.
+  // 2. Policy > 48,000 bytes splits across overflow part directories (<= 24KB per file), and
+  // an oversized policy (> MAX_POLICY_PARTS * 48,000 bytes) fails closed leaving prior policy intact.
   const sizeEnv = setupAgy(t)
   const { n: sizeNode } = await startRuntime(t, sizeEnv)
   const { session } = await sizeNode.peer.call('session.start', {
@@ -351,7 +352,26 @@ test('fail closed on unwritable policyRoot, oversized policy (>48KB), and roll b
     supervision_instructions: 'INITIAL_OK',
   })
   const raw = toAgyId(session.session_id)
-  const tooBig = 'x'.repeat(AGY_RULE_MAX_BYTES * 2 + 10)
+  const multiPart = 'Multi-part frozen opening line.\n'.repeat(2000)
+  assert.ok(Buffer.byteLength(multiPart, 'utf8') > AGY_RULE_MAX_BYTES * 2)
+  syncPolicy(sizeEnv.policyRoot, raw, multiPart)
+  const partDirs = policyDirsOf(sizeEnv.policyRoot, raw)
+  assert.ok(partDirs.length >= 2, 'policy > 48KB creates overflow part directories')
+  assert.equal(readPolicy(sizeEnv.policyRoot, raw), multiPart, 'multi-part policy round-trips byte-for-byte')
+  for (const dir of partDirs) {
+    for (const file of ['AGENTS.md', 'GEMINI.md']) {
+      const p = join(dir, file)
+      if (existsSync(p)) {
+        assert.ok(Buffer.byteLength(readFileSync(p, 'utf8'), 'utf8') <= AGY_RULE_MAX_BYTES, `${p} exceeds 24KB cap`)
+      }
+    }
+  }
+  // Shrinking back to <= 48KB removes stale overflow part directories.
+  syncPolicy(sizeEnv.policyRoot, raw, 'INITIAL_OK')
+  assert.deepEqual(policyDirsOf(sizeEnv.policyRoot, raw), [policyDirOf(sizeEnv.policyRoot, raw)])
+  assert.equal(readPolicy(sizeEnv.policyRoot, raw), 'INITIAL_OK')
+
+  const tooBig = 'x'.repeat(AGY_RULE_MAX_BYTES * 2 * MAX_POLICY_PARTS + 10)
   await assert.rejects(
     sizeNode.peer.call('session.send', {
       session_id: session.session_id,

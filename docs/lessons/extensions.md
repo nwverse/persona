@@ -1,5 +1,9 @@
 # Lessons: extension settings lifecycle
 
+- Checking alerts can rewrite the budget file even when nobody edits a limit (#42279).
+  Reject unknown fields and duplicate model and span pairs before selecting reminders.
+  Verify the original bytes survive a failed check and a corrected file works on the next read.
+
 - An omitted model selects the global budget (#42229). Check tool arguments against the advertised
   field names before decoding into a struct. A typo or a null value can otherwise look like omission.
   Test the saved limits after a rejected call and a corrected retry in the same session.
