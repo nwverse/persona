@@ -151,6 +151,7 @@ class SpatialTranslationCoordinator(
                 normalizedId,
                 target,
                 fingerprint,
+                sourceText = source,
             )
             pruneMessageSeqLocked()
             ClaimedTranslation(seq = nextSeq, target = target, previousJobId = prevJob)

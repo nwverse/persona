@@ -197,8 +197,8 @@ func TestRecordedRecoverySkipsASendAlreadyInFlight(t *testing.T) {
 	<-inFlight
 	// The periodic sweep must not be able to claim this round while its first send is still blocked.
 	key := decisionAnswerSendKey(todo.ID, askOf(s, todo.ID).AskedAt)
-	if s.beginDecisionAnswerSend(key) {
-		s.endDecisionAnswerSend(key)
+	if s.decisionSends.Begin(key) {
+		s.decisionSends.End(key)
 		close(release)
 		t.Fatal("recovery could claim a round whose initial send is still in flight")
 	}
@@ -357,9 +357,9 @@ func recordedHandback(t *testing.T, database *db.DB, st Store, stop proto.StopCa
 		Pending: func() bool {
 			return slices.ContainsFunc(pendingFor(s, todo.ID), func(g superviseSignal) bool { return g.Handoff })
 		},
-		Restart: func() {
+		Restart: func(on ...Store) {
 			agentAtWork(f, todo)
-			s = newServiceOn(t, f, database)
+			s = newServiceOn(t, f, append(on, Store(database))[0])
 			s.stopSuperviseTimers()
 			setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 			_, err := s.acceptAskLocked(todo.ID)

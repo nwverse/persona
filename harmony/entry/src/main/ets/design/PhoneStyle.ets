@@ -1,4 +1,5 @@
 import { Colors } from './Colors';
+import { ButtonStyles } from './Controls';
 import { Motion } from './Motion';
 import { MotionTokens } from '../core/MotionTokens';
 import type { CraftElevationTier } from '../core/VisualCraft';
@@ -169,6 +170,7 @@ export struct PhoneIconButton {
         SymbolGlyph(this.symbol).fontSize(String(19 * this.controlDiameter / PhoneStyle.bar) + 'vp').fontColor([this.tint])
       }
     }.width(this.controlDiameter).height(this.controlDiameter).padding(0)
+      .responseRegion(ButtonStyles.touchRegion(this.controlDiameter))
       .backgroundColor(PhoneStyle.usesBlurMaterial() ? (Colors.styleID === 'beautiful' ? Colors.beautifulSurface : Colors.elevatedGlass) : Colors.surface)
       .backgroundBlurStyle(PhoneStyle.usesBlurMaterial() ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
       .border({ width: PhoneStyle.surfaceEdgeWidth(.5), color: PhoneStyle.floatingBorder(this.env.dark), radius: this.controlDiameter / 2 })

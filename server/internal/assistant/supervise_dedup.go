@@ -558,8 +558,8 @@ func (s *Service) clearTaskBoundSignalDedup(ctx context.Context, todoID, kind st
 
 // retractSuperviseSignal removes a superseded generation. An empty key looks for a stale pending wake under the
 // same id, such as one restored after a restart or still waiting in durable SupervisePending before restore runs.
-// A completion of the expanded batch can already be pending there.
-func (s *Service) retractSuperviseSignal(g superviseSignal) {
+// A completion of the expanded batch can already be pending there. False: the outbox could not be saved without it.
+func (s *Service) retractSuperviseSignal(g superviseSignal) bool {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -568,16 +568,17 @@ func (s *Service) retractSuperviseSignal(g superviseSignal) {
 	if g.Key == "" {
 		if pending {
 			if _, valid := s.agentSendReplyStillValid(cur, false); valid {
-				return
+				return true
 			}
 			g.Key = cur.Key
 		} else {
-			if old, removed, ok := s.retractStaleSupervisePending(id); !ok {
+			old, removed, ok := s.retractStaleSupervisePending(id)
+			if !ok {
 				s.logf("supervise: could not retract superseded %s signal", g.Kind)
 			} else if removed {
 				b.forgetToldLocked(old)
 			}
-			return
+			return ok
 		}
 	}
 	if pending && cur.Key == g.Key {
@@ -585,11 +586,13 @@ func (s *Service) retractSuperviseSignal(g superviseSignal) {
 		clearEmptyBatchBucketLocked(b, cur.batchTo)
 	}
 	b.forgetToldLocked(g)
-	if !s.updateSupervisePending(func(pending map[string]superviseSignal) {
+	saved := s.updateSupervisePending(func(pending map[string]superviseSignal) {
 		ackSupervisePendingLocked(pending, []superviseSignal{g})
-	}) {
+	})
+	if !saved {
 		s.logf("supervise: could not retract superseded %s signal", g.Kind)
 	}
+	return saved
 }
 
 func (s *Service) retractStaleSupervisePending(id string) (superviseSignal, bool, bool) {

@@ -426,11 +426,15 @@
     },
     {
       "name": "persona_pair_segment_active",
-      "value": "#717178"
+      "value": "#63636A"
     },
     {
       "name": "persona_pair_segment_track",
       "value": "#3D3D42"
+    },
+    {
+      "name": "persona_phone_drawer_surface_transparent",
+      "value": "#00171717"
     },
     {
       "name": "persona_lift_scrim",
