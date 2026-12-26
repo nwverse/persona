@@ -198,6 +198,82 @@ func TestExitQuarantineStandingAllFourSourcesAndBackfill(t *testing.T) {
 	}
 }
 
+func TestExitQuarantineStandingCacheReuseSwapAndRestore(t *testing.T) {
+	ClearPagePoolCache()
+	st, extras := buildSyntheticExitQuarantineFixture()
+	baseParams := Params{Contribution: "memory", Limit: 100, ResidentBytes: 800, AsOfDay: "2026-12-24"}
+
+	baseRes, _, err := HubPageWith(st, nil, extras, baseParams)
+	if err != nil {
+		t.Fatalf("baseline HubPageWith: %v", err)
+	}
+	baseJSON, _ := json.Marshal(baseRes)
+
+	// Same quarantine list: first call builds standing, second call reuses standingCache & poolRoomView.
+	qA := entry.NewExitQuarantine([]string{"lr-bad-rule"})
+	paramsA := baseParams
+	paramsA.ExitQuarantine = qA
+	beforeFirst := standingBuilds.Load()
+	resA1, _, err := HubPageWith(st, nil, extras, paramsA)
+	if err != nil {
+		t.Fatalf("first HubPageWith with qA: %v", err)
+	}
+	afterFirst := standingBuilds.Load()
+	if afterFirst <= beforeFirst {
+		t.Fatalf("expected first quarantined build to increment standingBuilds: before=%d after=%d", beforeFirst, afterFirst)
+	}
+	for _, e := range resA1.Entries {
+		if e.ID == "lr-bad-rule" {
+			t.Fatal("qA leaked lr-bad-rule on first call")
+		}
+	}
+
+	// Second call with the same quarantine list (including via StandingEntriesWith) must NOT rebuild.
+	if _, _, err := HubPageWith(st, nil, extras, paramsA); err != nil {
+		t.Fatalf("second HubPageWith with qA: %v", err)
+	}
+	if _, err := StandingEntriesWith(st, nil, extras, paramsA); err != nil {
+		t.Fatalf("StandingEntriesWith with qA: %v", err)
+	}
+	if got := standingBuilds.Load(); got != afterFirst {
+		t.Fatalf("expected second request with same quarantine to hit cache without rebuilding: got=%d want=%d", got, afterFirst)
+	}
+
+	// Swapping to a different quarantine list takes effect immediately with a new cache key.
+	qB := entry.NewExitQuarantine([]string{"ov:aa11bb22cc"})
+	paramsB := baseParams
+	paramsB.ExitQuarantine = qB
+	resB, _, err := HubPageWith(st, nil, extras, paramsB)
+	if err != nil {
+		t.Fatalf("HubPageWith with qB: %v", err)
+	}
+	if standingBuilds.Load() <= afterFirst {
+		t.Fatal("expected swapped quarantine list to miss cache and rebuild standing")
+	}
+	seenLRAfterSwap := false
+	for _, e := range resB.Entries {
+		if e.ID == "ov:pattern:aa11bb22cc" {
+			t.Fatal("qB leaked ov:pattern:aa11bb22cc")
+		}
+		if e.ID == "lr-bad-rule" {
+			seenLRAfterSwap = true
+		}
+	}
+	if !seenLRAfterSwap {
+		t.Fatal("expected lr-bad-rule to reappear after swapping away from qA")
+	}
+
+	// Removing quarantine restores verbatim identical output.
+	restoredRes, _, err := HubPageWith(st, nil, extras, baseParams)
+	if err != nil {
+		t.Fatalf("restored HubPageWith: %v", err)
+	}
+	restoredJSON, _ := json.Marshal(restoredRes)
+	if !bytes.Equal(baseJSON, restoredJSON) {
+		t.Fatal("output after removing quarantine is not byte-identical")
+	}
+}
+
 func TestExitQuarantineEntriesPoolAllFourSourcesAndBackfill(t *testing.T) {
 	st, extras := buildSyntheticExitQuarantineFixture()
 	day := "2026-12-24"
@@ -478,7 +554,13 @@ func TestExitQuarantineBenchmark60kState1500List(t *testing.T) {
 	qParams := baseParams
 	qParams.ExitQuarantine = q
 
-	const iters = 10
+	tCold := time.Now()
+	if _, err := StandingEntriesWith(st, nil, nil, qParams); err != nil {
+		t.Fatal(err)
+	}
+	qStandCold := time.Since(tCold)
+
+	const iters = 20
 	t0 := time.Now()
 	for i := 0; i < iters; i++ {
 		if _, err := StandingEntriesWith(st, nil, nil, baseParams); err != nil {
@@ -515,6 +597,6 @@ func TestExitQuarantineBenchmark60kState1500List(t *testing.T) {
 	}
 	qRecallAvg := time.Since(tR1) / recallIters
 
-	t.Logf("BENCH_60K_1500 standing_base=%s standing_q=%s standing_delta=%s | recall_base=%s recall_q=%s recall_delta=%s",
-		baseStandAvg, qStandAvg, qStandAvg-baseStandAvg, baseRecallAvg, qRecallAvg, qRecallAvg-baseRecallAvg)
+	t.Logf("BENCH_60K_1500 standing_base=%s standing_q_cold=%s standing_q_warm=%s standing_delta=%s | recall_base=%s recall_q=%s recall_delta=%s",
+		baseStandAvg, qStandCold, qStandAvg, qStandAvg-baseStandAvg, baseRecallAvg, qRecallAvg, qRecallAvg-baseRecallAvg)
 }

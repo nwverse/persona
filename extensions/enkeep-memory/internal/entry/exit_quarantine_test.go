@@ -60,6 +60,20 @@ func TestExitQuarantineParseAndExactMatching(t *testing.T) {
 	if emptyQ, emptyReason, emptyCount := ParseExitQuarantine([]byte(`{"version":1,"ids":[]}`)); emptyQ != nil || emptyReason != "" || emptyCount != 0 {
 		t.Fatalf("expected clean empty list, got q=%v reason=%q count=%d", emptyQ, emptyReason, emptyCount)
 	}
+
+	// Stable order-independent fingerprint, empty for nil, no boundary collision.
+	var nilQ *ExitQuarantine
+	if nilQ.Fingerprint() != "" {
+		t.Fatalf("expected empty fingerprint for nil quarantine, got %q", nilQ.Fingerprint())
+	}
+	qa := NewExitQuarantine([]string{"i-b", "i-a", "i-a"})
+	qb := NewExitQuarantine([]string{"i-a", "i-b"})
+	if qa.Fingerprint() == "" || qa.Fingerprint() != qb.Fingerprint() {
+		t.Fatalf("expected equal order-independent fingerprints, got %q vs %q", qa.Fingerprint(), qb.Fingerprint())
+	}
+	if NewExitQuarantine([]string{"i-a", "bc"}).Fingerprint() == NewExitQuarantine([]string{"i-ab", "c"}).Fingerprint() {
+		t.Fatal("unexpected fingerprint collision across element boundaries")
+	}
 }
 
 func TestExitQuarantineLoaderLifecycleThrottleAndWarnings(t *testing.T) {

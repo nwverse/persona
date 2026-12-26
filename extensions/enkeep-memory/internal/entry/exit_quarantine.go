@@ -2,12 +2,15 @@ package entry
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,7 +26,10 @@ const (
 )
 
 // ExitQuarantine is an immutable exact-ID set checked at outbound exits.
-type ExitQuarantine struct{ ids map[string]struct{} }
+type ExitQuarantine struct {
+	ids map[string]struct{}
+	fp  string
+}
 
 // ParseExitQuarantine parses exit-quarantine.json; invalid payloads fail open with (nil, reason, count).
 func ParseExitQuarantine(raw []byte) (*ExitQuarantine, string, int) {
@@ -54,7 +60,7 @@ func ParseExitQuarantine(raw []byte) (*ExitQuarantine, string, int) {
 	return NewExitQuarantine(*p.IDs), "", len(*p.IDs)
 }
 
-// NewExitQuarantine builds an immutable exact-ID quarantine set.
+// NewExitQuarantine builds an immutable exact-ID quarantine set with a stable fingerprint.
 func NewExitQuarantine(ids []string) *ExitQuarantine {
 	m := make(map[string]struct{}, len(ids))
 	for _, raw := range ids {
@@ -65,7 +71,25 @@ func NewExitQuarantine(ids []string) *ExitQuarantine {
 	if len(m) == 0 {
 		return nil
 	}
-	return &ExitQuarantine{ids: m}
+	sorted := make([]string, 0, len(m))
+	for id := range m {
+		sorted = append(sorted, id)
+	}
+	sort.Strings(sorted)
+	h := sha256.New()
+	for _, id := range sorted {
+		h.Write([]byte(id))
+		h.Write([]byte{'\n'})
+	}
+	return &ExitQuarantine{ids: m, fp: hex.EncodeToString(h.Sum(nil)[:8])}
+}
+
+// Fingerprint returns a stable content hash for cache keys, or "" when nil/empty.
+func (q *ExitQuarantine) Fingerprint() string {
+	if q == nil {
+		return ""
+	}
+	return q.fp
 }
 
 // Has matches exact IDs, stripping only wire prefixes of the same ledger/overview/portrait ID.
