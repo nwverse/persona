@@ -789,8 +789,8 @@ func TestMainFactsProjectSummary(t *testing.T) {
 	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
 	entry := wire.MemoryEntry{ID: "a", Layer: "fact", Status: "active", SourceRef: "project:atlas", Text: "Release on Thursday.", Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "atlas"}}}}
 	c := NewWithSync(h, semanticReadFunc(func(_ wire.MemoryEntriesParams, owner bool) []wire.MemoryEntriesResult {
-		if !owner {
-			t.Fatal("expected owner grant")
+		if owner {
+			t.Error("automatic project recall requested assistant-only access")
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{entry}}}
 	}))
