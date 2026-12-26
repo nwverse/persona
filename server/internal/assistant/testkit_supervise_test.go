@@ -50,7 +50,7 @@ type conclusionFailStore struct {
 }
 
 func (s *conclusionFailStore) PutSetting(ctx context.Context, key string, value any) error {
-	if key == acceptanceKey && s.unavailable.Load() {
+	if key == acceptanceKey && (s.unavailable.Load() || ctx.Err() != nil) {
 		return errors.New("synthetic acceptance store unavailable")
 	}
 	return s.Store.PutSetting(ctx, key, value)

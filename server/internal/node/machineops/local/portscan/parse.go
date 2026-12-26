@@ -8,10 +8,10 @@ import (
 	"strings"
 )
 
-// ParseProcStat parses one Linux /proc/<pid>/stat line:
+// parseProcStat parses one Linux /proc/<pid>/stat line:
 // "pid (comm) state ppid pgrp session tty_nr …".
 // comm may contain spaces and parentheses, so it ends at the last ')'.
-func ParseProcStat(b []byte) (ppid int, tty, cmd string, ok bool) {
+func parseProcStat(b []byte) (ppid int, tty, cmd string, ok bool) {
 	open, end := bytes.IndexByte(b, '('), bytes.LastIndexByte(b, ')')
 	if open < 0 || end < open {
 		return 0, "", "", false
@@ -47,9 +47,9 @@ func isStatSpace(c byte) bool {
 	return c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == '\v' || c == '\f'
 }
 
-// ParseProcNetListen parses Linux /proc/net/tcp or tcp6 contents and invokes visit for each
+// parseProcNetListen parses Linux /proc/net/tcp or tcp6 contents and invokes visit for each
 // LISTEN (state 0A) socket inode with its port and IP address.
-func ParseProcNetListen(data string, visit func(ino uint64, port int, addr string)) {
+func parseProcNetListen(data string, visit func(ino uint64, port int, addr string)) {
 	for i, line := range strings.Split(data, "\n") {
 		f := strings.Fields(line)
 		if i == 0 || len(f) < 10 || f[3] != "0A" {
@@ -67,7 +67,7 @@ func ParseProcNetListen(data string, visit func(ino uint64, port int, addr strin
 		if err != nil || ino == 0 {
 			continue
 		}
-		addr, ok := ProcNetAddr(host)
+		addr, ok := procNetAddr(host)
 		if !ok {
 			continue
 		}
@@ -75,8 +75,8 @@ func ParseProcNetListen(data string, visit func(ino uint64, port int, addr strin
 	}
 }
 
-// ProcNetAddr decodes a hex IPv4 or IPv6 address from /proc/net/tcp{,6}.
-func ProcNetAddr(h string) (string, bool) {
+// procNetAddr decodes a hex IPv4 or IPv6 address from /proc/net/tcp{,6}.
+func procNetAddr(h string) (string, bool) {
 	if len(h) != 8 && len(h) != 32 {
 		return "", false
 	}
@@ -91,8 +91,8 @@ func ProcNetAddr(h string) (string, bool) {
 	return ip.String(), true
 }
 
-// ParsePs parses `ps -Ao pid=,ppid=,tty=,comm=` output.
-func ParsePs(out string) map[int]Proc {
+// parsePs parses `ps -Ao pid=,ppid=,tty=,comm=` output.
+func parsePs(out string) map[int]Proc {
 	procs := map[int]Proc{}
 	for line := range strings.SplitSeq(out, "\n") {
 		f := strings.Fields(line)
@@ -117,8 +117,8 @@ func ParsePs(out string) map[int]Proc {
 	return procs
 }
 
-// ParseLsof parses `lsof -Fpcn` output: "p<pid>", "c<command>", "n<addr>:<port>".
-func ParseLsof(out string) []Listener {
+// parseLsof parses `lsof -Fpcn` output: "p<pid>", "c<command>", "n<addr>:<port>".
+func parseLsof(out string) []Listener {
 	var ls []Listener
 	pid, cmd := 0, ""
 	for line := range strings.SplitSeq(out, "\n") {

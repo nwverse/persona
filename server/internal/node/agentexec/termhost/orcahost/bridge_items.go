@@ -3,6 +3,7 @@ package orcahost
 import (
 	"cmp"
 	"context"
+	"encoding/base64"
 	"errors"
 	"slices"
 	"strconv"
@@ -577,4 +578,83 @@ func (b *Bridge) item(ctx context.Context, orca, id string) (any, error) {
 		}
 	}
 	return nil, gone
+}
+
+// maxJournalImageBytes bounds decoded inline data: URLs served by session.image, matching orca.Pictures.
+const maxJournalImageBytes = 32 << 20
+
+// image answers session.image for a user image-ref block in Orca's journal: reads a local path or file:// URL through
+// b.local.Pictures, or decodes an inline data:image/...;base64 URL. Remote URLs and missing files return not_found.
+func (b *Bridge) image(ctx context.Context, orca, id string) (*proto.Image, error) {
+	gone := &rpc.Error{Code: "not_found", Message: "no image " + id}
+	place, _, _ := strings.Cut(id, "#")
+	seq, err := strconv.ParseInt(place, 10, 64)
+	if err != nil || seq <= 0 {
+		return nil, gone
+	}
+	j := &chatJournal{c: b.c, orca: orca}
+	if _, err := j.read(ctx, "tail", 0, 1); err != nil {
+		return nil, orcaWriteErr(err)
+	}
+	rows, _, err := j.forward(ctx, seq-1, min(seq, j.live), rangeItems)
+	if err != nil {
+		return nil, orcaWriteErr(err)
+	}
+	for i, row := range rows {
+		if !row.Shortened || row.Sequence != seq {
+			continue
+		}
+		whole, err := b.c.JournalRow(ctx, orca, row.ItemID)
+		switch {
+		case orcart.IsCode(err, "method_not_found") || orcart.IsCode(err, "method_not_supported"):
+		case err != nil:
+			return nil, orcaWriteErr(err)
+		case whole != nil:
+			rows[i] = *whole
+		}
+	}
+	images := map[string]orcart.JournalBlock{}
+	chatItems(rows, itemOptions{
+		whole:  true,
+		images: images,
+		shown:  func(row orcart.JournalItem) bool { return row.Sequence == seq },
+	})
+	block, ok := images[id]
+	if !ok {
+		return nil, gone
+	}
+	if img, ok := decodeDataImage(block.URL); ok {
+		return img, nil
+	}
+	if p := blockLocalPath(block); p != "" && b.local != nil {
+		if imgs := b.local.Pictures([]string{p}); len(imgs) > 0 {
+			return &imgs[0], nil
+		}
+	}
+	return nil, gone
+}
+
+func decodeDataImage(raw string) (*proto.Image, bool) {
+	raw = strings.TrimSpace(raw)
+	if len(raw) < len("data:image/") || !strings.EqualFold(raw[:len("data:")], "data:") {
+		return nil, false
+	}
+	header, payload, ok := strings.Cut(raw[len("data:"):], ",")
+	if !ok {
+		return nil, false
+	}
+	mime, enc, hasEnc := strings.Cut(header, ";")
+	mime = strings.ToLower(strings.TrimSpace(mime))
+	if !hasEnc || !strings.EqualFold(strings.TrimSpace(enc), "base64") || !strings.HasPrefix(mime, "image/") {
+		return nil, false
+	}
+	payload = strings.TrimSpace(payload)
+	if payload == "" || len(payload) > base64.StdEncoding.EncodedLen(maxJournalImageBytes) {
+		return nil, false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil || len(decoded) == 0 || len(decoded) > maxJournalImageBytes {
+		return nil, false
+	}
+	return &proto.Image{Mime: mime, Data: base64.StdEncoding.EncodeToString(decoded)}, true
 }

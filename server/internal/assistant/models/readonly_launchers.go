@@ -24,8 +24,14 @@ func (c *Component) ReadonlyLaunchersOn(ctx context.Context, machineID, claudeVe
 		if l.Name == "" || seen[l.Name] {
 			continue
 		}
-		if ReplacementReadonlyCompatible(l.Name, l.AgentType, l.Source) &&
-			(l.AgentType == "claude" || l.AgentType == "codex" || (l.AgentType == "agy" && compat.Source(l.Source) == proto.HostAgy)) {
+		// An explicitly unsupported entry (including the built-in claude/codex/agy families) and an external adapter
+		// never qualifies, whichever compatibility branch would otherwise match it.
+		if l.ReadonlyUnsupported || isExternalAdapterLauncher(l.Launcher) {
+			continue
+		}
+		if (ReplacementReadonlyCompatible(l.Name, l.AgentType, l.Source) &&
+			(l.AgentType == "claude" || l.AgentType == "codex" || (l.AgentType == "agy" && compat.Source(l.Source) == proto.HostAgy))) ||
+			enforcesReadonlyLauncher(l.Name, l.AgentType, l.Source, l.EnforceReadonly, l.ReadonlyUnsupported) {
 			seen[l.Name] = true
 			matched = append(matched, l)
 		}

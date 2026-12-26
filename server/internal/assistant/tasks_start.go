@@ -1212,8 +1212,6 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 	return stopped, nil
 }
 
-func isNoTerminalStopError(err error) bool { return taskapp.IsNoTerminalStopError(err) }
-
 // todoAgentReleaser is the store's letting go of one agent link (released_at only); a store without it keeps that in
 // memory only.
 type todoAgentReleaser interface {

@@ -405,4 +405,169 @@ class AgentsBotsTest {
         assertEquals(listOf("mybot"), model.page.value.bots?.rows?.map { it.name })
         assertTrue(emitted.none { it.list.groups.flatMap { g -> g.rows }.any { row -> row.session.key == botHome.key } })
     }
+
+    @Test fun quickFilterCountsStayEqualAcrossEveryFilterWithWaitingWorkingAndIdleBots() = runTest {
+        val waitingBot = bot("Research bot", AgentBotStatus.NeedsYou, needsYou = 1, ask = "Approve?")
+        val workingBot = bot("mybot", AgentBotStatus.Working)
+        val idleBot = bot("Release bot", AgentBotStatus.Idle, preview = "All caught up")
+        val waitingHome = Session(
+            "laptop", "chat-Research bot", title = "Research bot", state = "needs_you", paneId = "herdr:1:1",
+            cwd = "/home/example/bots/research", repoRoot = "/home/example/bots/research", worktree = "/home/example/bots/research",
+            bot = SessionBot("b-research", "Research bot", home = true),
+        )
+        val workingHome = Session(
+            "laptop", "chat-mybot", title = "mybot", state = "working", paneId = "herdr:1:2",
+            cwd = "/home/example/bots/mybot", repoRoot = "/home/example/bots/mybot", worktree = "/home/example/bots/mybot",
+            bot = SessionBot("b-mybot", "mybot", home = true),
+        )
+        val idleHome = Session(
+            "laptop", "chat-Release bot", title = "Release bot", state = "idle",
+            cwd = "/home/example/bots/release", repoRoot = "/home/example/bots/release", worktree = "/home/example/bots/release",
+            bot = SessionBot("b-release", "Release bot", home = true),
+        )
+        val uncoveredBotHome = Session(
+            "laptop", "chat-Ghost", title = "Ghost", state = "working",
+            cwd = "/home/example/bots/ghost", repoRoot = "/home/example/bots/ghost", worktree = "/home/example/bots/ghost",
+            bot = SessionBot("b-ghost", "Ghost", home = true),
+        )
+        val ordinaryWaiting = Session("laptop", "ask-1", title = "Approve deploy", state = "needs_you", cwd = "/home/example/site")
+        val ordinaryWorking = Session("laptop", "work-1", title = "Fix login", state = "working", paneId = "herdr:1:3", cwd = "/home/example/site")
+        val ordinaryBg = Session("laptop", "bg-1", title = "Watch build", state = "working", backgroundWaiting = true, cwd = "/home/example/site")
+        val ordinaryUnread = Session("laptop", "done-1", title = "Finished tests", state = "unread", cwd = "/home/example/site")
+        val ordinaryFeishu = Session("laptop", "lark-1", title = "Team chat", state = "idle", paneId = "botmux:1", spaceKind = "botmux", cwd = "/home/example/site")
+        val allSessions = listOf(waitingHome, workingHome, idleHome, uncoveredBotHome, ordinaryWaiting, ordinaryWorking, ordinaryBg, ordinaryUnread, ordinaryFeishu)
+        val botsService = FakeBots(listOf(waitingBot, workingBot, idleBot))
+        val deps = agentsDependencies(allSessions, listOf(Machine("laptop", "Laptop", online = true)))
+        val model = AgentsViewModel(deps.sessions(), deps.interactions(), deps.connection(), deps.sender(), deps.preferences(),
+            botService = botsService, initialBotsShown = true)
+        models += model
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { model.page.collect {} }
+        runCurrent()
+
+        val expectedCounts = mapOf(
+            AgentQuickFilter.NeedsYou to 1,
+            AgentQuickFilter.Unread to 1,
+            AgentQuickFilter.Working to 2, // ordinaryWorking + uncoveredBotHome; excludes covered workingHome
+            AgentQuickFilter.BackgroundWaiting to 1,
+            AgentQuickFilter.Feishu to 1,
+            AgentQuickFilter.Terminal to 1, // ordinaryWorking only; excludes covered waitingHome & workingHome
+        )
+        for (grouping in listOf(AgentGrouping.Repo, AgentGrouping.Recent)) {
+            model.grouping(grouping)
+            runCurrent()
+            for (filter in AgentQuickFilter.entries) {
+                model.filter(filter)
+                runCurrent()
+                val page = model.page.value
+                assertEquals("${grouping.name}/${filter.name}: counts stay equal", expectedCounts, page.list.counts)
+                assertEquals("${grouping.name}/${filter.name}: allCount stays equal", 6, page.allCount)
+                val drawnIds = page.list.groups.flatMap { it.rows }.map { it.id }.toSet()
+                if (filter == AgentQuickFilter.Working) {
+                    assertTrue("uncovered bot stays in Working list", uncoveredBotHome.key.path in drawnIds)
+                    assertFalse("covered working bot stays out of Working list", workingHome.key.path in drawnIds)
+                }
+            }
+        }
+        // Range All keeps the same filter-independent counts when an offline bot Home Chat sits in history.
+        val offlineIdleBot = bot("Offline bot", AgentBotStatus.Idle)
+        val offlineBotHome = Session("laptop", "chat-Offline bot", title = "Offline bot", state = "offline", status = "stopped", paneId = "herdr:1:9",
+            cwd = "/home/example/bots/offline", bot = SessionBot("b-offline", "Offline bot", home = true))
+        val offlineDeps = agentsDependencies(allSessions + offlineBotHome, listOf(Machine("laptop", "Laptop", online = true)))
+        val offlineModel = AgentsViewModel(offlineDeps.sessions(), offlineDeps.interactions(), offlineDeps.connection(), offlineDeps.sender(), offlineDeps.preferences(),
+            botService = FakeBots(listOf(waitingBot, workingBot, idleBot, offlineIdleBot)), initialBotsShown = true)
+        models += offlineModel
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { offlineModel.page.collect {} }
+        runCurrent()
+        offlineModel.range(AgentRange.All)
+        runCurrent()
+        val rangeAllCounts = offlineModel.page.value.list.counts
+        assertEquals("offline covered bot Home Chat excluded from Terminal count under All", 1, rangeAllCounts[AgentQuickFilter.Terminal])
+        offlineModel.filter(AgentQuickFilter.NeedsYou)
+        runCurrent()
+        assertEquals("range All counts stay equal under NeedsYou", rangeAllCounts, offlineModel.page.value.list.counts)
+    }
+
+    @Test fun pagedCountsAndMachineCountsStayEqualAcrossQuickFiltersWithBots() = runTest {
+        val waitingBot = bot("Research bot", AgentBotStatus.NeedsYou, needsYou = 1, ask = "Approve?")
+        val workingBot = bot("mybot", AgentBotStatus.Working)
+        val idleBot = bot("Release bot", AgentBotStatus.Idle)
+        val waitingHome = Session("laptop", "chat-Research bot", title = "Research bot", state = "needs_you", paneId = "herdr:1:1",
+            bot = SessionBot("b-research", "Research bot", home = true))
+        val workingHome = Session("laptop", "chat-mybot", title = "mybot", state = "working", paneId = "herdr:1:2",
+            bot = SessionBot("b-mybot", "mybot", home = true))
+        val idleHome = Session("laptop", "chat-Release bot", title = "Release bot", state = "idle",
+            bot = SessionBot("b-release", "Release bot", home = true))
+        val ordinaryWorking = Session("laptop", "work-1", title = "Fix login", state = "working", paneId = "herdr:1:3")
+        val ordinaryWaiting = Session("laptop", "ask-1", title = "Approve deploy", state = "needs_you")
+        val hubCounts = persona.core.contracts.api.SessionListCounts(
+            total = 5,
+            state = mapOf("needs_you" to 2, "working" to 2, "idle" to 1),
+            machine = mapOf("laptop" to 5),
+        )
+        val status = kotlinx.coroutines.flow.MutableStateFlow(
+            persona.core.contracts.api.SessionListStatus(paged = true, loaded = true, total = 5, counts = hubCounts, machineCounts = hubCounts),
+        )
+        val sessionsRepo = object : persona.core.contracts.api.SessionsRepository {
+            override val machines = kotlinx.coroutines.flow.MutableStateFlow(listOf(Machine("laptop", "Laptop", online = true)))
+            override val sessions = kotlinx.coroutines.flow.MutableStateFlow(listOf(waitingHome, workingHome, idleHome, ordinaryWorking, ordinaryWaiting))
+            override val listStatus = status
+            override suspend fun refresh() = Unit
+        }
+        val deps = agentsDependencies(sessionsRepo.sessions.value, sessionsRepo.machines.value)
+        val model = AgentsViewModel(sessionsRepo, deps.interactions(), deps.connection(), deps.sender(), deps.preferences(),
+            botService = FakeBots(listOf(waitingBot, workingBot, idleBot)), initialBotsShown = true)
+        models += model
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { model.page.collect {} }
+        runCurrent()
+
+        val onAll = model.page.value
+        assertEquals(2, onAll.allCount)
+        assertEquals(1, onAll.list.counts[AgentQuickFilter.Working])
+        assertEquals(1, onAll.list.counts[AgentQuickFilter.NeedsYou])
+        assertEquals(1, onAll.list.counts[AgentQuickFilter.Terminal])
+        assertEquals(2, onAll.machineTotal)
+        assertEquals(mapOf("laptop" to 2), onAll.machineCounts.associate { it.machine.id to it.count })
+
+        for (filter in listOf(AgentQuickFilter.NeedsYou, AgentQuickFilter.Working, AgentQuickFilter.Terminal)) {
+            model.filter(filter)
+            runCurrent()
+            val page = model.page.value
+            assertEquals("${filter.name}: paged counts stay equal", onAll.list.counts, page.list.counts)
+            assertEquals("${filter.name}: paged allCount stays equal", onAll.allCount, page.allCount)
+            assertEquals("${filter.name}: paged machineTotal stays equal", onAll.machineTotal, page.machineTotal)
+            assertEquals("${filter.name}: paged machineCounts stay equal", onAll.machineCounts, page.machineCounts)
+        }
+    }
+
+    @Test fun needsYouRowsAndSidebarExclusionStayEqualAcrossFiltersWhenNonWaitingBotHasPendingCard() = runTest {
+        val waitingBot = bot("Research bot", AgentBotStatus.NeedsYou, needsYou = 1, ask = "Approve?")
+        val workingBot = bot("mybot", AgentBotStatus.Working)
+        val waitingHome = Session("laptop", "chat-Research bot", title = "Research bot", state = "needs_you",
+            bot = SessionBot("b-research", "Research bot", home = true))
+        val workingHomeWithCard = Session("laptop", "chat-mybot", title = "mybot", state = "needs_you",
+            bot = SessionBot("b-mybot", "mybot", home = true))
+        val ordinaryWaiting = Session("laptop", "ask-1", title = "Approve deploy", state = "needs_you")
+        val card = persona.core.contracts.Interaction(id = "ix-1", machineId = "laptop", sessionId = "chat-mybot", kind = "permission")
+        val deps = agentsDependencies(listOf(waitingHome, workingHomeWithCard, ordinaryWaiting), listOf(Machine("laptop", "Laptop", online = true)))
+        val model = AgentsViewModel(deps.sessions(), deps.interactions(), deps.connection(), deps.sender(), deps.preferences(),
+            botService = FakeBots(listOf(waitingBot, workingBot)), initialBotsShown = true)
+        models += model
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { model.page.collect {} }
+        runCurrent()
+
+        val allPage = model.page.value
+        val allNeedsYou = agentNeedsYouRows(listOf(card), allPage.sessions, allPage.settings.copy(quick = AgentQuickFilter.All, query = "")) { false }
+        assertEquals(listOf("agent:laptop/ask-1"), allNeedsYou.map { it.id })
+
+        model.filter(AgentQuickFilter.NeedsYou)
+        runCurrent()
+        val needsYouPage = model.page.value
+        assertEquals("quick filter counts stay identical", allPage.list.counts, needsYouPage.list.counts)
+        val needsYouRowsUnderFilter = agentNeedsYouRows(listOf(card), needsYouPage.sessions, needsYouPage.settings.copy(quick = AgentQuickFilter.All, query = "")) { false }
+        assertEquals("Needs you section rows stay identical under NeedsYou filter", allNeedsYou.map { it.id }, needsYouRowsUnderFilter.map { it.id })
+        // Drawn rows under NeedsYou stay as #42107 made them: workingBot has no row in Bots under NeedsYou, so its chat stays reachable in the list.
+        val drawnIds = needsYouPage.list.groups.flatMap { it.rows }.map { it.id }.toSet()
+        assertTrue("non-waiting bot Home Chat stays drawn under NeedsYou", workingHomeWithCard.key.path in drawnIds)
+        assertFalse("waiting bot Home Chat stays omitted under NeedsYou", waitingHome.key.path in drawnIds)
+    }
 }

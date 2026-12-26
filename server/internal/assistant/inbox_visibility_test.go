@@ -446,15 +446,6 @@ func TestInboxVisibilityTriageAndReplyVetoBeforeModel(t *testing.T) {
 	})
 }
 
-type visibilityPreflightExtensions struct {
-	*policyExtensions
-	tools map[string]bool
-}
-
-func (e *visibilityPreflightExtensions) InboxVisibilityPreflight(name string) bool {
-	return e.tools[name]
-}
-
 func TestInboxVisibilityDraftVetoBeforeModel(t *testing.T) {
 	for _, persistent := range []bool{false, true} {
 		t.Run(map[bool]string{false: "current configuration", true: "persistent marker"}[persistent], func(t *testing.T) {

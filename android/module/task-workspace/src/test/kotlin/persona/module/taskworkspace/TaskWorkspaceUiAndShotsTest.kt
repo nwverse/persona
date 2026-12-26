@@ -1086,8 +1086,8 @@ class TaskWorkspaceUiAndShotsTest {
                         OkrSeriesStateWire(
                             series = OkrMetricSeriesWire(id = "s_prod", metricId = "m_p95", rawRole = "primary"),
                             baseline = 640.0,
-                            current = 640.0,
-                            netChange = 0.0,
+                            current = null,
+                            netChange = null,
                             rawMeasurementTrust = "missing",
                             rawTargetStatus = "no_measurement",
                             rawFreshnessState = "missing",
@@ -1118,6 +1118,90 @@ class TaskWorkspaceUiAndShotsTest {
             }
         }
 
+        rule.onNodeWithTag("task-workspace-okr-freshness", useUnmergedTree = true)
+            .assertIsDisplayed()
+            .assertTextEquals("No data")
+        rule.onNodeWithTag("task-workspace-okr-current-value", useUnmergedTree = true)
+            .assertIsDisplayed()
+            .assertTextEquals("—")
+        rule.onNodeWithTag("task-workspace-okr-baseline-value", useUnmergedTree = true)
+            .assertIsDisplayed()
+            .assertTextEquals("640 ms")
+        rule.onNodeWithTag("task-workspace-okr-delta-value", useUnmergedTree = true)
+            .assertIsDisplayed()
+            .assertTextEquals("—")
+    }
+
+    @Config(sdk = [35], qualifiers = "en-w360dp-h780dp-xhdpi")
+    @Test
+    fun okrScalarHeaderShowsIncomparableAndHidesFallbackOnDefinitionMigrationWithoutTarget() {
+        val migratedBoard = OkrBoardWire(
+            directionId = "dir_mobile",
+            tenureId = "ten_1",
+            controls = OkrControlsWire(uiVisible = true, targetAccepted = true, collectionAuthorized = true),
+            cycle = OkrCycleSnapshotWire(
+                cycle = OkrCycleWire(
+                    id = "cyc_q4",
+                    directionId = "dir_mobile",
+                    tenureId = "ten_1",
+                    title = "Q4 Mobile Latency",
+                    rawPhase = "tracking",
+                    periodStart = "2026-10-01T00:00:00Z",
+                    periodEnd = "2026-12-31T00:00:00Z",
+                    rawStatus = "active",
+                ),
+            ),
+            metrics = listOf(
+                OkrMetricBoardWire(
+                    metric = OkrMetricSpecWire(
+                        id = "m_p95",
+                        directionId = "dir_mobile",
+                        title = "Cold start P95",
+                        unit = "ms",
+                        rawDirection = "lower_is_better",
+                        baseline = 640.0,
+                        target = null,
+                    ),
+                    primarySeriesId = "s_prod",
+                    series = listOf(
+                        OkrSeriesStateWire(
+                            series = OkrMetricSeriesWire(id = "s_prod", metricId = "m_p95", rawRole = "primary"),
+                            baseline = 640.0,
+                            current = 640.0,
+                            netChange = 0.0,
+                            rawMeasurementTrust = "definition_changed",
+                            rawTargetStatus = "not_configured",
+                            rawFreshnessState = "missing",
+                            rawCollectionState = "active",
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        rule.setContent {
+            PersonaTheme(darkTheme = false, reduceMotion = true) {
+                Box(Modifier.width(360.dp).height(780.dp).background(PersonaTheme.palette.background)) {
+                    DirectionOkrBoardCard(
+                        okr = DirectionOkrUiState(
+                            directionId = "dir_mobile",
+                            boardOutcome = TaskWorkspaceOutcome.Loaded(migratedBoard),
+                            lastBoard = migratedBoard,
+                            selectedMetricId = "m_p95",
+                        ),
+                        onRefresh = {},
+                        onSelectMetric = {},
+                        onTogglePresentation = {},
+                        onGoToPage = {},
+                        onReloadLatestPresentation = {},
+                    )
+                }
+            }
+        }
+
+        rule.onNodeWithTag("task-workspace-okr-target-status", useUnmergedTree = true)
+            .assertIsDisplayed()
+            .assertTextEquals("Incomparable")
         rule.onNodeWithTag("task-workspace-okr-current-value", useUnmergedTree = true)
             .assertIsDisplayed()
             .assertTextEquals("—")
