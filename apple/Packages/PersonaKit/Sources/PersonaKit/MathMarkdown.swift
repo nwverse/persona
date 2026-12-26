@@ -58,6 +58,7 @@ public nonisolated enum MathMarkdown {
             }
             if let tex = displayed {
                 out += ["```" + Self.fence, tex, "```"]
+                table = nil
                 continue
             }
             out.append(inline(line))
@@ -162,11 +163,12 @@ public nonisolated enum MathMarkdown {
     /// Whether the table `depth` quote markers deep goes on with `t`: until a blank line or one that starts another block.
     private static func goesOn(_ depth: Int, _ t: String) -> Bool {
         let (quotes, rest) = CJKEmphasis.unquoted(t)
-        return quotes == depth && !rest.isEmpty && AnswerParts.atxLevel(rest) == nil && CJKEmphasis.listContent(rest) == nil
+        return quotes == depth && !rest.isEmpty && AnswerParts.atxLevel(rest) == nil && !AnswerParts.isThematicBreak(rest)
+            && CJKEmphasis.listContent(rest) == nil
     }
 
-    /// A table's row, each cell rewritten on its own. A cell ends at every `|` that is not escaped, in code too, as GFM
-    /// and the web read it.
+    /// A table's row, each cell rewritten on its own. A cell ends at every `|` without a backslash right before it, in code
+    /// too, as the app's parser (cmark-gfm) reads it.
     private static func row(_ line: String) -> String {
         var out = "", cell = "", escaped = false
         for ch in line {
@@ -176,7 +178,7 @@ public nonisolated enum MathMarkdown {
             } else {
                 cell.append(ch)
             }
-            escaped = ch == "\\" && !escaped
+            escaped = ch == "\\"
         }
         return out + inline(cell)
     }

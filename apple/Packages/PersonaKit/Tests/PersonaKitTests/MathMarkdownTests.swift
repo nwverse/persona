@@ -51,7 +51,6 @@ struct MathMarkdownTests {
             "- | Cost ($) | Gain/$ |\n  |---|---|\n  | a ($) | b/$ |",
             "Prices:\n| Cost ($) | Gain/$ |\n| :-- | --: |\n| `a ($)` | b/$ |",
             "$a | b$\n---|---\n$c | d$",
-            "| a | b |\n\(divider)\n| `x ($) | y/$` |", // a `|` ends a cell in code too
         ] {
             #expect(MathMarkdown.rewrite(table) == table, "\(table)")
         }
@@ -60,6 +59,7 @@ struct MathMarkdownTests {
     @Test func aFormulaInATableCellIsStillOne() {
         let md = "| Area | **Cost ($)** | Note |\n|---|---|---|\n| $x^2$ | **is $y$ now** | per/$ |\n| \\(z\\) | $5 | $6 |"
         #expect(MathMarkdown.rewrite(md) == "| Area | **Cost ($)** | Note |\n|---|---|---|\n| \(img("x^2")) | **is** \(img("y")) **now** | per/$ |\n| \(img("z")) | $5 | $6 |")
+        #expect(MathMarkdown.rewrite("| a | b |\n|---|---|\n| `x | $y$` |") == "| a | b |\n|---|---|\n| `x | \(img("y"))` |", "a `|` ends a cell in code too")
         // An escaped `|` does not end a cell.
         #expect(MathMarkdown.rewrite("| a | b |\n|---|---|\n| $p\\|q$ | c |") == "| a | b |\n|---|---|\n| \(img("p\\|q")) | c |")
     }
@@ -67,11 +67,12 @@ struct MathMarkdownTests {
     @Test func aPipeOutsideATableIsPartOfTheFormula() {
         #expect(MathMarkdown.rewrite("so $|x|$ holds") == "so \(img("|x|")) holds")
         #expect(MathMarkdown.rewrite("$|x|$") == "```math\n|x|\n```")
-        for after in ["\n$|x|$ again", "- $|x|$ again", "## $|x|$ again", "> $|x|$ again"] { // the table is over
+        for after in ["\n$|x|$ again", "---\n$|x|$ again", "- $|x|$ again", "## $|x|$ again", "> $|x|$ again"] { // the table is over
             let md = "| a | b |\n|---|---|\n| 1 | 2 |\n" + after
             #expect(MathMarkdown.rewrite(md) == md.replacingOccurrences(of: "$|x|$", with: img("|x|")), "\(after)")
         }
         #expect(MathMarkdown.rewrite("| a | b |\n|---|---|\n$$|x|$$").hasSuffix("\n```math\n|x|\n```"))
+        #expect(MathMarkdown.rewrite("| a | b |\n|---|---|\n$$y$$\nwhere $|x|$ holds").hasSuffix("```\nwhere \(img("|x|")) holds"))
         #expect(MathMarkdown.rewrite("| one | two |\n|---|\n$|x|$ here").contains(img("|x|")), "a delimiter row of another width makes no table")
         #expect(MathMarkdown.rewrite("Title | x\n---\n$|x|$ here").contains(img("|x|")), "a heading's underline")
     }
