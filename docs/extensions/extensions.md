@@ -2840,6 +2840,11 @@ assistant's refusals and unavailable responses.
   cold switch is pending. A compiled module that is off keeps its canonical address and can be enabled through
   the existing Modules settings API. An approved package retains the extension's identity and domain settings
   permissions. A dormant address shows its module switch while its extension settings are held.
+- A module can own several of the computers' built-in programs (`builtinext.RegisterBuiltinProgramModule`):
+  `computer-use` has `cua` and `ego`, `phone-extra` has `iphone`. A module with a `host_target` is drawn on that
+  program's entry. Without one, its own card carries `module_lifecycle` and lists its programs in `contributions`.
+  Each program keeps its entry, address and settings, without `module_lifecycle`: clients title an entry that has one
+  after the module. While the module is not loaded, `effective` on each program gives the module's reason.
 - `effective` answers whether the selected assistant can use the capability now. A ready item has `usable: true`,
   `state: ready` and `next_action: none`. Other items include one `reason_code`, a localized `reason` and a suggested
   `next_action`. Reading the catalog never enables anything, grants access or changes settings. Older assistants omit
