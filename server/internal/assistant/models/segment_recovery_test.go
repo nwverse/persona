@@ -406,7 +406,7 @@ func TestSwitchedConversationTakesABackupInItsPrivateProfile(t *testing.T) {
 }
 
 // Whatever the computer lists, the owner configured and the conversation follows: it runs on its own launcher while that
-// is there or can't be judged, on the first substitute that can go on with it, or on the default it follows or that
+// is there and fit or can't be judged, on the first substitute that can go on with it, or on the default it follows or that
 // one's backup. Otherwise nothing is sent. Never on a launcher the owner configured for none of them.
 func TestSwitchedConversationRunsOnlyOnWhatTheOwnerChose(t *testing.T) {
 	fastSegmentWaits(t)

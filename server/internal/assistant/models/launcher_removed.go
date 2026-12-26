@@ -115,10 +115,7 @@ func (c *Component) forgetRemoved(ctx context.Context, reports ...map[string][]p
 
 // launcherRemoved is the record of launcher name, when it was deleted and no managed launcher has the name again.
 func (c *Component) launcherRemoved(ctx context.Context, name string) (removedLauncher, bool) {
-	if _, known := c.StoredLaunchersKnown(ctx); !known || name == "" || name == "claude" {
-		return removedLauncher{}, false
-	}
-	if _, managed := c.ManagedNamed(ctx, name); managed {
+	if stored, known := c.StoredLaunchersKnown(ctx); !known || name == "" || name == "claude" || slices.ContainsFunc(stored, func(l StoredLauncher) bool { return l.Name == name }) {
 		return removedLauncher{}, false
 	}
 	list, err := c.removedLaunchers(ctx)
@@ -191,19 +188,9 @@ func (c *Component) removedInstead(ctx context.Context, t segmentTurn, args i18n
 	if name == "" {
 		return nil, left, nil
 	}
-	if t.askedModel != "" {
-		next, err = c.substituteInstead(ctx, t, name)
-		return next, "", err
-	}
-	next = t.params(false)
-	next["launcher"] = name
-	if err := PreservePermissionMode(next, func() error { return c.ApplyModel(ctx, t.purpose, next) }); err != nil {
-		return nil, "", err
-	}
-	args["to"] = name
-	LeaveLauncherNote(ctx, i18n.T(c.host.Lang(ctx), "assistant-start.launcher_swapped", args))
-	c.host.Logf("[%s] launcher %s was deleted, using the default's %s", t.exec, t.cur.Launcher, name)
-	return next, "", nil
+	t.model, t.effort = "", "" // the default's, as after the move
+	next, err = c.substituteInstead(ctx, t, name, false)
+	return next, "", err
 }
 
 // sideTurn is a message with params to conversation from on machine, which never switched, as a segmentTurn.
