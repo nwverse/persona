@@ -122,7 +122,7 @@ func (h *Manager) ownerRecordPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = view.Close() }()
-	rows, err := view.After(ctx, collection, after, limit+1)
+	rows, err := view.RecordsAfter(ctx, collection, after, limit+1)
 	if err != nil {
 		writeStorageHTTPError(w, r, err)
 		return
@@ -162,7 +162,7 @@ func (h *Manager) ownerRecordExport(w http.ResponseWriter, r *http.Request) {
 	collections := []extension.RecordCollection{only}
 	if only == "" {
 		var err error
-		if collections, err = view.Collections(ctx); err != nil {
+		if collections, err = view.RecordCollections(ctx); err != nil {
 			writeStorageHTTPError(w, r, err)
 			return
 		}
@@ -182,7 +182,7 @@ func (h *Manager) ownerRecordExport(w http.ResponseWriter, r *http.Request) {
 
 func writeOwnerRecords(ctx context.Context, w http.ResponseWriter, view *db.OwnerRecords, collection extension.RecordCollection) error {
 	for after := extension.RecordSequence(0); ; {
-		rows, err := view.After(ctx, collection, after, ownerRecordPage)
+		rows, err := view.RecordsAfter(ctx, collection, after, ownerRecordPage)
 		if err != nil {
 			return err
 		}

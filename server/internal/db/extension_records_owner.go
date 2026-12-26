@@ -108,8 +108,8 @@ func (v *OwnerRecords) Close() error {
 	return nil
 }
 
-// Collections are the space's collections by name.
-func (v *OwnerRecords) Collections(ctx context.Context) ([]extension.RecordCollection, error) {
+// RecordCollections are the space's collections by name.
+func (v *OwnerRecords) RecordCollections(ctx context.Context) ([]extension.RecordCollection, error) {
 	rows, err := v.tx.Query(ctx, `SELECT collection FROM extension_record_heads WHERE space_id=$1 ORDER BY collection COLLATE "C"`, v.spaceID)
 	if err != nil {
 		return nil, err
@@ -117,8 +117,9 @@ func (v *OwnerRecords) Collections(ctx context.Context) ([]extension.RecordColle
 	return pgx.CollectRows(rows, pgx.RowTo[extension.RecordCollection])
 }
 
-// After reads at most limit records of collection past sequence after, in sequence order.
-func (v *OwnerRecords) After(ctx context.Context, collection extension.RecordCollection, after extension.RecordSequence, limit int) ([]extension.StorageRecord, error) {
+// RecordsAfter reads at most limit records of collection past sequence after, in sequence order. It is not named After:
+// the store guard matches methods by name, and every time.Time.After would count as a read of these records.
+func (v *OwnerRecords) RecordsAfter(ctx context.Context, collection extension.RecordCollection, after extension.RecordSequence, limit int) ([]extension.StorageRecord, error) {
 	rows, err := v.tx.Query(ctx, `SELECT record_key,seq,sort_key,value_bytes FROM extension_records
 		WHERE space_id=$1 AND collection=$2 AND seq > $3 ORDER BY seq LIMIT $4`, v.spaceID, collection, int64(after), limit)
 	if err != nil {
