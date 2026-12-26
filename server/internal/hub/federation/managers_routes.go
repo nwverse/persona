@@ -94,8 +94,7 @@ type managerInfo struct {
 	AssistantNewSegment     bool `json:"assistant_new_segment"`
 	AssistantSegments       bool `json:"assistant_segments"`
 	AssistantDirectionClear bool `json:"assistant_direction_clear"`
-	// AssistantTimelineV1 is this manager's history timeline metadata and fold_classes support on its current connection.
-	AssistantTimelineV1 bool `json:"assistant_timeline_v1,omitempty"`
+	AssistantTimelineV1     bool `json:"assistant_timeline_v1"`
 	// UIPlacementsV1 is this manager's private placement read/write support on its current connection.
 	UIPlacementsV1 bool `json:"ui_placements_v1,omitempty"`
 	// TasksContractsV1 is this manager's active Core Task contract.

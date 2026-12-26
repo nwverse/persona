@@ -45,17 +45,15 @@ func decodeRosterRawManagers(t *testing.T, list []ManagerInfo, defaultOwner stri
 	return byID
 }
 
-func assertRosterTimelineField(t *testing.T, raw map[string]any, id string, wantPresent bool) {
+func assertRosterTimelineField(t *testing.T, raw map[string]any, id string, want bool) {
 	t.Helper()
 	val, present := raw["assistant_timeline_v1"]
-	if present != wantPresent {
-		t.Fatalf("manager %q assistant_timeline_v1 present = %v (val=%v), want %v; raw=%v", id, present, val, wantPresent, raw)
+	if !present {
+		t.Fatalf("manager %q assistant_timeline_v1 missing, want explicit %t; raw=%v", id, want, raw)
 	}
-	if wantPresent {
-		got, ok := val.(bool)
-		if !ok || !got {
-			t.Fatalf("manager %q assistant_timeline_v1 = %#v, want true", id, val)
-		}
+	got, ok := val.(bool)
+	if !ok || got != want {
+		t.Fatalf("manager %q assistant_timeline_v1 = %#v, want %t", id, val, want)
 	}
 }
 
@@ -88,7 +86,7 @@ func TestManagerRosterAssistantTimelineCapability(t *testing.T) {
 		assertRosterTimelineField(t, raw["work"], "work", false)
 	})
 
-	t.Run("legacy_and_offline_omitted", func(t *testing.T) {
+	t.Run("legacy_and_offline_explicit_false", func(t *testing.T) {
 		legacyOnline := ManagerInfo{ID: "legacy", Name: "Legacy", Online: true}
 		ApplyManagerCapabilities(&legacyOnline, nil)
 		if legacyOnline.AssistantTimelineV1 || !legacyOnline.NeedsUpdate {
