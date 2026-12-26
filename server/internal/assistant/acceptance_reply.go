@@ -404,6 +404,9 @@ func (s *Service) appendUserCheckFeedbackFeedOnce(ctx context.Context, conversat
 	if fresh {
 		return it, nil
 	}
+	if have, _ := s.feedItem(ctx, id); have != nil {
+		return *have, nil
+	}
 	return FeedItem{ID: id, Conversation: conversation, At: round.At.UTC(), Kind: feedRouted, Ref: todoID, Body: raw}, nil
 }
 

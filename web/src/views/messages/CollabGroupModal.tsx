@@ -2,6 +2,7 @@
 // The hub adds the owner. A new group receives neither conversation history nor permission to start work.
 import { useEffect, useMemo, useState } from "react";
 import { t } from "../../i18n";
+import { botRowKeys, omitListedBotHomes } from "../../lib/agent-bot";
 import { providerLabel, refreshAgentSessions, useAgentList, type AgentSession } from "../../lib/agents";
 import { errorText } from "../../lib/api";
 import { COLLAB_SEATS, createCollabGroup, type CollabMemberInput, type CollabSeatId } from "../../lib/collab";
@@ -49,7 +50,8 @@ export function seatCandidates(
   };
   for (const s of conversations) if (!s.deleted && !s.archived) add(s, "persona");
   const persona = new Set(conversations.map((s) => `${s.machine_id}/${s.session_id}`));
-  for (const s of collectCodingSessions(sessions, summaries)) {
+  const ensembleBotKeys = botRowKeys(personal.filter((s) => s.id && s.canSend));
+  for (const s of omitListedBotHomes(collectCodingSessions(sessions, summaries), ensembleBotKeys)) {
     if (s.machine_id && !persona.has(`${s.machine_id}/${s.session_id}`)) add(s, "coding");
   }
   for (const s of personal) {
@@ -134,10 +136,11 @@ export function CollabGroupModal({ open, initialMemberKey, onClose, onCreated }:
   }, [candidates, kept]);
   const found = useMemo(() => {
     const persona = new Set(conversations.map((s) => `${s.machine_id}/${s.session_id}`));
-    return eligibleCodingSessions(hub.finds.map((f) => f.s))
+    const ensembleBotKeys = botRowKeys(personal.sessions.filter((s) => s.id && s.canSend));
+    return omitListedBotHomes(eligibleCodingSessions(hub.finds.map((f) => f.s)), ensembleBotKeys)
       .filter((s) => s.machine_id && !persona.has(`${s.machine_id}/${s.session_id}`))
       .map((s) => seatCandidate(s, "coding"));
-  }, [hub.finds, conversations]);
+  }, [hub.finds, conversations, personal.sessions]);
   const byKey = useMemo(() => new Map([...found, ...listed].map((c) => [c.key, c])), [found, listed]);
   const query = search.trim().toLowerCase();
   const visible = useMemo(() => {

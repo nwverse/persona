@@ -431,7 +431,7 @@ describe("the model panel's columns", () => {
     // the row names the model and what it takes, never the provider the left column already says
     expect(label(rows()[0])).toBe("GPT-5.5");
     expect(rows()[0].textContent).not.toContain("Claude Code");
-    expect(rows()[0].querySelector("[data-row-id]")).toBeNull(); // the id is the name, but for its letters' case
+    expect(rows()[0].querySelector("[data-row-id]")).toBeNull(); // rows never render a third-line model ID (#42079)
   });
 
   it("groups models by series (Orchestrator under Gemini, GPT-OSS under GPT) with Other for unrecognized rows in three-column mode", async () => {
@@ -563,7 +563,7 @@ describe("the model panel's columns", () => {
     ]);
   });
 
-  it("an Agent's Claude Code default entry: Default model, the model it runs now on its second line and its id under it; the effort column names that model", async () => {
+  it("an Agent's Claude Code default entry: Default model, the model it runs now on its second line and its id in tooltips; the effort column names that model", async () => {
     const list: LauncherModels = { agent: "claude", models: [
       { id: "default", name: "Default (recommended)", default: true, resolved: "claude-opus-5-5", efforts: ["low", "medium", "high"] },
       { id: "opus", name: "Opus 5.5", resolved: "claude-opus-5-5", efforts: ["low", "medium", "high"] },
@@ -576,8 +576,12 @@ describe("the model panel's columns", () => {
     const entry = rows().find((r) => r.dataset.panelRow === "model:claude\ndefault")!;
     expect(label(entry)).toBe(t("ui-modelpanel.default_row"));
     expect(entry.querySelector("[data-row-description]")?.textContent).toBe(t("ui-modelpanel.default_row_runs", { model: "Opus 5.5" }));
-    expect(entry.querySelector("[data-row-id]")?.textContent).toBe("claude-opus-5-5");
-    expect(document.body.querySelector("[data-panel-levels-model]")?.textContent).toBe("Opus 5.5");
+    expect(entry.querySelector("[data-row-id]")).toBeNull();
+    expect(entry.title).toBe("claude-opus-5-5");
+    expect(entry.querySelector<HTMLElement>(".truncate")?.title).toBe("claude-opus-5-5");
+    const levelModel = document.body.querySelector<HTMLElement>("[data-panel-levels-model]")!;
+    expect(levelModel.textContent).toBe("Opus 5.5");
+    expect(levelModel.title).toBe("Opus 5.5 (claude-opus-5-5)");
   });
 });
 

@@ -197,12 +197,8 @@ func shellFirstWord(cmd string) string {
 // assignmentRe is a shell word that sets a variable for the command after it.
 var assignmentRe = lazyre.New(`^[A-Za-z_][A-Za-z0-9_]*=`)
 
-// checkCommandPaths: the program each generated file runs exists and can be run. A file moved or removed under a
+// checkCommandPathsIn: the program each generated file runs exists and can be run. A file moved or removed under a
 // running node (a redeploy to another path) leaves hooks that fail on every call.
-func checkCommandPaths(dir string) Check {
-	return checkCommandPathsIn(dir, i18n.Default)
-}
-
 func checkCommandPathsIn(dir string, lang i18n.Lang) Check {
 	c := Check{Name: "command-paths", Items: []string{}}
 	files := []string{"claude-settings.json", "assistant-settings.json", "mcp.json"}

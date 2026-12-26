@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -101,6 +102,7 @@ func (s *Service) recordCustodyResolvedLaunch(ctx context.Context, machine, sess
 	}
 	s.fleet.subagents[key] = cur
 	s.fleet.subagentsMu.Unlock()
+	channelpace.RecheckOwnershipSession(ctx, handlerHost{s}, machine, session)
 	raw, err := json.Marshal(r)
 	if meta.ParentSession == "" || err != nil {
 		return

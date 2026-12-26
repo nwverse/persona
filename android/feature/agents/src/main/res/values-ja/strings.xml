@@ -299,6 +299,12 @@
     <string name="agents_new_parent">上の階層へ</string>
     <string name="agents_new_no_subdirectories">このディレクトリにはサブフォルダがありません</string>
     <string name="agents_new_git_repo">Gitリポジトリ</string>
+    <string name="agents_workspace_choose">ワークスペースを選択</string>
+    <string name="agents_workspace_change">ワークスペースを変更</string>
+    <string name="agents_workspace_search">プロジェクト、ブランチ、フォルダ、エンジンで検索</string>
+    <string name="agents_workspace_no_match">一致するワークスペースがありません。プロジェクト名や短いキーワードで検索してください。</string>
+    <string name="agents_workspace_failed">ワークスペースを読み込めません。フォルダを選んで開始できます。</string>
+    <string name="agents_workspace_partial">一部のワークスペースを読み込めませんでした。</string>
     <string name="agents_workspace_title">ワークスペース</string>
     <string name="agents_workspace_main">メインのチェックアウト</string>
     <string name="agents_workspace_folder">フォルダ</string>
@@ -318,8 +324,8 @@
     <string name="agents_new_presets">エージェントプリセット</string>
     <string name="agents_new_preset_loading">このプリセットのモデル一覧の読み込みが完了するまで開始できません。</string>
     <string name="agents_new_preset_left_out">このプリセットの一部はここでは適用されません：</string>
-    <string name="agents_new_opens_orca_chat">%1$s で開きます。このコンピューターは新しい Agent を Orca チャットで開始する設定です。</string>
-    <string name="agents_new_opens_orca_chat_own">%1$s で、Orca 自身のモデルを使って開きます。このコンピューターは新しい Agent を Orca チャットで開始する設定です。</string>
+    <string name="agents_new_opens_orca_chat">このコンピューターでは %1$s で開始します。</string>
+    <string name="agents_new_opens_orca_chat_own">このコンピューターでは Orca のモデルを使い、%1$s で開始します。</string>
     <string name="agents_new_host_dropped">%2$s では %1$s を使えないため、%2$s のデフォルトに戻しました。</string>
     <string name="agents_new_error_host_launchers">%1$s のランチャーを読み込めませんでした。もう一度お試しください</string>
     <string name="agents_new_preset_left_out_model">モデル「%1$s」はここでは使えません。ランチャーのモデルで実行します。</string>

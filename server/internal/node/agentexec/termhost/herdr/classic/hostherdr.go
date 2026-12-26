@@ -192,7 +192,7 @@ func (h *Host) SendKeys(ctx context.Context, pane host.PaneRef, keys ...string) 
 		return err
 	}
 	for _, k := range keys {
-		b, ok := HerdrUnnamedKey(k)
+		b, ok := herdrUnnamedKey(k)
 		if !ok {
 			named = append(named, k)
 			continue
@@ -207,9 +207,9 @@ func (h *Host) SendKeys(ctx context.Context, pane host.PaneRef, keys ...string) 
 	return flush()
 }
 
-// HerdrUnnamedKey is the bytes of a key herdr has no name for (home, end, pageup, pagedown, with any modifiers);
+// herdrUnnamedKey is the bytes of a key herdr has no name for (home, end, pageup, pagedown, with any modifiers);
 // false for the others, which go by name.
-func HerdrUnnamedKey(k string) (string, bool) {
+func herdrUnnamedKey(k string) (string, bool) {
 	name := strings.ToLower(strings.TrimSpace(k))
 	switch name[strings.LastIndex(name, "+")+1:] {
 	case "home", "end", "pageup", "pagedown":
@@ -270,7 +270,7 @@ func (h *Host) PromptPlatform(ctx context.Context, pane host.PaneRef, text strin
 		// pending managed launch. Only the reported compatible CLI may take a paste.
 		if he.Message == "agent "+t.id+" is not an active named agent" {
 			a, getErr := t.c.AgentGet(ctx, t.id)
-			if getErr == nil && NormalizeHerdrAgent(a.Agent) == traexAgent && !a.LaunchPending && a.AgentStatus != "blocked" {
+			if getErr == nil && normalizeHerdrAgent(a.Agent) == traexAgent && !a.LaunchPending && a.AgentStatus != "blocked" {
 				err = host.Mark(err, host.ErrNoAgent)
 			}
 		}
@@ -407,7 +407,7 @@ func (h *Host) PaneShellAtRest(ctx context.Context, pane host.PaneRef) (bool, er
 		}
 		if _, shellAlive := procs[shellPID]; shellAlive {
 			for pid, pr := range procs {
-				if pid != shellPID && pr.PPID() == shellPID && !ShellPromptHelper(pr.Cmd()) {
+				if pid != shellPID && pr.PPID() == shellPID && !shellPromptHelper(pr.Cmd()) {
 					return false, nil
 				}
 			}

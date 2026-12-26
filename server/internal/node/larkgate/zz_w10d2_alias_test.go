@@ -28,7 +28,6 @@ var (
 	editableTextFields               = EditableTextFields
 	buildEditedLarkBody              = BuildEditedLarkBody
 	verifyEditedLarkBody             = VerifyEditedLarkBody
-	compactJSONEqual                 = CompactJSONEqual
 	editableSplice                   = EditableSplice
 	wrapEditedCommandWithErrorNotice = WrapEditedCommandWithErrorNotice
 	shellSingleQuote                 = ShellSingleQuote
@@ -36,7 +35,6 @@ var (
 	gateUsage                        = GateUsageText
 	gateCommandWrapper               = GateCommandWrapper
 	gateUsagePipeline                = GateUsagePipeline
-	gateUsageLineFilter              = GateUsageLineFilter
 	safeCommandName                  = SafeCommandName
 	gateWrite                        = GateWrite
 	gateWriteDepth                   = GateWriteDepth
@@ -55,7 +53,4 @@ const (
 	editedCommandWrapSuffix = EditedCommandWrapSuffix
 	gateWrapperMark         = GateWrapperMark
 	legacyWrapperMark       = LegacyWrapperMark
-	gateBodyMax             = GateBodyMax
 )
-
-var gateUsageArgs = GateUsageArgs

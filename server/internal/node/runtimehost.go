@@ -58,7 +58,7 @@ type RuntimeHost struct {
 	leaseDisconnectGrace time.Duration                   // zero: runtimeLeaseDisconnectGrace (tests shorten it)
 	pendingReleases      map[string]*pendingLeaseRelease // runtime id -> deferred disconnect release while same instance may reconnect
 	closed               bool                            // host stopped; no new deferred timers are armed
-	hubGate              hubGate                         // when the hub went away, for mcp.call to wait out a switch (runtimehost_hubwait.go)
+	hubGate              runtimereg.HubGate              // when the hub went away, for mcp.call to wait out a switch
 	lastCompanionCheck   time.Time                       // batches nearby startup timeouts into one socket check
 
 	// The daemons it dials (daemons.go), by id: their ids are reserved against runtimes on the socket.
@@ -207,7 +207,7 @@ func (rh *RuntimeHost) attach(n runtimeEndpoint) func() {
 		rh.reg.clearAssistantPIDs()
 	}
 	binding := rh.hub.Bind(n)
-	rh.hubGate.upLocked()
+	rh.hubGate.Up()
 	rh.hubSeq, rh.hubEpoch = rh.hubSeq+1, rh.hubEpoch+1
 	seq, epoch := rh.hubSeq, rh.hubEpoch
 	var keepSeq uint64
@@ -244,13 +244,30 @@ func (rh *RuntimeHost) detach(binding *sessionexec.Binding[runtimeEndpoint]) {
 	}
 	rh.reg.setHostOff(nil)
 	rh.reg.cards.SetPeer(nil)
-	rh.hubGate.downLocked(time.Now())
+	rh.hubGate.Down(time.Now())
 	rh.hubSeq++
 	seq, epoch := rh.hubSeq, rh.hubEpoch
 	rh.reg.clearAssistantPIDs()
 	rh.reg.resetWatches()
 	rh.mu.Unlock()
 	rh.notifyHub(seq, epoch, false)
+}
+
+// awaitHub returns the serving Node, waiting out a planned hub switch within hubGate's window.
+func (rh *RuntimeHost) awaitHub(ctx context.Context) runtimeEndpoint {
+	ep, _ := runtimereg.AwaitHub(ctx, func() (runtimeEndpoint, bool, <-chan struct{}, time.Duration) {
+		rh.mu.Lock()
+		defer rh.mu.Unlock()
+		if n := rh.hub.Load(); n != nil {
+			return n, true, nil, 0
+		}
+		back, left := rh.hubGate.WaitState(time.Now())
+		return nil, false, back, left
+	}, func() (runtimeEndpoint, bool) {
+		n := rh.current()
+		return n, n != nil
+	})
+	return ep
 }
 
 // runtimeLeaseDisconnectGrace keeps session-scoped gate proxy leases alive across a brief non-overlapping socket
@@ -1364,7 +1381,7 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 	}
 	if event == "runtime.pools" { // its worker pools' limit and occupancy (runtime_pools.go)
 		var p struct {
-			Pools []runtimePoolReport `json:"pools"`
+			Pools []runtimereg.PoolReport `json:"pools"`
 		}
 		if !h.isDaemon() && json.Unmarshal(params, &p) == nil {
 			h.setPools(runtimereg.CleanPoolReports(p.Pools))
@@ -1497,12 +1514,12 @@ func runtimeRowExtras(params json.RawMessage, rows int) rowExtras {
 	}
 	p.Sessions = make([]extras, 0, rows)
 	if json.Unmarshal(params, &p) != nil {
-		unlisted, said := unlistedTranscripts(params)
+		unlisted, said := runtimereg.ParseUnlistedTranscripts(params, validID)
 		return rowExtras{resume: resumeArgvs(params), transcripts: runtimeextras.Transcripts(params, namesTranscript),
-			earlier: runtimeextras.EarlierTranscripts(params, namesTranscript, validID), threads: runtimeCodexThreads(params),
+			earlier: runtimeextras.EarlierTranscripts(params, namesTranscript, validID), threads: runtimereg.ParseCodexThreads(params, namesCodexThread),
 			agyConversations: runtimeAgyConversations(params), unlisted: unlisted, unlistedSaid: said}
 	}
-	x := rowExtras{resume: map[string][]string{}, transcripts: map[string]string{}, unlisted: unlistedSet(p.Unlisted), unlistedSaid: p.Unlisted != nil}
+	x := rowExtras{resume: map[string][]string{}, transcripts: map[string]string{}, unlisted: runtimereg.UnlistedSet(p.Unlisted, validID), unlistedSaid: p.Unlisted != nil}
 	for _, s := range p.Sessions {
 		if runtimeextras.Resumable(s.SessionID, s.ResumeArgv, runtimeIDRe.MatchString) {
 			x.resume[s.SessionID] = s.ResumeArgv

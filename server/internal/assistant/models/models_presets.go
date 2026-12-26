@@ -70,6 +70,12 @@ func builtinLauncherPresets(l i18n.Lang) []LauncherPreset {
 		key := strings.ReplaceAll(PresetSlug(pr.ID), "-", "_")
 		pr.DisplayName = i18n.T(l, "assistant-models_presets.name_"+key)
 		pr.Description = i18n.T(l, "assistant-models_presets.desc_"+key)
+		if pr.Group != "" {
+			gkey := strings.ReplaceAll(pr.Group, "-", "_")
+			pr.GroupName = i18n.T(l, "assistant-models_presets.group_"+gkey)
+			pr.GroupDescription = i18n.T(l, "assistant-models_presets.group_desc_"+gkey)
+			pr.VariantName = i18n.T(l, "assistant-models_presets.variant_"+key)
+		}
 		if first(b.Region) {
 			head = append(head, pr)
 		} else {
