@@ -744,7 +744,7 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 			return r, nil
 		}
 	}
-	if screencard.NativePermission(ix) {
+	if screencard.NativePermission(ix) || cardpolicy.CodexObserverCard(ix) {
 		return s.waitInteraction(ctx, ix) // The observer cannot apply an autonomous or remembered answer, a child's neither.
 	}
 	if r, ok := s.tryAutonomousAgentCard(ctx, ix, confirms); ok {
