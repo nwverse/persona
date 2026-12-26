@@ -2,9 +2,11 @@ package models
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
@@ -154,5 +156,65 @@ func TestACheckDoesNotForgetAnOwnService(t *testing.T) {
 	h.HandleCalls(func(context.Context, string, string, any) (any, error) { return nil, errors.New("unknown method") })
 	if st := host.OwnService(platform.WithQuestions(t.Context(), &q, time.Minute, 0), "box", "claude"); st.Own || host.models.Own["box/claude"].At == known.At {
 		t.Errorf("an older node said that it cannot tell: %+v", st)
+	}
+}
+
+// silentUsage is a device layer whose reads of the usage, and questions to a computer, end only with their caller's time.
+type silentUsage struct{ DeviceLayer }
+
+type silentUsageHost struct{ *roleLaunchTestHost }
+
+func (silentUsageHost) DeviceLayer() DeviceLayer { return silentUsage{} }
+
+func (silentUsage) UsageAccounts(ctx context.Context) []proto.UsageAccount {
+	<-ctx.Done()
+	return nil
+}
+
+func (silentUsage) CallNode(ctx context.Context, _, _ string, _ json.RawMessage) (json.RawMessage, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (silentUsage) CapacitySnapshot(ctx context.Context) proto.CapacitySnapshot {
+	<-ctx.Done()
+	return proto.CapacitySnapshot{}
+}
+
+// Everything that a check can do without shares one time for it, however it is asked for. What the questions before have
+// left is all that the first one waits for, and the next ones wait no more. The check says that an answer is owed.
+func TestTheUsageGetsWhatIsLeftOfACheck(t *testing.T) {
+	const extra, left = 2 * time.Second, 50 * time.Millisecond
+	for name, read := range map[string]func(c *Component, ctx context.Context){
+		"the accounts": func(c *Component, ctx context.Context) { c.UsageAccounts(ctx) },
+		"the capacity": func(c *Component, ctx context.Context) { c.CapacitySnapshot(ctx) },
+		"a full pool":  func(c *Component, ctx context.Context) { c.CapacityNote(ctx, "claude") },
+		"which accounts of Antigravity there are": func(c *Component, ctx context.Context) { c.AgyProfiles(ctx, "box") },
+		"the best account of Antigravity": func(c *Component, ctx context.Context) {
+			c.RankAgyAccounts(ctx, "box", "", assistantwire.AgyProfiles{}, []string{"agy"})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, inner := newRoleLaunchComponent(t)
+			c := New(silentUsageHost{inner})
+			synctest.Test(t, func(t *testing.T) {
+				var q platform.Questions
+				check := platform.WithQuestions(t.Context(), &q, time.Minute, extra)
+				if spent, checking := platform.ExtraLeft(check); !checking || spent != extra {
+					t.Fatal(spent, checking)
+				}
+				time.Sleep(extra - left) // the questions before
+				for _, want := range []time.Duration{left, 0} {
+					start := time.Now()
+					if read(c, check); time.Since(start) != want {
+						t.Errorf("it took %s with %s left", time.Since(start), want)
+					}
+				}
+				if name == "which accounts of Antigravity there are" && (!platform.Owed(check) || len(platform.Unanswered(check)) > 0) {
+					t.Errorf("owed %t, unanswered %v", platform.Owed(check), platform.Unanswered(check))
+				}
+				time.Sleep(time.Minute) // the question ends behind
+			})
+		})
 	}
 }

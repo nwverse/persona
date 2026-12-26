@@ -394,7 +394,7 @@ func TestAPanicIsAnAnswer(t *testing.T) {
 // Every question to the task's computer about where it will run is on the check's clock.
 func TestWhatIsOnTheClock(t *testing.T) {
 	for _, method := range []string{listed, offered, folder, "workspace.resolve", "workspace.scratch.prepare", "workspaces.list", "worktree.prepare",
-		"task.workspace.capabilities", "task.workspace.prepare", "git.status", "fs.stat", "claude.settings", "launchers.own_service"} {
+		"task.workspace.capabilities", "task.workspace.prepare", "git.status", "fs.stat", "claude.settings", "launchers.own_service", "agy.profiles.list"} {
 		if !timed(method) {
 			t.Errorf("%s may hold a check for as long as it likes", method)
 		}

@@ -29,7 +29,9 @@ func TestABriefUsageRead(t *testing.T) {
 		sources := []usageSource{source("quick", 100*time.Millisecond), source("slow", 4*time.Second)}
 		behind := 0
 		read := func(wait time.Duration) int {
-			return len(u.briefly(t.Context(), sources, time.Now(), briefUsage{wait, func() { behind++ }}))
+			ctx, cancel := context.WithTimeout(t.Context(), wait)
+			defer cancel()
+			return len(u.briefly(ctx, sources, time.Now(), func() { behind++ }))
 		}
 		start := time.Now()
 		if n := read(2 * time.Second); n != 1 || behind != 1 || time.Since(start) != 2*time.Second {
@@ -49,4 +51,42 @@ func TestABriefUsageRead(t *testing.T) {
 		}
 		<-refreshed
 	})
+}
+
+// Whoever has little time left gets what is known when that is over, or at once when there is none left, whichever way the
+// usage is read and whatever is known. Without WithBriefUsage a reader has the time it had before.
+func TestAReadOfTheUsageEndsInTime(t *testing.T) {
+	kept := []proto.UsageAccount{{Provider: "codex", Name: "kept"}}
+	for state, prepare := range map[string]func(u *usageWindowsHub, now time.Time){
+		"nothing is known yet":  func(*usageWindowsHub, time.Time) {},
+		"an answer of long ago": func(u *usageWindowsHub, now time.Time) { u.merged, u.at = kept, now.Add(-usageHubKept) },
+		"an answer of just now": func(u *usageWindowsHub, now time.Time) { u.merged, u.at = kept, now.Add(-usageHubFresh) },
+		"a quota that changed": func(u *usageWindowsHub, now time.Time) {
+			u.merged, u.at, u.quotaPending = kept, now, true
+			u.at = time.Time{}
+		},
+	} {
+		for reader, read := range map[string]func(d *Devices, ctx context.Context){
+			"accounts": func(d *Devices, ctx context.Context) { d.UsageAccounts(ctx) },
+			"capacity": func(d *Devices, ctx context.Context) { d.CapacitySnapshot(ctx) },
+		} {
+			for _, left := range []time.Duration{50 * time.Millisecond, 0} {
+				t.Run(state+"/"+reader+"/"+left.String(), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						d := New(Options{})
+						prepare(&d.usageWin, time.Now())
+						d.usageWin.loading = make(chan struct{}) // a computer that does not answer is being asked
+						ctx, cancel := context.WithTimeout(t.Context(), left)
+						defer cancel()
+						behind := 0
+						start := time.Now()
+						read(d, WithBriefUsage(ctx, func() { behind++ }))
+						if took := time.Since(start); took > left || behind != 1 {
+							t.Errorf("it took %s with %s left, behind %d", took, left, behind)
+						}
+					})
+				})
+			}
+		}
+	}
 }

@@ -38,7 +38,7 @@ const (
 // timed: a check waits for the answer no longer than its time. Any other question, such as one to the hub or a real
 // request to a model, keeps its own limit and is not kept.
 func timed(method string) bool {
-	if shared(method) || method == assistantwire.DeviceClaudeSettings || method == "launchers.own_service" {
+	if shared(method) || method == assistantwire.DeviceClaudeSettings || method == "launchers.own_service" || method == assistantwire.AgyProfilesListRPC {
 		return true
 	}
 	area, _, _ := strings.Cut(strings.TrimPrefix(method, "task."), ".")

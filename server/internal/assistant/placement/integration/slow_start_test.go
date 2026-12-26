@@ -92,6 +92,7 @@ type slowCard struct {
 	t           *testing.T
 	hub         *slowRepoHub
 	svc         *assistant.Service
+	store       *intMemStore
 	edits       []map[string]any
 	permissions json.RawMessage
 	said        string // the last answer, whole
@@ -117,8 +118,20 @@ func newSlowCard(t *testing.T, prefer string, now folders, after time.Duration, 
 	if err := st.CreateTaskPlan(t.Context(), db.TaskPlanRow{ID: "plan_slow", Conversation: "main-sess", State: "open", Tasks: raw, CreatedAt: at, UpdatedAt: at}); err != nil {
 		t.Fatal(err)
 	}
-	svc := assistant.New(assistant.Options{ID: "assistant", Hub: hub, Devices: newIntTestDevices(hub.intTestHub), Store: func() assistant.Store { return st }, Modules: []modapi.Module{}, Logf: func(string, ...any) {}})
-	return &slowCard{t: t, hub: hub, svc: svc}
+	c := &slowCard{t: t, hub: hub, store: st}
+	c.serve(hub, newIntTestDevices(hub.intTestHub), nil)
+	return c
+}
+
+// serve is an assistant that has just started, on that hub and those devices, with more settings.
+func (c *slowCard) serve(hub assistant.Hub, computers assistant.Devices, settings map[string]any) {
+	c.t.Helper()
+	for key, value := range settings {
+		if err := c.store.PutSetting(c.t.Context(), key, value); err != nil {
+			c.t.Fatal(err)
+		}
+	}
+	c.svc = assistant.New(assistant.Options{ID: "assistant", Hub: hub, Devices: computers, Store: func() assistant.Store { return c.store }, Modules: []modapi.Module{}, Logf: func(string, ...any) {}})
 }
 
 func (c *slowCard) post(what string, body map[string]any) (code int, permissions json.RawMessage, ready int) {

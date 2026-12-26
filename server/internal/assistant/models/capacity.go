@@ -26,6 +26,8 @@ func (c *Component) CapacitySnapshot(ctx context.Context) proto.CapacitySnapshot
 	if c.host.DeviceLayer() == nil {
 		return proto.CapacitySnapshot{}
 	}
+	ctx, cancel := usageInTime(ctx)
+	defer cancel()
 	return c.host.DeviceLayer().CapacitySnapshot(ctx)
 }
 

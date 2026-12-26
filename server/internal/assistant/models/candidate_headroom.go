@@ -179,10 +179,20 @@ func (c *Component) UsageAccounts(ctx context.Context) []proto.UsageAccount {
 	if c.host.DeviceLayer() == nil {
 		return nil
 	}
-	if left, checking := platform.ExtraLeft(ctx); checking { // a check goes on without what a slow computer has not said
-		ctx = devices.WithBriefUsage(ctx, left, func() { platform.Owe(ctx) })
-	}
+	ctx, cancel := usageInTime(ctx)
+	defer cancel()
 	return c.host.DeviceLayer().UsageAccounts(ctx)
+}
+
+// usageInTime is ctx for a read of the usage windows, which asks every computer. A check goes on without what a slow one
+// has not said: the read gets what is left of the time for all that the check can do without.
+func usageInTime(ctx context.Context) (context.Context, context.CancelFunc) {
+	left, checking := platform.ExtraLeft(ctx)
+	if !checking {
+		return ctx, func() {}
+	}
+	brief, cancel := context.WithTimeout(ctx, left)
+	return devices.WithBriefUsage(brief, func() { platform.Owe(ctx) }), cancel
 }
 
 // CandidateHeadroomAt is the headroom of launcher + model on machine, given the accounts read once for a dispatch. The

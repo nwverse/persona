@@ -152,22 +152,16 @@ func WithCachedUsage(ctx context.Context) context.Context {
 
 type briefUsageKey struct{}
 
-type briefUsage struct {
-	wait   time.Duration
-	behind func()
-}
-
-// WithBriefUsage makes UsageAccounts read as the usage page does (usageWindowsHub.read), and then wait at most wait for
-// the computers that have still to answer. They finish behind, for the next reader, and behind says that they do.
-func WithBriefUsage(ctx context.Context, wait time.Duration, behind func()) context.Context {
-	return context.WithValue(ctx, briefUsageKey{}, briefUsage{wait, behind})
+// WithBriefUsage makes UsageAccounts and CapacitySnapshot read as the usage page does (usageWindowsHub.read), and then wait
+// until ctx is over for the computers that have still to answer. They finish behind, for the next reader, and behind says
+// that they do. Without time left what is known is the answer.
+func WithBriefUsage(ctx context.Context, behind func()) context.Context {
+	return context.WithValue(ctx, briefUsageKey{}, behind)
 }
 
 // briefly is WithBriefUsage's read.
-func (u *usageWindowsHub) briefly(ctx context.Context, sources []usageSource, now time.Time, brief briefUsage) []proto.UsageAccount {
-	ctx, cancel := context.WithTimeout(ctx, brief.wait)
-	defer cancel()
-	accounts := u.read(context.WithoutCancel(ctx), sources, now)
+func (u *usageWindowsHub) briefly(ctx context.Context, sources []usageSource, now time.Time, behind func()) []proto.UsageAccount {
+	accounts := u.read(ctx, sources, now) // it ends with ctx too, and refresh goes on asking the computers
 	u.mu.Lock()
 	round := u.loading
 	if u.manual != nil { // a Refresh now takes long, and what is known stands meanwhile (read)
@@ -183,15 +177,15 @@ func (u *usageWindowsHub) briefly(ctx context.Context, sources []usageSource, no
 		defer u.mu.Unlock()
 		return u.merged
 	case <-ctx.Done():
-		brief.behind()
+		behind()
 		return accounts
 	}
 }
 
 func (d *Devices) usageAccounts(ctx context.Context, now time.Time) []proto.UsageAccount {
 	read, _ := ctx.Value(cachedUsageKey{}).(*cachedUsageRead)
-	if brief, ok := ctx.Value(briefUsageKey{}).(briefUsage); read == nil && ok {
-		return d.usageWin.briefly(ctx, d.usageSources(), now, brief)
+	if behind, ok := ctx.Value(briefUsageKey{}).(func()); read == nil && ok {
+		return d.usageWin.briefly(ctx, d.usageSources(), now, behind)
 	}
 	if read == nil {
 		return d.usageWin.poll(ctx, d.usageSources(), now)
