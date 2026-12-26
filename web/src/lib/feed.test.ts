@@ -328,24 +328,42 @@ describe("negotiated feed windows", () => {
     expect(getFeedState().plans[beforePlan.id]).toBeUndefined();
   });
 
-  it("keeps a card the hub counts as written after a clear, though the clock went back and its time is before it", async () => {
-    const conversation = "tail-clear-skew";
+  describe("a chat that was cleared, with a hub that counts its cards", () => {
     const floor = at("35");
-    const counted = (id: string, minute: string, causal_seq: number, causal_epoch: number): FeedItem => ({ ...item(conversation, id, minute), causal_seq, causal_epoch });
-    const before = counted("before", "30", 1, 1), early = counted("early", "33", 2, 2), later = counted("later", "40", 3, 2);
-    let cleared = false;
-    setup(conversation, (query) => Response.json(!cleared ? { items: [before], watermark: at("31") }
-      : query.has("tail") ? { items: [early, later], watermark: at("41"), clear_floor_at: floor, clear_floor_seq: 9 }
-        : { items: [], watermark: at("41"), next_cursor: "", clear_floor_at: floor, clear_floor_seq: 9 }));
-    const shown = () => getFeedState().feeds[conversation].map((card) => card.id);
-    await loadFeed(conversation);
-    cleared = true;
-    receiveFeedItems([early]); // written just after the clear, before this page heard of the clear
-    expect(shown()).toEqual(["before", "early"]);
-    for (let refresh = 0; refresh < 3; refresh++) {
+    const open = async (conversation: string, after: FeedItem[]) => {
+      const counted = (id: string, minute: string, causal_seq: number, causal_epoch: number): FeedItem => ({ ...item(conversation, id, minute), causal_seq, causal_epoch });
+      const before = counted("before", "30", 1, 1), rows = after.map((card) => ({ ...card, conversation }));
+      let cleared = false;
+      setup(conversation, (query) => Response.json(!cleared ? { items: [before], watermark: at("31") }
+        : query.has("before_clear") ? { items: [before], next_cursor: "", clear_floor_at: floor, clear_floor_seq: 9 }
+          : query.has("tail") ? { items: rows, watermark: at("41"), clear_floor_at: floor, clear_floor_seq: 9 }
+            : { items: [], watermark: at("41"), next_cursor: "", clear_floor_at: floor, clear_floor_seq: 9 }));
       await loadFeed(conversation);
-      expect(shown()).toEqual(["early", "later"]);
-    }
+      cleared = true;
+      return { before, shown: () => getFeedState().feeds[conversation].map((card) => card.id) };
+    };
+    const later: FeedItem = { ...item("", "later", "40"), causal_seq: 3, causal_epoch: 2 };
+
+    it("keeps what a read brings, though the clock went back and a card's time is before the clear", async () => {
+      const early: FeedItem = { ...item("", "early", "33"), causal_seq: 2, causal_epoch: 2 };
+      const { shown } = await open("tail-clear-skew", [early, later]);
+      for (let refresh = 0; refresh < 3; refresh++) {
+        await loadFeed("tail-clear-skew");
+        expect(shown()).toEqual(["early", "later"]);
+      }
+    });
+
+    it.each([["a card that names no row", {}], ["a card that names its row", { after_item_id: "u1", turn_id: "u1" }]])("leaves out %s from before the clear when it is pushed again", async (_, tie) => {
+      const conversation = `tail-clear-again-${Object.keys(tie).length}`;
+      const { before, shown } = await open(conversation, [later]);
+      await loadFeed(conversation);
+      receiveFeedItems([{ ...before, ...tie, body: { sent_at: at("50") } }, { ...later, conversation, id: "new", at: at("50"), causal_seq: 4 }]);
+      expect(shown()).toEqual(["later", "new"]);
+      await loadFeed(conversation);
+      expect(shown()).toEqual(["later", "new"]);
+      await loadBeforeClearFeed(conversation, new AbortController().signal);
+      expect(getFeedState().beforeClearFeeds[conversation].map((card) => card.id)).toEqual(["before"]);
+    });
   });
 
   it("restarts the tail after a clear learned from an incremental response, then drops it on deletion", async () => {

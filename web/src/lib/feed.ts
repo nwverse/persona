@@ -656,8 +656,8 @@ export function useFeedClearFloorSeq(conversation: string | undefined): number |
  *  it and is never held. */
 const namesItsRow = (item: FeedItem): boolean => Boolean(item.after_item_id);
 
-/** Reset the default and expanded cursors and snapshots when a newer clear boundary becomes known. The cards on
- *  screen from before it go by their time; what the hub sends from then on is kept, whatever its time (see received). */
+/** Reset the default and expanded cursors and snapshots when a newer clear boundary becomes known. The cards
+ *  already here go by their time; the read that follows is sorted by the hub (see received). */
 export function setFeedClearFloor(conversation: string, at: string) {
   const next = timeNs(at);
   const previous = feedClearFloor(conversation);
@@ -669,7 +669,7 @@ export function setFeedClearFloor(conversation: string, at: string) {
   const taskCards = { ...st.taskCards };
   delete beforeClearFeeds[conversation];
   delete taskCards[conversation];
-  const after = (st.feeds[conversation] ?? []).filter((item) => namesItsRow(item) || (timeNs(item.at) ?? 0n) > next);
+  const after = (st.feeds[conversation] ?? []).filter((item) => (timeNs(item.at) ?? 0n) > next);
   feedChars.set(`after:${conversation}`, after.reduce((sum, item) => sum + feedItemChars(item), 0));
   set({ feeds: { ...st.feeds, [conversation]: after }, beforeClearFeeds, taskCards });
   for (const listener of [...clearFloorListeners]) listener(conversation, Number(next / 1_000_000n));
@@ -871,7 +871,16 @@ export function feedItemDrawn(it: FeedItem, plans: Readonly<Record<string, TaskP
 }
 
 export function receiveFeedItems(items: FeedItem[]) {
-  received(items);
+  arrived(items);
+}
+
+/** Cards that come outside a read of the feed. Only a read is sorted by the hub's clear fence: it also pushes cards from
+ *  before a clear again, such as a draft whose reply went out. So these go by their time, whether it counts them or not. */
+function arrived(items: FeedItem[]) {
+  received(items.filter((it) => {
+    const floor = feedClearFloor(it.conversation);
+    return floor === undefined || (timeNs(it.at) ?? 0n) > floor;
+  }));
 }
 
 export interface FeedBranchRewind {
@@ -923,7 +932,7 @@ function received(items: FeedItem[], plans?: Record<string, TaskPlan>, beforeCle
   const byConversation = new Map<string, Map<string, FeedItem>>();
   for (const it of items) {
     const floor = feedClearFloor(it.conversation);
-    // the hub sorts the cards it counts by its own clear fence; only older ones go by time here
+    // a read's cards that the hub counts were sorted by its own clear fence; only the others go by time here
     if (floor !== undefined && !u7HasCausalFields(it) && ((timeNs(it.at) ?? 0n) <= floor) !== beforeClear) continue;
     if (it.kind === "plan") {
       const plan = itemPlan(it);
@@ -1251,7 +1260,7 @@ export async function loadToday(conversation: string) {
   todayAsked.set(conversation, ticket);
   try {
     const res = await api<{ item: FeedItem }>(`/assistant/conversations/${enc(conversation)}/today`, { method: "POST" });
-    if (epoch === feedEpoch && res.item) received([res.item]);
+    if (epoch === feedEpoch && res.item) arrived([res.item]);
   } catch {
     if (todayAsked.get(conversation) === ticket) todayAsked.delete(conversation);
   }
@@ -1264,7 +1273,7 @@ onHubEvent("assistant_feed", (m) => {
   const it = m.item as FeedItem | undefined;
   if (it) {
     draftOwners.set(it, typeof m.manager === "string" ? m.manager : BUILTIN_MANAGER);
-    received([it]);
+    arrived([it]);
   }
 });
 const reconnectFeeds = new Map<string, number>();
@@ -1433,13 +1442,13 @@ export function draftHeaders(card: FeedItem, fallback?: string): Record<string, 
 
 export function markDraftSent(card: FeedItem, text: string) {
   const latest = currentCard(card);
-  if (!cardSent(latest)) received([{ ...latest, body: { ...latest.body, sent_at: new Date().toISOString(), sent: text } }]);
+  if (!cardSent(latest)) arrived([{ ...latest, body: { ...latest.body, sent_at: new Date().toISOString(), sent: text } }]);
 }
 
 export function applyDraftReceipt(card: FeedItem, beforeBody: FeedItem["body"], item: FeedItem, owner: string) {
   if (!sameValue(currentCard(card).body, beforeBody)) return;
   draftOwners.set(item, owner);
-  received([item]);
+  arrived([item]);
 }
 
 export function later(itemId: string, deferred = true) {
