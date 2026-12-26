@@ -2347,12 +2347,12 @@ export function useTranscript(mid: string, sid: string, opts: {
               comes();
               setItems([]); updateHasMore(false);
               setAuthoritative(false); // a page that came over the socket meanwhile is gone with it
-              if (over) expectNewest();
             } else {
               // Untrusted range, same-generation shrink, impossible cursor or a failed lazy module: keep the rendered
               // frame visible and replace it once the authoritative newest page commits.
               setReplacing(true);
             }
+            if (over) expectNewest();
             p = await read();
             if (dead || version !== pageRequest) return false;
           }

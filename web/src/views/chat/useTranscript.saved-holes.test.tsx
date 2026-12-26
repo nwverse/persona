@@ -718,15 +718,18 @@ it("a caller that waits is not kept by a read that hangs once another one has br
   expect(calls[0].path).toContain("before_seq=100");
 });
 
-it("a caller that waits does so for the page that is read after the history has started over", async () => {
+it.each([
+  ["the history has started over", { history: "h2", items: turns(9), from_seq: 81, to_seq: 91 }],
+  ["the hub has fewer lines than the copy", { history: "h", items: [], from_seq: 81, to_seq: 50 }],
+])("a caller that waits does so for the page that is read once %s", async (_why, first) => {
   await leave(turns(7, 8), "agent");
   await open("agent");
   await until(() => calls.length === 1 && ids() === names(7, 8));
-  await act(async () => listener!.items!({ ...newest(14, 15), history: "h2" } as never));
-  await answer({ history: "h2", items: turns(9), from_seq: 81, to_seq: 91 });
+  await act(async () => listener!.items!({ ...newest(14, 15), history: first.history } as never));
+  await answer(first);
   await until(() => calls.length === 1);
   act(() => { void shown.loadEarlier({ afterNewest: true }); });
-  await answer({ ...newest(16, 17), history: "h2" });
+  await answer({ ...newest(16, 17), history: first.history });
   await until(() => calls.length === 1);
   expect(calls[0].path).toContain("before_seq=160");
 });
