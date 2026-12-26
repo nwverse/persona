@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/node/workspace/deliveryrepo"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -231,7 +232,7 @@ func (n *Node) deliveryCommitExists(ctx context.Context, p repositorywire.Delive
 		return out, err
 	}
 	if origin, err := git(ctx, root, "config", "--get", "remote.origin.url"); err == nil {
-		canonical := canonicalGitOrigin(strings.TrimSpace(origin), root)
+		canonical := workspace.CanonicalGitOrigin(strings.TrimSpace(origin), root)
 		if !strings.HasPrefix(canonical, "file:") {
 			out.Origin = canonical
 		}
