@@ -8,7 +8,7 @@ import type {
 } from "../../../lib/ui-placements-wire";
 import { Icon } from "../../../ui/icons";
 import { getWorkbenchRegion, type WorkbenchItemDef, type WorkbenchRegionDef } from "../interface-layout-catalog";
-import type { ResolvedWorkbenchRegion } from "../interface-layout-model";
+import { workbenchCatalogItemsById, type ResolvedWorkbenchRegion } from "../interface-layout-model";
 import {
   formatServerPlanValue,
   formatServerTimelinePlanValue,
@@ -157,9 +157,7 @@ export function groupServerPlanByRegion(
   return order.map((regionId) => {
     const resolved = regionsById?.get(regionId);
     const regionDef = resolved?.region ?? getWorkbenchRegion(regionId);
-    const catalogById = new Map<string, WorkbenchItemDef>(
-      (regionDef?.items ?? []).map((item) => [item.id as string, item]),
-    );
+    const catalogById = workbenchCatalogItemsById(regionId, regionsById);
     const changes = byRegion.get(regionId)!;
     const safeChanges = changes.filter((c) => c.state === "new" || c.state === "update");
     const optInChanges = changes.filter((c) => c.state === "overrides" || c.state === "dormant");

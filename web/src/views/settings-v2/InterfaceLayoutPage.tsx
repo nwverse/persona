@@ -265,6 +265,7 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
               serverPlan={preset.serverPlan}
               loading={preset.loading}
               loadError={preset.loadError}
+              regionsById={regionsById}
               scope={layout.effectiveScope}
               presetId={preset.presetId}
               canWrite={canWritePlacements}

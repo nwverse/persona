@@ -16,6 +16,7 @@ import {
   type UIPlacementFormFactor,
 } from "../../lib/ui-placements-projection";
 import {
+  UIPLACEMENT_TIMELINE_CLASS_IDS,
   UIPLACEMENT_VISIBILITIES,
   uIPlacementEntryVariantID,
   uIPlacementID,
@@ -30,6 +31,7 @@ import {
   type UIPlacementID,
   type UIPlacementIndent,
   type UIPlacementIndentChoices,
+  type UIPlacementPlan,
   type UIPlacementRegionID,
   type UIPlacementScope,
   type UIPlacementSlotID,
@@ -73,6 +75,7 @@ import {
 import { DEFAULT_USAGE_POPOVER, USAGE_POPOVER_REGION } from "../usage-popover-placements";
 import {
   getWorkbenchItem,
+  getWorkbenchRegion,
   limitConfigForScope,
   OVERVIEW_PLACEMENT_ID_BY_SECTION,
   WORKBENCH_REGIONS,
@@ -1769,4 +1772,83 @@ export function buildOverviewMovePrefs(
 /** Reset the 4 built-in Overview cards to default order and visibility while preserving any unedited extension cards or unknown sections. */
 export function buildOverviewResetPrefs(prefs: readonly OverviewEntry[]): OverviewEntry[] {
   return prefs.filter((entry) => !isSection(entry) || !(SECTIONS as readonly string[]).includes(entry.section));
+}
+
+const KNOWN_TIMELINE_CLASS_IDS: ReadonlySet<string> = new Set<string>(UIPLACEMENT_TIMELINE_CLASS_IDS);
+
+/**
+ * Return the merged workbench catalog item definitions recognized for `regionId`.
+ * Combines the static catalog definition with any unified-composer merged items so both
+ * `core/composer.actions` (which can include folded trailing/status-bar controls across hosts)
+ * and `core/composer.trailing-actions` / `core/composer.status-bar` resolve human-readable titles.
+ */
+export function workbenchCatalogItemsById(
+  regionId: string,
+  regionsById?: ReadonlyMap<string, ResolvedWorkbenchRegion>,
+): Map<string, WorkbenchItemDef> {
+  const byId = new Map<string, WorkbenchItemDef>();
+  const catalogRegion = getWorkbenchRegion(regionId);
+  for (const item of catalogRegion?.items ?? []) byId.set(item.id, item);
+  const resolved = regionsById?.get(regionId);
+  for (const item of resolved?.region.items ?? []) {
+    if (!byId.has(item.id)) byId.set(item.id, item);
+  }
+  if (regionId === COMPOSER_ACTIONS_REGION) {
+    for (const extraId of [COMPOSER_TRAILING_ACTIONS_REGION, COMPOSER_STATUS_BAR_REGION]) {
+      for (const item of getWorkbenchRegion(extraId)?.items ?? []) {
+        if (!byId.has(item.id)) byId.set(item.id, item);
+      }
+    }
+  }
+  return byId;
+}
+
+/**
+ * Filter a server-computed diff plan (`ui_placements_plan_v1`) to changes the Interface Layout workbench can
+ * render and explain (shared by both recommendation and preset plans):
+ * - Region must exist in `WORKBENCH_REGIONS` with `owner === "ui_placements"`.
+ * - Entry-level changes (`change.id` set) must match a non-`hostProtected`, currently available item in that region.
+ * - Region-level `order` changes keep only entries where at least one ID in the order list is a recognized displayable item.
+ * - `timeline_changes` keep only recognized `UIPlacementTimelineClassID` classes.
+ * Preserves `owner`, `revision`, `plan_digest`, `scope`, `source`, and every retained change `key` verbatim.
+ */
+export function filterWorkbenchServerPlan(
+  plan: UIPlacementPlan,
+  regionsById?: ReadonlyMap<string, ResolvedWorkbenchRegion>,
+  isEntryAvailable?: EntryAvailabilityPredicate,
+): UIPlacementPlan {
+  const itemMaps = new Map<string, Map<string, WorkbenchItemDef>>();
+  const isDisplayableEntry = (regionId: string, id: string): boolean => {
+    let byId = itemMaps.get(regionId);
+    if (!byId) {
+      byId = workbenchCatalogItemsById(regionId, regionsById);
+      itemMaps.set(regionId, byId);
+    }
+    const item = byId.get(id);
+    if (!item || item.hostProtected) return false;
+    return isEntryAvailable ? isEntryAvailable(item.id) : true;
+  };
+
+  const changes = plan.changes.filter((change) => {
+    const regionDef = getWorkbenchRegion(change.region_id);
+    if (!regionDef || regionDef.owner !== "ui_placements") return false;
+    if (change.id !== undefined) {
+      return isDisplayableEntry(change.region_id, change.id);
+    }
+    if (change.leaf === "order") {
+      const orderIds = change.target.order?.length ? change.target.order : (change.current?.order ?? []);
+      return orderIds.some((id) => isDisplayableEntry(change.region_id, id));
+    }
+    return true;
+  });
+
+  const timelineChanges = plan.timeline_changes?.filter((change) =>
+    KNOWN_TIMELINE_CLASS_IDS.has(change.class_id),
+  );
+
+  return {
+    ...plan,
+    changes,
+    ...(plan.timeline_changes !== undefined ? { timeline_changes: timelineChanges } : {}),
+  };
 }
