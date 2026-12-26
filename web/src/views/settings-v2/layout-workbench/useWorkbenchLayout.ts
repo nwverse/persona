@@ -12,29 +12,51 @@ import {
   usePublicUIPlacementsReadOnly,
   type PublicPlacements,
 } from "../../../lib/ui-placements-client";
-import type { UIPlacementScope } from "../../../lib/ui-placements-wire";
-import { hasRecommendedPrivateSavedPrompts, resolvePrivateSavedPromptsRegion } from "../interface-layout-model";
+import type { UIPlacementEdit } from "../../../lib/ui-placements-edits";
+import { scopeLayers } from "../../../lib/ui-placements-projection";
+import type { UIPlacementRevision, UIPlacementScope } from "../../../lib/ui-placements-wire";
+import { applyOptimisticPlacementEdits, hasRecommendedPrivateSavedPrompts, resolvePrivateSavedPromptsRegion } from "../interface-layout-model";
 import { useWorkbenchEntryAvailability } from "./module-gating";
 import { createWorkbenchProjection, selectFeedDomains, withNavigationPreferences } from "./projection";
 import type { WorkbenchNavigation } from "./useWorkbenchNavigation";
 
+/** An edit shown before the canonical layout has it. */
 export interface PendingPublicPreview {
-  baseSnapshot: PublicPlacements;
   scope: UIPlacementScope;
-  snapshot: PublicPlacements;
+  operations: readonly UIPlacementEdit[];
+  /** The canonical snapshot when the save was acknowledged. The next one includes the edit and ends the preview. */
+  savedOver?: PublicPlacements;
+  /** Set while a single edit is being saved: the protected undo that was already available before it, if any. */
+  singleEdit?: { undoBefore: UIPlacementRevision | undefined };
+  /** Still being adjusted: shown, but not sent yet, so no other edit is made on top of it. */
+  draft?: true;
+}
+
+/** `snapshot` with the edits it does not have yet, as seen from `scope`. */
+export function withPendingEdits(snapshot: PublicPlacements, previews: readonly PendingPublicPreview[], scope: UIPlacementScope) {
+  return previews.reduce(
+    (shown, { scope: editScope, operations, savedOver }) =>
+      operations.length > 0 && (!savedOver || savedOver === snapshot) && scopeLayers(scope).includes(editScope)
+        ? applyOptimisticPlacementEdits(shown, editScope, operations, scope)
+        : shown,
+    snapshot,
+  );
 }
 
 export function useWorkbenchLayout(
   { formFactor, effectiveScope, activeRegionId, feedFilter }: WorkbenchNavigation,
-  pendingPreview: PendingPublicPreview | null = null,
+  pendingPreviews: readonly PendingPublicPreview[] = [],
 ) {
   const snapshot = usePublicUIPlacements();
-  const displaySnapshot =
-    pendingPreview &&
-    pendingPreview.baseSnapshot === snapshot &&
-    pendingPreview.scope === effectiveScope
-      ? pendingPreview.snapshot
-      : snapshot;
+  /** What the next edit is made on: every edit that was sent, without the one still being adjusted. */
+  const editBase = useMemo(
+    () => snapshot && withPendingEdits(snapshot, pendingPreviews.filter(({ draft }) => !draft), effectiveScope),
+    [effectiveScope, pendingPreviews, snapshot],
+  );
+  const displaySnapshot = useMemo(
+    () => editBase && withPendingEdits(editBase, pendingPreviews.filter(({ draft }) => draft), effectiveScope),
+    [editBase, effectiveScope, pendingPreviews],
+  );
   const readOnlyReason = usePublicUIPlacementsReadOnly();
   const privateSnapshot = usePrivateUIPlacements();
   const privateReadOnlyReason = usePrivateUIPlacementsReadOnly();
@@ -119,7 +141,7 @@ export function useWorkbenchLayout(
     (feedFilter === "hidden" && privateHiddenCount > 0);
 
   return {
-    snapshot, displaySnapshot, privateSnapshot, sidebarPrefs, overviewPrefs, shownManagerId, assistantName,
+    snapshot, editBase, displaySnapshot, privateSnapshot, sidebarPrefs, overviewPrefs, shownManagerId, assistantName,
     formFactor, effectiveScope, explicitPatchScope, readOnlyReason, privateReadOnlyReason,
     publicWritable, privateWritable, sidebarNavModified, overviewModified,
     resolvedRegions, visibleRegions, regionsById, activeResolved, activeRegion, privateResolved, previewPinnedSavedPrompts,

@@ -200,6 +200,14 @@
       "license_url": "https://raw.githubusercontent.com/hindsightai/hindsight/2d0bbd5099bc9e232d76b88bd86351c4b228d0c1/LICENSE",
       "license_file": "assets/LICENSE",
       "attribution": "Vectorize AI, Inc. Official Hindsight icon with the upstream MIT license notice. Trademark rights are separate from copyright licensing."
+    },
+    "graft-original": {
+      "repository": "https://github.com/nwverse/persona",
+      "revision": "main",
+      "license": "MIT",
+      "license_url": "https://raw.githubusercontent.com/nwverse/persona/main/LICENSE",
+      "license_file": "assets/LICENSE",
+      "attribution": "Original geometric artwork drawn for Graft Conflict Radar."
     }
   },
   "icons": {
@@ -1851,6 +1859,17 @@
       "height": 1024,
       "trademark_owner": "Persona / nwverse",
       "usage": "Official Persona app branding for the Persona-native Meeting recording extension, not the logo of an external data provider."
+    },
+    "graft": {
+      "path": "assets/icon.svg",
+      "source_id": "graft-original",
+      "source_url": "https://github.com/nwverse/persona/blob/main/extensions/graft/assets/icon.svg",
+      "sha256": "66ccbe149dbbf089a1cb8dc65652d4413d9119150131e91a353db0b4ec56e0f4",
+      "format": "svg",
+      "width": 256,
+      "height": 256,
+      "trademark_owner": "None",
+      "usage": "Original branching merge-radar icon for Graft Conflict Radar."
     }
   }
 }

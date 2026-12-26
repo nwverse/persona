@@ -160,6 +160,7 @@ func (s *Service) toolTodoListFor(ctx context.Context, self string, args json.Ra
 		return "No to-dos match.", nil
 	}
 	var b strings.Builder
+	lifecycle := askround.OpenLifecycle(ctx, s)
 	fmt.Fprintf(&b, "%d to-do(s), times in %s:\n", len(list), loc)
 	for i, t := range list {
 		if i == a.Limit {
@@ -167,7 +168,7 @@ func (s *Service) toolTodoListFor(ctx context.Context, self string, args json.Ra
 			break
 		}
 		b.WriteString("- " + todoLine(t, now, loc) + "\n")
-		b.WriteString(askround.TodoListLifecycleNote(t.ID, string(t.LifecycleState)))
+		b.WriteString(askround.TodoListLifecycleNote(t.ID, lifecycle[t.ID].State()))
 		if n := oneLine(t.Notes); n != "" {
 			b.WriteString("  notes: " + clip(n, 160) + "\n")
 		}
@@ -209,7 +210,8 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 	fmt.Fprintf(&b, "created %s, updated %s\n", t.CreatedAt.In(loc).Format(toolTimeLayout), t.UpdatedAt.In(loc).Format(toolTimeLayout))
 	if isAskTodo(t.ID) {
 		a, ok := s.askTodoOf(ctx, t.ID)
-		b.WriteString(askround.AskTodoGetText(a, ok, string(t.LifecycleState), t.ExpiresAt, loc, toolTimeLayout))
+		b.WriteString(askround.AskTodoGetText(a, ok, askround.OpenLifecycle(ctx, s)[t.ID], loc, toolTimeLayout))
+		b.WriteString(a.CheckNote(machine, self, isOutwardReader(ctx)))
 	}
 	if t.Audience != "" {
 		fmt.Fprintf(&b, "audience: %s\n", t.Audience)
@@ -217,7 +219,9 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 	if brief, ok := s.briefOfTodo(t.ID); ok {
 		fmt.Fprintf(&b, "scope_revision: %s\n", brief.scopeRevision().Format(time.RFC3339Nano))
 	}
-	if t.failedStart() {
+	if t.followUpStartFailed() {
+		fmt.Fprintf(&b, "follow-up start failed %s: prior round remains open; task_retry retries the follow-up start, or task_review reviews the prior round\n", t.DoneAt.In(loc).Format(toolTimeLayout))
+	} else if t.failedStart() {
 		// Stored done (#1077), but nothing was done: it is open and waits on the owner, as the app shows it (#10365).
 		fmt.Fprintf(&b, "did not start %s: not done, it still waits on the owner; task_retry starts it again (optionally with "+
 			"another launcher), or task_plan with this todo_id takes it up\n", t.DoneAt.In(loc).Format(toolTimeLayout))
@@ -611,6 +615,8 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
 	var a struct {
 		ID                  string             `json:"id"`
+		AskValid            json.RawMessage    `json:"ask_valid"`
+		AskUnknown          json.RawMessage    `json:"ask_unknown"`
 		Title               json.RawMessage    `json:"title"`
 		Notes               json.RawMessage    `json:"notes"`
 		Due                 json.RawMessage    `json:"due"`
@@ -721,7 +727,8 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 	}
 	e.PartOf, e.After = links.PartOf, links.After
 	changed = changed || !pieces.empty()
-	if !changed && !a.TransferSupervision && a.OutwardReply == nil {
+	checking := a.AskValid != nil || a.AskUnknown != nil
+	if !checking && !changed && !a.TransferSupervision && a.OutwardReply == nil {
 		return "", errors.New(tododir.NotSaved(tododir.UnknownArgs(args, a)) + "nothing to change: give title, notes, due, remind, priority, project, audience, direction_id, conversation_id, waiting_kind, waiting_on, part_of, after, transfer_supervision or outward_reply")
 	}
 	if err := taskapp.ValidateWaitingEdit(t.WaitingKind, t.WaitingOn, e); err != nil {
@@ -743,6 +750,18 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 	}
 	if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "todo_update", "", t.Title, args); err != nil || !ok {
 		return todoNotAllowed(outcome, err)
+	}
+	if checking {
+		if expected != nil || isOutwardReader(ctx) {
+			return "", errors.New("only a direct check from the asking conversation is allowed")
+		}
+		s.todos.writing.Lock()
+		receipt, err := askround.RecordCheck(ctx, s, &s.askTodos, machine, self, t.ID, args, now, s.snapshotStale)
+		s.todos.writing.Unlock()
+		if err == nil {
+			s.askChanged(ctx)
+		}
+		return receipt, err
 	}
 	if e.Priority != nil && t.OwnerRequested && tododir.PriorityDemoted(*e.Priority) && s.verifiedOwnerRequestTurn(ctx, machine, self) {
 		override := true
