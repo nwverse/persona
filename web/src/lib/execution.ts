@@ -653,7 +653,7 @@ export function narrowSpec(catalog: ExecutionCatalog | null | undefined, machine
   return next;
 }
 
-const RUNTIME_NAMES: Record<string, string> = { claude: "Claude Code", codex: "Codex", agy: "Antigravity", omp: "Oh My Pi", pi: "Pi", grok: "Grok" };
+const RUNTIME_NAMES: Record<string, string> = { claude: "Claude Code", codex: "Codex", agy: "Antigravity", omp: "Oh My Pi", pi: "Pi", grok: "Grok", cursor: "Cursor" };
 
 /** A runtime's product name (not translated). */
 export const runtimeLabel = (runtime: string | undefined) => (runtime ? (RUNTIME_NAMES[runtime] ?? runtime) : "");

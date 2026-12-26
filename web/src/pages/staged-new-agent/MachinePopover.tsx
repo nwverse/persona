@@ -176,6 +176,8 @@ export interface MachineRecommendationStripProps {
   selectedRecSummary: string;
   workspaceLocked: boolean;
   onSelectAuto: () => void;
+  /** What this start runs on, as people call it. */
+  engine: string;
 }
 
 export function MachineRecommendationStrip({
@@ -189,6 +191,7 @@ export function MachineRecommendationStrip({
   selectedRecSummary,
   workspaceLocked,
   onSelectAuto,
+  engine,
 }: MachineRecommendationStripProps) {
   const dispatchData = dispatchState.data;
   const canSwitchToRecommended = Boolean(
@@ -220,6 +223,8 @@ export function MachineRecommendationStrip({
   if (dispatchState.status !== "ready" || !dispatchData) return null;
 
   if (!autoTargetId) {
+    const why = dispatchData.recommendations.map((r) => r.exclusions?.map((x) => x.key) ?? []).filter((keys) => !keys.includes("offline"));
+    const nobodyHasIt = Boolean(engine) && why.length > 0 && why.every((keys) => keys.includes("launcher_missing"));
     return (
       <div
         data-testid="new-agent-machine-recommendation"
@@ -228,7 +233,7 @@ export function MachineRecommendationStrip({
         className="flex items-center gap-x-1.5 px-1 text-submeta text-orange"
       >
         <Icon name="warning" size={12} className="shrink-0 text-orange" />
-        <span className="min-w-0 truncate">{t("newagent.machine_rec_no_match")}</span>
+        <span className="min-w-0 [overflow-wrap:anywhere]">{nobodyHasIt ? t("newagent.machine_rec_none_has", { engine }) : t("newagent.machine_rec_no_match")}</span>
       </div>
     );
   }

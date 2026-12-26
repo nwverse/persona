@@ -5581,7 +5581,7 @@ rather than from provider names:
 - **New Agent**, for a launcher that lists `permission_modes` (`docs/protocol/protocol.md`, `launchers.list`): the
   Permission mode field offers **Launcher default** (the launcher's own approval, sent as no mode) and **Allow all**
   only where it lists both, in each client's existing words for its follow-the-launcher choice and for bypassPermissions
-  (the web: Launcher default, Full access; Android: Follow launcher, Allow everything; iOS: Use Launcher's, Allow
+  (the web: Computer’s setting, Full access; Android: Follow launcher, Allow everything; iOS: Use Launcher's, Allow
   Everything); a launcher with its own approval alone shows no field. The pick is made on the sheet and never
   remembered, so a mode left from a Claude Code start never reaches such a start. The effort offers only the levels its
   model lists, none while that is not known. A Claude Code launcher keeps its five modes and remembered choice.

@@ -68,7 +68,7 @@ function recommend(launcher: string | undefined) {
   const able = (id: string) => !full.includes(id) && (offers[id] ?? []).includes(launcher || "claude");
   return {
     complete: true, machines: [], hub_fallback: false, auto_machine_id: bestFor[launcher ?? ""] ?? ORDER.find(able) ?? "",
-    recommendations: ORDER.map((id) => ({ machine_id: id, name: state.machines.find((m) => m.id === id)?.name ?? id, eligible: able(id), summary: able(id) ? "free" : "launcher missing" })),
+    recommendations: ORDER.map((id) => ({ machine_id: id, name: state.machines.find((m) => m.id === id)?.name ?? id, eligible: able(id), summary: able(id) ? "free" : "launcher missing", exclusions: able(id) ? undefined : [{ key: full.includes(id) ? "memory" : "launcher_missing", reason: "" }] })),
   };
 }
 
@@ -182,7 +182,13 @@ describe("the computer Auto picks", () => {
     offers = { tower: ["claude"], mini: ["claude"], studio: ["claude"] };
     await open();
     expect(computer()).toBe("Tower");
-    expect(q('[data-testid="new-agent-machine-recommendation"]')?.textContent).toContain(t("newagent.machine_rec_no_match"));
+    expect(q('[data-testid="new-agent-machine-recommendation"]')?.textContent).toBe(t("newagent.machine_rec_none_has", { engine: "Antigravity" }));
+  });
+
+  it("is none while the ones that have it are full, which is not that nobody has it", async () => {
+    full = ["mini", "studio"];
+    await open();
+    expect(q('[data-testid="new-agent-machine-recommendation"]')?.textContent).toBe(t("newagent.machine_rec_no_match"));
   });
 
   it("does not go back and forth between computers whose own defaults differ", async () => {
