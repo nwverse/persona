@@ -820,6 +820,17 @@ class DeferredFailureContinuityRegressions(CatalogFixture, unittest.TestCase):
             self.catalog_run(1, plan, self.initial_catalog, head, private={"fresh"},
                              error=ValueError("synthetic outage"))
         self.assertEqual(plan_path.read_bytes(), before)
+        (self.directory / "unsigned-1").rename(self.directory / "stopped-outage")
+        # Multiple unreadable listed packages are aggregated in sorted order while still failing closed.
+        with self.assertRaises(ValueError) as multi:
+            self.catalog_run(1, plan, self.initial_catalog, head, private={"other", "demo"})
+        self.assertEqual(
+            str(multi.exception),
+            "GitHub package downloads unavailable for 2 extensions: "
+            "demo (synthetic 404 for demo); other (synthetic 404 for other)",
+        )
+        self.assertFalse((self.directory / "unsigned-1" / "payload.json").exists())
+        self.assertEqual(plan_path.read_bytes(), before)
 
     def test_unreadable_catalog_stops_before_any_package_is_treated_as_new(self):
         head = self.add_fresh()

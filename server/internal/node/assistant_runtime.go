@@ -410,7 +410,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	effFixed, policy, role, roleKnown, style, customPrompt, prevFixed, prevPolicy, nextOpening := nodeassistant.ResolveRuntimeOpening(
 		startedNew, st.Opening, noOwnerData, cwd, h.agent() != "claude", resolvedPolicy, role, roleKnown, style, customPrompt, st.SupervisionInstructions)
 	refreshed := nextOpening.Refreshes(st.Opening)
-	if (startedNew || refreshed) && isAgy && origin != originInbox && h.openingRecord() {
+	if (startedNew || refreshed) && isAgy && !remote && origin != originInbox && h.openingRecord() { // a remote agent cannot read local skill files
 		nextOpening = nodeassistant.WithRuntimeSkills(nextOpening, cwd, n.logf)
 	}
 	// Only the policy's wording changed for the role the runtime already runs (legacy sessions or post-compaction):
