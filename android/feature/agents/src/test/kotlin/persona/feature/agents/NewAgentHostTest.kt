@@ -369,6 +369,11 @@ class NewAgentHostTest {
         val requests = mutableListOf<AgentStartRequest>()
         var fail = false
         var holdNext = false
+        lateinit var store: Store
+        var provider = false
+        var models: CompletableDeferred<LauncherModels?>? = null
+        var pending = false
+        var queried: String? = null
         var worktree: CompletableDeferred<WorktreeAdded>? = null
         var created = 0
         lateinit var finishOld: Continuation<Unit>
@@ -384,12 +389,16 @@ class NewAgentHostTest {
                 suspendCoroutine<Unit> { finishOld = it }
             }
             if (fail) error("Temporarily unavailable")
-            return AssistantLaunchers(listOf(AgentLauncher(engine), AgentLauncher("shared", source = engine)))
+            val shared = AgentLauncher("shared", source = engine, agentType = if (provider) "codex" else "claude", promptOptional = true)
+            return AssistantLaunchers(listOf(AgentLauncher(engine), shared))
         }
 
-        override suspend fun launcherModels(machineId: String, launcher: String, refresh: Boolean, host: String?): LauncherModels {
-            val engine = host ?: default
-            return LauncherModels("claude", listOf(AgentModel("model-$engine", engine)))
+        fun catalog(engine: String) = LauncherModels(if (provider) "codex" else "claude",
+            listOf(AgentModel("model-$engine", engine, efforts = listOf("low", "high"), isDefault = true)))
+
+        override suspend fun launcherModels(machineId: String, launcher: String, refresh: Boolean, host: String?): LauncherModels? {
+            val gate = models
+            return if (gate == null) catalog(host ?: default) else gate.await()
         }
 
         override suspend fun worktreeStatus(machineId: String, cwd: String, kind: String?) =
@@ -402,7 +411,13 @@ class NewAgentHostTest {
 
         override suspend fun start(request: AgentStartRequest, operationId: String): AgentStartResult {
             requests += request
+            if (pending) return AgentStartResult.Unknown
             return AgentStartResult.Created(Session(machineId = request.machineId, sessionId = "s1"))
+        }
+
+        override suspend fun operation(operationId: String, machineId: String): AgentStartResult {
+            queried = operationId
+            return AgentStartResult.Created(Session(machineId = machineId, sessionId = "s1"))
         }
     }
 
@@ -413,7 +428,8 @@ class NewAgentHostTest {
     ) = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         val service = ChangingHosts().apply(configure)
-        val model = NewAgentViewModel(service, Store(launcher), service.machines)
+        service.store = Store(launcher)
+        val model = NewAgentViewModel(service, service.store, service.machines)
         try {
             verify(service, model)
         } finally {
@@ -554,7 +570,8 @@ class NewAgentHostTest {
         assertEquals("model-paseo", service.requests.single().model)
     }
 
-    @Test fun aRefreshFailureAfterCreatingAWorktreeKeepsTheCheckoutForRetry() = changingHosts(configure = { worktree = CompletableDeferred() }) { service, model ->
+    private fun TestScope.prepareCheckoutRetry(service: ChangingHosts, model: NewAgentViewModel) {
+        service.worktree = CompletableDeferred()
         advanceUntilIdle()
         model.prompt("Keep the draft")
         model.inWorktree(true)
@@ -570,19 +587,165 @@ class NewAgentHostTest {
         service.fail = false
         model.reload()
         advanceUntilIdle()
+    }
+
+    @Test fun aRefreshFailureAfterCreatingAWorktreeKeepsTheCheckoutForRetry() = changingHosts { service, model ->
+        prepareCheckoutRetry(service, model)
         model.submit()
         advanceUntilIdle()
         assertEquals(1, service.created)
         assertEquals("/code/created", service.requests.single().cwd)
         assertEquals("Keep the draft", service.requests.single().prompt)
+        assertEquals("/code/remembered", service.store.saved?.cwd)
+        assertEquals("/code/remembered", service.store.recents.single().cwd)
+    }
+
+    @Test fun pendingWorktreeRetryRestoresTheOriginalFolderAndChecksTheSameOperation() = changingHosts { service, model ->
+        prepareCheckoutRetry(service, model)
+        service.pending = true
+        model.submit()
+        advanceUntilIdle()
+        val pending = requireNotNull(model.state.value.pending)
+        assertEquals("/code/created", pending.request.cwd)
+        assertEquals("/code/remembered", service.store.operation?.folder)
+        model.viewModelScope.cancel()
+        val restored = NewAgentViewModel(service, service.store, service.machines)
+        try {
+            advanceUntilIdle()
+            restored.submit()
+            advanceUntilIdle()
+            assertEquals(pending.id, service.queried)
+            assertEquals(1, service.requests.size)
+            assertEquals(1, service.created)
+            assertEquals("/code/remembered", service.store.saved?.cwd)
+            assertEquals("/code/remembered", service.store.recents.single().cwd)
+        } finally { restored.viewModelScope.cancel() }
+    }
+
+    @Test fun choosingAnotherFolderRetiresTheRetryOrigin() = changingHosts { service, model ->
+        prepareCheckoutRetry(service, model)
+        model.useFolder("/code/other")
+        model.submit()
+        advanceUntilIdle()
+        assertEquals("/code/other", service.store.saved?.cwd)
+        assertEquals("/code/other", service.store.recents.single().cwd)
+        assertNull(service.store.operation?.folder)
+    }
+
+    @Test fun aSelectedModelWaitsForItsReplacementCatalog() = changingHosts { service, model ->
+        advanceUntilIdle()
+        model.prompt("Keep the first message")
+        model.pickModel("model-orca")
+        val gate = CompletableDeferred<LauncherModels?>()
+        service.models = gate
+        service.switchTo("paseo")
+        runCurrent()
+        assertTrue(model.state.value.models.loading)
+        model.submit()
+        runCurrent()
+        assertTrue(service.requests.isEmpty())
+        assertFalse(startable(model.state.value, service.machines.value))
+        gate.complete(service.catalog("orca"))
+        advanceUntilIdle()
+        model.submit()
+        advanceUntilIdle()
+        val sent = service.requests.single()
+        assertEquals("model-orca", sent.model)
+        assertEquals("Keep the first message", sent.prompt)
+    }
+
+    @Test fun aDeferredProviderEffortIsPreserved() = changingHosts(configure = { provider = true }) { service, model ->
+        verifyEffortChange(service, model, immediate = false)
+    }
+
+    @Test fun anImmediateTapCannotLoseAProviderEffort() = changingHosts(configure = { provider = true }) { service, model ->
+        verifyEffortChange(service, model, immediate = true)
+    }
+
+    @Test fun anImmediateTapCannotSendAnUnconfirmedClaudeEffort() = changingHosts { service, model ->
+        verifyEffortChange(service, model, immediate = true)
+    }
+
+    private fun TestScope.verifyEffortChange(service: ChangingHosts, model: NewAgentViewModel, immediate: Boolean) {
+        advanceUntilIdle()
+        if (service.provider) model.providerEffort("high") else model.selection(model.state.value.selection.copy(effort = "high"))
+        assertEquals("high", model.state.value.sentEffort)
+        val gate = CompletableDeferred<LauncherModels?>()
+        service.models = gate
+        service.switchTo("paseo")
+        if (!immediate) runCurrent()
+        model.submit()
+        runCurrent()
+        assertTrue(service.requests.isEmpty())
+        assertFalse(model.state.value.starting)
+        assertFalse(startable(model.state.value, service.machines.value))
+        gate.complete(service.catalog("paseo"))
+        advanceUntilIdle()
+        model.submit()
+        advanceUntilIdle()
+        assertEquals("high", service.requests.single().effort)
+    }
+
+    @Test fun aDefaultOnlyStartDoesNotWaitForReplacementModels() = changingHosts { service, model ->
+        advanceUntilIdle()
+        service.models = CompletableDeferred()
+        service.switchTo("paseo")
+        runCurrent()
+        assertTrue(model.state.value.models.loading)
+        model.submit()
+        runCurrent()
+        assertNull(service.requests.single().model)
+    }
+
+    @Test fun retryingAFailedReplacementPreservesTheProviderPicks() = changingHosts(configure = { provider = true }) { service, model ->
+        advanceUntilIdle()
+        model.pickModel("model-orca")
+        model.providerEffort("high")
+        service.models = CompletableDeferred<LauncherModels?>().apply { completeExceptionally(IllegalStateException("Unavailable")) }
+        model.pickWorkspace(ws("paseo"))
+        advanceUntilIdle()
+        assertNotNull(model.state.value.models.error)
+        assertFalse(model.state.value.starting)
+        val gate = CompletableDeferred<LauncherModels?>()
+        service.models = gate
+        model.reloadModels()
+        runCurrent()
+        assertFalse(startable(model.state.value, service.machines.value))
+        gate.complete(service.catalog("orca"))
+        advanceUntilIdle()
+        model.submit()
+        advanceUntilIdle()
+        val sent = service.requests.single()
+        assertEquals("model-orca", sent.model)
+        assertEquals("high", sent.effort)
+        assertEquals("paseo", sent.host)
+    }
+
+    @Test fun noModelListLeavesTheDefaultPathUsableAfterReplacement() = changingHosts { service, model ->
+        advanceUntilIdle()
+        model.pickModel("model-orca")
+        service.models = CompletableDeferred<LauncherModels?>().apply { complete(null) }
+        service.switchTo("paseo")
+        model.submit()
+        advanceUntilIdle()
+        assertTrue(service.requests.isEmpty())
+        assertTrue(startable(model.state.value, service.machines.value))
+        model.submit()
+        advanceUntilIdle()
+        assertNull(service.requests.single().model)
     }
 
     private class Store(private val launcher: String) : AgentCreationStore {
         override suspend fun lastMachine(scope: String) = "box"
         override suspend fun defaults(scope: String, machine: String) = AgentDefaults("/code/remembered", launcher)
-        override suspend fun saveDefaults(scope: String, machine: String, defaults: AgentDefaults) {}
-        override suspend fun pending(scope: String): AgentStartOperation? = null
-        override suspend fun pending(scope: String, value: AgentStartOperation?) {}
+        var saved: AgentDefaults? = null
+        var recents = emptyList<RecentSetup>()
+        var operation: AgentStartOperation? = null
+        override suspend fun saveDefaults(scope: String, machine: String, defaults: AgentDefaults) { saved = defaults }
+        override suspend fun pending(scope: String): AgentStartOperation? = operation
+        override suspend fun pending(scope: String, value: AgentStartOperation?) { operation = value?.let { decodeOperation(encodeOperation(it)) } }
+        override suspend fun updateRecentSetups(scope: String, change: (List<RecentSetup>) -> List<RecentSetup>) =
+            change(recents).also { recents = it }
     }
 
     private inner class Service : AgentCreationService {

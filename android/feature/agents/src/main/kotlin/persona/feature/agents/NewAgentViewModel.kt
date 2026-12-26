@@ -147,6 +147,8 @@ internal data class NewAgentState(
     val loading: Boolean = false,
     val starting: Boolean = false,
     val pending: AgentStartOperation? = null,
+    /** The chosen folder while retrying in the checkout created before a host refresh failed. */
+    val worktreeOrigin: String? = null,
     val created: Session? = null,
     val error: AgentText? = null,
     val modelConfig: NewAgentModelConfig = NewAgentModelConfig.Unknown,
@@ -454,6 +456,9 @@ internal data class NewAgentState(
         return if (claudeModes) selection.effort.takeIf { it.isNotEmpty() && (efforts == null || it in efforts) }
             else providerEffort.takeIf { it.isNotEmpty() && it in providerEfforts }
     }
+    /** An explicit pick needs a matching catalog. Default-only starts and refreshes with usable cached data can proceed. */
+    val choiceNeedsModels: Boolean get() = models.loading && modelList == null &&
+        (model.isNotEmpty() || if (claudeModes) selection.effort.isNotEmpty() else providerEffort.isNotEmpty())
     /** A preset with an explicit model, effort, or Orchestrator config waits for the list that can validate it before Start becomes available. */
     val presetNeedsModels: Boolean get() {
         val tier = pickedTier ?: return false
@@ -500,7 +505,7 @@ private fun NewAgentState.afterTargetChange(previous: NewAgentState): NewAgentSt
     val targetChanged = machineId != previous.machineId || selection.cwd != previous.selection.cwd ||
         workspace?.sourceId != previous.workspace?.sourceId || workspace?.source != previous.workspace?.source
     val next = if (targetChanged) copy(
-        inWorktree = false, runTimes = 1, worktreeBranch = "",
+        inWorktree = false, runTimes = 1, worktreeBranch = "", worktreeOrigin = null,
         repo = repo.takeIf { selection.cwd == previous.selection.cwd && worktreeEngine == previous.worktreeEngine },
     ) else this
     return if (model.isNotEmpty() && previous.ompStart && !ompStart) next.copy(model = "", pickedTier = null) else next
@@ -514,6 +519,9 @@ private fun NewAgentState.settled(): NewAgentState {
     var next = this
     // A preset keeps its requested values so sentModel / sentEffort and presetLeftOut can explain what cannot run.
     if (pickedTier != null) return this
+    // A replacement engine has no models until its read starts. Keep the requested values through
+    // that gap and transient errors so that a retry can still validate the original choices.
+    if (models.machineId.isEmpty() || models.list == null && (models.loading || models.error != null)) return this
     val list = modelList
     val lostOmpOverride = ompCli && !models.loading && models.error == null && !canPickModel
     if (model.isNotEmpty() && (lostOmpOverride || (list != null && list.models.none { it.id == model || model in it.aliases } && typedModel(model) == null)))
@@ -611,7 +619,7 @@ internal class NewAgentViewModel(
                     mutable.value = NewAgentState(initialized = true, machineId = r.machineId,
                         selection = AgentDefaults(r.cwd, r.launcher, if (claude) mode else "", if (claude) effort else ""),
                         providerMode = if (claude) "" else mode, providerEffort = if (claude) "" else effort, model = r.model.orEmpty(),
-                        prompt = typed, context = forward, pending = pending, error = AgentText(R.string.agents_new_error_pending),
+                        prompt = typed, context = forward, pending = pending, worktreeOrigin = pending.folder, error = AgentText(R.string.agents_new_error_pending),
                         recentSetups = recents)
                 } else {
                     val last = store.lastMachine(service.scope)
@@ -801,7 +809,7 @@ internal class NewAgentViewModel(
     /** A recent folder: the start goes there, by folder (any workspace picked is no longer, nor its worktree switch). */
     fun useFolder(path: String) {
         if (state.value.locked || state.value.loading) return
-        mutable.update { it.copy(workspace = null, folderBeforeWorkspace = "").afterTargetChange(it) }
+        mutable.update { it.copy(workspace = null, folderBeforeWorkspace = "", worktreeOrigin = null).afterTargetChange(it) }
         selection(state.value.selection.copy(cwd = path))
     }
     /**
@@ -993,7 +1001,7 @@ internal class NewAgentViewModel(
                 workspace = it.workspace.takeUnless { folder }, folderBeforeWorkspace = if (folder) "" else it.folderBeforeWorkspace,
                 // another folder: its repository is asked again (the switch never shows one folder's answer for another)
                 repo = it.repo.takeIf { _ -> value.cwd == it.selection.cwd })
-            (if (next.modelLauncher != it.modelLauncher) next.copy(model = "", providerMode = "", orchestrator = null) else next)
+            (if (next.modelLauncher != it.modelLauncher) next.copy(model = "", providerMode = "", providerEffort = "", orchestrator = null) else next)
                 .afterTargetChange(it).settled() }
         loadModels()
         followHost() // another folder is not in the workspace picked: the computer's default engine again
@@ -1125,6 +1133,7 @@ internal class NewAgentViewModel(
             selection = if (use && it.browser != null) it.selection.copy(cwd = it.browser.path) else it.selection,
             pickedSetup = if (use && it.browser != null) null else it.pickedSetup,
             // a folder chosen in the browser is a start by folder (#7259)
+            worktreeOrigin = if (use && it.browser != null) null else it.worktreeOrigin,
             workspace = if (use && it.browser != null) null else it.workspace,
             folderBeforeWorkspace = if (use && it.browser != null) "" else it.folderBeforeWorkspace).afterTargetChange(it) }
         if (use || !state.value.hostMatches) followHost()
@@ -1183,9 +1192,10 @@ internal class NewAgentViewModel(
             mutable.value = checked.copy(hostLoading = false, hostUnread = true, error = checked.hostReadError)
             return null
         }
-        // A model that has not been confirmed by this host must not silently become a default start.
+        // A model or effort that has not been confirmed by this host requires another deliberate start.
         return checked.takeIf { it.selection.launcher == form.selection.launcher && it.modelLauncher == form.modelLauncher &&
-            it.agentType == form.agentType && it.sentModel == form.sentModel && firstStartBlocker(it, machines.value) == null }
+            it.agentType == form.agentType && it.sentModel == form.sentModel && it.sentEffort == form.sentEffort &&
+            (form.sentEffort == null || it.modelList != null) && firstStartBlocker(it, machines.value) == null }
     }
 
     fun submit() {
@@ -1222,7 +1232,10 @@ internal class NewAgentViewModel(
                 // Explicit workspaces pin the engine. A folder start can change engines while git runs.
                 val checked = if (worktree != null && current.workspace == null) checkedStart(current) ?: run {
                     // The checkout already exists. Retrying should use it without creating another.
-                    mutable.update { it.copy(selection = it.selection.copy(cwd = worktree.path)).afterTargetChange(it) }
+                    mutable.update {
+                        it.copy(selection = it.selection.copy(cwd = worktree.path)).afterTargetChange(it)
+                            .copy(worktreeOrigin = current.selection.cwd)
+                    }
                     return@launch
                 } else current
                 execute(newOperation(checked, checked.agentType, worktree), fresh = true)
@@ -1362,7 +1375,7 @@ internal class NewAgentViewModel(
         )
         return AgentStartOperation(UUID.randomUUID().toString(), request,
             firstMessage = first.takeIf { async }, firstMessageId = UUID.randomUUID().toString().takeIf { async && first != null },
-            folder = current.selection.cwd.takeIf { worktree != null })
+            folder = if (worktree != null) current.selection.cwd else current.worktreeOrigin)
     }
     private suspend fun execute(operation: AgentStartOperation, fresh: Boolean) {
         if (fresh) {
@@ -1404,7 +1417,7 @@ internal class NewAgentViewModel(
                         if (claude) request.effort.orEmpty() else kept?.effort.orEmpty()))
                 }
                 // Keep the receipt until navigation is acknowledged, including across process death.
-                mutable.update { it.copy(created = session) }
+                mutable.update { it.copy(created = session, worktreeOrigin = null) }
             }
             is AgentStartResult.Rejected -> {
                 store.pending(service.scope, null)
@@ -1667,7 +1680,7 @@ private fun NewAgentState.filled(setup: RecentSetup): NewAgentState {
             effort = if (claude) setup.effort else selection.effort),
         model = if (known) setup.model else "", pickedSetup = setup, pickedTier = null, focusPrompt = focusPrompt + 1,
         // a recent setup starts by its folder (#7259)
-        workspace = null, folderBeforeWorkspace = "", orchestrator = null,
+        workspace = null, folderBeforeWorkspace = "", orchestrator = null, worktreeOrigin = null,
         repo = repo.takeIf { workspace == null && selection.cwd == setup.cwd },
         inWorktree = false, runTimes = 1, worktreeBranch = "",
         providerMode = "", providerEffort = "",
