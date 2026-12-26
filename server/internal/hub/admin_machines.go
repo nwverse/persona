@@ -129,7 +129,7 @@ func (h *Hub) restartManager(w http.ResponseWriter, r *http.Request) {
 	}
 	receipt := assistantwire.ManagerRestartResponse{OK: true, Manager: id, Mode: presence.Deploy}
 	if id == assistantwire.AssistantID && h.cfg.Assistant.StartsBuiltin() && presence.Deploy == AssistantModeChild {
-		stop, paused := h.assistantProc.restartTarget()
+		stop, paused := h.assistantProc.RestartTarget()
 		switch {
 		case paused:
 			writeManagerRestartPaused(w)

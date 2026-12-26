@@ -1331,7 +1331,7 @@
 5. **Exit bar**: Land on main and pass upstream CI on every platform; device-level Android/iOS acceptance and usage/quota metering remain follow-up work.
 6. **Evidence**:
    - Issues: [#199](https://github.com/nwverse/persona/issues/199), [#20082](https://github.com/nwverse/persona/issues/20082)
-   - Paths: `server/internal/node/agentexec/cursor/cursoracp_bridge.go`, `server/internal/node/agentexec/cursor/cursoracp_protocol.go`, `server/internal/node/agentexec/cursor/cursoracp_route.go`, `android/core/contracts/src/main/kotlin/persona/core/contracts/Models.kt`, `apple/Shared/Models.swift`, `harmony/entry/src/main/ets/core/LauncherFleetHealth.ts`, `harmony/tests/wave48-cursor-acp-model-health.test.mjs`
+   - Paths: `server/internal/node/agentexec/cursor/cursoracp_bridge.go`, `server/internal/node/agentexec/cursor/cursoracp_protocol.go`, `server/internal/node/cursoracp_route_wire.go`, `android/core/contracts/src/main/kotlin/persona/core/contracts/Models.kt`, `apple/Shared/Models.swift`, `harmony/entry/src/main/ets/core/LauncherFleetHealth.ts`, `harmony/tests/wave48-cursor-acp-model-health.test.mjs`
 
 ### accept-landing-guards
 

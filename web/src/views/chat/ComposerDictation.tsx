@@ -60,7 +60,7 @@ export function ComposerDictation({ className, draft, onActive, autoStart = fals
   useEffect(() => () => onActive(false), [onActive]);
   if (session) {
     return (
-      <Suspense fallback={<div data-dictation-control className="h-[30px] flex-1" />}>
+      <Suspense fallback={<div data-dictation-control className="h-composer-tool flex-1" />}>
         <Bar draft={draft} doc={session.doc} selection={session.selection} onDone={() => { setSession(null); onActive(false); }} onPhase={onActive} />
       </Suspense>
     );

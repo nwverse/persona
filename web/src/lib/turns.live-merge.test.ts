@@ -112,11 +112,13 @@ describe("a live batch (appendLive)", () => {
   });
 
   it("replaces one placeholder in place without dropping an existing work fold", () => {
+    // the hub sends it with the item; types.ts names only what the web client reads
+    const sent = { runtime_placeholder: true } as Partial<Item>;
     const have = mergeItems([], [
       ask(1), fold(2, 9), use(10), result(11, 10),
-      say(12, "No response requested.", { runtime_placeholder: true }),
+      say(12, "No response requested.", sent),
     ]);
-    const settled = mergeItems(have, [{ ...have[4], kind: "notice", text: "Interrupted", runtime_placeholder: true }]);
+    const settled = mergeItems(have, [{ ...have[4], ...sent, kind: "notice", text: "Interrupted" }]);
     expect(settled.map((it) => it.kind)).toEqual(["text", "fold", "tool_use", "tool_result", "notice"]);
     expect(settled.map((it) => it.id)).toEqual(have.map((it) => it.id));
     expect(settled[1]).toBe(have[1]);

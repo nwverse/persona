@@ -47,7 +47,7 @@ func (h *Hub) managerCircuit(id string) *hubhealth.Circuit {
 	return h.healthMon.registry.Get(id, func() *hubhealth.Circuit {
 		var onRestart func() bool
 		if id == assistantwire.AssistantID {
-			onRestart = func() bool { return h.assistantProc.restartIfRunning() }
+			onRestart = func() bool { return h.assistantProc.RestartIfRunning() }
 		}
 		return hubhealth.NewCircuit(id, hubhealth.DefaultConfig(), hubhealth.AutoRestartEnabled,
 			func() hubhealth.DumpResult { return h.requestManagerGoroutineDump(id) }, onRestart, h.logf)

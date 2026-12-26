@@ -15,7 +15,7 @@ func ProcfsListeners(root string, pids []int) []Listener {
 	for _, f := range []string{"net/tcp", "net/tcp6"} {
 		b, err := os.ReadFile(filepath.Join(root, f))
 		if err == nil {
-			for ino, l := range ParseProcNet(string(b)) {
+			for ino, l := range parseProcNet(string(b)) {
 				socks[ino] = l
 			}
 		}
@@ -49,10 +49,10 @@ func ProcfsListeners(root string, pids []int) []Listener {
 	return ls
 }
 
-// ParseProcNet maps socket inode to the listener parsed from /proc/net/tcp{,6}.
-func ParseProcNet(data string) map[uint64]Listener {
+// parseProcNet maps socket inode to the listener parsed from /proc/net/tcp{,6}.
+func parseProcNet(data string) map[uint64]Listener {
 	out := map[uint64]Listener{}
-	ParseProcNetListen(data, func(ino uint64, port int, addr string) {
+	parseProcNetListen(data, func(ino uint64, port int, addr string) {
 		out[ino] = Listener{port: port, addr: addr}
 	})
 	return out

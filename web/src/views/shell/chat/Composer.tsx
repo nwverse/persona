@@ -2054,7 +2054,7 @@ function ComposerBody({
                 {!toolbar.some((e) => e.id === "core/composer.open-attachments") && plusButton}
                 {inComposerLeft.map(({ id }) => slotNode(id))}
                 {/* not overflow-hidden: the chips' tap areas reach past this row (touch-hit); the footer truncates its own text */}
-                <div className={cx("min-w-0 flex-1 text-[11.5px] whitespace-nowrap text-ink-3", Boolean(footer) && "px-1")}>{footer}</div>
+                <div className={cx("min-w-0 flex-1 text-[11.5px] whitespace-nowrap text-ink-3", footer ? "px-1" : "-mx-[calc(var(--tool-gap)/2)]")}>{footer}</div>
                 {inComposerRight.map(({ id }) => slotNode(id))}
                 {!toolbar.some((e) => e.id === "module/voice/dictation") && (dictating || overflowDictating) && makeDictationNode(overflowDictating)}
                 {bottomActionEl && actionNode && bottomBar.some((e) => e.id === COMPOSER_VOICE_CALL) ? createPortal(actionNode, bottomActionEl) : null}
@@ -2149,7 +2149,7 @@ function ComposerBody({
 
 // The toolbar uses bare tools and a solid primary action (#5324).
 import { COMPOSER_ROUND_CLASS, COMPOSER_SAVED_PROMPT_CHIP_CLASS } from "../../chat/ChatControlAtoms";
-const TOOL = "touch-hit flex size-[30px] shrink-0 items-center justify-center rounded-full border border-transparent transition-colors duration-150 hover:border-line-strong hover:bg-hover aria-expanded:border-line-strong aria-expanded:bg-hover";
+const TOOL = "touch-hit flex size-composer-tool shrink-0 items-center justify-center rounded-full border border-transparent transition-colors duration-150 hover:border-line-strong hover:bg-hover aria-expanded:border-line-strong aria-expanded:bg-hover";
 const ROUND = COMPOSER_ROUND_CLASS;
 
 /** A quiet interrupt control that keeps Send visually primary. */

@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -104,7 +105,7 @@ func otherAgentCommand(launcher, resume, prompt string, shells ...string) string
 // its argument into a Bash-readable start file, where line breaks stay literal.
 func typedArg(text string, shells ...string) string {
 	text = strings.ReplaceAll(inertControls(text), "\t", " ")
-	if !powerShellPane(shells...) && !windowsGitBashPane(shells...) && !takesAssign(startCommandShells(shells)...) {
+	if !powerShellPane(shells...) && !hostproc.WindowsGitBashPane(shells...) && !takesAssign(shells...) {
 		text = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ").Replace(text)
 	}
 	return text

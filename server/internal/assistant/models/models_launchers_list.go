@@ -451,7 +451,21 @@ func (c *Component) MachineLaunchersFrom(ctx context.Context, machine string, re
 	agyBuiltin := hasAgy(func(l proto.LauncherEnvelope) bool { return l.Assistant && l.BuiltinCompanion })
 	agyInboxPolicy := hasAgy(func(l proto.LauncherEnvelope) bool { return l.Assistant && l.BuiltinCompanion && l.InboxPolicy })
 	agyGuestIsolation := hasAgy(func(l proto.LauncherEnvelope) bool { return l.Assistant && l.GuestIsolation })
-	agyEnforceReadonly := !res.HostRuntime && hasAgy(func(l proto.LauncherEnvelope) bool { return l.EnforceReadonly })
+	// Project read-only enforcement onto managed agy launchers only from a companion the node reported for this
+	// machine and that passes the same gates as the entries kept in `out`: not hidden, not an external adapter or
+	// shell/engine entry, explicitly able to enforce, and allowed by discovered-source policy. Scanning the raw
+	// listing let an unauthorized or unsupported claim pollute every managed agy launcher.
+	agyEnforceReadonly := !res.HostRuntime && slices.ContainsFunc(res.Launchers, func(env proto.LauncherEnvelope) bool {
+		l := proto.Launcher(env)
+		if l.Name != "agy" || l.Agent != "agy" || l.Source == "persona" || slices.Contains(hidden, l.Name) {
+			return false
+		}
+		l.Source = compat.Source(l.Source)
+		if l.Source != proto.HostAgy {
+			return false
+		}
+		return launcherEnforcesReadonly(l) && c.IsDiscoveredAllowed(ctx, machine, l)
+	})
 	agyHere := hasAgy(func(l proto.LauncherEnvelope) bool { return l.RunHere })
 	for _, m := range managed {
 		if m.Kind == "api" || m.Kind == proto.KindFallback {

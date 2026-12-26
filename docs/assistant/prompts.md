@@ -463,10 +463,11 @@ An extension's `mcp_tools` tools are not prompt files: their definitions come fr
 `mcp_tools.<name>.description` chain does (docs/extensions/extensions.md "Assistant tools (`mcp_tools`, #13401)").
 
 Health tool discovery (#14713) keeps `health_intake` and `health_strength` out of the shared Assistant list. The first
-list before a session snapshot uses the node's attested `caller_cwd` (#14855). Without that evidence (older nodes,
-Windows and runtime-hosted sessions), a discovery heartbeat adds the tools within 30 seconds after the snapshot
-arrives. The effective space is part of the cursor, so cached lists update. Both tools remain reserved core names and
-execution still checks the caller's Health space; moving a definition does not grant a caller permission.
+list before a session snapshot uses the node's attested `caller_cwd` (#14855). The node can attest a runtime assistant
+worker after verifying its process and session binding. Without that evidence (older nodes, Windows or unverified
+workers), a discovery heartbeat adds the tools within 30 seconds after the snapshot arrives. The effective space is
+part of the cursor, so cached lists update. Both tools remain reserved core names and execution still checks the
+caller's Health space; moving a definition does not grant a caller permission.
 
 Source-sensitive text remains literal: conversation title kinds are fixed enum values consumed by `assistant/titles.go`; iMessage attachment markers describe source output; snapshot labels identify existing text; voice delegation uses the exact `状态：`, `停止：` and `回答：` prefixes consumed by `voice/send.go`. English/Japanese voice instructions explain those prefixes without renaming them. A meeting delegation has its own definition and must not acquire the bound Agent's status/stop/answer commands. Tool names, parameter keys, enum values, constraints, routing and permission semantics are unchanged.
 
