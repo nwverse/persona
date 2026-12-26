@@ -162,7 +162,7 @@ func readMainBranch(ctx context.Context, read func() []memoryapp.Entry) <-chan [
 
 func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchReader, query, lookup string) []memoryapp.Entry {
 	params := wire.MemoryEntriesParams{Query: query, Layers: []string{"fact"}}
-	merged, ok := recallPrimary(ctx, reader, params, false, true)
+	merged, ok := recallPrimary(ctx, reader, params, true, true)
 	if !ok {
 		return nil
 	}
