@@ -19,7 +19,7 @@ import (
 )
 
 func (n *Node) setCursorACP(on bool) {
-	n.cursorACPOff.Store(!on)
+	cursor.SwitchACP(&n.cursorACPOff, on, n.runtimePeer())
 }
 
 func (n *Node) setCursorDefaultPermissionMode(mode string) {
@@ -375,7 +375,7 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 		}
 		s, err := n.runtimeStartWith(ctx, h, startParams)
 		if err != nil {
-			return "", err
+			return "", cursor.AssistantError(ctx, err)
 		}
 		if id = strings.TrimSpace(s.SessionID); id == "" {
 			return "", errors.New("cursor-acp returned empty session id")
@@ -415,10 +415,10 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 		OK     bool `json:"ok"`
 		Queued bool `json:"queued"`
 	}
-	err = h.peer.Call(cctx, "session.send", cursor.BuildAssistantSendParams(id, text, live, images, callerModeExplicit, mode, resolvedModel, eff), &res)
+	err = h.peer.Call(cctx, "session.send", cursor.BuildAssistantSendParams(ctx, id, text, live, images, callerModeExplicit, mode, resolvedModel, eff), &res)
 	cancel()
 	if err != nil {
-		return "", err
+		return "", cursor.AssistantError(ctx, err)
 	}
 	commit()
 	if n.state != nil {

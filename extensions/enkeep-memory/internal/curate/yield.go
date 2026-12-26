@@ -19,10 +19,23 @@ import (
 // A pause that outlasts its bound (pressure.ErrSuspended) cancels the pass's context, so the pass stops the way a drain
 // stops it: the transaction is dropped, the checkpoint kept, and the scheduler runs the day again later.
 
-// governDaily puts the pass of day under the host's pressure; done logs what it gave way to and releases the context.
-func (c *Curator) governDaily(ctx context.Context, day string) (context.Context, func()) {
+// governDaily attaches the pass progress heartbeat and (when configured) the host-pressure governor to ctx;
+// done stops the heartbeat, flushes nothing if no counter advanced, and logs any pressure yield summary.
+func (c *Curator) governDaily(ctx context.Context, day string, cp *dailyCheckpoint) (context.Context, func()) {
+	prog := newPassProgress(day, cp, c.dailyHeartbeatInterval(), c.now, c.logf)
+	if cp != nil {
+		cp.setProgress(prog)
+	}
+	prog.Start()
+	ctx = withPassProgress(ctx, prog)
+	stopProg := func() {
+		prog.Stop()
+		if cp != nil {
+			cp.setProgress(nil)
+		}
+	}
 	if c.Pressure == nil {
-		return ctx, func() {}
+		return ctx, stopProg
 	}
 	gov := pressure.NewGovernor(c.Pressure, min(c.Workers, model.LimitConcurrent), func(format string, args ...any) {
 		c.logf("daily %s: "+format, append([]any{day}, args...)...)
@@ -30,9 +43,10 @@ func (c *Curator) governDaily(ctx context.Context, day string) (context.Context,
 	if c.TuneGovernor != nil {
 		c.TuneGovernor(gov)
 	}
-	ctx, stop := gov.Attach(ctx)
+	ctx, stopGov := gov.Attach(ctx)
 	return model.WithGate(ctx, gov), func() {
-		defer stop()
+		defer stopGov()
+		stopProg()
 		if s := gov.Summary(); s != "" {
 			c.logf("daily %s gave way to the host: %s", day, s)
 		}

@@ -1,4 +1,4 @@
-import Foundation
+import SwiftUI
 import Testing
 @testable import Persona
 import PersonaWire
@@ -32,7 +32,7 @@ struct MessageSourceTests {
         #expect(MessageSource.of(decoded)?.name == "Review")
         #expect(MessageSource.of(decoded)?.conversationID == "source-1")
         #expect(try JSON.decoder.decode(Item.self, from: JSON.encoder.encode(decoded)).source == decoded.source)
-        #expect(ChatCache.folder == "chats-v28")
+        #expect(ChatCache.folder == "chats-v29")
     }
 
     @Test func missingMalformedAndFutureFieldsDoNotDropTheItem() throws {
@@ -148,5 +148,25 @@ struct MessageSourceTests {
     @Test func aRelayCannotConsumeAnUnrelatedPendingMessage() {
         let external = item("Update", source: metadata())
         #expect(!PendingMessage.arrived(PendingMessage(text: "Update", images: [], createdAt: nil), as: external))
+    }
+
+    /// Select Text in its menu (`InPlaceSelect`): the lifted card has its words in a text view.
+    @Test func aLiftedSourceMessageHasItsWordsToSelect() async throws {
+        let message = Item(id: "sup#0", seq: 1, role: "user", kind: .text, text: "Two tasks need a look")
+        let menu = MessageMenu()
+        let card = SourceMessage(item: message, source: MessageSource(kind: "supervision", title: "Retry loop"))
+            .environment(menu).environment(\.liftCopy, true).environment(\.liftSelect, InPlaceSelect(at: nil))
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow()
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 600)
+        window.rootViewController = UIHostingController(rootView: card)
+        window.isHidden = false
+        defer { window.isHidden = true }
+        func words(_ view: UIView) -> [String] { ((view as? UITextView).map { [$0.text ?? ""] } ?? []) + view.subviews.flatMap(words) }
+        for _ in 0..<40 where words(window).isEmpty {
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(words(window).contains { $0.contains("Two tasks need a look") })
     }
 }

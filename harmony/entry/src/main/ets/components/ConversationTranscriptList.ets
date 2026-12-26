@@ -168,14 +168,11 @@ export struct ConversationTranscriptList {
         Text(tr('loading')).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary).padding(Tokens.page).id('chat.history.loading')
       }
       ListItem() { this.notice() }
-      if (this.model.selected.kind === 'conversation' || (this.model.selected.kind === 'session' && !this.lines.length &&
+      if ((this.model.selected.kind === 'conversation' && this.showWelcome()) || (this.model.selected.kind === 'session' && !this.lines.length &&
         !this.model.chatHistoryLoading && !this.model.error && !this.model.itemsPageError && !this.reading.readingFailed &&
         this.isCodexWaiting())) ListItem() {
         if (this.model.selected.kind === 'conversation') {
-          if (this.showWelcome()) {
-            this.welcome()
-          } else if (!this.viewingHistory) AssistantCards({ model: this.model, feed: this.feed, active: this.active && this.model.connected, onOpenResource: (row: ResourceRow): void => this.onOpenResource(row), dockOnly: true, onOpenCard: (itemId: string, kind: string): void => this.onOpenCard(itemId, kind), onOpenSession: (row: ResourceRow): void => this.onOpenResource(row),
-            onOpenTodo: (row: ResourceRow): void => this.onOpenResource(row), onOpenInbox: (row: ResourceRow): void => this.onOpenResource(row), onLink: (address: string): void => this.onLink(address), onScopedLink: (address: string, manager: string): void => this.forwardScopedLink(address, manager) })
+          this.welcome()
         } else {
           PersonaEmptyState({
             symbol: $r('sys.symbol.computer'), title: tr('codex_waiting_empty_title').replace('{computer}', (): string => this.codexWaitingComputer()),
@@ -407,7 +404,7 @@ export struct ConversationTranscriptList {
       if (!this.viewingHistory && this.sessionIssue && !this.issueEchoId) ListItem() {
         AgentEventLine({ event: this.sessionIssue ?? EMPTY_AGENT_EVENT, identity: this.model.target() + (this.sessionIssue?.label ?? '') })
       }.padding({ left: Tokens.page, right: Tokens.page }).id('chat.turn.issue')
-    }.cachedCount(this.model.listCachedCount('transcript', this.environment.activePaneCount)).contentEndOffset(this.reading.transcriptEndInset()).width('100%').height('100%').id('chat.transcript')
+    }.cachedCount(this.model.listCachedCount('transcript', this.environment.activePaneCount)).scrollBar(BarState.Off).contentEndOffset(this.reading.transcriptEndInset()).width('100%').height('100%').id('chat.transcript')
       .onAreaChange((_old: Area, area: Area): void => this.reading.transcriptViewportChanged(Number(area.height)))
       .maintainVisibleContentPosition(!this.reading.atEnd || this.photoOpen)
       .onScrollStart((): void => this.reading.startScroll())

@@ -85,12 +85,11 @@ func (p assistantValidationPort) StateLauncher(id string) string {
 func (p assistantValidationPort) ConversationAgent(id string) string {
 	return p.n.conversationAgent(id)
 }
-func (n *Node) setProcModelEffort(p *assistantProc, effort string, setProcEffort bool) bool {
+func (n *Node) setProcModelEffort(p *assistantProc, effort string, setProcEffort bool) {
 	if p == nil {
-		return false
+		return
 	}
 	p.mu.Lock()
-	sup := p.model.supervision
 	if setProcEffort {
 		p.effort = effort
 	}
@@ -98,7 +97,7 @@ func (n *Node) setProcModelEffort(p *assistantProc, effort string, setProcEffort
 	next.Effort = effort
 	if sameTurn(p.model, next) {
 		p.mu.Unlock()
-		return sup
+		return
 	}
 	p.model.Effort = effort
 	launcher, model, hasFP := p.launcher, p.model, p.fingerprint != ""
@@ -111,7 +110,6 @@ func (n *Node) setProcModelEffort(p *assistantProc, effort string, setProcEffort
 		}
 		p.mu.Unlock()
 	}
-	return sup
 }
 
 func (n *Node) claudeGatewayDefaultMode(ctx context.Context, launcher, cwd, configDir string, managed proto.ManagedLauncher, managedHere bool) string {
@@ -1109,11 +1107,9 @@ func (n *Node) recordAssistantMode(p *assistantProc, field, value string, explic
 		n.noteModes(p.id, value, "")
 		n.persistModesIn(p.id, p.cwd, value, "", isExplicit)
 	} else {
-		sup := n.setProcModelEffort(p, value, true)
-		if !sup || isExplicit {
-			n.noteModes(p.id, "", value)
-			n.persistModesWithModelEffort(p.id, p.cwd, "", value, false)
-		}
+		n.setProcModelEffort(p, value, true)
+		n.noteModes(p.id, "", value)
+		n.persistModesWithModelEffort(p.id, p.cwd, "", value, false)
 	}
 }
 

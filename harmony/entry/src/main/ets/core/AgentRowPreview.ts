@@ -26,7 +26,7 @@ export function plainPreview(value: string): string {
     .filter((line: string) => !!line && !/^(```|~~~)/.test(line) && !/^\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$/.test(line))
     .map((line: string) => (/^\|.*\|$/.test(line) ? line.slice(1, -1).replace(/\s*\|\s*/g, ' · ').trim() : line))
     .filter((line: string) => !!line).join(' ')
-    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/(\*\*|__|`)/g, '').replace(/\s+/g, ' ').trim();
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/!?\[([^\]]+)\]\([^)]*$/g, '$1').replace(/(\*\*|__|`)/g, '').replace(/\s+/g, ' ').trim();
 }
 
 /** A failure notice without the warning sign some hosts start it with; the row has its own marks. */

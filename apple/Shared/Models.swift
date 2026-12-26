@@ -1549,6 +1549,9 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
     /// In-place message editing (`edit_in_place`, #18238): server supports `target_item_id`, `edit_group_id`,
     /// `reuse_images_from_item_id`, and historical branch endpoints.
     var editInPlace: Bool?
+    /// The conversation rewinds to any item, stops a running turn when asked, and answers a preview (`rewind_any_point`,
+    /// `RewindPoint`). Nil from an older node or hub, and for other engines.
+    var rewindAnyPoint: Bool?
     /// The permission modes an agent that is not Claude Code's takes (#8261, `permission_modes`: Paseo's Grok, OpenCode
     /// or Codex): `default`, its own approval, and `bypassPermissions` where it has an Allow Everything
     /// (`Session.listedModes`). Nil from an older node, on any other row, or a value this app cannot read.
@@ -1577,6 +1580,7 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
         case answerQuestions = "answer_questions"
         case rewindCode = "rewind_code"
         case editInPlace = "edit_in_place"
+        case rewindAnyPoint = "rewind_any_point"
         case permissionModes = "permission_modes"
         case queueSendNow = "queue_send_now"
         case queueEdit = "queue_edit"
@@ -1604,6 +1608,7 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
         rewind = try? c.decodeIfPresent(Bool.self, forKey: .rewind)
         rewindCode = try? c.decodeIfPresent(Bool.self, forKey: .rewindCode)
         editInPlace = try? c.decodeIfPresent(Bool.self, forKey: .editInPlace)
+        rewindAnyPoint = try? c.decodeIfPresent(Bool.self, forKey: .rewindAnyPoint)
         permissionModes = try? c.decodeIfPresent([String].self, forKey: .permissionModes)
         queueSendNow = try? c.decodeIfPresent(Bool.self, forKey: .queueSendNow)
         queueEdit = try? c.decodeIfPresent(Bool.self, forKey: .queueEdit)
@@ -3866,11 +3871,50 @@ nonisolated enum ItemKind: String, Codable, Sendable {
     case text, thinking, toolUse = "tool_use", toolResult = "tool_result", notice, image, recap, fold
     /// Codex's duration row. Counted in the turn's usage, never drawn (#5426).
     case turnDuration = "turn_duration"
+    /// An HTML page the reply shows (`ReplyPage`, #41217).
+    case visualization
     case unknown
 
     init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
         self = ItemKind(rawValue: raw) ?? .unknown
+    }
+}
+
+/// An HTML page a reply shows (docs/protocol/protocol.md "Pages in a reply (`visualizations`)", #41217): its file on the
+/// session's computer, or the bare file name of an Orca chat's. The item never carries the page: its card reads it
+/// (`APIClient.replyPage(ref:)`). A field of an unexpected type is left unread rather than dropping the item it came with.
+nonisolated struct ReplyPage: Codable, Hashable, Sendable {
+    var path: String
+    var title: String?
+    /// "wide", or nil for a page of the usual width.
+    var mode: String?
+    /// Where the page is read, as a lazy picture's (`ImagePayload.ref`; filled in by ChatStore).
+    var ref: String?
+
+    private enum CodingKeys: String, CodingKey { case path, title, mode, ref }
+
+    init(path: String, title: String? = nil, mode: String? = nil, ref: String? = nil) {
+        self.path = path
+        self.title = title
+        self.mode = mode
+        self.ref = ref
+    }
+
+    init(from decoder: Decoder) {
+        let c = try? decoder.container(keyedBy: CodingKeys.self)
+        path = (try? c?.decode(String.self, forKey: .path)) ?? ""
+        title = try? c?.decode(String.self, forKey: .title)
+        mode = try? c?.decode(String.self, forKey: .mode)
+        ref = try? c?.decode(String.self, forKey: .ref)
+    }
+
+    var wide: Bool { mode == "wide" }
+
+    /// What the page is called: its title on one line, else its file's name; "" when it has neither.
+    var name: String {
+        let words = (title ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return words.isEmpty ? path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? "" : words
     }
 }
 
@@ -4382,6 +4426,8 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     var textLang: String? = nil
     /// kind == .toolResult: out-of-band declarative UI views (maps, routes, search pins) drawn in the chat, never shown to models.
     var toolViews: [ExtensionView]? = nil
+    /// kind == .visualization: the HTML page the reply shows.
+    var visualization: ReplyPage? = nil
     /// Display-only BotMux metadata; text remains the original transcript.
     var botmux: BotmuxMessage? = nil
     /// True when this item precedes the last compaction boundary (`before_compact`, #18238).
@@ -4395,6 +4441,7 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, seq, ts, role, kind, text, image, queued, from, wake, fold, task, compact, injected, source, outcome, usage, model, botmux
+        case visualization
         case withdrawn
         case modelRefusal = "model_refusal", modelSwitch = "model_switch", turnModel = "turn_model", narration, codexHeartbeatQuiet = "codex_heartbeat_quiet"
         case sourceFingerprint = "source_fingerprint", textLang = "text_lang"

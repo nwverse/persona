@@ -627,6 +627,10 @@ func (c *Component) kbStartupPasses(ctx context.Context, e *kb.Engine) {
 			}
 		case 8:
 			if rep, err := e.ReconcileLegacyItemMetadata(ctx); err != nil {
+				if ctx.Err() != nil {
+					c.kb.startupStep = step
+					return
+				}
 				c.host.Logf("kb: legacy item metadata reconciliation: %v", err)
 			} else if rep.Writes > 0 {
 				c.host.Logf("kb: reconciled legacy item metadata on %d item(s) (complete body %d, authored %d)",

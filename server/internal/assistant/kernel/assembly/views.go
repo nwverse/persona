@@ -80,21 +80,13 @@ func NewViews(base platform.Base, routes platform.Routes, sessions platform.Sess
 }
 
 func requireViewsPorts(base platform.Base, routes platform.Routes, sessions platform.SessionLookup, p ViewsPorts) {
-	checks := []struct {
-		name string
-		ok   bool
-	}{
-		{"Base", base != nil},
-		{"Routes", routes != nil},
-		{"SessionLookup", sessions != nil},
-		{"PageRoutines", p.PageRoutines != nil},
-		{"StartingPageScope", p.StartingPageScope != nil},
-	}
-	for _, check := range checks {
-		if !check.ok {
-			panic("assembly.NewViews: missing required port " + check.name)
-		}
-	}
+	requirePorts("NewViews",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"SessionLookup", sessions != nil},
+		portCheck{"PageRoutines", p.PageRoutines != nil},
+		portCheck{"StartingPageScope", p.StartingPageScope != nil},
+	)
 }
 
 type viewsHost struct {

@@ -574,6 +574,13 @@ private let sandboxDocumentPrefix = """
 <meta name="viewport" content="width=device-width,initial-scale=1">
 """
 
+/// The document a web view is given: the policy comes before anything of the page. `standards`: a doctype before the policy, as
+/// the web and Android have it, for a page that is a document of its own (a reply's, #41217). Without one WebKit lays the page
+/// out in quirks mode, where its body is as tall as its window; the assistant's cards are written and measured that way.
+func sandboxDocument(_ html: String, standards: Bool) -> String {
+    (standards ? "<!doctype html>\n" : "") + sandboxDocumentPrefix + html
+}
+
 /// The only script the app adds: frozen `window.persona` (`reply`, `open`, `host` v1.1, SEP-1865 JSON-RPC 2.0 shim),
 /// semantic `--p-*` CSS variables, debounced `ResizeObserver`, and compact zero-dependency `__personaApplyMorph`.
 func assistantHTMLBridgeScript(
@@ -668,7 +675,9 @@ func assistantHTMLBridgeScript(
     const b = document.body;
     const d = document.documentElement;
     if (!b || !d) return;
-    const rectH = Math.ceil(b.getBoundingClientRect().height || 0);
+    // In standards mode the root is as tall as what it holds, the body's margins included; in quirks mode it fills the window.
+    const box = document.compatMode === "CSS1Compat" ? d : b;
+    const rectH = Math.ceil(box.getBoundingClientRect().height || 0);
     const contentH = rectH > 0 ? rectH : Math.max(b.scrollHeight || 0, b.offsetHeight || 0);
     const bounded = Math.min(Math.max(0, Math.round(contentH)), 100000);
     if (bounded > 0 && Math.abs(bounded - lastHeight) >= 2) {
@@ -756,6 +765,8 @@ final class SandboxedHTMLCoordinator: NSObject, WKNavigationDelegate, WKUIDelega
     var onResize: (CGFloat) -> Void = { _ in }
     var onDisplayMode: (AssistantCardDisplayMode) -> Void = { _ in }
     var onUnavailable: () -> Void = {}
+    /// The page is in its web view and runs from now on; that view's process can take seconds to start.
+    var onStart: () -> Void = {}
     /// The page was put in: from now on every main-frame navigation is cancelled.
     private var started = false
     private var loaded: String?
@@ -810,7 +821,8 @@ final class SandboxedHTMLCoordinator: NSObject, WKNavigationDelegate, WKUIDelega
         in web: WKWebView,
         themeTokens: HTMLThemeTokens? = nil,
         displayMode: AssistantCardDisplayMode = .inline,
-        isStreaming: Bool = false
+        isStreaming: Bool = false,
+        standards: Bool = false
     ) {
         boundWebView = web
         let resolvedTokens = themeTokens ?? lastSyncedTokens ?? HTMLThemeTokens.resolve(style: .current, dark: false)
@@ -867,7 +879,7 @@ final class SandboxedHTMLCoordinator: NSObject, WKNavigationDelegate, WKUIDelega
             self.instance = instance
             let script = assistantHTMLBridgeScript(instance: instance, themeTokens: resolvedTokens)
             controller.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-            navigation = web.loadHTMLString(sandboxDocumentPrefix + initialBody, baseURL: nil)
+            navigation = web.loadHTMLString(sandboxDocument(initialBody, standards: standards), baseURL: nil)
         }
     }
 
@@ -937,6 +949,7 @@ final class SandboxedHTMLCoordinator: NSObject, WKNavigationDelegate, WKUIDelega
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         guard let navigation, navigation === self.navigation else { return }
         acceptsMessages = true
+        onStart()
     }
 
     // MARK: Navigation: the page itself, nothing else
@@ -1044,22 +1057,26 @@ struct SandboxedHTMLView: UIViewRepresentable {
     var themeTokens: HTMLThemeTokens? = nil
     var displayMode: AssistantCardDisplayMode = .inline
     var isStreaming: Bool = false
+    /// The page is a document of its own (`sandboxDocument`).
+    var standards = false
     var onRequest: (HTMLCardRequest) -> Void
     var onResize: (CGFloat) -> Void = { _ in }
     var onDisplayMode: (AssistantCardDisplayMode) -> Void = { _ in }
     var onUnavailable: () -> Void = {}
+    var onStart: () -> Void = {}
 
     func makeCoordinator() -> SandboxedHTMLCoordinator {
         let coordinator = SandboxedHTMLCoordinator(onRequest: onRequest)
         coordinator.onResize = onResize
         coordinator.onDisplayMode = onDisplayMode
         coordinator.onUnavailable = onUnavailable
+        coordinator.onStart = onStart
         return coordinator
     }
 
     func makeUIView(context: Context) -> WKWebView {
         let web = SandboxedHTMLCoordinator.makeWebView(context.coordinator)
-        context.coordinator.load(html, in: web, themeTokens: themeTokens, displayMode: displayMode, isStreaming: isStreaming)
+        context.coordinator.load(html, in: web, themeTokens: themeTokens, displayMode: displayMode, isStreaming: isStreaming, standards: standards)
         return web
     }
 
@@ -1068,7 +1085,8 @@ struct SandboxedHTMLView: UIViewRepresentable {
         context.coordinator.onResize = onResize
         context.coordinator.onDisplayMode = onDisplayMode
         context.coordinator.onUnavailable = onUnavailable
-        context.coordinator.load(html, in: web, themeTokens: themeTokens, displayMode: displayMode, isStreaming: isStreaming)
+        context.coordinator.onStart = onStart
+        context.coordinator.load(html, in: web, themeTokens: themeTokens, displayMode: displayMode, isStreaming: isStreaming, standards: standards)
     }
 
     static func dismantleUIView(_ web: WKWebView, coordinator: SandboxedHTMLCoordinator) {

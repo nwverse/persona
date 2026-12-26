@@ -11,6 +11,8 @@ struct SourceMessage: View, Equatable {
     var hidesPrompt = false
     /// A visible background source on the main timeline starts as its heading, with its contents on demand.
     var compactLabel: String? = nil
+    /// The lifted copy: open, with all of its words there to select.
+    var whole = false
     @State private var open = false
     @State private var loadedText: (key: String, text: String)?
     private var renderKey: String { RowMemo.renderKey(memoScope, item) }
@@ -19,6 +21,7 @@ struct SourceMessage: View, Equatable {
     @Environment(\.loadFullText) private var loadFullText
     @Environment(\.rowMemoScope) private var memoScope
     @Environment(\.chatPin) private var pin
+    @Environment(MessageMenu.self) private var menu: MessageMenu?
 
     nonisolated static func == (a: Self, b: Self) -> Bool {
         a.item == b.item && a.source == b.source && a.showsSource == b.showsSource && a.hidesPrompt == b.hidesPrompt &&
@@ -38,12 +41,14 @@ struct SourceMessage: View, Equatable {
     }
     private var text: String { ContextRef.parse(rawText).rest }
     private var folds: Bool {
-        guard !omitsPrompt else { return false }
+        guard !omitsPrompt, !whole else { return false }
         return item.fullSize != nil || text.count > Theme.MessageSource.foldCharacters || text.split(separator: "\n").count > Theme.MessageSource.previewLines
     }
 
     var body: some View {
         content
+            // Its menu holds Rewind, so it opens only where the conversation goes back to any turn.
+            .messageLongPress(id: item.id, opens: { menu?.rewindsToPoint(item.id, item) == nil }) { lifted.content }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.trailing, Theme.Space.xxl)
             .chatPinned(pinKey)
@@ -63,12 +68,18 @@ struct SourceMessage: View, Equatable {
             }
     }
 
+    private var lifted: Self {
+        var copy = self
+        copy.whole = true
+        return copy
+    }
+
     private var content: some View {
         Group {
             if let compactLabel {
                 VStack(alignment: .leading, spacing: 0) {
                     // A closure, not `set: setOpen`: Xcode 26.0 crashes emitting that method reference's thunk (#34060).
-                    DisclosureSection(isExpanded: Binding(get: { open }, set: { setOpen($0) })) {
+                    DisclosureSection(isExpanded: Binding(get: { open || whole }, set: { setOpen($0) })) {
                         VStack(alignment: .leading, spacing: Theme.Space.s) { details }
                             .padding(.bottom, Theme.Space.m)
                     } label: {
@@ -87,6 +98,8 @@ struct SourceMessage: View, Equatable {
             }
         }
         .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
+        // Taller than the row it was lifted from when that was folded: the chat behind does not show through its words.
+        .background(whole ? Theme.pageBackground : .clear, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
     }
 
     private var regularContent: some View {
@@ -128,6 +141,7 @@ struct SourceMessage: View, Equatable {
                 .markdownSoftBreakMode(.lineBreak)
                 .markdownTheme(.persona)
                 .readingContent()
+                .selectableInLift(words, as: .reply(quiet: false))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityIdentifier("message-source-body")
         }

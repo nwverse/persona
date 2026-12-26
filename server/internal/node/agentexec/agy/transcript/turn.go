@@ -130,14 +130,14 @@ func SummarizeTurn(steps []AgyStep) AgyTurnEvidence {
 				inCompactTurn = true
 				input, final, turnErrStep, promptErrStep, cancelledSeq = step, nil, nil, nil, 0
 				afterWork, turnErrAfterWork = false, false
-				silentFinish.reset()
+				silentFinish.reset(text, step.clientMsgID)
 				clearActivity()
 				continue
 			}
 			inCompactTurn = false
 			input, reply, final, turnErrStep, promptErrStep, cancelledSeq = nil, nil, nil, nil, nil, 0
 			afterWork, turnErrAfterWork = false, false
-			silentFinish.reset()
+			silentFinish.reset(text, step.clientMsgID)
 			clearActivity()
 			if explicit {
 				input = step
@@ -149,8 +149,9 @@ func SummarizeTurn(steps []AgyStep) AgyTurnEvidence {
 			final, turnErrStep, turnErrAfterWork, cancelledSeq = nil, nil, false, 0
 			if failure := promptnotice.PlannerFailure(step.status, step.error, step.content); failure.Kind() != "" {
 				clearActivity()
+				suppress := silentFinish.suppressFailure(failure.Kind(), failure.Text())
 				silentFinish.clearPending()
-				if silentFinish.suppressFailure(failure.Kind(), failure.Text()) {
+				if suppress {
 					continue
 				}
 				if failure.Kind() == promptnotice.FailureError {
@@ -187,18 +188,21 @@ func SummarizeTurn(steps []AgyStep) AgyTurnEvidence {
 		case "ERROR_MESSAGE":
 			final = nil
 			clearActivity()
-			silentFinish.clearPending()
 			errText := step.error
 			if errText == "" {
 				errText = step.content
 			}
 			if CancelledErrorStep(*step) || InterruptedErrorStep(*step) {
-				if !silentFinish.suppressFailure(promptnotice.FailureInterrupted, errText) {
+				suppress := silentFinish.suppressFailure(promptnotice.FailureInterrupted, errText)
+				silentFinish.clearPending()
+				if !suppress {
 					cancelledSeq = step.seq
 				}
 				continue
 			}
-			if silentFinish.suppressFailure(promptnotice.FailureError, errText) {
+			suppress := silentFinish.suppressFailure(promptnotice.FailureError, errText)
+			silentFinish.clearPending()
+			if suppress {
 				continue
 			}
 			turnErrStep = step

@@ -518,6 +518,7 @@ A local context cancellation only starts delivery of `rpc.cancel`; it does not p
 
 The active Link client reports `connected` immediately after writing `hello`; the hub may still be writing its initial `endpoints` and `node` messages. A lifecycle test that kills SSH, switches mode or unpairs on that status can make the hub write to a closed socket. Wait for the same connection to report the hub name and online node, in that order, before the destructive step. To reproduce the early close deterministically, hold the hub at that write boundary, use an abortive tunnel close and wait for the SSH process to die: a graceful FIN alone can still let the first writes succeed (`server/internal/link/ssh_readiness_test.go`).
 
+<a id="queue-admission-decides-notification-replay-10394-1"></a>
 ## Queue admission decides notification replay (#10394)
 
 A connected WebSocket is not evidence that its outbound queue accepted a notification. Record admission per device
@@ -542,14 +543,6 @@ UI routes and switches identify a contribution by extension plus local ID. A glo
 make an unrelated disabled built-in block installation. Check both registry preview and plan commit: fixing only
 preview leaves the install broken. Exercise real installs, batched plans, upgrades, rollback and reload, while keeping
 non-UI contribution conflicts and within-manifest duplicate checks intact.
-
-## Queue admission decides notification replay (#10394)
-
-A connected WebSocket is not evidence that its outbound queue accepted a notification. Record admission per device
-and retain the event in the existing reconnect ring when every eligible socket rejects it. If another socket for the
-same credential accepts it, do not retain a duplicate. Keep recipient-selection counts separate from queue admission
-and delivery. Exercise the real notification bus handler with a full queue, same-ID outbox retry and reconnect;
-keep push-route, capability and preference exclusions intact.
 
 ## Empty assistant creation must not become a model turn
 
@@ -3371,7 +3364,8 @@ An `os` error is no different (2026-11-29, #18227): the file reads (`file.read`,
 - `//go:embed` stores files as they are. The runtime packages (`server/internal/runtimepkg`) went into `personad`, `persona-node` and `persona-manager` raw: 1.63 MB, 1.06 MB of it one package's bundled bridge, and `runtime-sdk` three times over. Generate writes each `integrations/` directory a package takes as one gzipped tar, stored once however many packages take it: 425 KB. A release archive is gzipped anyway, so the download stays the same (within 0.1%); what shrinks is the binary on disk and in memory, by about 0.93 MB.
 - Keep generated archives byte-for-byte reproducible: no name or time in the gzip header, mode 0644, time 0 and no owner in tar entries, a fixed level, entries in path order (`TestGenerate` runs it twice and compares).
 - A set read whole on first use keeps all of it: the first `Load` walked every package, so a node serving only DSH held that 1 MB bridge too (1.6 MB retained). Unpack per package and per part, each once (`dist.load`): 0.21 MB for DSH. Prove the unpacked files and hash equal the sources' (`TestGeneratedPackages`).
-- Compressed code is noise to a strings scan. `check_bundle_privacy.py --whole-short` inflates every gzip member it finds in a binary and scans that text as well; a test hides a private word in a member inside binary bytes, after another member and in a member cut short.
+- Compressed code is noise to a strings scan. `check_bundle_privacy.py --whole-short` unpacks every gzip member and zstd frame it finds in a binary and scans that text as well; a test hides a key in one inside binary bytes, after another one and in one cut short. When nothing on the computer can unpack a frame, the scan fails instead of passing over it.
+- The parts are zstd since #41626, and their names still end in `.tar.gz`. The first version renamed them, which would have ended every update: a released program searches a new one for that name before it installs it (`update.CheckRuntimePackages`), and the hub, the nodes and `deploy.sh` all go through that check. Before you change what a build embeds, ask who reads the **new program** in an **old** one, not only who unpacks the content.
 
 ## A download the app gave up on, and a budget no slow link could meet (2026-11-10, #3692)
 

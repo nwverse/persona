@@ -588,6 +588,7 @@ func (d *Devices) SetSessionRoutePin(ctx context.Context, machineID, sessionID s
 	}
 	complete := m.currentConnectionListCompleteLocked(time.Now())
 	m.mu.Unlock()
+	d.bumpSessionsSeq()
 	m.lanes.observeSessions(updated)
 	m.sendRouteFences(fences)
 	if changed {
