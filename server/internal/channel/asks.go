@@ -97,6 +97,8 @@ func AskText(l i18n.Lang, ix proto.Interaction, a *Ask) (string, bool) {
 		return head + ToReadText(ix) + "\n\n" + i18n.T(l, "card-answer_in.orca"), false
 	case len(ix.Fields) > 0:
 		return head + i18n.T(l, "channel-asks.fields_in_app", i18n.Args{"summary": FirstLine(ix.Summary)}), false
+	case ReplyRefused(ix):
+		return head + refusedText(l, ix), false
 	case ix.Kind == proto.IxPermission:
 		what := strings.TrimSpace(ix.Summary)
 		if what == "" {
