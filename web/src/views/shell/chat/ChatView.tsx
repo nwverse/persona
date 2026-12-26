@@ -2929,9 +2929,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       });
       // Another assistant was chosen meanwhile, so nobody here hears how the send ended: it is unsure, and its receipt is
       // asked. After a change of account the message is the other one's, and only its bubble goes.
-      const notHeard = () => {
-        if (!flight.unheard() || flight.settled() || flight.queued()) return; // queued: the queue shows it, whatever the answer says
-        if (flight.request.tokenOwner === credentialOwner()) keepFailed(mid, sid, pendingRecord(p), new ApiError(502, "", { delivered: "unknown" }));
+      // One that waits in the Agent's queue is shown there, whatever the answer says; its receipt is asked once it left.
+      const notHeard = (queued = flight.queued()) => {
+        if (!flight.unheard() || flight.settled()) return;
+        const mine = flight.request.tokenOwner === credentialOwner();
+        if (mine && queued) return setPending((ps) => ps.map((x) => (x.id === id ? { ...x, posting: false } : x)));
+        if (mine) keepFailed(mid, sid, pendingRecord(p), new ApiError(502, "", { delivered: "unknown" }));
         setPending((ps) => ps.filter((x) => x.id !== id));
       };
       if (queueing) cancelBeforePost.current.set(id, () => {
@@ -2985,7 +2988,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           });
         });
         if (!flight.current()) {
-          if (!reply?.queued) notHeard(); // else the queue shows it, and a Delete pressed there waits for it
+          notHeard(reply?.queued || flight.queued());
           return true;
         }
         assertDelivered(reply); // a bare operation receipt is no delivery: in doubt, with Check (#10194)
