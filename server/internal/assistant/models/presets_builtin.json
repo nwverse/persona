@@ -141,8 +141,13 @@
     "small_model": "doubao-seed-2-1-lite-260915",
     "models": [
       {"id": "doubao-seed-evolving", "name": "Doubao Seed Evolving"},
+      {"id": "coze-2-2-turbo-261215", "name": "Coze 2.2 Turbo"},
       {"id": "doubao-seed-2-2-turbo-261215", "name": "Doubao Seed 2.2 Turbo"},
-      {"id": "doubao-seed-2-1-lite-260915", "name": "Doubao Seed 2.1 Lite"}
+      {"id": "doubao-seed-2-1-lite-260915", "name": "Doubao Seed 2.1 Lite"},
+      {"id": "deepseek-v4-1-flash-261214", "name": "DeepSeek V4.1 Flash"},
+      {"id": "deepseek-v4-1-flash-economy-261214", "name": "DeepSeek V4.1 Flash Economy"},
+      {"id": "glm-5-4-261123", "name": "GLM-5.4"},
+      {"id": "kimi-k3-1-pro-261024", "name": "Kimi K3.1 Pro"}
     ],
     "signup_url": "https://ark.volcengine.com/region:cn-beijing/apikey"
   },
