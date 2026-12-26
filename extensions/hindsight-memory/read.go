@@ -80,7 +80,9 @@ func (b *bank) readMemory(ctx context.Context, id string) (providerMemory, error
 
 func (b *bank) factDocument(a access, m providerMemory) (documentRecord, bool) {
 	d, ok := b.state.Documents[m.DocumentID]
-	return d, ok && d.committed() && (a.topic == "" || d.knowledgeTopic() == a.topic) && a.permits(d.Scope, d.Visibility) && (m.kind() == "world" || m.kind() == "experience") && (m.State == "" || m.State == "valid") && d.matchesMetadata(m.Metadata) && hasTags(m.Tags, d.tags())
+	// Scope, partition and visibility are the hard boundary; the topic check
+	// below only narrows an already authorized document.
+	return d, ok && d.committed() && a.permits(d.Scope, d.Visibility) && a.topicAllows(d) && (m.kind() == "world" || m.kind() == "experience") && (m.State == "" || m.State == "valid") && d.matchesMetadata(m.Metadata) && hasTags(m.Tags, d.tags())
 }
 
 func (b *bank) candidate(a access, m providerMemory, facts map[string]providerMemory) (candidate, bool) {
@@ -253,9 +255,15 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 	if p.topic != "" {
 		// Older documents have only their source or project coordinate. Match
 		// their document tags before ranking, then verify each returned parent.
+		// Topic-less global shares are explicitly shared records, so a worker
+		// read also selects their document tags; the ledger lineage check below
+		// still rejects every record that does not pass permits/topicAllows.
 		tags := []string{topicTag(p.topic)}
 		for id, d := range b.state.Documents {
-			if d.Topic == "" && d.committed() && p.permits(d.Scope, d.Visibility) && d.knowledgeTopic() == p.topic {
+			if !d.committed() || !p.permits(d.Scope, d.Visibility) {
+				continue
+			}
+			if d.knowledgeTopic() == p.topic || p.topicAllows(d) {
 				tags = append(tags, documentTag(id))
 			}
 		}
