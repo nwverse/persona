@@ -242,10 +242,30 @@ struct UsageWindowsTests {
     @Test func accountUseDecodesFullFields() throws {
         let a = useAccount(#"{"state":"active","active_on":["Desk","Laptop"],"cooling_until":"2026-12-18T10:00:00Z"}"#)
         let use = try #require(a.use)
-        #expect(use.state == "active")
+        #expect(use.state == .active)
         #expect(use.activeOn == ["Desk", "Laptop"])
         let expected = try #require(ISO8601DateFormatter().date(from: "2026-12-18T10:00:00Z"))
         #expect(use.coolingUntil == expected)
+    }
+
+    @Test func accountUseStateEncodesAndDecodesAllCases() throws {
+        let cases: [(raw: String, state: UsageAccountUse.State)] = [
+            ("active", .active),
+            ("cooling", .cooling),
+            ("standby", .standby),
+            ("future_state", .unknown("future_state")),
+        ]
+        for (raw, state) in cases {
+            let decoded = try JSON.decoder.decode(UsageAccountUse.State.self, from: Data(#""\#(raw)""#.utf8))
+            #expect(decoded == state)
+            // Encoding restores the exact wire string, including an unknown value.
+            let encoded = try JSON.encoder.encode(decoded)
+            #expect(String(data: encoded, encoding: .utf8) == #""\#(raw)""#)
+        }
+        // A whole `use` decodes the unknown state into the explicit case with its raw value.
+        let unknown = useAccount(#"{"state":"future_state","active_on":["Desk"]}"#)
+        #expect(try #require(unknown.use).state == .unknown("future_state"))
+        #expect(unknown.use?.activeOn == ["Desk"])
     }
 
     @Test func accountUseIsAbsentForAnOldHub() {
@@ -256,12 +276,12 @@ struct UsageWindowsTests {
     }
 
     @Test func accountUseToleratesUnknownStateAndMalformedPayload() throws {
-        // A state this build does not know is kept as a raw string, never a decode failure.
-        let unknown = useAccount(#"{"state":"rebalancing","active_on":["Desk"]}"#)
-        #expect(unknown.use?.state == "rebalancing")
+        // A state this build does not know decodes to the explicit unknown case, never a decode failure.
+        let unknown = useAccount(#"{"state":"future_state","active_on":["Desk"]}"#)
+        #expect(unknown.use?.state == .unknown("future_state"))
         // A malformed `use` object degrades to safe empty fields; the whole account still decodes and draws no line.
         let malformed = useAccount(#"{"state":42,"active_on":"nope"}"#)
-        #expect(malformed.use?.state == "")
+        #expect(malformed.use?.state == .unknown(""))
         #expect(malformed.use?.activeOn == [])
         #expect(UsageWindows.accountUseLine(malformed.use, accountsWithUse: 2, now: now) == nil)
         #expect(malformed.id == "agy-1")
@@ -274,7 +294,7 @@ struct UsageWindowsTests {
         #expect(wrongType.use == nil && wrongType.id == "x")
         // Missing fields inside a valid `use` decode to safe empty values.
         let bare = useAccount(#"{"state":"standby"}"#)
-        #expect(bare.use?.state == "standby")
+        #expect(bare.use?.state == .standby)
         #expect(bare.use?.activeOn == [])
         #expect(bare.use?.coolingUntil == nil)
     }
@@ -346,7 +366,8 @@ struct UsageWindowsTests {
 
     @Test func unknownAndMissingUseRenderNothing() {
         #expect(UsageWindows.accountUseLine(nil, accountsWithUse: 3, now: now) == nil)
-        let unknown = useAccount(#"{"state":"rebalancing"}"#)
+        let unknown = useAccount(#"{"state":"future_state"}"#)
+        #expect(unknown.use?.state == .unknown("future_state"))
         #expect(UsageWindows.accountUseLine(unknown.use, accountsWithUse: 3, now: now) == nil)
     }
 
