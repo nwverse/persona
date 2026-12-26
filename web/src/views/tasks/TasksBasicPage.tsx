@@ -6,12 +6,14 @@ import { Suspense, lazy, useCallback, useEffect, useId, useMemo, useRef, useStat
 import { useTasksSlotSurface } from "../../core/tasks-slot-surface";
 import { formatDate, t } from "../../i18n";
 import { credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
+import { currentCountsHub, todosNeedsYouCount } from "../../lib/counts-view";
 import { ago } from "../../lib/format";
 import { defaultManager, useChosenManager, useShownManager } from "../../lib/manager-choice";
 import { multiManager, useRoster } from "../../lib/managers";
 import { navigate } from "../../lib/router";
 import { composing } from "../../lib/send-history";
 import { useStore } from "../../lib/store";
+import { recheckDecision } from "../../lib/todo-triage";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { ONE_PANE, useMedia } from "../../lib/viewport";
 import { Button, IconButton, Loading, PageLoading, Spinner, toast } from "../../ui/atoms";
@@ -428,6 +430,10 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
 
   const tasks = useMemo(() => cachedList?.tasks ?? [], [cachedList]);
   const counts = cachedList?.counts ?? getCachedTaskCounts(listManager) ?? { open: 0, closed: 0, needs_you: 0 };
+  // Filter totals cover every page. Only the color follows the current attention count.
+  const attention = useStore((s) => s.readOnlySession ? undefined : todosNeedsYouCount(s.countsViews, currentCountsHub(), s.features, roster, listManager));
+  const hasCurrentRequest = attention !== undefined ? attention > 0 :
+    tasks.some((task) => !task.quiet && parseCoreTaskPhase(task.phase) === "needs_you" && !recheckDecision(task));
   const visible = useMemo(() => filterTaskSummaries(tasks, filter, localWords), [tasks, filter, localWords]);
   const canLoadMore = useMemo(
     () =>
@@ -729,7 +735,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
                           label={item.label}
                           count={item.count}
                           selected={selected}
-                          highlight={item.id === "needs_you"}
+                          highlight={item.id === "needs_you" && hasCurrentRequest}
                         />
                       </button>
                     );
@@ -858,10 +864,11 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
                         const key = taskCompositeKey(task.manager, task.id);
                         const isSelected = selectedKey === key;
                         const parsedPhase = parseCoreTaskPhase(task.phase);
-                        const isNeedsYou = parsedPhase === "needs_you";
+                        const recheck = parsedPhase === "needs_you" && recheckDecision(task);
+                        const isNeedsYou = parsedPhase === "needs_you" && !recheck;
                         const isTerminal = isTerminalTaskPhase(task.phase);
-                        const statusTone = isTerminal ? "muted" : taskPhaseTone(task.phase);
-                        const statusText = taskStatusLabel(task);
+                        const statusTone = isTerminal || recheck ? "muted" : taskPhaseTone(task.phase);
+                        const statusText = recheck ? t("tasks-core.recheck") : taskStatusLabel(task);
                         const scopeLabel = taskScopeLabel(task);
                         const activityTime = taskActivityTime(task);
                         const rawWaitText = waitSummary(task);
