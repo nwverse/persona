@@ -111,5 +111,17 @@
   "restore_all_launchers": "Show all hidden",
   "direct_api": "Direct API",
   "direct_api_badge": "API",
-  "not_logged_in": "Not signed in"
+  "not_logged_in": "Not signed in",
+  "matrix_label": "Engines and models of {gateway}",
+  "matrix_search": "Search this gateway’s models",
+  "matrix_uses_one": "{count} use",
+  "matrix_uses_other": "{count} uses",
+  "matrix_uses_scope": "Requests by Agents on all your computers in the last {days} days, whichever provider they used",
+  "matrix_updated": "Updated: {when}",
+  "matrix_no_data": "No data",
+  "matrix_current": "In use",
+  "matrix_ready": "Available",
+  "matrix_off": "Unavailable",
+  "matrix_unknown": "Unknown",
+  "matrix_hint": "Pick a cell to choose an engine and a model together"
 }

@@ -81,7 +81,7 @@ const REGISTRY_BUDGET_REGIONS = [
   "core/inbox.detail-toolbar", "core/inbox.list-toolbar", "core/inbox.reply-delivery",
   "core/media.health-starter", "core/media.live-call-and-recording", "core/media.online-meetings",
   "core/message.footer", "core/message.more", "core/message.process-blocks",
-  "core/message.selection-toolbar", "core/messages.workspace-toolbar", "core/model.agy-accounts",
+  "core/message.selection-toolbar", "core/messages.workspace-toolbar", "core/model.agy-accounts", "core/model.picker-views",
   "core/navigation.assistant-switcher", "core/navigation.mobile-tab-bar", "core/navigation.sidebar-agents",
   "core/navigation.sidebar-conversation-menu", "core/navigation.sidebar-conversations", "core/navigation.sidebar-footer",
   "core/navigation.sidebar-header", "core/navigation.sidebar-hover-card", "core/overview.arrangement-editor",

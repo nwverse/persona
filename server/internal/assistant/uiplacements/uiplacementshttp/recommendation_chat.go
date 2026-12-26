@@ -191,6 +191,13 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 			},
 		},
 		{
+			// A gateway's engines × models as one grid; without it each engine keeps a row of its own.
+			Scope: "global", RegionID: "core/model.picker-views",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/model.engine-matrix", hidden),
+			},
+		},
+		{
 			Scope: "global", RegionID: "core/conversation.task-tray",
 			Entries: []assistantwire.UIPlacementEntry{
 				web("core/conversation.task-tray-bar", pinned),

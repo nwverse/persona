@@ -1568,6 +1568,28 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
     ],
   },
   {
+    id: "core/model.picker-views",
+    domain: "chat",
+    scene: "chat",
+    containerKind: "ordered_pinned",
+    owner: "ui_placements",
+    titleKey: "settings-ui-layout.slot_model_picker_views",
+    descKey: "settings-ui-layout.slot_model_picker_views_desc",
+    icon: "grid",
+    clients: ["web"],
+    variants: [],
+    items: [
+      {
+        id: "core/model.engine-matrix",
+        titleKey: "settings-ui-layout.item_model_engine_matrix",
+        descKey: "settings-ui-layout.item_model_engine_matrix_desc",
+        icon: "grid",
+        defaultVisibility: "hidden",
+        management: { labelKey: "settings-ui-layout.link_models", route: { category: "models" } },
+      },
+    ],
+  },
+  {
     id: "core/composer.status-bar",
     domain: "chat",
     scene: "chat",

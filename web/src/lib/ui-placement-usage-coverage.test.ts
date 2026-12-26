@@ -182,6 +182,11 @@ const CORE_REGION_CLASSIFICATION: Record<
     displayOnly: [],
     deferred: [],
   },
+  "core/model.picker-views": {
+    bound: ["core/model.engine-matrix"],
+    displayOnly: [],
+    deferred: [],
+  },
   "core/composer.trailing-actions": {
     bound: ["module/voice/call"],
     displayOnly: [],

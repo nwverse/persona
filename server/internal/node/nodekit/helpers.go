@@ -81,6 +81,16 @@ func SessionInfoMap(
 	}
 }
 
+// EmptySegmentInfoMap is SessionInfoMap for a Persona conversation prepared at started with nothing said yet, so with no
+// transcript.
+func EmptySegmentInfoMap(
+	id, cwd, model, launcher, mode, effort string, started time.Time, stopCause proto.StopCause,
+	taskID, workspaceID, workspaceLabel string,
+) map[string]any {
+	return SessionInfoMap(id, "", cwd, model, launcher, mode, effort, transcript.Meta{StartedAt: started, LastActivity: started}, true,
+		stopCause, taskID, workspaceID, workspaceLabel)
+}
+
 // ClaudeProbe runs the local Claude version command with a bounded 10s timeout.
 func ClaudeProbe(ctx context.Context, run func(context.Context) ([]byte, error), parse func([]byte, error, bool) (string, bool)) (string, bool) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)

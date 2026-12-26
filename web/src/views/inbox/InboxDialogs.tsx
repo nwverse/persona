@@ -1,6 +1,7 @@
 // What can be done with one item besides reading it (docs/assistant/inbox.md "Item actions"): "AI draft reply" (a reply in the
 // user's voice, edited and sent from here) and "Hand to AI" (the item as <persona-context> to Persona or a running agent;
 // Persona's main conversation may then write back to the item).
+import type { LauncherGateway } from "../../lib/launcher-gateways";
 import { defaultManager, otherManager } from "../../lib/manager-choice";
 import { BindingDialog } from "../../features/external-sources/BindingDialog";
 import type { ExternalSourceBindingEditorProps } from "../../features/external-sources/ExternalSourceBindingEditor";
@@ -137,6 +138,7 @@ function DraftEditor({ item, onClose }: { item: InboxItem; onClose: () => void }
   const [agentInstruction, setAgentInstruction] = useState("");
   const [agentLaunchers, setAgentLaunchers] = useState<Launcher[]>([]);
   const [agentUnavailable, setAgentUnavailable] = useState<UnavailableLauncher[]>([]);
+  const [agentGateways, setAgentGateways] = useState<LauncherGateway[]>([]);
   const [agentTiers, setAgentTiers] = useState<PickerTier[]>([]);
   const [agentConfigured, setAgentConfigured] = useState<ModelBinding | null>(null);
   const [agentDefaultLabel, setAgentDefaultLabel] = useState("");
@@ -154,6 +156,7 @@ function DraftEditor({ item, onClose }: { item: InboxItem; onClose: () => void }
     setAgentTier(null);
     setAgentLaunchers([]);
     setAgentUnavailable([]);
+    setAgentGateways([]);
     setAgentTiers([]);
     setAgentConfigured(null);
     setAgentDefaultLabel("");
@@ -183,6 +186,7 @@ function DraftEditor({ item, onClose }: { item: InboxItem; onClose: () => void }
         const effective = hasUnified ? resolveFollowBinding(r.default, config ? (config.purpose.effective ?? {}) : null) : null;
         setAgentLaunchers(ls);
         setAgentUnavailable(r.unavailable ?? []);
+        setAgentGateways(r.gateways ?? []);
         setAgentTiers(r.tiers ?? []);
         setAgentConfigured(effective);
         setAgentDefaultLabel(config ? modelSummary(config.purpose, config.providers) : "");
@@ -433,6 +437,7 @@ function DraftEditor({ item, onClose }: { item: InboxItem; onClose: () => void }
                       configured={agentConfigured}
                       tiers={agentTiers}
                       unavailable={agentUnavailable}
+                      gateways={agentGateways}
                       follow={agentConfigured ? { label: t("inbox-inboxdialogs.agent_follow_row"), active: agentChoice.launcher === "" && !agentChoice.runtime && !agentChoice.channel, detail: agentFollowDetail, warning: agentDefaultBlock?.reason } : undefined}
                       fallback={agentDefaultLabel || t("chat-modelpill.default_model")}
                       onChoice={(c) => pickAgentChoice(c, null)}

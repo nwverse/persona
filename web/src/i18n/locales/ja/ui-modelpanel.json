@@ -110,5 +110,16 @@
   "restore_all_launchers": "非表示をすべて表示",
   "direct_api": "直接 API",
   "direct_api_badge": "API",
-  "not_logged_in": "未サインイン"
+  "not_logged_in": "未サインイン",
+  "matrix_label": "{gateway} のエンジンとモデル",
+  "matrix_search": "このゲートウェイのモデルを検索",
+  "matrix_uses_other": "{count} 回",
+  "matrix_uses_scope": "直近 {days} 日間の全コンピュータでの Agent のリクエスト数。経由したプロバイダは区別しません",
+  "matrix_updated": "更新: {when}",
+  "matrix_no_data": "データなし",
+  "matrix_current": "使用中",
+  "matrix_ready": "利用可能",
+  "matrix_off": "利用不可",
+  "matrix_unknown": "不明",
+  "matrix_hint": "セルを選ぶと、エンジンとモデルを同時に選べます"
 }

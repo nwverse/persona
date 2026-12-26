@@ -218,7 +218,7 @@ func profileModelProviders(providers []ModelProvider, stored []StoredLauncher, f
 	}
 	out := slices.Clone(providers)
 	for _, l := range stored {
-		if _, ok := fields[l.Name]; !ok || l.ChannelAlias != "" {
+		if _, ok := fields[l.Name]; !ok || l.derived() {
 			continue
 		}
 		if i := slices.IndexFunc(out, func(p ModelProvider) bool { return p.ID == LauncherProvider(l.Name) }); i >= 0 {

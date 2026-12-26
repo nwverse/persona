@@ -1,4 +1,8 @@
 // Shared launcher-first model column (#10249). Selection and setup controls stay in Row and Flyout.
+import { HarnessMatrix } from "./HarnessMatrix";
+import { projectModelPickerViews } from "../../views/chat/engine-matrix-placements";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { foldGateways, gatewayOf, harnessOf, harnessProvider, matrixCurrent, type LauncherGateway } from "../../lib/launcher-gateways";
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { agyBindings, agyProduct, isAgyAccount, isAgyProvider } from "../../lib/agy-account-group";
@@ -121,6 +125,8 @@ export interface ModelPanelProps {
   onInspect?: (config: PanelConfig | null, view: "models" | "routes", display?: PanelConfig | null) => void;
   /** Machine ID for browser-local hidden launcher choices (when set, unavailable/redundant launchers can be hidden and restored). */
   machineId?: string;
+  /** The gateways several engines run on: each is one entry, its engines above its models (lib/launcher-gateways.ts). */
+  gateways?: readonly LauncherGateway[];
   intent?: ModelPickerIntent;
   onManageAccounts?: () => void;
 }
@@ -150,7 +156,7 @@ interface Geometry {
 
 const rowsOf = (list: HTMLElement | null) => (list ? [...list.querySelectorAll<HTMLElement>("[data-panel-row], [data-panel-launcher]")] : []);
 
-export function ModelPanel({ effortFocus, anchor, onClose, providers, state, scope, onPick, onPickAccount = onPick, onApplyCurrent, onReload, onCheckQuota, onForget, quotas, currentExtra, currentExtraReset, header, follow, presets, onPreset, engines, onHelp, onConfigure, held, initialView, recommended, routeChannelLabel, banner, routeNote, onInspect, machineId, intent, onManageAccounts }: ModelPanelProps): ReactNode {
+export function ModelPanel({ effortFocus, anchor, onClose, providers, state, scope, onPick, onPickAccount = onPick, onApplyCurrent, onReload, onCheckQuota, onForget, quotas, currentExtra, currentExtraReset, header, follow, presets, onPreset, engines, onHelp, onConfigure, held, initialView, recommended, routeChannelLabel, banner, routeNote, onInspect, machineId, gateways: offeredGateways, intent, onManageAccounts }: ModelPanelProps): ReactNode {
   const store = usePanelStore(scope, machineId);
   const accountData = useAgyProfiles(machineId ?? "", providers.some(provider => isAgyAccount(provider.id)));
   const profiles = accountData.data?.profiles ?? [];
@@ -196,6 +202,10 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
   // The model-first layout has no launcher column. Its level column also fits alone on phones.
   const focused = Boolean(effortFocus);
   const columns = useMedia(COLUMNS_QUERY) || focused;
+  // Without the matrix (engine-matrix-placements.ts) a gateway's engines are launchers like any other.
+  const publicPlacements = usePublicUIPlacements();
+  const formFactor = useMedia(NARROW_QUERY) ? "compact" : "regular";
+  const gateways = useMemo(() => (projectModelPickerViews(publicPlacements, formFactor).showEngineMatrix ? offeredGateways : undefined), [publicPlacements, formFactor, offeredGateways]);
   const [side, setSide] = useState<string>(() => initialProvider ?? shownProviders.find((p) => !p.notLoggedIn)?.id ?? shownProviders[0]?.id ?? SAVED_SIDE);
   // the model whose levels and extras the right column and the footer show: the one picked here, else the one that runs
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
@@ -260,11 +270,16 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
     () => shownProviders.filter((p) => isAgyAccount(p.id) || !entryOf(axes, p.id)?.alias || p.id === state.current?.provider),
     [shownProviders, axes, state.current?.provider],
   );
-  const { accounts, products } = useMemo(() => agyProduct(visibleProviders, isAgyAccount(side) ? side : state.current?.provider),
-    [visibleProviders, side, state.current?.provider]);
+  const { accounts, products } = useMemo(() => {
+    const product = agyProduct(visibleProviders, isAgyAccount(side) ? side : state.current?.provider);
+    return { accounts: product.accounts, products: foldGateways(product.products, gateways, side, state.current?.provider) };
+  }, [visibleProviders, side, state.current?.provider, gateways]);
   const visibleSections = useMemo(() => {
     const byId = new Map(sections.map(section => [section.provider?.id, section]));
-    return products.flatMap(provider => byId.get(provider.id) ?? []);
+    return products.flatMap(provider => {
+      const section = byId.get(provider.id);
+      return section ? [provider.members ? { ...section, provider } : section] : [];
+    });
   }, [products, sections]);
   useEffect(() => {
     if (side !== SAVED_SIDE && !shownProviders.some((p) => p.id === side)) {
@@ -272,20 +287,22 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
     }
   }, [side, shownProviders, visibleProviders, state.current?.provider]);
   const canHideLauncher = useCallback(
-    (p: PanelProvider) => Boolean(machineId) && p.id !== state.current?.provider && (Boolean(p.unavailable || p.locked) || visibleProviders.length > 1),
+    (p: PanelProvider) => Boolean(machineId) && !(p.members ?? [p.id]).includes(state.current?.provider ?? "") && (Boolean(p.unavailable || p.locked) || visibleProviders.length > 1),
     [machineId, state.current?.provider, visibleProviders.length],
   );
   const hideLauncher = useCallback(
     (id: string) => {
-      if (id === state.current?.provider) return;
-      hiddenStore.hide(id);
-      if (side === id) {
-        const next = visibleProviders.find((p) => p.id !== id)?.id ?? state.current?.provider ?? SAVED_SIDE;
+      // a gateway's entry hides with all its engines
+      const ids = products.find((p) => p.id === id)?.members ?? [id];
+      if (ids.includes(state.current?.provider ?? "")) return;
+      for (const x of ids) hiddenStore.hide(x);
+      if (ids.includes(side)) {
+        const next = visibleProviders.find((p) => !ids.includes(p.id))?.id ?? state.current?.provider ?? SAVED_SIDE;
         setSide(next);
         setSelectedKey(null);
       }
     },
-    [state.current?.provider, hiddenStore, side, visibleProviders],
+    [state.current?.provider, hiddenStore, side, visibleProviders, products],
   );
   const matches = products.filter((p) =>
     query
@@ -795,6 +812,34 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
         }
       }} />
   );
+  // a gateway several engines run on shows its engines × models in place of one engine's list (HarnessMatrix)
+  const matrixOf = (provider: PanelProvider) => {
+    const gateway = gatewayOf(gateways, provider.id);
+    return gateway?.models?.length ? gateway : undefined;
+  };
+  const harnessMatrix = (gateway: LauncherGateway) => {
+    const now = state.current;
+    const running = providers.find((p) => p.id === now?.provider);
+    const row = running?.models?.find((m) => m.id === now?.model);
+    return (
+      <HarnessMatrix gateway={gateway} frozen={picking} busy={state.busy} reveal={!columns && placed}
+        current={matrixCurrent(gateway, now?.provider, [now?.model, row?.resolved, ...(row?.aliases ?? []), row?.providerDefault ? running?.defaultModel : undefined])}
+        blocked={(h) => harnessProvider(gateway, h.runtime, providers)?.unavailable}
+        onPick={(h, cell) => {
+          const target = harnessProvider(gateway, h.runtime, providers);
+          if (!target) return;
+          const known = sections.find((s) => s.provider?.id === target.id)?.rows.find((r) => r.kind === "model" && !r.model.providerDefault && (r.model.id === cell.model || r.model.resolved === cell.model));
+          chooseSide(target.id);
+          setExpanded((was) => new Set([...Array.from(was).filter((id) => !harnessOf(gateway, id)), target.id]));
+          if (known) void pick(known);
+          else {
+            // its list is not read yet: the hub already said this engine runs this model here
+            const setup: PanelConfig = { provider: target.id, model: cell.model, ...(target.runtime ? { runtime: target.runtime } : {}), ...(target.channel ? { channel: target.channel } : {}) };
+            void apply(() => onPick(setup), setup);
+          }
+        }} />
+    );
+  };
   // an engine moves to its route on the channel chosen now, else its own sign-in, else its first; a channel to the
   // chosen engine's route on it (a channel the engine has no route on is greyed and can't be chosen)
   const chooseRuntime = (runtime: string) => {
@@ -1090,7 +1135,7 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
   }[];
 
   const room = phone ? "calc(100vw - 16px)" : "calc(100vw - 48px)";
-  const desktopWidth = dualView && view === "models" ? "520px" : routingMode === "axes" ? "800px" : "640px";
+  const desktopWidth = dualView && view === "models" ? "520px" : routingMode === "axes" || (side !== SAVED_SIDE && gatewayOf(gateways, side)?.models?.length) ? "800px" : "640px";
   // Never fall back to another launcher's recommendation. A queued model can also be
   // hidden in a collapsed family, so keep the exact catalog entry as a fallback.
   const provider = target && providers.find((p) => p.id === target.provider);
@@ -1115,7 +1160,7 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
     left: geo?.left ?? 0,
     top: geo?.top ?? 0,
     // desktop columns: 520px for 2-col model-first view, 640px for 3-col launcher-first view, 800px for 4-col advanced Engine × Channel routing; one column: as wide as it has been
-    ...(effortFocus ? { maxWidth: room } : columns ? { width: `min(${desktopWidth}, ${room})` } : { minWidth: width ? `max(300px, min(${width}px, ${room}))` : undefined, maxWidth: `min(460px, ${room})` }),
+    ...(effortFocus ? { maxWidth: room } : columns ? { width: `min(${desktopWidth}, ${room})` } : { minWidth: [...expanded].some((id) => gatewayOf(gateways, id)?.models?.length) ? `min(460px, ${room})` : width ? `max(300px, min(${width}px, ${room}))` : undefined, maxWidth: `min(460px, ${room})` }),
     visibility: geo ? undefined : "hidden",
     "--model-panel-from": geo?.from,
     "--model-panel-shift": geo?.shift === undefined ? undefined : `${geo.shift}px`,
@@ -1278,8 +1323,10 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
                       {accountStrip(sideSection.provider!)}
                       {sideNote(sideSection.provider!, Boolean(routeNote))}
                       {routeNote && <div className="mb-1.5 px-1">{routeNote}</div>}
-                      {catalogActions(sideSection)}
-                      {renderBlocks(sideSection)}
+                      {matrixOf(sideSection.provider!) ? harnessMatrix(matrixOf(sideSection.provider!)!) : <>
+                        {catalogActions(sideSection)}
+                        {renderBlocks(sideSection)}
+                      </>}
                     </div>
                   ) : null
                 ) : empty ? (
@@ -1339,8 +1386,10 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
                             {expanded.has(s.provider!.id) && (
                               <div className="ml-2 border-l border-line pl-1">
                                 {accountStrip(s.provider!)}
-                                {catalogActions(s)}
-                                {renderBlocks(s)}
+                                {matrixOf(s.provider!) ? harnessMatrix(matrixOf(s.provider!)!) : <>
+                                  {catalogActions(s)}
+                                  {renderBlocks(s)}
+                                </>}
                               </div>
                             )}
                           </div>

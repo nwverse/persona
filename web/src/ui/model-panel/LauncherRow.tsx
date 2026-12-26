@@ -38,7 +38,7 @@ export function LauncherRow({
   onHide?: () => void;
 }) {
   const quota = isAgyAccount(p.id) ? undefined : weeklyQuota(answer);
-  const current = state.current?.provider === p.id;
+  const current = Boolean(state.current && (p.members ?? [p.id]).includes(state.current.provider));
   const direct = isDirectApiEngine(p.engine, p.direct);
   const why = product ? undefined : p.unavailable || p.locked;
   const label = product ? "Antigravity" : p.name;

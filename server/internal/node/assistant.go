@@ -565,20 +565,9 @@ func (n *Node) checkAssistantResumable(ctx context.Context, id, launcher string)
 			return nil
 		}
 	}
-	var st sessionState
-	var hasState bool
-	if n.state != nil {
-		st, hasState = n.state.get(id)
-	}
-	if st.SegmentOperation != "" && st.AwaitingFirstMessage && validID(id) && !st.RuntimeAssistant && n.assistantRuntime(st.Launcher) == nil {
-		// An empty Claude start has no transcript. Its reserved ID can be opened with --session-id again.
-		agent, _ := n.assistantAgent(ctx, st.Launcher)
-		switch agent {
-		case "claude":
-			return nil
-		case "codex":
-			return missingSegmentGeneration(ctx)
-		}
+	st, hasState := n.segmentRecord(id)
+	if known, err := nodeassistant.EmptySegmentResumable(ctx, w122SegmentDeps{n}, segmentStateOf(id, st, hasState)); known {
+		return err
 	}
 	if n.runtimes == nil {
 		return fmt.Errorf("conversation %s is gone", id)

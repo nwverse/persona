@@ -85,14 +85,6 @@ func (n *Node) segmentReceipt(operation string) (string, bool) {
 	return "", false
 }
 
-// segmentShellAgent resolves the engine of a non-runtime, non-managed, non-external launcher for
-// assistant.segment.check. Unlike assistantAgent, unrecognized launcher names still fail closed (empty agent ->
-// unknown_engine), while discovered shell/PATH Claude and Codex wrappers stay switchable when a shell probe fails or
-// returns no agent.
-func (n *Node) segmentShellAgent(ctx context.Context, launcher string) string {
-	return nodeassistant.W122SegmentShellAgent(w122SegmentDeps{n}, ctx, launcher)
-}
-
 func (n *Node) assistantSegment(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	var p map[string]any
 	if json.Unmarshal(raw, &p) != nil {
@@ -138,7 +130,7 @@ func (n *Node) assistantSegment(ctx context.Context, method string, raw json.Raw
 				if provider, known := n.managedLauncher(launcher); known {
 					agent = provider.AgentType()
 				} else if !proto.IsExternalLauncher(launcher) {
-					agent = n.segmentShellAgent(ctx, launcher)
+					agent = nodeassistant.W122SegmentShellAgent(w122SegmentDeps{n}, ctx, launcher)
 					if agent == agyAgent {
 						runtime = n.assistantRuntime(launcher)
 					}
@@ -231,6 +223,25 @@ func (n *Node) assistantSegment(ctx context.Context, method string, raw json.Raw
 	return map[string]any{"session_id": reply.SessionID, "prepared": true}, nil
 }
 
+// segmentRecord is id's stored state, none before the store is there.
+func (n *Node) segmentRecord(id string) (st sessionState, ok bool) {
+	if n.state != nil {
+		st, ok = n.state.get(id)
+	}
+	return st, ok
+}
+
+func segmentStateOf(id string, st sessionState, ok bool) nodeassistant.W122SegmentState {
+	return nodeassistant.NewW122SegmentState(ok, st.SegmentRetired, nodeassistant.NewW122SegmentEpochState(st.MinSegmentEpoch, st.RetiredAtEpoch)).
+		WithEmpty(st.SegmentOperation != "" && st.AwaitingFirstMessage && validID(id) && !st.RuntimeAssistant, st.Launcher)
+}
+
+// reopenableSegment is id's state when it is a conversation segment_empty.go says still exists.
+func (n *Node) reopenableSegment(ctx context.Context, id string) (sessionState, bool) {
+	st, ok := n.segmentRecord(id)
+	return st, nodeassistant.EmptySegmentReopens(ctx, w122SegmentDeps{n}, segmentStateOf(id, st, ok))
+}
+
 func missingSegmentGeneration(ctx context.Context) error {
 	return nodeassistant.W122SegmentMissingGeneration(w122SegmentDeps{}, ctx)
 }
@@ -305,16 +316,15 @@ func (d w122SegmentDeps) W122SegmentRefusal(code, message string) error {
 	return refusal(code, message, nil)
 }
 func (d w122SegmentDeps) W122SegmentStateGet(id string) nodeassistant.W122SegmentState {
-	empty := nodeassistant.NewW122SegmentState(false, false, nodeassistant.W122SegmentEpochState{})
-	if d.n.state == nil {
-		return empty
-	}
-	st, ok := d.n.state.get(id)
-	if !ok {
-		return empty
-	}
-	return nodeassistant.NewW122SegmentState(true, st.SegmentRetired,
-		nodeassistant.NewW122SegmentEpochState(st.MinSegmentEpoch, st.RetiredAtEpoch))
+	st, ok := d.n.segmentRecord(id)
+	return segmentStateOf(id, st, ok)
+}
+func (d w122SegmentDeps) SegmentRuntime(launcher string) bool {
+	return d.n.assistantRuntime(launcher) != nil
+}
+func (d w122SegmentDeps) SegmentAgent(ctx context.Context, launcher string) string {
+	agent, _ := d.n.assistantAgent(ctx, launcher)
+	return agent
 }
 func (d w122SegmentDeps) W122SegmentSealSuperseded(id string, superseded int64) {
 	d.n.state.update(id, func(st *sessionState) bool {
@@ -362,10 +372,7 @@ func (d w122SegmentDeps) W122RuntimeState(id string) nodeassistant.W122SegmentRu
 		d.n.runtimes.agyTurnActive(h, id), d.n.agySwarmWorks(id))
 }
 func (d w122SegmentDeps) W122MarkRetired(ctx context.Context, id string, epoch int64, process any) error {
-	var p *assistantProc
-	if proc, ok := process.(*assistantProc); ok {
-		p = proc
-	}
+	p, _ := process.(*assistantProc)
 	return d.n.markAssistantSegmentRetired(ctx, id, epoch, p)
 }
 func (d w122SegmentDeps) W122CancelRecovery(id string) { d.n.cancelAssistantRecovery(id) }
@@ -375,12 +382,7 @@ func (d w122SegmentDeps) W122SendHeld(ctx context.Context, id string) {
 func (d w122SegmentDeps) W122SegmentClearRetired(ctx context.Context, id string, epoch int64) error {
 	var fenceErr error
 	d.n.state.update(id, func(st *sessionState) bool {
-		if err := nodeassistant.W122SegmentEpochRefusalState(d, ctx,
-			nodeassistant.NewW122SegmentEpochState(st.MinSegmentEpoch, st.RetiredAtEpoch), epoch, true); err != nil {
-			fenceErr = err
-			return false
-		}
-		if !st.SegmentRetired {
+		if fenceErr = segmentEpochRefusalState(ctx, *st, epoch, true); fenceErr != nil || !st.SegmentRetired {
 			return false
 		}
 		st.SegmentRetired = false

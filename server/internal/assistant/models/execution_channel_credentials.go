@@ -198,7 +198,7 @@ func (c *Component) readFoldedKeys(ctx context.Context, in proto.ChannelConfig) 
 	}
 	out := map[string]foldedKey{}
 	for _, name := range in.ReplaceLaunchers {
-		i := slices.IndexFunc(list, func(l StoredLauncher) bool { return l.Name == name && l.ChannelAlias == "" })
+		i := slices.IndexFunc(list, func(l StoredLauncher) bool { return l.Name == name && !l.derived() })
 		if i < 0 {
 			continue
 		}

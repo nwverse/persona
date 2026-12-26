@@ -122,7 +122,7 @@ export function LauncherColumn({
   // Group configured launchers by engine when any engine has more than one launcher; single-launcher setups stay flat.
   const groups: { runtime: string; label: string; items: PanelProvider[] }[] = [];
   for (const p of providers) {
-    const runtime = sourceRuntime(p) || p.id;
+    const runtime = p.group || sourceRuntime(p) || p.id;
     let group = groups.find((g) => g.runtime === runtime);
     if (!group) groups.push((group = { runtime, label: runtimeName(runtime), items: [] }));
     group.items.push(p);
@@ -138,7 +138,7 @@ export function LauncherColumn({
       ? `${p.unavailable} · ${t("ui-modelpanel.quota_reset_estimate", { reset: quotaReset(p.unavailableUntil) })}`
       : p.unavailable;
     const why = unavailable || p.locked;
-    const current = state.current?.provider === p.id;
+    const current = Boolean(state.current && (p.members ?? [p.id]).includes(state.current.provider));
     const answer = product ? undefined : quotas?.[p.id];
     const quota = weeklyQuota(answer);
     const poolText = formatPoolSummaries(answer?.quota?.pool_summaries);

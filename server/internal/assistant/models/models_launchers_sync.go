@@ -61,7 +61,7 @@ func gatewayDiscoveryConnection(l StoredLauncher) [10]string {
 }
 
 func canSyncGatewayModels(l StoredLauncher) bool {
-	if l.ChannelAlias != "" || proto.IsExternalLauncher(l.Name) || checkGateway(l.BaseURL) != nil || l.AgentType() == "agy" {
+	if l.derived() || proto.IsExternalLauncher(l.Name) || checkGateway(l.BaseURL) != nil || l.AgentType() == "agy" {
 		return false
 	}
 	t := probeTarget{base: l.LaunchBaseURL(), Api: l.API}
@@ -149,7 +149,7 @@ func (c *Component) saveGatewayCatalog(ctx context.Context, fetched StoredLaunch
 	if err != nil {
 		return false
 	}
-	i := slices.IndexFunc(list, func(l StoredLauncher) bool { return l.Name == fetched.Name && l.ChannelAlias == "" })
+	i := slices.IndexFunc(list, func(l StoredLauncher) bool { return l.Name == fetched.Name && !l.derived() })
 	if i < 0 || !list[i].Created.Equal(fetched.Created) || !list[i].Updated.Equal(fetched.Updated) ||
 		gatewayDiscoveryConnection(list[i]) != gatewayDiscoveryConnection(fetched) {
 		return false

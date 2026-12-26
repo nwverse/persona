@@ -162,8 +162,8 @@ func (c *Component) modelProfileSwitchLocked(ctx context.Context, id string, by 
 		sw.Changed = append(sw.Changed, cat)
 	}
 	for _, l := range stored {
-		if _, ok := p.Launchers[l.Name]; ok && l.ChannelAlias != "" {
-			return sw, false, errChannelAlias(l)
+		if _, ok := p.Launchers[l.Name]; ok && l.derived() {
+			return sw, false, errDerived(l)
 		}
 	}
 	launcherChanges := profileLauncherChangeImage(stored, snapshot, p.Launchers, image.Launchers, now)
