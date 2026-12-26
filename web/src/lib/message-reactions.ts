@@ -214,7 +214,18 @@ export class ReactionCache {
   }
 }
 
-function getReactionCache(mid: string, sid: string, history: string | undefined, manager: string | undefined, owner: string) {
+const noopSubscribe = () => () => {};
+const alwaysFalse = () => false;
+const emptyView = () => empty;
+const noOwner = () => null;
+
+function useReactionOwner() {
+  return useSyncExternalStore<string | null>(subscribeCredentialOwner, credentialOwner, noOwner);
+}
+
+function getReactionCache(mid: string, sid: string, history: string | undefined, manager: string | undefined, owner: string | null) {
+  // Static markup has no credential scope. Even creating an unused cache could evict a client's idle history.
+  if (owner === null) return null;
   const key = JSON.stringify([owner, manager, mid, sid, history]);
   if (!caches.has(key)) {
     for (const [k, prior] of caches) {
@@ -227,15 +238,12 @@ function getReactionCache(mid: string, sid: string, history: string | undefined,
 }
 
 export function useReactions(mid: string, sid: string, history: string | undefined, manager: string | undefined, id: string, fingerprint: string) {
-  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner);
+  const owner = useReactionOwner();
   const cache = useMemo(() => getReactionCache(mid, sid, history, manager, owner), [owner, manager, mid, sid, history]);
-  const subscribe = useMemo(() => (fn: () => void) => cache.watch(id, fn), [cache, id]);
-  const view = useSyncExternalStore(subscribe, () => cache.view(id, fingerprint));
-  return { view, choose: (key: string, failed: () => void) => cache.choose(id, fingerprint, key, failed) };
+  const subscribe = useMemo(() => (cache ? (fn: () => void) => cache.watch(id, fn) : noopSubscribe), [cache, id]);
+  const view = useSyncExternalStore(subscribe, cache ? () => cache.view(id, fingerprint) : emptyView, emptyView);
+  return { view, choose: (key: string, failed: () => void) => cache?.choose(id, fingerprint, key, failed) };
 }
-
-const noopSubscribe = () => () => {};
-const alwaysFalse = () => false;
 
 export function useReactionCanWrite(
   source: { mid: string; sid: string; item: string; fingerprint?: string } | undefined,
@@ -243,7 +251,7 @@ export function useReactionCanWrite(
   manager: string | undefined,
   enabled: boolean,
 ): boolean {
-  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner);
+  const owner = useReactionOwner();
   const mid = source?.mid;
   const sid = source?.sid;
   const item = source?.item ?? "";
@@ -254,5 +262,5 @@ export function useReactionCanWrite(
   );
   const subscribe = useMemo(() => (cache ? (fn: () => void) => cache.watch(item, fn) : noopSubscribe), [cache, item]);
   const snapshot = useMemo(() => (cache ? () => cache.view(item, fingerprint).canWrite : alwaysFalse), [cache, item, fingerprint]);
-  return useSyncExternalStore(subscribe, snapshot);
+  return useSyncExternalStore(subscribe, snapshot, alwaysFalse);
 }
