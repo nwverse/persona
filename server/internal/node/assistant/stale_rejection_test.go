@@ -107,12 +107,12 @@ func TestStaleRejectionWindow(t *testing.T) {
 		}
 		l.log("second", StaleRecovering, time.Minute, logf)
 		l.log("first", StaleStateChanged, time.Minute, logf)
-		time.Sleep(5*time.Minute - time.Nanosecond)
+		<-time.After(5*time.Minute - time.Nanosecond)
 		reject()
 		if count.Load() != 3 {
 			t.Fatal("session and reason windows must be independent")
 		}
-		time.Sleep(time.Nanosecond)
+		<-time.After(time.Nanosecond)
 		reject()
 		if count.Load() != 4 || len(l.until) != 1 {
 			t.Fatal("expected the window to reopen and expired entries to be removed")
