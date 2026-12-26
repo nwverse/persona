@@ -104,7 +104,7 @@ if [ "$lane" = all ] || [ "$lane" = node ]; then
   # provider, while the prompt/golden and briefing cases still run. The module's own engine tests are tag-free and run
   # in the shards.
   if [ -d server/internal/modules/captures ]; then
-    GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the captures module' 900 bash -c 'cd server && t=persona_without_captures; go build -tags "$t" ./...; go test -tags "$t" -count=1 -timeout=6m ./internal/captureshost/... ./internal/assistant/captures/... ./internal/modules/all/... && go test -tags "$t" -count=1 -timeout=8m -run "Capture|Brief" ./internal/assistant/ || exit 1'
+    GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the captures module' 900 bash -c 'cd server && t=persona_without_captures && go build -tags "$t" ./... && go test -tags "$t" -count=1 -timeout=6m ./internal/captureshost/... ./internal/assistant/captures/... ./internal/modules/all/... && go test -tags "$t" -count=1 -timeout=8m -run "Capture|Brief" ./internal/assistant/ || exit 1'
   fi
 fi
 if [ "$lane" = all ] || [ "$lane" = core-node ]; then
