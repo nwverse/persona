@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """OCI contract, idempotency, corruption and anonymous/auth boundary tests, without network."""
 import copy
+import email.message
+import io
 import json
 import pathlib
 import sys
 import unittest
+import urllib.error
 import urllib.parse
 from unittest import mock
 
@@ -131,6 +134,107 @@ class OCITests(unittest.TestCase):
         anon = self.server.client(None, None)
         with self.assertRaisesRegex(ValueError, "403"):
             anon.read_manifest("sha256:" + "1" * 64)
+
+    def test_anonymous_401_and_403_include_private_package_hint_only_when_anonymous(self):
+        ref = "sha256:" + "1" * 64
+        for status in (401, 403):
+            with self.subTest(phase="request", anonymous=True, status=status):
+                self.server.failure = status
+                anon = self.server.client(None, None)
+                with self.assertRaises(ValueError) as caught:
+                    anon.read_manifest(ref)
+                self.assertEqual(
+                    str(caught.exception),
+                    f"OCI GET failed (HTTP {status}: package may be private or not yet public)",
+                )
+            with self.subTest(phase="request", anonymous=False, status=status):
+                self.server.failure = status
+                authed = self.server.client("synthetic-secret", "synthetic-user")
+                with self.assertRaises(ValueError) as caught:
+                    authed.read_manifest(ref)
+                self.assertEqual(str(caught.exception), f"OCI GET failed (HTTP {status})")
+                self.assertNotIn("private", str(caught.exception))
+            with self.subTest(phase="token", anonymous=True, status=status):
+                anon = oci.Registry(
+                    oci.repository("demo"),
+                    transport=lambda method, url, headers=None, data=None, limit=oci.MAX_BLOB: (status, {}, b""),
+                )
+                with self.assertRaises(ValueError) as caught:
+                    anon.read_manifest(ref)
+                self.assertEqual(
+                    str(caught.exception),
+                    f"OCI token request failed (HTTP {status}: package may be private or not yet public)",
+                )
+            with self.subTest(phase="token", anonymous=False, status=status):
+                authed = oci.Registry(
+                    oci.repository("demo"),
+                    credential="synthetic-secret",
+                    username="synthetic-user",
+                    transport=lambda method, url, headers=None, data=None, limit=oci.MAX_BLOB: (status, {}, b""),
+                )
+                with self.assertRaises(ValueError) as caught:
+                    authed.read_manifest(ref)
+                self.assertEqual(str(caught.exception), f"OCI token request failed (HTTP {status})")
+                self.assertNotIn("private", str(caught.exception))
+        # Non-auth errors in anonymous mode must not emit the private-package hint.
+        self.server.failure = 500
+        with self.assertRaises(ValueError) as caught:
+            self.server.client(None, None).read_manifest(ref)
+        self.assertEqual(str(caught.exception), "OCI GET failed (HTTP 500)")
+
+    def test_fetch_anonymous_401_and_403_never_leak_headers_body_or_url(self):
+        ref = "sha256:" + "1" * 64
+        secret_body = b'{"errors":[{"message":"ghp_synthetic_secret_leak"}]}'
+        secret_token = "synthetic-session-token-value"
+
+        def make_http_error(code, url):
+            headers = email.message.Message()
+            headers["Www-Authenticate"] = 'Bearer realm="https://ghcr.io/token",error="secret_header_value"'
+            headers["X-Debug-Secret"] = "header-secret-value"
+            return urllib.error.HTTPError(url, code, "Forbidden", headers, io.BytesIO(secret_body))
+
+        class FakeResponse:
+            status = 200
+            headers = {}
+
+            def __init__(self, payload):
+                self._payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, size=-1):
+                return self._payload
+
+        for phase in ("token", "manifest"):
+            for code in (401, 403):
+                with self.subTest(phase=phase, code=code):
+                    def fake_open(opener_self, req, timeout=60):
+                        if "/token?" in req.full_url:
+                            if phase == "token":
+                                raise make_http_error(code, req.full_url)
+                            return FakeResponse(json.dumps({"token": secret_token}).encode())
+                        raise make_http_error(code, req.full_url)
+
+                    anon = oci.Registry(oci.repository("demo"), transport=oci.fetch)
+                    with mock.patch.object(oci.urllib.request.OpenerDirector, "open", fake_open):
+                        with self.assertRaises(ValueError) as caught:
+                            anon.read_manifest(ref)
+                    message = str(caught.exception)
+                    self.assertIn(f"HTTP {code}: package may be private or not yet public", message)
+                    for leaked in (
+                        "ghp_synthetic_secret_leak",
+                        secret_token,
+                        "secret_header_value",
+                        "header-secret-value",
+                        "Www-Authenticate",
+                        "X-Debug-Secret",
+                        "https://ghcr.io",
+                    ):
+                        self.assertNotIn(leaked, message)
 
     def test_corrupted_manifest_digest_fails(self):
         _, ref = self.server.preload()

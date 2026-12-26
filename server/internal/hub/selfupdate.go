@@ -654,10 +654,6 @@ func (u *updater) recordWithProofLocked(ctx context.Context, r updateRecord, pro
 	return u.saveLocked(ctx)
 }
 
-func (u *updater) markRolledBack(p update.Pending, reason string) {
-	updateprogram.MarkRolledBack(u.dir, p, reason, u.h.logf)
-}
-
 // recordRolledBack puts an update that went back into the history and the bad builds, once the database is there.
 func (u *updater) recordRolledBack(ctx context.Context) {
 	var rb update.RolledBack

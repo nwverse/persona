@@ -692,6 +692,32 @@ def verify_entry_packages(entry, registry_factory, strict=False):
                                    data, archive_entry, strict and release is current, platform))
 
 
+def verify_catalog_packages(entries, registry_factory, strict_for=None, verified_ids=()):
+    """Verify every extension's OCI packages anonymously, aggregating multi-extension failures."""
+    failures = []
+    for entry in entries:
+        extension_id = entry["manifest"]["id"]
+        strict = bool(strict_for(entry)) if strict_for else False
+        try:
+            verify_entry_packages(entry, registry_factory, strict)
+        except (ValueError, OSError, TypeError, KeyError, oci.Missing, RuntimeError) as error:
+            failures.append((extension_id, error))
+            continue
+        if extension_id in verified_ids:
+            print(extension_id + ": anonymous manifest/config/archive verified")
+    if len(failures) == 1:
+        raise failures[0][1]
+    if failures:
+        failures.sort(key=lambda item: item[0])
+        summary = "; ".join(
+            f"{extension_id} ({safe_failure_detail(error)})"
+            for extension_id, error in failures
+        )
+        raise ValueError(
+            f"anonymous OCI verification failed for {len(failures)} extensions: {summary}"
+        ) from None
+
+
 def unchanged_catalog(plan, catalog_path, head_sha, registry_factory=oci.Registry):
     """Revalidate a current signed catalog without inventing a new generation or signature."""
     envelope = pathlib.Path(catalog_path).read_bytes()
@@ -699,8 +725,7 @@ def unchanged_catalog(plan, catalog_path, head_sha, registry_factory=oci.Registr
     entries = validate_plan(plan, original, body, head_sha)
     if entries or plan["removed_ids"]:
         raise ValueError("unchanged catalog requires an empty version plan")
-    for entry in body["extensions"]:
-        verify_entry_packages(entry, registry_factory)
+    verify_catalog_packages(body["extensions"], registry_factory)
     return envelope
 
 
@@ -752,15 +777,15 @@ def generate_payload(plan, catalog_path, head_sha, registry_factory=oci.Registry
         catalog_l10n.apply(body, l10n_registry)
     catalog.validate_payload(body)
     # Use anonymous clients for every release, including the signed compatibility packages.
-    for entry in body["extensions"]:
+    def is_strict(entry):
         extension_id = entry["manifest"]["id"]
         previous = prior.get(extension_id)
         current = catalog.current_release(entry)["manifest"]
-        strict = plan["mode"] == "versions" and (
-            previous is None or catalog.current_release(previous)["manifest"]["version"] != current["version"])
-        verify_entry_packages(entry, registry_factory, strict)
-        if extension_id in updated_ids:
-            print(extension_id + ": anonymous manifest/config/archive verified")
+        return plan["mode"] == "versions" and (
+            previous is None or catalog.current_release(previous)["manifest"]["version"] != current["version"]
+        )
+
+    verify_catalog_packages(body["extensions"], registry_factory, strict_for=is_strict, verified_ids=updated_ids)
     return catalog.encode(body)
 
 

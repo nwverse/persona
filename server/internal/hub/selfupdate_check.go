@@ -416,11 +416,7 @@ func (u *updater) checkImage(ctx context.Context) error {
 	return err
 }
 
-var (
-	errUpgradePreflight       = updateprogram.ErrUpgradePreflight
-	updatePreflightLimit      = updateprogram.PreflightLimit
-	migrationContractFindings = updateprogram.MigrationContractFindings
-)
+var errUpgradePreflight = updateprogram.ErrUpgradePreflight
 
 type (
 	preflightResult    = updateprogram.PreflightResult
@@ -534,7 +530,6 @@ func (u *updater) candidatePreflight(ctx context.Context, r *update.Published, b
 		SetCheckStage: u.setCheckStage,
 		Topology:      u.breakingTopology,
 		Requesters:    u.preflightRequesters,
-		UpdateActive:  u.updateActiveLocked,
 	}
 	if u.h != nil {
 		deps.Logf = u.h.logf

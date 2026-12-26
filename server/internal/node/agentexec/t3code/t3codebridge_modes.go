@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // The thinking effort and the permission mode a thread Persona starts in T3 Code runs with (docs/integrations/engines.md
@@ -171,7 +170,7 @@ func t3codeEffortOption(m t3codeModelListed, effort string) (id, level string, o
 func t3codeModeFor(mode string, supported []string, instance string) (runtime, interaction string, err error) {
 	m, ok := t3codeModes[mode]
 	if !ok {
-		return "", "", &rpc.Error{Code: "unsupported", Message: "unsupported: T3 Code 没有和权限模式 " + mode + " 对应的模式，没有启动。"}
+		return "", "", refusal("unsupported", "unsupported: T3 Code 没有和权限模式 "+mode+" 对应的模式，没有启动。", nil)
 	}
 	runtime, interaction = m[0], m[1]
 	if len(supported) == 0 || slices.Contains(supported, runtime) {
@@ -182,8 +181,8 @@ func t3codeModeFor(mode string, supported []string, instance string) (runtime, i
 			return t3codeRuntimeModes[i], interaction, nil
 		}
 	}
-	return "", "", &rpc.Error{Code: "unsupported", Message: "unsupported: T3 Code 的 " + agentutil.FirstNonEmpty(instance, "这个 provider") +
-		" 只能以 " + strings.Join(supported, "、") + " 模式运行，都比选的权限模式宽，没有启动。换一个权限模式或启动器再试。"}
+	return "", "", refusal("unsupported", "unsupported: T3 Code 的 "+agentutil.FirstNonEmpty(instance, "这个 provider")+
+		" 只能以 "+strings.Join(supported, "、")+" 模式运行，都比选的权限模式宽，没有启动。换一个权限模式或启动器再试。", nil)
 }
 
 // t3codeEffort is the thinking effort Persona started a thread with, kept for its session's row: T3 Code does not list
