@@ -44,10 +44,10 @@ export class PromptSession {
   #settle?: (observe: boolean) => void;
   #finish?: () => void;
   #waiting?: () => boolean;
-  /** How the foreground's own request ended that stayed open behind it. Undefined while it is open, when it was dropped, and
-   *  when the one that stayed open is an earlier message's: that says nothing of the latest, which agy may still work on. */
+  /** The last open request of the foreground has ended, and how. Undefined while one is open or was dropped unanswered: agy
+   *  may still work on that. */
   ended?: Outcome;
-  #ownObserver = false;
+  #dropped = false;
 
   constructor(acp: PromptTransport, sessionId: string) {
     this.acp = acp;
@@ -108,7 +108,10 @@ export class PromptSession {
         pending.delete(request);
         if (this.#observer === request) {
           this.#observer = undefined;
-          if (this.#ownObserver) this.ended = { result: reply, failure };
+          // A stop and the loss of the process are the whole session's, whichever request says so.
+          if (!this.#dropped || reply?.stopReason === "cancelled" || failure !== undefined && this.acp.proc !== this.#child) {
+            this.ended = { result: reply, failure };
+          }
           this.wake();
         }
         if (request.detached) return;
@@ -152,8 +155,9 @@ export class PromptSession {
     this.#settle = observe => {
       // Keep one native receipt for the open session. Only this foreground owns the other requests.
       if (observe) {
-        this.#observer ??= [...pending].find(request => request.sent);
-        this.#ownObserver = this.#observer === latest;
+        const sent = [...pending].filter(request => request.sent);
+        this.#observer ??= sent[0];
+        this.#dropped = sent.length !== 1 || sent[0] !== this.#observer;
         this.ended = undefined;
       }
       for (const request of pending) {
@@ -196,11 +200,11 @@ export class PromptSession {
       const entry = head(), ready = options.ready();
       // The end of its request ends the turn, also one that late words of its reply made look at work again.
       if (this.open ? ready && entry && options.compatible(entry) : ready || this.ended) return entry;
-      if (entry !== waiting || ready !== settled) {
+      if (entry !== waiting || ready && !settled && !deadline) { // anew once the foreground has settled
         waiting = entry;
-        settled = ready;
         deadline = entry ? performance.now() + options.timeoutMs : 0;
       }
+      settled = ready;
       if (entry && deadline && performance.now() >= deadline) {
         options.expired(entry);
         deadline = 0;

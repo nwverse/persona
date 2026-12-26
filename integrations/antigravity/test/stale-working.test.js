@@ -477,7 +477,7 @@ test('a message for another model does not cut off such a turn', async (t) => {
 test('what such a turn was refused meanwhile is said to agy when its request ends', async (t) => {
   const { fx, prompts, release } = await answeredTurn(t, { end: { lateAsk: true },
     resolve: () => ({ allow: false, message: 'Use the saved report instead.', reason: 'readonly_write', answered_by: 'assistant' }) })
-  await until('the refusal is given', () => fx.node.asked.length === 1, SLOW)
+  await until('the refusal is given', () => fx.calls().some((c) => c.id === 'late-perm'), SLOW)
   release()
   await until('it is said', () => prompts().length === 2, SLOW)
   assert.match(prompts()[1].params.prompt[0].text, /Use the saved report instead\./)

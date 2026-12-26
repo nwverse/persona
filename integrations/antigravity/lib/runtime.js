@@ -5905,7 +5905,8 @@ async function runQueue(rawId, pid, runner, entry) {
         runner.waiting = false;
         const finish = runner.finishPending;
         runner.finishPending = undefined;
-        if (finish?.()) { // the turn went on after it was settled: what it asks for next is known only now
+        if (finish) { // the turn may have gone on after it was settled: what it asks for next is known only now
+          finish();
           followUp = chooseFollowUp();
           entry = head();
         }
@@ -6292,7 +6293,6 @@ const { result: nativeResult, failure, semantic } = await nativePrompt.run(block
     } finally {
       finish();
     }
-    return !!ended;
   };
   else finish();
   rollbackMigrate();
