@@ -45,6 +45,14 @@ it("starts the update when nothing pauses", async () => {
   await press();
   expect(hub).toMatchObject({ asked: ["?carried=briefing%2Cgithub"], started: 1, opened: [] });
 });
+it("answers the press at once, before the hub does", async () => {
+  await act(async () => root.render(<HubNoticeView notice={{ kind: "available", version: "v2", build: 2 }} onStatus={() => {}} onDismiss={() => {}} />));
+  const button = host.querySelector<HTMLButtonElement>('[data-testid="hub-notice-update"]')!;
+  act(() => button.click());
+  expect([button.disabled, button.getAttribute("aria-busy"), hub.started]).toEqual([true, "true", 0]);
+  await act(async () => { await vi.waitFor(() => expect(hub.started).toBe(1), { timeout: 10_000 }); });
+  expect(button.disabled).toBe(false);
+});
 it("opens Settings when something does", async () => {
   hub.pauses = [{ id: "second-opinion", name: "Second opinion" }];
   await press();
