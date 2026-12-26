@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/overview"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/portrait"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/provenance"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona/sdk/go/ext"
 )
@@ -730,22 +731,16 @@ func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityName
 		}
 	}
 	for _, ev := range evs {
-		isUser := ev.Role == "user" || ev.Who == entry.WhoSelf
-		if isUser {
+		if ev.Role == "user" || ev.Who == entry.WhoSelf {
 			userEvidence = true
 		}
 		if ev.Role == "assistant" || ev.Role == "agent" || ev.Role == "agent_draft" || strings.EqualFold(strings.TrimSpace(ev.Speaker), "agent") {
 			hasAgentEvidence = true
 		}
-		sc := string(ev.SessionClass)
-		if sc != "" {
+		if sc := string(ev.SessionClass); sc != "" {
 			sessionClasses = append(sessionClasses, sc)
 		}
-		if isUser && !memsrc.IsNoiseSessionClass(sc) &&
-			!ev.Reported &&
-			ev.Authority != entry.AuthReportedByOther &&
-			ev.Authority != entry.AuthAIInferred &&
-			ev.Authority != entry.AuthAutomatedDispatch {
+		if isOrdinaryUserEvidence(st, ev) {
 			ordinaryUserEvidence = true
 		}
 		if ev.Day != "" && len(seenDays) < 2 && !seenDays[ev.Day] {
@@ -787,6 +782,39 @@ func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityName
 	}
 	src.Entities = deriveRecallEntitiesWithLookup(e, entityNames)
 	return src
+}
+
+// isOrdinaryUserEvidence reports whether ev comes from an allowlisted direct
+// human channel (S1 Persona chat, S2 ask card, or S8 instant chat — never S3
+// agent sessions, code-hosting comments, or unknown channels), represents a
+// direct non-excluded owner utterance, and carries no noise session class.
+func isOrdinaryUserEvidence(st *store.State, ev entry.Evidence) bool {
+	return isOrdinaryUserEvidenceWithHint(ev, st.QuoteHint(ev.Ref))
+}
+
+func isOrdinaryUserEvidenceWithHint(ev entry.Evidence, hint entry.SessionQuoteHint) bool {
+	channel := provenance.DirectHumanSourceClass(ev.Source, ev.Ref)
+	if channel == "" {
+		return false
+	}
+	role := strings.ToLower(strings.TrimSpace(ev.Role))
+	who := strings.TrimSpace(ev.Who)
+	if channel == entry.SrcChat {
+		// Group quote blocks in instant chats clear Who while leaving Role="user"
+		// (curate/observe.go); require explicit self attribution on S8 chats.
+		if who != entry.WhoSelf || (role != "" && role != "user") {
+			return false
+		}
+	} else if role == "agent" || (role != "user" && who != entry.WhoSelf) {
+		return false
+	}
+	if entry.IsExcludedOwnerQuote(ev, hint, entry.ProfileDefault) {
+		return false
+	}
+	if memsrc.IsNoiseSessionClass(string(ev.SessionClass)) || memsrc.IsNoiseSessionClass(string(hint.SessionClass)) {
+		return false
+	}
+	return true
 }
 
 func isPersonaMCPEntry(e *entry.Entry) bool {
@@ -1604,23 +1632,6 @@ type liveScanCand struct {
 	bodyMask   uint64
 	entMask    uint16
 	projMask   uint16
-	scopeMask  uint8
-}
-
-func matchToolScopesMask(itemScope string, scopes []string) uint8 {
-	if itemScope == "" || len(scopes) == 0 {
-		return 0
-	}
-	var mask uint8
-	for i, sc := range scopes {
-		if i >= 8 {
-			break
-		}
-		if memsrc.RecallToolScopeMatches(itemScope, sc) {
-			mask |= uint8(1) << uint(i)
-		}
-	}
-	return mask
 }
 
 // QueryLiveRecallCandidatesFromInputs is a context-free wrapper over
@@ -1632,6 +1643,8 @@ func QueryLiveRecallCandidatesFromInputs(in RecallProjectionInputs, req memsrc.R
 // QueryLiveRecallCandidatesFromInputsCtx scans already-resident live state
 // entries and in-memory curated sidecars in a single full pass using the shared
 // privacy classifier, request allowlist, and unified matchable-text extractor.
+// Live lookup intentionally does not support ToolScopes; tool-scope matching
+// runs on the hot index only.
 func QueryLiveRecallCandidatesFromInputsCtx(ctx context.Context, in RecallProjectionInputs, req memsrc.RecallRequest, opts memsrc.RecallIndexOptions) ([]memsrc.RecallItem, *memsrc.RecallCorpusStats) {
 	if in.State == nil && in.Overview == nil && in.Portrait == nil && in.Ledger == nil && len(in.Stances) == 0 {
 		return nil, nil
@@ -1664,18 +1677,16 @@ func queryLiveRecallCandidatesWithDerived(ctx context.Context, in RecallProjecti
 	if len(qTerms) > 64 {
 		qTerms = qTerms[:64]
 	}
-	scopes := memsrc.NormalizeRecallToolScopes(req.ToolScopes)
 	ents, projs := memsrc.NormalizeRecallRequestAnchors(req.Entities, req.Projects)
-	if len(qTerms) == 0 && len(ents) == 0 && len(projs) == 0 && len(scopes) == 0 && len(wantIDs) == 0 {
+	if len(qTerms) == 0 && len(ents) == 0 && len(projs) == 0 && len(wantIDs) == 0 {
 		return nil, nil
 	}
 
 	// Fast path: explicit miss_retry ID/lineage lookup with no search terms.
-	if len(qTerms) == 0 && len(ents) == 0 && len(projs) == 0 && len(scopes) == 0 {
+	if len(qTerms) == 0 && len(ents) == 0 && len(projs) == 0 {
 		return projectExplicitLiveIDs(in, wantIDs, derived, allowLife, opts, day), nil
 	}
 
-	hasTextOrStruct := len(qTerms) > 0 || len(ents) > 0 || len(projs) > 0
 	matcher := memsrc.NewRecallTokenMatcher(qTerms, ents, projs)
 	var df [64]int
 	var entDF, projDF [16]int
@@ -1697,7 +1708,7 @@ func queryLiveRecallCandidatesWithDerived(ctx context.Context, in RecallProjecti
 	cands := make([]liveScanCand, 0, 128)
 	var sidecarCands []liveScanCand
 	var aBuf, bBuf [16]string
-	recordMasks := func(aMask, bMask uint64, eMask, pMask uint16, sMask uint8) bool {
+	recordMasks := func(aMask, bMask uint64, eMask, pMask uint16) bool {
 		hitMask := aMask | bMask
 		for m := hitMask; m != 0; m &= m - 1 {
 			i := bits.TrailingZeros64(m)
@@ -1712,7 +1723,7 @@ func queryLiveRecallCandidatesWithDerived(ctx context.Context, in RecallProjecti
 		for m := pMask; m != 0; m &= m - 1 {
 			projDF[bits.TrailingZeros16(m)]++
 		}
-		return (hitMask&liveTermMask) != 0 || eMask != 0 || pMask != 0 || sMask != 0
+		return (hitMask&liveTermMask) != 0 || eMask != 0 || pMask != 0
 	}
 
 	if in.State != nil {
@@ -1726,18 +1737,10 @@ func queryLiveRecallCandidatesWithDerived(ctx context.Context, in RecallProjecti
 				continue
 			}
 			totalDocs++
-			var aMask, bMask uint64
-			var eMask, pMask uint16
-			if hasTextOrStruct {
-				mt := memsrc.ExtractRecallMatchText(aBuf[:0], bBuf[:0], e, nil, nil, derived.entityNames)
-				aMask, bMask, eMask, pMask = matcher.Match(mt)
-			}
-			var sMask uint8
-			if len(scopes) > 0 && (e.Object != "" || e.Type != "" || e.Impact.Object != "" || len(e.Scopes) > 0) {
-				sMask = matchToolScopesMask(deriveRecallToolScope(e), scopes)
-			}
-			if recordMasks(aMask, bMask, eMask, pMask, sMask) {
-				cands = append(cands, liveScanCand{e: e, anchorMask: aMask, bodyMask: bMask, entMask: eMask, projMask: pMask, scopeMask: sMask})
+			mt := memsrc.ExtractRecallMatchText(aBuf[:0], bBuf[:0], e, nil, nil, derived.entityNames)
+			aMask, bMask, eMask, pMask := matcher.Match(mt)
+			if recordMasks(aMask, bMask, eMask, pMask) {
+				cands = append(cands, liveScanCand{e: e, anchorMask: aMask, bodyMask: bMask, entMask: eMask, projMask: pMask})
 			}
 		}
 	}
@@ -1747,18 +1750,10 @@ func queryLiveRecallCandidatesWithDerived(ctx context.Context, in RecallProjecti
 			continue
 		}
 		totalDocs++
-		var aMask, bMask uint64
-		var eMask, pMask uint16
-		if hasTextOrStruct {
-			mt := memsrc.ExtractRecallMatchText(aBuf[:0], bBuf[:0], nil, &derived.sidecars[i], nil, nil)
-			aMask, bMask, eMask, pMask = matcher.Match(mt)
-		}
-		var sMask uint8
-		if len(scopes) > 0 && derived.sidecars[i].ToolScope != "" {
-			sMask = matchToolScopesMask(derived.sidecars[i].ToolScope, scopes)
-		}
-		if recordMasks(aMask, bMask, eMask, pMask, sMask) {
-			sidecarCands = append(sidecarCands, liveScanCand{sidecarIdx: i, anchorMask: aMask, bodyMask: bMask, entMask: eMask, projMask: pMask, scopeMask: sMask})
+		mt := memsrc.ExtractRecallMatchText(aBuf[:0], bBuf[:0], nil, &derived.sidecars[i], nil, nil)
+		aMask, bMask, eMask, pMask := matcher.Match(mt)
+		if recordMasks(aMask, bMask, eMask, pMask) {
+			sidecarCands = append(sidecarCands, liveScanCand{sidecarIdx: i, anchorMask: aMask, bodyMask: bMask, entMask: eMask, projMask: pMask})
 		}
 	}
 
@@ -1796,7 +1791,7 @@ func queryLiveRecallCandidatesWithDerived(ctx context.Context, in RecallProjecti
 			projWeights[i], projSpecific[i] = memsrc.RecallStructuredTermWeight(projDF[i], totalDocs, false)
 		}
 	}
-	if activeMask == 0 && len(ents) == 0 && len(projs) == 0 && len(scopes) == 0 {
+	if activeMask == 0 && len(ents) == 0 && len(projs) == 0 {
 		if len(wantIDs) > 0 {
 			return projectExplicitLiveIDs(in, wantIDs, derived, allowLife, opts, day), stats
 		}
@@ -1810,15 +1805,10 @@ func queryLiveRecallCandidatesWithDerived(ctx context.Context, in RecallProjecti
 	scoreCand := func(c liveScanCand) (int, bool) {
 		aMask := c.anchorMask & activeMask
 		bMask := c.bodyMask & activeMask &^ aMask
-		if aMask == 0 && bMask == 0 && c.entMask == 0 && c.projMask == 0 && c.scopeMask == 0 {
+		if aMask == 0 && bMask == 0 && c.entMask == 0 && c.projMask == 0 {
 			return 0, false
 		}
 		contentScore, specHits := 0, 0
-		if c.scopeMask != 0 {
-			hits := bits.OnesCount8(c.scopeMask)
-			contentScore += hits * 500
-			specHits += hits
-		}
 		for m := c.entMask; m != 0; m &= m - 1 {
 			i := bits.TrailingZeros16(m)
 			contentScore += entWeights[i]

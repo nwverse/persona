@@ -18,7 +18,7 @@ func TestToEntrySetsSpeakerByItemKind(t *testing.T) {
 		1: {Seq: 1, Kind: kUser, Text: "always verify migrations against a staging backup first"},
 		2: {Seq: 2, Kind: kAgent, Text: "deploy-cli requires the staging flag before apply"},
 		3: {Seq: 3, Kind: kToolResult, Text: "error: port 22 refused on build-host"},
-		4: {Seq: 4, Kind: kToolResult, Text: "error: timeout on tunnel-gateway"},
+		4: {Seq: 4, Kind: kToolResult, Text: "error: permission denied under /srv/internal/app"},
 	}
 
 	cases := []struct {
@@ -56,7 +56,7 @@ func TestToEntrySetsSpeakerByItemKind(t *testing.T) {
 			wantSpeaker: "Agent",
 		},
 		{
-			name: "tool_item_sets_prefixed_object",
+			name: "tool_item_sets_fixed_tool_without_host_object",
 			in: mined{
 				Facet:   "tools",
 				Kind:    "pitfall",
@@ -68,22 +68,22 @@ func TestToEntrySetsSpeakerByItemKind(t *testing.T) {
 			},
 			wantRole:    "tool",
 			wantWho:     "",
-			wantSpeaker: "tool:build-host",
+			wantSpeaker: "tool",
 		},
 		{
-			name: "tool_item_does_not_double_prefix",
+			name: "tool_item_sets_fixed_tool_without_path_object",
 			in: mined{
 				Facet:   "tools",
 				Kind:    "pitfall",
-				Object:  "tool:tunnel-gateway",
-				Text:    "tunnel-gateway drops direct requests so retry through the fallback route",
-				Pitfall: "timeout on tunnel-gateway",
+				Object:  "/srv/internal/app",
+				Text:    "internal directory rejects writes without the service account",
+				Pitfall: "permission denied under /srv/internal/app",
 				Seq:     4,
-				Quote:   "timeout on tunnel-gateway",
+				Quote:   "permission denied under /srv/internal/app",
 			},
 			wantRole:    "tool",
 			wantWho:     "",
-			wantSpeaker: "tool:tunnel-gateway",
+			wantSpeaker: "tool",
 		},
 	}
 

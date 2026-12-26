@@ -621,13 +621,6 @@ func toEntryWithDemote(o *Options, st *store.State, s *session, rec *entry.Dig, 
 		return nil, "a fact, not a way of working", ""
 	}
 	src, role, who, speaker := entry.SrcTools, "tool", "", "tool"
-	if obj := strings.TrimSpace(m.Object); obj != "" {
-		if strings.HasPrefix(strings.ToLower(obj), "tool:") {
-			speaker = obj
-		} else {
-			speaker = "tool:" + obj
-		}
-	}
 	switch it.Kind {
 	case kUser:
 		src, role, who, speaker = s.Source, "user", entry.WhoSelf, norm.Me

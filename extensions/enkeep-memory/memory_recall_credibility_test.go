@@ -28,6 +28,15 @@ func TestRecallSourceFromEntry_MixedNoiseSessionClassGate(t *testing.T) {
 		}
 	}
 
+	noiseEv := entry.Evidence{
+		Source:       entry.SrcAgent,
+		Ref:          "agents/host-a/sess-meta",
+		Role:         "user",
+		Who:          entry.WhoSelf,
+		SessionClass: entry.SessionMetaDev,
+		Day:          "2026-12-10",
+	}
+
 	cases := []struct {
 		name       string
 		domain     string
@@ -36,49 +45,182 @@ func TestRecallSourceFromEntry_MixedNoiseSessionClassGate(t *testing.T) {
 		wantReason string
 	}{
 		{
-			name:   "mixed_meta_dev_and_direct_human_owner_admitted",
+			name:   "s1_persona_chat_empty_authority_and_session_class_admitted",
 			domain: "work",
 			evs: []entry.Evidence{
-				{Role: "user", Who: entry.WhoSelf, SessionClass: entry.SessionMetaDev, Day: "2026-12-10"},
-				{Role: "user", Who: entry.WhoSelf, SessionClass: entry.SessionDirectHuman, Day: "2026-12-12"},
+				noiseEv,
+				{Source: entry.SrcAssistant, Ref: "chats/persona-conv-1", Role: "user", Who: entry.WhoSelf, Day: "2026-12-12"},
 			},
 			wantOK: true,
 		},
 		{
-			name:   "mixed_meta_dev_and_unclassified_chat_owner_admitted",
+			name:   "s2_ask_card_empty_authority_and_session_class_admitted",
 			domain: "work",
 			evs: []entry.Evidence{
-				{Role: "user", Who: entry.WhoSelf, SessionClass: entry.SessionMetaDev, Day: "2026-12-10"},
-				{Role: "user", Who: entry.WhoSelf, SessionClass: "", Day: "2026-12-12"},
+				noiseEv,
+				{Source: entry.SrcAsk, Ref: "asks/2026-12-12", Role: "user", Who: entry.WhoSelf, Day: "2026-12-12"},
 			},
 			wantOK: true,
 		},
 		{
-			name:   "mixed_meta_dev_and_ordinary_agent_evidence_rejected",
+			name:   "s8_instant_chat_empty_authority_and_session_class_admitted",
 			domain: "work",
 			evs: []entry.Evidence{
-				{Role: "user", Who: entry.WhoSelf, SessionClass: entry.SessionMetaDev, Day: "2026-12-10"},
-				{Role: "agent", Speaker: "Agent", SessionClass: entry.SessionDirectHuman, Day: "2026-12-12"},
+				noiseEv,
+				{Source: entry.SrcChat, Ref: "chats/lark-dm-1", Role: "user", Who: entry.WhoSelf, Day: "2026-12-12"},
+			},
+			wantOK: true,
+		},
+		{
+			name:   "s8_openwechat_empty_authority_and_session_class_admitted",
+			domain: "work",
+			evs: []entry.Evidence{
+				noiseEv,
+				{Source: entry.SrcChat, Ref: "chats/openwechat-room-1", Role: "user", Who: entry.WhoSelf, Day: "2026-12-12"},
+			},
+			wantOK: true,
+		},
+		{
+			name:   "s3_direct_human_and_direct_self_statement_rejected",
+			domain: "work",
+			evs: []entry.Evidence{
+				noiseEv,
+				{
+					Source:       entry.SrcAgent,
+					Ref:          "agents/host-a/sess-human",
+					Role:         "user",
+					Who:          entry.WhoSelf,
+					SessionClass: entry.SessionDirectHuman,
+					Authority:    entry.AuthDirectSelfStatement,
+					Day:          "2026-12-12",
+				},
 			},
 			wantOK:     false,
 			wantReason: "noise_session_class",
 		},
 		{
-			name:   "mixed_meta_dev_and_reported_ordinary_evidence_rejected",
+			name:   "s1_with_agents_ref_rejected",
 			domain: "work",
 			evs: []entry.Evidence{
-				{Role: "user", Who: entry.WhoSelf, SessionClass: entry.SessionMetaDev, Day: "2026-12-10"},
-				{Role: "user", Who: entry.WhoSelf, Reported: true, SessionClass: entry.SessionDirectHuman, Day: "2026-12-12"},
+				noiseEv,
+				{Source: entry.SrcAssistant, Ref: "agents/host-a/sess-asst", Role: "user", Who: entry.WhoSelf, Day: "2026-12-12"},
 			},
 			wantOK:     false,
 			wantReason: "noise_session_class",
 		},
 		{
-			name:   "mixed_meta_dev_and_automated_authority_rejected",
+			name:   "s8_github_comment_even_with_direct_self_statement_rejected",
 			domain: "work",
 			evs: []entry.Evidence{
-				{Role: "user", Who: entry.WhoSelf, SessionClass: entry.SessionMetaDev, Day: "2026-12-10"},
-				{Role: "user", Who: entry.WhoSelf, Authority: entry.AuthAutomatedDispatch, SessionClass: entry.SessionDirectHuman, Day: "2026-12-12"},
+				noiseEv,
+				{
+					Source:    entry.SrcChat,
+					Ref:       "chats/github-org-repo-42",
+					Role:      "user",
+					Who:       entry.WhoSelf,
+					Authority: entry.AuthDirectSelfStatement,
+					Day:       "2026-12-12",
+				},
+			},
+			wantOK:     false,
+			wantReason: "noise_session_class",
+		},
+		{
+			name:   "s8_unknown_chat_channel_rejected",
+			domain: "work",
+			evs: []entry.Evidence{
+				noiseEv,
+				{Source: entry.SrcChat, Ref: "chats/custom-feed-1", Role: "user", Who: entry.WhoSelf, Day: "2026-12-12"},
+			},
+			wantOK:     false,
+			wantReason: "noise_session_class",
+		},
+		{
+			name:   "s12_ledger_row_rejected",
+			domain: "work",
+			evs: []entry.Evidence{
+				noiseEv,
+				{Source: entry.SrcLedger, Ref: "ledger/2026-12-12", Role: "user", Who: entry.WhoSelf, Day: "2026-12-12"},
+			},
+			wantOK:     false,
+			wantReason: "noise_session_class",
+		},
+		{
+			name:   "group_quote_block_with_cleared_who_rejected",
+			domain: "work",
+			evs: []entry.Evidence{
+				noiseEv,
+				{Source: entry.SrcChat, Ref: "chats/lark-grp-1", Role: "user", Who: "", Day: "2026-12-12"},
+			},
+			wantOK:     false,
+			wantReason: "noise_session_class",
+		},
+		{
+			name:   "reported_flag_excluded",
+			domain: "work",
+			evs: []entry.Evidence{
+				noiseEv,
+				{Source: entry.SrcChat, Ref: "chats/lark-grp-2", Role: "user", Who: entry.WhoSelf, Reported: true, Day: "2026-12-12"},
+			},
+			wantOK:     false,
+			wantReason: "noise_session_class",
+		},
+		{
+			name:   "reported_by_other_authority_excluded",
+			domain: "work",
+			evs: []entry.Evidence{
+				noiseEv,
+				{Source: entry.SrcChat, Ref: "chats/lark-grp-3", Role: "user", Who: entry.WhoSelf, Authority: entry.AuthReportedByOther, Day: "2026-12-12"},
+			},
+			wantOK:     false,
+			wantReason: "noise_session_class",
+		},
+		{
+			name:   "ai_inferred_authority_excluded",
+			domain: "work",
+			evs: []entry.Evidence{
+				noiseEv,
+				{Source: entry.SrcAssistant, Ref: "chats/persona-conv-2", Role: "user", Who: entry.WhoSelf, Authority: entry.AuthAIInferred, Day: "2026-12-12"},
+			},
+			wantOK:     false,
+			wantReason: "noise_session_class",
+		},
+		{
+			name:   "s1_scheduled_session_class_excluded",
+			domain: "work",
+			evs: []entry.Evidence{
+				noiseEv,
+				{Source: entry.SrcAssistant, Ref: "chats/persona-cron-1", Role: "user", Who: entry.WhoSelf, SessionClass: entry.SessionScheduled, Day: "2026-12-12"},
+			},
+			wantOK:     false,
+			wantReason: "noise_session_class",
+		},
+		{
+			name:   "s1_meta_dev_session_class_excluded",
+			domain: "work",
+			evs: []entry.Evidence{
+				noiseEv,
+				{Source: entry.SrcAssistant, Ref: "chats/persona-dev-1", Role: "user", Who: entry.WhoSelf, SessionClass: entry.SessionMetaDev, Day: "2026-12-12"},
+			},
+			wantOK:     false,
+			wantReason: "noise_session_class",
+		},
+		{
+			name:   "s1_automated_dispatch_authority_excluded",
+			domain: "work",
+			evs: []entry.Evidence{
+				noiseEv,
+				{Source: entry.SrcAssistant, Ref: "chats/persona-disp-1", Role: "user", Who: entry.WhoSelf, Authority: entry.AuthAutomatedDispatch, Day: "2026-12-12"},
+			},
+			wantOK:     false,
+			wantReason: "noise_session_class",
+		},
+		{
+			name:   "s1_assistant_role_excluded",
+			domain: "work",
+			evs: []entry.Evidence{
+				noiseEv,
+				{Source: entry.SrcAssistant, Ref: "chats/persona-conv-3", Role: "assistant", Day: "2026-12-12"},
 			},
 			wantOK:     false,
 			wantReason: "noise_session_class",
@@ -87,8 +229,8 @@ func TestRecallSourceFromEntry_MixedNoiseSessionClassGate(t *testing.T) {
 			name:   "mixed_health_domain_still_blocked",
 			domain: "health",
 			evs: []entry.Evidence{
-				{Role: "user", Who: entry.WhoSelf, SessionClass: entry.SessionMetaDev, Day: "2026-12-10"},
-				{Role: "user", Who: entry.WhoSelf, SessionClass: entry.SessionDirectHuman, Day: "2026-12-12"},
+				noiseEv,
+				{Source: entry.SrcAssistant, Ref: "chats/persona-conv-4", Role: "user", Who: entry.WhoSelf, Day: "2026-12-12"},
 			},
 			wantOK:     false,
 			wantReason: "domain_health",
@@ -111,7 +253,35 @@ func TestRecallSourceFromEntry_MixedNoiseSessionClassGate(t *testing.T) {
 	}
 }
 
-func TestLiveRecallMatchesToolScopesAndDedupsEntities(t *testing.T) {
+func TestIsOrdinaryUserEvidenceWithHintRejectsNoiseHints(t *testing.T) {
+	ev := entry.Evidence{
+		Source: entry.SrcAssistant,
+		Ref:    "chats/persona-conv-hint",
+		Role:   "user",
+		Who:    entry.WhoSelf,
+		Day:    "2026-12-12",
+	}
+	if !isOrdinaryUserEvidenceWithHint(ev, entry.SessionQuoteHint{}) {
+		t.Fatalf("expected direct S1 evidence with zero hint to pass")
+	}
+	for _, tc := range []struct {
+		name string
+		hint entry.SessionQuoteHint
+	}{
+		{name: "hint_dispatched_task", hint: entry.SessionQuoteHint{SessionClass: entry.SessionDispatchedTask}},
+		{name: "hint_meta_dev", hint: entry.SessionQuoteHint{SessionClass: entry.SessionMetaDev}},
+		{name: "hint_scheduled", hint: entry.SessionQuoteHint{SessionClass: entry.SessionScheduled}},
+		{name: "hint_by_persona", hint: entry.SessionQuoteHint{ByPersona: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if isOrdinaryUserEvidenceWithHint(ev, tc.hint) {
+				t.Fatalf("expected %s to be rejected", tc.name)
+			}
+		})
+	}
+}
+
+func TestLiveRecallDedupsEntitiesAndIgnoresToolScopes(t *testing.T) {
 	opts := memsrc.DefaultRecallIndexOptions()
 	opts.NowDay = "2026-12-20"
 
@@ -129,8 +299,8 @@ func TestLiveRecallMatchesToolScopesAndDedupsEntities(t *testing.T) {
 		ActiveDays: []string{"2026-12-10", "2026-12-15"},
 		Last:       "2026-12-18",
 		Evidence: []entry.Evidence{
-			{Role: "user", Who: entry.WhoSelf, SessionClass: entry.SessionDirectHuman, Day: "2026-12-10"},
-			{Role: "user", Who: entry.WhoSelf, SessionClass: entry.SessionDirectHuman, Day: "2026-12-15"},
+			{Source: entry.SrcAssistant, Ref: "chats/persona-1", Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"},
+			{Source: entry.SrcAssistant, Ref: "chats/persona-2", Role: "user", Who: entry.WhoSelf, Day: "2026-12-15"},
 		},
 	}
 	entEntry := &entry.Entry{
@@ -145,8 +315,8 @@ func TestLiveRecallMatchesToolScopesAndDedupsEntities(t *testing.T) {
 		ActiveDays: []string{"2026-12-10", "2026-12-15"},
 		Last:       "2026-12-18",
 		Evidence: []entry.Evidence{
-			{Role: "user", Who: entry.WhoSelf, SessionClass: entry.SessionDirectHuman, Day: "2026-12-10"},
-			{Role: "user", Who: entry.WhoSelf, SessionClass: entry.SessionDirectHuman, Day: "2026-12-15"},
+			{Source: entry.SrcAssistant, Ref: "chats/persona-1", Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"},
+			{Source: entry.SrcAssistant, Ref: "chats/persona-2", Role: "user", Who: entry.WhoSelf, Day: "2026-12-15"},
 		},
 	}
 	st := &store.State{Entries: map[string]*entry.Entry{
@@ -155,19 +325,17 @@ func TestLiveRecallMatchesToolScopesAndDedupsEntities(t *testing.T) {
 	}}
 	in := RecallProjectionInputs{State: st}
 
-	// 1. Live recall must match ToolScopes even without free-text Query.
-	items, _ := QueryLiveRecallCandidatesFromInputs(in, memsrc.RecallRequest{
+	// 1. Live lookup explicitly does not support ToolScopes (hot index only).
+	toolItems, _ := QueryLiveRecallCandidatesFromInputs(in, memsrc.RecallRequest{
 		Trigger:    memsrc.RecallTriggerTurnOpen,
 		Domain:     memsrc.WireDomainWork,
 		ToolScopes: []string{"cli:deployctl"},
 	}, opts)
-	if len(items) != 1 || items[0].ID != toolEntry.ID {
-		t.Fatalf("expected live recall to match tool scope %q, got %+v", toolEntry.ID, items)
+	if len(toolItems) != 0 {
+		t.Fatalf("expected live lookup to ignore ToolScopes, got %+v", toolItems)
 	}
 
 	// 2. Duplicate entities in live recall must not double-score.
-	// Build a single-entity corpus where repeated "alpha-service" must produce the
-	// exact same candidate set and score parity as a single occurrence.
 	idx := BuildRecallIndexFromState(st, nil, opts)
 	singleLive, statsSingle := QueryLiveRecallCandidatesFromInputs(in, memsrc.RecallRequest{
 		Trigger:  memsrc.RecallTriggerTurnOpen,
@@ -214,8 +382,8 @@ func TestLiveRecallMatchesToolScopesAndDedupsEntities(t *testing.T) {
 			ActiveDays: []string{"2026-12-10", "2026-12-15"},
 			Last:       "2026-12-18",
 			Evidence: []entry.Evidence{
-				{Role: "user", Who: entry.WhoSelf, SessionClass: entry.SessionDirectHuman, Day: "2026-12-10"},
-				{Role: "user", Who: entry.WhoSelf, SessionClass: entry.SessionDirectHuman, Day: "2026-12-15"},
+				{Source: entry.SrcAssistant, Ref: "chats/persona-1", Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"},
+				{Source: entry.SrcAssistant, Ref: "chats/persona-2", Role: "user", Who: entry.WhoSelf, Day: "2026-12-15"},
 			},
 		}
 	}

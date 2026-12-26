@@ -90,51 +90,98 @@ func TestNormalizeRecallRequestAnchorsDedupAndFilterOpaque(t *testing.T) {
 	if !slices.Equal(projs, wantProjs) {
 		t.Fatalf("projects=%v, want %v", projs, wantProjs)
 	}
+}
 
-	// Hot index must ignore opaque refs in req.Entities so they cannot match.
+func TestHotIndexEmptyAnchorGuardAndTaskTypeBypass(t *testing.T) {
+	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
 	idx := BuildRecallIndex([]RecallSource{{
-		ID:       "ent-opaque-guard",
-		Kind:     RecallKindEntityFact,
-		Text:     "Reference person:lark-1234567890 notes in staging workspace.",
-		Domain:   WireDomainWork,
-		Count:    2,
-		Sessions: 2,
-		Entities: []string{"person:lark-1234567890"},
+		ID:         "wf-debug-guard",
+		Kind:       RecallKindWorkflowCard,
+		TaskType:   "incident_debug",
+		Steps:      []string{"collect logs", "isolate regression"},
+		Text:       "Reference person:lark-1234567890 notes in staging workspace.",
+		Domain:     WireDomainWork,
+		Count:      2,
+		Sessions:   2,
+		ActiveDays: []string{"2026-12-01", "2026-12-02"},
+		Entities:   []string{"person:lark-1234567890"},
 	}}, DefaultRecallIndexOptions())
-	resp := SelectRecall(RecallRequest{
+
+	// Pure invalid entity anchor without task_type must return empty.
+	if resp := SelectRecall(RecallRequest{
 		Trigger:  RecallTriggerTurnOpen,
 		Domain:   WireDomainWork,
 		Entities: []string{"person:lark-1234567890"},
-	}, idx, nil, time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC))
-	if len(resp.Items) != 0 {
-		t.Fatalf("opaque entity ref must be filtered on hot index, got %+v", resp.Items)
+	}, idx, nil, now); len(resp.Items) != 0 {
+		t.Fatalf("pure invalid entity anchor must return empty, got %+v", resp.Items)
 	}
-	respWithQuery := SelectRecall(RecallRequest{
+
+	// Pure invalid project anchor without task_type must return empty.
+	if resp := SelectRecall(RecallRequest{
+		Trigger:  RecallTriggerTurnOpen,
+		Domain:   WireDomainWork,
+		Projects: []string{"proj:opaque-9999999999", "x"},
+	}, idx, nil, now); len(resp.Items) != 0 {
+		t.Fatalf("pure invalid project anchor must return empty, got %+v", resp.Items)
+	}
+
+	// Pure invalid tool scope (normalizes to empty) without task_type must return empty.
+	if resp := SelectRecall(RecallRequest{
+		Trigger:    RecallTriggerTurnOpen,
+		Domain:     WireDomainWork,
+		ToolScopes: []string{"tool:"},
+	}, idx, nil, now); len(resp.Items) != 0 {
+		t.Fatalf("pure invalid tool scope must return empty, got %+v", resp.Items)
+	}
+
+	// With an explicit task_type, invalid anchors must NOT trigger the empty-anchor guard.
+	for _, tc := range []struct {
+		name string
+		req  RecallRequest
+	}{
+		{
+			name: "invalid_entity_with_task_type",
+			req: RecallRequest{
+				Trigger:  RecallTriggerTurnOpen,
+				Domain:   WireDomainWork,
+				TaskType: "incident_debug",
+				Entities: []string{"person:lark-1234567890"},
+			},
+		},
+		{
+			name: "invalid_project_with_task_type",
+			req: RecallRequest{
+				Trigger:  RecallTriggerTurnOpen,
+				Domain:   WireDomainWork,
+				TaskType: "incident_debug",
+				Projects: []string{"proj:opaque-9999999999"},
+			},
+		},
+		{
+			name: "invalid_tool_scope_with_task_type",
+			req: RecallRequest{
+				Trigger:    RecallTriggerTurnOpen,
+				Domain:     WireDomainWork,
+				TaskType:   "incident_debug",
+				ToolScopes: []string{"tool:"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := SelectRecall(tc.req, idx, nil, now)
+			if len(resp.Items) != 1 || resp.Items[0].ID != "wf-debug-guard" {
+				t.Fatalf("expected task_type recall to bypass empty-anchor guard, got %+v", resp.Items)
+			}
+		})
+	}
+
+	// Opaque entity ref alongside an unrelated query must also not score.
+	if resp := SelectRecall(RecallRequest{
 		Trigger:  RecallTriggerTurnOpen,
 		Domain:   WireDomainWork,
 		Query:    "unrelated topic",
 		Entities: []string{"person:lark-1234567890"},
-	}, idx, nil, time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC))
-	if len(respWithQuery.Items) != 0 {
-		t.Fatalf("opaque entity ref must not score alongside unrelated query, got %+v", respWithQuery.Items)
-	}
-}
-
-func TestNormalizeRecallToolScopesAndMatches(t *testing.T) {
-	got := NormalizeRecallToolScopes([]string{
-		" tool:cli:git ", "CLI:GIT", "", "host:builder", "shell:zsh",
-	})
-	want := []string{"cli:git", "host:builder", "shell:zsh"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("NormalizeRecallToolScopes=%v, want %v", got, want)
-	}
-	if !RecallToolScopeMatches("cli:git", "cli:git") {
-		t.Fatalf("expected exact scope match")
-	}
-	if !RecallToolScopeMatches("cli:git", "cli:git-lfs") {
-		t.Fatalf("expected prefix scope match")
-	}
-	if RecallToolScopeMatches("cli:git", "host:builder") {
-		t.Fatalf("unexpected unrelated scope match")
+	}, idx, nil, now); len(resp.Items) != 0 {
+		t.Fatalf("opaque entity ref must not score alongside unrelated query, got %+v", resp.Items)
 	}
 }

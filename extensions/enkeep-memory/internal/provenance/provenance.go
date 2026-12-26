@@ -73,6 +73,61 @@ func SystemCodeStrict(ref, kind string) string {
 	return ""
 }
 
+// DirectHumanSourceClass returns the direct human-authored source code
+// (entry.SrcAssistant, entry.SrcAsk, or entry.SrcChat) when (source, ref)
+// matches the explicit direct-channel allowlist:
+//   - S1 assistant conversations ("chats/persona-*")
+//   - S2 ask-user cards ("asks/*")
+//   - S8 instant-messaging chats ("chats/<im>-*")
+//
+// Agent sessions (S3 / "agents/*"), code-hosting comments ("chats/github-*"),
+// mail, structured ledger entries (S12), and unrecognized channels return "".
+func DirectHumanSourceClass(source, ref string) string {
+	src := strings.TrimSpace(source)
+	ref = strings.TrimSpace(ref)
+	if src == entry.SrcAgent || ref == "" {
+		return ""
+	}
+	code := SystemCodeStrict(ref, "")
+	if code == "" {
+		code = SystemCodeStrict(strings.ToLower(ref), "")
+	}
+	switch code {
+	case entry.SrcAssistant:
+		if src == "" || src == entry.SrcAssistant {
+			return entry.SrcAssistant
+		}
+	case entry.SrcAsk:
+		if src == "" || src == entry.SrcAsk {
+			return entry.SrcAsk
+		}
+	case entry.SrcChat:
+		if (src == "" || src == entry.SrcChat) && isDirectInstantChatRef(ref) {
+			return entry.SrcChat
+		}
+	}
+	return ""
+}
+
+func isDirectInstantChatRef(ref string) bool {
+	tail, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(ref)), "chats/")
+	if !ok {
+		return false
+	}
+	ch, rest, ok := strings.Cut(tail, "-")
+	if !ok || rest == "" {
+		return false
+	}
+	switch ch {
+	case "lark", "larksync", "feishu",
+		"wechat", "openwechat", "wx", "weixin",
+		"imessage", "telegram", "tg", "whatsapp",
+		"signal", "slack", "discord", "dingtalk", "qq", "orca":
+		return true
+	}
+	return false
+}
+
 // SplitRef splits a history queue reference into its KB entity kind, entity id,
 // and normalized "<kind>/<id>" reference.
 //

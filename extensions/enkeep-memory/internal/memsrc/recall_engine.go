@@ -554,7 +554,7 @@ func rankRecallCandidates(req RecallRequest, items, dfCorpus []RecallItem, stats
 	wantKinds := normalizeKindFilter(req.Kinds)
 	queryTerms := TokenizeRecallQueryTerms(req.Query)
 	taskType := strings.ToLower(strings.TrimSpace(req.TaskType))
-	scopes := NormalizeRecallToolScopes(req.ToolScopes)
+	scopes := normalizeToolScopes(req.ToolScopes)
 	entities, projects := NormalizeRecallRequestAnchors(req.Entities, req.Projects)
 	// Non-empty query text or anchor-only request (without task_type) that yields
 	// zero valid terms/anchors (e.g. stopwords, punctuation, single CJK rune, or
@@ -898,7 +898,7 @@ func (m *RecallTokenMatcher) Match(mt RecallMatchText) (anchorMask, bodyMask uin
 }
 
 func ruleScore(it RecallItem, taskType string, queryTerms, scopes, entities, projects []string) int {
-	scopes = NormalizeRecallToolScopes(scopes)
+	scopes = normalizeToolScopes(scopes)
 	entities, projects = NormalizeRecallRequestAnchors(entities, projects)
 	var qts []RecallQueryTerm
 	var weights []int
@@ -1607,10 +1607,7 @@ func normalizeKindFilter(kinds []string) []string {
 	return out
 }
 
-const (
-	maxRecallRequestAnchors = 16
-	maxRecallToolScopes     = 8
-)
+const maxRecallRequestAnchors = 16
 
 func hasNonEmptyRecallInput(in []string) bool {
 	for _, s := range in {
@@ -1658,40 +1655,14 @@ func NormalizeRecallRequestAnchors(rawEntities, rawProjects []string) (entities,
 	return entities, projects
 }
 
-// NormalizeRecallToolScopes normalizes, deduplicates, and caps request tool
-// scopes so hot-index and live recall evaluate identical tool scope anchors.
-func NormalizeRecallToolScopes(in []string) []string {
+func normalizeToolScopes(in []string) []string {
 	var out []string
-	seen := make(map[string]struct{}, len(in))
 	for _, s := range in {
-		n := normalizeToolScope([]string{s})
-		if n == "" {
-			continue
-		}
-		if _, dup := seen[n]; dup {
-			continue
-		}
-		seen[n] = struct{}{}
-		out = append(out, n)
-		if len(out) == maxRecallToolScopes {
-			break
+		if n := normalizeToolScope([]string{s}); n != "" {
+			out = append(out, n)
 		}
 	}
 	return out
-}
-
-// RecallToolScopeMatches reports whether itemScope matches a normalized request
-// tool scope (exact or prefix match in either direction). Shared by hot-index
-// and live recall.
-func RecallToolScopeMatches(itemScope, reqScope string) bool {
-	if reqScope == "" {
-		return false
-	}
-	ns := strings.ToLower(strings.TrimSpace(itemScope))
-	if ns == "" {
-		return false
-	}
-	return ns == reqScope || strings.HasPrefix(reqScope, ns) || strings.HasPrefix(ns, reqScope)
 }
 
 func normalizeToolScope(in []string) string {
@@ -1733,7 +1704,14 @@ func scopeMatches(it RecallItem, scope string) bool {
 		return false
 	}
 	for _, s := range it.Triggers.ToolScopes {
-		if RecallToolScopeMatches(s, scope) {
+		ns := strings.ToLower(strings.TrimSpace(s))
+		if ns == "" {
+			continue
+		}
+		if ns == scope {
+			return true
+		}
+		if strings.HasPrefix(scope, ns) || strings.HasPrefix(ns, scope) {
 			return true
 		}
 	}
