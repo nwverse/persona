@@ -464,7 +464,7 @@ func (s *Service) inboxMergeRoutes() {
 				b.mu.Lock()
 				dups := b.larkDuplicates(cutoff, b.listedDoneCut(cutoff, q.AllSources()), q.AllSources())
 				for _, it := range b.items {
-					if it == nil || it.MergedInto != "" || dups.hidden[it.ID] ||
+					if it == nil || it.MergedInto != "" || dups.Hidden(it.ID) ||
 						!inboxVisibilityAllowedLocked(b, it, visCfg, providerAllowed) {
 						continue
 					}

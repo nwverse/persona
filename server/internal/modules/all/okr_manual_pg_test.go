@@ -144,6 +144,9 @@ type pgOkrSchedules struct {
 
 	inspectCalls int
 	eventCalls   int
+	// running holds the owned tasks with an occurrence under way: as the scheduler's one occurrence per task
+	// (schedule.ErrTaskBusy), another event run of the same task answers modapi.ErrOwnedRunBusy without running.
+	running map[string]bool
 	// eventUnknown makes RunOwnedEvent report a lost node outcome after the
 	// module admission entered execution, without delivering an artifact.
 	eventUnknown bool
@@ -322,6 +325,15 @@ func hashOkrRequest(key, requestID string) uint64 {
 // event slot, using the stable event key as the run identity.
 func (p *pgOkrSchedules) RunOwnedEvent(ctx context.Context, key, eventKey, eventName string, _ time.Time) (modapi.OwnedEventRun, error) {
 	p.mu.Lock()
+	if p.running[key] {
+		p.mu.Unlock()
+		return modapi.OwnedEventRun{RunID: modapi.ScheduleRunID("run_" + fmt.Sprintf("%016x", hashOkrRequest(key, eventKey)))}, modapi.ErrOwnedRunBusy
+	}
+	if p.running == nil {
+		p.running = map[string]bool{}
+	}
+	p.running[key] = true
+	defer func() { p.mu.Lock(); delete(p.running, key); p.mu.Unlock() }()
 	p.eventCalls++
 	cur := p.tasks[key]
 	consumer := p.consumers[pgOkrSlot]
@@ -545,7 +557,7 @@ func (e *pgOkrEnv) setupCycleAndArm() {
 			Baseline: okrFloat(100), Target: okrFloat(80), DefinitionVersion: "v1",
 		}},
 		Series: []okrwire.MetricSeries{{
-			ID: "primary", MetricID: "latency", EnvFingerprint: "linux-amd64", Role: okr.SeriesPrimary,
+			ID: "primary", MetricID: "latency", EnvFingerprint: "linux-amd64", Role: okr.SeriesPrimary, ExpectedCadence: 24 * time.Hour,
 		}},
 	}
 	if status, body := e.raw(http.MethodPost, "/cycles", cycle); status != http.StatusOK {

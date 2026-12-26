@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/toolfold"
@@ -78,7 +79,7 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 		// Reuse devices' decoded list instead of re-decoding the payload; nested slices are read-only.
 		if s.devs != nil {
 			if list, ok := s.devs.Sessions(machine); ok {
-				s.setSessions(machine, list)
+				s.setSessionsFromNode(machine, list)
 				return false
 			}
 		}
@@ -588,6 +589,12 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		}
 		out, err := s.pullInTurn(ctx, machine, q)
 		return out, true, err
+	case assistantwire.NodeToolErrorRecall:
+		var q assistantwire.ToolErrorRecallQuery
+		if err := json.Unmarshal(params, &q); err != nil {
+			return nil, true, err
+		}
+		return s.handleToolErrorRecall(ctx, machine, q), true, nil
 	case "mcp.call":
 		p, err := mcpdedup.DecodeRequest(params)
 		if err != nil {
@@ -627,6 +634,9 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 				return proto.TextResult("lane tool requires a verified caller with the matching role", true), true, nil
 			}
 			ctx = context.WithValue(ctx, verifiedLaneCallerKey{}, p.SessionID())
+		}
+		if p.Name() == modapi.MessageReactTool && (p.VisibilityUnattributed() || p.SessionID() == "" || p.Guest() || !p.Assistant() || p.Origin() == OriginAside) {
+			return proto.TextResult("unknown tool "+p.Name(), true), true, nil
 		}
 		if p.Name() == expandEventTool {
 			if !p.VerifiedEventCaller() || p.VisibilityUnattributed() || p.SessionID() == "" || p.Guest() {

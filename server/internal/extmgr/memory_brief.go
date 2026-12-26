@@ -1,18 +1,17 @@
 package extmgr
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"slices"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/memoryrpc"
 	"github.com/nwverse/persona/server/internal/extwire"
 )
 
@@ -20,19 +19,7 @@ import (
 // semantics: provider selection, process-generation downgrades and wire bounds live here; request construction,
 // provenance and source authorization stay with later callers.
 const (
-	memoryMethodDefaultTimeout  = 4500 * time.Millisecond
-	memoryMethodMaxTimeout      = 8000 * time.Millisecond
-	memoryMethodMaxResponseByte = 32 << 10
-
-	memoryBriefDefaultMaxBytes = 1536
-	memoryBriefMinMaxBytes     = 512
-	memoryBriefMaxMaxBytes     = 1536
-	memoryBriefProbeFork       = "capability probe"
-
-	memorySourceRefsMost     = 3
-	memorySourceRefBytesMost = 128
-	memoryFeedbackEventsMost = 32
-	memoryMethodCacheMost    = 256
+	memoryMethodCacheMost = 256
 )
 
 // Transport outcomes are stable English codes that callers can match with errors.Is. They never contain request or
@@ -42,9 +29,9 @@ var (
 	ErrMemoryProviderMissing   = errors.New("provider_unavailable")
 	ErrMemoryMethodUndeclared  = errors.New("method_undeclared")
 	ErrMemoryMethodUnknown     = errors.New("unknown_method")
-	ErrMemoryResponseTooLarge  = errors.New("response_too_large")
-	ErrMemoryResponseInvalid   = errors.New("response_invalid")
-	ErrMemoryRequestInvalid    = errors.New("request_invalid")
+	ErrMemoryResponseTooLarge  = memoryrpc.ErrResponseTooLarge
+	ErrMemoryResponseInvalid   = memoryrpc.ErrResponseInvalid
+	ErrMemoryRequestInvalid    = memoryrpc.ErrRequestInvalid
 )
 
 type memoryMethodCacheKey struct {
@@ -198,42 +185,46 @@ func selectMemoryMethodTarget(targets []memoryMethodTarget, provider, method str
 	return memoryMethodTarget{}, ErrMemoryProviderMissing
 }
 
-func memoryMethodTimeout(budgetMS int) time.Duration {
-	timeout := memoryMethodDefaultTimeout
-	if budgetMS > 0 {
-		timeout = time.Duration(budgetMS) * time.Millisecond
+// MemoryRecall calls one explicitly declared memory source's read-only memory.recall method. Legacy providers that do
+// not declare recall return ErrMemoryMethodUndeclared immediately with zero RPC overhead so callers can fall back to
+// memory.entries. UnknownMethod is remembered for the current process generation and never retried within it.
+func (h *Manager) MemoryRecall(ctx context.Context, provider string, params wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
+	var zero wire.MemoryRecallResult
+	if h == nil || h.extensions == nil {
+		return zero, ErrMemoryProviderMissing
 	}
-	if timeout > memoryMethodMaxTimeout {
-		timeout = memoryMethodMaxTimeout
+	if err := memoryrpc.ValidateRecallParams(params); err != nil {
+		return zero, err
 	}
-	if timeout < time.Millisecond {
-		timeout = time.Millisecond
+	targets, err := h.extensions.memoryMethodTargets(provider, extension.MemorySourceRecallMethod)
+	if err != nil {
+		return zero, err
 	}
-	return timeout
-}
-
-func memoryBriefMaxBytes(value int) int {
-	if value == 0 {
-		return memoryBriefDefaultMaxBytes
+	target, err := selectMemoryMethodTarget(targets, provider, extension.MemorySourceRecallMethod, true)
+	if err != nil {
+		return zero, err
 	}
-	if value < memoryBriefMinMaxBytes {
-		return memoryBriefMinMaxBytes
+	if h.extensions.memory.cachedMethod(target.runtime, target.extension, extwire.MethodMemoryRecall, target.generation).unknown {
+		return zero, fmt.Errorf("%w: %s", ErrMemoryMethodUnknown, target.extension)
 	}
-	if value > memoryBriefMaxMaxBytes {
-		return memoryBriefMaxMaxBytes
+	timeout := memoryrpc.RecallTimeout(params.Trigger, params.BudgetMs)
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	params.Contribution = target.contribution
+	params.MaxBytes = memoryrpc.RecallMaxBytes(params.Trigger, params.MaxBytes)
+	params.BudgetMs = memoryrpc.MethodRemainingMS(callCtx, timeout)
+	raw, err := callMemoryMethodRaw(callCtx, target, extwire.MemoryRecallRawMethod, params, timeout)
+	if err != nil {
+		if errors.Is(err, ErrMemoryMethodUnknown) {
+			h.extensions.rememberCurrentMethod(target, extwire.MethodMemoryRecall, false, true)
+		}
+		return zero, err
 	}
-	return value
-}
-
-func memoryBriefProbe(contribution string, timeout time.Duration) wire.MemoryTensionBriefParams {
-	return wire.MemoryTensionBriefParams{
-		Contribution: contribution,
-		Trigger:      "topic_open",
-		Domain:       "general",
-		CurrentFork:  memoryBriefProbeFork,
-		MaxBytes:     memoryBriefMinMaxBytes,
-		BudgetMs:     int(timeout / time.Millisecond),
+	result, err := memoryrpc.ParseRecall(raw)
+	if err == nil {
+		h.extensions.rememberCurrentMethod(target, extwire.MethodMemoryRecall, true, false)
 	}
+	return result, err
 }
 
 // MemoryTensionBrief calls one selected memory source's read-only brief method. An undeclared provider first receives
@@ -256,16 +247,16 @@ func (h *Manager) MemoryTensionBrief(ctx context.Context, provider string, param
 	if cached.unknown {
 		return zero, fmt.Errorf("%w: %s", ErrMemoryMethodUnknown, target.extension)
 	}
-	timeout := memoryMethodTimeout(params.BudgetMs)
+	timeout := memoryrpc.MethodTimeout(params.BudgetMs)
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	maxBytes := memoryBriefMaxBytes(params.MaxBytes)
+	maxBytes := memoryrpc.BriefMaxBytes(params.MaxBytes)
 	params.Contribution = target.contribution
-	params.BudgetMs = memoryMethodRemainingMS(callCtx)
+	params.BudgetMs = memoryrpc.MethodRemainingMS(callCtx, memoryrpc.DefaultTimeout)
 	params.MaxBytes = maxBytes
 
 	if !target.declared && !cached.supported {
-		probe := memoryBriefProbe(target.contribution, time.Duration(params.BudgetMs)*time.Millisecond)
+		probe := memoryrpc.BriefProbe(target.contribution, time.Duration(params.BudgetMs)*time.Millisecond)
 		raw, callErr := callMemoryMethodRaw(callCtx, target, extwire.MemoryTensionBriefRawMethod, probe, timeout)
 		if callErr != nil {
 			if errors.Is(callErr, ErrMemoryMethodUnknown) {
@@ -273,7 +264,7 @@ func (h *Manager) MemoryTensionBrief(ctx context.Context, provider string, param
 			}
 			return zero, callErr
 		}
-		if _, parseErr := parseMemoryTensionBrief(raw, memoryBriefMinMaxBytes); parseErr != nil {
+		if _, parseErr := memoryrpc.ParseTensionBrief(raw, memoryrpc.BriefMinMaxBytes); parseErr != nil {
 			return zero, parseErr
 		}
 		h.extensions.rememberCurrentMethod(target, extwire.MethodMemoryTensionBrief, true, false)
@@ -281,7 +272,7 @@ func (h *Manager) MemoryTensionBrief(ctx context.Context, provider string, param
 
 	// The probe and real request share callCtx's single deadline. Report only the time left so the program never
 	// plans around a fresh full budget after a slow probe.
-	params.BudgetMs = memoryMethodRemainingMS(callCtx)
+	params.BudgetMs = memoryrpc.MethodRemainingMS(callCtx, memoryrpc.DefaultTimeout)
 	raw, err := callMemoryMethodRaw(callCtx, target, extwire.MemoryTensionBriefRawMethod, params, timeout)
 	if err != nil {
 		if errors.Is(err, ErrMemoryMethodUnknown) {
@@ -289,22 +280,11 @@ func (h *Manager) MemoryTensionBrief(ctx context.Context, provider string, param
 		}
 		return zero, err
 	}
-	result, err := parseMemoryTensionBrief(raw, maxBytes)
+	result, err := memoryrpc.ParseTensionBrief(raw, maxBytes)
 	if err == nil {
 		h.extensions.rememberCurrentMethod(target, extwire.MethodMemoryTensionBrief, true, false)
 	}
 	return result, err
-}
-
-func memoryMethodRemainingMS(ctx context.Context) int {
-	if deadline, ok := ctx.Deadline(); ok {
-		remaining := time.Until(deadline)
-		if remaining < time.Millisecond {
-			return 1
-		}
-		return int(remaining / time.Millisecond)
-	}
-	return int(memoryMethodDefaultTimeout / time.Millisecond)
 }
 
 // MemoryLedgerFeedback sends one delayed batch only to a provider that explicitly declared ledger_feedback (or was
@@ -318,8 +298,8 @@ func (h *Manager) MemoryLedgerFeedback(ctx context.Context, provider string, par
 	if len(params.BatchID) < 8 || len(params.BatchID) > 128 {
 		return zero, fmt.Errorf("%w: batch_id must be 8 to 128 bytes", ErrMemoryRequestInvalid)
 	}
-	if len(params.Events) == 0 || len(params.Events) > memoryFeedbackEventsMost {
-		return zero, fmt.Errorf("%w: events must contain 1 to %d items", ErrMemoryRequestInvalid, memoryFeedbackEventsMost)
+	if len(params.Events) == 0 || len(params.Events) > memoryrpc.FeedbackEventsMost {
+		return zero, fmt.Errorf("%w: events must contain 1 to %d items", ErrMemoryRequestInvalid, memoryrpc.FeedbackEventsMost)
 	}
 	ps := h.extensions
 	cfg := ps.memory.engineConfig()
@@ -354,8 +334,7 @@ func (h *Manager) MemoryLedgerFeedback(ctx context.Context, provider string, par
 		defer cancel()
 	}
 	params.Contribution = target.contribution
-	timeout := memoryMethodDefaultTimeout
-	raw, err := callMemoryMethodRaw(ctx, target, extwire.MemoryLedgerFeedbackRawMethod, params, timeout)
+	raw, err := callMemoryMethodRaw(ctx, target, extwire.MemoryLedgerFeedbackRawMethod, params, memoryrpc.DefaultTimeout)
 	if current != nil && !current() {
 		return zero, errMemorySourceChanged
 	}
@@ -365,7 +344,7 @@ func (h *Manager) MemoryLedgerFeedback(ctx context.Context, provider string, par
 		}
 		return zero, err
 	}
-	result, err := parseMemoryLedgerFeedback(raw, params.BatchID)
+	result, err := memoryrpc.ParseLedgerFeedback(raw, params.BatchID)
 	if err == nil {
 		h.extensions.rememberCurrentMethod(target, extwire.MethodMemoryLedgerFeedback, true, false)
 	}
@@ -388,64 +367,8 @@ func callMemoryMethodRaw[P any](ctx context.Context, target memoryMethodTarget, 
 			return nil, fmt.Errorf("memory method call: %w", err)
 		}
 	}
-	if len(raw) > memoryMethodMaxResponseByte {
-		return nil, fmt.Errorf("%w: %d bytes over %d", ErrMemoryResponseTooLarge, len(raw), memoryMethodMaxResponseByte)
+	if len(raw) > memoryrpc.MaxResponseBytes {
+		return nil, fmt.Errorf("%w: %d bytes over %d", ErrMemoryResponseTooLarge, len(raw), memoryrpc.MaxResponseBytes)
 	}
 	return raw, nil
-}
-
-func decodeMemoryMethod(raw []byte, out any) error {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return fmt.Errorf("%w: expected one JSON object", ErrMemoryResponseInvalid)
-	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	if err := dec.Decode(out); err != nil {
-		return fmt.Errorf("%w: %v", ErrMemoryResponseInvalid, err)
-	}
-	var extra any
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		return fmt.Errorf("%w: trailing JSON value", ErrMemoryResponseInvalid)
-	}
-	return nil
-}
-
-func parseMemoryTensionBrief(raw []byte, maxBytes int) (wire.MemoryTensionBriefResult, error) {
-	var result wire.MemoryTensionBriefResult
-	if len(raw) > maxBytes {
-		return result, fmt.Errorf("%w: %d bytes over max_bytes %d", ErrMemoryResponseTooLarge, len(raw), maxBytes)
-	}
-	if err := decodeMemoryMethod(raw, &result); err != nil {
-		return result, err
-	}
-	// A missing analogies field and null both decode to nil; the wire contract requires an array, including an empty
-	// one for off and no-analogy responses.
-	if result.Analogies == nil {
-		return result, fmt.Errorf("%w: analogies array is required", ErrMemoryResponseInvalid)
-	}
-	for i, analogy := range result.Analogies {
-		if len(analogy.SourceRefs) > memorySourceRefsMost {
-			return result, fmt.Errorf("%w: analogies[%d].source_refs has more than %d items", ErrMemoryResponseInvalid, i, memorySourceRefsMost)
-		}
-		for _, ref := range analogy.SourceRefs {
-			if len(ref) > memorySourceRefBytesMost {
-				return result, fmt.Errorf("%w: analogies[%d].source_refs exceeds %d UTF-8 bytes", ErrMemoryResponseInvalid, i, memorySourceRefBytesMost)
-			}
-		}
-	}
-	return result, nil
-}
-
-func parseMemoryLedgerFeedback(raw []byte, batchID wire.MemoryBatchID) (wire.MemoryLedgerFeedbackResult, error) {
-	var result wire.MemoryLedgerFeedbackResult
-	if err := decodeMemoryMethod(raw, &result); err != nil {
-		return result, err
-	}
-	if result.BatchID == "" || result.BatchID != batchID {
-		return result, fmt.Errorf("%w: receipt batch_id does not match the request", ErrMemoryResponseInvalid)
-	}
-	if result.Accepted < 0 || result.Deduped < 0 {
-		return result, fmt.Errorf("%w: negative receipt count", ErrMemoryResponseInvalid)
-	}
-	return result, nil
 }

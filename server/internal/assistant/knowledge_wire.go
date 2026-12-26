@@ -34,6 +34,10 @@ func newKnowledge(s *Service, o *knowledge.Options) *knowledge.Component {
 		opts = *o
 	}
 	opts.ResidentSpace = recordingHost{s: s}
+	opts.RecordingNowConnections = func(ctx context.Context) (map[string]bool, error) {
+		return s.RecordingRuntime().RecordingConnectionIDs(ctx)
+	}
+	opts.BroadcastEvent = s.broadcastEvent
 	return knowledge.New(knowledgeHost{s, s}, opts)
 }
 func (h knowledgeHost) HandleFallback(pattern string, fn http.HandlerFunc) {
@@ -49,7 +53,6 @@ func (h knowledgeHost) EventPublisher() knowledge.EventPublisher {
 	p, _ := h.s.hub.(knowledge.EventPublisher)
 	return p
 }
-func (h knowledgeHost) BroadcastEvent(ctx context.Context, ev any) { h.s.broadcastEvent(ctx, ev) }
 
 // KBEvent publishes one of the knowledge base's typed events to the hub (knowledge.EventPublisher). Production's
 // BusHub publishes only these two typed KB events; they never enter the public ws.broadcast path.
@@ -107,14 +110,13 @@ func (h knowledgeHost) RecordingHook(e *kb.Engine) {
 		})
 	}
 }
-func (h knowledgeHost) RecordingOn() bool { return h.s.recordingModuleOn() }
-func (h knowledgeHost) RecordingNowConnectionIDs(ctx context.Context) (map[string]bool, error) {
-	return h.s.RecordingRuntime().RecordingConnectionIDs(ctx)
-}
+func (h knowledgeHost) RecordingOn() bool                                                   { return h.s.recordingModuleOn() }
 func (h knowledgeHost) RecordingRoutes(func(http.ResponseWriter, *http.Request) *kb.Engine) {}
 func (h knowledgeHost) RecordingTextDaysNow() int                                           { return h.s.recordingTextDaysNow() }
 func (h knowledgeHost) RecordingWait(d time.Duration)                                       { h.s.recordingWait(d) }
-func (h knowledgeHost) TranscriptionReadyCached() bool                                      { return h.s.transcriptionReadyCached() }
+func (h knowledgeHost) TranscriptionReadyCached() bool {
+	return h.s.transcriptionReady.CachedMeeting(h.s.transcriptionSource())
+}
 func (h knowledgeHost) TaskLessonRoutes(engine func(http.ResponseWriter, *http.Request) *kb.Engine) {
 	h.s.taskLessonRoutes(engine)
 }

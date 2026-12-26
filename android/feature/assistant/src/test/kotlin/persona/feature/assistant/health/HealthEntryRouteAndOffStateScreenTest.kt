@@ -5,17 +5,20 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.test.assertCountEquals
-import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.navigation3.runtime.NavKey
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import java.io.ByteArrayOutputStream
+import java.io.OutputStream
+import java.nio.charset.StandardCharsets
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,6 +26,7 @@ import kotlinx.coroutines.flow.flowOf
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -30,12 +34,18 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
+import persona.core.contracts.Interaction
+import persona.core.contracts.Item
+import persona.core.contracts.Machine
+import persona.core.contracts.Resolution
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AssistantConversations
 import persona.core.contracts.api.AssistantManagerChoice
 import persona.core.contracts.api.AssistantSnapshot
 import persona.core.contracts.api.AssistantSpace
+import persona.core.contracts.api.ChatRepository
+import persona.core.contracts.api.ChatSnapshot
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.DraftSnapshot
 import persona.core.contracts.api.ExtensionDetail
@@ -46,20 +56,29 @@ import persona.core.contracts.api.ExtensionUiPlace
 import persona.core.contracts.api.ExtensionUiResult
 import persona.core.contracts.api.ExtensionView
 import persona.core.contracts.api.HubExtension
+import persona.core.contracts.api.InteractionCenter
 import persona.core.contracts.api.MainConversationSender
 import persona.core.contracts.api.MessageSender
 import persona.core.contracts.api.OutboxMessage
 import persona.core.contracts.api.RequestManager
+import persona.core.contracts.api.SessionsRepository
+import persona.core.designsystem.JNotice
 import persona.core.designsystem.LocalHubFeatures
 import persona.core.designsystem.PersonaTheme
+import persona.core.designsystem.Status
+import persona.core.hub.HubError
+import persona.core.hub.HubFailure
 import persona.core.navigation.AppTab
 import persona.core.navigation.ExtensionUiRoute
 import persona.core.navigation.Navigator
+import persona.feature.assistant.AssistantChatOptions
 import persona.feature.assistant.AssistantScreen
 import persona.feature.assistant.AssistantSidebarAction
 import persona.feature.assistant.AssistantSidebarContent
 import persona.feature.assistant.AssistantSidebarHost
 import persona.feature.assistant.LocalAssistantSidebarHost
+import persona.feature.chat.ChatRenderStyle
+import persona.feature.chat.ChatScreen
 
 /**
  * Verifies off-state Health history & permanent read-only records/export, sidebar decoupling from `isOptInActive`,
@@ -143,17 +162,62 @@ class HealthEntryRouteAndOffStateScreenTest {
         override suspend fun exportNdjson(
             dataset: HealthHistoryDataset,
             query: HealthHistoryQuery,
+            destination: OutputStream,
         ): HealthHistoryExportResult {
             exportQueries += dataset to query
-            val line = """{"dataset":"${dataset.slug}","seq":1}"""
+            val line = """{"dataset":"${dataset.slug}","seq":1}""" + "\n"
+            val bytes = line.toByteArray(StandardCharsets.UTF_8)
+            destination.write(bytes)
+            destination.flush()
             return HealthHistoryExportResult(
                 dataset = dataset,
                 filename = "health-${dataset.slug}-history.ndjson",
-                ndjson = "$line\n",
                 recordCount = 1,
-                bytes = line.length + 1,
+                bytes = bytes.size.toLong(),
             )
         }
+    }
+
+    private class UnsupportedHistoryApi : HealthReadOnlyHistoryApi {
+        var readCalls: Int = 0
+        var exportCalls: Int = 0
+
+        override suspend fun readPage(
+            dataset: HealthHistoryDataset,
+            query: HealthHistoryQuery,
+        ): HealthHistoryPage<HealthHistoryRow> {
+            readCalls += 1
+            throw HubFailure(HubError.Server, "HTTP 404", status = 404)
+        }
+
+        override suspend fun exportNdjson(
+            dataset: HealthHistoryDataset,
+            query: HealthHistoryQuery,
+            destination: OutputStream,
+        ): HealthHistoryExportResult {
+            exportCalls += 1
+            throw HubFailure(HubError.Server, "HTTP 404", status = 404)
+        }
+    }
+
+    private fun fakeChatRepo(itemsBySession: Map<SessionKey, List<Item>>): ChatRepository = object : ChatRepository {
+        override fun observe(session: SessionKey) = MutableStateFlow(
+            ChatSnapshot(items = itemsBySession[session].orEmpty(), loading = false),
+        )
+        override suspend fun loadOlder(session: SessionKey) = Unit
+        override suspend fun expandFold(session: SessionKey, fromSeq: Int, toSeq: Int): List<Item> = emptyList()
+    }
+
+    private fun fakeSessionsRepo(sessions: List<Session>): SessionsRepository = object : SessionsRepository {
+        override val machines = MutableStateFlow(listOf(Machine("mac", "Mac", online = true)))
+        override val sessions = MutableStateFlow(sessions)
+        override suspend fun refresh() = Unit
+    }
+
+    private val emptyInteractions = object : InteractionCenter {
+        override val pending = MutableStateFlow(emptyList<Interaction>())
+        override suspend fun refresh() = Unit
+        override suspend fun resolve(id: String, resolution: Resolution) = error("unused")
     }
 
     private class FakeExtensions(private val places: List<ExtensionUiPlace>) : ExtensionManagement {
@@ -283,20 +347,35 @@ class HealthEntryRouteAndOffStateScreenTest {
     @Test fun disabledHealthModuleKeepsHistoryChatsAndPermanentReadOnlyRecordsAndExportAccessible() {
         // Even with a secondary assistant selected in the sidebar, Health history must query default Manager (manager = null).
         AssistantManagerChoice.choose("hub", "work", "work")
-        val hub = FakeHub(
-            listOf(
-                Session(
-                    machineId = "mac",
-                    sessionId = "h-saved",
-                    title = "Sleep check-in",
-                    updatedAt = "2026-12-24T08:00:00Z",
-                    assistant = true,
-                    space = AssistantSpace.HEALTH,
+        val savedHealthChat = Session(
+            machineId = "mac",
+            sessionId = "h-saved",
+            title = "Sleep check-in",
+            updatedAt = "2026-12-24T08:00:00Z",
+            assistant = true,
+            status = "idle",
+            space = AssistantSpace.HEALTH,
+        )
+        val mainChat = Session(
+            machineId = "mac",
+            sessionId = "main",
+            title = "Assistant",
+            updatedAt = "2026-12-25T08:00:00Z",
+            assistant = true,
+            status = "idle",
+        )
+        val hub = FakeHub(listOf(savedHealthChat))
+        val chatRepo = fakeChatRepo(
+            mapOf(
+                savedHealthChat.key to listOf(
+                    Item(id = "item-1", seq = 1, role = "assistant", kind = "text", text = "Slept 7h 40m last night."),
                 ),
             ),
         )
+        val sessionsRepo = fakeSessionsRepo(listOf(mainChat, savedHealthChat))
         val historyApi = FakeHistoryApi()
-        val exported = mutableListOf<HealthHistoryExportResult>()
+        val exported = mutableListOf<Pair<HealthHistoryExportResult, String>>()
+        val capturedOptions = mutableMapOf<SessionKey, AssistantChatOptions>()
         val sidebar = AssistantSidebarHost()
         val navigator = RecordingNavigator()
 
@@ -307,7 +386,12 @@ class HealthEntryRouteAndOffStateScreenTest {
                     // `modules` present without `module.health` => Health module is disabled / uninstalled-retained.
                     LocalHubFeatures provides setOf("modules"),
                     LocalHealthReadOnlyHistoryApi provides historyApi,
-                    LocalHealthHistoryExportSaver provides { exported += it },
+                    LocalHealthHistoryExportSaver provides { _, stream ->
+                        val out = ByteArrayOutputStream()
+                        val meta = stream(out)
+                        exported += meta to out.toString(StandardCharsets.UTF_8.name())
+                        meta
+                    },
                 ) {
                     AssistantScreen(
                         navigator = navigator,
@@ -317,12 +401,34 @@ class HealthEntryRouteAndOffStateScreenTest {
                         composerService = null,
                         mainConversationSender = hub,
                         connection = ConnectionState.Online,
-                        assistantChatContent = { key, _ -> Text("chat:${key.sessionId}") },
+                        // Mirror ChatWiringModule.kt:87-90 so opened Health chats exercise real ChatScreen read-only semantics.
+                        assistantChatContent = { key, options ->
+                            capturedOptions[key] = options
+                            ChatScreen(
+                                sessionKey = key,
+                                repository = chatRepo,
+                                sender = hub,
+                                interactions = emptyInteractions,
+                                sessions = sessionsRepo,
+                                onBack = {},
+                                renderStyle = ChatRenderStyle.Assistant,
+                                embedded = options.embedded,
+                                showTopBar = options.showTopBar,
+                                historyReadOnly = options.readOnlyNote != null,
+                                healthChat = options.healthChat,
+                                historyFooter = options.readOnlyNote?.let { note ->
+                                    { JNotice(note, status = Status.Offline) }
+                                },
+                            )
+                        },
                     )
                 }
             }
         }
         rule.waitForIdle()
+        // Main (non-Health) chat stays writable while Health module is disabled.
+        assertNull(capturedOptions[main]?.readOnlyNote)
+
         rule.runOnIdle { sidebar.action = AssistantSidebarAction.Health }
         rule.waitForIdle()
 
@@ -347,17 +453,102 @@ class HealthEntryRouteAndOffStateScreenTest {
         rule.onNodeWithText("Samples").performClick()
         rule.waitUntil(5_000) { rule.onAllNodesWithText("Heart rate").fetchSemanticsNodes().isNotEmpty() }
 
-        // 4. Exporting triggers the permanent NDJSON export route for the active dataset.
+        // 4. Exporting streams through the permanent NDJSON export route for the active dataset.
         rule.onNodeWithTag("health-records-export").performClick()
         rule.waitUntil(5_000) { exported.isNotEmpty() }
-        assertEquals(HealthHistoryDataset.Samples, exported.single().dataset)
-        assertEquals("health-samples-history.ndjson", exported.single().filename)
+        val (exportMeta, exportText) = exported.single()
+        assertEquals(HealthHistoryDataset.Samples, exportMeta.dataset)
+        assertEquals("health-samples-history.ndjson", exportMeta.filename)
+        assertEquals(1, exportMeta.recordCount)
+        assertTrue(exportText.contains("\"dataset\":\"samples\""))
         assertNull(historyApi.exportQueries.single().second.manager)
 
-        // 5. Historical Health conversation remains clickable and opens in read-only mode.
+        // 5. Opening a historical Health chat while Health is off and Manager is online keeps ChatScreen read-only.
         rule.onNodeWithTag("health-space-body").performScrollToNode(androidx.compose.ui.test.hasText("Sleep check-in"))
         rule.onNodeWithText("Sleep check-in").performClick()
-        rule.waitUntil(5_000) { rule.onAllNodesWithText("chat:h-saved").fetchSemanticsNodes().isNotEmpty() }
+        rule.waitUntil(5_000) {
+            rule.onAllNodesWithText("Slept 7h 40m last night.").fetchSemanticsNodes().isNotEmpty()
+        }
+        val openedOptions = capturedOptions[savedHealthChat.key]
+        assertNotNull("Opened Health chat must pass AssistantChatOptions", openedOptions)
+        assertTrue("Opened Health chat must be tagged healthChat=true", openedOptions!!.healthChat)
+        assertFalse(
+            "Opened Health chat must stay read-only while Health module is disabled",
+            openedOptions.readOnlyNote.isNullOrBlank(),
+        )
+        // Real ChatScreen mounted with historyReadOnly=true renders read-only notice and omits editable composer.
+        rule.onNodeWithText(openedOptions.readOnlyNote!!).assertExists()
+        rule.onAllNodes(hasSetTextAction()).assertCountEquals(0)
+    }
+
+    @Test fun olderManager404HidesOptionalRecordsPanelWithoutErrorsAndKeepsChatsUsable() {
+        val savedHealthChat = Session(
+            machineId = "mac",
+            sessionId = "h-legacy",
+            title = "Weekly check-in",
+            updatedAt = "2026-12-24T08:00:00Z",
+            assistant = true,
+            status = "idle",
+            space = AssistantSpace.HEALTH,
+        )
+        val hub = FakeHub(listOf(savedHealthChat))
+        val unsupportedApi = UnsupportedHistoryApi()
+        val capturedOptions = mutableMapOf<SessionKey, AssistantChatOptions>()
+        val sidebar = AssistantSidebarHost()
+        val navigator = RecordingNavigator()
+
+        rule.setContent {
+            PersonaTheme(reduceMotion = true) {
+                CompositionLocalProvider(
+                    LocalAssistantSidebarHost provides sidebar,
+                    LocalHubFeatures provides setOf("modules", "module.health"),
+                    LocalHealthReadOnlyHistoryApi provides unsupportedApi,
+                ) {
+                    AssistantScreen(
+                        navigator = navigator,
+                        repository = hub,
+                        messageSender = hub,
+                        startConversation = hub::startConversation,
+                        composerService = null,
+                        mainConversationSender = hub,
+                        connection = ConnectionState.Online,
+                        assistantChatContent = { key, options ->
+                            capturedOptions[key] = options
+                            Text("chat:${key.sessionId}")
+                        },
+                    )
+                }
+            }
+        }
+        rule.waitForIdle()
+        rule.runOnIdle { sidebar.action = AssistantSidebarAction.Health }
+        rule.waitForIdle()
+
+        // Wait for historical chat and initial 404 probe to settle.
+        rule.waitUntil(5_000) {
+            rule.onAllNodesWithText("Weekly check-in").fetchSemanticsNodes().isNotEmpty() &&
+                unsupportedApi.readCalls == 1
+        }
+        rule.waitForIdle()
+
+        // Optional records panel and Export button are gracefully hidden with zero load errors.
+        rule.onAllNodesWithTag("health-records-error").assertCountEquals(0)
+        rule.onAllNodesWithTag("health-records-export").assertCountEquals(0)
+        rule.onAllNodesWithTag("health-records-dataset-tabs").assertCountEquals(0)
+        assertEquals(0, unsupportedApi.exportCalls)
+
+        // Historical Health chat stays usable and writable when module.health is active.
+        rule.onNodeWithText("Weekly check-in").performClick()
+        rule.waitUntil(5_000) { rule.onAllNodesWithText("chat:h-legacy").fetchSemanticsNodes().isNotEmpty() }
+        assertNull(capturedOptions[savedHealthChat.key]?.readOnlyNote)
+
+        // Returning to Health space does not fire a repeat 404 probe for the same Manager scope.
+        rule.onNodeWithContentDescription("New health chat").performClick()
+        rule.waitUntil(5_000) { rule.onAllNodesWithText("Ask about your health").fetchSemanticsNodes().isNotEmpty() }
+        rule.waitForIdle()
+        assertEquals(1, unsupportedApi.readCalls)
+        rule.onAllNodesWithTag("health-records-error").assertCountEquals(0)
+        rule.onAllNodesWithTag("health-records-export").assertCountEquals(0)
     }
 
     @Test fun healthEntrySwitchesToExtensionHomeOnMigratedManagerAndFallsBackOnOlderManager() {

@@ -3,6 +3,7 @@ package memsrc
 import (
 	"math/bits"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -62,6 +63,10 @@ type RecallSource struct {
 	CounterCount   int
 	AgainstCount   int
 	HardRedline    string // optional hard-redline text for the Jaccard conflict gate
+
+	// HasOrdinaryUserEvidence reports whether at least one direct owner
+	// evidence row comes from a non-noise session.
+	HasOrdinaryUserEvidence bool
 }
 
 // RecallIndexOptions tunes the bounded projection.
@@ -464,25 +469,19 @@ func (i *RecallIndex) LookupToolError(scope, sig string) (RecallItem, bool) {
 
 // ---- kind derivation ----
 
+var facetKindMap = map[string]string{
+	"workflow": RecallKindWorkflowCard, "tools": RecallKindToolPitfall,
+	"judgement": RecallKindStanceTension, "interaction": RecallKindRuleScoped,
+	"world": RecallKindEntityFact, "persona": RecallKindPersonProfile, "people": RecallKindPersonProfile,
+}
+
 func deriveSourceKind(s RecallSource) string {
 	if k := NormalizeRecallKind(s.Kind); ValidRecallKind(k) {
 		return k
 	}
-	switch strings.ToLower(strings.TrimSpace(s.Facet)) {
-	case "workflow":
-		return RecallKindWorkflowCard
-	case "tools":
-		return RecallKindToolPitfall
-	case "judgement":
-		return RecallKindStanceTension
-	case "interaction":
-		return RecallKindRuleScoped
-	case "world":
-		return RecallKindEntityFact
-	case "persona", "people":
-		return RecallKindPersonProfile
+	if k := facetKindMap[strings.ToLower(strings.TrimSpace(s.Facet))]; k != "" {
+		return k
 	}
-	// Memory-class based fallback.
 	switch s.MemoryClass {
 	case string(entry.ClassWorkflowPolicy):
 		return RecallKindWorkflowCard
@@ -603,15 +602,22 @@ func compactWorkflowText(s RecallSource, steps []string) string {
 	return b.String()
 }
 
+// IsNoiseSessionClass reports whether c is one of the automated or meta-dev
+// session classes blocked when no ordinary-session direct owner evidence exists.
+func IsNoiseSessionClass(c string) bool {
+	switch strings.ToLower(strings.TrimSpace(c)) {
+	case "dispatched_task", "meta_dev", "scheduled":
+		return true
+	}
+	return false
+}
+
 func workflowNoiseBlacklisted(s RecallSource) (string, bool) {
 	if isBlacklistedOrigin(s.Origin) {
 		return "noise_origin", true
 	}
-	for _, c := range s.SessionClasses {
-		cl := strings.ToLower(strings.TrimSpace(c))
-		if cl == "dispatched_task" || cl == "meta_dev" || cl == "scheduled" {
-			return "noise_session_class", true
-		}
+	if !s.HasOrdinaryUserEvidence && slices.ContainsFunc(s.SessionClasses, IsNoiseSessionClass) {
+		return "noise_session_class", true
 	}
 	for _, f := range s.Flags {
 		lf := strings.ToLower(f)
@@ -1004,24 +1010,16 @@ func buildCatalogData(workflows, tools []RecallItem, sources []RecallSource) Rec
 	}
 }
 
+var catalogTaskLabels = map[string]string{
+	"incident_debug": "incident-debug", "solution_design": "solution-design",
+	"problem_discovery": "problem-discovery", "build_and_ship": "build-ship",
+	"cross_party_coord": "cross-party", "open_deliberation": "deliberation",
+	"review_and_retro": "review-retro", "personal_affair": "personal-affair",
+}
+
 func catalogTaskLabel(tt string) string {
-	switch tt {
-	case "incident_debug":
-		return "incident-debug"
-	case "solution_design":
-		return "solution-design"
-	case "problem_discovery":
-		return "problem-discovery"
-	case "build_and_ship":
-		return "build-ship"
-	case "cross_party_coord":
-		return "cross-party"
-	case "open_deliberation":
-		return "deliberation"
-	case "review_and_retro":
-		return "review-retro"
-	case "personal_affair":
-		return "personal-affair"
+	if lbl := catalogTaskLabels[tt]; lbl != "" {
+		return lbl
 	}
 	return tt
 }
@@ -1109,6 +1107,18 @@ func estimateItemBytes(it RecallItem) int {
 
 // ---- small deterministic helpers ----
 
+var workflowStepSeps = []string{" -> ", string(rune(0x2192)), string(rune(0xff1b)), "; ", "\n"}
+
+// HasMultiStepSeparator reports whether raw contains an explicit multi-step delimiter.
+func HasMultiStepSeparator(raw string) bool {
+	for _, sep := range workflowStepSeps {
+		if strings.Contains(raw, sep) {
+			return true
+		}
+	}
+	return false
+}
+
 // deriveWorkflowSteps prefers explicit structured Steps; only when Steps is
 // empty does it deterministically split an ordered Choice or Text sequence so
 // legacy multi-step workflow entries are not silently dropped.
@@ -1121,7 +1131,7 @@ func deriveWorkflowSteps(s RecallSource) []string {
 		return nil
 	}
 	var parts []string
-	for _, sep := range []string{" -> ", string(rune(0x2192)), string(rune(0xff1b)), "; ", "\n"} {
+	for _, sep := range workflowStepSeps {
 		if strings.Contains(raw, sep) {
 			parts = strings.Split(raw, sep)
 			break
@@ -1267,9 +1277,9 @@ func recallPrivacyRejected(cls RecallPrivacyClass) (string, bool) {
 
 var (
 	healthASCIIMarkers = []string{
-		"apple health", "biometric", "blood pressure", "heart rate", "resting heart",
-		"blood oxygen", "medication", "prescription", "diagnosis", "clinic visit",
-		"medical record", "sleep stage",
+		"apple health", "blood pressure", "heart rate", "resting heart",
+		"blood oxygen", "medication", "prescription", "clinic visit",
+		"medical record", "sleep stage", "biometric", "diagnosis",
 	}
 	healthCJKTextMarkers = []string{
 		string([]rune{0x5fc3, 0x7387}), string([]rune{0x8840, 0x6c27}),
@@ -1279,30 +1289,40 @@ var (
 	}
 	healthASCIITags       = []string{"health", "medical", "clinical", "symptom", "diagnos"}
 	healthCJKTags         = []string{string([]rune{0x5065, 0x5eb7}), string([]rune{0x533b, 0x7597})}
-	lifeCategoryASCIITags = []string{"finance", "relationship", "emotion", "legal_id", "legal", "family", "personal"}
-	lifeSpaceASCIITags    = []string{"life", "personal", "family", "visa", "private"}
-	lifeCJKTags           = []string{
+	lifeCategoryASCIITags = []string{
+		"finance", "relationship", "emotion", "legal_id", "legal", "family", "personal",
+		"spouse", "wife", "husband", "parent", "child", "sibling", "brother", "sister",
+		"relative", "friend", "alumni",
+	}
+	lifeSpaceASCIITags = []string{"life", "personal", "family", "visa", "private"}
+	lifeCJKTags        = []string{
 		string([]rune{0x8d22, 0x52a1}), string([]rune{0x91d1, 0x878d}),
 		string([]rune{0x5173, 0x7cfb}), string([]rune{0x60c5, 0x611f}),
 		string([]rune{0x60c5, 0x7eea}), string([]rune{0x8bc1, 0x4ef6}),
 		string([]rune{0x5bb6, 0x5ead}), string([]rune{0x751f, 0x6d3b}),
 		string([]rune{0x79c1, 0x4eba}),
 	}
-	healthTextFirstByte [256]uint32
+	healthTextFirstByte  [256]uint32
+	healthTextSecondByte [256]uint32
 )
 
 func init() {
-	for i, kw := range healthASCIIMarkers {
-		b := kw[0]
-		bit := uint32(1) << uint(i)
-		healthTextFirstByte[b] |= bit
+	setASCII := func(tbl *[256]uint32, b byte, bit uint32) {
+		tbl[b] |= bit
 		if b >= 'a' && b <= 'z' {
-			healthTextFirstByte[b-('a'-'A')] |= bit
+			tbl[b-('a'-'A')] |= bit
 		}
+	}
+	for i, kw := range healthASCIIMarkers {
+		bit := uint32(1) << uint(i)
+		setASCII(&healthTextFirstByte, kw[0], bit)
+		setASCII(&healthTextSecondByte, kw[1], bit)
 	}
 	base := uint(len(healthASCIIMarkers))
 	for i, kw := range healthCJKTextMarkers {
-		healthTextFirstByte[kw[0]] |= uint32(1) << (base + uint(i))
+		bit := uint32(1) << (base + uint(i))
+		healthTextFirstByte[kw[0]] |= bit
+		healthTextSecondByte[kw[1]] |= bit
 	}
 }
 
@@ -1322,6 +1342,28 @@ func hasPrefixASCIIFold(s, lower string) bool {
 	return true
 }
 
+func hasPrefixHealthMarkerFold(s, lower string) bool {
+	if len(s) < len(lower) {
+		return false
+	}
+	for i := 0; i < len(lower); i++ {
+		c := s[i]
+		if lower[i] == ' ' {
+			if c != ' ' && c != '-' && c != '_' {
+				return false
+			}
+			continue
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func matchesHealthText(hay string) bool {
 	n := len(hay)
 	if n < 6 {
@@ -1329,24 +1371,18 @@ func matchesHealthText(hay string) bool {
 	}
 	nASCII := len(healthASCIIMarkers)
 	for i := 0; i < n-5; i++ {
-		mask := healthTextFirstByte[hay[i]]
+		mask := healthTextFirstByte[hay[i]] & healthTextSecondByte[hay[i+1]]
 		if mask == 0 {
 			continue
-		}
-		b1 := hay[i+1]
-		b1Low := b1
-		if b1Low >= 'A' && b1Low <= 'Z' {
-			b1Low += 'a' - 'A'
 		}
 		for mask != 0 {
 			tz := bits.TrailingZeros32(mask)
 			mask &= mask - 1
 			if tz < nASCII {
-				kw := healthASCIIMarkers[tz]
-				if b1Low == kw[1] && hasPrefixASCIIFold(hay[i+2:], kw[2:]) {
+				if hasPrefixHealthMarkerFold(hay[i+2:], healthASCIIMarkers[tz][2:]) {
 					return true
 				}
-			} else if kw := healthCJKTextMarkers[tz-nASCII]; b1 == kw[1] && strings.HasPrefix(hay[i+2:], kw[2:]) {
+			} else if strings.HasPrefix(hay[i+2:], healthCJKTextMarkers[tz-nASCII][2:]) {
 				return true
 			}
 		}
@@ -1391,13 +1427,21 @@ func matchesAnyFoldOrCJK(s string, ascii, cjk []string) bool {
 
 func isHealthTag(s string) bool { return matchesAnyFoldOrCJK(s, healthASCIITags, healthCJKTags) }
 
+// IsKnownPublicRecallDomain reports whether a raw domain string is empty or a
+// known public/work domain ("work", "workspace", "general").
+func IsKnownPublicRecallDomain(dom string) bool {
+	dom = strings.TrimSpace(dom)
+	return dom == "" || dom == WireDomainWork || dom == WireDomainGeneral ||
+		strings.EqualFold(dom, WireDomainWork) || strings.EqualFold(dom, "workspace") || strings.EqualFold(dom, WireDomainGeneral)
+}
+
 // RecallPrivacyInput carries named fields for ClassifyRecallPrivacy so callers
 // cannot accidentally pass space names, tags, or dimensions as body text.
 type RecallPrivacyInput struct {
 	Domain       string
 	Categories   []string // categories, subjects, tags, portrait dimensions, relation predicates
 	OriginSpaces []string // origin space slugs/IDs/names (including stance Where places/reincluded)
-	Entities     []string // returnable entity, scope, and ref identifiers (health phrase guard only)
+	Entities     []string // returnable entity, scope, and ref identifiers (clinical health phrase guard)
 	Texts        []string // body text fields only (clinical/biometric phrase guard)
 }
 
@@ -1408,11 +1452,11 @@ type RecallPrivacyInput struct {
 //     category (overrides work) -> RecallPrivacyOwnerPrivate.
 //  3. Empty or known work/general domain with no matches -> RecallPrivacyPublicOrWork.
 func ClassifyRecallPrivacy(in RecallPrivacyInput) RecallPrivacyClass {
-	dom := strings.TrimSpace(in.Domain)
-	knownPublic := dom == "" || dom == WireDomainWork || dom == WireDomainGeneral ||
-		strings.EqualFold(dom, WireDomainWork) || strings.EqualFold(dom, "workspace") || strings.EqualFold(dom, WireDomainGeneral)
-	if !knownPublic && isHealthTag(dom) {
-		return RecallPrivacyBlock
+	knownPublic := IsKnownPublicRecallDomain(in.Domain)
+	if !knownPublic {
+		if d := strings.TrimSpace(in.Domain); isHealthTag(d) || (len(d) >= 6 && matchesHealthText(d)) {
+			return RecallPrivacyBlock
+		}
 	}
 	for _, sp := range in.OriginSpaces {
 		if sp != "" && (isHealthTag(sp) || (len(sp) >= 6 && matchesHealthText(sp))) {
@@ -1459,7 +1503,7 @@ func ClassifyRecallSourcePrivacy(s RecallSource) RecallPrivacyClass {
 		spaces = spBuf[:]
 	}
 	var entBuf [16]string
-	ents := append(entBuf[:0], s.SourceRef, s.ID, s.LineageKey, s.WorkflowKind, s.UpdatedAt, s.LastDay)
+	ents := append(entBuf[:0], s.SourceRef, s.ID, s.LineageKey, s.WorkflowKind, s.UpdatedAt, s.LastDay, s.ToolScope)
 	ents = append(ents, s.Entities...)
 	ents = append(ents, s.ErrorSigs...)
 	var buf [16]string
@@ -1500,60 +1544,6 @@ func RecallRequestAllowsLife(req RecallRequest) bool {
 	default:
 		return false
 	}
-}
-
-// RecallSourceMatchesAnchor reports whether tokLower matches any structured
-// anchor field of s (SourceRef, TaskHint, Object, Entities). Shared between
-// hot-index projection and live sidecar lookup.
-func RecallSourceMatchesAnchor(s RecallSource, tokLower string) bool {
-	if tokLower == "" {
-		return false
-	}
-	if s.SourceRef != "" && ContainsQueryTokenFold(s.SourceRef, tokLower) {
-		return true
-	}
-	if s.TaskHint != "" && ContainsQueryTokenFold(s.TaskHint, tokLower) {
-		return true
-	}
-	if s.Object != "" && ContainsQueryTokenFold(s.Object, tokLower) {
-		return true
-	}
-	for _, e := range s.Entities {
-		if e != "" && ContainsQueryTokenFold(e, tokLower) {
-			return true
-		}
-	}
-	return false
-}
-
-// RecallSourceMatchesBody reports whether tokLower matches any body field of s
-// (Text, Situation, Choice, Fix, Pitfall, Steps, AntiPatterns).
-func RecallSourceMatchesBody(s RecallSource, tokLower string) bool {
-	if tokLower == "" {
-		return false
-	}
-	for _, f := range []string{s.Text, s.Situation, s.Choice, s.Fix, s.Pitfall} {
-		if f != "" && ContainsQueryTokenFold(f, tokLower) {
-			return true
-		}
-	}
-	for _, st := range s.Steps {
-		if st != "" && ContainsQueryTokenFold(st, tokLower) {
-			return true
-		}
-	}
-	for _, ap := range s.AntiPatterns {
-		if ap != "" && ContainsQueryTokenFold(ap, tokLower) {
-			return true
-		}
-	}
-	return false
-}
-
-// RecallSourceMatchesToken reports whether tokLower matches any anchor or body
-// field of s.
-func RecallSourceMatchesToken(s RecallSource, tokLower string) bool {
-	return RecallSourceMatchesAnchor(s, tokLower) || RecallSourceMatchesBody(s, tokLower)
 }
 
 func isBlacklistedOrigin(o string) bool {

@@ -145,6 +145,9 @@ internal fun mergedSessions(stacks: GroupStacks): SessionsRepository = object : 
         )
     }
     override suspend fun refresh() = stacks.forEach { it.repositories.sessions.refresh() }
+    override fun requestSessionChanges() {
+        stacks.stacks.value.forEach { it.repositories.sessions.requestSessionChanges() }
+    }
     override suspend fun refreshMachine(machineId: String) = refreshOwnedSessions(machineId) { namespace, raw ->
         // Unlike the all-hubs refresh, this read proves this machine's own hub answered (#10671).
         stacks.use(namespace) { it.repositories.sessions.refreshMachine(raw) }
@@ -247,6 +250,10 @@ internal fun mergedChats(stacks: GroupStacks, storage: ChatLocalStorage): ChatRe
         // never sent and expanding a server fold threw UnsupportedOperationException (#35946 follow-up).
         override suspend fun setBackgroundFoldRequest(session: SessionKey, enabled: Boolean) =
             stacks.use(session) { it.repositories.chats.setBackgroundFoldRequest(it.names.raw(session), enabled) }
+        override suspend fun setBackgroundFoldPolicy(
+            session: SessionKey,
+            policy: persona.core.contracts.api.BackgroundFoldRequest,
+        ) = stacks.use(session) { it.repositories.chats.setBackgroundFoldPolicy(it.names.raw(session), policy) }
         override suspend fun loadBackgroundFoldPage(session: SessionKey, fromSeq: Int, throughSeq: Int) =
             stacks.use(session) {
                 it.repositories.chats.loadBackgroundFoldPage(it.names.raw(session), fromSeq, throughSeq)

@@ -1,5 +1,9 @@
 package persona.feature.assistant.health
 
+import java.io.ByteArrayOutputStream
+import java.io.OutputStream
+import java.nio.charset.StandardCharsets
+import java.util.Collections
 import kotlin.random.Random
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -9,11 +13,15 @@ import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import persona.core.contracts.api.AssistantManagerChoice
+import persona.core.hub.HubError
+import persona.core.hub.HubFailure
 import persona.core.hub.HubHttpClient
 import persona.core.hub.ManagerHeader
 
@@ -167,12 +175,16 @@ class HealthReadOnlyHistoryTest {
                     .setHeader("Content-Disposition", """attachment; filename="health-samples-history.ndjson"""")
                     .setBody("{\"seq\":1,\"uuid\":\"u1\"}\n{\"seq\":2,\"uuid\":\"u2\"}\n"),
             )
+            val sink = ByteArrayOutputStream()
             val export = api.exportNdjson(
                 HealthHistoryDataset.Samples,
                 HealthHistoryQuery(manager = "assistant", defaultManager = "assistant", types = listOf("heart_rate")),
+                destination = sink,
             )
             assertEquals("health-samples-history.ndjson", export.filename)
             assertEquals(2, export.recordCount)
+            assertEquals(sink.size().toLong(), export.bytes)
+            assertEquals("{\"seq\":1,\"uuid\":\"u1\"}\n{\"seq\":2,\"uuid\":\"u2\"}\n", sink.toString(StandardCharsets.UTF_8.name()))
             val req2 = server.takeRequest()
             assertEquals("/api/v1/assistant/health/history/samples/export?space=health&types=heart_rate", req2.path)
             assertNull(req2.getHeader(ManagerHeader))
@@ -196,13 +208,145 @@ class HealthReadOnlyHistoryTest {
         }
     }
 
+    @Test fun streamingExportRunsOnIoThreadAndCountsMultiChunkUtf8WithoutFullBuffering() = runTest {
+        val callerThread = Thread.currentThread().name
+        val server = MockWebServer()
+        server.start()
+        val hubClient = HubHttpClient(hubId = "hub-stream", fingerprint = null, version = "1.0")
+        try {
+            val api = HttpHealthReadOnlyHistoryApi(
+                client = hubClient.client,
+                baseUrl = server.url("/"),
+                token = { "tok-stream" },
+                pinDefaultManagerQuery = true,
+            )
+            val lines = (1..260).map { seq ->
+                """{"seq":$seq,"uuid":"u-$seq","note":"喝水记录-${"x".repeat(80)}"}"""
+            }
+            // Include blank lines and an EOF line without a trailing newline to test streaming boundary counting.
+            val payload = lines.dropLast(1).joinToString("\n") + "\n\n   \n" + lines.last()
+            val expectedBytes = payload.toByteArray(StandardCharsets.UTF_8)
+            assertTrue("payload should span multiple 8 KiB chunks", expectedBytes.size > 24_000)
+
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Disposition", """attachment; filename="health-samples-history.ndjson"""")
+                    .setChunkedBody(payload, 4096),
+            )
+
+            val writeThreads = Collections.synchronizedSet(mutableSetOf<String>())
+            val chunkSizes = Collections.synchronizedList(mutableListOf<Int>())
+            val captured = ByteArrayOutputStream()
+            val recordingSink = object : OutputStream() {
+                override fun write(b: Int) {
+                    writeThreads += Thread.currentThread().name
+                    chunkSizes += 1
+                    captured.write(b)
+                }
+
+                override fun write(b: ByteArray, off: Int, len: Int) {
+                    writeThreads += Thread.currentThread().name
+                    chunkSizes += len
+                    captured.write(b, off, len)
+                }
+            }
+
+            val controller = HealthReadOnlyHistoryController(api)
+            controller.bindScope("hub-stream", manager = null, defaultManager = "assistant")
+            controller.selectDataset(HealthHistoryDataset.Samples)
+            val result = controller.exportCurrent { writeTo -> writeTo(recordingSink) }
+
+            assertNotNull(result)
+            assertEquals("health-samples-history.ndjson", result!!.filename)
+            assertEquals(260, result.recordCount)
+            assertEquals(expectedBytes.size.toLong(), result.bytes)
+            assertEquals(payload, captured.toString(StandardCharsets.UTF_8.name()))
+            assertTrue("export must stream across multiple bounded chunks", chunkSizes.size > 1)
+            assertTrue("each chunk must stay bounded to 8 KiB", chunkSizes.all { it <= 8192 })
+            assertTrue("export writes must run off the caller thread", writeThreads.isNotEmpty())
+            assertTrue("no export write may run on caller thread $callerThread", writeThreads.none { it == callerThread })
+            assertEquals(result, controller.state.value.lastExport)
+        } finally {
+            hubClient.close()
+            server.shutdown()
+        }
+    }
+
+    @Test fun olderManager404MarksHistoryUnsupportedClearsErrorsAndSuppressesRepeatRequests() = runTest {
+        val server = MockWebServer()
+        server.start()
+        val hubClient = HubHttpClient(hubId = "hub-legacy", fingerprint = null, version = "1.0")
+        try {
+            val api = HttpHealthReadOnlyHistoryApi(
+                client = hubClient.client,
+                baseUrl = server.url("/"),
+                token = { "tok-legacy" },
+                pinDefaultManagerQuery = true,
+            )
+            val sharedUnsupportedScopes = mutableSetOf<String>()
+            val controller = HealthReadOnlyHistoryController(api, unsupportedScopes = sharedUnsupportedScopes)
+            controller.bindScope("hub-legacy", manager = null, defaultManager = "assistant")
+
+            // 1. Older Manager returns 404 -> marks unsupported without surfacing an error banner.
+            server.enqueue(MockResponse().setResponseCode(404).setBody("404 page not found"))
+            controller.loadInitial()
+            val after404 = controller.state.value
+            assertTrue(after404.unsupported)
+            assertNull(after404.error)
+            assertNull(after404.exportError)
+            assertFalse(after404.loading)
+            assertEquals(1, server.requestCount)
+
+            // 2. Subsequent loads, dataset switches, and exports on the same scope are suppressed (zero extra HTTP calls).
+            assertFalse(controller.selectDataset(HealthHistoryDataset.Strength))
+            controller.loadInitial()
+            controller.loadMore()
+            val exportResult = controller.exportCurrent { writeTo -> writeTo(ByteArrayOutputStream()) }
+            assertNull(exportResult)
+            assertEquals(1, server.requestCount)
+
+            // 3. Re-creating the controller for the same unsupported scope reuses the cache without re-probing.
+            val remounted = HealthReadOnlyHistoryController(api, unsupportedScopes = sharedUnsupportedScopes)
+            remounted.bindScope("hub-legacy", manager = null, defaultManager = "assistant")
+            remounted.loadInitial()
+            assertTrue(remounted.state.value.unsupported)
+            assertEquals(1, server.requestCount)
+
+            // 4. Switching to a newer hub/manager clears unsupported and loads normally (200 OK).
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody("""{"changes":[{"id":"i1","kind":"water","amount":200,"at":"2026-12-25T08:00:00Z","note":"","seq":1,"created_at":"2026-12-25T08:00:00Z"}],"next":"1","has_more":false}"""),
+            )
+            remounted.bindScope("hub-modern", manager = null, defaultManager = "assistant")
+            assertFalse(remounted.state.value.unsupported)
+            remounted.loadInitial()
+            assertFalse(remounted.state.value.unsupported)
+            assertEquals(1, remounted.state.value.rows.size)
+            assertEquals(2, server.requestCount)
+
+            // 5. Supporting Manager returning 503 (store unavailable) stays a retryable error, NOT unsupported.
+            server.enqueue(MockResponse().setResponseCode(503).setBody("""{"error":"store unavailable"}"""))
+            remounted.bindScope("hub-503", manager = null, defaultManager = "assistant")
+            remounted.loadInitial()
+            assertFalse(remounted.state.value.unsupported)
+            assertNotNull(remounted.state.value.error)
+            assertNotEquals(0, remounted.state.value.error!!.length)
+        } finally {
+            hubClient.close()
+            server.shutdown()
+        }
+    }
+
     /**
      * Deterministic bounded-seed model test (REVIEW.md §1 New-FSM anti-rot):
-     * Interleaves scope/manager switches, dataset switches, paginated reads, exports, and out-of-order completions.
+     * Interleaves scope/manager switches, dataset switches, paginated reads, streaming exports,
+     * 404 unsupported transitions, and out-of-order completions.
      */
     @Test fun controllerModelInvariantsHoldUnderSeededInterleavedOperations() = runTest {
         val seeds = listOf(101L, 202L, 303L, 404L)
-        val scopes = listOf("hub-a" to null, "hub-a" to "work", "hub-b" to null)
+        val scopes = listOf("hub-a" to null, "hub-a" to "work", "hub-b" to null, "hub-legacy" to null)
         val datasets = HealthHistoryDataset.entries
 
         for (seed in seeds) {
@@ -216,6 +360,7 @@ class HealthReadOnlyHistoryTest {
             data class PendingExport(
                 val dataset: HealthHistoryDataset,
                 val manager: String?,
+                val destination: OutputStream,
                 val gate: CompletableDeferred<HealthHistoryExportResult>,
             )
 
@@ -234,9 +379,10 @@ class HealthReadOnlyHistoryTest {
                 override suspend fun exportNdjson(
                     dataset: HealthHistoryDataset,
                     query: HealthHistoryQuery,
+                    destination: OutputStream,
                 ): HealthHistoryExportResult {
                     val gate = CompletableDeferred<HealthHistoryExportResult>()
-                    pendingExports += PendingExport(dataset, query.manager, gate)
+                    pendingExports += PendingExport(dataset, query.manager, destination, gate)
                     return gate.await()
                 }
             }
@@ -280,16 +426,26 @@ class HealthReadOnlyHistoryTest {
                         id.startsWith(expectedPrefix),
                     )
                 }
-                // 3. Export result, if present, matches active dataset & manager.
+                // 3. Export metadata, if present, matches active dataset & manager tag encoded in filename.
                 st.lastExport?.let { exp ->
                     assertEquals(st.dataset, exp.dataset)
-                    assertTrue(exp.ndjson.contains(expectedPrefix))
+                    assertTrue(exp.filename.contains("${expectedManager ?: "default"}-${st.dataset.slug}"))
+                    assertTrue(exp.bytes >= 0L)
+                }
+                // 4. Unsupported state keeps errors cleared and suppresses active work.
+                if (st.unsupported) {
+                    assertNull(st.error)
+                    assertNull(st.exportError)
+                    assertFalse(st.loading)
+                    assertFalse(st.loadingMore)
+                    assertFalse(st.exporting)
+                    assertTrue(st.rows.isEmpty())
                 }
             }
 
             var currentManager: String? = null
-            repeat(60) {
-                when (rng.nextInt(6)) {
+            repeat(70) {
+                when (rng.nextInt(7)) {
                     0 -> {
                         val (hub, mgr) = scopes[rng.nextInt(scopes.size)]
                         currentManager = mgr
@@ -305,7 +461,7 @@ class HealthReadOnlyHistoryTest {
                         jobs += async { controller.loadMore() }
                     }
                     4 -> {
-                        jobs += async { controller.exportCurrent() }
+                        jobs += async { controller.exportCurrent { writeTo -> writeTo(ByteArrayOutputStream()) } }
                     }
                     5 -> {
                         if (pendingReads.isNotEmpty()) {
@@ -324,14 +480,23 @@ class HealthReadOnlyHistoryTest {
                         } else if (pendingExports.isNotEmpty()) {
                             val pick = pendingExports.removeAt(rng.nextInt(pendingExports.size))
                             val prefix = "${pick.manager ?: "default"}:${pick.dataset.slug}:1"
+                            val bytes = "{\"id\":\"$prefix\"}\n".toByteArray(StandardCharsets.UTF_8)
+                            pick.destination.write(bytes)
                             pick.gate.complete(
                                 HealthHistoryExportResult(
                                     dataset = pick.dataset,
-                                    filename = "health-${pick.dataset.slug}-history.ndjson",
-                                    ndjson = "{\"id\":\"$prefix\"}\n",
+                                    filename = "health-${pick.manager ?: "default"}-${pick.dataset.slug}-history.ndjson",
                                     recordCount = 1,
-                                    bytes = prefix.length + 10,
+                                    bytes = bytes.size.toLong(),
                                 ),
+                            )
+                        }
+                    }
+                    6 -> {
+                        if (pendingReads.isNotEmpty()) {
+                            val pick = pendingReads.removeAt(rng.nextInt(pendingReads.size))
+                            pick.gate.completeExceptionally(
+                                HubFailure(HubError.Server, "HTTP 404", status = 404),
                             )
                         }
                     }
@@ -352,13 +517,14 @@ class HealthReadOnlyHistoryTest {
             }
             pendingExports.reversed().forEach { pick ->
                 val prefix = "${pick.manager ?: "default"}:${pick.dataset.slug}:99"
+                val bytes = "{\"id\":\"$prefix\"}\n".toByteArray(StandardCharsets.UTF_8)
+                pick.destination.write(bytes)
                 pick.gate.complete(
                     HealthHistoryExportResult(
                         dataset = pick.dataset,
-                        filename = "health-${pick.dataset.slug}-history.ndjson",
-                        ndjson = "{\"id\":\"$prefix\"}\n",
+                        filename = "health-${pick.manager ?: "default"}-${pick.dataset.slug}-history.ndjson",
                         recordCount = 1,
-                        bytes = prefix.length + 10,
+                        bytes = bytes.size.toLong(),
                     ),
                 )
             }

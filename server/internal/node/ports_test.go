@@ -12,7 +12,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -25,195 +24,10 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/localport"
+	"github.com/nwverse/persona/server/internal/node/machineops/local/portscan"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// lsof -a -p … -nP -iTCP -sTCP:LISTEN -Fpcn on macOS: vite on IPv6 localhost, a Python server on every address,
-// next on both stacks (two sockets, one port).
-const lsofOut = `p4242
-cnode
-f23
-n[::1]:5173
-p4300
-cPython
-f3
-n*:8000
-p4401
-cnext-server (v15.2.0)
-f20
-n*:3000
-f21
-n[::]:3000
-`
-
-func TestParseLsof(t *testing.T) {
-	got := parseLsof(lsofOut)
-	want := []listener{
-		{pid: 4242, port: 5173, addr: "::1", cmd: "node"},
-		{pid: 4300, port: 8000, addr: "*", cmd: "Python"},
-		{pid: 4401, port: 3000, addr: "*", cmd: "next-server (v15.2.0)"},
-		{pid: 4401, port: 3000, addr: "::", cmd: "next-server (v15.2.0)"},
-	}
-	if !slices.Equal(got, want) {
-		t.Fatalf("parseLsof:\n got %+v\nwant %+v", got, want)
-	}
-}
-
-// ps -Ao pid=,ppid=,tty=,comm= on macOS: daemons have no terminal (??); comm is a path.
-func TestParsePs(t *testing.T) {
-	procs := parsePs(`    1     0 ??       /sbin/launchd
-  900     1 ttys003  -zsh
-  950   900 ttys003  /Users/me/.local/bin/claude
-  960   950 ttys003  /opt/homebrew/bin/node
-  970     1 ttys003  /usr/bin/python3
-  980     1 ??       /usr/libexec/some daemon
-`)
-	if p := procs[960]; p.ppid != 950 || p.tty != "ttys003" || p.cmd != "node" {
-		t.Fatalf("960 = %+v", p)
-	}
-	if procs[1].tty != "" || procs[980].cmd != "some daemon" {
-		t.Fatalf("launchd %+v, daemon %+v", procs[1], procs[980])
-	}
-}
-
-// parseStatFields is the strings.Fields parser parseStat replaced, kept as its reference.
-func parseStatFields(s string) (proc, bool) {
-	open, end := strings.IndexByte(s, '('), strings.LastIndexByte(s, ')')
-	if open < 0 || end < open {
-		return proc{}, false
-	}
-	f := strings.Fields(s[end+1:])
-	if len(f) < 5 {
-		return proc{}, false
-	}
-	ppid, err := strconv.Atoi(f[1])
-	if err != nil {
-		return proc{}, false
-	}
-	tty := f[4]
-	if tty == "0" {
-		tty = ""
-	}
-	return proc{ppid: ppid, tty: tty, cmd: s[open+1 : end]}, true
-}
-
-// /proc/<pid>/stat on Linux: comm may hold spaces and parentheses; tty_nr 0 is no terminal.
-// The byte parser reads every line the way the strings.Fields one did, odd names and broken lines included.
-func TestParseStatBytes(t *testing.T) {
-	for _, tc := range []struct {
-		line string
-		want proc
-		ok   bool
-	}{
-		{"4242 (node) S 4200 4242 4100 34817 4242 4194304\n", proc{ppid: 4200, tty: "34817", cmd: "node"}, true},
-		{"7 (my server) R 1 7 7 0 -1\n", proc{ppid: 1, cmd: "my server"}, true},
-		{"8 (a) S 1 (b) S 2 8 8 34818 -1", proc{ppid: 2, tty: "34818", cmd: "a) S 1 (b"}, true},
-		{"9 ((sd-pam)) S 1 9 9 0 -1", proc{ppid: 1, cmd: "(sd-pam)"}, true},
-		{"10 () Z 3 10 10 0", proc{ppid: 3, cmd: ""}, true},
-		{"11 (tab\tname)\tS\t5\t11 11  \t34816\n", proc{ppid: 5, tty: "34816", cmd: "tab\tname"}, true},
-		{"12 (x)S 6 12 12 00", proc{ppid: 6, tty: "00", cmd: "x"}, true},
-		{"13 (x) S +6 13 13 0 -1 extra fields 1 2 3 4 5 6 7 8 9", proc{ppid: 6, cmd: "x"}, true},
-		{"14 (x) S 6 14 14", proc{}, false},             // truncated before tty_nr
-		{"15 (x) S 6 15 15 \n", proc{}, false},          // tty_nr missing, trailing space
-		{"16 (x) S notapid 16 16 0", proc{}, false},     // ppid not a number
-		{"17 (unterminated S 1 17 17 0", proc{}, false}, // no ')'
-		{"18 x) S 1 18 18 0", proc{}, false},            // no '('
-		{"19 )x( S 1 19 19 0", proc{}, false},           // ')' before '('
-		{"", proc{}, false},
-	} {
-		got, ok := parseStat([]byte(tc.line))
-		if got != tc.want || ok != tc.ok {
-			t.Errorf("parseStat(%q) = %+v %v, want %+v %v", tc.line, got, ok, tc.want, tc.ok)
-		}
-		if ref, refOK := parseStatFields(tc.line); got != ref || ok != refOK {
-			t.Errorf("parseStat(%q) = %+v %v, the Fields parser %+v %v", tc.line, got, ok, ref, refOK)
-		}
-	}
-}
-
-// /proc/net/tcp and tcp6: only LISTEN (0A) sockets, addresses in little-endian words.
-func TestParseProcNet(t *testing.T) {
-	tcp := `  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-   0: 0100007F:1435 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 111 1 0000000000000000 100 0 0 10 0
-   1: 00000000:1F40 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 222 1 0000000000000000 100 0 0 10 0
-   2: 0100007F:1435 0100007F:C350 01 00000000:00000000 00:00000000 00000000  1000        0 333 1 0000000000000000 20 4 30 10 -1
-`
-	tcp6 := `  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-   0: 00000000000000000000000001000000:0BB8 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 444 1 0000000000000000 100 0 0 10 0
-   1: 00000000000000000000000000000000:0BB8 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 555 1 0000000000000000 100 0 0 10 0
-   2: 0000000000000000FFFF00000100007F:22B8 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 666 1 0000000000000000 100 0 0 10 0
-`
-	got := parseProcNet(tcp)
-	if len(got) != 2 || got[111] != (listener{port: 5173, addr: "127.0.0.1"}) || got[222] != (listener{port: 8000, addr: "0.0.0.0"}) {
-		t.Fatalf("tcp = %+v", got)
-	}
-	got6 := parseProcNet(tcp6)
-	if got6[444] != (listener{port: 3000, addr: "::1"}) || got6[555] != (listener{port: 3000, addr: "::"}) ||
-		got6[666] != (listener{port: 8888, addr: "127.0.0.1"}) {
-		t.Fatalf("tcp6 = %+v", got6)
-	}
-}
-
-// A fake /proc: the pids' descriptors point at socket inodes; only listening ones count.
-func TestProcfsListeners(t *testing.T) {
-	root := t.TempDir()
-	write := func(p, s string) {
-		_ = os.MkdirAll(filepath.Dir(filepath.Join(root, p)), 0o755)
-		if err := os.WriteFile(filepath.Join(root, p), []byte(s), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write("net/tcp", "header\n   0: 0100007F:1435 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 111 1 0 100 0 0 10 0\n")
-	write("net/tcp6", "header\n")
-	_ = os.MkdirAll(filepath.Join(root, "42", "fd"), 0o755)
-	_ = os.Symlink("socket:[111]", filepath.Join(root, "42", "fd", "20"))
-	_ = os.Symlink("socket:[999]", filepath.Join(root, "42", "fd", "21")) // a connected socket
-	_ = os.Symlink("/dev/null", filepath.Join(root, "42", "fd", "0"))
-	got := procfsListeners(root, []int{42, 43})
-	if len(got) != 1 || got[0] != (listener{pid: 42, port: 5173, addr: "127.0.0.1"}) {
-		t.Fatalf("procfsListeners = %+v", got)
-	}
-}
-
-// The agent's processes: what runs under it, and what runs on its terminal after its parent exited.
-func TestOwned(t *testing.T) {
-	procs := map[int]proc{
-		1:   {ppid: 0},
-		900: {ppid: 1, tty: "ttys003"},   // the pane's shell
-		950: {ppid: 900, tty: "ttys003"}, // claude
-		955: {ppid: 950},                 // a Bash tool's shell, no terminal
-		960: {ppid: 955},                 // npm run dev
-		961: {ppid: 960},                 // vite
-		970: {ppid: 1, tty: "ttys003"},   // `python -m http.server &` whose shell exited
-		980: {ppid: 1, tty: "ttys004"},   // another terminal
-		990: {ppid: 1},                   // a daemon
-	}
-	got := owned([]int{950}, procs)
-	for _, pid := range []int{950, 955, 960, 961, 970, 900} {
-		if !got[pid] {
-			t.Errorf("%d should be the agent's", pid)
-		}
-	}
-	for _, pid := range []int{1, 980, 990} {
-		if got[pid] {
-			t.Errorf("%d is not the agent's", pid)
-		}
-	}
-}
-
-func TestPageTitle(t *testing.T) {
-	for page, want := range map[string]string{
-		`<html><head><title>Vite + React</title></head>`: "Vite + React",
-		"<TITLE lang=en>\n  My &amp; App\n</TITLE>":      "My & App",
-		`<html><body>no title</body>`:                    "",
-		"<title>" + strings.Repeat("长", 80) + "</title>": strings.Repeat("长", 60) + "…",
-	} {
-		if got := localport.PageTitle(page); got != want {
-			t.Errorf("localport.PageTitle(%.30q) = %q, want %q", page, got, want)
-		}
-	}
-}
 
 // The probe: an HTML page gives its title, a JSON API is HTTP without one, a socket speaking something else is
 // not listed, one that accepts and says nothing yet is pending, and a closed port is nothing.
@@ -324,51 +138,16 @@ func TestScanPortsLeavesOutAgentBehindAWrapper(t *testing.T) {
 		}
 		// Only the wrapper is reported. Resolve the Agent from the process tree before listing sockets.
 		for _, cmd := range []string{"agy", "codex", "traex", "omp", "claude", "2.1.330"} {
-			procs := map[int]proc{wrapper: {cmd: "bwrap"}, agent: {ppid: wrapper, cmd: cmd}, server: {ppid: agent, cmd: "node"}}
-			found, err := scanListeners(context.Background(), procs, map[string][]int{"pane": {wrapper}}, nil, defaultOSListeners)
-			if err != nil || slices.ContainsFunc(found["pane"], func(l listener) bool { return l.port == port }) != child {
+			procs := map[int]portscan.Proc{
+				wrapper: portscan.NewProc(0, "", "bwrap"),
+				agent:   portscan.NewProc(wrapper, "", cmd),
+				server:  portscan.NewProc(agent, "", "node"),
+			}
+			found, err := portscan.ScanListeners(context.Background(), procs, map[string][]int{"pane": {wrapper}}, nil, portscan.DefaultOSListeners)
+			if err != nil || slices.ContainsFunc(found["pane"], func(l portscan.Listener) bool { return l.Port() == port }) != child {
 				t.Errorf("%s child=%t: listeners = %v, %v", cmd, child, found, err)
 			}
 		}
-	}
-}
-
-// lsof exits 1 when a pid it was given is gone or a zombie (an agent's short command that exited between ps and
-// lsof); the others' listeners are still found (#541).
-func TestLsofListenersWithAGonePid(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("lsof lists listeners on macOS")
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	port := ln.Addr().(*net.TCPAddr).Port
-	reaped := exec.Command("true")
-	if err := reaped.Run(); err != nil {
-		t.Fatal(err)
-	}
-	zombie := exec.Command("true")
-	if err := zombie.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer zombie.Wait()
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		out, _ := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(zombie.Process.Pid)).Output()
-		if strings.HasPrefix(strings.TrimSpace(string(out)), "Z") {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%d is not a zombie: %q", zombie.Process.Pid, out)
-		}
-	}
-	ls, err := lsofListeners(context.Background(), []int{os.Getpid(), zombie.Process.Pid, reaped.Process.Pid})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.ContainsFunc(ls, func(l listener) bool { return l.pid == os.Getpid() && l.port == port }) {
-		t.Fatalf("port %d not found in %+v", port, ls)
 	}
 }
 
@@ -398,19 +177,20 @@ func TestScanPortsLogsAFailureOnce(t *testing.T) {
 	}
 }
 
-// On macOS a kicked scan lists the sockets only while a process the agents own is new (#21939): the sweep always
-// lists, a kick lists for portQuiet after a new process (a dev server about to listen) and once the last listing is
-// portSweep old, and otherwise the last listing does, minus the processes that exited.
+// On macOS a kicked scan lists the sockets only while a process the agents own is new (#21939).
 func TestListenerCacheListsOnSweepsAndNewProcesses(t *testing.T) {
-	procs := map[int]proc{10: {ppid: 1, tty: "ttys001", cmd: "zsh"}, 11: {ppid: 10, tty: "ttys001", cmd: "node"}}
+	procs := map[int]portscan.Proc{
+		10: portscan.NewProc(1, "ttys001", "zsh"),
+		11: portscan.NewProc(10, "ttys001", "node"),
+	}
 	pids := func() []int { return slices.Sorted(maps.Keys(procs)) }
 	var listed int
-	open := []listener{{pid: 11, port: 5173, addr: "::1", cmd: "node"}}
-	list := func(pids []int) ([]listener, error) {
+	open := []portscan.Listener{portscan.NewListener(11, 5173, "::1", "node")}
+	list := func(pids []int) ([]portscan.Listener, error) {
 		listed++
-		var out []listener
+		var out []portscan.Listener
 		for _, l := range open {
-			if slices.Contains(pids, l.pid) {
+			if slices.Contains(pids, l.PID()) {
 				out = append(out, l)
 			}
 		}
@@ -426,7 +206,7 @@ func TestListenerCacheListsOnSweepsAndNewProcesses(t *testing.T) {
 		}
 		var ports []int
 		for _, l := range ls {
-			ports = append(ports, l.port)
+			ports = append(ports, l.Port())
 		}
 		slices.Sort(ports)
 		if listed != wantListed || !slices.Equal(ports, wantPorts) {
@@ -442,15 +222,15 @@ func TestListenerCacheListsOnSweepsAndNewProcesses(t *testing.T) {
 	step("kick after the sweep", portQuiet+9*s, true, 4, 5173)
 
 	// A dev server starts: listed on the kicks after it appears, also once it listens a few seconds later.
-	procs[12] = proc{ppid: 10, tty: "ttys001", cmd: "next-server"}
+	procs[12] = portscan.NewProc(10, "ttys001", "next-server")
 	step("kick, a new process", 50*s, true, 5, 5173)
-	open = append(open, listener{pid: 12, port: 3000, addr: "127.0.0.1", cmd: "next-server"})
+	open = append(open, portscan.NewListener(12, 3000, "127.0.0.1", "next-server"))
 	step("kick, the new process listens", 54*s, true, 6, 3000, 5173)
 	step("kick, quiet again", 50*s+portQuiet, true, 7, 3000, 5173) // the listing is 26 s old
 	step("kick, quiet, the listing new", 84*s, true, 7, 3000, 5173)
 
 	// An old process opens a port: the kicks reuse the listing until it is portSweep old.
-	open = append(open, listener{pid: 10, port: 8080, addr: "0.0.0.0", cmd: "zsh"})
+	open = append(open, portscan.NewListener(10, 8080, "0.0.0.0", "zsh"))
 	step("kick, an old process listens", 88*s, true, 7, 3000, 5173)
 	step("kick, the listing portSweep old", 80*s+portSweep, true, 8, 3000, 5173, 8080)
 
@@ -459,13 +239,13 @@ func TestListenerCacheListsOnSweepsAndNewProcesses(t *testing.T) {
 	step("kick, a process exited", 99*s, true, 8, 5173, 8080)
 
 	// A pid seen again as another process is new.
-	procs[11] = proc{ppid: 10, tty: "ttys001", cmd: "python3"}
+	procs[11] = portscan.NewProc(10, "ttys001", "python3")
 	step("kick, a reused pid", 103*s, true, 9, 5173, 8080)
 
 	// A failed listing is not reused: the next kick lists again, though the good one before it is new.
 	step("sweep", 140*s, false, 10, 5173, 8080)
 	fail := errors.New("lsof: exit status 2")
-	if _, err := c.listeners(pids(), procs, false, t0.Add(145*s), func([]int) ([]listener, error) {
+	if _, err := c.listeners(pids(), procs, false, t0.Add(145*s), func([]int) ([]portscan.Listener, error) {
 		return nil, fail
 	}); err != fail {
 		t.Fatalf("failed listing: %v", err)
@@ -473,17 +253,14 @@ func TestListenerCacheListsOnSweepsAndNewProcesses(t *testing.T) {
 	step("kick after a failure", 146*s, true, 11, 5173, 8080)
 }
 
-// Kicks can keep winning over the sweep's tick (a transcript grows every second while an agent works, and watchPorts'
-// select picks either): the sockets are still listed whenever the last listing is portSweep old, so a port an old
-// process opens is found within portSweep plus one kick gap.
 func TestListenerCacheListsEveryPortSweepUnderKicks(t *testing.T) {
-	procs := map[int]proc{10: {ppid: 1, tty: "ttys001", cmd: "zsh"}}
+	procs := map[int]portscan.Proc{10: portscan.NewProc(1, "ttys001", "zsh")}
 	var at []time.Duration
 	var c listenerCache
 	t0 := time.Unix(1_800_000_000, 0)
 	end := 10 * time.Minute
 	for now := time.Duration(0); now <= end; now += portKickGap {
-		if _, err := c.listeners([]int{10}, procs, now > 0, t0.Add(now), func([]int) ([]listener, error) {
+		if _, err := c.listeners([]int{10}, procs, now > 0, t0.Add(now), func([]int) ([]portscan.Listener, error) {
 			at = append(at, now)
 			return nil, nil
 		}); err != nil {
@@ -500,12 +277,12 @@ func TestListenerCacheListsEveryPortSweepUnderKicks(t *testing.T) {
 	}
 }
 
-// A forward that finds nothing listening asks for a scan that lists the sockets again (a reused listing would keep
-// the gone port); the ask lasts until a scan gets as far as the listing, and one that ends before it keeps it.
+// A forward that finds nothing listening asks for a scan that lists the sockets again.
 func TestAForwardToAGonePortAsksForAListing(t *testing.T) {
-	swap(t, &portDialer, func(context.Context, int, string) (net.Conn, error) {
+	_, restore := portscan.SetDialerForTest(func(context.Context, int, string) (net.Conn, error) {
 		return nil, errors.New("connection refused")
 	})
+	t.Cleanup(restore)
 	n := &Node{}
 	n.ports.kick = make(chan struct{}, 1)
 	if !n.mayReuseListing(true) || n.mayReuseListing(false) {
@@ -566,8 +343,7 @@ func portOf(t *testing.T, u string) int {
 	return p
 }
 
-// Two panes, a server each: one scan asks each server once, and the next asks neither (docs/operations/ports.md: results are
-// kept by pid:port until the process or the port goes). A pane's own pass must not drop another pane's results.
+// Two panes, a server each: one scan asks each server once, and the next asks neither.
 func TestProbePanesKeepsEveryPanesProbes(t *testing.T) {
 	var hits [2]atomic.Int32
 	var ports [2]int
@@ -581,9 +357,9 @@ func TestProbePanesKeepsEveryPanesProbes(t *testing.T) {
 		ports[i] = portOf(t, srv.URL)
 	}
 	n := &Node{}
-	found := map[string][]listener{
-		"w1:p1": {{pid: 101, port: ports[0], addr: "127.0.0.1"}},
-		"w1:p2": {{pid: 102, port: ports[1], addr: "127.0.0.1"}},
+	found := map[string][]portscan.Listener{
+		"w1:p1": {portscan.NewListener(101, ports[0], "127.0.0.1", "")},
+		"w1:p2": {portscan.NewListener(102, ports[1], "127.0.0.1", "")},
 	}
 	ctx := context.Background()
 	for range 2 {
@@ -657,9 +433,7 @@ func startProc(t *testing.T, name string, args ...string) *exec.Cmd {
 	return cmd
 }
 
-// A pane's foreground processes are asked for once while its first process stays the same, not on every scan (#5515:
-// one herdr call per pane per scan, ~10 calls/s with 40 agents at work). A new first process, a shell first (the
-// agent not started yet) or a pane no longer live is asked for (or forgotten) as before.
+// A pane's foreground processes are asked for once while its first process stays the same (#5515).
 func TestScanPortsAsksForAPanesProcessesOnce(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("ports are scanned on Linux and macOS")
@@ -722,9 +496,7 @@ func TestScanPortsAsksForAPanesProcessesOnce(t *testing.T) {
 	}
 }
 
-// A pane's other foreground processes are reused only while each is unchanged: one that exited, or whose pid now
-// belongs to another process, is dropped rather than walked as a root (its children and its terminal could be another
-// pane's), while the first process keeps the pane's roots without asking the host again.
+// A pane's other foreground processes are reused only while each is unchanged.
 func TestScanPortsDropsAChangedCachedProcess(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("ports are scanned on Linux and macOS")
@@ -737,7 +509,7 @@ func TestScanPortsDropsAChangedCachedProcess(t *testing.T) {
 		logger: log.New(os.Stderr, "", 0)}
 	ctx := context.Background()
 	n.scanPorts(ctx, false)
-	if got := n.ports.roots["w1:p1"].pids; len(got) != 3 {
+	if got := n.ports.roots["w1:p1"].PIDs(); len(got) != 3 {
 		t.Fatalf("kept %v, want all 3 pids", got)
 	}
 
@@ -745,15 +517,18 @@ func TestScanPortsDropsAChangedCachedProcess(t *testing.T) {
 	_ = other.Process.Kill()
 	_ = other.Wait()
 	n.scanPorts(ctx, false)
-	if got, want := n.ports.roots["w1:p1"].pids, []int{lead.Process.Pid, os.Getpid()}; !slices.Equal(got, want) {
+	if got, want := n.ports.roots["w1:p1"].PIDs(), []int{lead.Process.Pid, os.Getpid()}; !slices.Equal(got, want) {
 		t.Fatalf("after the second exited: kept %v, want %v", got, want)
 	}
 
 	// The test process's pid stood for another process when it was cached (a reused pid): dropped.
-	r := n.ports.roots["w1:p1"]
-	r.seen[1].cmd = "not-" + r.seen[1].cmd
+	staleProcs := map[int]portscan.Proc{
+		lead.Process.Pid: n.ports.procs[lead.Process.Pid],
+		os.Getpid():      portscan.NewProc(n.ports.procs[os.Getpid()].PPID(), n.ports.procs[os.Getpid()].TTY(), "not-"+n.ports.procs[os.Getpid()].Cmd()),
+	}
+	n.ports.roots["w1:p1"] = portscan.NewPaneRoots([]int{lead.Process.Pid, os.Getpid()}, staleProcs)
 	n.scanPorts(ctx, false)
-	if got, want := n.ports.roots["w1:p1"].pids, []int{lead.Process.Pid}; !slices.Equal(got, want) {
+	if got, want := n.ports.roots["w1:p1"].PIDs(), []int{lead.Process.Pid}; !slices.Equal(got, want) {
 		t.Fatalf("after a reused pid: kept %v, want %v", got, want)
 	}
 	if got := h.asks(); got != 1 {

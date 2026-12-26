@@ -338,7 +338,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			return "", fmt.Errorf("task %d: expect_minutes must be zero or a positive number of minutes", i+1)
 		}
 		t.DoneWhen, t.ExpectMinutes = cleanDoneWhen(t.DoneWhen), min(t.ExpectMinutes, 24*60)
-		if t.Due, err = stallpolicy.NormalizeDue(t.Due, time.Now(), s.location(ctx), readToolTime, dayLayout); err != nil {
+		if t.Due, err = stallpolicy.NormalizeDue(t.Due, time.Now(), s.location(ctx), schedule.ReadToolTime, dayLayout); err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
 		t.DueSource = "" // the hub's (plan_due.go)
@@ -970,9 +970,9 @@ func (s *Service) applyPlanPrivacy(ctx context.Context, machine, sessionID strin
 	for _, t := range tasks {
 		out.WriteString(t.Prompt + "\n" + t.Context + "\n\n")
 	}
-	space, _ := s.selfSpace(ctx, sessionID)
+	space, known := s.selfSpace(ctx, sessionID)
 	boundary := privacy.BoundaryOutside()
-	if s.custodyBoundaryInside(ctx, machine, sessionID, "", "", true) {
+	if home, ok := s.internalTodoCallerSafe(ctx, machine, sessionID, space, known); ok && s.planTargetsInternal(ctx, home, space, tasks) {
 		boundary = privacy.BoundaryInside()
 	}
 	verdict, u := s.privacyDecide(ctx, out.String(), sessionID, space, boundary)
@@ -1204,7 +1204,7 @@ func (s *Service) checkExecutionMode(ctx context.Context, todo Todo, ask *accept
 }
 func (s *Service) bindExecutionGrant(ctx context.Context, t *PlanTask, grant db.TodoDecisionRow) error {
 	machine, _ := s.machineByName(ctx, cmp.Or(t.Machine, grant.SourceMachine))
-	if err := permconfirm.BindWorkspace(grant, machine.Home, t.Launcher, t.Host, t.Tier, taskRunDir(*t), t.Machine, t.Permission, t.Capability, s.sameMachine, &t.Cwd, &t.Workspace); err != nil {
+	if err := permconfirm.BindWorkspace(grant, machine.Home, machine.HomeReal, t.Launcher, t.Host, t.Tier, taskRunDir(*t), t.Machine, t.Permission, t.Capability, s.sameMachine, &t.Cwd, &t.Workspace); err != nil {
 		return err
 	}
 	permconfirm.BindGrantFields(grant, &t.Machine, &t.MachinePolicy, &t.Tier, &t.Launcher, &t.ExecutionDecisionID, &t.PermissionSource, &t.Permission, &t.CallerPermission, &t.ReadonlyOwnerApproved, &t.preservePermission, machineFixed)

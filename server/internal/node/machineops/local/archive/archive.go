@@ -36,9 +36,9 @@ import (
 )
 
 var (
-	MaxEntries        = proto.ArchiveMaxEntries
+	maxEntries        = proto.ArchiveMaxEntries
 	MaxEntryBytes     = int64(proto.ArchiveMaxEntryBytes)
-	MaxTotalReadBytes = int64(proto.ArchiveMaxTotalReadBytes)
+	maxTotalReadBytes = int64(proto.ArchiveMaxTotalReadBytes)
 	archiveStreamTTL  = 30 * time.Second
 	maxArchiveStreams = 8
 )
@@ -281,8 +281,8 @@ func listZipArchive(ctx context.Context, f *os.File, size int64) ([]proto.Archiv
 	if err != nil {
 		return nil, 0, errArchiveCorrupt("zip archive is damaged or unreadable")
 	}
-	entries := make([]proto.ArchiveEntry, 0, min(len(zr.File), MaxEntries))
-	seen := make(map[string]bool, min(len(zr.File), MaxEntries))
+	entries := make([]proto.ArchiveEntry, 0, min(len(zr.File), maxEntries))
+	seen := make(map[string]bool, min(len(zr.File), maxEntries))
 	unsafeCount := 0
 	for _, zf := range zr.File {
 		if err := ctx.Err(); err != nil {
@@ -299,8 +299,8 @@ func listZipArchive(ctx context.Context, f *os.File, size int64) ([]proto.Archiv
 		if seen[clean] {
 			continue
 		}
-		if len(entries) >= MaxEntries {
-			return nil, 0, errArchiveTooLarge(fmt.Sprintf("archive has more than %d entries", MaxEntries))
+		if len(entries) >= maxEntries {
+			return nil, 0, errArchiveTooLarge(fmt.Sprintf("archive has more than %d entries", maxEntries))
 		}
 		seen[clean] = true
 		mode := zf.FileInfo().Mode()
@@ -409,7 +409,7 @@ func listCompressedTarArchive(ctx context.Context, f *os.File, format string) ([
 }
 
 func listTarArchive(ctx context.Context, r io.Reader) ([]proto.ArchiveEntry, int, error) {
-	br := &budgetReader{r: r, limit: MaxTotalReadBytes}
+	br := &budgetReader{r: r, limit: maxTotalReadBytes}
 	tr := tar.NewReader(br)
 	entries := make([]proto.ArchiveEntry, 0, 64)
 	seen := make(map[string]bool)
@@ -447,8 +447,8 @@ func listTarArchive(ctx context.Context, r io.Reader) ([]proto.ArchiveEntry, int
 		if seen[clean] {
 			continue
 		}
-		if len(entries) >= MaxEntries {
-			return nil, 0, errArchiveTooLarge(fmt.Sprintf("archive has more than %d entries", MaxEntries))
+		if len(entries) >= maxEntries {
+			return nil, 0, errArchiveTooLarge(fmt.Sprintf("archive has more than %d entries", maxEntries))
 		}
 		seen[clean] = true
 		isSymlink := hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink
@@ -477,8 +477,8 @@ func listSevenZipArchive(ctx context.Context, f *os.File, size int64) ([]proto.A
 	if err != nil {
 		return nil, 0, mapArchiveReadErr(err)
 	}
-	entries := make([]proto.ArchiveEntry, 0, min(len(zr.File), MaxEntries))
-	seen := make(map[string]bool, min(len(zr.File), MaxEntries))
+	entries := make([]proto.ArchiveEntry, 0, min(len(zr.File), maxEntries))
+	seen := make(map[string]bool, min(len(zr.File), maxEntries))
 	unsafeCount := 0
 	for _, zf := range zr.File {
 		if err := ctx.Err(); err != nil {
@@ -495,8 +495,8 @@ func listSevenZipArchive(ctx context.Context, f *os.File, size int64) ([]proto.A
 		if seen[clean] {
 			continue
 		}
-		if len(entries) >= MaxEntries {
-			return nil, 0, errArchiveTooLarge(fmt.Sprintf("archive has more than %d entries", MaxEntries))
+		if len(entries) >= maxEntries {
+			return nil, 0, errArchiveTooLarge(fmt.Sprintf("archive has more than %d entries", maxEntries))
 		}
 		seen[clean] = true
 		fi := zf.FileInfo()
@@ -553,8 +553,8 @@ func listRarArchive(ctx context.Context, f *os.File) ([]proto.ArchiveEntry, int,
 		if seen[clean] {
 			continue
 		}
-		if len(entries) >= MaxEntries {
-			return nil, 0, errArchiveTooLarge(fmt.Sprintf("archive has more than %d entries", MaxEntries))
+		if len(entries) >= maxEntries {
+			return nil, 0, errArchiveTooLarge(fmt.Sprintf("archive has more than %d entries", maxEntries))
 		}
 		seen[clean] = true
 		isSymlink := hdr.LinkType != rardecode.LinkTypeNone || hdr.Mode()&fs.ModeSymlink != 0
@@ -919,7 +919,7 @@ func openZipEntryStream(f *os.File, resolved, revision string, size int64, wantE
 }
 
 func openTarEntryStream(ctx context.Context, f *os.File, r io.Reader, extraClosers []io.Closer, resolved, revision, wantEntry string) (*Stream, error) {
-	br := &budgetReader{r: r, limit: MaxTotalReadBytes}
+	br := &budgetReader{r: r, limit: maxTotalReadBytes}
 	tr := tar.NewReader(br)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -999,7 +999,7 @@ func openSevenZipEntryStream(f *os.File, resolved, revision string, size int64, 
 		if zf.UncompressedSize > uint64(MaxEntryBytes) {
 			return nil, errArchiveTooLarge(fmt.Sprintf("file exceeds the %d MB preview size limit", MaxEntryBytes>>20))
 		}
-		if streamPrefix[zf.Stream] > uint64(MaxTotalReadBytes) {
+		if streamPrefix[zf.Stream] > uint64(maxTotalReadBytes) {
 			return nil, errArchiveTooLarge("archive exceeds the maximum scan size limit")
 		}
 		rc, err := zf.Open()
@@ -1045,7 +1045,7 @@ func openRarEntryStream(ctx context.Context, f *os.File, resolved, revision, wan
 		}
 		if hdr.Solid && !hdr.UnKnownSize && hdr.UnPackedSize > 0 {
 			scanned += hdr.UnPackedSize
-			if scanned > MaxTotalReadBytes {
+			if scanned > maxTotalReadBytes {
 				return nil, errArchiveTooLarge("archive exceeds the maximum scan size limit")
 			}
 		}

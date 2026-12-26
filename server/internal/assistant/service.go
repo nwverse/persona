@@ -238,7 +238,7 @@ type Service struct {
 	a2aInTurn        inturn.Book[inTurnNote] // reports and chain cards for a conversation's next tool call (a2a_inturn.go)
 	history          durableHistoryRef       // durable conversation history, made on first use (logicalhistory_compat.go)
 	notifs           notificationBook        // the log's lock, records, quotes and delivery follow-ups (push_delivery_followup.go)
-	branches         logicalHistoryRef       // logical history and branches, made on first use (logical_calls.go)
+	branches         logicalHistoryRef       // logical history and branches (platform_host.go)
 	// agentDirs keeps each computer's hidden Agent folders (hidden_agent_dirs.go); nil: none.
 	agentDirs AgentDirs
 	// projectReview relays owner input and task events to the configured review session (project_review.go); nil: off.
@@ -303,12 +303,8 @@ type Service struct {
 	// startCandidates lists the presets a start-defaults rule can pick on a machine (start_candidates.go); nil: the
 	// built-in model-profile source. A dynamic candidates source is injected here without touching matching or retries.
 	startCandidates startCandidateSource
-	// modelsComponent is the models component (agents_start.go: models() reads it, and makes it for a Service a test
-	// builds as a literal).
-	modelsComponent atomic.Pointer[models.Component]
-	// viewsComponent is the views component (bus.go: viewsComp() reads it, and makes it for a Service a test
-	// builds as a literal).
-	viewsComponent atomic.Pointer[views.Component]
+	modelsComponent atomic.Pointer[models.Component] // platform_host.go: models()
+	viewsComponent  atomic.Pointer[views.Component]  // platform_host.go: viewsComp()
 	// todoCategoriesComponent is Smart Categories, optional to-do organization metadata (todocategories_wire.go:
 	// todoCategories() reads it, and makes it for a Service a test builds as a literal).
 	todoCategoriesComponent atomic.Pointer[categories.Component]
@@ -327,9 +323,8 @@ type Service struct {
 	// trans reaches the transcription contributions: the extensions' when they offer it (SetExtensions); nil: none
 	// (tests).
 	trans              exttranscribe.Transcribers
-	transcriptionReady transcriptionReadiness
-	dictationReady     dictationReadiness
-	dictationComp      dictationSocketRef // the dictation socket, made on first use (sockets.go)
+	transcriptionReady exttranscribe.Ready // whether a meeting and dictation can use them (meeting_transcription_settings.go)
+	dictationComp      dictationSocketRef  // the dictation socket, made on first use (sockets.go)
 	// heard is told when the owner speaks in a conversation (extensions.go ownerHeard): the extensions' when they
 	// listen; nil: none.
 	heard ownerHeard
@@ -836,6 +831,7 @@ func New(o Options) *Service {
 	s.trackRoutes()
 	s.captureRoutes() // captures/captures.go: quick capture
 	s.standingAuthorizationRoutes()
+	s.reactions().Routes(s.handle)
 	s.outboundMessageRoutes()
 	outboundcomposeadapt.RegisterDocBriefRoute(s.handle, s.outboundComposers)
 	s.ruleSuggestionRoutes()
@@ -961,6 +957,7 @@ func New(o Options) *Service {
 	s.models().LauncherImportRoutes()
 	s.models().LauncherHealthRoutes()
 	remoteimagehttp.Routes(s.handle, s.remoteImages, s.logf)
+	wireCoreComponents(s)
 	// Core routes form the reserved namespace for module routes. Runtime module access starts only after New returns.
 	s.loadModules(o.Modules, o.ModulesOff)
 	return s
@@ -1882,6 +1879,7 @@ func (s *Service) userSpokeText(ctx context.Context, r SessionRef, text string) 
 // the send's client_msg_id ("" from an older hub or a client that names none), which its session.assistant_sent
 // carries too. Exported for the integration tests (autonomy/integration), which have no bus to tell it over.
 func (s *Service) UserSpokeMessage(ctx context.Context, r SessionRef, text, clientMsgID string, countEngagement bool) {
+	s.reactions().Promote(ctx, r.MachineID, r.SessionID)
 	s.noteOrdinaryTurnStarted(ctx, r.SessionID)
 	s.rememberTaskCloseExcerpt(r, text)
 	s.rememberSessionActivity(ctx, r.MachineID, r.SessionID)
@@ -2080,6 +2078,9 @@ func (s *Service) SessionsChanged(ctx context.Context, d DeviceSessions) {
 	s.directionTreeSessions(d)          // an Agent of the direction tree may have moved (direction_tree.go)
 	s.agentNaming().SessionsChanged(d)
 	s.autoFresh().ObserveCompactions(d.MachineID, d.Sessions)
+	if ids := s.noteNodeSessionsOwned(d.MachineID, d.Sessions); len(ids) > 0 {
+		s.larkModule().AskSessionVerified(d.MachineID, ids)
+	}
 }
 func randomHex(n int) string {
 	b := make([]byte, n)

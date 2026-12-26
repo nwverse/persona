@@ -52,6 +52,9 @@ final class HubLink: Identifiable {
     }
 
     @ObservationIgnored lazy var uiPlacements = Self.placementReader(for: Self.placementScope)
+    #if os(iOS)
+    @ObservationIgnored let reactionSessions = ReactionSessions()
+    #endif
     private var placementsCredential: String?
 
     static func placementReader(for placementScope: AppleUIPlacementScope) -> UIPlacementReader {
@@ -129,9 +132,10 @@ final class HubLink: Identifiable {
         }
         // Bind edits to the authenticated route that supplied the owner and revision.
         let client = placementAPI
+        let host = Self.placementScope.wireHost
         let placements = UIPlacementHello(features: hello.features, owner: hello.readOnly ? nil : hello.uiPlacementsOwner)
         uiPlacements.hello(placements, write: { try await client.requestUIPlacements($0, hello: placements) }) {
-            try await client.requestUIPlacements(hello: placements)
+            try await client.requestUIPlacements(hello: placements, resolvedHost: host)
         }
     }
 
@@ -292,6 +296,9 @@ final class HubLink: Identifiable {
     /// Updates active socket and capability-gate pins in lockstep after an authenticated `wsHello` rotation.
     func syncActivePins(from previous: ServerConfig, to pin: HubTLSPin?, next: HubTLSPin?) {
         live.updateActivePins(pin, next: next)
+        #if os(iOS)
+        reactionSessions.syncActivePins(from: previous, to: pin, next: next)
+        #endif
         if var cap = surfaceCapabilitiesConfig, cap == previous {
             cap.spkiPin = pin
             cap.spkiPinNext = next
@@ -307,6 +314,9 @@ final class HubLink: Identifiable {
         let changed = f != features
         if changed { features = f }
         receiveUIPlacementsHello(hello)
+        #if os(iOS)
+        reactionSessions.reconnect(self)
+        #endif
         // The sources are read again when the hub's features change (a source coming or going changes `messaging`), or
         // while none is known; not on every reconnect.
         if changed || messagingSources.isEmpty { Task { await refreshMessagingSources() } }
@@ -411,11 +421,18 @@ private nonisolated final class HealthRelaySocketBox: @unchecked Sendable {
 
 extension APIClient {
     func requestUIPlacements(_ patch: UIPlacementPatch? = nil, hello: UIPlacementHello? = nil,
-                             privateManager: UIPlacementManagerID? = nil) async throws -> Data {
+                             privateManager: UIPlacementManagerID? = nil,
+                             resolvedHost: UIPlacementHost? = nil) async throws -> Data {
         do {
             let path = try privateManager.map(UIPlacementHello.privatePath) ?? UIPlacementHello.path
-            let view = privateManager == nil ? hello?.publicView : nil
-            return try await request(patch == nil ? "GET" : "PATCH", path, query: view.map { ["view": $0] } ?? [:],
+            var query: [String: String] = [:]
+            if privateManager == nil {
+                if let view = hello?.publicView { query["view"] = view }
+                if patch == nil, hello?.advertisesResolved == true, let resolvedHost {
+                    query["resolved"] = resolvedHost.rawValue
+                }
+            }
+            return try await request(patch == nil ? "GET" : "PATCH", path, query: query,
                                      body: patch, followRedirects: false)
         } catch let error as APIError {
             throw UIPlacementReader.HTTPFailure(status: error.status, code: error.code)

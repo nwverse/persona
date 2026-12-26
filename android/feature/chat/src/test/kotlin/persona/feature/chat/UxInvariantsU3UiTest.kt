@@ -15,7 +15,10 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -36,14 +39,10 @@ import persona.core.domain.tasks.SupervisionActivity
  * Wave 1 B4c (#40625) Android U3 Robolectric Compose coverage, strictly in memory (no screenshots or files):
  *
  * - A failed supervision activity renders Stopped, never Handled; a quiet finished round renders Handled.
- * - PINNED PRE-EXISTING ANDROID DEFECT (U3, P2): ExecutionPermissionBox renders the raw internal reason code
- *   `unverified` through AgentPermissionCopy.blockedReasonText (AgentPermissionViews.kt:82-90 and 128-136 ->
- *   designsystem_perm_reason_generic "Blocked by permission check: %1$s"). The copy should be owner-facing localized
- *   cause text like the Web/Apple/HarmonyOS unverified explanations. Flip this pin when the follow-up fix lands.
- * - PINNED PRE-EXISTING ANDROID DEFECT (U3, P2): an older/malformed supervision frame falls back to
- *   messageModel(raw).plain (SupervisionActivity.kt:103-105, ContentPresentation.kt:69-75), whose copied/shared
- *   plain text still contains the literal `<persona-supervision ... />` marker line. Flip this pin when the
- *   follow-up fix strips marker lines from the fallback body.
+ * - Unverified permission rows render plain owner-facing copy by cause (never the raw internal reason code
+ *   `unverified` or a cause code), and an owner-confirmable row offers an explicit plain confirmation action.
+ * - An older/malformed supervision frame renders its fallback body with self-closing and paired internal supervision
+ *   markers stripped and the owner-visible words kept.
  */
 @RunWith(AndroidJUnit4::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -86,7 +85,7 @@ class UxInvariantsU3UiTest {
         assertTrue(rule.onAllNodesWithText("Stopped", substring = true).fetchSemanticsNodes().isEmpty())
     }
 
-    @Test fun unverifiedPermissionRowShowsRawInternalReasonCodePin() {
+    @Test fun unverifiedPermissionRowShowsPlainOwnerCopyWithoutRawInternalCodes() {
         val choice = ExecutionPermissionChoice(
             effectiveMode = "",
             source = "launcher",
@@ -97,26 +96,83 @@ class UxInvariantsU3UiTest {
             reason = "unverified",
             overrideMode = null,
             revision = "rev-1",
+            requestedMode = "auto",
+            machineName = "Mac Studio",
+            launcher = "cc-wrap",
+            unverifiedCause = "agent_unknown",
         )
         assertTrue("an unverified row is blocked", choice.isBlocked)
+        assertFalse("a row without owner_confirmable is not confirmable", choice.ownerConfirmable)
         rule.setContent {
             PersonaTheme(style = AppStyle.Glass, darkTheme = false, reduceMotion = true) {
                 Column(Modifier.fillMaxWidth().background(PersonaTheme.palette.background).padding(Tokens.Space.l)) {
-                    ExecutionPermissionBox(choice = choice, enabled = true, onSelectMode = {}, testTagPrefix = "perm-u3-pin")
+                    ExecutionPermissionBox(choice = choice, enabled = true, onSelectMode = {}, testTagPrefix = "perm-u3")
                 }
             }
         }
         rule.waitForIdle()
-        // PIN: raw internal reason code is shown to the owner.
-        rule.onNodeWithText("Blocked by permission check: unverified", substring = true).assertIsDisplayed()
-        rule.onNodeWithTag("perm-u3-pin-blocked").assertExists()
-        assertTrue(
-            "PIN: no owner-facing unverified explanation is rendered yet",
-            rule.onAllNodesWithText("agent_unknown", substring = true).fetchSemanticsNodes().isEmpty(),
-        )
+        rule.onNodeWithText("Persona can\u2019t tell which Agent the launcher \u201ccc-wrap\u201d runs", substring = true, useUnmergedTree = true)
+            .assertIsDisplayed()
+        rule.onNodeWithText("Ask Persona to switch to a launcher it recognizes", substring = true, useUnmergedTree = true)
+            .assertExists()
+        rule.onNodeWithTag("perm-u3-blocked", useUnmergedTree = true).assertExists()
+        rule.onNodeWithTag("perm-u3-confirm", useUnmergedTree = true).assertDoesNotExist()
+        for (code in listOf("Blocked by permission check", "unverified", "agent_unknown")) {
+            assertTrue(
+                "raw internal code '$code' is not rendered",
+                rule.onAllNodesWithText(code, substring = true, useUnmergedTree = true).fetchSemanticsNodes().isEmpty(),
+            )
+        }
     }
 
-    @Test fun supervisionFallbackPlainTextKeepsRawMarkerPin() {
+    @Test fun ownerConfirmableUnverifiedRowShowsPlainCopyAndCallsOwnerConfirm() {
+        var confirmations = 0
+        val choice = ExecutionPermissionChoice(
+            effectiveMode = "",
+            source = "launcher",
+            roleLabel = null,
+            runtimeLine = null,
+            workspace = null,
+            allowedModes = emptyList(),
+            reason = "unverified",
+            overrideMode = null,
+            revision = "rev-1",
+            requestedMode = "auto",
+            machineName = "Mac Studio",
+            launcher = "cc-wrap",
+            unverifiedCause = "agent_unknown",
+            ownerConfirmable = true,
+        )
+        assertTrue(choice.isBlocked)
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, darkTheme = false, reduceMotion = true) {
+                Column(Modifier.fillMaxWidth().background(PersonaTheme.palette.background).padding(Tokens.Space.l)) {
+                    ExecutionPermissionBox(
+                        choice = choice,
+                        enabled = true,
+                        onSelectMode = {},
+                        testTagPrefix = "perm-u3-c",
+                        onConfirm = { confirmations++ },
+                    )
+                }
+            }
+        }
+        rule.waitForIdle()
+        rule.onNodeWithText("verify the requested permissions on Mac Studio.", substring = true, useUnmergedTree = true)
+            .assertIsDisplayed()
+        rule.onNodeWithText("Persona can\u2019t confirm which Agent will run on this computer.", substring = true, useUnmergedTree = true)
+            .assertExists()
+        rule.onNodeWithTag("perm-u3-c-confirm", useUnmergedTree = true).assertExists().performClick()
+        assertEquals(1, confirmations)
+        for (code in listOf("Blocked by permission check", "unverified", "agent_unknown")) {
+            assertTrue(
+                "raw internal code '$code' is not rendered",
+                rule.onAllNodesWithText(code, substring = true, useUnmergedTree = true).fetchSemanticsNodes().isEmpty(),
+            )
+        }
+    }
+
+    @Test fun supervisionFallbackRendersOwnerTextWithoutRawSupervisionMarker() {
         rule.setContent {
             PersonaTheme(style = AppStyle.Glass, darkTheme = false, reduceMotion = true) {
                 Box(Modifier.fillMaxWidth().background(PersonaTheme.palette.background).padding(Tokens.Space.l)) {
@@ -125,17 +181,16 @@ class UxInvariantsU3UiTest {
             }
         }
         rule.waitForIdle()
-        // The owner-relevant fallback body is displayed.
+        // The owner-relevant fallback body is displayed without any raw supervision marker.
+        rule.onNodeWithText("Supervision from an older hub", substring = true).assertIsDisplayed()
         rule.onNodeWithText("Check the fictional task.", substring = true).assertIsDisplayed()
-        // PIN: the fallback body is built from messageModel(raw).plain; the marker line remains in that plain text.
+        assertTrue(
+            "no raw supervision marker is rendered in the owner-visible fallback body",
+            rule.onAllNodesWithText("<persona-supervision", substring = true, useUnmergedTree = true)
+                .fetchSemanticsNodes().isEmpty(),
+        )
         val raw = "Supervision from an older hub\n<persona-supervision level=\"triage\" />\nCheck the fictional task."
-        assertTrue(
-            "PIN: raw supervision marker remains in the fallback plain text",
-            "<persona-supervision" in messageModel(raw).plain,
-        )
-        assertTrue(
-            "PIN: the raw supervision marker is currently rendered in the owner-visible fallback body",
-            rule.onAllNodesWithText("<persona-supervision", substring = true).fetchSemanticsNodes().isNotEmpty(),
-        )
+        assertFalse("raw supervision marker is stripped from the fallback plain text", "persona-supervision" in messageModel(raw).plain)
+        assertTrue("fallback plain text keeps the owner words", "Check the fictional task." in messageModel(raw).plain)
     }
 }

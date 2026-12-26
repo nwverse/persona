@@ -349,8 +349,13 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 		}
 	}()
 	e.Store.chatMu.Lock()
-	defer e.Store.chatMu.Unlock()
-	c, _, rv, err = e.Store.ingestStateView(src.Name(), sc)
+	chatLocked := true
+	defer func() {
+		if chatLocked {
+			e.Store.chatMu.Unlock()
+		}
+	}()
+	c, exists, rv, err = e.Store.ingestStateView(src.Name(), sc)
 	if err != nil {
 		return 0, err
 	}
@@ -410,7 +415,14 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 	if err := saveWindow(); err != nil {
 		e.logf("selection context of %s: %v", c.ID, err)
 	}
+	people := slices.Clone(c.People)
+	refreshGroupMembers := !exists && c.Kind == "group" && c.Name != ""
+	e.Store.chatMu.Unlock()
+	chatLocked = false
 	e.index(KindChat, c.ID, c.Name, c.Tagging, c.OneLine, c.LastAt)
+	if refreshGroupMembers {
+		e.refreshGroupMemberSummaries(people)
+	}
 	return len(lines), nil
 }
 
@@ -1055,7 +1067,9 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 		}
 		replay.summary = u.Summary
 		// The chat is read again under chatMu and only the user's fields change: what an ingest wrote meanwhile stays.
+		var prevName string
 		c, ok, err := e.Store.editChatAs(id, true, func(c *Chat) {
+			prevName = c.Name
 			tagUpdate(u, &c.Tagging)
 			applySensitiveCategories(uu.SensitiveCategories, &c.Tagging)
 			protectUpdate(u, &c.Tagging, le)
@@ -1108,6 +1122,9 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			}
 		}
 		e.index(KindChat, c.ID, c.Name, c.Tagging, c.OneLine, c.LastAt)
+		if c.Kind == "group" && c.Name != "" && c.Name != prevName {
+			e.refreshGroupMemberSummaries(c.People)
+		}
 		return c.ID, nil
 	case KindPerson:
 		if u.Status != "" && u.Status != "active" && u.Status != "ignored" && u.Status != "self" {

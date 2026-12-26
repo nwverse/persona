@@ -25,6 +25,7 @@ func (s *Service) Run(ctx context.Context) {
 	// Everything below is the assistant's own work, not a request: it borrows from the background pool, so a stuck
 	// loop cannot take the connections requests need (#18578). s.running stays unmarked for the work requests start.
 	ctx = db.Background(ctx)
+	go s.reactions().Run(ctx)
 	go placementusage.Retain(ctx, s.managerIdentity(), func() any { return s.store() })
 	if p := s.backgroundComponents.memoryProvenance; p != nil {
 		go p.RunPurges(ctx)
@@ -38,7 +39,7 @@ func (s *Service) Run(ctx context.Context) {
 	go s.a2aLoop(ctx)
 	go s.externalInboxLoop(ctx)
 	go s.resourceLoop(ctx)
-	go s.transcriptionReadyLoop(ctx)
+	go s.transcriptionReady.Loop(ctx, s.transcriptionSource())
 	go s.healthReminders(ctx)
 	go s.captureLoop(ctx) // optional captures module sort loop; absent without it
 	recoverCtx, cancel := context.WithTimeout(ctx, taskFailTimeout)

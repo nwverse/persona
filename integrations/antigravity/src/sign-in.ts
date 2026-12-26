@@ -95,11 +95,6 @@ async function readTokenFileState(
   }
 }
 
-export async function tokenFileStamp(agyDir: string): Promise<string | null> {
-  const state = await readTokenFileState(agyDir);
-  return state ? state.stamp : null;
-}
-
 // agy 1.6.4+ stores macOS Keychain credentials under account "antigravity-unified" alongside
 // ~/.gemini/antigravity-unified-session, while older releases use "antigravity". When both exist,
 // the marker chooses the active item; when only one exists, falling back on exit 44 avoids false sign-outs.
@@ -122,7 +117,8 @@ function kcRun(
   });
 }
 
-async function kcDates(
+/** The item's dates, read without its secret: a cheap check of whether the item was written at all. */
+export async function kcDates(
   opts: KeychainCommandOptions = {},
   env?: NodeJS.ProcessEnv | Record<string, string | undefined>,
 ): Promise<[string | null, string?, string?]> {
@@ -145,11 +141,6 @@ async function kcDates(
     }
   }
   return ["keychain:none"];
-}
-
-// The item's dates, read without its secret: a cheap check of whether the item was written at all.
-export async function keychainStamp(options?: KeychainCommandOptions): Promise<string | null> {
-  return (await kcDates(options))[0];
 }
 
 const hasResolvedIdentity = (stamp: string | undefined): stamp is string =>

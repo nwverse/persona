@@ -150,6 +150,7 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	add(account, advanced, low, "none", settings.CapabilityUsageKey)
 	add(account, experimental, medium, "choice:legacy", settings.ToolSurfaceKey)
 	assistant(advanced, medium, "int:2", "max_rework_rounds")
+	add(account, advanced, high, "int:3", settings.RelayMaxHopsKey)
 	add(account, experimental, medium, "empty:object", settings.ReworkEscalationKey)
 	add(account, advanced, medium, "empty:object", settings.TerminalCooldownKey, settings.KBRewritePacingKey)
 	add(account, advanced, medium, "empty:object", settings.ReportLinesKey)

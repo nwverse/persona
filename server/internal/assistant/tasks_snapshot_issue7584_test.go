@@ -239,8 +239,8 @@ func TestSnapshotListsAQuestionTodoOnceItsAskRecordIsPruned(t *testing.T) {
 	if err := s.keepAskTodo(ctx, askTodo{TodoID: wireids.TodoID(live), Questions: []string{"Which one?"}, AskedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	// Asked longer ago than askTodoKeep: saving the records drops it at once, as pruning would.
-	if err := s.keepAskTodo(ctx, askTodo{TodoID: wireids.TodoID(pruned), Questions: []string{"Old one?"}, AskedAt: time.Now().Add(-askTodoKeep - time.Hour)}); err != nil {
+	// Asked longer ago than askTodoKeep and already settled: saving the records drops it at once, as pruning would.
+	if err := s.keepAskTodo(ctx, askTodo{TodoID: wireids.TodoID(pruned), Questions: []string{"Old one?"}, AskedAt: time.Now().Add(-askTodoKeep - time.Hour), AnsweredAt: time.Now().Add(-askTodoKeep)}); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := s.askTodoOf(ctx, pruned); ok {

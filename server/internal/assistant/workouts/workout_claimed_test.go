@@ -7,7 +7,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 )
 
 type claimedWorkoutFake struct {
@@ -87,7 +90,7 @@ func claimedWorkoutRaw(t *testing.T) string {
 func TestClaimedWorkoutRetriesUncertainReceipt(t *testing.T) {
 	_, base := newFake(t)
 	h := &claimedWorkoutFake{fakeHost: base, commitErr: errors.New("plugin unavailable")}
-	c := New(h)
+	c := New(h, WithAuthority(h))
 	c.Routes()
 	raw := claimedWorkoutRaw(t)
 	w := uploadWorkoutRaw(t, h, raw)
@@ -115,7 +118,7 @@ func TestClaimedWorkoutRetriesUncertainReceipt(t *testing.T) {
 func TestClaimedWorkoutInvalidPayloadIsPermanent(t *testing.T) {
 	_, base := newFake(t)
 	h := &claimedWorkoutFake{fakeHost: base}
-	c := New(h)
+	c := New(h, WithAuthority(h))
 	c.Routes()
 	w := uploadWorkoutRaw(t, h, `{"id":"not-a-uuid"}`)
 	if w.Code != http.StatusBadRequest {
@@ -129,7 +132,7 @@ func TestClaimedWorkoutInvalidPayloadIsPermanent(t *testing.T) {
 func TestClaimedWorkoutKeepsOnlyFirstRawJSONValue(t *testing.T) {
 	_, base := newFake(t)
 	h := &claimedWorkoutFake{fakeHost: base}
-	c := New(h)
+	c := New(h, WithAuthority(h))
 	c.Routes()
 	raw := claimedWorkoutRaw(t)
 	w := uploadWorkoutRaw(t, h, raw+` {"trailing":true}`)
@@ -151,7 +154,7 @@ func TestClaimedWorkoutKeepsOnlyFirstRawJSONValue(t *testing.T) {
 func TestFrozenWorkoutIsRetryableWithoutTaskOrReceipt(t *testing.T) {
 	_, base := newFake(t)
 	h := &claimedWorkoutFake{fakeHost: base, frozen: true}
-	c := New(h)
+	c := New(h, WithAuthority(h))
 	c.Routes()
 	w := uploadWorkoutRaw(t, h, claimedWorkoutRaw(t))
 	if w.Code != http.StatusServiceUnavailable {
@@ -165,7 +168,7 @@ func TestFrozenWorkoutIsRetryableWithoutTaskOrReceipt(t *testing.T) {
 func TestClaimedDuplicateAfterTaskDeletionDoesNotRecreateTask(t *testing.T) {
 	_, base := newFake(t)
 	h := &claimedWorkoutFake{fakeHost: base}
-	c := New(h)
+	c := New(h, WithAuthority(h))
 	c.Routes()
 	raw := claimedWorkoutRaw(t)
 
@@ -192,7 +195,7 @@ func TestClaimedDuplicateAfterTaskDeletionDoesNotRecreateTask(t *testing.T) {
 func TestClaimedReceiptLookupFailureIsRetryableBeforeTaskCreation(t *testing.T) {
 	_, base := newFake(t)
 	h := &claimedWorkoutFake{fakeHost: base, lookupErr: errors.New("plugin unavailable")}
-	c := New(h)
+	c := New(h, WithAuthority(h))
 	c.Routes()
 	w := uploadWorkoutRaw(t, h, claimedWorkoutRaw(t))
 	if w.Code != http.StatusServiceUnavailable {
@@ -206,7 +209,7 @@ func TestClaimedReceiptLookupFailureIsRetryableBeforeTaskCreation(t *testing.T) 
 func TestClaimedCommitRaceRemovesOnlyTheTaskItCreated(t *testing.T) {
 	_, base := newFake(t)
 	h := &claimedWorkoutFake{fakeHost: base, duplicateNext: true}
-	c := New(h)
+	c := New(h, WithAuthority(h))
 	c.Routes()
 	if w := uploadWorkoutRaw(t, h, claimedWorkoutRaw(t)); w.Code != http.StatusOK {
 		t.Fatalf("race upload = %d %s", w.Code, w.Body.String())
@@ -217,7 +220,7 @@ func TestClaimedCommitRaceRemovesOnlyTheTaskItCreated(t *testing.T) {
 
 	// An existing task from an earlier accepted upload must survive a duplicate commit: it still has to run.
 	h = &claimedWorkoutFake{fakeHost: base}
-	c = New(h)
+	c = New(h, WithAuthority(h))
 	c.Routes()
 	if w := uploadWorkoutRaw(t, h, claimedWorkoutRaw(t)); w.Code != http.StatusOK {
 		t.Fatalf("initial upload = %d %s", w.Code, w.Body.String())
@@ -230,4 +233,56 @@ func TestClaimedCommitRaceRemovesOnlyTheTaskItCreated(t *testing.T) {
 	if len(h.sc.Tasks) != 1 {
 		t.Fatalf("duplicate commit removed the accepted task: %+v", h.sc.Tasks)
 	}
+}
+
+// TestWorkoutsAuthorityPortExplicitGates verifies that blocked workout writes and claimed receipt skipping flow
+// strictly through WithAuthority (never through implicit host type assertions) under concurrent calls.
+func TestWorkoutsAuthorityPortExplicitGates(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("EnsureClaimedTask blocked gate rejects concurrently", func(t *testing.T) {
+		_, base := newFake(t)
+		h := &claimedWorkoutFake{fakeHost: base, frozen: true}
+		c := New(h, WithAuthority(h))
+		var wg sync.WaitGroup
+		errs := make(chan error, 4)
+		for range 4 {
+			wg.Go(func() {
+				_, created, err := c.EnsureClaimedTask(ctx, "workout-w1", "w1", "Run", "Running", "{}")
+				if err == nil || created {
+					errs <- errors.New("expected blocked error")
+				}
+			})
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("blocked EnsureClaimedTask violation: %v", err)
+		}
+		if len(h.sc.Tasks) != 0 {
+			t.Fatalf("blocked EnsureClaimedTask wrote tasks: %+v", h.sc.Tasks)
+		}
+	})
+
+	t.Run("KeepReceipt skips legacy setting when claimed via explicit port", func(t *testing.T) {
+		_, base := newFake(t)
+		h := &claimedWorkoutFake{fakeHost: base}
+		c := New(h, WithAuthority(h))
+		if err := c.KeepReceipt(ctx, schedule.Task{ID: "workout-w2", WorkoutID: "w2"}); err != nil {
+			t.Fatalf("KeepReceipt claimed err = %v", err)
+		}
+		if h.receipt(t, "w2") {
+			t.Fatal("claimed KeepReceipt wrote legacy setting")
+		}
+	})
+
+	t.Run("omitting WithAuthority does not assert host", func(t *testing.T) {
+		_, base := newFake(t)
+		h := &claimedWorkoutFake{fakeHost: base, frozen: true}
+		c := New(h) // intentionally omit WithAuthority
+		_, created, err := c.EnsureClaimedTask(ctx, "workout-w3", "w3", "Run", "Running", "{}")
+		if err != nil || !created {
+			t.Fatalf("without WithAuthority, EnsureClaimedTask = created=%v err=%v; want created", created, err)
+		}
+	})
 }

@@ -121,9 +121,12 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		// Discard an in-flight result if deletion changed the source set.
 		// Rebuild it under the new fence within the original search budget.
 		for {
-			if scoped {
+			switch {
+			case scoped:
 				out, total, hitCount, ids, truncated, aliasExpanded, partial, stopReason, stopCause, err = e.SearchCoverageScopedContextOutcome(searchCtx, a.Query, a.Kind, messages, limit, skipPath, scrubText, skips...)
-			} else {
+			case len(skips) != 0: // profileSkip: the fixed outward policy
+				out, total, hitCount, ids, truncated, aliasExpanded, partial, stopReason, stopCause, err = e.SearchOutwardCoverageContextOutcome(searchCtx, a.Query, a.Kind, messages, limit, skipPath)
+			default:
 				out, total, hitCount, ids, truncated, aliasExpanded, partial, stopReason, stopCause, err = e.SearchCoverageContextOutcome(searchCtx, a.Query, a.Kind, messages, limit, skipPath, skips...)
 			}
 			if !errors.Is(err, memorypurge.ErrRevoked) || searchCtx.Err() != nil {
@@ -492,11 +495,10 @@ func (c *Component) retireMemory(ctx context.Context, e *kb.Engine, kind, id str
 	if project == nil {
 		return "", fmt.Errorf("%s: %w", id, kb.ErrNotFound)
 	}
-	authority, ok := c.host.(CallerAuthority)
-	if !ok {
+	if c.callerAuthority == nil {
 		return "", ErrRetireForbidden
 	}
-	facts, err := authority.RetireCallerFacts(ctx)
+	facts, err := c.callerAuthority.RetireCallerFacts(ctx)
 	if err != nil {
 		return "", err
 	}

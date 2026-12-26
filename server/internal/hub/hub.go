@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps/phonefallback"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/identity"
 	recoveryops "github.com/nwverse/persona/server/internal/operations/recovery"
@@ -77,7 +78,7 @@ type Hub struct {
 	// quiesce and assistantProc pause the hub's own writers for a Web
 	// development snapshot (quiesce.go).
 	quiesce       writeQuiescer
-	assistantProc assistantGate
+	assistantProc updateprogram.AssistantGate
 	healthMon     healthMonitor // readiness & four-threshold self-heal circuit (#18578)
 	// deviceFinishes: device sessions that ended while a snapshot paused
 	// writes, written on resume (devicesessions.go).
@@ -221,18 +222,17 @@ type Hub struct {
 
 	deletedConversationContent map[[2]string]bool // Manager/conversation transport tombstones; guarded by mu.
 
-	secret          secretState                         // secretkey.go
-	devtok          devTokens                           // device token lookups (devicetokens.go)
-	readonlyMu      sync.Mutex                          // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
-	viewLinks       viewLinkStore                       // short-lived read-only view link tokens (view_links.go)
-	shareIngress    shareIngress                        // anonymous admission limits; no sharing business state
-	sharingService  atomic.Pointer[publicshare.Sharing] // SHARE-1 stateful sharing/site takeover (lazy; see sharing_host.go)
-	review          reviewRuntimeState                  // isolated external snapshot review rate limits & IP salt (review_shares.go)
-	artifacts       artifactsRuntimeState               // published static pages runtime state (artifacts_*.go)
-	shareTurnProofs turnStartProofBook                  // short-lived one-time start proofs for delegated sharing claims
-	public          publicState                         // TLS identity, listener and advertised addresses (public.go)
-	sends           sendLog                             // messages being / just sent, by client_msg_id (send.go)
-	fresh           freshStarts                         // agents started for a todo without a prompt, until their first message (assistant_todos.go)
+	secret         secretState                         // secretkey.go
+	devtok         devTokens                           // device token lookups (devicetokens.go)
+	readonlyMu     sync.Mutex                          // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
+	viewLinks      viewLinkStore                       // short-lived read-only view link tokens (view_links.go)
+	shareIngress   shareIngress                        // anonymous admission limits; no sharing business state
+	sharingService atomic.Pointer[publicshare.Sharing] // SHARE-1 stateful sharing/site/delegation takeover (lazy; see sharing_host.go)
+	review         reviewRuntimeState                  // isolated external snapshot review rate limits & IP salt (review_shares.go)
+	artifacts      artifactsRuntimeState               // published static pages runtime state (artifacts_*.go)
+	public         publicState                         // TLS identity, listener and advertised addresses (public.go)
+	sends          sendLog                             // messages being / just sent, by client_msg_id (send.go)
+	fresh          freshStarts                         // agents started for a todo without a prompt, until their first message (assistant_todos.go)
 	// ext is what the hub keeps of the extensions, connectors and bots, the manager's (extensions_link.go).
 	ext   extLink
 	admin adminState // the admin UI (admin.go, docs/operations/admin.md)
@@ -320,21 +320,22 @@ func Run(ctx context.Context, b update.Build) error {
 	claimInherited() // before anything can start a process: runHub starts the manager before it listens (listen.go)
 	logger := log.New(os.Stderr, "", log.LstdFlags)
 	// An update that keeps failing goes back before anything else can fail, the config included (selfupdate.go).
-	boot := newUpdater(&Hub{build: b, version: b.Version, logger: logger})
-	updating, err := boot.boot()
+	boot := newPreHubBoot(b, logger, nil)
+	updating, err := boot.Recover()
 	if err != nil {
 		return fmt.Errorf("update recovery: %w", err)
 	}
-	cfg, err := boot.loadStartupConfig()
+	controlled := boot.ControlledBoot()
+	cfg, err := loadStartupConfig(controlled)
 	if err != nil {
-		if boot.controlledBoot != nil {
-			return boot.failedControlledStart(*boot.controlledBoot, err)
+		if controlled != nil {
+			return boot.FailedControlledStart(*controlled, err)
 		}
 		return err
 	}
-	err = runConfigured(ctx, b, cfg, updating, nil, boot.controlledBoot)
-	if err != nil && boot.controlledBoot != nil {
-		return boot.failedControlledStart(*boot.controlledBoot, err)
+	err = runConfigured(ctx, b, cfg, updating, nil, controlled)
+	if err != nil && controlled != nil {
+		return boot.FailedControlledStart(*controlled, err)
 	}
 	return err
 }

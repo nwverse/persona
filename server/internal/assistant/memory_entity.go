@@ -2,7 +2,7 @@ package assistant
 
 import (
 	"context"
-
+	"os"
 	"strings"
 	"time"
 
@@ -73,34 +73,42 @@ func (s *Service) entityMemorySection(ctx context.Context, machine, session, que
 }
 
 func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session, query string, dedup *memrecall.TurnDedup, personal bool) string {
-	if strings.TrimSpace(query) == "" {
-		return ""
-	}
-	if !personal {
+	if strings.TrimSpace(query) == "" || !personal {
 		return ""
 	}
 	f := s.assembleForConversation(ctx, session, memoryapp.RoleRecall)
 	f.Scene = f.Scene.WithQuery(query)
-	limit := memoryMainEntityMax
+	limit, legacyOpen := memoryMainEntityMax, f.Scene.InSpace() || memrecall.EntityRecallOpen(s.memoryEntityNonMainOn(ctx), s.isMain(ctx, session))
 	if f.Scene.InSpace() {
 		limit = memoryapp.SpaceEntityMax
-	} else if !memrecall.EntityRecallOpen(s.memoryEntityNonMainOn(ctx), s.isMain(ctx, session)) {
+	}
+	if !legacyOpen && !memrecall.MemoryRecallEnabled(os.Getenv) {
 		return ""
 	}
 	b := s.cachedExtensionMemoryBatch(ctx)
 	if dedup == nil {
 		dedup = s.standingTurnDedup(ctx, machine, session, b)
 	}
-	if f.Scene.InSpace() || memoryapp.SceneConfigured(s.memoryExtension) {
-		b = s.sceneBatch(ctx, f.Scene, true, b)
+	recall := s.unifiedRecallForTurn(ctx, machine, session, query, f, dedup)
+	if !legacyOpen && len(recall.Lines()) == 0 {
+		return ""
 	}
-	visible := s.nonSensitiveExtensionEntries(ctx, session, b, f)
-	section, delivered := f.Scene.Dynamic(visible, f.MemoryLang, limit, dedup, normalizeMemoryLine, func(e memoryExtensionEntry) string {
+	var visible []memoryExtensionEntry
+	if legacyOpen && !recall.SuppressLegacy() {
+		if f.Scene.InSpace() || memoryapp.SceneConfigured(s.memoryExtension) {
+			b = s.sceneBatch(ctx, f.Scene, true, b)
+		}
+		visible = s.nonSensitiveExtensionEntries(ctx, session, b, f)
+	}
+	section, delivered := f.Scene.DynamicWithRecall(recall, visible, f.MemoryLang, limit, dedup, normalizeMemoryLine, func(e memoryExtensionEntry) string {
 		if !f.MemoryCheck {
 			return ""
 		}
 		return e.Provenance(f.MemoryPlace, f.MemoryMain, f.MemoryLang)
 	}, func() []string {
+		if !legacyOpen {
+			return nil
+		}
 		return s.mainKBEntityStyleLines(ctx, machine, session, strings.ToLower(query), f.MemoryLang)
 	})
 	s.journalMemory(ctx, session, "", "entity", delivered)

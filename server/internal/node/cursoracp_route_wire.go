@@ -19,7 +19,7 @@ import (
 )
 
 func (n *Node) setCursorACP(on bool) {
-	n.cursorACPOff.Store(!on)
+	cursor.SwitchACP(&n.cursorACPOff, on, n.runtimePeer())
 }
 
 func (n *Node) setCursorDefaultPermissionMode(mode string) {
@@ -160,21 +160,21 @@ func (n *Node) tryStartCursorACP(ctx context.Context, host, inPane, resume, laun
 		return s, nil, true
 	}
 
-	switch rpcCode(err) {
-	case cursor.CodeACPAuthRequired:
+	code := rpcCode(err)
+	if code == cursor.CodeACPAuthRequired {
 		// Never fall back to terminal when Cursor CLI is simply not signed in.
 		return nil, err, true
-	case cursor.CodeACPUnavailable, cursor.CodeACPHandshakeFailed:
+	}
+	if cursor.ShouldFallbackStartError(code) {
 		// Automatically fall back to terminal ONLY when a local terminal engine is available.
 		if _, termErr := n.launcherFor(n.startKind(startCtx)); termErr == nil {
 			n.logf("cursor-acp start failed (%v); falling back to terminal", err)
 			return nil, nil, false
 		} else {
-			return nil, refusal(rpcCode(err), fmt.Sprintf("Cursor ACP failed (%s) and no local terminal engine is available (%v).", err.Error(), termErr), nil), true
+			return nil, refusal(code, fmt.Sprintf("Cursor ACP failed (%s) and no local terminal engine is available (%v).", err.Error(), termErr), nil), true
 		}
-	default:
-		return nil, err, true
 	}
+	return nil, err, true
 }
 
 func (n *Node) cursorPreCompactPath() string {
@@ -302,16 +302,10 @@ func (h nodeCursorBridgeHost) CursorAssistantSessionCwd(sessionID string) string
 	return st.Cwd
 }
 func (h nodeCursorBridgeHost) IsAuthoritativeCursorAssistantSession(sessionID string) bool {
-	if !h.n.cursorACPEnabled() || h.n.state == nil {
+	if !h.n.cursorACPEnabled() || h.n.state == nil || !cursor.IsAuthoritativeAssistantID(sessionID) {
 		return false
 	}
 	sessionID = strings.TrimSpace(sessionID)
-	if sessionID == "" || strings.HasPrefix(sessionID, cursor.AssistantPendingPrefix) {
-		return false
-	}
-	if _, ok := cursor.ECursorACPUUIDFromID(sessionID); !ok {
-		return false
-	}
 	st, ok := h.n.state.get(sessionID)
 	return ok && st.RuntimeAssistant && (st.Launcher == "" || st.Launcher == cursorAgent) &&
 		strings.TrimSpace(st.Pane) == "" && st.Origin != originInbox && len(st.Guest) == 0 && st.GuestKind == "" && st.GuestRoomID == ""
@@ -375,7 +369,7 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 		}
 		s, err := n.runtimeStartWith(ctx, h, startParams)
 		if err != nil {
-			return "", err
+			return "", cursor.AssistantError(ctx, err)
 		}
 		if id = strings.TrimSpace(s.SessionID); id == "" {
 			return "", errors.New("cursor-acp returned empty session id")
@@ -415,10 +409,10 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 		OK     bool `json:"ok"`
 		Queued bool `json:"queued"`
 	}
-	err = h.peer.Call(cctx, "session.send", cursor.BuildAssistantSendParams(id, text, live, images, callerModeExplicit, mode, resolvedModel, eff), &res)
+	err = h.peer.Call(cctx, "session.send", cursor.BuildAssistantSendParams(ctx, id, text, live, images, callerModeExplicit, mode, resolvedModel, eff), &res)
 	cancel()
 	if err != nil {
-		return "", err
+		return "", cursor.AssistantError(ctx, err)
 	}
 	commit()
 	if n.state != nil {

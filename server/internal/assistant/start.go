@@ -933,7 +933,7 @@ func (s *Service) startRuns(ctx context.Context, machine, launcher string) (stri
 	old := announces && s.devs.Has(machine) && !nodes.NodeAnnounced(machine, nodeproto.StartSessionID)
 	old = old || launcher == "codex" && !s.nodeAnnounced(machine, nodeproto.VisitorCodex)
 	return s.models().VisitorStartLauncher(ctx, machine, launcher, m.Engine, old, announces && nodes.NodeAnnounced(machine, nodeproto.VisitorPiStart),
-		announces && nodes.NodeAnnounced(machine, nodeproto.VisitorBinding), announces && nodes.NodeAnnounced(machine, nodeproto.VisitorGivenID))
+		announces && nodes.NodeAnnounced(machine, nodeproto.VisitorBinding), func(capability string) bool { return announces && nodes.NodeAnnounced(machine, capability) })
 }
 
 // startConversation starts a new conversation of the assistant's own (the background supervisor's, a scheduled task's,
@@ -1147,11 +1147,7 @@ func (s *Service) startMainLocked(ctx context.Context, p StartParams) (proto.Ses
 			}
 		} else if err := s.models().ModelPickRefusal(ctx, s.settings(ctx).MachineID, carried.Launcher, s.models().RequestCtxLang(ctx), true); err != nil {
 			// Ordinary carried picks keep the existing one-refusal behavior. An external choice is retained for retry.
-			s.dropCarriedPick(ctx, handoff)
-			if !models.StoredPickRefused(err) {
-				err = models.RefusePick(http.StatusBadRequest, err) // it can't run assistant chats
-			}
-			return proto.Session{}, err
+			return proto.Session{}, models.HandleCarriedPickRefusal(err, func() { s.dropCarriedPick(ctx, handoff) }) // it can't run assistant chats
 		}
 		p.Launcher, p.Model, p.Effort = carried.Launcher, carried.Model, carried.Effort
 	}
@@ -1883,8 +1879,7 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 		s.autonomyEngine().PutContentTaint(params, s.autonomyEngine().ContentTaintFor(s.canonical(p.MachineID), p.SessionID, time.Now()))
 	case err == nil && p.Human: // a paired device can also vouch for handoffUserTurn
 		s.clearExternalWatchWake(p.SessionID)
-		s.autonomyEngine().ClearExternalDataTurnForHumanSend(s.canonical(p.MachineID), p.SessionID, id, text, time.Now())
-		s.autonomyEngine().AttachOwnerClearParam(params, text)
+		s.autonomyEngine().PrepareOwnerSend(s.canonical(p.MachineID), p.SessionID, id, text, params, time.Now())
 		s.humanSent.note(p.SessionID, id, sent)
 		if !p.ReplyInput && p.ShareTurnToken != "" && p.Caller != nil && p.Caller.OwnerSubject != "" {
 			s.humanSent.noteShareTurn(p.SessionID, id, sharedelegation.NewTurnToken(p.ShareTurnToken, p.Caller.Issuer, p.Caller.OwnerSubject))
@@ -1910,6 +1905,12 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 		}
 	}
 	if err == nil && said {
+		if owner {
+			if err := s.releasePushes(ctx, p.SessionID); err != nil {
+				return nil, err
+			}
+		}
+		s.reactions().Carry(ctx, p, owner, own, marked, hasContent, params)
 		if owner && (p.Human || p.ReplyInput || p.ChannelOwner) && !marked && id != "" {
 			sharedelegation.RecordAssistantOwnerText(ctx, s.store(), p.MachineID, p.SessionID, id, text)
 			finalText, _ := params["text"].(string)
@@ -1917,15 +1918,12 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 		}
 		s.clearDeliveryFollowupTurn(p.SessionID)
 		s.setConversationOriginDevice(p.SessionID, string(p.OriginDeviceID))
-	}
-	if err == nil && said && owner {
-		if err := s.releasePushes(ctx, p.SessionID); err != nil {
-			return nil, err
-		}
-		s.endHeldChannelRuns(p.MachineID, p.SessionID)
-		s.ownerInterjects(p.SessionID, params)
-		if clarifyingCardOf(ctx) == "" && hasContent {
-			clarifyFlow.DetachPendingOnOwnerMessage(clarifyPortFor(s), p.MachineID, p.SessionID)
+		if owner {
+			s.endHeldChannelRuns(p.MachineID, p.SessionID)
+			s.ownerInterjects(p.SessionID, params)
+			if clarifyingCardOf(ctx) == "" && hasContent {
+				clarifyFlow.DetachPendingOnOwnerMessage(clarifyPortFor(s), p.MachineID, p.SessionID)
+			}
 		}
 	}
 	return params, err
@@ -1987,8 +1985,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 	if err := s.putInboxPermissionMode(ctx, p.MachineID, p.SessionID, params, origin, originKnown); err != nil {
 		return nil, false, err
 	}
-	delete(params, "categories") // only the manager may attest conversation categories, including on early returns
-	delete(params, "categories_unknown")
+	startops.DropCategories(params) // only the manager may attest conversation categories, including on early returns
 	text, _ := params["text"].(string)
 	own := !contextTagRe.MatchString(text)
 	params["is_main"] = false
@@ -2016,6 +2013,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 		}
 	}
 	s.putConversationCategories(ctx, p.MachineID, p.SessionID, params)
+	params["lang"] = string(s.appLang(ctx, p.Lang)) // the node words a signed-out Cursor's turn in it; older nodes ignore it
 	// sendModel has successful early returns for native and external picks. Attach mode provenance at their common
 	// exit too; on an error the params are not sent. Inbox keeps its dedicated policy, and guests returned above.
 	inputMode, _ := params["permission_mode"].(string)
@@ -2066,7 +2064,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 		if errors.As(err, &other) {
 			return nil, false, other.RpcError(s.appLang(ctx, p.Lang)) // 409 launcher_other_kind, with the kinds for the app
 		}
-		if models.StoredPickRefused(err) {
+		if models.PassThroughPickError(err) {
 			return nil, false, err // the conversation's pick is out of scope or gone: its code goes to the app (model_pick.go)
 		}
 		return nil, false, badRequest(err, s.appLang(ctx, p.Lang)) // a typed model that is no id is the app's user's to read

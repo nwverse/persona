@@ -71,6 +71,24 @@ func (s *Service) logicalTarget(ctx context.Context, machine, launcher string) (
 	return s.checkLogicalTarget(ctx, machine, launcher, "")
 }
 
+// segmentEngine says which engine a launcher runs on machine.
+func (s *Service) segmentEngine(ctx context.Context, machine string) func(string) (string, error) {
+	return func(launcher string) (string, error) {
+		target, err := s.logicalTarget(ctx, machine, launcher)
+		return target.Engine, err
+	}
+}
+
+// followsDefault is whether conversation session on machine follows its model purpose's default, and that purpose.
+func (s *Service) followsDefault(ctx context.Context, machine, session string) (follows bool, purpose string) {
+	cfg, purposeMachine := s.settings(ctx), machine
+	main := cfg.Main != "" && session == cfg.Main && s.sameConversationMachine(session, cfg.mainRouteMachine(), machine)
+	if main {
+		purposeMachine = cfg.mainRouteMachine()
+	}
+	return main || s.supervisionRoleOf(ctx, session).IsLeader() || s.isBackground(ctx, session) || s.isTaskConversation(ctx, machine, session) || s.startedByTask(session) || s.models().FollowsDefaults(ctx, machine, session), s.conversationModelPurpose(ctx, purposeMachine, session)
+}
+
 // logicalEngine is the execution identity the node resolves for launcher and whether it prepares a segment.
 func (s *Service) logicalEngine(ctx context.Context, machine, launcher string) (string, bool, error) {
 	target, err := s.logicalTarget(ctx, machine, launcher)
@@ -297,11 +315,7 @@ func (s *Service) logicalUpdatePick(ctx context.Context, session string, change 
 	if !ok {
 		return false, nil
 	}
-	handled, picked, err := (logicalSwitches{s: s}).updateSegmentPick(ctx, st, session, change)
-	if handled && err == nil && picked {
-		s.models().DropFollowMark(ctx, session)
-	}
-	return handled, err
+	return (logicalSwitches{s: s}).updateSegmentPick(ctx, st, session, change)
 }
 
 // logicalSwitches is the single-conversation switch owner behind convswitch.ConversationSwitch.
@@ -386,77 +400,68 @@ func (l logicalSwitches) Apply(ctx context.Context, q convswitch.ConditionalSwit
 // updatePick commits a single conversation's pick change directly through the switch owner (for switched
 // segments) or the epoch-1 original pick store, avoiding bidirectional callbacks through models.UpdateModelPick.
 func (l logicalSwitches) updatePick(ctx context.Context, id string, change func(models.ModelPick, bool) (*models.ModelPick, bool)) error {
-	modelsNow := l.s.models()
 	if st, ok := l.st.(logicalPickStore); ok {
-		handled, picked, err := l.updateSegmentPick(ctx, st, id, change)
-		if handled {
-			if err == nil && picked {
-				modelsNow.DropFollowMark(ctx, id)
-			}
+		if handled, err := l.updateSegmentPick(ctx, st, id, change); handled {
 			return err
 		}
 	}
-	return modelsNow.CommitOriginalModelPick(ctx, id, change)
+	return l.s.models().CommitOriginalModelPick(ctx, id, change)
 }
 
 // updateSegmentPick is the single writer to SetConversationPick for switched conversations (active segment
 // ordinal > 1). Unswitched conversations return handled=false so the epoch-1 pick book owns them.
-func (l logicalSwitches) updateSegmentPick(ctx context.Context, st logicalPickStore, session string, change func(models.ModelPick, bool) (*models.ModelPick, bool)) (handled, picked bool, err error) {
+func (l logicalSwitches) updateSegmentPick(ctx context.Context, st logicalPickStore, session string, change func(models.ModelPick, bool) (*models.ModelPick, bool)) (bool, error) {
 	c, err := convswitch.PickRoot(ctx, st, l.s.logicalHistory().PhysicalDevices(), models.PickMachine(ctx), session, func() (string, bool, error) {
 		return l.s.lookupConversationMachine(ctx, l.s.settings(ctx), session, 0)
 	})
 	if err != nil {
-		return true, false, err
+		return true, err
 	}
 	if c == nil {
-		return false, false, nil
+		return false, nil
 	}
 	a, ok := c.Active()
 	if !ok || a.Ordinal == 1 {
-		return false, false, nil
+		return false, nil
 	}
 	route := c.Route(a.ID)
 	old := models.ModelPick{MachineID: c.MachineID, Launcher: a.Launcher, Model: a.Model, Effort: a.Effort, Runtime: route.Runtime, Channel: route.Channel}
 	next, changed := change(old, true)
 	if !changed {
-		return true, false, nil
+		return true, nil
 	}
-	picked = next != nil
+	picked := next != nil
 	if next == nil {
-		cfg := l.s.settings(ctx)
-		main, purposeMachine := cfg.Main != "" && session == cfg.Main && l.s.sameConversationMachine(session, cfg.mainRouteMachine(), c.MachineID), c.MachineID
-		if main {
-			purposeMachine = cfg.mainRouteMachine()
-		}
-		follows := main || l.s.supervisionRoleOf(ctx, session).IsLeader() || l.s.isBackground(ctx, session) || l.s.isTaskConversation(ctx, c.MachineID, session) || l.s.startedByTask(session) || l.s.models().FollowsDefaults(ctx, c.MachineID, session) || models.FollowDefaultsReset(ctx)
-		r := l.s.models().ResetLogicalPick(ctx, l.s.conversationModelPurpose(ctx, purposeMachine, session), follows, c.MachineID, a.MachineID, a.Launcher, a.Engine, route.Runtime, route.Channel, func(launcher string) (string, error) {
-			t, err := l.s.logicalTarget(ctx, a.MachineID, launcher)
-			return t.Engine, err
-		})
+		follows, purpose := l.s.followsDefault(ctx, c.MachineID, session)
+		follows = follows || models.FollowDefaultsReset(ctx)
+		r := l.s.models().ResetLogicalPick(ctx, purpose, follows, c.MachineID, a.MachineID, a.Launcher, a.Engine, route.Runtime, route.Channel, l.s.segmentEngine(ctx, a.MachineID))
 		if models.RemovedLauncherPrune(ctx) && !follows && r.Launcher == a.Launcher {
-			return true, false, nil
+			return true, nil
 		}
 		next = &r
 	}
 	if !l.s.sameConversationMachine(session, next.MachineID, c.MachineID) {
-		return true, false, db.ErrConversationEpoch
+		return true, db.ErrConversationEpoch
 	}
 	if picked || next.Launcher != a.Launcher {
 		target, err := l.s.logicalTarget(ctx, a.MachineID, next.Launcher)
 		if err != nil {
-			return true, false, err
+			return true, err
 		}
 		if target.Engine != a.Engine || l.s.models().LeavesPrivateProfile(ctx, old, *next) {
-			return true, false, logicalRefusal(ctx, "explicit_switch_required") // a handoff, never a pick every send refuses
+			return true, logicalRefusal(ctx, "explicit_switch_required") // a handoff, never a pick every send refuses
 		}
 	}
 	if err = st.SetConversationPick(ctx, c.MachineID, session, c.Epoch, db.ConversationPick{Switch: models.SwitchPick(ctx), Launcher: next.Launcher, Runtime: next.Runtime, Channel: next.Channel, Model: next.Model, Effort: next.Effort}); err != nil {
-		return true, false, err
+		return true, err
+	}
+	if picked {
+		l.s.models().DropFollowMark(ctx, session)
 	}
 	l.s.logicalHistory().LogicalChanged()
 	l.s.publish(ctx)
 	l.s.resumeSetupRelays(ctx, "", session, true)
-	return true, picked, nil
+	return true, nil
 }
 
 func (l logicalSwitches) Observe(ctx context.Context, k convswitch.OperationKey) (convswitch.Receipt, error) {
@@ -1560,28 +1565,16 @@ func (s *Service) drainLogicalInput(ctx context.Context, st logicalhistory.Logic
 		return err
 	}
 	if a.Ordinal > 1 {
-		// Execution choices were resolved against the source when this input was
-		// queued. Only its content/provenance travels; the activated target owns
-		// launcher/model/permission and process-specific configuration.
-		for _, key := range []string{"launcher", "model", "effort", "permission_mode", "config_dir", "model_fingerprint", "proc_fingerprint", "runtime", "external", "exec"} {
-			delete(queued.Params, key)
-		}
-		queued.Params["launcher"], queued.Params["model"], queued.Params["effort"], queued.Params["permission_mode"] = a.Launcher, a.Model, a.Effort, a.PermissionMode
 		route := c.Route(a.ID)
-		s.withSwitchExec(ctx, queued.Params, logicalSwitchRequest{Runtime: route.Runtime, Channel: route.Channel, Model: a.Model, Effort: a.Effort})
-		// Fingerprinted like the preparation and a direct send: a choice that no longer checks goes on as before
-		// rather than holding the queue.
-		if a.Model == "" && !proto.IsExternalLauncher(a.Launcher) {
-			delete(queued.Params, "model")
-			purpose := s.conversationModelPurpose(ctx, c.MachineID, c.SessionID)
-			if err := models.PreservePermissionMode(queued.Params, func() error { return s.models().ApplyModel(ctx, purpose, queued.Params) }); err != nil {
+		pick := models.ModelPick{Launcher: a.Launcher, Runtime: route.Runtime, Channel: route.Channel, Model: a.Model, Effort: a.Effort}
+		follows, purpose := s.followsDefault(ctx, c.MachineID, c.SessionID)
+		follows = follows && !s.schedule().KeepsFollowupModel(ctx, c.MachineID, c.SessionID, queued.Params)
+		if s.models().QueuedSegmentSend(ctx, purpose, c.MachineID, c.SessionID, a.MachineID, pick, a.Engine, a.PermissionMode, follows, queued.Params, s.segmentEngine(ctx, a.MachineID)) {
+			s.withSwitchExec(ctx, queued.Params, logicalSwitchRequest{Runtime: route.Runtime, Channel: route.Channel, Model: a.Model, Effort: a.Effort})
+			// Fingerprinted like the preparation and a direct send.
+			if err := s.fingerprintSegmentTurn(ctx, queued.Params); err != nil {
 				s.logf("[%s] %s: queued input's segment model: %v", c.MachineID, short(c.SessionID), err)
 			}
-			if _, set := queued.Params["model"]; !set {
-				queued.Params["model"] = ""
-			}
-		} else if err := s.fingerprintSegmentTurn(ctx, queued.Params); err != nil {
-			s.logf("[%s] %s: queued input's segment model: %v", c.MachineID, short(c.SessionID), err)
 		}
 		s.putSegmentProcessPolicies(ctx, c, queued.Params, h.Clear)
 		// The active segment's mode is inherited state, not the queued caller's explicit choice. A Claude segment uses

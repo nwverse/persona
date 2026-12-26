@@ -104,6 +104,7 @@ type logicalHistoryPorts struct {
 	PublishSoon                 func()
 	AppendFeedItem              func(ctx context.Context, id string, once bool, conversation, kind, ref string, body any, at time.Time) (assistantwire.FeedItem, bool, error)
 	SetSessions                 func(machine string, list []proto.Session)
+	SetSessionsFromNode         func(machine string, list []proto.Session)
 	InOrder                     func(fn func())
 	ForgetSearchRefusals        func()
 	PhysicalCall                func(ctx context.Context, basis logicalhistory.PhysicalBasis, epoch int64, lease *logicalhistory.HeldLease, machine, method string, params any) (json.RawMessage, error)
@@ -111,8 +112,89 @@ type logicalHistoryPorts struct {
 }
 
 // NewLogicalHistory constructs logical history and its write core on the root's narrow ports. The same adapter implements
-// both the frozen read Host and the separate WritePort.
+// both the frozen read Host and the separate WritePort. SetSessionsFromNode is optional and falls back to SetSessions.
 func NewLogicalHistory(base platform.Base, routes platform.Routes, p LogicalHistoryPorts, opts ...logicalhistory.Option) *logicalhistory.Component {
+	requirePorts("NewLogicalHistory",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"CachedFeed", p.CachedFeed != nil},
+		portCheck{"Canonical", p.Canonical != nil},
+		portCheck{"ConversationAvailable", p.ConversationAvailable != nil},
+		portCheck{"Handoff", p.Handoff != nil},
+		portCheck{"HiddenFromExtension", p.HiddenFromExtension != nil},
+		portCheck{"HistoryAnswer", p.HistoryAnswer != nil},
+		portCheck{"HistoryRewound", p.HistoryRewound != nil},
+		portCheck{"Hub", p.Hub != nil},
+		portCheck{"IsMain", p.IsMain != nil},
+		portCheck{"ListedSession", p.ListedSession != nil},
+		portCheck{"LogicalChanged", p.LogicalChanged != nil},
+		portCheck{"LogicalConversation", p.LogicalConversation != nil},
+		portCheck{"LogicalRewind", p.LogicalRewind != nil},
+		portCheck{"MissingTranscript", p.MissingTranscript != nil},
+		portCheck{"PhysicalDevices", p.PhysicalDevices != nil},
+		portCheck{"PresentFeed", p.PresentFeed != nil},
+		portCheck{"RawFeed", p.RawFeed != nil},
+		portCheck{"ReadPhysical", p.ReadPhysical != nil},
+		portCheck{"Refusal", p.Refusal != nil},
+		portCheck{"SupersedeQuotes", p.SupersedeQuotes != nil},
+		portCheck{"Supervises", p.Supervises != nil},
+		portCheck{"UnwrittenSegmentReadable", p.UnwrittenSegmentReadable != nil},
+		portCheck{"DeviceLayer", p.DeviceLayer != nil},
+		portCheck{"Epoch", p.Epoch != nil},
+		portCheck{"PhysicalSameMachine", p.PhysicalSameMachine != nil},
+		portCheck{"PhysicalAliases", p.PhysicalAliases != nil},
+		portCheck{"PhysicalLogicalIndex", p.PhysicalLogicalIndex != nil},
+		portCheck{"LogicalCall", p.LogicalCall != nil},
+		portCheck{"LogicalCaller", p.LogicalCaller != nil},
+		portCheck{"NodeRequest", p.NodeRequest != nil},
+		portCheck{"NodeAnswer", p.NodeAnswer != nil},
+		portCheck{"NodeEvent", p.NodeEvent != nil},
+		portCheck{"Tool", p.Tool != nil},
+		portCheck{"ModuleRuntime", p.ModuleRuntime != nil},
+		portCheck{"Models", p.Models != nil},
+		portCheck{"Schedule", p.Schedule != nil},
+		portCheck{"ActiveSupervisor", p.ActiveSupervisor != nil},
+		portCheck{"SupervisionRoleOf", p.SupervisionRoleOf != nil},
+		portCheck{"SupervisionRuntimeRefusal", p.SupervisionRuntimeRefusal != nil},
+		portCheck{"ElicitationReachable", p.ElicitationReachable != nil},
+		portCheck{"PendingInteractions", p.PendingInteractions != nil},
+		portCheck{"SettingsMachineID", p.SettingsMachineID != nil},
+		portCheck{"SegmentsEnabled", p.SegmentsEnabled != nil},
+		portCheck{"GuestOf", p.GuestOf != nil},
+		portCheck{"Followed", p.Followed != nil},
+		portCheck{"MachinePhysicallyOffline", p.MachinePhysicallyOffline != nil},
+		portCheck{"ReadNotedSpaces", p.ReadNotedSpaces != nil},
+		portCheck{"TrackStrictness", p.TrackStrictness != nil},
+		portCheck{"DirectionClearFacts", p.DirectionClearFacts != nil},
+		portCheck{"LogicalTargetCheck", p.LogicalTargetCheck != nil},
+		portCheck{"UnlistedSessionMissing", p.UnlistedSessionMissing != nil},
+		portCheck{"FleetInteraction", p.FleetInteraction != nil},
+		portCheck{"FleetInteractionLive", p.FleetInteractionLive != nil},
+		portCheck{"PersistentOwnerProposal", p.PersistentOwnerProposal != nil},
+		portCheck{"ReservedCardError", p.ReservedCardError != nil},
+		portCheck{"BusError", p.BusError != nil},
+		portCheck{"ConversationInputHandoff", p.ConversationInputHandoff != nil},
+		portCheck{"RelayReleaseUnstartedTurn", p.RelayReleaseUnstartedTurn != nil},
+		portCheck{"QueuedFor", p.QueuedFor != nil},
+		portCheck{"DrainIfIdle", p.DrainIfIdle != nil},
+		portCheck{"DrainLogicalInput", p.DrainLogicalInput != nil},
+		portCheck{"WakeRelaysFor", p.WakeRelaysFor != nil},
+		portCheck{"AdoptLogicalSwitchSource", p.AdoptLogicalSwitchSource != nil},
+		portCheck{"AdvanceLogicalSwitch", p.AdvanceLogicalSwitch != nil},
+		portCheck{"AfterLogicalSwitchCancel", p.AfterLogicalSwitchCancel != nil},
+		portCheck{"ExpireLogicalSwitch", p.ExpireLogicalSwitch != nil},
+		portCheck{"LogicalSwitchTail", p.LogicalSwitchTail != nil},
+		portCheck{"LogicalSwitchRejectedNotice", p.LogicalSwitchRejectedNotice != nil},
+		portCheck{"HistoryWake", p.HistoryWake != nil},
+		portCheck{"HistorySignal", p.HistorySignal != nil},
+		portCheck{"PublishSoon", p.PublishSoon != nil},
+		portCheck{"AppendFeedItem", p.AppendFeedItem != nil},
+		portCheck{"SetSessions", p.SetSessions != nil},
+		portCheck{"InOrder", p.InOrder != nil},
+		portCheck{"ForgetSearchRefusals", p.ForgetSearchRefusals != nil},
+		portCheck{"PhysicalCall", p.PhysicalCall != nil},
+		portCheck{"Now", p.Now != nil},
+	)
 	h := logicalHistoryHost{Base: base, Routes: routes, logicalHistoryPorts: p}
 	return logicalhistory.New(h, h, opts...)
 }
@@ -397,6 +479,14 @@ func (h logicalHistoryHost) AppendFeedItem(ctx context.Context, id string, once 
 }
 
 func (h logicalHistoryHost) SetSessions(machine string, list []proto.Session) {
+	h.logicalHistoryPorts.SetSessions(machine, list)
+}
+
+func (h logicalHistoryHost) SetSessionsFromNode(machine string, list []proto.Session) {
+	if h.logicalHistoryPorts.SetSessionsFromNode != nil {
+		h.logicalHistoryPorts.SetSessionsFromNode(machine, list)
+		return
+	}
 	h.logicalHistoryPorts.SetSessions(machine, list)
 }
 

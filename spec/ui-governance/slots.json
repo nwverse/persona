@@ -141,7 +141,7 @@
         "web/src/App.tsx": {
           "containers": ["App", "Shell", "SidePanelHost", "PhoneToasts", "ShortcutHelp"],
           "builders": ["SidebarPeek", "SplitStage", "Palette", "ToastLift", "NewAgent", "ShortcutHelpDialog"],
-          "bindings": ["Toasts", "SidebarRowHoverHost", "SidePanelHost", "IncomingCallHost", "ShortcutHelp", "NewWorktreeHost", "CloseAgentLauncher", "CloseSpaceHost", "ForwardHost", "WorktreeActionsHost", "TextLookupHost", "NodePrompt", "ShellLive", "SingleChatSplitDropDock", "BackgroundAiPage"]
+          "bindings": ["Toasts", "SidebarRowHoverHost", "SidePanelHost", "IncomingCallHost", "ShortcutHelp", "NewWorktreeHost", "CloseAgentLauncher", "CloseSpaceHost", "ForwardHost", "WorktreeActionsHost", "TextLookupHost", "NodePrompt", "ShellLive", "SingleChatSplitDropDock"]
         },
         "web/src/views/shell/root-overlays.ts": {"builders": ["Views", "Globals"]},
         "web/src/core/ShellSlots.tsx": {"containers": ["ShellLive"]},
@@ -502,6 +502,14 @@
       "adapter": "swiftui",
       "binding": {
         "apple/Persona/Views/RootView.swift": {"containers": ["AssistantRootTab", "AgentsRootTab", "MessagesRootTab", "InboxRootTab", "SettingsRootTab"]}
+      }
+    },
+    {
+      "client": "ios",
+      "surface": "settings-appearance",
+      "adapter": "swiftui",
+      "binding": {
+        "apple/Persona/Views/Settings/AppearanceSettingsView.swift": {"containers": ["AppearanceSection"], "bindings": ["hideInlinePaste"]}
       }
     },
     {

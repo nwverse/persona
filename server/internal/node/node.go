@@ -881,6 +881,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	if n.keeper() != nil {
 		defer n.handOverAssistants() // last, once nothing of this connection runs (assistant_keep.go)
 	}
+	defer n.withdraws.looks.Open(ctx)() // nothing of this connection reads transcripts once it has ended
 	n.logical = n.execution().Connect(ctx)
 	defer n.logical.Release()
 	n.sessionConfigReady = make(chan struct{})
@@ -917,7 +918,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	n.peer.TrackReplies = n.reload != nil || assistantwire.HotHandoverEnabled()
 	// A tool call whose caller went away (the assistant's turn stopped, a hook killed) ends on the hub too: an
 	// approval it was waiting on is withdrawn, not left to run the call when allowed later (#2597).
-	n.peer.Cancels = map[string]bool{"mcp.call": true, "state.load": true, assistantwire.NodeInTurn: true}
+	n.peer.Cancels = map[string]bool{"mcp.call": true, "state.load": true, assistantwire.NodeInTurn: true, assistantwire.NodeToolErrorRecall: true}
 	n.peer.OnRequest = n.handle
 	n.peer.BufferNotify = n.resident.HandoverHold().BufferNotifyFunc(&n.mgrEpoch)
 	n.streams = streams.New(n.peer.Notify)
@@ -1542,7 +1543,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		ClientMsgID      string                        `json:"client_msg_id"`
 		AtItemID         string                        `json:"at_item_id"` // session.fork: the reply to branch off at
 		Side             bool                          `json:"side"`       // session.fork: a side chat with text as its question (fork_side.go)
-		Lang             string                        `json:"lang"`       // session.fork with side and assistant.compact: the interface language
+		Lang             string                        `json:"lang"`       // session.fork with side, assistant.compact and session.send (Cursor's sign-in notice only): the interface language
 		Refresh          bool                          `json:"refresh"`    // launchers.models/list: ask again, not the kept list
 		CacheOnly        bool                          `json:"cache_only"` // launchers.list: read the last completed shell discovery without waiting
 		Purpose          string                        `json:"purpose"`    // launchers.models/check: assistant runs outside the Agent engine
@@ -1599,8 +1600,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 	}
 	if p.VisitorBind != "" {
-		if !p.Visitor || p.Guest != nil || p.ResumeSessionID != "" || !(method == "assistant.send" && p.NewSessionID != "" && p.SessionID == "" ||
-			method == "session.start" && p.Host == proto.HostAgy && p.SessionID != "" && p.InPane == "") {
+		if !p.Visitor || p.Guest != nil || p.ResumeSessionID != "" || !(method == "assistant.send" && p.NewSessionID != "" && p.SessionID == "" || method == "session.start" && p.Host == proto.HostAgy && p.SessionID != "" && p.InPane == "") {
 			return nil, nodekit.ErrVisitorMismatch
 		}
 		ctx = nodekit.WithVisitorBinding(ctx, p.VisitorBind)
@@ -2902,6 +2902,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				}
 			}()
 		}
+		requestedHost := p.Host
 		if p.ResumeSessionID != "" && p.Host == "" {
 			resumeCtx, err := n.forkTerminal(n.withResumeHost(ctx, p.ResumeSessionID), p.ResumeSessionID)
 			if err != nil {
@@ -3027,7 +3028,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 			work.runtime, work.runtimeModel = h, cmp.Or(rp.Model, model)
 		}
-		if p.VisitorRuntime != "" && (isDesktopLauncher(p.Launcher) || isCodexAppLauncher(p.Launcher)) {
+		if p.ResumeSessionID == "" && rp.SessionID != "" {
+			if err := n.checkReadonlySessionIDReplayRoute(ctx, p.Host, p.Launcher, p.AgentType, rp.SessionID); err != nil {
+				return nil, err
+			}
+		}
+		if p.VisitorRuntime != "" && (isDesktopLauncher(p.Launcher) || isCodexAppLauncher(p.Launcher) || p.VisitorRuntime == opencodeRuntimeID) {
 			return nil, nodekit.ErrVisitorMismatch
 		}
 		if work.runtime != nil {
@@ -3068,8 +3074,20 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				return n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 			}
 		}
-		if err := n.checkStartHost(p.Host); err != nil {
-			return nil, err
+		startHostErr := n.checkStartHost(p.Host)
+		if method == "session.start" && p.ResumeSessionID != "" {
+			if err := n.checkReadonlyResumeHost(requestedHost, p.ResumeSessionID); err != nil {
+				return nil, err
+			}
+		}
+		if startHostErr != nil && !(p.Host == proto.HostAgy && p.ResumeSessionID != "" && runtimeextras.ReadonlyResumeHostMatchesAgy(n.enforcedReadonlyRuntimeOf(p.ResumeSessionID))) {
+			return nil, startHostErr
+		}
+		if method == "session.start" && p.ResumeSessionID != "" {
+			if s, instead, err, handled := n.runtimeResume(withStartHost(ctx, p.Host), rp); handled {
+				res, err := n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
+				return withInstead(res, err, instead)
+			}
 		}
 		ctx = withStartHost(ctx, p.Host)
 		if _, ok := engineRuntimes[n.startKind(ctx)]; ok { // the start's host is a runtime (Paseo): it is its (runtimecontrol.go)
@@ -3473,7 +3491,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 					}
 					// The assistant branch returns before sendCompacting, so carry compact_if_full into assistantSend.
 					msgCtx = runtimeextras.WithAgyMigrateAuthMode(compactbeforeinput.WithExplicit(msgCtx, opts.CompactIfFull), params)
-					_, err := n.assistantSend(withStoppedBackgroundTasks(withSkillOwner(msgCtx, p.SkillOwner), p.StoppedBackgroundTasks), p.SessionID, assistantCwd, p.Launcher, p.Text, p.Images, "", p.Effort, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, Visitor: p.Visitor, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: interject, Interactive: p.Interactive, TUISubmitConfirm: p.TUISubmitConfirm}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions).withSessionProfile(p.SessionProfile, p.SystemPrompt))
+					_, err := n.assistantSend(withStoppedBackgroundTasks(withSkillOwner(cursor.WithNoticeLang(msgCtx, i18n.Lang(p.Lang)), p.SkillOwner), p.StoppedBackgroundTasks), p.SessionID, assistantCwd, p.Launcher, p.Text, p.Images, "", p.Effort, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, Visitor: p.Visitor, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: interject, Interactive: p.Interactive, TUISubmitConfirm: p.TUISubmitConfirm}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions).withSessionProfile(p.SessionProfile, p.SystemPrompt))
 					return err
 				}
 				if err := runtimeextras.ApplyAgyNativeMigrateFromContext(runtimeextras.WithAgyMigrateAuthMode(ctx, params), false, true, nil); err != nil {

@@ -125,6 +125,7 @@ type indexState struct {
 
 // searchIndex is a store's index.
 type searchIndex struct {
+	hybrid v2Cache
 	// update: one writer at a time (UpdateSearchIndex), for the whole of its run. A run takes the state it starts
 	// from and keeps its own manifest and log length from there on (indexUpdate), so a search that reads the index
 	// from disk again while it runs (reload: the index was removed under both) changes nothing the run reads.
@@ -146,6 +147,8 @@ type searchIndex struct {
 	// content remembers recent files' content digests and the stat that produced them, so a metadata-only rewrite
 	// can avoid tokenization and a new index entry. Only UpdateSearchIndex accesses it, under update.
 	content map[string]indexedContent
+	// Unlike the pending flag, this changes on every purge, even before an update.
+	purgeEpoch atomic.Uint64
 	// hook is nil but in a test, which sets it before the store is used: it is called at the moments named below
 	// (name: the file of the archive the moment is about, if one), for the test to do there what another process or
 	// goroutine can do at such a moment and no test could otherwise time.
@@ -679,7 +682,22 @@ func (s *Store) SearchIndexWanted() bool { return s.search.purge.Load() || !s.Se
 // SearchIndexPurge has the next update drop at once every entry that is not of a file as it is now: called after
 // text was deleted on purpose (a source forgotten, retention, a recording or project deleted), so the index does
 // not keep what the knowledge base no longer has.
-func (s *Store) SearchIndexPurge() { s.search.purge.Store(true) }
+func (s *Store) SearchIndexPurge() {
+	// Invalidate the view and the writer handoff under the same lock
+	// used for admission and publication.
+	cache := &s.search.hybrid
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	s.search.purgeEpoch.Add(1)
+	if cache.purged != nil {
+		close(cache.purged)
+		cache.purged = nil
+	}
+	s.search.purge.Store(true)
+	clear(cache.slots[:])
+	cache.sources = nil
+	cache.bytes = 0
+}
 
 // DiscardSearchIndex removes the rebuildable FTS cache after a durable
 // purge. Its old segments can contain terms from removed artifacts.

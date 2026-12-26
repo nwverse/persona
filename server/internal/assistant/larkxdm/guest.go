@@ -21,15 +21,9 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// fullSessionThreadBinder is the optional root-side route binding. The core Host surface stays narrow; the
-// assistant root adapter implements it to attach the full-session conversation to the owner channel thread.
-type fullSessionThreadBinder interface {
-	BindFullSessionThread(ctx context.Context, chatID, rootID, machine, session string) bool
-}
-
-func bindFullSessionThread(ctx context.Context, h Host, chatID, rootID, machine, session string) {
-	if b, ok := h.(fullSessionThreadBinder); ok {
-		b.BindFullSessionThread(ctx, chatID, rootID, machine, session)
+func (s *Service) bindFullSessionThread(ctx context.Context, chatID, rootID, machine, session string) {
+	if s.threadBinder != nil {
+		s.threadBinder.BindFullSessionThread(ctx, chatID, rootID, machine, session)
 	}
 }
 
@@ -95,7 +89,18 @@ type larkxDMBook struct {
 	mu      sync.Mutex
 	loaded  bool
 	records map[string]*record
+
+	// handovers holds, by conversation and request (handoverKey), the hand-over of each request that is under way in
+	// Start. It lives in memory only (a restart ends every hand-over) and has its own lock, taken after mu when both
+	// are, so a hand-over's end never waits for mu.
+	hmu       sync.Mutex
+	handovers map[string]*handover
 }
+
+// handover is one Start of a request under way; done closes when it returns, however it ends.
+type handover struct{ done chan struct{} }
+
+func handoverKey(conversation, request string) string { return conversation + "\x00" + request }
 
 func (b *larkxDMBook) load(ctx context.Context, h Host) error {
 	if b.loaded {
@@ -169,31 +174,76 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		tuple, _ := json.Marshal([]string{senderID, chatID, threadRoot})
 		k = "group:" + hash(string(tuple))
 	}
+	// Explicit workspace research grants keep their isolated research guest path even when FullSession is on.
+	fullSession := turn.FullSession && turn.WorkspaceRevision == ""
 	b := s.larkxDMBook()
-	b.mu.Lock()
-	if err := b.load(ctx, h); err != nil {
-		b.mu.Unlock()
-		return tellRefusal(ctx, h, turn, "", RecordsUnavailable(err))
-	}
-	rec := b.records[k]
-	if rec != nil && rec.RequestID == requestID && rec.Started && (rec.State == stateAsked || rec.State == stateSent) {
+	// replayed, under b.mu, finishes a repeated hand-over of a request that already started: it retries the topic
+	// binding (after an earlier binding write failed) and never starts the turn twice. It unlocks b.mu when true.
+	replayed := func() bool {
+		rec := b.records[k]
+		if rec == nil || rec.RequestID != requestID || !rec.Started || (rec.State != stateAsked && rec.State != stateSent) {
+			return false
+		}
 		full, machineID, sessionID := rec.FullSession, rec.MachineID, rec.SessionID
 		b.mu.Unlock()
-		// A repeated hand-over after an earlier binding write failed retries the topic binding; the turn itself is
-		// already running and must not start twice.
 		if full && sessionID != "" {
-			bindFullSessionThread(ctx, h, chatID, threadRoot, machineID, sessionID)
+			s.bindFullSessionThread(ctx, chatID, threadRoot, machineID, sessionID)
 		}
-		return nil
+		return true
 	}
+	// One hand-over of a request runs at a time. Another hand-over of the same request (the manager hands it over again
+	// when its call timed out) waits for that one to end, under its own context, and then decides again: it replays a
+	// request that started and retries one that did not, so it neither starts a request twice nor gives up on a start
+	// that failed.
+	hk := handoverKey(k, requestID)
+	for {
+		b.mu.Lock()
+		if err := b.load(ctx, h); err != nil {
+			b.mu.Unlock()
+			return tellRefusal(ctx, h, turn, "", RecordsUnavailable(err))
+		}
+		if replayed() {
+			return nil
+		}
+		b.hmu.Lock()
+		other := b.handovers[hk]
+		if other == nil {
+			break
+		}
+		b.hmu.Unlock()
+		b.mu.Unlock()
+		select {
+		case <-other.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	mine := &handover{done: make(chan struct{})}
+	if b.handovers == nil {
+		b.handovers = map[string]*handover{}
+	}
+	b.handovers[hk] = mine
+	b.hmu.Unlock()
+	defer func() {
+		b.hmu.Lock()
+		if b.handovers[hk] == mine { // by request: a later request's hand-over is never ended here
+			delete(b.handovers, hk)
+		}
+		b.hmu.Unlock()
+		close(mine.done)
+	}()
+	b.mu.Unlock()
+	// The owner's switch is read once for the turn: its record and every start it makes use this one decision. The
+	// switch and this computer's name are read after the replay check, which needs neither, and outside the book's
+	// lock: either read may wait on the settings store.
+	unrestricted := fullSession && s.unrestrictedEnabled(ctx)
 	machine := h.MachineID(ctx)
+	b.mu.Lock()
+	rec := b.records[k]
 	idleHours := turn.IdleHours
 	if idleHours <= 0 {
 		idleHours = 24
 	}
-	// Explicit workspace research grants keep their isolated research guest path even when FullSession is on.
-	fullSession := turn.FullSession && turn.WorkspaceRevision == ""
-	unrestricted := fullSession && s.unrestrictedEnabled(ctx)
 	checkSession := ""
 	if rec != nil && rec.SessionID != "" && rec.MachineID != "" {
 		busy := rec.State == stateAsked && requestID != rec.RequestID && time.Since(rec.At) < 10*time.Minute
@@ -323,7 +373,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 				purpose = models.PurposeLarkxGuest
 			}
 		}
-		actualSession, err = h.StartGuest(ctx, machine, session, k, prompt, tools, purpose, fullSession)
+		actualSession, err = h.StartGuest(ctx, machine, session, k, prompt, tools, purpose, fullSession, unrestricted)
 	} else {
 		err = h.SendOnce(ctx, machine, map[string]any{"session_id": session, "text": prompt, "client_msg_id": "larkxdm:" + requestID})
 		var mismatch *rpc.Error
@@ -342,7 +392,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 			b.mu.Unlock()
 			session = freshID
 			rotated = true
-			actualSession, err = h.StartGuest(ctx, machine, freshID, k, renderFullPrompt(false), nil, models.PurposeLarkxGuest, true)
+			actualSession, err = h.StartGuest(ctx, machine, freshID, k, renderFullPrompt(false), nil, models.PurposeLarkxGuest, true, unrestricted)
 		}
 	}
 	if err != nil {
@@ -380,7 +430,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	}
 	b.mu.Unlock()
 	if changed && err != nil {
-		if wh, ok := h.(WorkspaceHost); !ok || !wh.StopGuestSession(context.WithoutCancel(ctx), machine, actualSession) {
+		if wh, ok := s.workspaceHost(); !ok || !wh.StopGuestSession(context.WithoutCancel(ctx), machine, actualSession) {
 			h.Logf("larkx dm: could not stop an unbound visitor thread: %v", err)
 		}
 		return tellRefusal(ctx, h, turn, session, err)
@@ -391,7 +441,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		// when the visitor asked inside one, otherwise the request id that roots the answer topic. The host re-checks
 		// that the session is a real full Persona session before writing the owner channel route; a failure here
 		// never blocks the visitor turn, and the next request retries the binding.
-		bindFullSessionThread(ctx, h, chatID, threadRoot, machine, session)
+		s.bindFullSessionThread(ctx, chatID, threadRoot, machine, session)
 	}
 	h.Audit(ctx, "triggered", "", turn, session)
 	return nil
@@ -458,6 +508,8 @@ func (r *record) unrestricted(id string) bool {
 	return r.fullSession(id) && r.Unrestricted
 }
 
+// unrestrictedEnabled reports the owner's switch for full DM sessions through the installed policy, under ctx; no
+// policy means off. Start reads it once for a turn.
 func (s *Service) unrestrictedEnabled(ctx context.Context) bool {
 	s.policyMu.RLock()
 	policy := s.unrestricted

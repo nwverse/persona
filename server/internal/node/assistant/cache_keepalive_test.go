@@ -338,20 +338,146 @@ func TestCacheWarmBreakerCooldownAndIsolation(t *testing.T) {
 type fakeWarmStore struct {
 	mu      sync.Mutex
 	breaker CacheWarmBreaker
+	entries map[string]*fakeWarmEntry
 }
 
-func (s *fakeWarmStore) Lock()                         { s.mu.Lock() }
-func (s *fakeWarmStore) Unlock()                       { s.mu.Unlock() }
-func (s *fakeWarmStore) Now() time.Time                { return s.breaker.Now() }
-func (s *fakeWarmStore) PruneBreakers(now time.Time)   { s.breaker.Prune(now) }
-func (s *fakeWarmStore) Entries() map[string]WarmEntry { return nil }
-func (s *fakeWarmStore) Entry(string) WarmEntry        { return nil }
-func (s *fakeWarmStore) FinishCheck(string, WarmEntry) {}
-func (s *fakeWarmStore) SetEnabled(enabled bool)       { s.breaker.SetEnabled(enabled) }
+func (s *fakeWarmStore) Lock()                       { s.mu.Lock() }
+func (s *fakeWarmStore) Unlock()                     { s.mu.Unlock() }
+func (s *fakeWarmStore) Now() time.Time              { return s.breaker.Now() }
+func (s *fakeWarmStore) PruneBreakers(now time.Time) { s.breaker.Prune(now) }
+
+// Entries mirrors the real adapter: the caller (SweepCacheWarm) already holds
+// the store lock.
+func (s *fakeWarmStore) Entries() map[string]WarmEntry {
+	out := make(map[string]WarmEntry, len(s.entries))
+	for id, e := range s.entries {
+		out[id] = e
+	}
+	return out
+}
+func (s *fakeWarmStore) Entry(id string) WarmEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.entries[id]
+	if e == nil {
+		return nil
+	}
+	return e
+}
+func (s *fakeWarmStore) FinishCheck(id string, e WarmEntry) {
+	s.mu.Lock()
+	if fe, ok := e.(*fakeWarmEntry); ok {
+		fe.checking = false
+	}
+	s.mu.Unlock()
+	if fe, ok := e.(*fakeWarmEntry); ok {
+		fe.doneOnce.Do(func() { close(fe.done) })
+	}
+}
+func (s *fakeWarmStore) SetEnabled(enabled bool) { s.breaker.SetEnabled(enabled) }
 func (s *fakeWarmStore) Bypassed(r WarmRoute, st string) bool {
 	return s.breaker.Bypassed(r, st)
 }
-func (s *fakeWarmStore) RetireEntry(string, WarmEntry) {}
+func (s *fakeWarmStore) RetireEntry(id string, e WarmEntry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.entries[id] == e {
+		delete(s.entries, id)
+	}
+}
+
+// seed registers an entry the way BindEntry does and returns it for assertions.
+func (s *fakeWarmStore) seed(id, launcher, stamp string, exec modelswitch.Execution, proxy WarmProxy) *fakeWarmEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := &fakeWarmEntry{
+		launcher: launcher,
+		stamp:    stamp,
+		exec:     exec,
+		proxy:    proxy,
+		done:     make(chan struct{}),
+	}
+	if s.entries == nil {
+		s.entries = map[string]*fakeWarmEntry{}
+	}
+	s.entries[id] = e
+	return e
+}
+
+type fakeWarmProxy struct {
+	mu        sync.Mutex
+	baseURL   string
+	tripped   bool
+	discarded bool
+	forgets   int
+	inputs    int
+	confirms  []string
+	ticks     []fakeWarmTick
+}
+
+type fakeWarmTick struct {
+	now    time.Time
+	policy *assistantwire.CacheKeepalive
+	idle   bool
+}
+
+func (p *fakeWarmProxy) BaseURL() string { return p.baseURL }
+func (p *fakeWarmProxy) Input() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.inputs++
+}
+func (p *fakeWarmProxy) Confirm(v string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.confirms = append(p.confirms, v)
+}
+func (p *fakeWarmProxy) Forget() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.forgets++
+}
+func (p *fakeWarmProxy) Close()          {}
+func (p *fakeWarmProxy) CloseListener()  {}
+func (p *fakeWarmProxy) Discarded() bool { return p.discarded }
+func (p *fakeWarmProxy) Tripped() bool   { return p.tripped }
+func (p *fakeWarmProxy) Tick(_ context.Context, now time.Time, policy *assistantwire.CacheKeepalive, idle bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.ticks = append(p.ticks, fakeWarmTick{now: now, policy: policy, idle: idle})
+}
+
+func (p *fakeWarmProxy) snapshot() (forgets int, ticks []fakeWarmTick) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.forgets, append([]fakeWarmTick(nil), p.ticks...)
+}
+
+type fakeWarmEntry struct {
+	launcher string
+	stamp    string
+	exec     modelswitch.Execution
+	proxy    WarmProxy
+	checking bool
+	done     chan struct{}
+	doneOnce sync.Once
+}
+
+func (e *fakeWarmEntry) Launcher() string                 { return e.launcher }
+func (e *fakeWarmEntry) Stamp() string                    { return e.stamp }
+func (e *fakeWarmEntry) Execution() modelswitch.Execution { return e.exec }
+func (e *fakeWarmEntry) Proxy() WarmProxy                 { return e.proxy }
+func (e *fakeWarmEntry) Checking() bool                   { return e.checking }
+func (e *fakeWarmEntry) SetChecking(v bool)               { e.checking = v }
+
+func waitFakeCheck(t *testing.T, e *fakeWarmEntry) {
+	t.Helper()
+	select {
+	case <-e.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("sweep check did not finish")
+	}
+}
 
 type fakeWarmRuntime struct {
 	agent           string
@@ -384,11 +510,33 @@ type fakeCacheWarmDeps struct {
 	stamp      string
 	logs       []string
 
-	mu            sync.Mutex
-	proc          Proc
-	subagent      bool
-	rememberedErr string
-	stopped       int
+	mu               sync.Mutex
+	proc             Proc
+	subagent         bool
+	rememberedErr    string
+	stopped          int
+	decisionLauncher string
+	decision         modelswitch.Execution
+	decisionKnown    bool
+	visitorSession   bool
+	routerSession    bool
+	forgotten        []string
+	starts           []warmStart
+	binds            []warmBind
+	lastExec         modelswitch.Execution
+	proxySeq         atomic.Int32
+}
+
+type warmStart struct {
+	id        string
+	launcher  string
+	execution modelswitch.Execution
+}
+
+type warmBind struct {
+	id       string
+	launcher string
+	stamp    string
 }
 
 func (d *fakeCacheWarmDeps) Home() string { return d.home }
@@ -485,23 +633,40 @@ func (d *fakeCacheWarmDeps) StopAndWaitOne(Proc) int {
 	return 0
 }
 func (d *fakeCacheWarmDeps) AssistantModelDecision(context.Context, string) (string, modelswitch.Execution, bool) {
-	return "", modelswitch.Execution{}, false
+	return d.decisionLauncher, d.decision, d.decisionKnown
 }
-func (d *fakeCacheWarmDeps) IsVisitorSession(string) bool { return false }
-func (d *fakeCacheWarmDeps) IsRouterSession(string) bool  { return false }
+func (d *fakeCacheWarmDeps) IsVisitorSession(string) bool { return d.visitorSession }
+func (d *fakeCacheWarmDeps) IsRouterSession(string) bool  { return d.routerSession }
 func (d *fakeCacheWarmDeps) ExecutionFingerprint(string, modelswitch.Execution) string {
 	return d.stamp
 }
-func (d *fakeCacheWarmDeps) OriginToolPolicy(string) string      { return "" }
 func (d *fakeCacheWarmDeps) LocalSessionProc(string) Proc        { return nil }
 func (d *fakeCacheWarmDeps) RuntimeSessionID(string) bool        { return false }
 func (d *fakeCacheWarmDeps) RuntimeStatus(string) (string, bool) { return "", false }
 func (d *fakeCacheWarmDeps) RuntimeActiveCompaction(string) bool { return false }
-func (d *fakeCacheWarmDeps) ForgetCacheWarm(string)              {}
-func (d *fakeCacheWarmDeps) StartCacheWarmWith(string, string, string, string, string, Compaction, modelswitch.Execution, bool) (WarmProxy, string, string) {
-	return nil, "", ""
+func (d *fakeCacheWarmDeps) ForgetCacheWarm(id string) {
+	d.mu.Lock()
+	d.forgotten = append(d.forgotten, id)
+	d.mu.Unlock()
+	if e := d.store.Entry(id); e != nil {
+		e.Proxy().Forget()
+	}
 }
-func (d *fakeCacheWarmDeps) BindEntry(string, WarmProxy, string, string) {}
+func (d *fakeCacheWarmDeps) StartCacheWarmWith(id, launcher, _, _, _ string, _ Compaction, e modelswitch.Execution, _ bool) (WarmProxy, string, string) {
+	d.mu.Lock()
+	d.starts = append(d.starts, warmStart{id: id, launcher: launcher, execution: e})
+	d.lastExec = e
+	d.mu.Unlock()
+	proxy := &fakeWarmProxy{baseURL: fmt.Sprintf("http://127.0.0.1:%d/proxy", 20000+d.proxySeq.Add(1))}
+	return proxy, "", ""
+}
+func (d *fakeCacheWarmDeps) BindEntry(id string, p WarmProxy, launcher, stamp string) {
+	d.mu.Lock()
+	d.binds = append(d.binds, warmBind{id: id, launcher: launcher, stamp: stamp})
+	exec := d.lastExec
+	d.mu.Unlock()
+	d.store.seed(id, launcher, stamp, exec, p)
+}
 func (d *fakeCacheWarmDeps) Logf(format string, args ...any) {
 	d.logs = append(d.logs, fmt.Sprintf(format, args...))
 }

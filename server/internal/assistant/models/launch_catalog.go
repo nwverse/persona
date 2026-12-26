@@ -494,13 +494,33 @@ func (c *Component) hydrateExecDeclTarget(
 			items := make([]assistantwire.LiveLauncherInput, 0, len(list))
 			delete(d.readonlyUnsupported, machine)
 			delete(d.enforcedReadonlyRuntimes, machine)
-			hasEnforcedAgy := !hostRuntime && !proto.IsEngineHost(effHost) && slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Agent == "agy" && l.EnforceReadonly })
-			if hasEnforcedAgy {
-				d.enforcedReadonlyRuntimes[machine] = execAdd(d.enforcedReadonlyRuntimes[machine], "agy")
+			// The same per-row source split as inbox_readonly_preflight.go: an engine host's own entries run under the
+			// engine contract (only their explicit unsupported claim counts); entries appended from other runtimes
+			// must claim enforcement in their own right.
+			engineOwned := func(l proto.Launcher) bool {
+				return hostRuntime && effHost != "" && compat.Source(l.Source) == effHost
+			}
+			rowEnforcesReadonly := func(l proto.Launcher) bool {
+				if engineOwned(l) {
+					return !l.ReadonlyUnsupported
+				}
+				return launcherEnforcesReadonly(l)
+			}
+			enforcedByRuntime := map[string]bool{}
+			for _, l := range list {
+				if !rowEnforcesReadonly(l) {
+					continue
+				}
+				rt := snapshotRuntime(l)
+				enforcedByRuntime[rt] = true
+				d.enforcedReadonlyRuntimes[machine] = execAdd(d.enforcedReadonlyRuntimes[machine], rt)
 			}
 			for _, l := range list {
+				if isExternalAdapterLauncher(l) {
+					continue // an external adapter is not a runtime
+				}
 				rt := snapshotRuntime(l)
-				if l.ReadonlyUnsupported || (hasEnforcedAgy && l.Agent == "agy" && !l.EnforceReadonly) {
+				if l.ReadonlyUnsupported || (enforcedByRuntime[rt] && !rowEnforcesReadonly(l)) {
 					d.readonlyUnsupported[machine] = execAdd(d.readonlyUnsupported[machine], l.Name)
 				}
 				ch, kind := snapshotChannel(l, rt)
@@ -816,6 +836,8 @@ func (c *Component) ResolveTaskPlacement(ctx context.Context, req LaunchResolveR
 	wire, pick, err := c.resolveLaunchCandidates(ctx, req)
 	if err == nil {
 		pick = c.CheckResolvedTaskQuota(ctx, wire, pick)
+	} else if req.Draft.ReadonlyElsewhere && IsReadonlyRefusal(err) {
+		return c.readonlyElsewhere(ctx, req, err)
 	}
 	return wire, pick, err
 }
@@ -1214,11 +1236,17 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 	if roleReadonly {
 		caller.Ceiling = "readonly"
 	}
-	caller.PromptReadonly = caller.PromptReadonly || hostRuntime
+	// A runtime engine host with a known live inventory adjudicates read-only per row (engine-owned entries and
+	// explicit enforcement claims), so the whole-host prompt-only allowance applies only when that inventory is
+	// unknown (an offline or compatibility answer).
+	if hostRuntime && !liveKnown {
+		caller.PromptReadonly = true
+	}
 	_, shellChannel := proto.ShellChannelLauncher(strings.TrimSpace(draftIn.Channel))
 	// FailClosedReadonly (G19) skips the Antigravity companion/managed prompt-only soft grant for the dispatch
 	// entries; the resolver then refuses a prompt-only readonly pair with readonly_unsupported and the machine's
-	// alternatives. The hostRuntime engine-bridge allowance above is kept because that bridge enforces readonly.
+	// alternatives. A known engine-host inventory reaches the same per-row decision through its enforced-runtime and
+	// unsupported-launcher facts above.
 	if !req.FailClosedReadonly && !caller.PromptReadonly && !shellChannel && targetMachine != "" && !proto.IsEngineHost(strings.TrimSpace(draftIn.Host)) {
 		exp := cmp.Or(strings.TrimSpace(draftIn.Launcher), presetLauncher, spaceDefs.Launcher, modelDefs.Launcher, strings.TrimSpace(draftIn.Runtime))
 		managed := c.managedAgy(ctx, targetMachine, exp)

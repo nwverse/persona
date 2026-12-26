@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -232,9 +233,9 @@ func codexStartMethod(method string) bool {
 }
 
 // takesGivenID says whether what p asks for (startIDField), where its launcher runs as runtime, runs under the id it is
-// given: an Agent on one of those runtimes, or a conversation on the one of them that has any.
+// given: an Agent, but not on OpenCode, whose Agents share a process, or a conversation, but not on Hermes, which has none.
 func takesGivenID(key string, agent bool, runtime string, p map[string]any) bool {
-	return proto.RuntimeTakesSessionID(runtime) && stringField(p, "in_pane") == "" && (agent || key == "new_session_id" && runtime == "kiro")
+	return proto.RuntimeTakesSessionID(runtime) && stringField(p, "in_pane") == "" && (agent && runtime != "opencode" || key == "new_session_id" && runtime != "hermes")
 }
 
 // startIDField identifies the placeholder and whether the response carries
@@ -250,7 +251,7 @@ func startIDField(method string) (key string, agentStart bool) {
 // conversation), when root's tree makes it ("" none): it names the id the hub gives the session (session_id,
 // new_session_id), kept as root's before the computer is asked, and answers the root it is kept under ("" none: no
 // visitor's start). Claude Code takes that id. Pi starts empty and takes its first input
-// only after the id it returns is kept too. Hermes and Kiro take the id (visitor_runtime names the one asked, for
+// only after the id it returns is kept too. Hermes, Kiro and OpenCode take the id (visitor_runtime names the one asked, for
 // its node; the same start may be asked again under it), and a session they answer under another id is stopped, and the
 // start refused. Built-in Codex on a capable node uses the
 // assigned id for tools until KeepAnswer can also verify and keep the native thread.
@@ -286,7 +287,14 @@ func (s *Service) KeepStart(ctx context.Context, root, from, machine, method str
 	}
 	launcher, _ := p["launcher"].(string)
 	kind, _ := p["agent_type"].(string)
-	agent, engine, ownID := runs(ctx, machine, launcher)
+	setting := models.PurposeLarkxGuestAgent
+	if method == assistantwire.DeviceAssistantSend {
+		setting = models.PurposeLarkxGuest
+	}
+	agent, engine, ownID := runs(models.WithVisitorStart(ctx, setting), machine, launcher)
+	if agent == models.UnreadLauncher {
+		return "", nil, unconfirmed("what %s is on that computer cannot be told now (its launchers cannot be read); nothing was started, try again shortly", launcher)
+	}
 	host, _ := p["host"].(string)
 	own := host == "" && !ownID && proto.RuntimeTakesSessionID(agent) // the launcher's own runtime, wherever others start
 	if method != assistantwire.DeviceAssistantSend && proto.RuntimeEngine(cmp.Or(host, engine)) && !own {
@@ -497,7 +505,7 @@ func (s *Service) KeepAnswer(ctx context.Context, root, machine, method string, 
 		}
 	}
 	if err != nil {
-		if wh, ok := s.host.(WorkspaceHost); !ok || !wh.StopGuestSession(context.WithoutCancel(ctx), machine, id) {
+		if wh, ok := s.workspaceHost(); !ok || !wh.StopGuestSession(context.WithoutCancel(ctx), machine, id) {
 			s.host.Logf("larkx dm: could not stop a failed visitor start on %s: %v", machine, err)
 		}
 		if pi {

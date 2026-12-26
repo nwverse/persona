@@ -3,6 +3,7 @@ package persona.core.domain.sort
 import java.time.Instant
 import persona.core.contracts.AgentState
 import persona.core.contracts.Session
+import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AgentBot
 import persona.core.contracts.api.AgentBotStatus
 
@@ -57,3 +58,46 @@ fun agentBotRows(bots: List<AgentBot>, settings: AgentListSettings, machineName:
             (query.conditions.isEmpty() || query.admits(bot.asSession, pinned = false, machineName(bot.machineId) ?: bot.machineName, settings.now, words = false))
     }
 }
+
+/**
+ * The Home Chats the Bots section currently covers under [settings]: each bot the section shows that has an open chat.
+ * A bot with no open chat, or one hidden by the computer filter or search, is not covered, so its session stays reachable.
+ */
+fun botHomeChatsCoveredBy(
+    bots: List<AgentBot>,
+    settings: AgentListSettings,
+    machineName: (String) -> String? = { null },
+): Set<SessionKey> = agentBotRows(bots, settings, machineName).mapNotNullTo(HashSet(), AgentBot::chat)
+
+/**
+ * The Home Chats the Agents list leaves out of its drawn rows while the Bots section is shown (#42034).
+ *
+ * Under [AgentQuickFilter.All] and [AgentQuickFilter.NeedsYou] the section itself is visible, so every bot row it draws
+ * covers its Home Chat. Under the other quick filters (Working, Unread, BackgroundWaiting, Terminal, Feishu) the section
+ * is omitted, yet the bots that have a row under All remain covered so tapping a quick filter never brings a bot's Home
+ * Chat back. Quick-filter counts always use the unfiltered (`All`) set ([AgentListSettings.allCoveredBotHomes]) so the
+ * numbers never change when switching filters.
+ */
+fun coveredBotHomesForList(
+    bots: List<AgentBot>,
+    settings: AgentListSettings,
+    machineName: (String) -> String? = { null },
+): Set<SessionKey> {
+    if (bots.isEmpty()) return emptySet()
+    val effective = if (settings.quick == AgentQuickFilter.All || settings.quick == AgentQuickFilter.NeedsYou) settings
+    else settings.copy(quick = AgentQuickFilter.All)
+    return botHomeChatsCoveredBy(bots, effective, machineName)
+}
+
+/** Applies both drawn ([AgentListSettings.coveredBotHomes]) and counted ([AgentListSettings.allCoveredBotHomes]) bot coverage sets (#42034). */
+fun AgentListSettings.withCoveredBotHomes(
+    bots: List<AgentBot>,
+    machineName: (String) -> String? = { null },
+): AgentListSettings = copy(
+    coveredBotHomes = coveredBotHomesForList(bots, this, machineName),
+    allCoveredBotHomes = coveredBotHomesForList(bots, copy(quick = AgentQuickFilter.All), machineName),
+)
+
+/** True when this session is a bot's Home Chat that the Bots section already covers. */
+fun Session.isCoveredBotHome(coveredBotHomes: Set<SessionKey>): Boolean =
+    bot?.home == true && key in coveredBotHomes

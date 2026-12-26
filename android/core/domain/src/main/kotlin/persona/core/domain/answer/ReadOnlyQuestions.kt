@@ -8,7 +8,8 @@ import persona.core.domain.engines.Engines
 /** App ids whose name is safe to substitute into "answer in <app>" copy; unknown ids fall back to generic computer copy. */
 private val KnownAnswerInApps = setOf("orca")
 
-private val BlankParagraphSplit = Regex("\\n{2,}")
+private const val OptionBulletPrefix = "• "
+private const val OptionDescriptionSeparator = " — "
 
 /**
  * Display name of the app that alone accepts this card's answer (e.g. `"Orca"` for `answer_in: "orca"`),
@@ -28,53 +29,79 @@ data class ReadOnlyQuestion(
 )
 
 /**
- * Splits either structured multi-question payloads or orcahost's flattened multi-question text
- * (`"1. Q\n• Choice — desc\n\n2. Q2\n• Choice"`) into individual question blocks (#41220).
+ * Returns the question blocks for [interaction]: structured multi-question arrays pass through unchanged,
+ * and only a card answered elsewhere (`terminal_only` with `answer_in`) whose single question matches
+ * orcahost's flattened multi-question form (`"1. Q\n• Choice — desc\n\n2. Q2\n• Choice"`) is split into
+ * individual question blocks (#41220, #41762). Every other question keeps all of its text intact.
  */
-fun parseReadOnlyQuestions(questions: List<Question>?): List<ReadOnlyQuestion> {
-    val list = questions.orEmpty()
+fun parseReadOnlyQuestions(interaction: Interaction): List<ReadOnlyQuestion> {
+    val list = interaction.questions.orEmpty()
     if (list.isEmpty()) return emptyList()
     if (list.size > 1) return list.map(::toReadOnlyQuestion)
     val only = list.single()
-    if (only.options.isEmpty() && '\n' in only.question) {
-        val blocks = only.question.split(BlankParagraphSplit).map(String::trim).filter(String::isNotEmpty)
-        val parsed = blocks.map { block ->
-            val lines = block.lines().map(String::trim).filter(String::isNotEmpty)
-            val options = mutableListOf<QuestionOption>()
-            val promptLines = mutableListOf<String>()
-            for (line in lines) {
-                if (line.startsWith("• ")) {
-                    val rest = line.removePrefix("• ")
-                    val sep = rest.indexOf(" — ")
-                    options += if (sep >= 0) {
-                        QuestionOption(
-                            label = rest.substring(0, sep),
-                            description = rest.substring(sep + 3).takeIf(String::isNotBlank),
-                        )
-                    } else {
-                        QuestionOption(label = rest)
-                    }
-                } else {
-                    promptLines += line
-                }
-            }
-            ReadOnlyQuestion(
-                header = if (blocks.size == 1) only.header else null,
-                question = promptLines.joinToString("\n"),
-                body = if (blocks.size == 1) only.body else null,
-                bodyFormat = if (blocks.size == 1) only.bodyFormat else null,
-                multiSelect = only.multiSelect,
-                options = options,
-            )
-        }.filter { it.question.isNotBlank() || it.options.isNotEmpty() }
-        if (parsed.size > 1 || parsed.any { it.options.isNotEmpty() }) return parsed
+    if (interaction.answerInApp != null) {
+        parseFlattenedOrcaQuestions(only)?.let { return it }
     }
     return listOf(toReadOnlyQuestion(only))
 }
 
-/** First question prompt on a single block, cleanly avoiding bullet soup on flattened multi-question cards. */
-fun firstQuestionPrompt(questions: List<Question>?): String? =
-    parseReadOnlyQuestions(questions).firstOrNull()?.question?.trim()?.takeIf(String::isNotEmpty)
+/**
+ * First question prompt for [interaction]: returns the first question's prompt when [interaction] is a
+ * card answered elsewhere with orcahost's flattened multi-question text, and keeps the full question text
+ * intact for every other question (#41220, #41762).
+ */
+fun Interaction.firstQuestionPrompt(): String? =
+    parseReadOnlyQuestions(this).firstOrNull()?.question?.trim()?.takeIf(String::isNotEmpty)
+
+/**
+ * Parses the exact format produced by `orcahost`'s `orcaToRead` (`answers.go`) when flattening >= 2 questions:
+ * sequential `1. ...`, `2. ...`, ..., `n. ...` blocks joined by `"\n\n"`, each block containing prompt lines
+ * followed by zero or more `"• <label>"` or `"• <label> — <description>"` choice lines.
+ */
+private fun parseFlattenedOrcaQuestions(only: Question): List<ReadOnlyQuestion>? {
+    if (only.options.isNotEmpty() || !only.header.isNullOrBlank() || !only.body.isNullOrBlank() || only.multiSelect) {
+        return null
+    }
+    val raw = only.question
+    if ("\n\n" !in raw) return null
+    val blocks = raw.split("\n\n")
+    if (blocks.size < 2) return null
+    val parsed = ArrayList<ReadOnlyQuestion>(blocks.size)
+    for (index in blocks.indices) {
+        val prefix = "${index + 1}. "
+        val lines = blocks[index].split('\n')
+        val first = lines.firstOrNull() ?: return null
+        if (!first.startsWith(prefix)) return null
+        val promptLines = mutableListOf(first)
+        val options = mutableListOf<QuestionOption>()
+        var seenOption = false
+        for (i in 1 until lines.size) {
+            val line = lines[i]
+            if (line.startsWith(OptionBulletPrefix)) {
+                seenOption = true
+                val rest = line.removePrefix(OptionBulletPrefix)
+                val sep = rest.indexOf(OptionDescriptionSeparator)
+                val option = if (sep >= 0) {
+                    val label = rest.substring(0, sep)
+                    val description = rest.substring(sep + OptionDescriptionSeparator.length)
+                    if (label.isBlank() || description.isBlank()) return null
+                    QuestionOption(label = label, description = description)
+                } else {
+                    if (rest.isBlank()) return null
+                    QuestionOption(label = rest)
+                }
+                options += option
+            } else {
+                if (seenOption) return null
+                promptLines += line
+            }
+        }
+        val prompt = promptLines.joinToString("\n")
+        if (prompt.removePrefix(prefix).isBlank()) return null
+        parsed += ReadOnlyQuestion(question = prompt, options = options)
+    }
+    return parsed
+}
 
 private fun toReadOnlyQuestion(q: Question) = ReadOnlyQuestion(
     header = q.header,

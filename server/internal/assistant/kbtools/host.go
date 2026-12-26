@@ -43,12 +43,29 @@ type Host interface {
 	ListRank(importance string, relevance int) string
 }
 
-// Component is the kb tools on a Host. It holds no state.
-type Component struct {
-	host         Host
-	syncSource   syncReader
-	memorySource any
+// Option configures explicit collaborator ports on a Component.
+type Option func(*Component)
+
+// WithCallerAuthority wires the caller-authority fact reader used by retire_memory authorization.
+func WithCallerAuthority(authority CallerAuthority) Option {
+	return func(c *Component) { c.callerAuthority = authority }
 }
 
-// New is the kb tools on h.
-func New(h Host) *Component { return &Component{host: h} }
+// Component is the kb tools on a Host. It holds no state.
+type Component struct {
+	host            Host
+	syncSource      syncReader
+	memorySource    any
+	callerAuthority CallerAuthority
+}
+
+// New is the kb tools on h with any explicit collaborator options.
+func New(h Host, opts ...Option) *Component {
+	c := &Component{host: h}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}

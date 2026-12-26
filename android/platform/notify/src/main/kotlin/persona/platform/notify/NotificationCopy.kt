@@ -3,7 +3,6 @@ package persona.platform.notify
 import android.content.Context
 import androidx.annotation.StringRes
 import persona.core.contracts.Interaction
-import persona.core.contracts.Question
 import persona.core.contracts.api.ConnectionState
 import persona.core.designsystem.resolve
 import persona.core.domain.answer.answerInDisplayName
@@ -45,7 +44,7 @@ internal fun requestCopy(context: Context, ix: Interaction): Pair<String, String
     val headline = ix.headline.resolve(context)
     val detail = when (ix.kind) {
         // Without questions the hub's push says the summary (push.go), so this does too.
-        "question" -> ix.questions?.takeIf { it.isNotEmpty() }?.let { questionBody(context, it) } ?: ix.summary.orEmpty()
+        "question" -> ix.questions?.takeIf { it.isNotEmpty() }?.let { questionBody(context, ix) } ?: ix.summary.orEmpty()
         "plan" -> ix.plan ?: headline
         // The headline already carries the summary; the summary alone would drop which tool asks. A password card's
         // headline names only the computer (#1137): its summary (the purpose and every command) is the detail.
@@ -54,9 +53,9 @@ internal fun requestCopy(context: Context, ix: Interaction): Pair<String, String
         "elicitation" -> elicitationMessage(ix)?.let { context.getString(R.string.notify_body_elicitation, it) } ?: headline
         else -> headline
     }
-    val line = when (ix.kind) {
-        "elicitation" -> detail.lineSequence().first()
-        "question" -> firstQuestionPrompt(ix.questions) ?: headline
+    val line = when {
+        ix.kind == "elicitation" -> detail.lineSequence().first()
+        ix.kind == "question" && ix.answerInApp != null -> ix.firstQuestionPrompt() ?: headline
         else -> headline
     }
     if (!ix.isTerminalOnly) return line to detail
@@ -82,8 +81,8 @@ private const val QUESTION_OPTION_MAX = 20
 // Android rejects the Unicode character class flag; plain \\s differs on the desktop JVM.
 private val UNICODE_SPACE = Regex("[\\p{Z}\\u0009-\\u000D\\u0085]+")
 
-private fun questionBody(context: Context, questions: List<Question>): String {
-    val parsed = parseReadOnlyQuestions(questions)
+private fun questionBody(context: Context, ix: Interaction): String {
+    val parsed = parseReadOnlyQuestions(ix)
     if (parsed.isEmpty()) return ""
     val first = parsed.first()
     val lines = mutableListOf<String>()

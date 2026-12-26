@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -1629,7 +1630,7 @@ func TestReviewR2_Regressions_RemovedMemberEvidenceAndLifeOffCatalog(t *testing.
 	if got := entryResolvedEvidence(st, st.Entries["cluster-all-removed"], excluded); len(got) != 0 {
 		t.Fatalf("expected no evidence when all cluster members belong to removed contacts, got %+v", got)
 	}
-	if cls := classifyEntryPrivacy(st, st.Entries["cluster-mixed"], excluded); cls != memsrc.RecallPrivacyPublicOrWork {
+	if cls := classifyEntryPrivacy(st, st.Entries["cluster-mixed"], nil, excluded); cls != memsrc.RecallPrivacyPublicOrWork {
 		t.Fatalf("removed member must not classify cluster as blocked, got %v", cls)
 	}
 
@@ -1770,6 +1771,539 @@ func TestReviewR2_Regressions_RemovedMemberEvidenceAndLifeOffCatalog(t *testing.
 	for _, p := range cat.TopProjects {
 		if p == "home-remodel" {
 			t.Fatalf("life_off catalog leaked life project %q", p)
+		}
+	}
+}
+
+func TestLiveRecall_UnifiedMatchFieldsAndAliases(t *testing.T) {
+	ev := []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}}
+	days := []string{"2026-12-10", "2026-12-12"}
+	st := &store.State{
+		Exits: &entry.Exits{
+			Projects: []entry.KBProject{
+				{ID: "obj-proj", Name: "Orbital Router", Aliases: []string{"orbital-alias"}},
+				{ID: "subj-proj", Name: "Solstice Mesh", Aliases: []string{"solstice-alias"}},
+				{ID: "tgt-proj", Name: "Tundra Proxy", Aliases: []string{"tundra-alias"}},
+				{ID: "imp-proj", Name: "Impulse Cache", Aliases: []string{"impulse-alias"}},
+			},
+		},
+		Entries: map[string]*entry.Entry{
+			"e-pitfall": {
+				ID: "e-pitfall", Facet: entry.Tools, Status: entry.Stable, Domain: memsrc.WireDomainWork,
+				Object: "cli:git", Pitfall: "detached-head-pitfall wipes staged patch",
+				Text: "Check branch before rebasing.", Fix: "Create a backup branch first.",
+				ActiveDays: days, Sessions: 2, Count: 2, Last: "2026-12-20", Evidence: ev,
+			},
+			"e-subject": {
+				ID: "e-subject", Facet: entry.World, Status: entry.Stable, Domain: memsrc.WireDomainWork,
+				Subject: "subj-proj", Text: "Handles ingress failover.",
+				ActiveDays: days, Sessions: 2, Count: 2, Last: "2026-12-20", Evidence: ev,
+			},
+			"e-target": {
+				ID: "e-target", Facet: entry.World, Status: entry.Stable, Domain: memsrc.WireDomainWork,
+				Target: "tgt-proj", Text: "Receives canary telemetry.",
+				ActiveDays: days, Sessions: 2, Count: 2, Last: "2026-12-20", Evidence: ev,
+			},
+			"e-impact": {
+				ID: "e-impact", Facet: entry.World, Status: entry.Stable, Domain: memsrc.WireDomainWork,
+				Impact: entry.Impact{Object: "imp-proj"}, Text: "Requires restart after schema change.",
+				ActiveDays: days, Sessions: 2, Count: 2, Last: "2026-12-20", Evidence: ev,
+			},
+			"e-obj-alias": {
+				ID: "e-obj-alias", Facet: entry.World, Status: entry.Stable, Domain: memsrc.WireDomainWork,
+				Object: "obj-proj", Text: "Uses staged rollout windows.",
+				ActiveDays: days, Sessions: 2, Count: 2, Last: "2026-12-20", Evidence: ev,
+			},
+			"e-pitfall-health": {
+				ID: "e-pitfall-health", Facet: entry.Tools, Status: entry.Stable, Domain: memsrc.WireDomainWork,
+				Object: "cli:git", Pitfall: "blood pressure tracker token expired",
+				Text: "Refresh token manually.", Fix: "Re-authenticate.",
+				ActiveDays: days, Sessions: 2, Count: 2, Last: "2026-12-20", Evidence: ev,
+			},
+		},
+	}
+	in := RecallProjectionInputs{State: st}
+	opts := memsrc.DefaultRecallIndexOptions()
+	opts.NowDay = "2026-12-25"
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name, query, wantID string
+	}{
+		{"pitfall", "detached-head-pitfall staged", "e-pitfall"},
+		{"subject_alias", "solstice-alias failover", "e-subject"},
+		{"target_alias", "tundra-alias telemetry", "e-target"},
+		{"impact_object_alias", "impulse-alias restart", "e-impact"},
+		{"object_alias", "orbital-alias rollout", "e-obj-alias"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := memsrc.RecallRequest{Trigger: memsrc.RecallTriggerTurnOpen, Domain: memsrc.WireDomainWork, Query: tc.query}
+			extras, stats := QueryLiveRecallCandidatesFromInputs(in, req, opts)
+			resp := memsrc.SelectRecallWithStats(req, nil, extras, stats, nil, now)
+			var found bool
+			for _, it := range resp.Items {
+				if it.ID == tc.wantID {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("live lookup missed %s for %q, got %+v", tc.wantID, tc.query, resp.Items)
+			}
+		})
+	}
+
+	// Health phrase inside Pitfall must never leak through live lookup or hot index.
+	reqHealth := memsrc.RecallRequest{
+		Trigger: memsrc.RecallTriggerTurnOpen, Domain: memsrc.WireDomainLife,
+		IsOwnerPrivateSpace: true, Query: "blood pressure tracker token",
+	}
+	extras, stats := QueryLiveRecallCandidatesFromInputs(in, reqHealth, opts)
+	resp := memsrc.SelectRecallWithStats(reqHealth, BuildRecallIndexFromInputs(in, opts), extras, stats, nil, now)
+	for _, it := range resp.Items {
+		if it.ID == "e-pitfall-health" {
+			t.Fatalf("health phrase in Pitfall leaked: %+v", it)
+		}
+	}
+}
+
+func TestRecallDerivedSnapshotCache_ReuseAndInvalidation(t *testing.T) {
+	a := newApp()
+	defer a.Close()
+
+	st1 := &store.State{
+		Contacts: map[string]*entry.Contact{
+			"person:p1": {Person: "person:p1", Name: "Casey Old", Aliases: []string{"casey-v1"}},
+		},
+	}
+	ov1 := &overview.State{Patterns: map[string]*overview.Pattern{
+		"ov-1": {ID: "ov-1", Facet: string(entry.Judgement), Kind: overview.KindPrinciple, Lifecycle: overview.Core, Text: "Alpha rule.", SourcesCount: 3, ScenesCount: 2, LastEvidence: "2026-12-20"},
+	}}
+	pt1 := &portrait.Portrait{Sections: []portrait.DimensionSection{{
+		Dimension: entry.PortraitDimThinkingDecision,
+		Claims:    []portrait.PortraitClaim{{ID: "pt-1", Dimension: entry.PortraitDimThinkingDecision, Status: entry.PortraitStatusConfirmed, Text: "Prefer concrete benchmarks."}},
+	}}}
+	led1 := &ledger.State{Rules: map[string]*ledger.LedgerRule{
+		"r-1": {ID: "r-1", Kind: ledger.KindRule, Status: ledger.StatusHard, ConfirmedBy: "user", Text: "Verify schema before merge.", EvidenceCount: 2, LastEvidenceAt: "2026-12-20"},
+	}}
+	stances1 := []entry.StanceExportView{{
+		ID: "st-1", Layer: "stance", Domain: memsrc.WireDomainWork, Topic: "ci", Text: "Keep CI green.",
+		Status: "active", RecordStatus: "active", SpeakerVerified: true, Confidence: "high", UpdatedAt: "2026-12-20T00:00:00Z",
+	}}
+
+	in := RecallProjectionInputs{State: st1, Overview: ov1, Portrait: pt1, Ledger: led1, Stances: stances1}
+	d1 := a.recallDerivedFor(in, 1, a.memCacheGeneration())
+	d2 := a.recallDerivedFor(in, 1, a.memCacheGeneration())
+	if d1 != d2 {
+		t.Fatal("expected identical snapshot inputs to reuse cached recallSnapshotDerived pointer")
+	}
+	if names := d1.entityNames["person:p1"]; len(names) < 2 || names[1] != "casey-v1" {
+		t.Fatalf("unexpected cached entityNames: %+v", d1.entityNames)
+	}
+
+	// 1. State snapshot change invalidates cache and refreshes entityNames.
+	st2 := &store.State{
+		Contacts: map[string]*entry.Contact{
+			"person:p1": {Person: "person:p1", Name: "Casey New", Aliases: []string{"casey-v2"}},
+		},
+	}
+	in2 := in
+	in2.State = st2
+	dState := a.recallDerivedFor(in2, 1, a.memCacheGeneration())
+	if dState == d1 {
+		t.Fatal("state snapshot change did not invalidate recallDerived cache")
+	}
+	if names := dState.entityNames["person:p1"]; len(names) < 2 || names[1] != "casey-v2" {
+		t.Fatalf("stale entityNames after state swap: %+v", names)
+	}
+
+	// 2. Overview snapshot change invalidates cache.
+	inOv := in2
+	inOv.Overview = &overview.State{}
+	dOv := a.recallDerivedFor(inOv, 1, a.memCacheGeneration())
+	if dOv == dState {
+		t.Fatal("overview snapshot change did not invalidate recallDerived cache")
+	}
+
+	// 3. Portrait snapshot change invalidates cache.
+	inPt := inOv
+	inPt.Portrait = &portrait.Portrait{}
+	dPt := a.recallDerivedFor(inPt, 1, a.memCacheGeneration())
+	if dPt == dOv {
+		t.Fatal("portrait snapshot change did not invalidate recallDerived cache")
+	}
+
+	// 4. Ledger snapshot change invalidates cache.
+	inLed := inPt
+	inLed.Ledger = &ledger.State{}
+	dLed := a.recallDerivedFor(inLed, 1, a.memCacheGeneration())
+	if dLed == dPt {
+		t.Fatal("ledger snapshot change did not invalidate recallDerived cache")
+	}
+
+	// 5. Stances generation change invalidates cache.
+	dStance := a.recallDerivedFor(inLed, 2, a.memCacheGeneration())
+	if dStance == dLed {
+		t.Fatal("stances generation change did not invalidate recallDerived cache")
+	}
+
+	// 6. Tombstones change invalidates cache.
+	inTomb := inLed
+	inTomb.Tombstones = []entry.LineageTombstone{{LedgerRef: "r-1", MarkedAt: "2026-12-25"}}
+	dTomb := a.recallDerivedFor(inTomb, 2, a.memCacheGeneration())
+	if dTomb == dStance {
+		t.Fatal("tombstones change did not invalidate recallDerived cache")
+	}
+
+	// 7. invalidateLocalMemoryCaches clears recallDerived immediately and bumps memGen.
+	a.invalidateLocalMemoryCaches()
+	if got := a.recallDerived.Load(); got != nil {
+		t.Fatalf("invalidateLocalMemoryCaches must clear recallDerived immediately, got %p", got)
+	}
+	dInv := a.recallDerivedFor(inTomb, 2, a.memCacheGeneration())
+	if dInv == dTomb {
+		t.Fatal("invalidateLocalMemoryCaches did not invalidate recallDerived cache")
+	}
+	// Stale pre-invalidation memGen must not overwrite the cache after a concurrent bump.
+	staleGen := a.memCacheGeneration()
+	a.invalidateLocalMemoryCaches()
+	_ = a.recallDerivedFor(inTomb, 2, staleGen)
+	if got := a.recallDerived.Load(); got != nil {
+		t.Fatalf("stale memGen writeback must not populate recallDerived after invalidation, got %p", got)
+	}
+}
+
+func TestExplicitLiveIDs_LineageKeyLookupAndPersonalPredicates(t *testing.T) {
+	ev := []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}}
+	days := []string{"2026-12-10", "2026-12-12"}
+	st := &store.State{
+		Entries: map[string]*entry.Entry{
+			"e-work-lin": {
+				ID: "e-work-lin", LedgerRef: "lr-work-42", Facet: entry.World, Status: entry.Stable,
+				Domain: memsrc.WireDomainWork, Text: "Declarative gateway routing invariant.",
+				ActiveDays: days, Sessions: 2, Count: 2, Last: "2026-12-20", Evidence: ev,
+			},
+			"e-life-lin": {
+				ID: "e-life-lin", LedgerRef: "lr-life-99", Facet: entry.World, Status: entry.Stable,
+				Domain: memsrc.WireDomainLife, Text: "Personal travel itinerary note.",
+				ActiveDays: days, Sessions: 2, Count: 2, Last: "2026-12-20", Evidence: ev,
+			},
+			"e-health-lin": {
+				ID: "e-health-lin", LedgerRef: "lr-health-77", Facet: entry.World, Status: entry.Stable,
+				Domain: memsrc.WireDomainHealth, Text: "Clinic visit blood pressure record.",
+				ActiveDays: days, Sessions: 2, Count: 2, Last: "2026-12-20", Evidence: ev,
+			},
+		},
+		Graph: &store.Graph{
+			Nodes: map[string]*store.Node{
+				"n-p1": {ID: "n-p1", Type: "person", Name: "Morgan", Status: "active"},
+				"n-p2": {ID: "n-p2", Type: "person", Name: "Riley", Status: "active"},
+			},
+			Assertions: map[string]*store.Assertion{
+				"a-spouse": {
+					ID: "a-spouse", S: "n-p1", P: "spouse_of", O: "n-p2",
+					Status: "active", Source: "user", Confidence: "high",
+				},
+			},
+		},
+	}
+	led := &ledger.State{Rules: map[string]*ledger.LedgerRule{
+		"r-lin-1": {
+			ID: "r-lin-1", Kind: ledger.KindRule, Status: ledger.StatusHard, ConfirmedBy: "user",
+			Text: "Always verify migration rollback path.", EvidenceCount: 2, LastEvidenceAt: "2026-12-20",
+		},
+	}}
+	in := RecallProjectionInputs{State: st, Ledger: led}
+	opts := memsrc.DefaultRecallIndexOptions()
+	opts.NowDay = "2026-12-25"
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+
+	// Work space miss_retry by lineage keys returns work entry + ledger sidecar, blocks life and health.
+	reqWork := memsrc.RecallRequest{
+		Trigger: memsrc.RecallTriggerMissRetry, Domain: memsrc.WireDomainWork,
+		ItemIDs: []string{"lr-work-42", "r-lin-1", "lr-life-99", "lr-health-77", "a-spouse"},
+	}
+	extrasWork, _ := QueryLiveRecallCandidatesFromInputs(in, reqWork, opts)
+	respWork := memsrc.SelectRecallWithStats(reqWork, &memsrc.RecallIndex{}, extrasWork, nil, nil, now)
+	gotWork := map[string]bool{}
+	for _, it := range respWork.Items {
+		gotWork[it.ID] = true
+	}
+	if !gotWork["e-work-lin"] || !gotWork["led:r-lin-1"] || gotWork["e-life-lin"] || gotWork["e-health-lin"] || gotWork["graph:a-spouse"] {
+		t.Fatalf("work lineage lookup mismatch: got=%v", gotWork)
+	}
+
+	// Owner private space allows life entry and spouse_of graph relation by lineage, still blocks health.
+	reqPriv := memsrc.RecallRequest{
+		Trigger: memsrc.RecallTriggerMissRetry, Domain: memsrc.WireDomainLife, IsOwnerPrivateSpace: true,
+		ItemIDs: []string{"lr-life-99", "lr-health-77", "a-spouse"},
+	}
+	extrasPriv, _ := QueryLiveRecallCandidatesFromInputs(in, reqPriv, opts)
+	respPriv := memsrc.SelectRecallWithStats(reqPriv, &memsrc.RecallIndex{}, extrasPriv, nil, nil, now)
+	gotPriv := map[string]bool{}
+	for _, it := range respPriv.Items {
+		gotPriv[it.ID] = true
+	}
+	if !gotPriv["e-life-lin"] || !gotPriv["graph:a-spouse"] || gotPriv["e-health-lin"] {
+		t.Fatalf("private lineage lookup mismatch: got=%v", gotPriv)
+	}
+}
+
+// TestEntryReflection_HealthPhraseNeverLeaks reflects over every string and
+// []string field on entry.Entry (plus nested returned/matched struct fields and
+// contact alias resolution), injecting health phrases with space, hyphen, and
+// underscore separators into both the entry itself and a cluster member.
+// Every field that can be returned or matched must be blocked across hot index,
+// live lookup (including corpus DF stats), and explicit miss_retry expansion;
+// fields that are explicitly non-returned and non-matched must never leak into
+// serialized output or term frequency counts.
+func TestEntryReflection_HealthPhraseNeverLeaks(t *testing.T) {
+	// Fields explicitly verified as never returned in RecallItem/catalog and
+	// never matched in live/hot recall text extraction. If any of these is
+	// wired into matching or output later, the output/DF assertions below fail.
+	nonReturnedNonMatched := map[string]bool{
+		"Facet":             true, // closed enum; arbitrary value fails deriveSourceKind (never returned)
+		"Grain":             true, // internal curation grain, not projected or matched
+		"Kind":              true, // internal entry envelope kind, not projected or matched
+		"Qual":              true, // internal caliber qualifier, not projected or matched
+		"Rejected":          true, // unchosen alternative, not projected or matched
+		"Why":               true, // internal rationale, not projected or matched
+		"Exception":         true, // internal exception note, not projected or matched
+		"TaskType":          true, // validated against closed validTaskTypes allowlist; unknown value dropped
+		"ExitCriteria":      true, // not projected or matched
+		"Default":           true, // not projected or matched
+		"Situations":        true, // not projected or matched
+		"Part":              true, // internal people-card part discriminator, not projected or matched
+		"Predicate":         true, // entry-level relation predicate (graph uses Relation.Predicate), not projected or matched
+		"CatsRemoved":       true, // user-removed category audit list, not projected or matched
+		"Members":           true, // member ID pointers only, not projected or matched
+		"Parent":            true, // parent class pointer only, not projected or matched
+		"Counters":          true, // only len(Counters) is projected, never contents
+		"First":             true, // first-seen date metadata, not projected to RecallItem or matched
+		"ActiveDays":        true, // only count/recency dates, not returned or matched
+		"Kinds":             true, // source codes, not projected or matched
+		"Status":            true, // closed lifecycle enum; non-live value fails e.Live()
+		"StatusAt":          true, // internal status timestamp, not projected or matched
+		"Effective":         true, // internal effective date, not projected or matched
+		"ValidFrom":         true, // internal validity start, not projected or matched
+		"ValidTo":           true, // non-empty invalidates entry, not projected or matched
+		"Origin":            true, // closed origin discriminator, not returned or matched
+		"MemoryClass":       true, // internal class discriminator, not returned or matched
+		"MemoryClassV06":    true, // internal v0.6 class discriminator, not returned or matched
+		"MergedInto":        true, // non-empty makes e.Live()==false
+		"Flags":             true, // internal flags ("secret", etc.), not returned or matched
+		"Clock":             true, // internal clock kind, not projected or matched
+		"TrustLevel":        true, // internal trust tag, not projected or matched
+		"ObservedUserWeeks": true, // internal week buckets, not projected or matched
+		"IngestedAt":        true, // offline evaluation timestamp, not projected or matched
+	}
+	// Non-string/[]string struct fields accounted for explicitly below (nested
+	// matched/returned fields are tested directly via extraMutators).
+	knownNonStringFields := map[string]bool{
+		"Vt": true, "Commitment": true, "Inferred": true, "ReportedOnly": true,
+		"SingleSource": true, "Categories": true, "Tagged": true, "Scopes": true,
+		"ScopeDefaulted": true, "Impact": true, "Evidence": true, "Count": true,
+		"Chances": true, "Sessions": true, "Seed": true, "User": true,
+		"Pinned": true, "Deleted": true, "Verdicts": true, "Export": true,
+		"Leverage": true, "GuardrailExempt": true, "MemberSummary": true,
+		"Claims": true, "gen": true,
+	}
+
+	phrases := []string{
+		"blood pressure",
+		"blood-pressure",
+		"blood_pressure",
+		"heart rate",
+		"heart-rate",
+		"heart_rate",
+		"diagnosis",
+		"biometric",
+		string([]rune{0x5fc3, 0x7387}),
+		string([]rune{0x8840, 0x538b}),
+	}
+	const cleanToken = "zorblax"
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	opts := memsrc.DefaultRecallIndexOptions()
+	opts.NowDay = "2026-12-25"
+	opts.IncludesSidecars = true
+	ev := []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}}
+	days := []string{"2026-12-10", "2026-12-12"}
+
+	makeCleanEntry := func(id, lineage string) *entry.Entry {
+		return &entry.Entry{
+			ID: id, LedgerRef: lineage, Facet: entry.World, Grain: entry.Action,
+			Status: entry.Stable, Domain: memsrc.WireDomainWork,
+			Text:       "Routine " + cleanToken + " deployment checklist.",
+			ActiveDays: append([]string{}, days...), Sessions: 2, Count: 2,
+			Last: "2026-12-20", Updated: "2026-12-20", Evidence: ev,
+		}
+	}
+
+	verifyState := func(t *testing.T, label string, st *store.State, targetID, targetLineage, phrase string, mustBlock bool) {
+		t.Helper()
+		in := RecallProjectionInputs{State: st}
+		idx := BuildRecallIndexFromInputs(in, opts)
+
+		// 1. Hot index + catalog check.
+		reqHot := memsrc.RecallRequest{
+			Trigger: memsrc.RecallTriggerTurnOpen, Domain: memsrc.WireDomainLife,
+			IsOwnerPrivateSpace: true, Query: cleanToken + " " + phrase, NowDay: "2026-12-25",
+		}
+		respHot := memsrc.SelectRecallWithStats(reqHot, idx, nil, nil, nil, now)
+		rawHot, _ := json.Marshal(respHot)
+		lowPhrase := strings.ToLower(phrase)
+		if mustBlock {
+			if len(respHot.Items) != 0 {
+				t.Fatalf("%s: blocked entry leaked into hot index recall: %+v", label, respHot.Items)
+			}
+			if rawCat, _ := json.Marshal(idx.Catalog()); strings.Contains(strings.ToLower(string(rawCat)), lowPhrase) {
+				t.Fatalf("%s: blocked health phrase leaked into hot catalog: %s", label, string(rawCat))
+			}
+		} else if strings.Contains(strings.ToLower(string(rawHot)), lowPhrase) {
+			t.Fatalf("%s: non-returned field leaked phrase into hot response: %s", label, string(rawHot))
+		}
+
+		// 2. Live lookup + corpus DF check (query with both cleanToken and phrase).
+		reqLive := memsrc.RecallRequest{
+			Trigger: memsrc.RecallTriggerTurnOpen, Domain: memsrc.WireDomainLife,
+			IsOwnerPrivateSpace: true, Query: cleanToken + " " + phrase, NowDay: "2026-12-25",
+		}
+		extras, stats := QueryLiveRecallCandidatesFromInputs(in, reqLive, opts)
+		respLive := memsrc.SelectRecallWithStats(reqLive, idx, extras, stats, nil, now)
+		rawLive, _ := json.Marshal(respLive)
+		if mustBlock {
+			for _, it := range extras {
+				if it.ID == targetID {
+					t.Fatalf("%s: blocked entry returned in live extras: %+v", label, it)
+				}
+			}
+			if len(respLive.Items) != 0 {
+				t.Fatalf("%s: blocked entry leaked into live recall: %+v", label, respLive.Items)
+			}
+			if stats != nil && stats.TotalDocs != 0 {
+				t.Fatalf("%s: blocked entry counted in corpus TotalDocs=%d TermDF=%v", label, stats.TotalDocs, stats.TermDF)
+			}
+		} else {
+			if strings.Contains(strings.ToLower(string(rawLive)), lowPhrase) {
+				t.Fatalf("%s: non-returned field leaked phrase into live response: %s", label, string(rawLive))
+			}
+			// Querying the phrase alone must never match or count DF for non-matched fields.
+			reqPhraseOnly := memsrc.RecallRequest{
+				Trigger: memsrc.RecallTriggerTurnOpen, Domain: memsrc.WireDomainLife,
+				IsOwnerPrivateSpace: true, Query: phrase, NowDay: "2026-12-25",
+			}
+			exP, stP := QueryLiveRecallCandidatesFromInputs(in, reqPhraseOnly, opts)
+			if len(exP) != 0 {
+				t.Fatalf("%s: non-matched field matched phrase-only query: %+v", label, exP)
+			}
+			if stP != nil {
+				for _, c := range stP.TermDF {
+					if c != 0 {
+						t.Fatalf("%s: non-matched field contributed to phrase TermDF=%v", label, stP.TermDF)
+					}
+				}
+			}
+		}
+
+		// 3. Explicit miss_retry lookup by ID and lineage key.
+		reqMiss := memsrc.RecallRequest{
+			Trigger: memsrc.RecallTriggerMissRetry, Domain: memsrc.WireDomainLife,
+			IsOwnerPrivateSpace: true, ItemIDs: []string{targetID, targetLineage}, NowDay: "2026-12-25",
+		}
+		exMiss, _ := QueryLiveRecallCandidatesFromInputs(in, reqMiss, opts)
+		respMiss := memsrc.SelectRecallWithStats(reqMiss, idx, exMiss, nil, nil, now)
+		rawMiss, _ := json.Marshal(respMiss)
+		if mustBlock {
+			if len(exMiss) != 0 || len(respMiss.Items) != 0 {
+				t.Fatalf("%s: blocked entry leaked via miss_retry: extras=%+v resp=%+v", label, exMiss, respMiss.Items)
+			}
+		} else if strings.Contains(strings.ToLower(string(rawMiss)), lowPhrase) {
+			t.Fatalf("%s: non-returned field leaked phrase via miss_retry: %s", label, string(rawMiss))
+		}
+	}
+
+	type fieldCase struct {
+		name      string
+		mustBlock bool
+		apply     func(e *entry.Entry, st *store.State, phrase string)
+	}
+	var cases []fieldCase
+
+	rt := reflect.TypeOf(entry.Entry{})
+	for i := 0; i < rt.NumField(); i++ {
+		f := rt.Field(i)
+		idx := i
+		isStr := f.Type.Kind() == reflect.String
+		isStrSlice := f.Type.Kind() == reflect.Slice && f.Type.Elem().Kind() == reflect.String
+		if !isStr && !isStrSlice {
+			if !knownNonStringFields[f.Name] {
+				t.Fatalf("unhandled entry.Entry field %s of type %s: classify in TestEntryReflection_HealthPhraseNeverLeaks and classifySingleEntryPrivacy", f.Name, f.Type)
+			}
+			continue
+		}
+		mustBlock := !nonReturnedNonMatched[f.Name]
+		cases = append(cases, fieldCase{
+			name:      f.Name,
+			mustBlock: mustBlock,
+			apply: func(e *entry.Entry, _ *store.State, phrase string) {
+				rv := reflect.ValueOf(e).Elem().Field(idx)
+				if isStr {
+					rv.SetString(phrase)
+				} else {
+					rv.Set(reflect.ValueOf([]string{phrase}))
+				}
+			},
+		})
+	}
+	// Nested matched/returned fields and contact alias resolution.
+	cases = append(cases,
+		fieldCase{name: "User.Text", mustBlock: true, apply: func(e *entry.Entry, _ *store.State, phrase string) {
+			e.User = &entry.UserEdit{Text: "Note about " + phrase}
+		}},
+		fieldCase{name: "Impact.Object", mustBlock: true, apply: func(e *entry.Entry, _ *store.State, phrase string) {
+			e.Impact.Object = phrase
+		}},
+		fieldCase{name: "Scopes[0].Name", mustBlock: true, apply: func(e *entry.Entry, _ *store.State, phrase string) {
+			e.Scopes = []entry.Scope{{Kind: entry.ScopeObject, Name: phrase}}
+		}},
+		fieldCase{name: "Categories[0].Name", mustBlock: true, apply: func(e *entry.Entry, _ *store.State, phrase string) {
+			e.Categories = []entry.Category{{Name: phrase}}
+		}},
+		fieldCase{name: "ContactAlias(Subject)", mustBlock: true, apply: func(e *entry.Entry, st *store.State, phrase string) {
+			e.Subject = "person:alias-target"
+			st.Contacts = map[string]*entry.Contact{
+				"person:alias-target": {Person: "person:alias-target", Name: "Jordan", Aliases: []string{phrase}},
+			}
+		}},
+	)
+
+	if len(cases) < 40 {
+		t.Fatalf("expected comprehensive Entry reflection coverage, got only %d cases", len(cases))
+	}
+
+	for _, fc := range cases {
+		for _, ph := range phrases {
+			// Mode A: inject into the entry itself.
+			selfE := makeCleanEntry("e-self", "lr-self")
+			stSelf := &store.State{Entries: map[string]*entry.Entry{}}
+			fc.apply(selfE, stSelf, ph)
+			// Key by selfE.ID so ID mutation is reachable by map lookup as well.
+			stSelf.Entries[selfE.ID] = selfE
+			verifyState(t, fmt.Sprintf("self/%s/%s", fc.name, ph), stSelf, selfE.ID, selfE.LedgerRef, ph, fc.mustBlock)
+
+			// Mode B: inject into a live cluster member while the parent class entry stays clean.
+			// Skip mutating member.Status/MergedInto/ValidTo because those make !member.Live().
+			if fc.name == "Status" || fc.name == "MergedInto" || fc.name == "ValidTo" {
+				continue
+			}
+			parent := makeCleanEntry("e-parent", "lr-parent")
+			parent.Grain = entry.Class
+			member := makeCleanEntry("e-member", "lr-member")
+			member.Text = "Clean member note."
+			stMem := &store.State{Entries: map[string]*entry.Entry{"e-parent": parent}}
+			fc.apply(member, stMem, ph)
+			parent.Members = []string{member.ID}
+			stMem.Entries[member.ID] = member
+			verifyState(t, fmt.Sprintf("member/%s/%s", fc.name, ph), stMem, parent.ID, parent.LedgerRef, ph, fc.mustBlock)
 		}
 	}
 }

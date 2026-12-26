@@ -13,10 +13,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/actionbatchhost"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
@@ -307,12 +310,11 @@ func (s *Service) localFleetDeviceCall(ctx context.Context, p DeviceCall) (json.
 		err := s.follow(ctx, m.ID, a.SessionID, p.Method == DeviceSessionFollow)
 		return json.RawMessage(`{}`), true, err
 	case p.Method == DeviceSessionsList:
-		m, ok := s.fleetMachine(p.Device)
-		if !ok {
-			return nil, true, ErrNoDevice
+		list, muted, complete, _, err := s.localSessionsComplete(p.Device)
+		if err != nil {
+			return nil, true, err
 		}
-		list := s.decorated(m.ID)
-		out, err := json.Marshal(map[string]any{"sessions": list, "muted": s.mutedSessions(m.ID, list)})
+		out, err := fleetinventory.MarshalSessionsListReply(list, muted, complete)
 		return out, true, err
 	case p.Method == DeviceSessionGet:
 		m, ok := s.fleetMachine(p.Device)
@@ -578,4 +580,27 @@ func (s *Service) channelClarifyAt(ctx context.Context, ch, id, text, clientMsgI
 		return nil, err
 	}
 	return map[string]any{"ok": true, "pending": true}, nil
+}
+
+func (s *Service) reactionGate() toolscope.ReactionEligibility {
+	return toolscope.ReactionEligibility{
+		Visitor: s.visitor, Aside: s.asideAuthority, InboxModel: s.isInboxModelCall,
+		Guest: s.guestOf, IsRoom: s.isRoom, Session: s.session, MeetingRoomCwd: isMeetingRoomCwd,
+		VisibilityRole: s.toolVisibilityRole, FoldingScene: s.toolFoldingScene,
+	}
+}
+
+func (s *Service) reactions() agentdelivery.Reactions {
+	gate := s.reactionGate()
+	return agentdelivery.Reactions{
+		Store: func() any { return s.currentStore() }, Session: s.session, Call: s.call, Log: s.logf, NotSent: sendNotTaken,
+		Eligible: func(ctx context.Context, m, id string) bool { _, _, ok := gate.Allowed(ctx, m, id, ""); return ok },
+		Broadcast: func(ctx context.Context, m, id, h string, rev int64) {
+			s.conversationEvent(ctx, id, map[string]any{"type": "assistant_message_reactions", "machine_id": m, "session_id": id, "history": h, "revision": rev})
+		},
+		Silent: func(ctx context.Context, m, id string) { s.conversationAttention().TrackReaction(ctx, m, id) },
+		Prepare: func(ctx context.Context, m, id string, p map[string]any) error {
+			return s.models().ApplyRelay(ctx, m, id, s.conversationModelPurpose(ctx, m, id), false, s.supervisionRoleOf(ctx, id).IsLeader(), p)
+		},
+	}
 }

@@ -85,6 +85,8 @@ internal fun ToDecidePanel(
     modifier: Modifier = Modifier,
     onOverlay: (Boolean) -> Unit = {}, suggestion: (@Composable (Interaction) -> Unit)? = null,
     onDiscardLocal: (() -> Unit)? = null,
+    onStop: (() -> Unit)? = null,
+    stopping: Boolean = false,
 ) {
     val request = card.request
     var full by rememberSaveable(request.id) { mutableStateOf(false) }
@@ -116,6 +118,8 @@ internal fun ToDecidePanel(
                 linkVisible = linkVisible,
                 blockedReason = requestBlock,
                 onResolve = currentAnswer,
+                onStop = onStop,
+                stopping = stopping,
             )
         } else {
             val onInterrupt = if (requestBlock == null) ({
@@ -123,7 +127,7 @@ internal fun ToDecidePanel(
             }) else null
             RequestEditor(request, machine, busy, uncertain, full = fullPage, linkVisible = linkVisible,
                 blockedReason = requestBlock, onExpand = { full = true }, terminalHelp = false,
-                onInterrupt = onInterrupt) { action, draft, read ->
+                onInterrupt = onInterrupt, onStop = onStop, stopping = stopping) { action, draft, read ->
                 AnswerBuilder.build(request, action, draft, AnswerContext(fullPlanRead = read)).resolution?.let(currentAnswer)
             }
         }
@@ -174,7 +178,7 @@ internal fun ToDecidePanel(
     ) {
         val reviewKicker = reviewModel?.let { sessionReviewKicker(it) }
         val fallbackTitle = when {
-            terminalOnly && request.kind == "question" && parseReadOnlyQuestions(request.questions).size > 1 ->
+            terminalOnly && request.kind == "question" && parseReadOnlyQuestions(request).size > 1 ->
                 stringResource(R.string.chat_card_questions_title)
             request.kind == "permission" -> semanticPermissionTitle(request)
             else -> request.headline.text()
@@ -195,7 +199,7 @@ internal fun ToDecidePanel(
     }
     if (full) {
         val fullFallbackTitle = when {
-            terminalOnly && request.kind == "question" && parseReadOnlyQuestions(request.questions).size > 1 ->
+            terminalOnly && request.kind == "question" && parseReadOnlyQuestions(request).size > 1 ->
                 stringResource(R.string.chat_card_questions_title)
             request.kind == "permission" -> semanticPermissionTitle(request)
             else -> request.headline.text()

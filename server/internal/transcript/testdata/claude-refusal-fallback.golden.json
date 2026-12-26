@@ -39,7 +39,8 @@
       "ts": "2026-01-01T00:00:03Z",
       "role": "assistant",
       "kind": "text",
-      "text": "API Error: 404 fallback-model is not available"
+      "text": "API Error: 404 fallback-model is not available",
+      "runtime_placeholder": true
     },
     {
       "id": "synthetic-duration#0",
@@ -67,7 +68,8 @@
       "ts": "2026-01-01T00:00:06Z",
       "role": "assistant",
       "kind": "text",
-      "text": "API Error: 404 fallback-model is not available"
+      "text": "API Error: 404 fallback-model is not available",
+      "runtime_placeholder": true
     }
   ],
   "meta": {

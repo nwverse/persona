@@ -22,6 +22,7 @@ import persona.core.contracts.Question
 import persona.core.contracts.QuestionOption
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.PersonaTheme
+import persona.core.domain.answer.rowLine
 import java.time.Instant
 
 /**
@@ -99,7 +100,7 @@ class CardToReadAgentsTest {
         rule.onAllNodesWithText("main").assertCountEquals(0)
         rule.onAllNodesWithText("release").assertCountEquals(0)
         rule.onAllNodesWithText(
-            "This version of Orca takes the answer only in Orca itself, on the computer or in its phone app.",
+            "Only Orca can accept this answer. Open Orca on your computer or phone.",
             useUnmergedTree = true,
         ).assertCountEquals(2)
         assertTrue(answered.isEmpty())
@@ -129,5 +130,79 @@ class CardToReadAgentsTest {
         rule.onAllNodesWithText("Allow").assertCountEquals(0)
         rule.onAllNodesWithText("Deny").assertCountEquals(0)
         assertTrue(answered.isEmpty())
+    }
+
+    @Test fun ordinaryThreeParagraphQuestionStaysIntactInAgentsListSummaries() {
+        val res = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>().resources
+        val threeParagraphs = "First paragraph sets the context.\n\nSecond paragraph explains the trade-off.\n\nThird paragraph asks what you prefer?"
+        val withChoices = Interaction(
+            id = "ix-ordinary-choices",
+            machineId = "box",
+            sessionId = "s1",
+            kind = "question",
+            questions = listOf(
+                Question(
+                    question = threeParagraphs,
+                    options = listOf(QuestionOption("Keep current"), QuestionOption("Switch")),
+                ),
+            ),
+        )
+        org.junit.Assert.assertEquals(threeParagraphs, glassRequestAskLine(withChoices, res))
+        org.junit.Assert.assertEquals(threeParagraphs, withChoices.cardSummary(res))
+
+        val withBullets = Interaction(
+            id = "ix-ordinary-bullets",
+            machineId = "box",
+            sessionId = "s1",
+            kind = "question",
+            questions = listOf(
+                Question(
+                    question = "First paragraph sets the context.\n\n• Note one — keep both\n\nThird paragraph asks what you prefer?",
+                    options = emptyList(),
+                ),
+            ),
+        )
+        org.junit.Assert.assertEquals(
+            "First paragraph sets the context.\n\n• Note one — keep both\n\nThird paragraph asks what you prefer?",
+            withBullets.cardSummary(res),
+        )
+
+        val owner = persona.core.contracts.Session(
+            machineId = "box",
+            sessionId = "s1",
+            state = "needs_you",
+            status = "blocked",
+        )
+        val noChoices = withChoices.copy(
+            id = "ix-ordinary-free",
+            questions = listOf(Question(question = threeParagraphs, options = emptyList())),
+        )
+        org.junit.Assert.assertEquals(
+            persona.core.contracts.CoreText.of(
+                persona.core.contracts.CoreText.Key.AskLine,
+                persona.core.contracts.CoreText.of(persona.core.contracts.CoreText.Key.AskQuestion),
+                persona.core.contracts.CoreText.plain(
+                    "First paragraph sets the context. Second paragraph explains the trade-off. Third paragraph asks what you prefer?",
+                ),
+            ),
+            owner.rowLine(noChoices, now),
+        )
+
+        val flattenedOrca = Interaction(
+            id = "ix-orca-flat-agents",
+            machineId = "box",
+            sessionId = "s1",
+            kind = "question",
+            terminalOnly = true,
+            answerIn = "orca",
+            questions = listOf(
+                Question(
+                    question = "1. Which branch?\n• main — production\n• dev\n\n2. Run tests?\n• Yes\n• No\n\n3. Tag release?\n• Yes\n• No",
+                    options = emptyList(),
+                ),
+            ),
+        )
+        org.junit.Assert.assertEquals("1. Which branch?", glassRequestAskLine(flattenedOrca, res))
+        org.junit.Assert.assertEquals("1. Which branch?\n\n2. Run tests?\n\n3. Tag release?", flattenedOrca.cardSummary(res))
     }
 }

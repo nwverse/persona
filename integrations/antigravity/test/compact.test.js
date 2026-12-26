@@ -6,9 +6,11 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
-import { cleanUserText, isCompactCommand, stepsToItems, transcriptStatus } from '../lib/map.js'
+import { cleanUserText, isCompactCommand, stepsToItems, transcriptState } from '../lib/map.js'
 import { AgyAcpClient } from '../lib/acp.js'
 import { createAgyRuntime } from './fast-timing.mjs'
+
+const transcriptStatus = (steps, summary) => transcriptState(steps, summary).status
 
 const RAW = '11111111-2222-4333-8444-555555555555'
 const SESSION = `agy-${RAW}`
@@ -718,6 +720,7 @@ test('a /compact that answers at its checkpoint still runs a queued message as i
   flag('.checkpoint')
   await until('queued message ran', () => prompts().length === 1)
   assert.deepEqual(prompts()[0], { text: 'next turn', compactOpen: false })
+  await until('compaction settled event emitted', () => node.all('session.compaction.settled').length > 0)
   assert.deepEqual(node.all('session.compaction.settled'), [{ session_id: SESSION }])
   const page = await node.peer.call('session.items', { session_id: SESSION, limit: 20 })
   const delivered = page.items.find(item => item.client_msg_id === 'after-compact')

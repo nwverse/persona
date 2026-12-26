@@ -22,7 +22,7 @@ items:
         note: The Bots page (#41199). A tap opens the bot's chat, also from the Messages page, Spotlight and the Open Personal Agent intent.
       android:
         status: shipped
-        note: A Bots section on top of the Agents list (#41195). It starts hidden (Settings › Appearance › Interface layout).
+        note: A Bots section on top of the Agents list (#41195), hidden by default (Settings › Appearance › Interface layout); when shown, covered `bot.home` chats leave the Agents list, and when hidden they carry a Bot mark (#42034).
       harmony:
         status: gap
         note: No Bots list yet; lists personal Agent rows in the Personal Agents sheet and opens their own messages without reading `bot`.
@@ -89,8 +89,8 @@ items:
         status: shipped
         note: List, confirmation, message menus and the refusal's action. The list's menu entry and the button on messages nobody typed start hidden (Interface Layout).
       ios:
-        status: gap
-        note: Keeps the eligibility.json rule.
+        status: shipped
+        note: Message menus on any turn and reply, the confirmation with the list behind it, and the way back under a refused, failed or interrupted turn.
       android:
         status: gap
         note: Keeps the eligibility.json rule.
@@ -99,10 +99,12 @@ items:
         note: Keeps the eligibility.json rule.
     exit_bar: Every client replays rewind_points.json.
     evidence:
-      issues: [40310]
+      issues: [40310, 41719]
       paths:
         - server/internal/transcript/rewind_point.go
         - server/internal/node/assistant_rewind.go
+        - apple/Shared/RewindPoints.swift
+        - apple/Persona/Views/Rewind/RewindPointSheet.swift
         - web/src/lib/rewind-points.ts
         - web/src/pages/rewind/RewindPicker.tsx
         - spec/fixtures/rewind-edit/rewind_points.json
@@ -2602,7 +2604,8 @@ items:
     evidence:
       issues: [27480, 28480, 28521, 28522, 31144, 31174, 37919]
       paths:
-        - server/internal/modules/recording/meeting_conversation.go
+        - extensions/recording/internal/recording/capturelive/capture_commands.go
+        - extensions/recording/internal/recording/capturelive/routes.go
         - web/src/modules/recording/RecordingConversation.tsx
         - apple/Persona/Recording/HubMeetingAttendance.swift
         - apple/Persona/Views/Knowledge/KBRecordingDetailSections.swift
@@ -2644,7 +2647,7 @@ items:
       paths:
         - server/internal/node/agentexec/cursor/cursoracp_bridge.go
         - server/internal/node/agentexec/cursor/cursoracp_protocol.go
-        - server/internal/node/agentexec/cursor/cursoracp_route.go
+        - server/internal/node/cursoracp_route_wire.go
         - android/core/contracts/src/main/kotlin/persona/core/contracts/Models.kt
         - apple/Shared/Models.swift
         - harmony/entry/src/main/ets/core/LauncherFleetHealth.ts

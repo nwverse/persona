@@ -747,6 +747,11 @@ func (d *DB) activateConversationSegment(ctx context.Context, machine, session, 
 		if tag.RowsAffected() != 1 {
 			return ErrConversationEpoch
 		}
+		if clear {
+			if err := invalidateReactionsTx(ctx, tx, machine, session, nil, false); err != nil {
+				return err
+			}
+		}
 		tag, err = tx.Exec(ctx, `UPDATE logical_conversations SET epoch=epoch+1,revision=revision+1,
 		 projection_version=projection_version+CASE WHEN $4 THEN 1 ELSE 0 END,
 		 history=CASE WHEN $4 THEN 'logical:'||md5(history||$5||(epoch+1)::text) ELSE history END
@@ -762,6 +767,12 @@ func (d *DB) activateConversationSegment(ctx context.Context, machine, session, 
 		}
 		_, err = tx.Exec(ctx, `UPDATE conversation_switches SET phase='active',updated_at=now() WHERE logical_machine=$1 AND logical_session=$2 AND operation_id=$3`, machine, session, operation)
 		if err != nil || !clear {
+			return err
+		}
+		// U7: commit the feed clear fence atomically. assistant_feed causal_seq is an
+		// independent per-conversation feed counter, never comparable to the transcript
+		// clear_floor_seq coordinate; persist the new causal epoch and pre-clear feed max seq.
+		if err := advanceFeedCausalClearTx(ctx, tx, session); err != nil {
 			return err
 		}
 		// A successful clear stands on its own. A later rejected input must remain on the new segment.
@@ -929,6 +940,9 @@ func resolveConversationSwitch(ctx context.Context, tx pgx.Tx, machine, session,
 			// The abandoned target may already have published an empty span or
 			// runtime metadata. A restored source can reuse those physical lines;
 			// invalidate that projection before clients reconcile its backlog.
+			if err := invalidateReactionsTx(ctx, tx, machine, session, nil, false); err != nil {
+				return err
+			}
 			if _, err := tx.Exec(ctx, `UPDATE logical_conversations SET epoch=epoch+1,revision=revision+1,projection_version=projection_version+1,history='logical:'||md5(history||$4||(epoch+1)::text) WHERE machine_id=$1 AND session_id=$2 AND epoch=$3`, machine, session, epoch, operation); err != nil {
 				return err
 			}
@@ -1134,6 +1148,9 @@ func (d *DB) observeConversationSource(ctx context.Context, machine, session, hi
 			return err
 		}
 		if old != "" && state != "abandoned" && state != "prepared" {
+			if err := invalidateReactionsTx(ctx, tx, c.MachineID, c.SessionID, nil, false); err != nil {
+				return err
+			}
 			if _, err = tx.Exec(ctx, `UPDATE logical_conversations SET projection_version=projection_version+1,revision=revision+1,history='logical:'||md5(history||$3||$4||(projection_version+1)::text) WHERE machine_id=$1 AND session_id=$2`, c.MachineID, c.SessionID, id, history); err != nil {
 				return err
 			}

@@ -4,20 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/exttranscribe"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
-	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
-
-var transcriptionReadyInterval = 30 * time.Second
-
-const transcriptionInfoTimeout = 3 * time.Second
 
 func meetingTranscriptionDefaultOf(v Settings) string {
 	return settings.MeetingTranscriptionDefault(v.MeetingTranscriptionDefault)
@@ -29,10 +22,6 @@ func meetingTranscriptionExtensionOf(v Settings) string {
 
 func meetingGlossaryOf(v Settings) []string {
 	return settings.MeetingGlossary(v.MeetingGlossary)
-}
-
-func cleanGlossary(in []string) ([]string, error) {
-	return settings.CleanMeetingGlossary(in)
 }
 
 func (s *Service) readMeetingTranscriptionSettings(v *Settings, mode, glossary, extension json.RawMessage) string {
@@ -85,23 +74,6 @@ func (s *Service) transcriptionTarget(ctx context.Context) (ref, choice string, 
 	return ref, s.transcriptionChoice(v), nil
 }
 
-// transcriptionReadiness caches whether the chosen contribution can transcribe (meeting_transcription_ready), never
-// the user's choice. An answer is for one choice (choice, transcriptionChoice's): another choice, or other
-// transcribers, drops it before another probe can publish an old result; a registry change or the periodic tick only
-// has it probed again, and the answer stands meanwhile, so an unrelated settings change never makes a ready hub look
-// unavailable. Slow probes do not hold up readers of the cache.
-type transcriptionReadiness struct {
-	ready     atomic.Bool
-	probe     sync.Mutex
-	mu        sync.Mutex
-	at        time.Time // when the answer was published (zero: none stands)
-	stale     bool      // probed again at the next look; the answer stands meanwhile
-	choice    string    // the choice the answer is for (or will be, once at is set)
-	gen       uint64
-	wake      chan struct{}
-	published chan struct{} // closed when an answer is published
-}
-
 // transcriptionChoice is what a readiness answer, and a live job, is for: the contribution v chooses, with the
 // installation it is pinned to.
 func (s *Service) transcriptionChoice(v Settings) string {
@@ -112,167 +84,68 @@ func (s *Service) transcriptionChoice(v Settings) string {
 	return choice
 }
 
-// transcriptionReadinessChanged: the extensions' registry changed: the answer is probed again (and stands meanwhile),
-// and a live job of an extension no longer installed as the owner named it is ended.
-func (s *Service) transcriptionReadinessChanged() {
-	s.dictationReadinessChanged()
-	c := &s.transcriptionReady
-	c.mu.Lock()
-	c.stale = true
-	c.wakeLocked()
-	c.mu.Unlock()
+// transcriptionChoices are the contributions v chooses for meetings and for dictation. Dictation that names none of its
+// own has the meetings' one.
+func (s *Service) transcriptionChoices(v Settings) exttranscribe.Choices {
+	ref, chosen := s.transcriptionRefOf(v)
+	meetings := exttranscribe.NewChoice(s.transcriptionChoice(v), ref, chosen)
+	if dictationExtensionOf(v) == "" {
+		return exttranscribe.NewChoices(meetings, meetings)
+	}
+	ref, chosen = s.dictationRefOf(v)
+	return exttranscribe.NewChoices(meetings, exttranscribe.NewChoice(dictationChoice(v), ref, chosen))
 }
 
-// transcriptionReadinessReset: the transcribers changed (SetExtensions): no answer stands until one is probed.
-func (s *Service) transcriptionReadinessReset() {
-	s.dictationReadinessChanged()
-	c := &s.transcriptionReady
-	c.mu.Lock()
-	c.resetLocked(c.choice)
-	c.mu.Unlock()
+// transcriptionSource is what the readiness of both is asked with (exttranscribe.Ready).
+func (s *Service) transcriptionSource() exttranscribe.Source {
+	return exttranscribe.NewSource(
+		func() exttranscribe.Transcribers { return s.trans },
+		func(ctx context.Context) (exttranscribe.Choices, bool) {
+			v, ok := s.settingsLastGood(ctx)
+			if !ok {
+				return exttranscribe.Choices{}, false
+			}
+			return s.transcriptionChoices(v), true
+		},
+		s.recordingOn,
+		s.transcriptionReadyTold,
+	)
 }
 
-// transcriptionSettingsChanged: the settings changed; only another choice of contribution drops the answer.
+// transcriptionReadyTold has the clients read the assistant again. The reads this leads to never join one begun before.
+func (s *Service) transcriptionReadyTold() {
+	s.prefs.profileFlight.Invalidate()
+	broadcastSettingsChanged(s.runCtx(), s)
+}
+
+// transcriptionReadinessChanged: the extensions' registry or the recording extension changed: the answers are asked again
+// (and stand meanwhile).
+func (s *Service) transcriptionReadinessChanged() { s.transcriptionReady.Changed() }
+
+// transcriptionSettingsChanged: the settings changed; only another choice of contribution drops an answer.
 func (s *Service) transcriptionSettingsChanged(ctx context.Context) {
-	v, ok := s.settingsLastGood(ctx)
-	if !ok {
-		return
-	}
-	choice := s.transcriptionChoice(v)
-	c := &s.transcriptionReady
-	c.mu.Lock()
-	if choice != c.choice {
-		c.resetLocked(choice)
-	}
-	c.mu.Unlock()
-}
-
-// resetLocked drops the answer: none stands for choice until a probe publishes one (an older probe never does).
-func (c *transcriptionReadiness) resetLocked(choice string) {
-	c.gen++
-	c.at, c.stale, c.choice = time.Time{}, false, choice
-	c.ready.Store(false)
-	c.wakeLocked()
-}
-
-func (c *transcriptionReadiness) wakeLocked() {
-	if c.wake == nil {
-		c.wake = make(chan struct{}, 1)
-	}
-	select {
-	case c.wake <- struct{}{}:
-	default:
+	if v, ok := s.settingsLastGood(ctx); ok {
+		s.transcriptionReady.Choose(s.transcriptionChoices(v))
 	}
 }
 
-// transcriptionReadyNow is meeting_transcription_ready, probed first when the answer is stale and no probe runs.
+// readTranscriptionReady is meeting_transcription_ready and dictation_transcription_ready for a client that reads the
+// assistant, whose settings are v. Clients are told when what they read is no longer so.
+func (s *Service) readTranscriptionReady(v Settings) (meeting, dictation bool) {
+	return s.transcriptionReady.Read(s.runCtx(), s.transcriptionSource(), s.transcriptionChoices(v))
+}
+
+// transcriptionReadyNow is meeting_transcription_ready, asked first when the answer is not fresh.
 func (s *Service) transcriptionReadyNow() bool {
-	s.refreshTranscriptionReady(s.runCtx())
-	return s.transcriptionReady.ready.Load()
+	return s.transcriptionReady.RefreshMeeting(s.runCtx(), s.transcriptionSource())
 }
-
-// transcriptionReadyCached is the answer as it stands, without a probe: the knowledge base asks it under its locks
-// (the first upload naming the hub), after the upload's handler waited for one (transcriptionReadyAwait).
-func (s *Service) transcriptionReadyCached() bool { return s.transcriptionReady.ready.Load() }
 
 // transcriptionReadyAwait is transcriptionReadyNow for a mode decided now (a meeting upload): while no answer stands
-// (none yet, or the choice just changed) it waits for the probe in flight, or its own, at most a probe's time.
+// (none yet, or the choice just changed) it waits for the ask in flight, or its own, at most an ask's time.
 func (s *Service) transcriptionReadyAwait() bool {
-	c := &s.transcriptionReady
-	ctx, cancel := context.WithTimeout(s.runCtx(), transcriptionInfoTimeout+time.Second)
+	ctx, cancel := context.WithTimeout(s.runCtx(), exttranscribe.InfoTimeout+time.Second)
 	defer cancel()
-	for {
-		s.refreshTranscriptionReady(ctx)
-		c.mu.Lock()
-		stands := !c.at.IsZero()
-		if c.published == nil {
-			c.published = make(chan struct{})
-		}
-		published := c.published
-		c.mu.Unlock()
-		if stands || ctx.Err() != nil {
-			return c.ready.Load()
-		}
-		select {
-		case <-published:
-		case <-ctx.Done():
-		}
-	}
-}
-
-func (s *Service) refreshTranscriptionReady(ctx context.Context) {
-	if !s.recordingOn() {
-		return
-	}
-	c := &s.transcriptionReady
-	if !c.probe.TryLock() {
-		return
-	}
-	defer c.probe.Unlock()
-	for ctx.Err() == nil {
-		c.mu.Lock()
-		at, stale, gen := c.at, c.stale, c.gen
-		c.mu.Unlock()
-		if !at.IsZero() && !stale && time.Since(at) < transcriptionReadyInterval {
-			return
-		}
-		ready, choice := false, ""
-		if s.trans != nil {
-			probeCtx, cancel := context.WithTimeout(ctx, transcriptionInfoTimeout)
-			v, ok := s.settingsLastGood(probeCtx)
-			if ok {
-				choice = s.transcriptionChoice(v)
-				if ref, chosen := s.transcriptionRefOf(v); chosen {
-					info, err := s.trans.TranscriptionInfo(probeCtx, ref)
-					// meeting-minutes.md "Which one transcribes": protocol 1 with live and no setup.
-					ready = err == nil && info.Protocol == extwire.TranscriptionProtocol && info.Setup == "" &&
-						slices.Contains(info.Features, extwire.TranscriptionLive)
-				}
-			}
-			cancel()
-		}
-		c.mu.Lock()
-		if c.gen != gen {
-			c.mu.Unlock()
-			continue // the choice changed during the probe: never publish its old answer
-		}
-		c.ready.Store(ready)
-		c.at, c.stale, c.choice = time.Now(), false, choice
-		if c.published != nil {
-			close(c.published)
-		}
-		c.published = make(chan struct{})
-		c.mu.Unlock()
-		return
-	}
-}
-
-func (s *Service) transcriptionReadyLoop(ctx context.Context) {
-	c := &s.transcriptionReady
-	c.mu.Lock()
-	if c.wake == nil {
-		c.wake = make(chan struct{}, 1)
-	}
-	wake := c.wake
-	c.mu.Unlock()
-	ticker := time.NewTicker(transcriptionReadyInterval)
-	defer ticker.Stop()
-	s.refreshTranscriptionReady(ctx)
-	s.dictationReadyNow(s.settings(ctx))
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			// Probe on each tick even if the previous probe finished just after its tick; the answer stands meanwhile.
-			c.mu.Lock()
-			c.stale = true
-			c.mu.Unlock()
-		case <-wake:
-		}
-		s.refreshTranscriptionReady(ctx)
-		s.dictationReadyNow(s.settings(ctx))
-	}
+	return s.transcriptionReady.AwaitMeeting(ctx, s.transcriptionSource())
 }
 
 func (s *Service) getMeetingTranscriptionDefault(ctx context.Context) (string, error) {

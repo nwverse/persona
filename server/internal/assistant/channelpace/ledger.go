@@ -53,6 +53,8 @@ type Ledger struct {
 	requests  requestMarks
 	// asking: conversation -> the run whose ask for its answer is being sent now (ClaimAsk).
 	asking map[[2]string]string
+	// nodeOwned remembers the latest node-reported StartedByPersona=true session IDs per canonical machine.
+	nodeOwned map[string]map[string]struct{}
 }
 
 // SetAnswering marks run id as sending its answer, or clears that mark.

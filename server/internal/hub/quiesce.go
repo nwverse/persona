@@ -176,113 +176,6 @@ func (h *Hub) quiesceGate(next http.Handler) http.Handler {
 	})
 }
 
-// assistantGate lets the supervisor be stopped and started again for a
-// snapshot without ending supervision.
-type assistantGate struct {
-	mu      sync.Mutex
-	paused  bool
-	running bool
-	resume  chan struct{} // closed on resume, replaced when paused
-	exit    chan struct{} // closed when the current child returned
-	cancel  context.CancelFunc
-	started bool
-}
-
-func (g *assistantGate) waitResumed(ctx context.Context) bool {
-	for {
-		g.mu.Lock()
-		if !g.paused {
-			g.mu.Unlock()
-			return true
-		}
-		wait := g.resume
-		g.mu.Unlock()
-		select {
-		case <-wait:
-		case <-ctx.Done():
-			return false
-		}
-	}
-}
-
-// register makes a starting child visible to pause. False means pause won the
-// race: the caller must not start it.
-func (g *assistantGate) register(exit chan struct{}, cancel context.CancelFunc) bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.paused {
-		return false
-	}
-	g.running, g.exit, g.cancel = true, exit, cancel
-	return true
-}
-
-func (g *assistantGate) unregister() (paused bool) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.exit != nil {
-		close(g.exit)
-	}
-	g.running, g.exit, g.cancel = false, nil, nil
-	return g.paused
-}
-
-// restartIfRunning signals the running child assistant process to stop gracefully so
-// superviseAssistant restarts it. Returns false when paused or not running (#18578).
-func (g *assistantGate) restartIfRunning() bool {
-	cancel, _ := g.restartTarget()
-	if cancel == nil {
-		return false
-	}
-	cancel()
-	return true
-}
-
-// restartTarget captures the current child so a delayed stop can never reach its replacement.
-func (g *assistantGate) restartTarget() (context.CancelFunc, bool) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.paused {
-		return nil, true
-	}
-	return g.cancel, false
-}
-
-// pause stops the running child and keeps it stopped until resume.
-func (g *assistantGate) pause(ctx context.Context) error {
-	g.mu.Lock()
-	g.paused = true
-	if g.resume == nil || !g.started {
-		g.resume = make(chan struct{})
-	}
-	g.started = true
-	if !g.running {
-		g.mu.Unlock()
-		return nil
-	}
-	exit, cancel := g.exit, g.cancel
-	g.mu.Unlock()
-	cancel()
-	select {
-	case <-exit:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(20 * time.Second):
-		return i18n.Err("hub-selfupdate.err_quiesce_timeout")
-	}
-}
-
-func (g *assistantGate) start() {
-	g.mu.Lock()
-	if g.paused {
-		close(g.resume)
-		g.resume = make(chan struct{})
-		g.paused = false
-	}
-	g.mu.Unlock()
-}
-
 // developmentQuiesceWait bounds waiting for an in-flight write or the
 // manager's shutdown; a snapshot never waits forever on a stuck handler.
 const developmentQuiesceWait = 2 * time.Minute
@@ -297,7 +190,7 @@ func (h *Hub) pauseDevelopmentWriters(ctx context.Context) error {
 		h.resumeDevelopmentWriters()
 		return err
 	}
-	if err := h.assistantProc.pause(ctx); err != nil {
+	if err := h.assistantProc.Pause(ctx); err != nil {
 		// The child may already be stopping: let the supervisor start it
 		// again rather than leave the gate closed, and wake every worker that
 		// deferred its write while the pause held.
@@ -329,5 +222,5 @@ func (h *Hub) resumeDevelopmentWriters() {
 	h.resumeFSWatchEpoch()
 	h.resumeBusSeen()
 	h.resumeBusEpochs()
-	h.assistantProc.start()
+	h.assistantProc.Start()
 }

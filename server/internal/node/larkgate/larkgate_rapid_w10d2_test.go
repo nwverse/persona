@@ -155,7 +155,7 @@ func TestRapidUsageLineFilterGrammar(t *testing.T) {
 				words = append(words, "-"+count)
 			}
 		}
-		got := GateUsageLineFilter(words)
+		got := gateUsageLineFilter(words)
 		want := tool == "head" || tool == "tail"
 		if count == "" && len(words) > 1 {
 			want = false
@@ -164,7 +164,7 @@ func TestRapidUsageLineFilterGrammar(t *testing.T) {
 			want = false
 		}
 		if got != want {
-			t.Fatalf("GateUsageLineFilter(%v) = %v, want %v", words, got, want)
+			t.Fatalf("gateUsageLineFilter(%v) = %v, want %v", words, got, want)
 		}
 	})
 }

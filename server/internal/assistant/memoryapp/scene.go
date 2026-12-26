@@ -215,8 +215,10 @@ func (s Scene) ForTask() Scene {
 	s.taskContext = true
 	return s
 }
-func (s Scene) InSpace() bool   { return s.params.Space != "" }
-func (s Scene) HasDomain() bool { return s.params.Domain != "" }
+func (s Scene) InSpace() bool      { return s.params.Space != "" }
+func (s Scene) HasDomain() bool    { return s.params.Domain != "" }
+func (s Scene) Domain() string     { return s.params.Domain }
+func (s Scene) Projects() []string { return slices.Clone(s.params.Projects) }
 
 // An unclassified record from an older provider needs affirmative evidence
 // before it can enter a work space. A tool argument is not a space binding.

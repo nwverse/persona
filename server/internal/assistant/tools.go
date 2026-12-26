@@ -1508,8 +1508,12 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			s.canonical(am.ID) == s.canonical(machine) && s.verifiedOwnerRequestTurn(ctx, machine, self)
 		if !internalSpaceStart {
 			target := ""
-			if dispatch.scratchWorkspace() && am.ID == machine && callerSpace == "" && identity.SpaceAt(a.Cwd) == "" {
-				target = machine
+			targetSpace := s.spaceSlugAt(ctx, am, a.Cwd)
+			if dispatch.spaceWorkspace() {
+				targetSpace = dispatch.Workspace.Space
+			}
+			if am.Kind != "hub" && s.targetSpaceAllowed(ctx, callerSpace, targetSpace) {
+				target = am.ID
 			}
 			if ok, outcome, err := s.confirmOutboundTo(ctx, machine, self, target, "", false, name, a.Prompt, where+"\n\n"+a.Prompt, sharedelegation.WithoutSecretEnv(args)); err != nil {
 				return "", err

@@ -49,6 +49,7 @@ type chatData struct {
 	route          func(ix proto.Interaction) assistantwire.AskRoute
 	sensitive      func(ix proto.Interaction) bool
 	direct         func(ix proto.Interaction) bool
+	personaStarted func(ix proto.Interaction) bool
 	state          func(id string) (ended, pending bool)
 	pendingIx      func(id string) (proto.Interaction, bool)
 	deadline       func(ix proto.Interaction) (time.Time, bool)
@@ -432,6 +433,15 @@ func (s *Service) AskDirect(_ context.Context, ix proto.Interaction) bool {
 	}
 	return false
 }
+
+func (s *Service) AskPersonaStarted(_ context.Context, ix proto.Interaction) bool {
+	if f := s.ch().personaStarted; f != nil {
+		return f(ix)
+	}
+	return false
+}
+
+func (s *Service) SameMachine(a, b string) bool { return a == b }
 
 // AskState is the core's record of interaction id: the test's (state), else not ended and up.
 func (s *Service) AskState(id string) (ended, pending bool) {

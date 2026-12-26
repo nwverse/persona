@@ -231,7 +231,7 @@ func Body(status int, code string, err error) map[string]any {
 		body["retryable"], body["delivered"] = false, "none"
 	case "node_reconnecting", proto.CodeNodeUpdating:
 		body["retryable"], body["delivered"] = true, "none"
-	case proto.CodeCodexNotLoggedIn, proto.CodeCodexInvalidConfigModel: // refused before anything was typed; fixing Codex auth or config.toml clears it
+	case proto.CodeCodexNotLoggedIn, proto.CodeCodexInvalidConfigModel, "codex_default_model_unavailable": // refused before anything was typed; fixing Codex auth, config.toml, or launcher catalog/model clears it
 		body["retryable"], body["delivered"] = false, "none"
 	case proto.CodeClaudeNotLoggedIn: // the pre-start `claude auth status` gate refused before a tab or first message (#22966)
 		body["retryable"], body["delivered"] = false, "none"
@@ -329,9 +329,9 @@ func callStatus(err error) int {
 				status = http.StatusNotFound
 			case "conversation_protected", proto.CodeDirectoryMissing, proto.CodeDirectoryUnavailable:
 				status = http.StatusBadRequest
-			case "internal", "node_unreachable", "timeout", "delivery_unknown":
+			case "internal", "node_unreachable", "node_closed", "timeout", "delivery_unknown":
 				status = http.StatusBadGateway
-			case "node_reconnecting", proto.CodeTerminalNotReady, proto.CodeNodeUpdating: // reconnecting, the new tab would not take the start command, or a read while the computer updates: nothing ran
+			case "node_reconnecting", "machine_offline", "no_device", proto.CodeTerminalNotReady, proto.CodeNodeUpdating: // reconnecting, offline, the new tab would not take the start command, or a read while the computer updates: nothing ran
 				status = http.StatusServiceUnavailable
 			case "deadline":
 				status = http.StatusGatewayTimeout
@@ -649,9 +649,9 @@ func callUserMessage(l i18n.Lang, status int, code string, err error, body map[s
 		base = "apierr-apierr.computer_reconnecting"
 	case code == proto.CodeNodeUpdating:
 		base = "apierr-apierr.computer_updating"
-	case errors.Is(err, ErrOffline) || (code == "node_unreachable" && body["delivered"] == "none"):
+	case errors.Is(err, ErrOffline) || code == "machine_offline" || code == "no_device" || (code == "node_unreachable" && body["delivered"] == "none"):
 		base = "apierr-apierr.computer_offline"
-	case code == "node_unreachable":
+	case code == "node_unreachable" || code == "node_closed":
 		base = "apierr-apierr.computer_unreachable"
 	case code == "timeout" || code == "deadline":
 		base = "apierr-apierr.computer_timeout"
@@ -828,6 +828,8 @@ var rpcFailureKeys = map[string]string{
 	proto.CodeCodexInvalidConfigModel: "rpc-errors.codex_invalid_config_model", // invalid model in ~/.codex/config.toml (node/codex_models_cache.go)
 	proto.CodeClaudeNotLoggedIn:       "rpc-errors.claude_not_logged_in",       // a terminal Claude start whose probe authoritatively reported signed-out (node/claude_start_signin.go, #22966)
 	proto.CodeAgyNotLoggedIn:          "rpc-errors.agy_not_logged_in",          // Antigravity start or session/resume refused before execution as signed out (#33481)
+	// a message to a signed-out Cursor, refused before it reached Cursor (node/agentexec/cursor AssistantError)
+	"cursor_acp_auth_required": "rpc-errors.assistant_cursor_signed_out",
 	// a start that named the Antigravity companion while it is not connected (node/starthost.go, #13447)
 	proto.CodeAgyCompanionOffline: "rpc-errors.agy_companion_offline",
 	// Antigravity startup refusals (#21106): pool at capacity, upgrade drain, cold-start gate timeout, compat mismatch
@@ -856,6 +858,7 @@ var rpcFailureKeys = map[string]string{
 	// A private-profile switch is refused before any message reaches the CLI.
 	"assistant_launcher_profile_switch":  "rpc-errors.assistant_launcher_profile_switch",
 	"assistant_model_unresolved":         "rpc-errors.assistant_model_unresolved",
+	"codex_default_model_unavailable":    "rpc-errors.codex_default_model_unavailable",
 	"assistant_service_tier_start_only":  "rpc-errors.assistant_service_tier_start_only",
 	"assistant_service_tier_unsupported": "rpc-errors.assistant_service_tier_unsupported",
 	"assistant_service_tier_refused":     "rpc-errors.assistant_service_tier_refused",
@@ -1265,6 +1268,13 @@ func localizeFailure(body map[string]any, status int, err error, l i18n.Lang) {
 			key = ""
 		}
 	}
+	if code == "codex_default_model_unavailable" {
+		if launcher, _ := body["launcher"].(string); launcher != "" {
+			args["launcher"] = launcher
+		} else {
+			key = ""
+		}
+	}
 	if code == "assistant_supervision_runtime" {
 		var names []string
 		if values, ok := body["launchers"].([]any); ok {
@@ -1371,7 +1381,7 @@ func localizeFailure(body map[string]any, status int, err error, l i18n.Lang) {
 	// a summary that names {reason} carries the original words (git's, for a failed pull or push)
 	body["error"] = i18n.T(l, key, args)
 	switch code {
-	case "assistant_launcher_profile_switch", "assistant_model_unresolved", "assistant_service_tier_start_only", "assistant_service_tier_unsupported", "assistant_service_tier_refused":
+	case "assistant_launcher_profile_switch", "assistant_model_unresolved", "codex_default_model_unavailable", "assistant_service_tier_start_only", "assistant_service_tier_unsupported", "assistant_service_tier_refused":
 		// The native diagnostic is not a person-facing instruction; the stable, translated refusal says what to do.
 		return
 	}

@@ -322,6 +322,8 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 	loc := zoneOf(cfg.Timezone)
 	out.Now = time.Now().In(loc)
 	out.Language = answerLanguage(s.hello(ctx).Locale)
+	out.Asked, out.AskedTotal = prompts.SelectSnapshotAsked(out.Asked, askSnapshotMax)
+	out.Asked = livesnapshot.MarkAskedBy(out.Asked, machine, self)
 	recentConv := cmp.Or(self, scope)
 	if recentConv == "" && (main || mainKnown) {
 		recentConv = cfg.Main
@@ -377,7 +379,6 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 		out.NoOverview = true
 	}
 	out = livesnapshot.Scope(out, scope)
-	out.Asked = livesnapshot.MarkAskedBy(out.Asked, machine, self)
 	if out.NoOverview && cs.phone.Active(machine, self, out.Now) && (!background || backgroundKeepsContext(cfg)) {
 		out.NoPhone, out.Apps = false, snap.Apps
 	}
@@ -481,7 +482,7 @@ func (s *Service) takeSnapshot(done chan struct{}) {
 	snap.OpenTodosLoaded = snap.OpenTodos != nil
 	snap.Approvals = s.snapshotApprovals(ctx, web)
 	snap.Unaccepted, snap.UnacceptedTotal = s.snapshotUnaccepted(ctx, loc)
-	snap.Asked = s.snapshotAsked(ctx)
+	snap.Asked, snap.AskedTotal = s.snapshotAskedWithTotal(ctx)
 	snap.FollowingEnabled = s.inboxConfig(ctx).Agent.Enabled && s.inboxReady(ctx) == nil
 	if snap.FollowingEnabled {
 		snap.Following, snap.FollowingTotal = s.snapshotFollowing(ctx, loc)

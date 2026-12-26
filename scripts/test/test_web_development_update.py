@@ -865,6 +865,8 @@ pathlib.Path({str(resumed)!r}).touch()
             "controlled-upgrade/attempt.json", "managers/assistant/controlled-upgrade/attempt.json",
             "assistant-m-added-feature/unrelated", "tracks-m-abcdex/unrelated",
             "extensions/cache/packages/cached", "extensions/run/worker/state",
+            "extensions/demo/checkpoints/stage1-snapshot.json.gz",
+            "managers/assistant/plugins/demo/checkpoints/stage1-snapshot.json.gz",
             "extensions/machine-tools/openxhs/ffmpeg/bin/meta",
             "plugins/machine-tools/openxhs/ffmpeg/bin/meta",
             "managers/assistant/extensions/machine-tools/openxhs/ffmpeg/bin/meta",
@@ -886,6 +888,8 @@ pathlib.Path({str(resumed)!r}).touch()
             path = runtime / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("out of scope")
+        (runtime / "extensions/demo/checkpoints/state.json").write_text("rollback")
+        (runtime / "managers/assistant/plugins/demo/checkpoints/stage1-snapshot.json.gz.old").touch()
         (runtime / "uploads/image").write_text("stored upload")
         # External host-tool symlinks inside extensions/machine-tools/ (and legacy/manager variants)
         # must be pruned without failing archive symlink containment validation, while downloaded
@@ -931,6 +935,8 @@ pathlib.Path({str(resumed)!r}).touch()
         self.assertIn(".heavy-disk.lock", manifest["backup_scope"]["knowledge_exclusions"])
         with tarfile.open(snapshot / "files.tar.gz") as archive:
             names = set(archive.getnames())
+            self.assertEqual(archive.extractfile("root-0/extensions/demo/checkpoints/state.json").read(), b"rollback")
+            self.assertIn("root-0/managers/assistant/plugins/demo/checkpoints/stage1-snapshot.json.gz.old", names)
             self.assertEqual(archive.extractfile("root-0/uploads/image").read(), b"stored upload")
             self.assertEqual(
                 archive.extractfile("root-0/extensions/tools/demo/machine-vision-0123456789ab/pkg/bin/machine-vision").read(),
@@ -951,6 +957,7 @@ pathlib.Path({str(resumed)!r}).touch()
         request = self.history_fixture()
         runtime = Path(request["runtime"])
         files = ("extensions/installed/example.json", "extensions/cache/package",
+                 "extensions/installed/checkpoints/stage1-snapshot.json.gz", "extensions/installed/checkpoints/state.json",
                  "extensions/machine-tools/openxhs/ffmpeg/bin/placeholder",
                  "task-workspaces/task/pack", "new-workspace/note", "docker/db-password",
                  "docker/unrelated/state", "data/.search/index", "uploads/terminal/paste",
@@ -1009,6 +1016,9 @@ pathlib.Path({str(resumed)!r}).touch()
             self.assertEqual(extensions["machine-tools"]["purpose_key"], "extension_machine_tools")
             self.assertTrue(extensions["installed"]["included"])
             self.assertEqual(extensions["installed"]["purpose_key"], "extensions")
+            _, checkpoints = browse("extensions/installed/checkpoints")
+            self.assertFalse(checkpoints["stage1-snapshot.json.gz"]["included"])
+            self.assertTrue(checkpoints["state.json"]["included"])
             data_entries = browse("data")[1]
             self.assertFalse(data_entries[".search"]["included"])
             self.assertFalse(data_entries["outbound_compose.jsonl"]["included"])

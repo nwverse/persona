@@ -782,19 +782,19 @@ nonisolated struct APIClient: Sendable {
 
     /// `conditionalGet` returning several response headers, including a 304's. The fake transport has no headers.
     func conditionalGet(_ path: String, query: [String: String], etag: String?,
-                        headers: [String]) async throws -> (data: Data?, etag: String?, headers: [String: String]) {
+                        headers: [String], timeout: TimeInterval = 30) async throws -> (data: Data?, etag: String?, headers: [String: String]) {
         if requestRoute != nil {
             let routed = try await preparedForRequest()
-            return try await routed.conditionalGet(path, query: query, etag: etag, headers: headers)
+            return try await routed.conditionalGet(path, query: query, etag: etag, headers: headers, timeout: timeout)
         }
         try Self.refuseReplayed(path, query)
         if transport != nil || config.isDemo {
             var q = query
             if let etag { q["If-None-Match"] = etag }
             let extra = transportResponseHeaders?(path, q) ?? [:]
-            do { return (try await request("GET", path, query: q), nil, extra) } catch let e as APIError where e.status == 304 { return (nil, etag, extra) }
+            do { return (try await request("GET", path, query: q, timeout: timeout), nil, extra) } catch let e as APIError where e.status == 304 { return (nil, etag, extra) }
         }
-        var req = URLRequest(url: url(path, query: query), timeoutInterval: 30)
+        var req = URLRequest(url: url(path, query: query), timeoutInterval: timeout)
         config.authorize(&req)
         req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
         clientMetadata.apply(to: &req)
@@ -846,6 +846,89 @@ nonisolated struct APIClient: Sendable {
             _ = try checked(data, resp, requestID: requestID, path: path)
         }
         return (http, bytes)
+    }
+
+    /// Streams a GET response directly to `destination` in bounded chunks off the main actor without buffering the
+    /// full body in memory, returning requested response headers, total bytes written, and an optional non-empty
+    /// NDJSON line count computed incrementally on raw UTF-8 bytes.
+    @concurrent func streamGetToFile(
+        _ path: String,
+        query: [String: String] = [:],
+        to destination: URL,
+        headers wantedHeaders: [String] = [],
+        timeout: TimeInterval = 120,
+        countNDJSONLines: Bool = false
+    ) async throws -> (headers: [String: String], byteCount: Int64, lineCount: Int) {
+        if requestRoute != nil {
+            let routed = try await preparedForRequest()
+            return try await routed.streamGetToFile(
+                path,
+                query: query,
+                to: destination,
+                headers: wantedHeaders,
+                timeout: timeout,
+                countNDJSONLines: countNDJSONLines
+            )
+        }
+        try Self.refuseReplayed(path, query)
+        if transport != nil || config.isDemo {
+            let extra = transportResponseHeaders?(path, query) ?? [:]
+            let data = try await request("GET", path, query: query, timeout: timeout)
+            try Task.checkCancellation()
+            try data.write(to: destination, options: .atomic)
+            let lineCount = countNDJSONLines ? HealthHistory.countNDJSONLines(data) : 0
+            return (extra, Int64(data.count), lineCount)
+        }
+        var req = URLRequest(url: url(path, query: query), timeoutInterval: timeout)
+        req.httpMethod = "GET"
+        config.authorize(&req)
+        req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
+        clientMetadata.apply(to: &req)
+        let requestID = String(UUID().uuidString.prefix(8)).lowercased()
+        req.setValue(requestID, forHTTPHeaderField: "X-Client-Request-Id")
+        for (name, value) in routing(path, query) { req.setValue(value, forHTTPHeaderField: name) }
+        let (bytes, resp) = try await config.session(for: req, otherwise: Self.uncachedSession).bytes(for: req, delegate: redirects)
+        guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        if !(200..<300).contains(http.statusCode) {
+            var errorBody = Data()
+            for try await byte in bytes {
+                errorBody.append(byte)
+                if errorBody.count >= 16 << 10 { break }
+            }
+            _ = try checked(errorBody, resp, requestID: requestID, path: path)
+        }
+        var extra: [String: String] = [:]
+        for name in wantedHeaders {
+            if let value = http.value(forHTTPHeaderField: name) { extra[name] = value }
+        }
+        guard FileManager.default.createFile(atPath: destination.path, contents: nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        let handle = try FileHandle(forWritingTo: destination)
+        var closed = false
+        defer { if !closed { try? handle.close() } }
+        var chunk: [UInt8] = []
+        chunk.reserveCapacity(64 * 1024)
+        var counter = HealthHistory.NDJSONLineCounter()
+        var byteCount: Int64 = 0
+        for try await byte in bytes {
+            chunk.append(byte)
+            if countNDJSONLines { counter.consume(byte) }
+            if chunk.count >= 64 * 1024 {
+                try Task.checkCancellation()
+                try handle.write(contentsOf: chunk)
+                byteCount += Int64(chunk.count)
+                chunk.removeAll(keepingCapacity: true)
+            }
+        }
+        if !chunk.isEmpty {
+            try Task.checkCancellation()
+            try handle.write(contentsOf: chunk)
+            byteCount += Int64(chunk.count)
+        }
+        try handle.close()
+        closed = true
+        return (extra, byteCount, countNDJSONLines ? counter.finish() : 0)
     }
 
     /// `PUT` with `data` as an `application/octet-stream` body (a meeting's gap audio, #3862 phase 5: `PUT …/audio?at=`),
@@ -1708,10 +1791,12 @@ nonisolated struct APIClient: Sendable {
         return index
     }
 
-    /// Tells the hub's REST item endpoints that the iOS app renders out-of-band `tool_views` inline in chats.
-    private var toolViewsHeaders: [String: String] {
+    /// Tells the hub, on every read of items, what the iOS app draws in chats by itself: out-of-band `tool_views` and the
+    /// HTML pages a reply shows. The socket's hello says it too, but a read may get there first, and what it brings is kept.
+    private var itemHeaders: [String: String] {
         let iOSApp = RequestClientMetadata.Platform.iOS.rawValue + "-" + RequestClientMetadata.Surface.app.rawValue
-        return clientMetadata.platform == iOSApp ? ["X-Persona-Features": LiveConnection.toolViewsFeature] : [:]
+        guard clientMetadata.platform == iOSApp else { return [:] }
+        return ["X-Persona-Features": LiveConnection.toolViewsFeature + ", " + LiveConnection.replyPagesFeature]
     }
 
     /// A page of history going back `turns` whole exchanges (user prompt + answer) before beforeSeq (nil: the latest
@@ -1725,7 +1810,7 @@ nonisolated struct APIClient: Sendable {
         if foldBackground { query["fold_background"] = "1" }
         if let beforeSeq { query["before_seq"] = String(beforeSeq) }
         if includeBeforeClear { query["include_before_clear"] = "1" }
-        let data = try await request("GET", sp(k) + "/items", query: query, extraHeaders: toolViewsHeaders)
+        let data = try await request("GET", sp(k) + "/items", query: query, extraHeaders: itemHeaders)
         // Images come without their bytes (`image(ref:)` fetches one when it is shown); a page is still worth
         // decoding off the main thread, which called us.
         return try await Task.detached(priority: .userInitiated) { try JSON.decoder.decode(ItemsResponse.self, from: data) }.value
@@ -1747,7 +1832,7 @@ nonisolated struct APIClient: Sendable {
         }
         var query = ["from_seq": String(from), "through_seq": String(through), "fold_work": "1", "lazy_images": "1"]
         if includeBeforeClear { query["include_before_clear"] = "1" }
-        let data = try await request("GET", sp(k) + "/items", query: query, extraHeaders: toolViewsHeaders)
+        let data = try await request("GET", sp(k) + "/items", query: query, extraHeaders: itemHeaders)
         let page = try await Task.detached(priority: .userInitiated) { try JSON.decoder.decode(Range.self, from: data) }.value
         let batch = page.items ?? []
         let expanded = batch.filter { fold.folds($0) && !($0.kind == .fold && $0.fold?.isBackground == true) }
@@ -1763,7 +1848,7 @@ nonisolated struct APIClient: Sendable {
     func linkedItems(_ k: SessionKey, itemID: String, history: String) async throws -> [Item] {
         let item = try await fullItem(k, id: itemID)
         let query = ["around_seq": String(item.seq), "history": history, "lazy_images": "1"]
-        let data = try await request("GET", sp(k) + "/items", query: query, extraHeaders: toolViewsHeaders)
+        let data = try await request("GET", sp(k) + "/items", query: query, extraHeaders: itemHeaders)
         struct Window: Decodable, Sendable { let items: [Item] }
         let window = try await Task.detached(priority: .userInitiated) { try JSON.decoder.decode(Window.self, from: data) }.value
         guard window.items.contains(where: { $0.id == itemID }) else { return [item] }
@@ -1776,7 +1861,7 @@ nonisolated struct APIClient: Sendable {
         struct Range: Decodable, Sendable { var items: [Item] }
         let data = try await request("GET", sp(k) + "/items",
                                      query: ["from_seq": String(from), "through_seq": String(through), "lazy_images": "1"],
-                                     extraHeaders: toolViewsHeaders)
+                                     extraHeaders: itemHeaders)
         let page = try await Task.detached(priority: .userInitiated) { try JSON.decoder.decode(Range.self, from: data) }.value
         return page.items
     }
@@ -1790,7 +1875,7 @@ nonisolated struct APIClient: Sendable {
         for _ in 0..<100 {
             var query = ["from_seq": String(from), "through_seq": String(through), "lazy_images": "1"]
             if includeBeforeClear { query["include_before_clear"] = "1" }
-            let data = try await request("GET", sp(k) + "/items", query: query, extraHeaders: toolViewsHeaders)
+            let data = try await request("GET", sp(k) + "/items", query: query, extraHeaders: itemHeaders)
             let page = try await Task.detached(priority: .userInitiated) { try JSON.decoder.decode(Range.self, from: data) }.value
             out += page.items
             guard page.more == true, let last = page.items.last else { break }
@@ -1822,6 +1907,16 @@ nonisolated struct APIClient: Sendable {
         return data
     }
 
+    /// An HTML page a reply shows (docs/protocol/protocol.md, `…/items/{item id}/visualization`), at most 1 MiB; `ref` as
+    /// `image(ref:)` takes it.
+    func replyPage(ref: String) async throws -> String {
+        let parts = ref.split(separator: "/", maxSplits: 2).map(String.init)
+        guard parts.count == 3 else { throw APIError(status: 0, message: "bad page ref") }
+        let item = parts[2].addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? parts[2]
+        let data = try await request("GET", "/api/v1/sessions/\(parts[0])/\(parts[1])/items/\(item)/visualization", timeout: 60)
+        return await Task.detached(priority: .userInitiated) { String(decoding: data, as: UTF8.self) }.value
+    }
+
     /// An item whole: the text a page cut (`Item.fullSize`).
     func fullItem(_ k: SessionKey, id: String) async throws -> Item {
         if requestRoute != nil {
@@ -1830,12 +1925,13 @@ nonisolated struct APIClient: Sendable {
         }
         if config.isDemo || transport != nil {
             let segment = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? id
-            return try JSON.decoder.decode(Item.self, from: try await request("GET", sp(k) + "/items/\(segment)/full"))
+            return try JSON.decoder.decode(Item.self, from: try await request("GET", sp(k) + "/items/\(segment)/full", extraHeaders: itemHeaders))
         }
         var req = URLRequest(url: itemURL(machine: k.machineID, session: k.sessionID, item: id, "full"), timeoutInterval: 60)
         config.authorize(&req)
         req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
         clientMetadata.apply(to: &req)
+        for (name, value) in itemHeaders { req.setValue(value, forHTTPHeaderField: name) }
         let (data, resp) = try await config.session(for: req, otherwise: Self.uncachedSession).data(for: req, delegate: redirects)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
@@ -1878,7 +1974,7 @@ nonisolated struct APIClient: Sendable {
     /// Everything after `afterSeq` (background sync of a session the app has not opened).
     func items(_ k: SessionKey, afterSeq: Int) async throws -> NewerResponse {
         let data = try await request("GET", sp(k) + "/items", query: ["after_seq": String(afterSeq), "lazy_images": "1"],
-                                     extraHeaders: toolViewsHeaders)
+                                     extraHeaders: itemHeaders)
         return try await Task.detached(priority: .utility) { try JSON.decoder.decode(NewerResponse.self, from: data) }.value
     }
 
@@ -2198,6 +2294,38 @@ nonisolated struct APIClient: Sendable {
                        body: RewindBody(prompt: prompt, occurrence: occurrence, prompts_after: promptsAfter, restore: restore,
                                         target_item_id: targetItemID, expected_history: expectedHistory, reason: reason),
                        timeout: 110)
+    }
+
+    /// A rewind to any point (docs/protocol/protocol.md "Rewinding to any point"). `expectedHistory` and `expectedBoundary`:
+    /// what the preview was checked against and answered; the hub refuses once either says more.
+    struct RewindPointBody: Encodable, Equatable, Sendable {
+        var targetItemID: String
+        var restore = "conversation"
+        var reason: String? = "rewind"
+        var stop: Bool? = nil
+        var expectedHistory: String? = nil
+        var expectedBoundary: String? = nil
+
+        enum CodingKeys: String, CodingKey {
+            case restore, reason, stop
+            case targetItemID = "target_item_id", expectedHistory = "expected_history", expectedBoundary = "expected_boundary"
+        }
+    }
+    func rewind(_ k: SessionKey, to point: RewindPointBody) async throws -> Data {
+        try await post(sp(k) + "/rewind", body: point, timeout: 110)
+    }
+    /// `restore: "preview"` is a value an older hub refuses, so it never takes the question for a rewind.
+    func previewRewind(_ k: SessionKey, at itemID: String) async throws -> RewindPreview {
+        try await post(sp(k) + "/rewind", body: RewindPointBody(targetItemID: itemID, restore: "preview", reason: nil),
+                       timeout: 30, as: RewindPreview.self)
+    }
+    /// One page of the conversation for the list of turns, the newest without `beforeSeq`. No background folding: the turns
+    /// it folds are listed.
+    func rewindItems(_ k: SessionKey, beforeSeq: Int?) async throws -> ItemsResponse {
+        var query = ["turns": "20", "lazy_images": "1", "fold_work": "1"]
+        if let beforeSeq { query["before_seq"] = String(beforeSeq) }
+        let data = try await request("GET", sp(k) + "/items", query: query)
+        return try await Task.detached(priority: .userInitiated) { try JSON.decoder.decode(ItemsResponse.self, from: data) }.value
     }
 
     /// Read-only historical branch payload (#18238): `GET /api/v1/assistant/conversations/{mid}/{sid}/branches/{bid}`.

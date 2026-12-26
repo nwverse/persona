@@ -554,8 +554,9 @@ def skip_specs() -> list[Skip]:
 
 
 def exclude_patterns(home: Path, kb_roots: list[Path]) -> list[str]:
-    """restic --exclude-file lines: every skipped path anchored at its root."""
-    lines = []
+    """restic --exclude-file lines: registered paths anchored at their roots."""
+    # A bare restic pattern matches this exact name at any depth in each source.
+    lines = ["stage1-snapshot.json.gz"]
     for spec in skip_specs():
         roots = [home] if spec.scope == "runtime" else kb_roots
         for root in roots:

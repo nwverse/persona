@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/workspace"
 )
 
 // The assistant's memory is Claude Code's auto-memory for its directory: one Markdown file per fact under
@@ -92,7 +93,7 @@ func (n *Node) assistantMemory(a memoryOp) (any, error) {
 			if info != nil {
 				f.regular = info.Mode().IsRegular()
 				f.UpdatedAt = info.ModTime().UTC()
-				if born, ok := fileBirth(filepath.Join(dir, name), info); ok {
+				if born, ok := workspace.FileBirth(filepath.Join(dir, name), info); ok {
 					f.CreatedAt = &born
 				}
 			}

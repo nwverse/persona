@@ -366,13 +366,17 @@ func installedRuntimesOn(d assistantwire.Device, list []proto.Launcher) map[stri
 // CheckMachine checks machine d's launchers that are due (only: one by that name, at once); the records of launchers
 // it no longer has go. It returns the results and the launchers in scope for this check.
 func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cfg HealthConfig, cameOnline bool, only string) ([]LauncherHealth, []string) {
-	list, _, known, err := c.MachineLaunchersOn(ctx, d.ID, "")
+	// The lists leave out what the settings do not allow. One memo for them and for whether the settings were read: a
+	// launcher that is missing because they were not is not gone.
+	read := WithSettingsMemo(ctx)
+	_, settingsKnown := c.readDiscoveredRules(read)
+	list, _, known, err := c.MachineLaunchersOn(read, d.ID, "")
 	if err != nil {
 		c.host.Logf("launcher health: %s: launchers: %v", d.ID, err)
 		return nil, nil
 	}
 	installed := installedRuntimesOn(d, list)
-	names, whileFailing, runtimes := c.HealthLaunchersOf(ctx, d.ID, list, known)
+	names, whileFailing, runtimes := c.HealthLaunchersOf(read, d.ID, list, known)
 	// "Test again" of one runtime launcher the machine lists (#14534): a person asked for this check, so it runs
 	// whatever the launcher's record says, though rounds check a runtime's launcher only as whileFailing allows.
 	asked := only != "" && slices.Contains(runtimes, only)
@@ -399,7 +403,7 @@ func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cf
 	c.HealthLoadLocked(ctx)
 	removed := false
 	for key, r := range b.Recs {
-		if r.Machine != d.ID {
+		if r.Machine != d.ID || !settingsKnown {
 			continue
 		}
 		if len(r.Endpoints) > 0 {
@@ -650,7 +654,8 @@ func (c *Component) HealthyMachine(ctx context.Context, launcher, except string,
 	return best, rank < 3
 }
 
-// LauncherOn: machine has launcher (managed launchers need to be in scope; a failed list says no).
+// LauncherOn: machine has launcher, hidden from the pickers or not, as a start of the configured default takes it (#4659,
+// #41754); managed launchers need to be in scope; a failed list says no.
 func (c *Component) LauncherOn(ctx context.Context, machine, launcher string) bool {
 	if proto.IsExternalLauncher(launcher) {
 		return false // external targets are never automatic relocation candidates
@@ -663,7 +668,7 @@ func (c *Component) LauncherOn(ctx context.Context, machine, launcher string) bo
 	}) {
 		return true
 	}
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	cctx, cancel := context.WithTimeout(WithUnhidden(ctx, launcher), 10*time.Second)
 	defer cancel()
 	list, err := c.MachineLaunchers(cctx, machine)
 	return err == nil && slices.ContainsFunc(list, func(l proto.Launcher) bool {

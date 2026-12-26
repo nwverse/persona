@@ -16,6 +16,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -130,9 +132,14 @@ func (m *admissionMemStore) snapshotCounts() (inserted, createCalls int) {
 type admissionTestDeps struct {
 	*stopLossA2ADeps
 	st             *admissionMemStore
+	helloMu        sync.RWMutex
 	helloCfg       assistantwire.Hello
 	limit          atomic.Int32
 	allowMachine   atomic.Bool
+	workdirBlocked atomic.Bool
+	ceilingMu      sync.RWMutex
+	ceilingLevel   string
+	ceilingSource  string
 	allowSendErr   atomic.Value
 	budgetCalls    atomic.Int32
 	capacityCalls  atomic.Int32
@@ -155,11 +162,27 @@ func newAdmissionTestDeps(st *admissionMemStore, limit int) *admissionTestDeps {
 				State:     proto.StateIdle,
 			},
 		},
-		st: st,
+		st:            st,
+		ceilingLevel:  "full",
+		ceilingSource: "test",
 	}
 	d.limit.Store(int32(limit))
 	d.allowMachine.Store(true)
 	return d
+}
+
+func (d *admissionTestDeps) setCeiling(level, source string) {
+	d.ceilingMu.Lock()
+	d.ceilingLevel = level
+	d.ceilingSource = source
+	d.ceilingMu.Unlock()
+}
+
+func (d *admissionTestDeps) setLaunchAllowed(allowed bool) {
+	d.helloMu.Lock()
+	v := allowed
+	d.helloCfg.Agents.A2A.Launch = &v
+	d.helloMu.Unlock()
 }
 
 type admissionPlatformStore struct {
@@ -173,15 +196,22 @@ func (d *admissionTestDeps) Store() platform.Store {
 	}
 	return &admissionPlatformStore{admissionMemStore: d.st}
 }
+func (d *admissionTestDeps) Lang(context.Context) i18n.Lang { return i18n.En }
 func (d *admissionTestDeps) Hello(context.Context) assistantwire.Hello {
+	d.helloMu.RLock()
+	defer d.helloMu.RUnlock()
 	return d.helloCfg
 }
 func (d *admissionTestDeps) MachineKnown(_ context.Context, _ string) bool {
 	return d.allowMachine.Load()
 }
-func (d *admissionTestDeps) AgentWorkdirBlocked(context.Context, Device, string) bool { return false }
+func (d *admissionTestDeps) AgentWorkdirBlocked(context.Context, Device, string) bool {
+	return d.workdirBlocked.Load()
+}
 func (d *admissionTestDeps) CallerCapabilityCeiling(context.Context, string, string, ...bool) (string, string) {
-	return "full", "test"
+	d.ceilingMu.RLock()
+	defer d.ceilingMu.RUnlock()
+	return d.ceilingLevel, d.ceilingSource
 }
 func (d *admissionTestDeps) CheckDispatchCapacity(_ context.Context, from Ref, _ time.Time, _ string) error {
 	d.capacityCalls.Add(1)
@@ -651,4 +681,292 @@ func TestAdmissionConcurrentDispatchDedupeAndNoBudgetLeakOnInvalid(t *testing.T)
 	if _, _, err := eng.AdmitDispatch(t.Context(), from, "box", "disp-dedupe-1", "different prompt", Launch{CWD: "/code/app"}, time.Now().UTC(), nil, dispatchlimit.SurfaceDispatch); !errors.Is(err, ErrA2ADuplicate) {
 		t.Fatalf("conflicting dispatch retry err = %v, want ErrA2ADuplicate", err)
 	}
+}
+
+func TestAdmissionRevalidatesPolicyAfterPrepareLaunchRace(t *testing.T) {
+	caller := Caller{Owner: "session:mac/parent-1", Ref: Ref{Machine: "mac", Session: "parent-1"}}
+	to := Ref{Machine: "box"}
+	cfg := assistantwire.A2AConfig{}
+	bypassProof := proto.SourcePermission{
+		At:         time.Now().UTC(),
+		Session:    caller.Ref.Session,
+		Generation: "gen-1",
+		Class:      "bypass",
+		Digest:     proto.SourceCallDigest("a2a_send", []byte(`{}`)),
+	}
+	waitEntered := func(t *testing.T, entered, done <-chan struct{}, errPtr *error) {
+		t.Helper()
+		select {
+		case <-entered:
+		case <-done:
+			t.Fatalf("A2AStart returned before PrepareLaunch: %v", *errPtr)
+		}
+	}
+
+	assertNoSideEffects := func(t *testing.T, st *admissionMemStore, deps *admissionTestDeps, eng *Engine) {
+		t.Helper()
+		inserted, createCalls := st.snapshotCounts()
+		if inserted != 0 || createCalls != 0 {
+			t.Fatalf("store counts = (inserted=%d, createCalls=%d), want (0, 0)", inserted, createCalls)
+		}
+		if got := deps.budgetCalls.Load(); got != 0 {
+			t.Fatalf("AdmitA2ALaunchBudget calls = %d, want 0", got)
+		}
+		if got := deps.capacityCalls.Load(); got != 0 {
+			t.Fatalf("CheckDispatchCapacity calls = %d, want 0", got)
+		}
+		if got := deps.stopLossCalls.Load(); got != 0 {
+			t.Fatalf("AdmitA2AStopLoss calls = %d, want 0", got)
+		}
+		deps.recordedMu.Lock()
+		recCount := len(deps.recorded)
+		deps.recordedMu.Unlock()
+		if recCount != 0 {
+			t.Fatalf("recorded subagents = %d, want 0", recCount)
+		}
+		select {
+		case <-eng.a2aWake:
+			t.Fatal("rejected launch must not signal delivery loop")
+		default:
+		}
+	}
+
+	t.Run("workdir blocked during confirmation fails closed", func(t *testing.T) {
+		st := newAdmissionMemStore()
+		deps := newAdmissionTestDeps(st, 2)
+		eng := New(deps, &a2aWakeBook{NowFn: func() time.Time { return time.Now().UTC() }}, &inturn.Book[inTurnNote]{})
+
+		entered := make(chan struct{})
+		resume := make(chan struct{})
+		done := make(chan struct{})
+		var task *Task
+		var err error
+		go func() {
+			defer close(done)
+			task, err = eng.A2AStart(t.Context(), st, cfg, caller, to, "reval-dir-1", "", "Inspect repo", true,
+				&Launch{CWD: "/code/app", Pending: true},
+				SendOpts{
+					PrepareLaunch: func(Device, *Launch) error {
+						close(entered)
+						<-resume
+						return nil
+					},
+				})
+		}()
+
+		waitEntered(t, entered, done, &err)
+		deps.workdirBlocked.Store(true)
+		close(resume)
+		<-done
+
+		if !errors.Is(err, ErrA2ATrackDir) || task != nil {
+			t.Fatalf("A2AStart = (%+v, %v), want (nil, ErrA2ATrackDir)", task, err)
+		}
+		assertNoSideEffects(t, st, deps, eng)
+	})
+
+	t.Run("permission mode fails closed when caller ceiling downgrades during confirmation", func(t *testing.T) {
+		st := newAdmissionMemStore()
+		deps := newAdmissionTestDeps(st, 2)
+		deps.setCeiling("full", "session_mode")
+		eng := New(deps, &a2aWakeBook{NowFn: func() time.Time { return time.Now().UTC() }}, &inturn.Book[inTurnNote]{})
+		ctx := devicewire.WithSourcePermission(t.Context(), bypassProof)
+
+		entered := make(chan struct{})
+		resume := make(chan struct{})
+		done := make(chan struct{})
+		var task *Task
+		var err error
+		go func() {
+			defer close(done)
+			task, err = eng.A2AStart(ctx, st, cfg, caller, to, "reval-perm-1", "", "Apply patch", true,
+				&Launch{CWD: "/code/app", PermissionMode: "bypassPermissions", Pending: true},
+				SendOpts{
+					PrepareLaunch: func(Device, *Launch) error {
+						close(entered)
+						<-resume
+						return nil
+					},
+				})
+		}()
+
+		waitEntered(t, entered, done, &err)
+		deps.setCeiling("workspace", "session_mode")
+		close(resume)
+		<-done
+
+		if !errors.Is(err, ErrA2AInvalid) || task != nil {
+			t.Fatalf("A2AStart = (%+v, %v), want (nil, ErrA2AInvalid)", task, err)
+		}
+		assertNoSideEffects(t, st, deps, eng)
+	})
+
+	t.Run("resolved capability fails closed when caller ceiling downgrades during confirmation", func(t *testing.T) {
+		st := newAdmissionMemStore()
+		deps := newAdmissionTestDeps(st, 2)
+		deps.setCeiling("full", "session_mode")
+		eng := New(deps, &a2aWakeBook{NowFn: func() time.Time { return time.Now().UTC() }}, &inturn.Book[inTurnNote]{})
+
+		entered := make(chan struct{})
+		resume := make(chan struct{})
+		done := make(chan struct{})
+		var task *Task
+		var err error
+		go func() {
+			defer close(done)
+			task, err = eng.A2AStart(t.Context(), st, cfg, caller, to, "reval-cap-1", "", "Edit files", true,
+				&Launch{CWD: "/code/app", Capability: "full", Pending: true},
+				SendOpts{
+					PrepareLaunch: func(_ Device, launch *Launch) error {
+						launch.Resolved = &assistantwire.ResolvedLaunchWire{Capability: "full", LegacyMode: "bypassPermissions"}
+						close(entered)
+						<-resume
+						return nil
+					},
+				})
+		}()
+
+		waitEntered(t, entered, done, &err)
+		deps.setCeiling("readonly", "session_mode")
+		close(resume)
+		<-done
+
+		if !errors.Is(err, ErrA2AInvalid) || task != nil {
+			t.Fatalf("A2AStart = (%+v, %v), want (nil, ErrA2AInvalid)", task, err)
+		}
+		assertNoSideEffects(t, st, deps, eng)
+	})
+
+	t.Run("downgraded ceiling is refreshed on permitted readonly launch", func(t *testing.T) {
+		st := newAdmissionMemStore()
+		deps := newAdmissionTestDeps(st, 2)
+		deps.setCeiling("full", "assistant_default")
+		eng := New(deps, &a2aWakeBook{NowFn: func() time.Time { return time.Now().UTC() }}, &inturn.Book[inTurnNote]{})
+
+		entered := make(chan struct{})
+		resume := make(chan struct{})
+		done := make(chan struct{})
+		var task *Task
+		var err error
+		go func() {
+			defer close(done)
+			task, err = eng.A2AStart(t.Context(), st, cfg, caller, to, "reval-refresh-1", "", "Inspect repo", true,
+				&Launch{CWD: "/code/app", PermissionMode: "plan", Pending: true},
+				SendOpts{
+					PrepareLaunch: func(_ Device, launch *Launch) error {
+						launch.Resolved = &assistantwire.ResolvedLaunchWire{Capability: "readonly", LegacyMode: "plan"}
+						close(entered)
+						<-resume
+						return nil
+					},
+				})
+		}()
+
+		waitEntered(t, entered, done, &err)
+		deps.setCeiling("readonly", "session_mode")
+		close(resume)
+		<-done
+
+		if err != nil || task == nil || task.Launch == nil {
+			t.Fatalf("A2AStart = (%+v, %v), want committed readonly launch", task, err)
+		}
+		if task.Launch.CallerCeiling != "readonly" || task.Launch.CallerCeilingSource != "session_mode" {
+			t.Fatalf("persisted caller ceiling = (%q, %q), want (readonly, session_mode)",
+				task.Launch.CallerCeiling, task.Launch.CallerCeilingSource)
+		}
+	})
+
+	t.Run("launch disabled during confirmation fails closed", func(t *testing.T) {
+		st := newAdmissionMemStore()
+		deps := newAdmissionTestDeps(st, 2)
+		eng := New(deps, &a2aWakeBook{NowFn: func() time.Time { return time.Now().UTC() }}, &inturn.Book[inTurnNote]{})
+
+		entered := make(chan struct{})
+		resume := make(chan struct{})
+		done := make(chan struct{})
+		var task *Task
+		var err error
+		go func() {
+			defer close(done)
+			task, err = eng.A2AStart(t.Context(), st, cfg, caller, to, "reval-disabled-1", "", "Inspect repo", true,
+				&Launch{CWD: "/code/app", Pending: true},
+				SendOpts{
+					PrepareLaunch: func(Device, *Launch) error {
+						close(entered)
+						<-resume
+						return nil
+					},
+				})
+		}()
+
+		waitEntered(t, entered, done, &err)
+		deps.setLaunchAllowed(false)
+		close(resume)
+		<-done
+
+		if !errors.Is(err, ErrA2ALaunchDisabled) || task != nil {
+			t.Fatalf("A2AStart = (%+v, %v), want (nil, ErrA2ALaunchDisabled)", task, err)
+		}
+		assertNoSideEffects(t, st, deps, eng)
+	})
+
+	t.Run("concurrent idempotent retry still succeeds after policy tightens", func(t *testing.T) {
+		st := newAdmissionMemStore()
+		deps := newAdmissionTestDeps(st, 2)
+		deps.setCeiling("full", "session_mode")
+		eng := New(deps, &a2aWakeBook{NowFn: func() time.Time { return time.Now().UTC() }}, &inturn.Book[inTurnNote]{})
+		ctx := devicewire.WithSourcePermission(t.Context(), bypassProof)
+
+		entered1, entered2 := make(chan struct{}), make(chan struct{})
+		resume1, resume2 := make(chan struct{}), make(chan struct{})
+		done1, done2 := make(chan struct{}), make(chan struct{})
+		var task1, task2 *Task
+		var err1, err2 error
+
+		go func() {
+			defer close(done1)
+			task1, err1 = eng.A2AStart(ctx, st, cfg, caller, to, "reval-retry-1", "", "Apply patch", true,
+				&Launch{CWD: "/code/app", PermissionMode: "bypassPermissions", Pending: true},
+				SendOpts{
+					PrepareLaunch: func(Device, *Launch) error {
+						close(entered1)
+						<-resume1
+						return nil
+					},
+				})
+		}()
+		go func() {
+			defer close(done2)
+			task2, err2 = eng.A2AStart(ctx, st, cfg, caller, to, "reval-retry-1", "", "Apply patch", true,
+				&Launch{CWD: "/code/app", PermissionMode: "bypassPermissions", Pending: true},
+				SendOpts{
+					PrepareLaunch: func(Device, *Launch) error {
+						close(entered2)
+						<-resume2
+						return nil
+					},
+				})
+		}()
+
+		waitEntered(t, entered1, done1, &err1)
+		waitEntered(t, entered2, done2, &err2)
+		close(resume1)
+		<-done1
+		if err1 != nil || task1 == nil {
+			t.Fatalf("first launch = (%+v, %v), want success", task1, err1)
+		}
+
+		deps.workdirBlocked.Store(true)
+		deps.setCeiling("readonly", "session_mode")
+		close(resume2)
+		<-done2
+
+		if err2 != nil || task2 == nil || task2.ID != task1.ID {
+			t.Fatalf("concurrent retry = (%+v, %v), want task %q", task2, err2, task1.ID)
+		}
+		inserted, _ := st.snapshotCounts()
+		if inserted != 1 || deps.budgetCalls.Load() != 1 {
+			t.Fatalf("inserted=%d budgetCalls=%d, want 1/1", inserted, deps.budgetCalls.Load())
+		}
+	})
 }

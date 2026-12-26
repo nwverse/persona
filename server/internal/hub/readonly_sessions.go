@@ -9,6 +9,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -111,7 +112,7 @@ func (h *Hub) readOnlySessionDeps() httpauth.ReadOnlyDeps {
 		Logf:              h.logf,
 		Revoked:           h.revoked,
 		DisconnectClients: h.disconnectReadOnlyClients,
-		SendRevocations:   func() { h.sendRevocations(newlyReachable(nil, h.meshView())) },
+		SendRevocations:   func() { h.peerComponent().SendRevocations(federation.NewlyReachable(nil, h.topologyView())) },
 	}
 }
 
@@ -181,20 +182,7 @@ func (h *Hub) authorizeReadOnly(w http.ResponseWriter, r *http.Request, p princi
 	if r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/url-sign" && !signedURLOf(r.Context()) {
 		return true
 	}
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		httpauth.WriteReadOnlyError(w, http.StatusForbidden, "readonly_forbidden", "this read-only session allows GET and HEAD only", "")
-		return false
-	}
-	allowed, missing := httpauth.ReadOnlyAccess(h.apiMux, r, p.Scopes)
-	if allowed {
-		return true
-	}
-	if missing != "" {
-		httpauth.WriteReadOnlyError(w, http.StatusForbidden, "readonly_scope_required", "this read-only session lacks the required scope", missing)
-	} else {
-		httpauth.WriteReadOnlyError(w, http.StatusForbidden, "readonly_forbidden", "this read-only session cannot access this route", "")
-	}
-	return false
+	return httpauth.AuthorizeReadOnly(w, r, h.apiMux, p.Scopes)
 }
 
 // hiddenFromReadOnly returns true when an interaction card must not be disclosed to a read-only session
@@ -357,7 +345,7 @@ func (c *client) readOnlySocketFrame(data []byte) []byte {
 			}
 		}
 		return data
-	case "items", "delta", "live", "screen", "hook_event":
+	case "assistant_message_reactions", "items", "delta", "live", "screen", "hook_event":
 		if c.hub != nil {
 			var mid, sid string
 			_ = json.Unmarshal(frame["machine_id"], &mid)

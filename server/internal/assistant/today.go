@@ -132,7 +132,7 @@ func (s *Service) findToday(ctx context.Context, conversations []string, date st
 		if err != nil || row == nil {
 			return FeedItem{}, err
 		}
-		return FeedItem{ID: row.ID, Conversation: row.Conversation, At: row.At, Kind: row.Kind, Ref: row.Ref, Body: row.Body}, nil
+		return feedwindow.FeedItemOfRow(*row), nil
 	}
 	for _, id := range conversations {
 		if s.conversationIDAvailable(ctx, id) != nil {

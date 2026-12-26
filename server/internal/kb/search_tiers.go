@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
@@ -71,6 +72,7 @@ type searchReport struct {
 	FallbackMode     int
 	SkippedExtraDirs int
 	AliasExpanded    bool
+	Hybrid           bool
 }
 
 // aliasQuery keeps each original query word as one AND group. A group matches when the text contains the original
@@ -377,6 +379,17 @@ func (e *Engine) collectTieredWithAlias(ctx context.Context, ws []string, filter
 	return selectTiered(out, limit, kindFilter == "")
 }
 
+// rankDays ranks each distinct date once. Pruning and scoring must agree even
+// across a zone change, and index workers only read this table.
+func (s *tieredScan) rankDays(days []*dirEnt) {
+	s.dayRanks = make(map[string]time.Time)
+	for _, d := range days {
+		if _, seen := s.dayRanks[d.name]; !seen {
+			s.dayRanks[d.name] = s.calendarRank(strings.TrimSuffix(d.name, ".md"))
+		}
+	}
+}
+
 func (s *tieredScan) eligible(rel string) bool {
 	return (s.kindFilter == "" || strings.HasPrefix(rel, s.kindFilter+"/")) &&
 		kbSearchAllowed(rel) && (s.skipPath == nil || !s.skipPath(rel)) && !s.folded(rel)
@@ -404,11 +417,16 @@ func (s *tieredScan) scanText(rel string, t *findText, ok bool) {
 		return
 	}
 	var decoded hitJSON
-	if strings.HasPrefix(rel, KindDoc+"/") && isUntitledDocStubContentDecoded(rel, t.raw, &decoded) {
+	if !s.linkedTextVisible(rel, t.raw) || strings.HasPrefix(rel, KindDoc+"/") && isUntitledDocStubContentDecoded(rel, t.raw, &decoded) {
 		return
 	}
+	metadata := visibleSearchMetadata(rel, t.raw, s.skips)
+	metaDecoded := &decoded
+	if metadata == "" {
+		metaDecoded = &hitJSON{done: true}
+	}
 	kind, entity := searchEntity(rel)
-	at := s.hitRecency(rel, t.stat, t.raw, &decoded)
+	at := s.visibleRecency(rel, t.stat, metadata, metaDecoded)
 	h := tieredHit{Hit: Hit{Path: rel}, kind: kind, entity: entity, Layer: searchLayerOf(rel), Recency: at}
 	key := bucketKey{kind, h.Layer}
 	b := s.buckets[key]
@@ -424,7 +442,7 @@ func (s *tieredScan) scanText(rel string, t *findText, ok bool) {
 		}
 		h.WordHits, h.WindowHits = len(s.ws), len(s.ws)
 		for _, snippet := range proximitySnippets(t, s.ws, s.skips, n) {
-			s.coverage.matchDecoded(rel, t.raw, &decoded)
+			s.coverage.matchDecoded(rel, metadata, metaDecoded)
 			s.stats.noteMatch()
 			h.Line = snippet
 			b.offer(h, s.limit, s.entityCap)
@@ -437,7 +455,7 @@ func (s *tieredScan) scanText(rel string, t *findText, ok bool) {
 			if !hasAny(ln.folded, s.ws) {
 				continue
 			}
-			s.coverage.matchDecoded(rel, t.raw, &decoded)
+			s.coverage.matchDecoded(rel, metadata, metaDecoded)
 			s.stats.noteMatch()
 			h.Line = ln.trimmed
 			h.WordHits = countWordHits(ln.folded, s.ws)
@@ -458,7 +476,7 @@ func (s *tieredScan) scanText(rel string, t *findText, ok bool) {
 		if !hasAll(fl, s.ws) || lineSkipped(l, s.skips) {
 			continue
 		}
-		s.coverage.matchDecoded(rel, t.raw, &decoded)
+		s.coverage.matchDecoded(rel, metadata, metaDecoded)
 		s.stats.noteMatch()
 		if !uniform || matched < s.entityCap {
 			h.Line = strings.TrimSpace(l)
@@ -489,11 +507,16 @@ func (s *tieredScan) scanTextAlias(rel string, t *findText, ok bool) {
 		return
 	}
 	var decoded hitJSON
-	if strings.HasPrefix(rel, KindDoc+"/") && isUntitledDocStubContentDecoded(rel, t.raw, &decoded) {
+	if !s.linkedTextVisible(rel, t.raw) || strings.HasPrefix(rel, KindDoc+"/") && isUntitledDocStubContentDecoded(rel, t.raw, &decoded) {
 		return
 	}
+	metadata := visibleSearchMetadata(rel, t.raw, s.skips)
+	metaDecoded := &decoded
+	if metadata == "" {
+		metaDecoded = &hitJSON{done: true}
+	}
 	kind, entity := searchEntity(rel)
-	at := s.hitRecency(rel, t.stat, t.raw, &decoded)
+	at := s.visibleRecency(rel, t.stat, metadata, metaDecoded)
 	h := tieredHit{Hit: Hit{Path: rel}, kind: kind, entity: entity, Layer: searchLayerOf(rel), Recency: at}
 	key := bucketKey{kind, h.Layer}
 	b := s.buckets[key]
@@ -512,7 +535,7 @@ func (s *tieredScan) scanTextAlias(rel string, t *findText, ok bool) {
 		if !s.alias.hasAll(fl) || lineSkipped(l, s.skips) {
 			continue
 		}
-		s.coverage.matchDecoded(rel, t.raw, &decoded)
+		s.coverage.matchDecoded(rel, metadata, metaDecoded)
 		s.stats.noteMatch()
 		if !uniform || matched < s.entityCap {
 			h.Line = strings.TrimSpace(l)
@@ -758,6 +781,32 @@ func (e *Engine) searchTieredCovered(ctx context.Context, coverage *searchCovera
 func (e *Engine) searchTieredCoveredWithScrub(ctx context.Context, coverage *searchCoverage, query, kindFilter string, messages bool, limit int, skipPath func(rel string) bool,
 	scrubText func(rel, raw string) string, skipExtraDirs bool, skip ...func(line string) bool,
 ) searchReport {
+	epoch := e.Store.search.purgeEpoch.Load()
+	// A document body shares its JSON record's access decision, including
+	// on the streaming and configured-lexicon paths.
+	if skipPath != nil {
+		deny := skipPath
+		skipPath = func(rel string) bool {
+			if deny(rel) {
+				return true
+			}
+			id, md := strings.CutSuffix(rel, ".md")
+			return md && strings.HasPrefix(id, KindDoc+"/") && deny(id+".json")
+		}
+	}
+	report := e.searchTieredOnce(ctx, epoch, coverage, query, kindFilter, messages, limit, skipPath, scrubText, skipExtraDirs, skip...)
+	if epoch != e.Store.search.purgeEpoch.Load() {
+		if coverage != nil {
+			*coverage = searchCoverage{maxCount: coverage.maxCount, ids: []string{}, outward: coverage.outward}
+		}
+		return searchReport{Query: query, Words: words(query)}
+	}
+	return report
+}
+
+func (e *Engine) searchTieredOnce(ctx context.Context, epoch uint64, coverage *searchCoverage, query, kindFilter string, messages bool, limit int, skipPath func(rel string) bool,
+	scrubText func(rel, raw string) string, skipExtraDirs bool, skip ...func(line string) bool,
+) searchReport {
 	ws := words(query)
 	report := searchReport{Query: query, Words: ws}
 	if len(ws) == 0 || limit <= 0 {
@@ -788,12 +837,40 @@ func (e *Engine) searchTieredCoveredWithScrub(ctx context.Context, coverage *sea
 	// expansion broadens each word into an OR group inside this same scan; the index filter is an Any union because
 	// requiring every alternative would reject valid synonym-only matches.
 	aliases := e.aliasQueryFor(ws)
+	// A single plain identifier often saturates an entire page. Preserve
+	// the streaming search's early exit and avoid touching older chat days.
+	plain := len(ws) == 1 && strings.IndexFunc(ws[0], isCJKRune) < 0
+	// Scrubbed text belongs to one reader and must never enter the shared
+	// view, so scoped readers keep the streaming path.
+	hybrid := len(extraDirs) == 0 && aliases == nil && len(query) <= 1024 && scrubText == nil && !skipExtraDirs
+	if hybrid && !plain {
+		if result, ok := e.searchHybrid(ctx, epoch, report, coverage, kindFilter, messages, limit, skipPath, skip); ok {
+			return result
+		}
+	}
 	req := newSearchRequest(ctx, e, kindFilter, messages, skipPath)
 	andFilter := e.searchFilterContext(ctx, ws)
 	if aliases != nil {
 		andFilter = e.searchFilterAnyContext(ctx, aliases.terms)
 	}
 	andHits := e.collectTieredWithAlias(ctx, ws, andFilter, extraDirs, messages, limit, fallbackNone, kindFilter, skipPath, scrubText, skip, coverage, aliases, req)
+	if hybrid && plain && ctx.Err() == nil && !strings.ContainsAny(ws[0], "_/@:-") &&
+		((len(andHits) == 0 && (andFilter == nil || everydayTerms[ws[0]] != "" || !v2IsPureASCIIAlnum(ws[0]))) ||
+			(len(andHits) > 0 && len(andHits) < limit && slices.ContainsFunc(andHits, func(h tieredHit) bool {
+				return strings.Contains(h.Path, "/meta.json") && strings.HasPrefix(h.Path, KindProject+"/") || strings.ContainsAny(h.Line, "(（=") || strings.Contains(fold(h.Line), "aka ") || strings.Contains(h.Line, "别名")
+			}))) {
+		var prior searchCoverage
+		if coverage != nil {
+			prior = *coverage
+			*coverage = searchCoverage{maxCount: coverage.maxCount, ids: []string{}, outward: coverage.outward}
+		}
+		if result, ok := e.searchHybrid(ctx, epoch, report, coverage, kindFilter, messages, limit, skipPath, skip); ok {
+			return result
+		}
+		if coverage != nil {
+			*coverage = prior
+		}
+	}
 	if len(andHits) > 0 {
 		report.AliasExpanded = aliases != nil
 		report.Hits = andHits
@@ -902,9 +979,9 @@ func (e *Engine) SearchTieredText(query string, messages bool, limit int, skipPa
 			text = ""
 		}
 	}()
-	release, _ := e.beginSearch(context.Background())
+	ctx, release, _ := e.beginSearchContext(context.Background())
 	defer release()
-	return FormatSearchReport(e.searchTiered(query, messages, limit, skipPath, skip...))
+	return FormatSearchReport(e.searchTieredCovered(ctx, nil, query, "", messages, limit, skipPath, skip...))
 }
 
 // SearchTieredResults runs the same tiered search as SearchTieredText (CJK segmentation, paragraph proximity AND, and
@@ -939,7 +1016,7 @@ func (e *Engine) SearchTieredResultsContextOutcome(ctx context.Context, query, k
 	}()
 	stats := newSearchRunStats()
 	ctx = contextWithSearchStats(ctx, stats)
-	release, err := e.beginSearch(ctx)
+	ctx, release, err := e.beginSearchContext(ctx)
 	if err != nil {
 		reason, cause = classifySearchAdmission(err)
 		e.logSlowSearch(stats, 0, 0, reason, cause)
@@ -951,6 +1028,7 @@ func (e *Engine) SearchTieredResultsContextOutcome(ctx context.Context, query, k
 		e.logSlowSearch(stats, 0, 0, reason, cause)
 		return nil, reason, cause, nil
 	}
+	epoch := e.Store.search.purgeEpoch.Load()
 	hitLimit := max(limit*hitsPerResult, 24)
 	rep := e.searchTieredCovered(ctx, nil, query, kind, messages, hitLimit, skipPath, skip...)
 	reason, cause = classifySearchStop(ctx.Err(), stats.interrupted.Load(), len(rep.Hits), false)
@@ -959,7 +1037,13 @@ func (e *Engine) SearchTieredResultsContextOutcome(ctx context.Context, query, k
 		return nil, reason, cause, nil
 	}
 	known := map[string]Entry{}
+	scope := searchEvidence{e: e, ctx: ctx, deny: skipPath, skips: skip}
+	scope.catalog = sync.OnceValue(scope.visibleCatalog)
 	listKind := func(k string) {
+		// Resolve scoped joins only for selected entries. List uses all sources.
+		if scope.scopedJoin(k) {
+			return
+		}
 		for _, en := range e.List(k, "") {
 			known[k+"/"+en.ID] = en
 		}
@@ -993,6 +1077,12 @@ func (e *Engine) SearchTieredResultsContextOutcome(ctx context.Context, query, k
 				continue
 			}
 			en, found := known[key]
+			// A hit in one file does not grant access to its entry metadata.
+			if ok && scope.scopedJoin(ek) {
+				en, found = scope.entry(ek, eid)
+			} else if ok && found && !e.searchEntryVisible(ek, eid, skipPath, skip) {
+				found = false
+			}
 			if !found && ok {
 				en = Entry{Kind: ek, ID: eid, Name: eid}
 			}
@@ -1009,6 +1099,13 @@ func (e *Engine) SearchTieredResultsContextOutcome(ctx context.Context, query, k
 	for _, r := range order {
 		out = append(out, *r)
 	}
+	if ctx.Err() != nil && reason == kbwire.SearchStopComplete {
+		reason, cause = classifySearchStop(ctx.Err(), true, len(out), false)
+	}
+	// A purge may also land during metadata lookup or grouping.
+	if epoch != e.Store.search.purgeEpoch.Load() {
+		return nil, reason, cause, nil
+	}
 	return out, reason, cause, nil
 }
 
@@ -1022,9 +1119,9 @@ func (e *Engine) SearchKindText(query, kind string, messages bool, limit int, sk
 			text = ""
 		}
 	}()
-	release, _ := e.beginSearch(context.Background())
+	ctx, release, _ := e.beginSearchContext(context.Background())
 	defer release()
-	return formatScopedSearch(e.searchTieredScoped(query, kind, messages, limit, skipPath, skip...), kind)
+	return formatScopedSearch(e.searchTieredCovered(ctx, nil, query, kind, messages, limit, skipPath, skip...), kind)
 }
 
 func formatScopedSearch(rep searchReport, kind string) string {
@@ -1050,7 +1147,9 @@ func FormatSearchReport(report searchReport) string {
 		fmt.Fprintf(&b, "[skipped] %d extra notes folders did not answer within %s; their notes were not searched.\n",
 			report.SkippedExtraDirs, extraDirProbeBudget)
 	}
-	if report.Fallback {
+	if report.Hybrid {
+		fmt.Fprintln(&b, "[fallback] related results ranked using local terms, aliases and subwords.")
+	} else if report.Fallback {
 		if report.FallbackMode == fallbackProximity {
 			fmt.Fprintf(&b, "[fallback] no single line matched all %d query term(s) (%s); matched across nearby lines in the same entry/paragraph, ordered by recency.\n",
 				len(report.Words), strings.Join(report.Words, " "))
@@ -1073,4 +1172,59 @@ func FormatSearchHits(hits []Hit) string {
 		fmt.Fprintf(&b, "%s: %s\n", hit.Path, hit.Line)
 	}
 	return b.String()
+}
+
+// Only a complete JSON snapshot can supply coverage IDs and source dates.
+// The original stub exclusion still applies before this projection.
+func visibleSearchMetadata(rel, raw string, skips []func(string) bool) string {
+	if len(skips) > 0 && strings.HasSuffix(rel, ".json") {
+		for line := range strings.SplitSeq(raw, "\n") {
+			if lineSkipped(line, skips) {
+				return ""
+			}
+		}
+	}
+	return raw
+}
+
+// Recording dates come from a separate committed snapshot, even for text hits.
+func (s *tieredScan) visibleRecency(rel string, st fileStat, metadata string, decoded *hitJSON) time.Time {
+	if strings.HasPrefix(rel, KindRecording+"/") && s.recording != nil && (s.skipPath != nil || len(s.skips) != 0) {
+		_, id, _ := entryOf(rel)
+		meta := KindRecording + "/" + id + "/meta.json"
+		if (s.skipPath != nil && s.skipPath(meta)) || visibleSearchMetadata(meta, string(s.recording.get(id)["meta.json"]), s.skips) == "" {
+			restricted := *s
+			restricted.recording = nil
+			return restricted.hitRecency(rel, st, metadata, decoded)
+		}
+	}
+	return s.hitRecency(rel, st, metadata, decoded)
+}
+
+func (e *Engine) searchEntryVisible(kind, id string, skipPath func(string) bool, skips []func(string) bool) bool {
+	if skipPath == nil && len(skips) == 0 {
+		return true
+	}
+	p := e.Store.entityPath(kind, id)
+	rel, err := filepath.Rel(e.Store.Dir, p)
+	if err != nil || (skipPath != nil && skipPath(filepath.ToSlash(rel))) {
+		return false
+	}
+	if len(skips) == 0 {
+		return true
+	}
+	var raw []byte
+	if kind == KindRecording {
+		raw, err = e.Store.recordingRead(id, "meta.json")
+		if err != nil {
+			return false
+		}
+	} else {
+		var ok bool
+		raw, ok, err = readRegularFileStrict(p)
+		if !ok || err != nil {
+			return false
+		}
+	}
+	return visibleSearchMetadata(rel, string(searchableReplayText(p, raw)), skips) != ""
 }

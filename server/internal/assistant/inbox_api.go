@@ -104,7 +104,7 @@ func (s *Service) inboxRoutes() {
 		}
 		if ok && c.Source == "larkx" {
 			cutoff := time.Now().Add(-inboxKeepDone)
-			b.larkDuplicates(cutoff, b.listedDoneCut(cutoff, true), true).link(&c)
+			linkLarkDuplicate(b.larkDuplicates(cutoff, b.listedDoneCut(cutoff, true), true), &c)
 		}
 		b.mu.Unlock()
 		if !ok { // a done item of the history memory no longer holds (inbox_history.go)
@@ -470,12 +470,12 @@ func (s *Service) inboxListWhere(all bool, keep func(*InboxItem) bool) ([]InboxI
 	duplicates := b.larkDuplicates(cutoff, cut, all)
 	out := make([]InboxItem, 0, len(b.items))
 	for _, it := range b.items {
-		if duplicates.hidden[it.ID] || !inboxShows(it, cutoff, cut, all) || keep != nil && !keep(it) {
+		if duplicates.Hidden(it.ID) || !inboxShows(it, cutoff, cut, all) || keep != nil && !keep(it) {
 			continue
 		}
 		it.arrived(now)
 		item := it.listed()
-		duplicates.link(&item)
+		linkLarkDuplicate(duplicates, &item)
 		out = append(out, item)
 	}
 	sort.Slice(out, func(i, j int) bool {

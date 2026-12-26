@@ -51,6 +51,9 @@ var ErrUpdateCommitted = errors.New("the controlled update has committed")
 // ErrBusy reports that the active slot became busy before the edge released it for an update switch.
 var ErrBusy = errors.New("hubedge: the hub became busy before handover")
 
+// ErrNotReady is ErrBusy for a front process that waits because the installed program does not pass its upgrade check.
+var ErrNotReady = fmt.Errorf("%w: the installed program does not pass its upgrade check", ErrBusy)
+
 // JSON-lines messages on the control socket and private slot pipes.
 const (
 	// slot -> edge

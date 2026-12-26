@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -648,11 +649,11 @@ func (n *Node) confirmHerdrPaneGone(ctx context.Context, id, pane string) error 
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if _, running := n.agents[id]; running {
-		return terminalChangedRefusal()
+		return orca.TerminalChangedRefusal()
 	}
 	for _, p := range n.layouts[h.Kind()].panes {
 		if p.PaneID == pane {
-			return terminalChangedRefusal()
+			return orca.TerminalChangedRefusal()
 		}
 	}
 	return nil

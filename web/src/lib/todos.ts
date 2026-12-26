@@ -301,6 +301,10 @@ export interface Todo {
   review_at?: string | null;
   expires_at?: string | null;
   last_reviewed_at?: string | null;
+  /** Server-owned decision freshness group ("current" or "recheck"); absent from older hubs. */
+  freshness?: "current" | "recheck" | (string & {});
+  /** Stable reason code behind freshness (e.g. needs_recheck_age, source_expired, aged). */
+  freshness_reason?: string;
   decision_later?: TodoDecisionLater;
   /** Nobody is working on it (#3618, docs/assistant/todos.md "Nobody is working on this"): every agent of this open
    *  to-do is gone and nothing brings one back. `reason`: `error` (closed after a model error), `offline` (its computer

@@ -451,7 +451,21 @@ func (c *Component) MachineLaunchersFrom(ctx context.Context, machine string, re
 	agyBuiltin := hasAgy(func(l proto.LauncherEnvelope) bool { return l.Assistant && l.BuiltinCompanion })
 	agyInboxPolicy := hasAgy(func(l proto.LauncherEnvelope) bool { return l.Assistant && l.BuiltinCompanion && l.InboxPolicy })
 	agyGuestIsolation := hasAgy(func(l proto.LauncherEnvelope) bool { return l.Assistant && l.GuestIsolation })
-	agyEnforceReadonly := !res.HostRuntime && hasAgy(func(l proto.LauncherEnvelope) bool { return l.EnforceReadonly })
+	// Project read-only enforcement onto managed agy launchers only from a companion the node reported for this
+	// machine and that passes the same gates as the entries kept in `out`: not hidden, not an external adapter or
+	// shell/engine entry, explicitly able to enforce, and allowed by discovered-source policy. Scanning the raw
+	// listing let an unauthorized or unsupported claim pollute every managed agy launcher.
+	agyEnforceReadonly := !res.HostRuntime && slices.ContainsFunc(res.Launchers, func(env proto.LauncherEnvelope) bool {
+		l := proto.Launcher(env)
+		if l.Name != "agy" || l.Agent != "agy" || l.Source == "persona" || slices.Contains(hidden, l.Name) {
+			return false
+		}
+		l.Source = compat.Source(l.Source)
+		if l.Source != proto.HostAgy {
+			return false
+		}
+		return launcherEnforcesReadonly(l) && c.IsDiscoveredAllowed(ctx, machine, l)
+	})
 	agyHere := hasAgy(func(l proto.LauncherEnvelope) bool { return l.RunHere })
 	for _, m := range managed {
 		if m.Kind == "api" || m.Kind == proto.KindFallback {
@@ -706,6 +720,18 @@ func (c *Component) ResolveLauncherModel(ctx context.Context, machine, launcher,
 	if set[model] {
 		return model, true
 	}
+	managedLauncher, managed := c.ManagedNamed(ctx, launcher)
+	var aliases map[string]string
+	if managed {
+		managedLauncher = c.cachedGatewayLauncher(managedLauncher)
+		aliases, _ = c.LauncherModelResolution(ctx, machine, launcher)
+	}
+	catalogAllows := func(candidate string) bool {
+		if !managed {
+			return true
+		}
+		return gatewayCatalogAllowsCandidate(managedLauncher, candidate, aliases)
+	}
 	declared := c.declaredLauncherModels(ctx, machine, launcher)
 	base := proto.TrimModelWindow(model)
 	for _, d := range declared {
@@ -713,24 +739,27 @@ func (c *Component) ResolveLauncherModel(ctx context.Context, machine, launcher,
 			if c.isCustomModel(ctx, machine, launcher, model) {
 				return model, true
 			}
+			if !catalogAllows(d) {
+				continue
+			}
 			return d, true
 		}
 	}
-	if norm := proto.NormalizeSessionModel(model, declared); norm != model && set[norm] {
+	if norm := proto.NormalizeSessionModel(model, declared); norm != model && set[norm] && catalogAllows(norm) {
 		return norm, true
 	}
 	if c.isCustomModel(ctx, machine, launcher, model) {
 		return model, true
 	}
-	// Keep the logical base until the caller supplies the requested effort.
-	rows := c.cachedLauncherModelRows(ctx, machine, launcher)
-	if match := proto.ResolveCatalogModelEffort(rows, model, "", proto.CatalogResolveOptions{AllowDefaultEffort: true, AllowAliasMatch: true}); match.Matched {
-		return model, true
-	}
-	if l, managed := c.ManagedNamed(ctx, launcher); managed {
-		if matched, ok := c.resolveSyncedGatewayCatalogModel(ctx, l, model); ok {
+	if managed {
+		if matched, ok := c.resolveSyncedGatewayCatalogModel(ctx, managedLauncher, model); ok {
 			return matched, true
 		}
+	}
+	// Keep the logical base until the caller supplies the requested effort.
+	rows := c.cachedLauncherModelRows(ctx, machine, launcher)
+	if match := proto.ResolveCatalogModelEffort(rows, model, "", proto.CatalogResolveOptions{AllowDefaultEffort: true, AllowAliasMatch: true}); match.Matched && catalogAllows(cmp.Or(match.ConcreteModel, model)) {
+		return model, true
 	}
 	return "", false
 }

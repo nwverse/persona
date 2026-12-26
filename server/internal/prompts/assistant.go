@@ -309,9 +309,11 @@ type SnapshotAsked struct {
 	// AskerMachine/Asker are the asking conversation (not shown); Mine: the snapshot is that conversation's, the one that
 	// judges whether the question was answered or overtaken (#18759). UserSince: the owner wrote in the asking
 	// conversation after it was asked; Irreversible: asked as a decision that cannot be undone, so closing it takes the
-	// owner's confirmation.
+	// owner's confirmation. NeedsRecheck: the lifecycle sweep marked it for revalidation; Outward: an outward
+	// verification question the asker may retire directly with evidence after 24h.
 	AskerMachine, Asker           string
 	Mine, UserSince, Irreversible bool
+	NeedsRecheck, Outward         bool
 }
 
 // SnapshotRoutine is a daily scheduled task (morning brief, evening brief…): its rule, and how its last run went (LastAt zero: it never
@@ -499,8 +501,9 @@ type Snapshot struct {
 	// node would report as "no longer there" (an empty window is the same, no line).
 	NotifiedUnavailable bool
 	// Asked: the assistant's ask_user questions nobody answered in time, now to-dos waiting for the user's call (#1617),
-	// oldest first.
-	Asked []SnapshotAsked
+	// oldest first; AskedTotal is all of them when the snapshot lists only a bounded selection.
+	Asked      []SnapshotAsked
+	AskedTotal int
 	// Unaccepted: deployed tasks the user has not passed yet (their "Please verify" ask, with a Lark card or without) (#2768), and
 	// supervised tasks' conclusions the user has not answered (#1226), oldest first; the morning briefing brings them up again.
 	Unaccepted      []SnapshotAccept

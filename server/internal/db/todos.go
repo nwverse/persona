@@ -181,6 +181,11 @@ const KindConcern = "concern"
 // DoneReason.
 const DoneByReported = "reported"
 
+// DoneByAskerClosed marks a question-to-do retired by the conversation that asked it, after it verified the
+// question was answered or overtaken. It is not a user decision: no todo_decisions row is written and the
+// owner can reopen it. DoneReason holds the asker's evidence.
+const DoneByAskerClosed = "asker_closed"
+
 // ErrConcernUnreported: a concern can only be closed by reporting its outcome to the owner (ReportConcern).
 var ErrConcernUnreported = errors.New("a concern closes only once its outcome was reported to the owner")
 
@@ -563,7 +568,9 @@ type TodoEdit struct {
 	ExpectedVersion *int64
 	// DoneReason optionally records the owner's evidence summary when Done is true; existing edits leave it empty.
 	DoneReason *string
-	Quiet      *bool
+	// DoneBy optionally overrides the completion actor when Done is true; nil keeps the legacy "" user close.
+	DoneBy *string
+	Quiet  *bool
 	// CloseGuard reads the caller's current in-memory close protections while the edit can still be rolled back.
 	// It must not access the database.
 	CloseGuard func() error
@@ -637,11 +644,14 @@ func (e TodoEdit) Apply(cur *TodoRow, at time.Time) {
 	if e.Done != nil {
 		if *e.Done {
 			if cur.DoneAt == nil || cur.StartError != "" {
-				reason := ""
+				reason, by := "", ""
 				if e.DoneReason != nil {
 					reason = *e.DoneReason
 				}
-				cur.projectCompletion(&at, "", reason, "")
+				if e.DoneBy != nil {
+					by = *e.DoneBy
+				}
+				cur.projectCompletion(&at, by, reason, "")
 			}
 		} else {
 			if cur.DoneAt != nil || e.RestartWorkAt != nil {
@@ -1553,34 +1563,38 @@ func CloseMergedTodoTx(ctx context.Context, tx pgx.Tx, source, target string, at
 // their target_ref, and prior settlements for waiting dependents become invalid.
 func (d *DB) DeleteTodo(ctx context.Context, id string) error {
 	return d.Transaction(ctx, func(tx pgx.Tx) error {
-		if expected, guarded := ctx.Value(appointmentGuardKey{}).(TodoAppointment); guarded {
-			if expected.TodoID != id {
-				return ErrAppointmentChanged
-			}
-			if err := LockAppointmentTx(ctx, tx, expected); err != nil {
-				return err
-			}
+		return d.deleteTodoTx(ctx, tx, id)
+	})
+}
+
+func (d *DB) deleteTodoTx(ctx context.Context, tx pgx.Tx, id string) error {
+	if expected, guarded := ctx.Value(appointmentGuardKey{}).(TodoAppointment); guarded {
+		if expected.TodoID != id {
+			return ErrAppointmentChanged
 		}
-		if err := cancelTodoAppointmentTx(ctx, tx, id); err != nil {
+		if err := LockAppointmentTx(ctx, tx, expected); err != nil {
 			return err
 		}
-		if err := d.closeTrackedTodoTx(ctx, tx, id); err != nil {
-			return err
-		}
-		var deleted bool
-		err := tx.QueryRow(ctx, `WITH removed AS (DELETE FROM todos WHERE id = $1 RETURNING id, require_accepted_after),
+	}
+	if err := cancelTodoAppointmentTx(ctx, tx, id); err != nil {
+		return err
+	}
+	if err := d.closeTrackedTodoTx(ctx, tx, id); err != nil {
+		return err
+	}
+	var deleted bool
+	err := tx.QueryRow(ctx, `WITH removed AS (DELETE FROM todos WHERE id = $1 RETURNING id, require_accepted_after),
 			remembered AS (INSERT INTO deleted_request_gates (id) SELECT id FROM removed WHERE require_accepted_after
 				UNION ALL SELECT $2 || id FROM removed ON CONFLICT DO NOTHING)
 			SELECT EXISTS (SELECT 1 FROM removed)`, id, UntoldTodo("")).Scan(&deleted)
-		if err != nil {
-			return err
-		}
-		if !deleted {
-			return ErrTodoNotFound
-		}
-		_, err = reactivateSatisfiedTodoDoneDependentsTx(ctx, tx, id, nil, time.Now().UTC())
+	if err != nil {
 		return err
-	})
+	}
+	if !deleted {
+		return ErrTodoNotFound
+	}
+	_, err = reactivateSatisfiedTodoDoneDependentsTx(ctx, tx, id, nil, time.Now().UTC())
+	return err
 }
 
 // KeptLinks are the links through a space that its unlink, move or void keeps rather than deletes (#10941: those whose

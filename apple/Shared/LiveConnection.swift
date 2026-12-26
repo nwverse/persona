@@ -82,6 +82,7 @@ nonisolated enum ServerEvent: Sendable {
     case savedPrompts(manager: String?)
     /// An invalidation for the assistant's starred snapshots. The event does not carry saved text.
     case starredMessages(manager: String?)
+    case messageReactions(SessionKey, manager: String?, history: String?, revision: Int64?)
     /// The assistant notification log changed: clients re-read `GET /api/v1/assistant/notifications`.
     case assistantNotifications(manager: String?)
     /// The assistant's watches changed (created, paused, resumed, deleted or matched, #21594): Watching for You re-reads
@@ -416,6 +417,10 @@ nonisolated enum ServerEvent: Sendable {
         case "inbox": return .inbox
         case "todos": return .todos
         case "assistant_saved_prompts": return .savedPrompts(manager: e.manager?.string)
+        case MessageReactions.event:
+            guard let key else { return nil }
+            return .messageReactions(key, manager: e.manager?.string, history: e.history,
+                                     revision: e.revision?.string.flatMap(Int64.init))
         case "assistant_starred": return .starredMessages(manager: e.manager?.string)
         case "assistant_notifications": return .assistantNotifications(manager: e.manager?.string)
         case "assistant_watches": return .assistantWatches(manager: e.manager?.string)
@@ -519,6 +524,8 @@ nonisolated extension ServerEvent {
             return .items(k(key), items, backlog: backlog, hasMore: hasMore, span: span, moreAfter: moreAfter, tailBranches: tailBranches, fallback: fallback, batchMore: batchMore)
         case .screen(let key, let text, let status): return .screen(k(key), text: text, status: status)
         case .delta(let key, let text): return .delta(k(key), text: text)
+        case .messageReactions(let key, let manager, let history, let revision):
+            return .messageReactions(k(key), manager: manager, history: history, revision: revision)
         case .conversationDeleted(let key): return .conversationDeleted(k(key))
         case .live(let key, let live): return .live(k(key), live)
         case .interaction(let ix): var ix = ix; ix.group = group; return .interaction(ix)
@@ -1420,11 +1427,13 @@ final class LiveConnection {
     /// card_compat.go), which every build before the ring draws.
     /// `tool_views` (out-of-band declarative UI views on tool results, e.g. UI version 12 maps) from the iOS app alone
     /// in this release; watch, widgets, extensions and un-updated apps omit it so hubs filter those fields out.
+    /// `visualizations` (the HTML pages a reply shows, `ReplyPageCard`, #41217) from the iOS app alone, which has the
+    /// sandbox they run in: any other app reads of the page in the reply's words.
     nonisolated static func helloFeatures(_ client: RequestClientMetadata) -> [String] {
         let iOSApp = RequestClientMetadata.Platform.iOS.rawValue + "-" + RequestClientMetadata.Surface.app.rawValue
         let chatApps = [RequestClientMetadata.Platform.iOS, .macOS, .visionOS].map { $0.rawValue + "-" + RequestClientMetadata.Surface.app.rawValue }
         return [HubNaming.feature]
-            + (client.platform == iOSApp ? ["elicitation", UndeliveredMessage.agentHoldFeature, SendReceipt.todoFeature, toolViewsFeature] : [])
+            + (client.platform == iOSApp ? ["elicitation", UndeliveredMessage.agentHoldFeature, SendReceipt.todoFeature, toolViewsFeature, replyPagesFeature] : [])
             + (chatApps.contains(client.platform) ? [cardRingFeature, "closeout.markdown.v1", approvalMirrorsFeature] : [])
     }
 
@@ -1437,6 +1446,8 @@ final class LiveConnection {
     nonisolated static let cardRingFeature = "persona_card_ring"
     /// The client_hello / X-Persona-Features feature that says this app draws `tool_views` inline in chats.
     nonisolated static let toolViewsFeature = "tool_views"
+    /// The client_hello / X-Persona-Features feature that says this app draws the HTML pages a reply shows.
+    nonisolated static let replyPagesFeature = "visualizations"
 
     /// Main-conversation display copies are sent only to clients that deduplicate their aggregate views.
     nonisolated static let approvalMirrorsFeature = "approval_mirrors"

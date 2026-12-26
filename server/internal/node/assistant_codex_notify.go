@@ -1,7 +1,6 @@
 package node
 
 import (
-	"bufio"
 	"encoding/json"
 	"io"
 	"time"
@@ -11,25 +10,20 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// codexLineMax is the longest app-server line read; a var so tests can lower it.
-var codexLineMax = 64 * 1024 * 1024
-
 // read handles everything the app-server writes: responses, notifications, and requests to us (approvals…).
 func (c *codexConn) read(r io.Reader) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64*1024), codexLineMax)
-	for sc.Scan() {
-		line := sc.Bytes()
-		if len(line) == 0 || line[0] != '{' { // an interactive shell may print banners
-			continue
-		}
+	c.readWithLimit(r, nodeassistant.DefaultCodexLineMax)
+}
+
+func (c *codexConn) readWithLimit(r io.Reader, maxLine int) {
+	err := nodeassistant.ScanCodexJSONLines(r, maxLine, func(line []byte) {
 		var m codexMessage
 		if json.Unmarshal(line, &m) != nil {
-			continue
+			return
 		}
 		c.receive(m)
-	}
-	stopUnreadAssistant(c.p.ownerOr(c.n).logger, c.p, "codex "+c.key, sc.Err()) // the exit goroutine in spawnCodex cleans up
+	})
+	stopUnreadAssistant(c.p.ownerOr(c.n).logger, c.p, "codex "+c.key, err) // the exit goroutine in spawnCodex cleans up
 }
 
 func (c *codexConn) receive(m codexMessage) {
@@ -50,7 +44,7 @@ func (c *codexConn) receive(m codexMessage) {
 		return
 	}
 	// Replies and protocol notices, including deprecationNotice from a watchdog thread/read, leave the turn quiet.
-	if m.Method != "" && (m.Method != "deprecationNotice" || len(m.ID) != 0) && c.p != nil {
+	if nodeassistant.CodexMethodNotesActivity(m.Method, len(m.ID) > 0) && c.p != nil {
 		c.mu.Lock()
 		c.p.reading.Add(1)
 		if len(m.ID) > 0 {
@@ -85,13 +79,9 @@ func (c *codexConn) notification(method string, params json.RawMessage) {
 	}
 	c.mu.Lock()
 	thread := c.threadID
-	turn := ev.TurnID()
-	if method == "turn/completed" {
-		turn = ev.TurnObjectID()
-	}
-	c.noteTurnActivityLocked(ev.ThreadID(), turn)
+	c.noteTurnActivityLocked(ev.ThreadID(), nodeassistant.CodexNotificationActivityTurn(method, ev))
 	c.mu.Unlock()
-	if ev.ThreadID() != "" && thread != "" && ev.ThreadID() != thread {
+	if !nodeassistant.CodexThreadMatches(ev.ThreadID(), thread) {
 		return // a subagent's thread: its items are in the main rollout's events anyway
 	}
 	switch method {
@@ -141,7 +131,7 @@ func (c *codexConn) notification(method string, params json.RawMessage) {
 		n.notifyCodex()
 	case "turn/started":
 		c.mu.Lock()
-		ended := ev.TurnObjectID() != "" && c.endedTurnID == ev.TurnObjectID()
+		ended := nodeassistant.CodexTurnStartedRevivesEnded(ev.TurnObjectID(), c.endedTurnID)
 		if !ended {
 			c.turnID = ev.TurnObjectID()
 			c.loop = codexCompactionLoop{}

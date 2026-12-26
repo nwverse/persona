@@ -25,6 +25,7 @@ const MemorySourceNameMost = 80
 // the list omits them; unknown tokens are accepted and ignored so a newer program can install on an older hub.
 const (
 	MemorySourceEntriesMethod        = "entries"
+	MemorySourceRecallMethod         = "recall"
 	MemorySourceTensionBriefMethod   = "tension_brief"
 	MemorySourceLedgerFeedbackMethod = "ledger_feedback"
 	MemorySourceRetainMethod         = "retain"

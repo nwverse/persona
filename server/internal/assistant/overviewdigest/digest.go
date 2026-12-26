@@ -67,16 +67,19 @@ const (
 
 	// Additive score weights. Every weight is a hard-signal contribution; the total is deterministic and the
 	// reasons explain every point. The ordering tests pin these values.
-	weightP0Card                = 300
-	weightP1Card                = 150
-	weightOwnerWaitingBase      = 100
-	weightWaitingHour           = 1 // one point per waiting hour
-	weightWaitingHourCap        = 168
-	weightRecipientInvalid      = 120
-	weightLifecycleExpired      = 90
-	weightOverdueDue            = 70
-	weightOverdueRemind         = 30
-	weightLifecycleNeedsRecheck = 45
+	weightP0Card           = 300
+	weightP1Card           = 150
+	weightOwnerWaitingBase = 100
+	weightWaitingHour      = 1 // one point per waiting hour
+	weightWaitingHourCap   = 168
+	weightRecipientInvalid = 120
+	weightLifecycleExpired = 90
+	weightOverdueDue       = 70
+	weightOverdueRemind    = 30
+	// needs_recheck is a routine lifecycle observation, not an urgency boost: an unanswered question
+	// gets it after the first review. Keeping the reason chip while scoring 0 stops stale asks from
+	// outranking fresh P1 decisions.
+	weightLifecycleNeedsRecheck = 0
 	weightIrreversible          = 55
 	weightBlocksChild           = 12
 	weightBlocksChildCap        = 10
@@ -165,7 +168,7 @@ func Build(in assistantwire.OverviewDigestInput) assistantwire.OverviewDigest {
 		if !it.Open || superseded[it.ID] {
 			continue
 		}
-		key, _ := clusterKey(it, axis)
+		key := clusterKey(&it, axis)
 		pri, score := scoreItem(it, now, childCounts[string(it.ID)])
 		if score <= 0 {
 			continue
@@ -205,6 +208,7 @@ func Build(in assistantwire.OverviewDigestInput) assistantwire.OverviewDigest {
 	d.TopN = topN
 
 	d.Clusters = buildClusters(in.Items, axis, now, in.CategoryNames, in.DirectionNames, clusterScore, allCandidates)
+	d.NamedClusters = namedClusters(in.Items)
 
 	d.Totals = &assistantwire.OverviewDigestTotals{
 		Items:             len(in.Items),
@@ -301,19 +305,16 @@ func compareRecheck(a, b bool) int {
 	}
 }
 
-// itemNeedsRecheck is the digest's side of the Overview's decision freshness rule: an explicit terminal lifecycle
-// verdict (expired, recipient_invalid), a passed expires_at, or an owner wait of OverviewRecheckAfter or longer.
-// needs_recheck is deliberately not included: the lifecycle sweep sets it on every unanswered ask after its first
-// review, so it marks a live ask, not a stale one.
+// itemNeedsRecheck is the digest's side of the shared server decision freshness rule: an explicit terminal
+// lifecycle verdict (expired, recipient_invalid), a passed expires_at, a needs_recheck question after its 48h
+// revalidation window, or an owner wait of OverviewRecheckAfter or longer. It never closes the row.
 func itemNeedsRecheck(it assistantwire.OverviewDigestItem, now time.Time, waiting bool, waitingSec int64) bool {
-	switch it.LifecycleState {
-	case assistantwire.OverviewLifecycleExpired, assistantwire.OverviewLifecycleRecipientInvalid:
-		return true
+	since := it.WaitingSince
+	if since.IsZero() {
+		since = it.CreatedAt
 	}
-	if !it.ExpiresAt.IsZero() && !it.ExpiresAt.After(now) {
-		return true
-	}
-	return waiting && waitingSec >= int64(assistantwire.OverviewRecheckAfter/time.Second)
+	group, _ := assistantwire.DecisionFreshness(it.LifecycleState, it.ExpiresAt, since, waiting, now)
+	return group == assistantwire.TodoFreshnessRecheck
 }
 
 // scoreItem scores one open to-do/ask/decision and returns the ranked item (without cluster/deep-link fields)
@@ -497,23 +498,36 @@ func reason(code string, params *assistantwire.OverviewReasonParams) assistantwi
 	return assistantwire.OverviewReason{Code: code, Params: params}
 }
 
+// An ungrouped category can still have a project or direction. Check the same rows as buildClusters
+// so clients can keep the switch available without requesting a digest for each axis.
+func namedClusters(items []assistantwire.OverviewDigestItem) assistantwire.OverviewNamedClusters {
+	for i := range items {
+		for _, axis := range [...]string{AxisCategory, AxisDirection, AxisProject} {
+			if clusterKey(&items[i], axis) != ClusterUngrouped {
+				return assistantwire.OverviewNamedClustersPresent
+			}
+		}
+	}
+	return assistantwire.OverviewNamedClustersNone
+}
+
 // clusterKey resolves an item's group key on the axis. The label is resolved separately with the name maps.
-func clusterKey(it assistantwire.OverviewDigestItem, axis string) (string, string) {
+func clusterKey(it *assistantwire.OverviewDigestItem, axis string) string {
 	switch axis {
 	case AxisDirection:
 		if d := strings.TrimSpace(string(it.DirectionID)); d != "" {
-			return d, ""
+			return d
 		}
 	case AxisProject:
 		if p := strings.TrimSpace(it.Project); p != "" {
-			return p, p
+			return p
 		}
 	default:
 		if c := strings.TrimSpace(string(it.CategoryID)); c != "" {
-			return c, ""
+			return c
 		}
 	}
-	return ClusterUngrouped, ""
+	return ClusterUngrouped
 }
 
 func clusterLabel(key, axis string, categoryNames, directionNames map[string]string) string {
@@ -563,8 +577,8 @@ func buildClusters(items []assistantwire.OverviewDigestItem, axis string, now ti
 		return g
 	}
 	for i := range items {
-		it := items[i]
-		key, _ := clusterKey(it, axis)
+		it := &items[i]
+		key := clusterKey(it, axis)
 		g := ensure(key)
 		g.cluster.Total++
 		if it.BoardBucket == string(assistantwire.TodoBoardSectionKeyNeedsYou) {

@@ -1074,13 +1074,16 @@ What the source does not send (tags, projects, first seen) is kept, the item is 
 so item tagging does not replace it; `kb_update` still can.
 
 Legacy item metadata reconciliation runs once on startup in the archive lane. For stored `docs`, `meetings` and
-`events` records it fills a missing `body_state: complete` only when the stored content proves a body is present and
-no explicit state (such as `truncated` or `denied_permission`) exists, and adds the `authored` signal only when the
-store's owner writer (`writer.by: "user"`) or the `user` source proves ownership. Existing signals, locked fields,
-provenance, content and newer source metadata are preserved; each write rereads the current file first. A record that
-cannot be read or written is reported and leaves the completion marker `/.item-metadata-reconciled` unwritten, so the
-next start retries without duplicating writes. The versioned marker `.item-metadata-reconciled` at the knowledge
-data directory root: a successful pass is not scanned again on later starts, while a newer marker version may rerun it.
+`events` records it streams each file to fill a missing `body_state: complete` only when non-blank stored content
+proves a body is present and no explicit state (such as `truncated` or `denied_permission`) exists, and adds the
+`authored` signal in canonical signal order when the store's owner writer (`writer.by: "user"`), the `user` source, or
+connector personal document sources (`drive`/`wiki`) prove ownership. When `authored` is added to an unlocked item,
+its stale `tagged_at` is cleared so tagging re-evaluates with owner evidence; locked items, existing signals, locked
+fields, provenance, content and newer source metadata are preserved, each write rereads the current file under the
+metadata lock and drops the in-process item metadata cache entry. A record that cannot be read or written is reported
+and leaves the completion marker `/.item-metadata-reconciled` unwritten, so the next start retries without duplicating
+writes. The versioned marker `.item-metadata-reconciled` at the knowledge data directory root ensures a successful pass
+is not scanned again on later starts, while a newer marker version reruns it once.
 
 Scheduling and failures: `interval_minutes` (default 60) is the least time between two runs. A missing or failing
 `lark-cli` (not installed, not signed in, no permission, timeout) is logged and the round goes on; nothing else waits

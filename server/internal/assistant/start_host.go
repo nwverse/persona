@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -47,6 +48,9 @@ func (s *Service) startResolved(ctx context.Context, r assistantwire.ResolvedLau
 	}
 	var res struct {
 		Session proto.Session `json:"session"`
+	}
+	if err := agentdelivery.PassToSuccessor(ctx); err != nil { // an owner's answer that this start takes with it
+		return proto.Session{}, err
 	}
 	err := s.call(ctx, mid, DeviceSessionStart, params, &res)
 	if custody.confirmed == nil && companionAway(err, companion) && params["permission_mode"] != "plan" && params["enforce_readonly"] != true {
@@ -97,6 +101,7 @@ func (s *Service) recordCustodyResolvedLaunch(ctx context.Context, machine, sess
 	}
 	s.fleet.subagents[key] = cur
 	s.fleet.subagentsMu.Unlock()
+	s.larkModule().AskSessionVerified(machine, []string{session})
 	raw, err := json.Marshal(r)
 	if meta.ParentSession == "" || err != nil {
 		return

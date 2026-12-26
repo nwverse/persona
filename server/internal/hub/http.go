@@ -102,11 +102,11 @@ func (h *Hub) routes() http.Handler {
 	reviewshares.RegisterPageRoutes(mux, h.serveReviewSite)
 	mux.Handle("/api/", appAPI)
 	mux.Handle("/", h.adminRoutes(mux, appAPI, h.webHandler(filepath.Join(h.cfg.dir, "web"))))
-	local := h.plaintextLoopbackOnly(h.linkTunnelDispatcher(jsonRouteErrors(mux)))
+	local := h.plaintextLoopbackOnly(h.peerComponent().LinkTunnelDispatcher(jsonRouteErrors(mux)))
 	shared := h.artifactsDispatcher(h.sharing().SharingDispatcher(local))
 	root := h.previewDispatcher(h.outerLayers(h.privateNetworkOnly(shared)))
 	tunnelBase := hubedge.IdleBodies(root)
-	h.setTunnelBaseHandler(tunnelBase)
+	h.tunnel.Handler.Store(&tunnelBase)
 	return root
 }
 
@@ -732,7 +732,7 @@ func (h *Hub) markSettledReplyPlaceholders(ctx context.Context, m *Machine, sid 
 	return transcripttext.MarkSettled(callCtx, m.cfg.ID, sid, rows, call)
 }
 
-// refreshSettledReplyProjection republishes the latest page after the manager's missing-reply notice settles a
+// refreshSettledReplyProjection publishes only the changed item after the manager's missing-reply notice settles a
 // placeholder. It runs only for an open subscriber and never sends or resumes a turn.
 func (h *Hub) refreshSettledReplyProjection(sid string) {
 	m, ok := h.assistantMachineForSession(sid)
@@ -2737,9 +2737,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		m.replayLiveTools(c, msg.SessionID)
 		// Watch setup can wait for the node and must leave the socket reader free.
 		go func() {
-			if !already {
-				m.syncWatch(ctx, msg.SessionID)
-			}
+			m.syncWatchWithRetry(ctx, msg.SessionID)
 			h.sendBacklog(ctx, c, m, msg.SessionID, msg.SinceSeq)
 		}()
 	case "unsubscribe":
@@ -2834,67 +2832,52 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 	lazy, fold, platform := c.lazy, c.fold, c.meta.Platform
 	c.mu.Unlock()
 	key, session := m.cacheSession(sid)
-	after := since
-	for page := 0; ; page++ {
-		res, err := h.sessionCache.BacklogFetch(key, session, sid, since, after, page, lazy, fold, func(params map[string]any, out *sessioncache.Page) error {
-			return m.call(ctx, "session.items", params, out)
-		})
-		if err != nil {
-			_, raw := callErrBytes(c.lang(), err)
-			var failure map[string]any
-			_ = json.Unmarshal(raw, &failure)
-			failure["type"], failure["machine_id"], failure["session_id"] = "error", m.cfg.ID, sid
-			c.sendJSON(failure)
-			return
-		}
-		if !res.Stale() {
-			h.noteInlineViewPage(m.cfg.ID, sid, res.Items(), res.History(), res.MoreAfter())
-		}
-		latestPage := page == 0 && since == 0
-		items := res.Items()
-		if latestPage {
-			items = h.markSettledReplyPlaceholders(ctx, m, sid, items)
-		}
-		items = transcripttext.ClientItems(c.lang(), transcripttext.DrawsOf(platform, c.has), transcripttext.Items(c.lang(), h.withInjected(items)))
-		if lazy {
-			items = proto.WithoutImageData(items)
-		}
-		res.SetItems(items)
-		opts := itemsFrameOpts{
-			machineID: m.cfg.ID, sessionID: sid, items: items, backlog: true,
-			span: itemSpan{
-				History: res.History(), FromSeq: res.FromSeq(), ToSeq: res.ToSeq(),
-				ClearFloorSeq: res.ClearFloorSeq(), CommittedToSeq: res.CommittedToSeq(),
-			},
-			partial: res.Partial(), fallback: res.Fallback(), stale: res.Stale(),
-		}
-		if since == 0 {
-			hasMore := res.HasMore()
-			opts.hasMore = &hasMore
-		}
-		nextAfter, more, capped := sessioncache.BacklogNext(since, page, backlogPages, res)
-		if capped {
-			opts.moreAfter = true
-		} else if more {
-			opts.batchMore = true
-		}
-		if frames, err := marshalItemsFrames(opts); err == nil {
-			if !m.queueConversationBacklog(sid, func() {
-				for _, b := range frames {
-					if !c.queue(b) {
-						break
-					}
-				}
-			}) {
-				c.sendJSON(deletedConversationEvent(m.cfg.ID, sid))
-				return
+	tip := m.backlogTip(&h.sessionCache, key, sid)
+	policy := sessioncache.NewBacklogRetryPolicy(sessioncache.DefaultBacklogRetryDelays, sessioncache.DefaultBacklogAttemptTimeout, func(err error) bool { return !errors.Is(err, errOffline) })
+	h.sessionCache.RunBacklog(ctx, key, session, sid, since, lazy, fold, !m.reachable(), tip.Seq(), policy, sessioncache.NewBacklogCallbacks(
+		func(callCtx context.Context, params map[string]any, out *sessioncache.Page) error {
+			return m.call(callCtx, "session.items", params, out)
+		},
+		func(res sessioncache.Page, moreAfter, batchMore bool) bool {
+			if !res.Stale() {
+				h.noteInlineViewPage(m.cfg.ID, sid, res.Items(), res.History(), res.MoreAfter())
 			}
-		}
-		if !more {
-			return
-		}
-		after = nextAfter
-	}
+			items := res.Items()
+			if since == 0 {
+				items = h.markSettledReplyPlaceholders(ctx, m, sid, items)
+			}
+			items = transcripttext.ClientItems(c.lang(), transcripttext.DrawsOf(platform, c.has), transcripttext.Items(c.lang(), h.withInjected(items)))
+			if lazy {
+				items = proto.WithoutImageData(items)
+			}
+			opts := itemsFrameOpts{
+				machineID: m.cfg.ID, sessionID: sid, items: items, backlog: true, moreAfter: moreAfter, batchMore: batchMore,
+				span:    itemSpan{History: res.History(), FromSeq: res.FromSeq(), ToSeq: res.ToSeq(), ClearFloorSeq: res.ClearFloorSeq(), CommittedToSeq: res.CommittedToSeq()},
+				partial: res.Partial(), fallback: res.Fallback(), stale: res.Stale(),
+			}
+			if since == 0 {
+				hasMore := res.HasMore()
+				opts.hasMore = &hasMore
+			}
+			if frames, err := marshalItemsFrames(opts); err == nil {
+				if !m.queueConversationBacklog(sid, func() {
+					for _, b := range frames {
+						if !c.queue(b) {
+							break
+						}
+					}
+				}) {
+					c.sendJSON(deletedConversationEvent(m.cfg.ID, sid))
+					return false
+				}
+			}
+			return true
+		},
+		func(after int, err error) {
+			_, raw := callErrBytes(c.lang(), err)
+			c.sendJSON(sessioncache.BacklogErrorFrame(raw, m.cfg.ID, sid, since, after, err, tip))
+		},
+	))
 }
 
 // itemSpan passes the node's transcript bounds through to clients.
