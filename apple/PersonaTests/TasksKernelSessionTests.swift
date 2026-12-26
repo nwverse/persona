@@ -435,9 +435,9 @@ struct TasksKernelSessionTests {
         await pushed.value
         try await until { store.detail.value?.notes == "dark roast" }
         #expect(store.detail.value?.notes == "dark roast" && session.canWritePersonal(in: scope()))
-        #expect(await mock.requests.filter { $0.url?.path == item }.count == 1)
+        #expect(await mock.requests.filter { $0.url.path == item }.count == 1)
         await store.send(.refresh)
-        #expect(await mock.requests.filter { $0.url?.path == item }.count == 1, "the list's reads do not ask for it again")
+        #expect(await mock.requests.filter { $0.url.path == item }.count == 1, "the list's reads do not ask for it again")
     }
 
     /// Opened while the assistant is away: it says why, and Retry there asks again.
@@ -510,7 +510,7 @@ struct TasksKernelSessionTests {
         await session.shows(.core)
         gate.open = true
         await opening.value
-        #expect(await mock.requests.map { $0.url?.path }.dropFirst().first == "/api/v1/tasks")
+        #expect(await mock.requests.map { $0.url.path }.dropFirst().first == "/api/v1/tasks")
     }
 
     /// Signed out: gone at once, and from the disk.
