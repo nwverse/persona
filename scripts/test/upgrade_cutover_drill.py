@@ -266,8 +266,9 @@ def local_binary(run, binary):
 
 def prepare(root, args, scenarios):
     # Its bridge is this checkout, and its warnings are about clients that the bridge still accepts.
-    require("client-compat" not in scenarios or client_floor() == 0, "client-compat needs a checkout that accepts every client; "
-            f"this one refuses clients below protocol {client_floor()}")
+    if "client-compat" in scenarios:
+        floor = client_floor()
+        require(floor == 0, f"client-compat needs a checkout that accepts every client; this one refuses clients below protocol {floor}")
     host = os.environ
     env = clean_environment(host)
     # Resolve build caches before moving HOME. Only the compiler uses those
