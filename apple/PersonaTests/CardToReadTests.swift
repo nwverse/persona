@@ -122,9 +122,26 @@ struct CardToReadTests {
         #expect(model.pendingInteractions.first?.readInApp == .orca)
     }
 
-    // MARK: Flattened & structured ReadQuestions parsing
+    // MARK: Flattened & structured ReadQuestions parsing (#41220, #42000)
 
-    @Test func readQuestionsParsesFlattenedOrcaMultiQuestionText() throws {
+    private func questionInteraction(
+        id: String = "ix-q",
+        questions: [Question]?,
+        terminalOnly: Bool? = true,
+        answerIn: AnswerApp? = .orca
+    ) -> Interaction {
+        Interaction(
+            id: id,
+            machineID: "box",
+            sessionID: "s1",
+            kind: .question,
+            questions: questions,
+            terminalOnly: terminalOnly,
+            answerIn: answerIn
+        )
+    }
+
+    @Test func readQuestionsParsesExactFlattenedOrcaThreeQuestionPayload() throws {
         let flat = """
         1. Which branch should receive the fix?
         • release — Backport to the release branch
@@ -133,23 +150,116 @@ struct CardToReadTests {
         2. Should we run the smoke suite?
         • Run now (Recommended) — Takes about two minutes
         • Skip for now
+
+        3. Include a release note?
+        • Add entry — Short user-facing summary
+        • Internal only
         """
         let q = Question(question: flat, header: nil, multiSelect: false, options: [])
-        let blocks = ReadQuestions.parse([q])
-        #expect(blocks.count == 2)
-        #expect(ReadQuestions.isMulti([q]))
+        let card = questionInteraction(questions: [q], terminalOnly: true, answerIn: .orca)
+        let blocks = ReadQuestions.parse(card)
+        #expect(blocks.count == 3)
+        #expect(ReadQuestions.isMulti(card))
         #expect(blocks[0].question == "1. Which branch should receive the fix?")
         #expect(blocks[0].options.map(\.label) == ["release", "main"])
         #expect(blocks[0].options.map(\.description) == ["Backport to the release branch", "Keep only on main"])
         #expect(blocks[1].question == "2. Should we run the smoke suite?")
         #expect(blocks[1].options.map(\.label) == ["Run now (Recommended)", "Skip for now"])
         #expect(blocks[1].options.map(\.description) == ["Takes about two minutes", nil])
+        #expect(blocks[2].question == "3. Include a release note?")
+        #expect(blocks[2].options.map(\.label) == ["Add entry", "Internal only"])
+        #expect(blocks[2].options.map(\.description) == ["Short user-facing summary", nil])
 
         let copy = ReadQuestions.plainText(blocks)
         #expect(copy.contains("1. Which branch should receive the fix?"))
         #expect(copy.contains("• release — Backport to the release branch"))
         #expect(copy.contains("2. Should we run the smoke suite?"))
         #expect(copy.contains("• Skip for now"))
+        #expect(copy.contains("3. Include a release note?"))
+        #expect(copy.contains("• Internal only"))
+
+        // Exact server format with zero options per question and multiline prompts also parses cleanly.
+        let openEnded = Question(
+            question: "1. First line\ncontinued\n\n2. Second question?",
+            header: nil,
+            multiSelect: false,
+            options: []
+        )
+        let openBlocks = ReadQuestions.parse(questionInteraction(questions: [openEnded], terminalOnly: true, answerIn: .orca))
+        #expect(openBlocks.count == 2)
+        #expect(openBlocks[0].question == "1. First line\ncontinued")
+        #expect(openBlocks[0].options.isEmpty)
+        #expect(openBlocks[1].question == "2. Second question?")
+        #expect(openBlocks[1].options.isEmpty)
+    }
+
+    @Test func readQuestionsKeepsThreeParagraphQuestionWithHeaderAndBodyIntact() {
+        let threeParagraphs = """
+        First paragraph sets the context.
+
+        Second paragraph explains the trade-off.
+
+        Third paragraph asks what you prefer?
+        """
+        let q = Question(
+            question: threeParagraphs,
+            header: "Release plan",
+            multiSelect: false,
+            options: [],
+            body: "Supporting rollout details",
+            bodyFormat: "markdown"
+        )
+        for (terminalOnly, answerIn) in [(Optional(true), Optional(AnswerApp.orca)), (nil, nil), (Optional(true), nil)] {
+            let card = questionInteraction(questions: [q], terminalOnly: terminalOnly, answerIn: answerIn)
+            let blocks = ReadQuestions.parse(card)
+            #expect(blocks.count == 1)
+            #expect(!ReadQuestions.isMulti(card))
+            #expect(blocks[0].header == "Release plan")
+            #expect(blocks[0].question == threeParagraphs)
+            #expect(blocks[0].body == "Supporting rollout details")
+            #expect(blocks[0].bodyFormat == "markdown")
+            #expect(blocks[0].options.isEmpty)
+        }
+
+        // Even without header or body, an ordinary multi-paragraph question on an Orca card is never split.
+        let plainThree = Question(question: threeParagraphs, header: nil, multiSelect: false, options: [])
+        let orcaPlain = questionInteraction(questions: [plainThree], terminalOnly: true, answerIn: .orca)
+        #expect(ReadQuestions.parse(orcaPlain).count == 1)
+        #expect(ReadQuestions.parse(orcaPlain).first?.question == threeParagraphs)
+        #expect(!ReadQuestions.isMulti(orcaPlain))
+
+        // Numbered text on a card NOT answered elsewhere (ordinary or terminal_only without answer_in) stays intact.
+        let numbered = Question(question: "1. First\n• A\n\n2. Second\n• B", header: nil, multiSelect: false, options: [])
+        let ordinaryCard = questionInteraction(questions: [numbered], terminalOnly: nil, answerIn: nil)
+        #expect(ReadQuestions.parse(ordinaryCard).count == 1)
+        #expect(!ReadQuestions.isMulti(ordinaryCard))
+        let terminalOnlyNoApp = questionInteraction(questions: [numbered], terminalOnly: true, answerIn: nil)
+        #expect(ReadQuestions.parse(terminalOnlyNoApp).count == 1)
+        #expect(!ReadQuestions.isMulti(terminalOnlyNoApp))
+
+        // Non-exact payloads on an Orca card fall back to the structured question without losing header or body.
+        let nonExactPayloads: [Question] = [
+            Question(question: "1. First\n• A\n\n2. Second\n• B", header: "Notes", multiSelect: false, options: []),
+            Question(question: "1. First\n• A\n\n2. Second\n• B", header: nil, multiSelect: false, options: [], body: "Context"),
+            Question(question: "1. First\n• A\n\n2. Second\n• B", header: nil, multiSelect: true, options: []),
+            Question(question: "1. First\n• A\n\n3. Third\n• C", header: nil, multiSelect: false, options: []),
+            Question(question: "2. Second\n• A\n\n3. Third\n• B", header: nil, multiSelect: false, options: []),
+            Question(question: "1. First\n• A\nTrailing prose\n\n2. Second\n• B", header: nil, multiSelect: false, options: []),
+            Question(question: "1. First\n•   \n\n2. Second\n• B", header: nil, multiSelect: false, options: []),
+            Question(question: "1. First\n•  — desc\n\n2. Second\n• B", header: nil, multiSelect: false, options: []),
+            Question(question: "1. First\n• A —   \n\n2. Second\n• B", header: nil, multiSelect: false, options: []),
+            Question(question: "1.   \n• A\n\n2. Second\n• B", header: nil, multiSelect: false, options: []),
+            Question(question: "1. Only one\n• Choice A", header: nil, multiSelect: false, options: []),
+        ]
+        for candidate in nonExactPayloads {
+            let card = questionInteraction(questions: [candidate], terminalOnly: true, answerIn: .orca)
+            let blocks = ReadQuestions.parse(card)
+            #expect(blocks.count == 1, "unexpected split for: \(candidate.question)")
+            #expect(!ReadQuestions.isMulti(card))
+            #expect(blocks[0].question == candidate.question)
+            #expect(blocks[0].header == candidate.header)
+            #expect(blocks[0].body == candidate.body)
+        }
     }
 
     @Test func readQuestionsHandlesStructuredSingleAndMultipleQuestions() {
@@ -158,20 +268,263 @@ struct CardToReadTests {
                                     QuestionOption(label: "Text", description: "")])
         let q2 = Question(question: "Include timestamps?", header: "Timing", multiSelect: false,
                           options: [QuestionOption(label: "Yes"), QuestionOption(label: "No")])
-        let multi = ReadQuestions.parse([q1, q2])
+        let multiCard = questionInteraction(questions: [q1, q2])
+        let multi = ReadQuestions.parse(multiCard)
         #expect(multi.count == 2)
-        #expect(ReadQuestions.isMulti([q1, q2]))
+        #expect(ReadQuestions.isMulti(multiCard))
         #expect(multi[0].header == "Output")
         #expect(multi[0].options[1].description == nil)
         #expect(multi[1].header == "Timing")
 
-        let single = ReadQuestions.parse([q1])
+        let singleCard = questionInteraction(questions: [q1])
+        let single = ReadQuestions.parse(singleCard)
         #expect(single.count == 1)
-        #expect(!ReadQuestions.isMulti([q1]))
+        #expect(!ReadQuestions.isMulti(singleCard))
         #expect(single[0].options.map(\.label) == ["JSON", "Text"])
 
-        #expect(ReadQuestions.parse(nil).isEmpty)
-        #expect(!ReadQuestions.isMulti(nil))
+        let emptyCard = questionInteraction(questions: nil)
+        #expect(ReadQuestions.parse(emptyCard).isEmpty)
+        #expect(!ReadQuestions.isMulti(emptyCard))
+    }
+
+    // MARK: Non-resolve card actions refuse locked & supervisor-held cards (#42000)
+
+    private func makeWebPublishCard(
+        id: String = "ix-wp",
+        terminalOnly: Bool? = nil,
+        answerIn: AnswerApp? = nil,
+        questionSourceUnavailable: Bool? = nil,
+        answerDelivery: String? = nil
+    ) -> Interaction {
+        let input: [String: JSONValue] = [
+            "draft_id": .string("draft_1"),
+            "revision": .number(7),
+            "content_sha256": .string("sha-v1"),
+            "preview_url": .string("https://pages.example.com/p/fixture/"),
+            "title": .string("Trip itinerary"),
+            "summary": .string("Interactive guide"),
+            "network_level": .string("open"),
+            "allow_downloads": .bool(false),
+            "suggested_expiry_days": .number(7),
+            "allow_auto_update_opt_in": .bool(true),
+            "file_count": .number(2),
+            "total_bytes": .number(512),
+            "warnings": .array([]),
+        ]
+        Interaction(
+            id: id,
+            machineID: "box",
+            sessionID: "s1",
+            kind: .question,
+            toolName: WebPublishing.toolName,
+            terminalOnly: terminalOnly,
+            answerIn: answerIn,
+            questionSourceUnavailable: questionSourceUnavailable,
+            answerDelivery: answerDelivery,
+            toolInput: .object(input)
+        )
+    }
+
+    @Test func webPublishActionsRefuseLockedCardsAndAllowUnlockedCards() async throws {
+        let artifactJSON = """
+        {"artifact":{"artifact_id":"art_1","title":"Trip itinerary","summary":"Interactive guide","status":"active","expired":false,
+        "current_version":1,"revision":8,"network_level":"open","allow_downloads":false,"entry_path":"index.html",
+        "content_sha256":"sha-v1","total_bytes":512,"file_count":2,"auto_update_enabled":false,"can_toggle_auto_update":true,
+        "view_count":0,"url":"https://pages.example.com/s/live_token/","expires_at":"2027-01-07T08:00:00Z",
+        "created_at":"2026-12-06T08:00:00Z","updated_at":"2026-12-07T08:00:00Z"}}
+        """
+        let declinedJSON = """
+        {"draft":{"draft_id":"draft_1","source_kind":"assistant_tool","allow_auto_update_opt_in":false,"status":"declined",
+        "title":"Trip itinerary","network_level":"open","allow_downloads":false,"entry_path":"index.html",
+        "content_sha256":"sha-v1","total_bytes":512,"file_count":2,"warnings":[],"suggested_expiry_days":7,
+        "revision":8,"expires_at":"2026-12-14T08:00:00Z","created_at":"2026-12-07T08:00:00Z","updated_at":"2026-12-07T08:00:00Z"}}
+        """
+        let configJSON = """
+        {"enabled":true,"public_origin":"https://pages.example.com","mode":"path","default_network":"standard",
+        "default_allow_downloads":false,"default_expiry_days":7,"globally_paused":false,"limits":{
+        "max_site_bytes":52428800,"max_file_bytes":10485760,"max_files_per_site":1000}}
+        """
+        let config = try JSON.decoder.decode(WebPublishing.Config.self, from: Data(configJSON.utf8))
+        let approveSession = try decodeSession(#","agent":"claude","capabilities":{"read":true,"send":true,"approve":true}"#)
+        let lockedSession = try decodeSession(#","agent":"claude","capabilities":{"read":true,"send":true,"approve":false}"#)
+
+        let lockedCases: [(String, Session, Interaction)] = [
+            ("orca", approveSession, makeWebPublishCard(id: "ix-wp-orca", terminalOnly: true, answerIn: .orca)),
+            ("terminal_only", approveSession, makeWebPublishCard(id: "ix-wp-term", terminalOnly: true, answerIn: nil)),
+            ("source_gone", approveSession, makeWebPublishCard(id: "ix-wp-gone", questionSourceUnavailable: true)),
+            ("session_no_approve", lockedSession, makeWebPublishCard(id: "ix-wp-sess")),
+            ("queued_delivery", approveSession, makeWebPublishCard(id: "ix-wp-queued", answerDelivery: "queued")),
+        ]
+
+        for (label, session, card) in lockedCases {
+            let hub = FakeHub()
+            hub.on("POST", "/api/v1/artifact-drafts/draft_1/publish", json: artifactJSON)
+            hub.on("POST", "/api/v1/artifact-drafts/draft_1/decline", json: declinedJSON)
+            let folder = FileManager.default.temporaryDirectory.appending(path: "wp-lock-\(label)-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let model = AppModel(stateFolder: folder, readHubRegistry: { .registry(HubRegistry()) })
+            model.forgetRestoredForTests()
+            model.apiForTests = hub.client
+            model.applySessions([MachineRef(group: "", id: "box"): [session]])
+            model.replaceInteractions("", [card])
+
+            #expect(!model.canActOnCard(card), "\(label)")
+            let directPublish = try await model.publishArtifactDraft(
+                for: card,
+                id: WebPublishing.DraftID("draft_1"),
+                expectedRevision: 7,
+                contentSHA256: "sha-v1",
+                lifetime: .sevenDays,
+                autoUpdate: false
+            )
+            #expect(directPublish == nil, "\(label)")
+            let directDecline = try await model.declineArtifactDraft(
+                for: card,
+                id: WebPublishing.DraftID("draft_1"),
+                expectedRevision: 7
+            )
+            #expect(directDecline == nil, "\(label)")
+
+            let payload = try #require(card.webPublishPayload)
+            let confirm = WebPublishConfirmModel(
+                payload: payload,
+                config: config,
+                deps: .init(
+                    api: { hub.client },
+                    appURL: { URL(string: "https://app.example.com") },
+                    canAct: { model.canActOnCard(card) },
+                    publishDraft: { id, rev, sha, life, auto in
+                        try await model.publishArtifactDraft(
+                            for: card, id: id, expectedRevision: rev, contentSHA256: sha, lifetime: life, autoUpdate: auto
+                        )
+                    },
+                    declineDraft: { id, rev in
+                        try await model.declineArtifactDraft(for: card, id: id, expectedRevision: rev)
+                    }
+                )
+            )
+            #expect(!confirm.canAct, "\(label)")
+            let publishResult = await confirm.publish()
+            #expect(publishResult == nil, "\(label)")
+            let declineResult = await confirm.decline()
+            #expect(!declineResult, "\(label)")
+            #expect(confirm.phase == .pending, "\(label)")
+            #expect(hub.sent("POST", "/api/v1/artifact-drafts/draft_1/publish").isEmpty, "\(label)")
+            #expect(hub.sent("POST", "/api/v1/artifact-drafts/draft_1/decline").isEmpty, "\(label)")
+        }
+
+        // Stale unlocked copy passed after the model received a locked update is still refused.
+        do {
+            let hub = FakeHub()
+            hub.on("POST", "/api/v1/artifact-drafts/draft_1/publish", json: artifactJSON)
+            let folder = FileManager.default.temporaryDirectory.appending(path: "wp-lock-stale-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let model = AppModel(stateFolder: folder, readHubRegistry: { .registry(HubRegistry()) })
+            model.forgetRestoredForTests()
+            model.apiForTests = hub.client
+            model.applySessions([MachineRef(group: "", id: "box"): [approveSession]])
+            let staleOpen = makeWebPublishCard(id: "ix-wp-stale")
+            let nowLocked = makeWebPublishCard(id: "ix-wp-stale", terminalOnly: true, answerIn: .orca)
+            model.replaceInteractions("", [nowLocked])
+            let result = try await model.publishArtifactDraft(
+                for: staleOpen,
+                id: WebPublishing.DraftID("draft_1"),
+                expectedRevision: 7,
+                contentSHA256: "sha-v1",
+                lifetime: .sevenDays,
+                autoUpdate: false
+            )
+            #expect(result == nil)
+            #expect(hub.sent("POST", "/api/v1/artifact-drafts/draft_1/publish").isEmpty)
+        }
+
+        // Contrast control: an unlocked card on an approvable session publishes and declines through AppModel.
+        do {
+            let hub = FakeHub()
+            hub.on("POST", "/api/v1/artifact-drafts/draft_1/publish", json: artifactJSON)
+            hub.on("POST", "/api/v1/artifact-drafts/draft_1/decline", json: declinedJSON)
+            let folder = FileManager.default.temporaryDirectory.appending(path: "wp-open-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let model = AppModel(stateFolder: folder, readHubRegistry: { .registry(HubRegistry()) })
+            model.forgetRestoredForTests()
+            model.apiForTests = hub.client
+            model.applySessions([MachineRef(group: "", id: "box"): [approveSession]])
+            let open = makeWebPublishCard(id: "ix-wp-open")
+            model.replaceInteractions("", [open])
+            #expect(model.canActOnCard(open))
+            let published = try await model.publishArtifactDraft(
+                for: open,
+                id: WebPublishing.DraftID("draft_1"),
+                expectedRevision: 7,
+                contentSHA256: "sha-v1",
+                lifetime: .sevenDays,
+                autoUpdate: false
+            )
+            #expect(published?.id == WebPublishing.ArtifactID("art_1"))
+            #expect(hub.sent("POST", "/api/v1/artifact-drafts/draft_1/publish").count == 1)
+            let declined = try await model.declineArtifactDraft(for: open, id: WebPublishing.DraftID("draft_1"), expectedRevision: 7)
+            #expect(declined?.status == .declined)
+            #expect(hub.sent("POST", "/api/v1/artifact-drafts/draft_1/decline").count == 1)
+        }
+    }
+
+    @Test func screenStepRuleSuggestionsAndResolveRefuseLockedAndHeldCards() async throws {
+        let hub = FakeHub()
+        hub.on("POST", "/api/v1/interactions/ix-screen-locked/resolve", json: #"{"ok":true}"#)
+        hub.on("POST", "/api/v1/interactions/ix-held/resolve", json: #"{"ok":true}"#)
+        hub.on("POST", "/api/v1/assistant/rule-suggestions/rs_delegate/always", json: #"{"kind":"delegate","creates":"","setting":"agents.delegate"}"#)
+        hub.on("POST", "/api/v1/assistant/rule-suggestions/rs_delegate/not-now", json: #"{"ok":true}"#)
+
+        let folder = FileManager.default.temporaryDirectory.appending(path: "non-resolve-lock-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let model = AppModel(stateFolder: folder, readHubRegistry: { .registry(HubRegistry()) })
+        model.forgetRestoredForTests()
+        model.apiForTests = hub.client
+        let approveSession = try decodeSession(#","agent":"claude","capabilities":{"read":true,"send":true,"approve":true}"#)
+        model.applySessions([MachineRef(group: "", id: "box"): [approveSession]])
+
+        // Locked multi-step screen card: answerScreen and walkScreen refuse before touching screenTrails / screenMoves.
+        let screenLocked = try decodeInteraction(#"""
+        {"id":"ix-screen-locked","machine_id":"box","session_id":"s1","kind":"screen","terminal_only":true,
+         "screen":"Step 1\n1. Yes\n2. No",
+         "dialog":{"question":"Step 1","rev":"r1",
+                   "steps":[{"label":"One","done":false},{"label":"Two","done":false}],
+                   "options":[{"key":"1","label":"Yes"},{"key":"2","label":"No"}]}}
+        """#)
+        let heldPerm = try decodeInteraction(
+            #"{"id":"ix-held","machine_id":"box","session_id":"s1","kind":"permission","tool_name":"Bash","summary":"rm -rf build","delegating":true}"#)
+        let suggestionJSON = #"{"id":"rs_delegate","kind":"delegate","text":"Let Persona answer?","scope":{},"creates":"","setting":"agents.delegate","count":3}"#
+        let suggestion = try JSON.decoder.decode(TodoDecisionRuleSuggestion.self, from: Data(suggestionJSON.utf8))
+        let lockedWithSuggestion = try decodeInteraction(
+            #"{"id":"ix-sug-locked","machine_id":"box","session_id":"s1","kind":"question","terminal_only":true,"suggestion":\#(suggestionJSON),"questions":[{"question":"Pick","options":[{"label":"A"}]}]}"#)
+
+        model.replaceInteractions("", [screenLocked, heldPerm, lockedWithSuggestion])
+
+        await model.answerScreen(screenLocked, Resolution(option: "1"), move: 1, answer: "Yes")
+        await model.walkScreen(screenLocked, to: 0)
+        #expect(model.screenTrails[screenLocked.sessionKey] == nil)
+        #expect(model.screenMoves[screenLocked.sessionKey] == nil)
+        #expect(hub.sent("POST", "/api/v1/interactions/ix-screen-locked/resolve").isEmpty)
+
+        // Supervisor-held card is refused by resolve too.
+        #expect(!model.canActOnCard(heldPerm))
+        await model.resolve(heldPerm, Resolution(allow: true))
+        #expect(hub.sent("POST", "/api/v1/interactions/ix-held/resolve").isEmpty)
+
+        // Rule suggestions attached to a locked interaction card send nothing.
+        let rules = RuleSuggestions(
+            api: { _ in hub.client },
+            failed: { _ in },
+            changed: { _, _ in },
+            named: { _ in nil },
+            feedManager: { _, _ in nil },
+            canAnswerInteraction: { uid in model.interactions[uid].map { model.canActOnCard($0) } ?? true }
+        )
+        let sugCard = RuleSuggestions.Card.interaction(uid: lockedWithSuggestion.uid, manager: nil)
+        await rules.always(suggestion, card: sugCard, group: "")
+        await rules.notNow(suggestion, card: sugCard, group: "")
+        #expect(hub.sent("POST", "/api/v1/assistant/rule-suggestions/rs_delegate/always").isEmpty)
+        #expect(hub.sent("POST", "/api/v1/assistant/rule-suggestions/rs_delegate/not-now").isEmpty)
     }
 
     // MARK: Non-answerable surfaces & Needs You counts
