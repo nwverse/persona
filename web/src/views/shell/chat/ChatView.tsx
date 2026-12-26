@@ -3934,12 +3934,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       hasMore: Boolean(tr.hasMore),
       clearFloor: u7ClearFloor,
       branchRewind: activeFeedRewind,
+      drawn: { plans: assistantPlans, later: assistantLater },
     });
     return section
       ? section.insertDivider(rows, oldestSectionSeq, section, collapsed, earlierExpanded ? collapse : undefined)
       : rows;
   }, [assistant, holdUnanchoredFeed, lines, plain, quiet.timelineFeed, feedFrom, section, oldestSectionSeq, collapsed, earlierExpanded, collapse,
-    live.clearFloorSeq, feedFloorSeq, displayItems, settledTranscript, viewingHistory, turnFailureActive, tr.hasMore, activeFeedRewind]);
+    live.clearFloorSeq, feedFloorSeq, displayItems, settledTranscript, viewingHistory, turnFailureActive, tr.hasMore, activeFeedRewind, assistantPlans, assistantLater]);
   const groupedAssistantLines = useMemo(
     () => (assistant
       ? groupAssistantLines(assistantLines, {
@@ -4986,7 +4987,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     });
   };
   const pushLineRow = (key: string, line: ChatLine, node: ReactNode, extra?: Partial<VirtualTranscriptRow>) => {
-    if (isSaidOnDivider(line)) return;
     if (line.kind === "segment") {
       const identity = line.id;
       transcriptRows.push({
@@ -4998,7 +4998,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         ...extra,
       });
     } else {
-      transcriptRows.push({ key, lineId: line.id, kind: line.kind, estimate: 72, node, ...extra });
+      transcriptRows.push({ key, lineId: line.id, kind: line.kind, estimate: isSaidOnDivider(line) ? 0 : 72, node, ...extra });
     }
   };
   const scrollVirtualTo = useCallback((top: number) => {
@@ -5903,7 +5903,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                     } else if (d.kind === "inbox_forward_run") {
                       transcriptRows.push({ key: d.id, kind: "inbox_forward_run", estimate: 80, node: <InboxForwardFeedRun key={d.id} items={d.items} /> });
                     } else if (d.kind === "feed") {
-                      if (feedItemDrawn(d.item, assistantPlans, assistantLater)) transcriptRows.push({ key: d.id, kind: "feed", estimate: 64, node: <FeedLineView key={d.id} item={d.item} simplified /> });
+                      transcriptRows.push({ key: d.id, kind: "feed", estimate: feedItemDrawn(d.item, assistantPlans, assistantLater) ? 64 : 0, node: <FeedLineView key={d.id} item={d.item} simplified /> });
                     } else if (d.kind === "quick") {
                       transcriptRows.push({ key: d.id, kind: "quick", estimate: 80, node: <QuickResultCard key={d.id} result={d.result} /> });
                     } else if (d.kind === "day") {

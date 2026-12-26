@@ -230,7 +230,7 @@ describe("ChatView assistant displayLines memoization", () => {
     expect(feedSpies.displayLines).toHaveBeenCalledTimes(1);
   });
 
-  it("gives no row to what draws nothing", async () => {
+  it("has an empty row for what draws nothing", async () => {
     const message = (id: string, body: Record<string, unknown>): FeedItem => ({ id, conversation: "main", at: currentFeedItem.at, kind: "message", ref: "t1", body });
     const task = (id: string): FeedItem => ({ id, conversation: "main", at: currentFeedItem.at, kind: "task", ref: id });
     feedState.plans = { p1: { id: "p1", conversation: "main", state: "started", tasks: [{ title: "Check", prompt: "", machine: "m", cwd: "/w", todo_id: "planned-1" }] } as TaskPlan };
@@ -245,14 +245,12 @@ describe("ChatView assistant displayLines memoization", () => {
       await vi.advanceTimersByTimeAsync(100);
     });
     const rows = [...host.querySelectorAll<HTMLElement>("[data-flow-row]")];
-    const keys = rows.map((row) => row.dataset.flowRow);
-    expect(keys).toContain("feed-sent");
-    expect(keys).toContain("feed-current-notice");
-    expect(keys).toContain("feed-own-1");
-    expect(keys).not.toContain("feed-draft");
-    expect(keys).not.toContain("feed-planned-1");
+    const drawn = new Map(rows.map((row) => [row.dataset.flowRow!, row.childElementCount > 0]));
+    expect(["feed-sent", "feed-current-notice", "feed-own-1", "feed-draft"].map((key) => drawn.get(key))).toEqual([true, true, true, false]);
+    expect(drawn.get("feed-planned-1")).not.toBe(true);
     expect(host.textContent).toContain("And now?");
-    expect(keys.filter((key) => key?.includes("switch")), keys.join(" ")).toEqual([]);
+    // the divider under the reply says it; the line is still a row, which the chat can find
+    expect(rows.find((row) => row.dataset.line?.includes("switch"))?.childElementCount).toBe(0);
   });
 
   it("holds unanchored timelineFeed task cards while an Assistant conversation is loading, then interleaves by historyFrom once items arrive", async () => {

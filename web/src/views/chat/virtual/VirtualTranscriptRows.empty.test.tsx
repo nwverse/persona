@@ -6,7 +6,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { rowLoading } from "../../../ui/row-loading";
 import { forgetMeasuredHeights } from "./height-cache";
-import type { VirtualTranscriptRow } from "./types";
+import type { VirtualTranscriptController, VirtualTranscriptRow } from "./types";
 import { TRANSCRIPT_ROW_GAP, VirtualTranscriptRows, type VirtualRowSizeChange } from "./VirtualTranscriptRows";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -19,6 +19,7 @@ let finger: boolean; // scrolls the text
 let observers: { callback: ResizeObserverCallback; rows: Set<Element> }[];
 let changes: Pick<VirtualRowSizeChange, "was" | "now">[];
 let scroller: HTMLDivElement, root: Root;
+const controller = { current: null as VirtualTranscriptController | null };
 
 const heightOf = (el: Element) => size[(el as HTMLElement).dataset.virtualKey ?? ""] ?? CARD;
 
@@ -52,9 +53,9 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function draw(middle: React.ReactNode = <p>card</p>, keys = ["a", "b", "c"], heights?: ReadonlyMap<string, number>) {
-  const rows: VirtualTranscriptRow[] = keys.map((key) => ({ key, kind: "feed", estimate: ESTIMATE, node: key === "b" ? middle : <p>{key}</p> }));
-  act(() => root.render(<VirtualTranscriptRows rows={rows} scroller={scroller} measurements={{ sessionKey: "mac/s1", widthBucket: bucket, heights }} holdRows={() => finger}
+function draw(middle: React.ReactNode = <p>card</p>, keys = ["a", "b", "c"], heights?: ReadonlyMap<string, number>, estimate = ESTIMATE) {
+  const rows: VirtualTranscriptRow[] = keys.map((key) => ({ key, lineId: key, kind: "feed", estimate: key === "b" ? estimate : ESTIMATE, node: key === "b" ? middle : <p>{key}</p> }));
+  act(() => root.render(<VirtualTranscriptRows rows={rows} scroller={scroller} measurements={{ sessionKey: "mac/s1", widthBucket: bucket, heights }} holdRows={() => finger} controllerRef={controller}
     onRowSizeChange={({ was, now }) => changes.push({ was, now })} />));
 }
 
@@ -97,6 +98,38 @@ describe("a row that draws nothing", () => {
     expect(between()).toBe(place(ESTIMATE));
     wait(1_100);
     expect(between()).toBe(TRANSCRIPT_ROW_GAP);
+  });
+
+  it("has no place from the start when that is known, and is a row all the same", () => {
+    size.b = 0;
+    draw(null, ["a", "b", "c"], undefined, 0);
+    expect(between()).toBe(TRANSCRIPT_ROW_GAP);
+    changes = [];
+    wait(1_100);
+    expect(between()).toBe(TRANSCRIPT_ROW_GAP);
+    expect(changes).toEqual([]);
+    expect(controller.current?.indexOfLine("b")).toBe(1);
+    size.b = TALL;
+    draw(<p>card</p>, ["a", "b", "c"], undefined, 0); // it draws something after all
+    resize(TALL);
+    expect(between()).toBe(place(TALL));
+    expect(changes).toEqual([{ was: -TRANSCRIPT_ROW_GAP, now: TALL }]);
+  });
+
+  it("gives up the height it had as every row does when it is known only then", () => {
+    size.b = TALL;
+    draw();
+    changes = [];
+    finger = true;
+    size.b = 0;
+    draw(null, ["a", "b", "c"], undefined, 0);
+    resize(0);
+    wait(2_000);
+    expect(between()).toBe(place(TALL)); // nobody could put the text back
+    finger = false;
+    wait(400);
+    expect(between()).toBe(TRANSCRIPT_ROW_GAP);
+    expect(changes).toEqual([{ was: TALL, now: -TRANSCRIPT_ROW_GAP }]);
   });
 
   it("is still known to be empty when the chat is opened again", () => {

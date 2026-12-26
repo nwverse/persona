@@ -20,7 +20,7 @@ export type { PlanTaskPrerequisite };
 import { BUILTIN_MANAGER, conversationManager, defaultManager, itemHeaders, MANAGER_HEADER, managerHeaderFor, noteConversation, routedConversationManager, stampedHeaders } from "./manager-choice";
 import { currentRoster, initialRosterRead, managerOf } from "./managers";
 import { readPersonaToolCall } from "./persona-tool-call";
-import { stripToolResultTimestampHeaders, type ChatLine } from "./turns";
+import { isSaidOnDivider, stripToolResultTimestampHeaders, type ChatLine } from "./turns";
 import { sameValue } from "./stable-lines";
 import type { Item } from "./types";
 import { upsertTaskCards, type TaskCardMetadata } from "./task-cards";
@@ -840,8 +840,8 @@ export function plannedTaskItem(it: FeedItem, plans: Readonly<Record<string, Tas
 }
 
 /** Whether a Persona chat draws anything for this item (views/assistant/Tasks.tsx FeedLineView, `simplified`). One that
- *  is known to draw nothing gets no row in the chat: an empty row would hold its place until it is measured. An item of
- *  a kind not known here has one. */
+ *  is known to draw nothing has no place in the chat from the start: its row would hold one until it is measured. An item
+ *  of a kind not known here has one. */
 export function feedItemDrawn(it: FeedItem, plans: Readonly<Record<string, TaskPlan>> = {}, later: Readonly<Record<string, boolean>> = {}): boolean {
   switch (it.kind) {
     case "receipt":
@@ -1543,6 +1543,8 @@ export interface DisplayLinesOptions {
   causalFields?: boolean;
   /** Authoritative branch rewind retirements and replacements applied before projection. */
   branchRewind?: FeedBranchRewind;
+  /** What decides whether a card draws anything (feedItemDrawn): a day line then comes over the first line that does. */
+  drawn?: { plans?: Readonly<Record<string, TaskPlan>>; later?: Readonly<Record<string, boolean>> };
 }
 
 interface CausalLineEntry {
@@ -1780,11 +1782,11 @@ export function displayLines(lines: ChatLine[], all: FeedItem[], from?: number, 
   const causalActive = options?.causalFields ?? drawn.some((item) => u7HasCausalFields(item));
   if (!causalActive) {
     const feed = drawn.filter((item) => from === undefined || !(Date.parse(item.at) < from));
-    return withDays(legacyDisplayLines(lines, feed));
+    return withDays(legacyDisplayLines(lines, feed), undefined, options?.drawn);
   }
   const causalCards = drawn.filter((item) => u7HasCausalFields(item));
   const legacyCards = drawn.filter((item) => !u7HasCausalFields(item) && (from === undefined || !(Date.parse(item.at) < from)));
-  return withDays(causalDisplayLines(lines, causalCards, legacyCards, options));
+  return withDays(causalDisplayLines(lines, causalCards, legacyCards, options), undefined, options?.drawn);
 }
 
 /** The local day of a time, as a day line takes it (`withDays`). */
@@ -1795,12 +1797,14 @@ export function startOfDay(t: number): Date {
 
 /** A day line over the first line of each later day. The lines keep their order, which is not always the order of their
  *  times (an exchange's feed items, a clock that was behind): a line from a day already passed gets no line of its own,
- *  so the days only go forward and each day line (`day-<date>`) is there once. */
-export function withDays(lines: DisplayLine[], now = Date.now()): DisplayLine[] {
+ *  so the days only go forward and each day line (`day-<date>`) is there once. With `drawn`, a line known to draw
+ *  nothing gets none: a day with only such lines is not named. */
+export function withDays(lines: DisplayLine[], now = Date.now(), drawn?: DisplayLinesOptions["drawn"]): DisplayLine[] {
   const out: DisplayLine[] = [];
   let last = "";
   for (const l of lines) {
-    const t = lineTime(l);
+    const nothing = drawn && (l.kind === "feed" ? !feedItemDrawn(l.item, drawn.plans, drawn.later) : l.kind === "chat" && isSaidOnDivider(l.line));
+    const t = nothing ? undefined : lineTime(l);
     // a day line only forward (a line from a clock that was behind is not a day back, nor the same day twice), and none
     // from a line dated after now (a clock ahead would take every day after it with it)
     if (t !== undefined && !Number.isNaN(t) && t <= now + 60_000) {

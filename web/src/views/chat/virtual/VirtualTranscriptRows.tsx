@@ -277,6 +277,7 @@ export function VirtualTranscriptRows({
     // What it has now, while the chat was drawn whole; then that it was found empty, which wins over an older height here.
     const cached = preview.get(row.key) ?? getMeasuredHeight(emptyKeysRef.current[index]!) ?? getMeasuredHeight(keysRef.current[index]!);
     if (cached !== undefined) return slotOf(cached);
+    if (row.estimate === 0) return slotOf(0);
     if (row.segment) {
       // Short chats and measured rows never need to rebuild a segment's work groups for an estimate.
       return Math.max(1, row.estimate ?? estimateSegmentHeight(row.segment.seg, row.segment.collaborationRoles));
