@@ -67,3 +67,19 @@ func TestWorkTurn1AgentStartBackupModes(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkTurn1AgentStartTitlePlaceholder(t *testing.T) {
+	fit := models.StartAgent{Agent: "claude"}
+	prev := assistantwire.ResolvedLaunchWire{Runtime: "claude", Capability: "full"}
+	backup := assistantwire.ResolvedLaunchWire{Runtime: "claude", Capability: "full"}
+	sess := proto.Session{}
+
+	explicit := BuildWorkTurn1AgentStartParams("todo", "fix-login", "/work", "prompt", false, prev, sess, backup, fit)
+	if explicit["title"] != "fix-login" || explicit["title_placeholder"] != false {
+		t.Fatalf("explicit slug title = %v, want title=fix-login title_placeholder=false", explicit)
+	}
+	blank := BuildWorkTurn1AgentStartParams("todo", "   ", "/work", "prompt", false, prev, sess, backup, fit)
+	if blank["title_placeholder"] != true {
+		t.Fatalf("blank title = %v, want title_placeholder=true", blank)
+	}
+}

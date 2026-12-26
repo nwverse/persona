@@ -675,17 +675,47 @@ func SanitizeAskInteraction(ix proto.Interaction, isAssistantSession bool, sessi
 // numbers) that older managers may still send in both tab_name and title on session.start.
 var defaultTabPlaceholder = lazyre.New(`^(persona(-\d+)?|\d+|agent-\d+)?$`)
 
+// legacyLocalTabSlug matches the lowercase ASCII kebab slug shape emitted by titlelang.LocalTabName / TabSlug
+// (1-24 ASCII lowercase letters/digits with single inner hyphens, containing at least one 3+ ASCII-letter word).
+// Older managers send that slug in both tab_name and title without title_placeholder for unlinked starts.
+var (
+	legacyLocalTabSlugShape = lazyre.New(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+	legacyLocalTabSlugWord  = lazyre.New(`(?:^|-)[a-z]{3,}(?:-|$)`)
+)
+
+// isLegacyLocalTabPlaceholder reports whether s could have been produced as a local placeholder by an N-1 manager's
+// titlelang.LocalTabName or default tab label fallback.
+func isLegacyLocalTabPlaceholder(s string) bool {
+	if defaultTabPlaceholder.MatchString(s) {
+		return true
+	}
+	return len(s) <= 24 && legacyLocalTabSlugShape.MatchString(s) && legacyLocalTabSlugWord.MatchString(s)
+}
+
 // ExplicitRuntimeTitle returns the caller-supplied title to forward to a runtime on session.start, or "" when no
 // explicit title was given (including when title carries only a placeholder tab label).
-func ExplicitRuntimeTitle(title, tab *string, placeholder bool) string {
-	if placeholder || title == nil {
+//
+// Rolling-upgrade contract for placeholder:
+//   - *placeholder == true: explicit placeholder from a new manager -> drop ("").
+//   - *placeholder == false: explicit title from a new manager -> preserve even if it matches tab_name or slug shape.
+//   - placeholder == nil: N-1 manager or caller that does not send title_placeholder -> when title equals tab_name and
+//     matches a default tab placeholder or a legacy LocalTabName ASCII slug, treat it as a placeholder so runtimes keep
+//     automatic naming.
+func ExplicitRuntimeTitle(title, tab *string, placeholder *bool) string {
+	if title == nil {
 		return ""
 	}
 	trimmed := strings.TrimSpace(*title)
 	if trimmed == "" {
 		return ""
 	}
-	if trimmed == strings.TrimSpace(DerefString(tab)) && defaultTabPlaceholder.MatchString(trimmed) {
+	if placeholder != nil {
+		if *placeholder {
+			return ""
+		}
+		return trimmed
+	}
+	if trimmed == strings.TrimSpace(DerefString(tab)) && isLegacyLocalTabPlaceholder(trimmed) {
 		return ""
 	}
 	return trimmed

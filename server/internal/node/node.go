@@ -1511,7 +1511,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		Async            bool                          `json:"async"`
 		DeferMCP         bool                          `json:"defer_mcp"` // a supervised agy start links its role before MCP and the first prompt
 		Title            *string                       `json:"title"`
-		TitlePlaceholder bool                          `json:"title_placeholder"` // true when Title is only a local tab placeholder, not an explicit title
+		TitlePlaceholder *bool                         `json:"title_placeholder"` // true: local tab placeholder; false: explicit title; nil: legacy peer
 		PermissionMode   string                        `json:"permission_mode"`
 		EnforceReadonly  bool                          `json:"enforce_readonly"` // hub-resolved readonly capability, independent of the legacy permission mode (Y1)
 		PlanThen         string                        `json:"plan_then"`        // session.start in plan mode: the mode after its plan (planthen.go)

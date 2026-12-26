@@ -126,12 +126,13 @@ func BuildWorkTurn1AgentStartParams(
 	backupFit models.StartAgent,
 ) map[string]any {
 	params := map[string]any{
-		"cwd":              cwd,
-		"tab_name":         title,
-		"title":            title,
-		"prompt":           prompt,
-		"todo_creation_id": todoID,
-		"model_source":     models.PlanModelSource(todoID, ""),
+		"cwd":               cwd,
+		"tab_name":          title,
+		"title":             title,
+		"title_placeholder": strings.TrimSpace(title) == "",
+		"prompt":            prompt,
+		"todo_creation_id":  todoID,
+		"model_source":      models.PlanModelSource(todoID, ""),
 	}
 	// A prompt-only Claude snapshot still limits what its replacement may inherit.
 	if readonly || prev.Capability == "readonly" || backup.Capability == "readonly" {
