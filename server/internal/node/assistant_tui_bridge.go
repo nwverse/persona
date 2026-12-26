@@ -77,8 +77,14 @@ type tuiControl struct {
 }
 
 // answer answers a control request: nil err is success.
-func (o *tuiOut) answer(id string, err error) {
+func (o *tuiOut) answer(id string, err error) { o.answerWith(id, nil, err) }
+
+// answerWith is answer with what a successful request says.
+func (o *tuiOut) answerWith(id string, response map[string]any, err error) {
 	r := map[string]any{"subtype": "success", "request_id": id}
+	if response != nil {
+		r["response"] = response
+	}
 	if err != nil {
 		r = map[string]any{"subtype": "error", "request_id": id, "error": err.Error()}
 	}

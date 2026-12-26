@@ -40,6 +40,10 @@ import (
 const (
 	tuiReadySubtype    = "persona_tui_ready"
 	tuiFallbackSubtype = "persona_tui_fallback"
+	// tuiWaitingType: the owner's messages the bridge has not started typing, after each change ("waiting"), and the one
+	// it took back ("withdrawn"). tuiWithdrawRequest asks for the latter by message_uuid (tuisubmit.Waiting).
+	tuiWaitingType     = "persona_input_waiting"
+	tuiWithdrawRequest = "persona_withdraw_input"
 )
 
 // Execution modes an assistant execution report names for a native Claude process.

@@ -80,6 +80,7 @@ type tuiBridge struct {
 
 	typeText     func(context.Context, string) error // types a message in place of submit (tests)
 	inputJournal *tuisubmit.InputJournal
+	waiting      *tuisubmit.Waiting
 	replayInputs [][]byte
 	inputPane    tuisubmit.InputPane
 }

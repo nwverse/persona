@@ -236,7 +236,7 @@ import {
 import type { QueueCandidate, QueueSnapshot } from "../../chat/queue-entries";
 import type { KeptWork } from "../../chat/UndeliveredBubbles";
 import { messagesInQueue } from "../../chat/queue-dedupe";
-import { acceptQueuedIds, ownQueuedSlice, partitionPendingForRender, promoteDequeuedToHandoff, removeWithdrawnQueuedIds, setQueuedRemoving } from "../../chat/queue-handoff";
+import { acceptQueuedIds, ownQueuedSlice, partitionPendingForRender, promoteDequeuedToHandoff, removeWithdrawnQueuedIds, setQueuedRemoving, withWaitingInputs } from "../../chat/queue-handoff";
 import type { LoadOutcome } from "../../chat/ChatSearch";
 import { forgetReveals, undoReveals, useRevealTarget } from "../../chat/search-reveal";
 import type { VirtualRowSizeChange } from "../../chat/virtual/VirtualTranscriptRows";
@@ -1078,7 +1078,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const queuedRemoving = useCallback((id: string, active: boolean) => {
     setPending((ps) => setQueuedRemoving(ps, id, active));
   }, []);
+  // Taken back here, until the row stops naming them.
+  const [takenBack, setTakenBack] = useState<readonly string[]>([]);
   const queuedRemoved = useCallback((ids: string[]) => {
+    setTakenBack((taken) => [...taken.slice(-20), ...ids]);
     noteRecoveryWithdrawal(recoveryScope, ids);
     const key = outboxKey(mid, sid);
     for (const id of ids) {
@@ -1091,9 +1094,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const { queued, queued_relayed } = session ?? {};
   const ownQueued = useMemo(() => ownQueuedSlice({ queued, queued_relayed }), [queued, queued_relayed]);
   const withdrawnQueuedIds = session?.withdrawn_queued_ids;
-  const { optimisticQueue, shownPending, inQueueIds: inQueue, expiringPending } = useMemo(
+  const { optimisticQueue: sendingQueue, shownPending, inQueueIds: inQueue, expiringPending } = useMemo(
     () => partitionPendingForRender(pending, ownQueued, state, withdrawnQueuedIds),
     [pending, ownQueued, state, withdrawnQueuedIds],
+  );
+  const waitingInputs = session?.capabilities?.queue_withdraw;
+  const optimisticQueue = useMemo(
+    () => withWaitingInputs(sendingQueue, waitingInputs, new Set([...pending, ...outbox].map((p) => p.id).concat(takenBack))),
+    [sendingQueue, waitingInputs, pending, outbox, takenBack],
   );
   const feedbackExclude = inQueue.size ? inQueue : undefined;
   const sendFeedback = useMessageFeedback(mid, sid, undefined, feedbackExclude);

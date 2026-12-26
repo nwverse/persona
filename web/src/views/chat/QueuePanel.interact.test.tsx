@@ -7,7 +7,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
-import { api, setToken } from "../../lib/api";
+import { api, ApiError, setToken } from "../../lib/api";
 import { getQuotes, onDraftEvent, setQuotes, withQuoteBlock, type DraftEvent } from "../../lib/drafts";
 import type { Session } from "../../lib/types";
 import { resetSignedURLCache } from "../../lib/url-sign";
@@ -1194,5 +1194,65 @@ describe("QueuePanel quotes and comments (#27291)", () => {
       unsub();
       setQuotes("qp-quotes-edit", []);
     }
+  });
+});
+
+// Interactive Claude Code: the row names what can be taken back; the session queue stays empty.
+describe("QueuePanel interactive withdrawal", () => {
+  const typed = { id: "typed", raw: "Same", queued: true, posting: false };
+  const waits = { id: "waits", raw: "Same", queued: true, posting: false };
+  const row = (ids: string[] | undefined): Session => ({
+    ...session, queued: [], capabilities: { queue_edit: false, queue_withdraw: ids?.map((id) => ({ client_msg_id: id, text: "Same" })) },
+  });
+  function draw(optimistic: { id: string; raw: string; queued?: boolean; posting?: boolean }[], ids: string[] | undefined) {
+    const removed = vi.fn(), notify = vi.fn(), restore = vi.fn();
+    render(<QueuePanel session={row(ids)} draftKey="qp-interactive" canEdit persona="Persona" optimistic={optimistic}
+      cancelQueued={() => false} onQueueRemoved={removed} onNotify={notify} onRestoreQueued={restore} />);
+    return { removed, notify, restore };
+  }
+
+  it("offers Edit and Delete only for a message Claude Code was not given", () => {
+    draw([typed, waits], ["waits"]);
+    expect(texts()).toEqual(["Same", "Same"]);
+    expect(rows().map((r) => [Boolean(r.querySelector("[data-queue-edit]")), Boolean(r.querySelector("[data-queue-delete]"))]))
+      .toEqual([[false, false], [true, true]]);
+    expect(host.querySelector("[data-queue-handle]")).toBeNull();
+  });
+
+  it.each(["delete", "edit"])("%s names the message and succeeds only on the answer", async (action) => {
+    let answer!: (r: unknown) => void;
+    vi.mocked(api).mockReturnValueOnce(new Promise((r) => { answer = r; }));
+    const { removed, notify, restore } = draw([typed, waits], ["waits"]);
+    click(within(1, `[data-queue-${action}]`));
+    await settle();
+    expect(calls()).toEqual([["/sessions/m/s/queue", { withdraw: "waits" }]]);
+    expect([removed, notify, restore].map((f) => f.mock.calls.length)).toEqual([0, 0, 0]);
+    answer({ queue: ["Same"], images: [[{ mime: "image/png", data: "AA==" }]] });
+    await settle();
+    expect(removed).toHaveBeenCalledExactlyOnceWith(["waits"]);
+    expect(notify).toHaveBeenCalledExactlyOnceWith(t(action === "delete" ? "chat-queuepanel.deleted" : "chat-queuepanel.pulled_back"), "ok");
+    expect(restore).toHaveBeenCalledTimes(action === "edit" ? 1 : 0);
+    if (action === "edit") expect([restore.mock.calls[0][2].text, restore.mock.calls[0][3].length]).toEqual(["Same", 1]);
+  });
+
+  it.each(["delete", "edit"])("%s of a message given meanwhile says so at once and keeps it", async (action) => {
+    vi.mocked(api).mockRejectedValueOnce(new ApiError(409, "Claude has it", { code: "queue_taken" }));
+    const { removed, notify, restore } = draw([waits], ["waits"]);
+    click(within(0, `[data-queue-${action}]`));
+    await settle();
+    expect(notify).toHaveBeenCalledExactlyOnceWith("Claude has it", "error");
+    expect(texts()).toEqual(["Same"]);
+    expect(removed).not.toHaveBeenCalled();
+    expect(restore).not.toHaveBeenCalled();
+  });
+
+  it("asks for a message whose send has not answered, and never settles it locally", async () => {
+    vi.mocked(api).mockRejectedValueOnce(new ApiError(409, "Claude has it", { code: "queue_taken" }));
+    const { removed, notify } = draw([{ ...waits, queued: false, posting: true }], []);
+    click(within(0, "[data-queue-delete]"));
+    await settle();
+    expect(calls()).toEqual([["/sessions/m/s/queue", { withdraw: "waits" }]]);
+    expect(notify).toHaveBeenCalledExactlyOnceWith("Claude has it", "error");
+    expect(removed).not.toHaveBeenCalled();
   });
 });

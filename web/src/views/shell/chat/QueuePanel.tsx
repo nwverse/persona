@@ -14,7 +14,7 @@
 // (QueueStrip.tsx loads it).
 import { COMPOSER_INPUT, focusComposerInput } from "../../../lib/dock-focus";
 import { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
-import { api, enc, errorText, fileDownloadURL, fileThumbURL, sessionPath } from "../../../lib/api";
+import { api, ApiError, enc, errorText, fileDownloadURL, fileThumbURL, sessionPath } from "../../../lib/api";
 import { activityOf } from "../../../lib/format";
 import { agentLabel } from "../../../lib/mentions";
 import { useMessageFeedback, type SendFeedback } from "../../../lib/message-send";
@@ -210,6 +210,10 @@ function QueuePanelBody({
   const [busy, setBusy] = useState<string | typeof DELIVER_RELAYS | null>(null);
   // Send now can finish before the first snapshot. The local id follows the row through projection.
   const [sentNow, setSentNow] = useState<Set<string>>(() => new Set());
+  // An interactive Claude Code gives back only what it was not given yet, by message id. A message still being sent can
+  // be asked for: the node answers once it has it. The rest have no Edit or Delete.
+  const byId = canEdit ? session.capabilities?.queue_withdraw : undefined;
+  const withdrawable = (row: Row) => row.i < 0 && byId !== undefined && (row.posting === true || byId.some((q) => q.client_msg_id === row.id));
   const [withdraw, setWithdraw] = useState<{ id: string; del: boolean } | null>(null);
   const mounted = useRef(true);
   const nextToken = useRef(0);
@@ -460,9 +464,35 @@ function QueuePanelBody({
       if (!removed && !local && keep) targetQueueRemoving?.(row.id, false);
     });
   };
+  const withdrawById = (row: Row, del: boolean) => {
+    const target = session;
+    const targetDraftKey = draftKey;
+    const targetRestore = onRestoreQueued ?? restoreQueued;
+    const targetQueueRemoved = onQueueRemoved;
+    void run(row.id, async (ctx) => {
+      let result: QueueEditResult;
+      try {
+        // behind its own send, so the node has the message
+        result = await inSendOrder(outboxKey(target.machine_id, target.session_id), () =>
+          api<QueueEditResult>(`${sessionPath(target.machine_id, target.session_id)}/queue`, { method: "POST", json: { withdraw: row.id } }));
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.code !== "queue_taken") throw error;
+        ctx.notifyIfSameSession(errorText(error), "error");
+        return false;
+      }
+      targetQueueRemoved?.([row.id]);
+      ctx.notifyIfSameSession(del ? t("chat-queuepanel.deleted") : t("chat-queuepanel.pulled_back"), "ok");
+      if (!del) {
+        const images = result.images?.[0] ?? [];
+        await targetRestore(targetDraftKey, target, parseQueued(result.queue?.[0] ?? row.raw, images.length), images);
+      }
+      return ctx.isMountedRun();
+    }).then((ok) => { if (ok) toBox(!del); });
+  };
   const act = (row: Row, del: boolean) => {
-    if (row.i < 0 && !cancelQueued?.(row.id)) setWithdraw({ id: row.id, del });
-    else remove(row, del);
+    if (row.i >= 0 || cancelQueued?.(row.id)) remove(row, del);
+    else if (byId) withdrawById(row, del);
+    else setWithdraw({ id: row.id, del });
   };
   const localWithdraw = withdraw && optimistic.find((p) => p.id === withdraw.id);
   const confirmedWithdraw = withdraw && ownRows.find((row) => row.id === withdraw.id);
@@ -614,7 +644,7 @@ function QueuePanelBody({
       sid={session.session_id}
       cwd={session.cwd}
       waiting={!row.queued && !sentNow.has(row.id)}
-      editable={editable && !sentNow.has(row.id)}
+      editable={(editable || withdrawable(row)) && !sentNow.has(row.id)}
       movable={editable && own > 1 && row.i >= 0 && !sentNow.has(row.id)}
       takesNow={takesNow && canSend(row)}
       primary={row === nextInput}

@@ -250,6 +250,7 @@ type assistantProc struct {
 	// written: the user's messages written to Claude, in order, until its command_lifecycle says it started, cancelled
 	// or finished them; the ones it said it queued are the conversation's queue (assistant_queue.go, #4342).
 	written []assistantInput
+	waiting []string // ids of the ones an interactive Claude Code's bridge has not started typing (inputWaiting)
 	// lifecycle: it printed a command_lifecycle line, so it says what became of every message (Claude Code 2.1.322
 	// says queued within a millisecond of the write, measured); until it says it, a message may still be on its way in
 	// (workingLocked). turns: which turn it runs, as its reader sees its lines (the reports of turnStarted).
@@ -2246,7 +2247,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		}
 		p.mu.Lock()
 		wasBusy := p.busy
-		p.busy = true
+		in.midTurn, p.busy = wasBusy, true
 		p.printed() // Claude's idle record and transcript can still describe the previous turn.
 		p.turnInterrupted = false
 		p.turnError = ""
@@ -2467,6 +2468,8 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			InterruptAt     string                          `json:"interrupt_at"`
 			Errors          json.RawMessage                 `json:"errors"`
 			LocalCommand    string                          `json:"local_command_source"`
+			Waiting         []string                        `json:"waiting"` // tuiWaitingType
+			Withdrawn       string                          `json:"withdrawn"`
 			Reason          string                          `json:"reason"` // tuiFallbackSubtype: why interactive did not start
 			ModelUsage      map[string]assistant.ModelUsage `json:"modelUsage"`
 		}
@@ -2492,7 +2495,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			// the bridge's notice that it runs claude -p instead (assistant_tui_bridge.go fallback) is no start: the
 			// print-mode command's own first line is, and one that exits before printing any fails the start as it
 			// would without the bridge
-		case ev.Type == "persona_input_delivery" || ev.Type == "persona_input_recovery_warning":
+		case ev.Type == tuiWaitingType || ev.Type == "persona_input_delivery" || ev.Type == "persona_input_recovery_warning":
 			// Recovery can speak before the interactive or print-mode process starts.
 		default:
 			p.started()
@@ -2586,6 +2589,8 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			p.controlResponse(ev.Response)
 		case "persona_input_delivery":
 			n.scheduleTUIInputReports(p.id)
+		case tuiWaitingType:
+			n.inputWaiting(p, ev.Waiting, ev.Withdrawn)
 		case "persona_input_recovery_warning":
 			n.warnTUIInputRecovery(p.id, p)
 		case "command_lifecycle":
@@ -3035,6 +3040,7 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 		if busy {
 			queued = nodeassistant.W122QueueTexts(p.queuedLocked()) // typed while it works and not taken yet (assistant_queue.go)
 		}
+		interactive, withdrawable := p.interactiveLocked(), p.withdrawableLocked()
 		liveTasks := p.backgroundTaskDetailsLocked()
 		procModel := p.model.Model
 		p.mu.Unlock()
@@ -3109,6 +3115,10 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 		if liveCodex && s.Capabilities != nil {
 			s.Capabilities.QueueEdit = proto.Bool(true)
 			s.Capabilities.QueueSendNow = proto.Bool(true)
+		}
+		if interactive && s.Capabilities != nil {
+			s.Capabilities.QueueEdit, s.Capabilities.QueueWithdraw = proto.Bool(false), &withdrawable
+			s.SetWithdrawnQueuedIDs(n.withdrawnQueuedIDs(p.id))
 		}
 		if s.RequestedModel == nil {
 			requestedModel := procModel

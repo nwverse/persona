@@ -37,6 +37,9 @@ func (b *tuiBridge) run(ctx context.Context, lines <-chan []byte, stdout io.Writ
 	if ctx.Err() != nil {
 		return 0
 	}
+	b.waiting = tuisubmit.NewWaiting(b.inputJournal, b.spec.InputJournal, func(tokens []string, withdrawn string) {
+		b.out.emit(map[string]any{"type": tuiWaitingType, "waiting": tokens, "withdrawn": withdrawn})
+	})
 	ready := make(chan error, 1)
 	go func() {
 		err := b.launch()
@@ -76,6 +79,7 @@ func (b *tuiBridge) run(ctx context.Context, lines <-chan []byte, stdout io.Writ
 			if b.control(ctx, l, false) {
 				continue
 			}
+			b.waiting.Add(l)
 			pending = append(pending, l)
 		case <-ctx.Done():
 			<-ready
@@ -105,6 +109,7 @@ func (b *tuiBridge) run(ctx context.Context, lines <-chan []byte, stdout io.Writ
 				return 0 // the node closed stdin: it lets the process go
 			}
 			if !b.control(ctx, l, true) {
+				b.waiting.Add(l)
 				inputs <- l
 			}
 		case status := <-exited:
@@ -130,6 +135,12 @@ func (b *tuiBridge) control(ctx context.Context, l []byte, started bool) bool {
 	subtype, _ := c.Request["subtype"].(string)
 	var err error
 	switch subtype {
+	case tuiWithdrawRequest: // answered the same before the start: nothing is typed by then
+		token, _ := c.Request["message_uuid"].(string)
+		outcomes, withdrawn, err := b.waiting.Withdraw(token)
+		b.emitInputOutcomes(outcomes)
+		b.out.answerWith(c.RequestID, map[string]any{"withdrawn": withdrawn}, err)
+		return true
 	case "initialize":
 		if started {
 			// The node uses initialize to refresh its inventory even when the screen has not changed.
@@ -169,7 +180,7 @@ func (b *tuiBridge) submitter() *tuisubmit.Submitter {
 		defer b.mu.Unlock()
 		return cmp.Or(path, b.path)
 	}
-	return tuisubmit.NewSubmitter(b.inputJournal, b.spec.InputJournal, b.inputPane).Typing(b.dir, b.typeIn, transcript).Following(b.tr).
+	return tuisubmit.NewSubmitter(b.inputJournal, b.spec.InputJournal, b.inputPane).Typing(b.dir, b.typeIn, transcript).Following(b.tr).Withdrawing(b.waiting).
 		Telling(b.stderr, b.emitInputOutcomes, b.undelivered)
 }
 
