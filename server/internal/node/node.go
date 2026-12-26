@@ -707,6 +707,7 @@ func New(version string, args ...any) (*Node, error) {
 	// A later hub connection of a resident node starts from the PATH the last New made, without hub.json's directories
 	// (withoutExtraPath): those already lead with these, and the configure that follows puts hub.json's back.
 	extra := []string{filepath.Join(home, ".local/bin"), filepath.Join(home, "bin"), filepath.Join(home, "go/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/local/go/bin"}
+	extra = append(extra, osproc.HarmonyToolDirs(home)...)
 	path, resident := withoutExtraPath(os.Getenv("PATH"))
 	if !resident {
 		path = withDirsBefore(path, extra)
