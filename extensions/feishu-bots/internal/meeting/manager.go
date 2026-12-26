@@ -98,10 +98,10 @@ type Manager struct {
 	joiningByBot       map[string]string         // botID -> lockKey currently executing join RPC
 	joiningSummaryChat map[string]string         // lockKey -> pending summary_chat_id while join RPC is in flight
 	seenEvents         map[string]time.Time      // calendar eventID -> joined at
-	seenExternalEvts  map[string]time.Time      // external event_key -> processed at
-	inFlightExtEvents map[string]struct{}       // external event_key currently being processed
-	botIdentities     map[string]botIdentity    // botID -> Feishu open_id & app_name
-	lastScanByBot     map[string]BotScanStatus  // botID -> most recent ScanAutoJoin status
+	seenExternalEvts   map[string]time.Time      // external event_key -> processed at
+	inFlightExtEvents  map[string]struct{}       // external event_key currently being processed
+	botIdentities      map[string]botIdentity    // botID -> Feishu open_id & app_name
+	lastScanByBot      map[string]BotScanStatus  // botID -> most recent ScanAutoJoin status
 }
 
 type botIdentity struct {
@@ -282,10 +282,10 @@ func NewManager(st *store.Store, hc *hub.Client, logf func(string, ...any)) *Man
 		joiningByBot:       map[string]string{},
 		joiningSummaryChat: map[string]string{},
 		seenEvents:         map[string]time.Time{},
-		seenExternalEvts:  map[string]time.Time{},
-		inFlightExtEvents: map[string]struct{}{},
-		botIdentities:     map[string]botIdentity{},
-		lastScanByBot:     map[string]BotScanStatus{},
+		seenExternalEvts:   map[string]time.Time{},
+		inFlightExtEvents:  map[string]struct{}{},
+		botIdentities:      map[string]botIdentity{},
+		lastScanByBot:      map[string]BotScanStatus{},
 	}
 }
 
