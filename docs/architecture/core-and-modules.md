@@ -1030,6 +1030,10 @@ unrelated features do not go into an existing module, and the isolation rules, g
 Which features are meant to move, and where, is in
 [the feature placement plan](../plans/plan-feature-placement.md).
 
+Registering a module (step 3) changes Core paths, so the PR carries `core-change`, answers Q1–Q3 and gets the Core
+owners' review. Q1 names the condition 1 reason; Q3 shows that Core gains only the registration and any domain-neutral
+port, not the module's own logic.
+
 These steps move a feature of this repository into an in-tree module, and step 3 changes Core paths (the
 registration in `server/internal/modules/all`, a `module <id>` line in `schema/module-classification.txt`). To add a
 feature to a core-only install without changing Core code, write an extension instead:

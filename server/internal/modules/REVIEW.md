@@ -22,7 +22,8 @@ module". Check each one against the code, not only the PR text:
   - Smuggling unrelated vertical capabilities into a permanent built-in module to bypass `extensions/<id>/`
     admission.
 - **Allowed in `server/internal/modules/`:**
-  - A new built-in module that meets all three conditions.
+  - A new built-in module that meets all three conditions. Registering it changes Core paths, so `core-change`,
+    Q1–Q3 answers and the Core owners' review still apply.
   - Bug fixes, compatibility/migration work, and retirement cleanups on existing `internal_temp` modules as
     they migrate to `extensions/<id>/`.
   - Scoped improvements to declared permanent built-ins that strictly stay inside their existing domain and
