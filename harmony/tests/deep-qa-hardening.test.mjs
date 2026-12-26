@@ -280,3 +280,83 @@ test('Batch B (waves 126-131): readable subagent titles, top scrim, dual tab fad
   const traySrc = fs.readFileSync(path.join(etsRoot, 'components/AssistantTrayPanel.ets'), 'utf8');
   assert.match(traySrc, /\.padding\(\{\s*left:\s*Tokens\.page,\s*right:\s*Tokens\.page,\s*top:\s*8,\s*bottom:\s*8\s*\}\)/);
 });
+
+test('Batch C (waves 132-137): subtasks footer row, neutral source pills, digest urgency tints, resources clearance & dark segmented tracks', () => {
+  const familySrc = fs.readFileSync(path.join(etsRoot, 'components/AgentFamilyLine.ets'), 'utf8');
+  assert.doesNotMatch(familySrc, /maxWidth:\s*'36%'/);
+  assert.match(familySrc, /this\.content\(false\)/);
+
+  const placeSrc = fs.readFileSync(path.join(etsRoot, 'components/ProjectAgentPlaceLine.ets'), 'utf8');
+  assert.match(placeSrc, /isOpaqueSlugTitle\(/);
+  assert.doesNotMatch(placeSrc, /Colors\.aiWash/);
+
+  const navHostSrc = fs.readFileSync(path.join(etsRoot, 'components/ShellNavigationHost.ets'), 'utf8');
+  assert.match(navHostSrc, /\.stroke\(Colors\.phoneDrawerSurface\)/);
+
+  const overviewSrc = fs.readFileSync(path.join(etsRoot, 'components/OverviewPage.ets'), 'utf8');
+  assert.match(overviewSrc, /digestUrgencyLevel\(/);
+  assert.match(overviewSrc, /Colors\.dangerWash/);
+  assert.match(overviewSrc, /Colors\.workingWash/);
+
+  const resourcesSrc = fs.readFileSync(path.join(etsRoot, 'components/ResourcesPage.ets'), 'utf8');
+  assert.match(resourcesSrc, /top:\s*28/);
+  assert.match(resourcesSrc, /stateEffect:\s*false/);
+
+  const usageSrc = fs.readFileSync(path.join(etsRoot, 'components/TokenUsageSheet.ets'), 'utf8');
+  assert.match(usageSrc, /Colors\.pairSegmentActive/);
+  assert.match(usageSrc, /Colors\.pairSegmentTrack/);
+
+  const darkPalette = JSON.parse(fs.readFileSync(path.join(etsRoot, '../resources/dark/element/color.json'), 'utf8'));
+  assert.equal(darkPalette.color.find((c) => c.name === 'persona_pair_segment_active')?.value, '#63636A');
+  assert.equal(darkPalette.color.find((c) => c.name === 'persona_phone_drawer_surface_transparent')?.value, '#00171717');
+
+  const allChatsSrc = fs.readFileSync(path.join(etsRoot, 'components/PhoneAllChats.ets'), 'utf8');
+  assert.match(allChatsSrc, /\.scrollBar\(BarState\.Off\)/);
+});
+
+test('Batch D (waves 138-143): inbox/health bottom scrims, todo dark contrast, knowledge trash moved & P0 crimson, schedule ellipsis & tag fades', () => {
+  const inboxSrc = fs.readFileSync(path.join(etsRoot, 'components/InboxWorkspacePage.ets'), 'utf8');
+  assert.match(inboxSrc, /inbox\.bottom\.scrim/);
+  assert.match(inboxSrc, /inbox\.detail\.actions/);
+  assert.match(inboxSrc, /\.contentEndOffset\(this\.workspace\.selecting \? 132 : 28\)/);
+
+  const filterPalette = JSON.parse(fs.readFileSync(path.join(etsRoot, '../resources/dark/element/phone_filter_colors.json'), 'utf8'));
+  assert.equal(filterPalette.color.find((c) => c.name === 'phone_filter_fill')?.value, '#223B58');
+
+  const darkPalette = JSON.parse(fs.readFileSync(path.join(etsRoot, '../resources/dark/element/color.json'), 'utf8'));
+  assert.equal(darkPalette.color.find((c) => c.name === 'persona_health_water_wash')?.value, '#44719BFF');
+  assert.equal(darkPalette.color.find((c) => c.name === 'persona_health_protein_wash')?.value, '#44F6B650');
+
+  const kbSrc = fs.readFileSync(path.join(etsRoot, 'components/KnowledgeWorkspacePage.ets'), 'utf8');
+  assert.match(kbSrc, /EdgeFadeScroller\(\{\s*fadeColor:\s*Colors\.grouped,\s*fadeEdgeVp:\s*32,\s*identity:\s*'knowledge\.kinds'\s*\}\)/);
+  assert.match(kbSrc, /this\.entry\.priority === 'P0' && tone === 'attention' \? Colors\.danger/);
+  assert.match(kbSrc, /\.contentEndOffset\(36\)/);
+
+  const schedTagsSrc = fs.readFileSync(path.join(etsRoot, 'components/ScheduleTags.ets'), 'utf8');
+  assert.match(schedTagsSrc, /EdgeFadeScroller\(\{\s*fadeColor:\s*Colors\.grouped,\s*fadeEdgeVp:\s*28,\s*identity:\s*'schedule\.tags\.scroll'\s*\}\)/);
+
+  const healthSrc = fs.readFileSync(path.join(etsRoot, 'components/HealthWorkspacePage.ets'), 'utf8');
+  assert.match(healthSrc, /health\.composer\.scrim/);
+  assert.match(healthSrc, /SymbolGlyph\(Symbols\.expand\)/);
+});
+
+test('Batch E (waves 144-150): iOS settings chrome & borderless icons, pairing row header, foldable 1.35x fontScale hardening', () => {
+  const phoneStyleSrc = fs.readFileSync(path.join(etsRoot, 'design/PhoneStyle.ets'), 'utf8');
+  assert.match(phoneStyleSrc, /@Param elevated: boolean = false/);
+  assert.match(phoneStyleSrc, /this\.elevated \? Colors\.sheetControl/);
+
+  const settingsV2Src = fs.readFileSync(path.join(etsRoot, 'components/SettingsV2View.ets'), 'utf8');
+  assert.match(settingsV2Src, /\.backgroundColor\(Colors\.action\)/);
+  assert.match(settingsV2Src, /Colors\.styleID === 'beautiful' \? categoryWash\(cat\.id\) : Color\.Transparent/);
+  assert.match(settingsV2Src, /\.contentEndOffset\(36\)/);
+
+  const pairFormSrc = fs.readFileSync(path.join(etsRoot, 'components/PhonePairingForm.ets'), 'utf8');
+  assert.match(pairFormSrc, /@Builder\s+header\(\) \{\s*Row\(\{ space: Tokens\.spaceS \}\)/);
+  assert.match(pairFormSrc, /\.scrollBar\(BarState\.Off\)/);
+
+  const foldSrc = fs.readFileSync(path.join(etsRoot, 'components/FoldInspectorPanel.ets'), 'utf8');
+  assert.match(foldSrc, /this\.showShortcutHints && !this\.isCompactPane && this\.env\.fontScale < 1\.3/);
+
+  const paletteSrc = fs.readFileSync(path.join(etsRoot, 'components/QuickCommandSheet.ets'), 'utf8');
+  assert.match(paletteSrc, /quick\.palette\.hint/);
+});

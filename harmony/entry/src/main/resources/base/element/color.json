@@ -433,6 +433,10 @@
       "value": "#EEEEEF"
     },
     {
+      "name": "persona_phone_drawer_surface_transparent",
+      "value": "#00F9F9F9"
+    },
+    {
       "name": "persona_lift_scrim",
       "value": "#14000000"
     },

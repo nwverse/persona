@@ -117,7 +117,7 @@ private struct CardToReadQuestionsBody: View {
     @State private var showDetails = false
 
     private var blocks: [ReadQuestions.Block] {
-        ReadQuestions.parse(interaction.questions)
+        ReadQuestions.parse(interaction)
     }
 
     private var isMarkdown: Bool {
