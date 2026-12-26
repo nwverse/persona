@@ -941,6 +941,8 @@ final class AppModel {
     /// good answer count as stale.
     @ObservationIgnored private var directionTreeAsk = 0
     @ObservationIgnored private var directionTreeLanded = 0
+    /// The tree's reads after a push or a hello, by hub and manager (`directionTreeChanged`).
+    @ObservationIgnored private var directionTreeReads: [String: ReadCoalescer] = [:]
     @ObservationIgnored private var assistantRetryInFlight: Task<Void, Never>?
     /// The assistant conversation shown in the Chat tab (persisted across launches).
     ///
@@ -1120,8 +1122,28 @@ final class AppModel {
     @ObservationIgnored private var lastAssistantLauncherSignature: AssistantLauncherSignature?
     @ObservationIgnored private var lastAssistantLauncherInvalidation: Date?
     @ObservationIgnored private(set) var assistantLauncherCache: [AssistantLauncherScope: APIClient.LaunchersResponse] = [:] {
-        didSet { if assistantLauncherCache.isEmpty { assistantLauncherCachedAt = [:] } }
+        didSet {
+            if assistantLauncherCache.isEmpty {
+                assistantLauncherCachedAt = [:]
+                assistantLauncherModelCache = [:]
+                assistantLauncherModelDrops += 1
+            }
+        }
     }
+    /// Each launcher's model list for the main chat's top bar (`assistantLauncherModelOptions`), dropped with
+    /// `assistantLauncherCache`.
+    @ObservationIgnored private var assistantLauncherModelCache: [AssistantLauncherModelsKey: (at: Date, options: [AgentModelOption])] = [:]
+    /// Bumped whenever those copies are dropped: a read begun before answers from before the drop.
+    @ObservationIgnored private var assistantLauncherModelDrops = 0
+    /// The read of each launcher's models under way, and the drop it began after: callers meanwhile share it.
+    @ObservationIgnored private var assistantLauncherModelReads: [AssistantLauncherModelsKey: (drops: Int, revision: Int, read: Task<[AgentModelOption], any Error>)] = [:]
+    nonisolated struct AssistantLauncherModelsKey: Hashable {
+        var machine: MachineRef
+        var manager: String?
+        var launcher: String
+    }
+    /// How long the top bar uses a launcher's model list before it reads it again.
+    nonisolated static let assistantLauncherModelsFresh: TimeInterval = 120
     /// When each answer in `assistantLauncherCache` came, for a caller that passes `assistantLaunchers(maxAge:)`.
     @ObservationIgnored private var assistantLauncherCachedAt: [AssistantLauncherScope: Date] = [:]
     /// The age past which the new conversation's model menu reads its launcher list again: the hub's own list cache lasts
@@ -2741,6 +2763,19 @@ final class AppModel {
         sidebarConversationTreePreference.wrappedValue = enabled
         Task { await refreshDirectionTree() }
     }
+
+    /// A `directions` push or a hello says the tree changed: reads asked within a second of the last such read go as one
+    /// read at the end of it (#41159). Each push and each hello started its own, 43.5% of them less than a second after
+    /// the one before. A read the app asks for itself (a setting, a filing, none held yet) goes at once.
+    func directionTreeChanged(_ api: APIClient) async {
+        guard assistantShows(nil), showsPage(of: api) else { return }
+        let key = api.group + "|" + api.config.url.absoluteString + "|" + (api.managerID ?? "")
+        let reads = directionTreeReads[key] ?? ReadCoalescer(window: Self.directionTreeWindow)
+        directionTreeReads[key] = reads
+        await reads.run { [weak self] in await self?.refreshDirectionTree(api) }
+    }
+
+    nonisolated static let directionTreeWindow: Duration = .seconds(1)
 
     /// Reads the hub's direction tree again (#4352, `directionTree`, the one copy every page draws): on the hub's
     /// `directions` push, on every (re)connect and with the assistant. It also carries the directions' order and names.
@@ -4871,6 +4906,10 @@ final class AppModel {
         let plan = ReconnectPlan(resumed: link.live.resumed)
         // Manual mark as read (#7356): each hub's own switch, read again on every connect (another device may have flipped it)
         Task { await refreshReadSettings(group) }
+        #if os(iOS)
+        // Push grading's switch likewise: the next notifications read asks for it (#41159).
+        if group == hub?.group { AssistantNotificationsStore.shared.connected() }
+        #endif
         // A resumed socket can have missed the last total too. Reserve the read before the first replayed push.
         if link.refreshSidebarOnConnect {
             let totals = AssistantSidebarTotals()
@@ -5579,7 +5618,7 @@ final class AppModel {
             // Whether words can be looked up may have changed while the socket was down, or with this hello's features.
             if isHub { textLookup.refresh() }
             // The direction tree changes while the socket is down: read it again on every (re)connect (#4352).
-            if isHub, let hubAPI = api { Task { await refreshDirectionTree(hubAPI) } }
+            if isHub, let hubAPI = api { Task { await directionTreeChanged(hubAPI) } }
             if isHub, let link = link(group) {
                 if link.isDemo {
                     WebPublishingAvailability.shared.reset()
@@ -5608,12 +5647,20 @@ final class AppModel {
                 MeetingAttendanceDefaults.remember(hello: Set(hello.features), role: MeetingAttendees.hubDefault(self))
             }
             #endif
-            Task { await refreshInAppTunnel(group) }
+            let tunnelRead = Task { await refreshInAppTunnel(group) }
             let rosterRead = Task { await refreshManagerRoster(group) }
             // Back on the hub: an install that moved on while the connection was down shows where it is now (#3307).
             if isHub, Set(hello.features).hasExtensionFeature("operations") {
                 Task {
+                    let declared = ExtensionDeclarations.revision
                     await ExtensionOperations.shared.reload()
+                    // One that ended while the connection was down (no push for it) may have added or removed the
+                    // tunnel's extension, and the check above may have used the list from before (#41159): after it,
+                    // the tunnel is checked again on a fresh list.
+                    if ExtensionDeclarations.revision != declared {
+                        await tunnelRead.value
+                        await refreshInAppTunnel(group)
+                    }
                     await rosterRead.value
                     if managerRoster != nil, let manager = assistantManagerID {
                         await ExtensionOperations.shared.reload(manager: manager)
@@ -5814,7 +5861,7 @@ final class AppModel {
         case .directions:
             // The direction tree changed (#4352): read it again. Its answer is the default manager's alone, so another
             // manager's page keeps what GET leaders gave it (docs/assistant/managers.md "Clients").
-            if isHub, let hubAPI = api, assistantShows(nil) { Task { await refreshDirectionTree(hubAPI) } }
+            if isHub, let hubAPI = api, assistantShows(nil) { Task { await directionTreeChanged(hubAPI) } }
             if isHub, agentsHighlightsEnabled { highlightsInvalidationRevision &+= 1 }
         case .assistantPages:
             // Dashboards pages belong to the default assistant of the Hub that sent the event.
@@ -5874,8 +5921,10 @@ final class AppModel {
             // counts only for the copy of the manager that sent it.
             op.manager = pushedBy(manager)
             if isHub { ExtensionOperations.shared.received(op) }
-            // An install, upgrade or uninstall that ended may add or take away the lookup extension.
+            // An install, upgrade or uninstall that ended may add or take away the lookup extension, and changes what
+            // the extensions declare and list (#41159).
             if isHub, !op.isActive { textLookup.refresh() }
+            if !op.isActive { ExtensionDeclarations.changed() }
         case .extensionAuth(let id, let auth, let manager):
             if isHub { ExtensionAuthStore.shared.received(id, auth, manager: pushedBy(manager)) }
         case .pluginBadge(let plugin, let id, let badge, let manager):
@@ -7885,6 +7934,41 @@ final class AppModel {
         assistantLauncherCachedAt[scope] = assistantLauncherClock()
         assistantLauncherRevision += 1
         return r
+    }
+
+    /// A launcher's models for the main chat's top bar (`GET …/launchers/{l}/models?purpose=assistant`, #41159): read
+    /// again once `assistantLauncherModelsFresh` old, and dropped with the picker's launcher list (Model Settings, another
+    /// manager, other picker settings) or when a typed model ID is forgotten. The top bar read every launcher's list each
+    /// time it appeared. A failed read keeps no copy.
+    func assistantLauncherModelOptions(_ machine: MachineRef, launcher: String) async throws -> [AgentModelOption] {
+        guard let api = api(machine.group) else { return [] }
+        let key = AssistantLauncherModelsKey(machine: machine, manager: api.currentAssistantSettings().managerID, launcher: launcher)
+        if let kept = assistantLauncherModelCache[key],
+           assistantLauncherClock().timeIntervalSince(kept.at) < Self.assistantLauncherModelsFresh { return kept.options }
+        let revision = assistantLauncherRequestRevision, drops = assistantLauncherModelDrops
+        let read: Task<[AgentModelOption], any Error>
+        if let running = assistantLauncherModelReads[key], running.drops == drops, running.revision == revision {
+            read = running.read
+        } else {
+            read = Task { try await api.launcherModels(machine: machine.id, launcher: launcher, purpose: "assistant") }
+            assistantLauncherModelReads[key] = (drops, revision, read)
+        }
+        defer { if assistantLauncherModelReads[key]?.read == read { assistantLauncherModelReads[key] = nil } }
+        let options = try await read.value
+        // The copies were dropped meanwhile (a typed model forgotten, Model Settings, another manager; #41159 review):
+        // this answer may be from before, so it is neither kept nor shown; the list is read again under the new state.
+        guard revision == assistantLauncherRequestRevision, drops == assistantLauncherModelDrops else {
+            return try await assistantLauncherModelOptions(machine, launcher: launcher)
+        }
+        if assistantLauncherModelCache[key] == nil && assistantLauncherModelCache.count >= 64 { assistantLauncherModelCache.removeAll() }
+        assistantLauncherModelCache[key] = (assistantLauncherClock(), options)
+        return options
+    }
+
+    /// A typed model ID was forgotten: the top bar reads its lists again.
+    func forgetAssistantLauncherModels() {
+        assistantLauncherModelCache = [:]
+        assistantLauncherModelDrops += 1
     }
 
     /// Keeps a launcher / model / effort pick for the assistant conversation `key` (#5033, PUT
