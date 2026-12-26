@@ -6,12 +6,13 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearTaskCache, getCachedTaskList } from "../../features/tasks";
 import { formatDate, t } from "../../i18n";
+import { currentCountsHub } from "../../lib/counts-view";
 import { ago } from "../../lib/format";
 import type { PublicPlacements } from "../../lib/ui-placements-client";
 import { SIDEBAR_DEFAULT } from "../../lib/layout";
 import { chooseManager, MANAGER_HEADER, resetManagerChoice } from "../../lib/manager-choice";
 import { resetRoster, setRoster } from "../../lib/managers";
-import { applyCompleteSessions, patchAssistant, reset } from "../../lib/store";
+import { applyCompleteSessions, getState, patchAssistant, reset } from "../../lib/store";
 import { stateName } from "../../lib/state-labels";
 import { RESIZE_STEP } from "../../ui/ResizeHandle";
 import {
@@ -1002,8 +1003,30 @@ describe("TasksBasicPage", () => {
     expect(stale.textContent).toContain(t("tasks-core.recheck"));
     expect(stale.getAttribute("data-needs-you")).toBe("false");
     expect(host.querySelector('[data-task-row="todo_decide"]')?.getAttribute("data-needs-you")).toBe("true");
+    expect(needsTab.querySelector(".text-attention")?.textContent).toBe(String(counts.needs_you));
     expect(host.querySelector('[data-testid="tasks-load-more-sentinel"]')).toBeNull();
     expect(requestedCursors).toEqual([null, "page2"]);
+  });
+
+  it.each([undefined, 0, 2])("keeps the Requests total separate from the attention hint with a scoped count of %s", async (n) => {
+    const roster = { default: "assistant", managers: [{ id: "assistant", name: "Assistant", online: true, counts_view: true, tasks_contracts_v1: true }] };
+    setRoster(roster);
+    if (n !== undefined) {
+      Object.assign(getState(), {
+        features: ["counts_view", "tasks_contracts_v1"],
+        countsViews: { [currentCountsHub()]: { assistant: { counts: { todos_needs_you: { n } } } } },
+      });
+    }
+    const row = { manager: "assistant", title: "Pick a date", phase: "needs_you", needs: { kind: "decision" }, updated_at: "2026-12-01T11:00:00Z" };
+    vi.stubGlobal("fetch", vi.fn((input: string) => String(input).endsWith("/api/v1/managers") ? json(roster) : json({
+      tasks: [{ ...row, id: "older", freshness: "recheck" }, { ...row, id: "quiet", quiet: true, freshness: "current" }],
+      counts: { open: 5, closed: 0, needs_you: 5 },
+    })));
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+    const tab = [...host.querySelectorAll('[role="radio"]')].find((el) => el.textContent?.includes(t("tasks-core.filter_needs_you")))!;
+    expect(tab.textContent).toContain("5");
+    expect(Boolean(tab.querySelector(".text-attention"))).toBe(n === 2);
   });
 
   it("auto-continues across rolling-upgrade empty pages and stops at the consecutive empty-page safety cap", async () => {
@@ -1725,6 +1748,18 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
           dismissed = false;
           return json({ review_at: reviewAt });
         }
+        if (url.endsWith("/tasks/todo_dismiss/journey")) {
+          const next_action = { action: "answer_decision", reason: "owner_decision_pending", age_seconds: 0 };
+          return json({ todo_id: "todo_dismiss", title: "Release", events: [], next_action, history_limits: [], story: {
+            task: { id: "todo_dismiss", title: "Release", title_known: true, evidence: [] },
+            current: { status: "open", delivery_state: "unknown", evidence: [] }, next_action,
+            criteria_known: true, criteria: [], blockers_known: true, blockers: [],
+            prior_decisions_known: true, prior_decisions: [], history_limits: [], pending_decision_known: true,
+            // An unanswered round can still be in the ledger when the owner has dismissed it.
+            pending_decision: { ask_id: "ask", ask: askPayload, asked_at: askPayload.asked_at, evidence: [] },
+            as_of: reviewAt, source_revision: dismissed ? "after-dismiss" : "open",
+          } });
+        }
         if (url.endsWith("/tasks/todo_dismiss")) {
           // Real manager keeps returning `ask` after dismiss; durable dismissal is signaled by `decision_review.dismissal_id`.
           return json(
@@ -1751,6 +1786,9 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
 
     act(() => root.render(<TaskDetailView taskId="todo_dismiss" manager="team-mgr" />));
     await flush();
+    const diagram = () => host.querySelector("[data-task-story-diagram]");
+    const decision = () => diagram()?.querySelector('[data-select-node="blocker"]');
+    expect(decision()?.textContent).toContain(askPayload.verdict);
 
     // Dismiss decision -> sends review_at from supervision review round (not asked_at key).
     const dismissBtn = [...host.querySelectorAll("button")].find(
@@ -1762,6 +1800,8 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
 
     const dismissCall = calls.find((c) => c.method === "POST" && c.url === "/api/v1/tasks/todo_dismiss/decision-dismiss");
     expect(dismissCall?.body).toEqual({ review_at: reviewAt });
+    expect(diagram()?.getAttribute("data-source-revision")).toBe("after-dismiss");
+    expect(decision()).toBeNull();
 
     // Even though the real manager keeps returning `ask`, the interactive decision options are hidden and Undo stays reachable.
     expect(host.textContent).not.toContain("Approve the flat /tasks release scope?");
@@ -1795,6 +1835,8 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
       (c) => c.method === "POST" && c.url === "/api/v1/tasks/todo_dismiss/decision-undo-dismiss",
     );
     expect(undoCall?.body).toEqual({ review_at: reviewAt, dismissal_id: "dismiss_receipt_1" });
+    expect(diagram()?.getAttribute("data-source-revision")).toBe("open");
+    expect(decision()?.textContent).toContain(askPayload.verdict);
     expect(host.textContent).toContain("Approve the flat /tasks release scope?");
     expect(host.textContent).toContain("Ship flat core");
     expect(

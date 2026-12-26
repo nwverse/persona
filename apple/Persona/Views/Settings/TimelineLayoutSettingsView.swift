@@ -123,11 +123,11 @@ enum TimelineLayoutText {
 }
 
 struct TimelineLayoutEntryRow: View {
-    let onExpand: () -> Void
+    let onOpen: () -> Void
 
     var body: some View {
         Button {
-            expand()
+            openTimelineSettings()
         } label: {
             HStack(spacing: Theme.Space.s) {
                 Text("Timeline Folding [Timeline Layout]")
@@ -146,8 +146,8 @@ struct TimelineLayoutEntryRow: View {
         .accessibilityIdentifier("conversation-layout-timeline")
     }
 
-    private func expand() {
-        onExpand()
+    private func openTimelineSettings() {
+        onOpen()
     }
 }
 
@@ -212,7 +212,7 @@ struct TimelineLayoutSettingsSheet: View {
                                           selected: state.disclosure == choice,
                                           enabled: state.canEdit,
                                           id: "timeline-scene-disclosure-\(choice.rawValue)") {
-                                    confirm(.setScene(initialDisclosure: choice), state: state)
+                                    changeScene(.setScene(initialDisclosure: choice), state: state)
                                 }
                             }
                         }
@@ -224,7 +224,7 @@ struct TimelineLayoutSettingsSheet: View {
                                           selected: state.grouping == choice,
                                           enabled: state.canEdit,
                                           id: "timeline-scene-grouping-\(choice.rawValue)") {
-                                    confirm(.setScene(grouping: choice), state: state)
+                                    changeScene(.setScene(grouping: choice), state: state)
                                 }
                             }
                         }
@@ -318,60 +318,44 @@ struct TimelineLayoutSettingsSheet: View {
         }
     }
 
-    @ViewBuilder
     private func classRow(_ entry: UIPlacementReader.TimelineEntryState,
                           state: UIPlacementReader.TimelineEditorState) -> some View {
         let folded = entry.position == .inside
         let title = TimelineLayoutText.classTitle(entry.classId)
         let detail = TimelineLayoutText.positionTitle(entry.position)
-        let label = HStack(spacing: Theme.Space.s) {
-            VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                Text(verbatim: title)
-                    .foregroundStyle(Color.primary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(verbatim: detail)
-                    .font(Theme.Font.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+        return Button {
+            setFolded(entry.classId, !folded, state: state)
+        } label: {
+            HStack(spacing: Theme.Space.s) {
+                VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                    Text(verbatim: title)
+                        .foregroundStyle(Color.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(verbatim: detail)
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: Theme.Space.s)
+                ThemedIcon(folded ? Theme.Icon.checkedBox : Theme.Icon.uncheckedBox)
+                    .foregroundStyle(folded ? Theme.accent : .secondary)
+                    .accessibilityHidden(true)
             }
-            Spacer(minLength: Theme.Space.s)
-            ThemedIcon(folded ? Theme.Icon.checkedBox : Theme.Icon.uncheckedBox)
-                .foregroundStyle(folded ? Theme.accent : .secondary)
-                .accessibilityHidden(true)
+            .tapTargetHeight()
+            .contentShape(.rect)
         }
-        .tapTargetHeight()
-        .contentShape(.rect)
-
-        if folded {
-            Button {
-                cancel(entry.classId, state: state)
-            } label: {
-                label
-            }
-            .buttonStyle(.plain)
-            .disabled(!state.canEdit)
-            .accessibilityLabel(Text(verbatim: title))
-            .accessibilityValue(Text(verbatim: detail))
-            .accessibilityAddTraits(.isSelected)
-            .accessibilityIdentifier("timeline-class-\(entry.classId.rawValue)")
-        } else {
-            Button {
-                approve(entry.classId, state: state)
-            } label: {
-                label
-            }
-            .buttonStyle(.plain)
-            .disabled(!state.canEdit)
-            .accessibilityLabel(Text(verbatim: title))
-            .accessibilityValue(Text(verbatim: detail))
-            .accessibilityIdentifier("timeline-class-\(entry.classId.rawValue)")
-        }
+        .buttonStyle(.plain)
+        .disabled(!state.canEdit)
+        .accessibilityLabel(Text(verbatim: title))
+        .accessibilityValue(Text(verbatim: detail))
+        .accessibilityAddTraits(folded ? .isSelected : [])
+        .accessibilityIdentifier("timeline-class-\(entry.classId.rawValue)")
     }
 
     private func choiceRow(title: String, selected: Bool, enabled: Bool, id: String,
-                           action: @escaping () -> Void) -> some View {
+                           onSelect: @escaping () -> Void) -> some View {
         Button {
-            confirm(action)
+            onSelect()
         } label: {
             HStack(spacing: Theme.Space.s) {
                 Text(verbatim: title)
@@ -392,20 +376,13 @@ struct TimelineLayoutSettingsSheet: View {
         .accessibilityIdentifier(id)
     }
 
-    private func approve(_ classId: UIPlacementTimelineClassID, state: UIPlacementReader.TimelineEditorState) {
-        submit([.setPosition(classId, .inside)], state: state)
+    private func setFolded(_ classId: UIPlacementTimelineClassID, _ folded: Bool,
+                           state: UIPlacementReader.TimelineEditorState) {
+        submit([.setPosition(classId, folded ? .inside : .outside)], state: state)
     }
 
-    private func cancel(_ classId: UIPlacementTimelineClassID, state: UIPlacementReader.TimelineEditorState) {
-        submit([.setPosition(classId, .outside)], state: state)
-    }
-
-    private func confirm(_ edit: UIPlacementReader.TimelineEdit, state: UIPlacementReader.TimelineEditorState) {
+    private func changeScene(_ edit: UIPlacementReader.TimelineEdit, state: UIPlacementReader.TimelineEditorState) {
         submit([edit], state: state)
-    }
-
-    private func confirm(_ action: () -> Void) {
-        action()
     }
 
     private func restore() {
@@ -537,48 +514,30 @@ private struct TimelineTakeoverSheet: View {
         .presentationDragIndicator(.visible)
     }
 
-    @ViewBuilder
     private var inactiveChoiceToggle: some View {
-        let label = HStack(spacing: Theme.Space.s) {
-            Text("Keep previous choices [Timeline Layout]")
-                .foregroundStyle(Color.primary)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: Theme.Space.s)
-            ThemedIcon(keepInactiveChoices ? Theme.Icon.checkedBox : Theme.Icon.uncheckedBox)
-                .foregroundStyle(keepInactiveChoices ? Theme.accent : .secondary)
-                .accessibilityHidden(true)
-        }
-        .tapTargetHeight()
-        .contentShape(.rect)
-
-        if keepInactiveChoices {
-            Button {
-                dismiss()
-            } label: {
-                label
+        Button {
+            setKeepInactiveChoices(!keepInactiveChoices)
+        } label: {
+            HStack(spacing: Theme.Space.s) {
+                Text("Keep previous choices [Timeline Layout]")
+                    .foregroundStyle(Color.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: Theme.Space.s)
+                ThemedIcon(keepInactiveChoices ? Theme.Icon.checkedBox : Theme.Icon.uncheckedBox)
+                    .foregroundStyle(keepInactiveChoices ? Theme.accent : .secondary)
+                    .accessibilityHidden(true)
             }
-            .buttonStyle(.plain)
-            .disabled(submitting || state.status == .saving)
-            .accessibilityAddTraits(.isSelected)
-            .accessibilityIdentifier("timeline-takeover-keep-inactive")
-        } else {
-            Button {
-                approve()
-            } label: {
-                label
-            }
-            .buttonStyle(.plain)
-            .disabled(submitting || state.status == .saving)
-            .accessibilityIdentifier("timeline-takeover-keep-inactive")
+            .tapTargetHeight()
+            .contentShape(.rect)
         }
+        .buttonStyle(.plain)
+        .disabled(submitting || state.status == .saving)
+        .accessibilityAddTraits(keepInactiveChoices ? .isSelected : [])
+        .accessibilityIdentifier("timeline-takeover-keep-inactive")
     }
 
-    private func approve() {
-        keepInactiveChoices = true
-    }
-
-    private func dismiss() {
-        keepInactiveChoices = false
+    private func setKeepInactiveChoices(_ keep: Bool) {
+        keepInactiveChoices = keep
     }
 
     private func cancel() {
