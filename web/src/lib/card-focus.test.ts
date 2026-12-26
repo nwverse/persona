@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { cardState, focusedCard, focusedCardKey, focusedFirst, requestRoute } from "./card-focus";
+import { cardState, focusedCard, focusedCardKey, focusedFirst } from "./card-focus";
+import { requestRoute } from "./request-route";
 
 describe("card focus", () => {
   const cards = [{ id: "a" }, { id: "b" }, { id: "c" }];
