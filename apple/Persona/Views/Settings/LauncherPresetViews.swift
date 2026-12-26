@@ -5,10 +5,17 @@ import SwiftUI
 /// the kind come from the preset.
 struct LauncherPresetSections: View {
     @Bindable var model: LauncherPresetModel
+    @State private var openGroup: String?
 
     var body: some View {
         Section {
-            ForEach(model.presets) { p in row(p) }
+            ForEach(model.groups) { g in
+                if let p = g.single {
+                    row(p)
+                } else {
+                    groupRow(g)
+                }
+            }
         } header: {
             Text("Provider")
         } footer: {
@@ -63,6 +70,58 @@ struct LauncherPresetSections: View {
         }
         if let error = model.error {
             Section { Label(error, systemImage: Theme.Icon.error).font(Theme.Font.label).foregroundStyle(Theme.danger) }
+        }
+    }
+
+    private func groupRow(_ g: LauncherPresetGroup) -> some View {
+        let open = openGroup == g.id
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                openGroup = open ? nil : g.id
+            } label: {
+                HStack(spacing: Theme.Space.m) {
+                    VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                        Text(g.title).font(Theme.Font.body).foregroundStyle(.primary).lineLimit(1)
+                        if let d = g.detail, !d.isEmpty {
+                            Text(d).font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(2)
+                        }
+                        Text(g.presets.map(\.variantTitle).joined(separator: " · "))
+                            .font(Theme.Font.caption).foregroundStyle(.tertiary).lineLimit(1)
+                    }
+                    Spacer(minLength: Theme.Space.s)
+                    ThemedIcon(open ? Theme.Icon.expand : Theme.Icon.disclosure)
+                        .font(Theme.Font.label).foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("launcher.preset.group.\(g.id)")
+
+            if open {
+                ForEach(g.presets) { p in
+                    Button {
+                        model.selectedID = p.id
+                    } label: {
+                        HStack(spacing: Theme.Space.m) {
+                            VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                                Text(p.variantTitle).font(Theme.Font.body).foregroundStyle(.primary).lineLimit(1)
+                                if let d = p.description, !d.isEmpty {
+                                    Text(d).font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(2)
+                                }
+                            }
+                            Spacer(minLength: Theme.Space.s)
+                            if model.selectedID == p.id {
+                                ThemedIcon(Theme.Icon.done).font(Theme.Font.labelStrong).foregroundStyle(Theme.accent)
+                            }
+                        }
+                        .padding(.leading, Theme.Space.xl)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(model.selectedID == p.id ? .isSelected : [])
+                    .accessibilityIdentifier("launcher.preset.\(p.id)")
+                }
+            }
         }
     }
 
