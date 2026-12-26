@@ -146,9 +146,34 @@ test('the other live screen entries follow the screen-share module of the comput
   for (const id of ['unlock', 'open_screen']) {
     assert.match(sections, new RegExp("\\.visibility\\(this\\.screenVisibility\\(\\)\\)\\s*\\.id\\('machines\\.computer\\." + id + "'\\)"), id);
   }
-  assert.match(read('components/FoldInspectorPanel.ets'), /this\.onPopOutScreenWindow\(machine\)[\s\S]{0,60}?\.visibility\(this\.model\.screenShareAllowedFor\(machine\)[\s\S]{0,260}?fold\.workbench\.machine\.popout/);
+  assert.match(read('components/FoldInspectorPanel.ets'), /this\.onPopOutScreenWindow\(machine\)[\s\S]{0,60}?\.visibility\(this\.model\.screenShareAllowedFor\(machine\) \|\| this\.screenWindowIsFor\(machine\)[\s\S]{0,120}?fold\.workbench\.machine\.popout/);
   assert.match(read('pages/Index.ets'), /canPopOut: this\.workstation\.canPopOutWindowNow\(\) && this\.detailModel\.screenShareAllowedFor\(this\.inChatScreenRow\)/);
   for (const path of ['components/SettingsV2View.ets', 'components/SettingsDirectory.ets']) {
     assert.match(read(path), /odel\.screenShareModuleAllowed\(\) && (?:this\.)?model\.machines\.some/, path);
   }
+});
+
+test('only the computer whose screen window is open keeps its window button, not one with the same id on another hub', () => {
+  const read = path => readFileSync(new URL('../entry/src/main/ets/' + path, import.meta.url), 'utf8');
+  const matched = read('components/FoldInspectorPanel.ets').match(/  private screenWindowIsFor\(machine: ResourceRow\): boolean \{[\s\S]*?\n  \}/);
+  assert.ok(matched);
+  const Panel = new Function('return ' + stripTypeScriptTypes('class Panel {' + matched[0] + '}'))();
+  const panel = new Panel();
+  const machine = group => { const row = ResourceRow.from({ id: 'same-mac', manager: 'work' }, 'machine'); row.group = group; return row; };
+  const owner = id => ({ scope: () => JSON.stringify([id, 'work']) });
+  const owners = { 'hub-a': owner('hub-a'), 'hub-b': owner('hub-b') };
+  panel.detailModel = owners['hub-a'];
+  panel.model = { directoryOwnerFor: row => owners[row.group] };
+  Object.assign(panel, { screenWindowPoppedOut: true, screenWindowMachineId: 'same-mac', screenWindowScope: owners['hub-b'].scope() });
+  assert.equal(panel.screenWindowIsFor(machine('hub-b')), true, 'its own button still docks it');
+  assert.equal(panel.screenWindowIsFor(machine('hub-a')), false);
+  const other = machine('hub-b'); other.id = 'other-mac';
+  assert.equal(panel.screenWindowIsFor(other), false);
+  // A roster row that names no hub: a press acts for the chat shown, as togglePopOutWindow does.
+  panel.screenWindowScope = owners['hub-a'].scope();
+  assert.equal(panel.screenWindowIsFor(machine('')), true);
+  panel.screenWindowPoppedOut = false;
+  assert.equal(panel.screenWindowIsFor(machine('hub-a')), false);
+  assert.match(read('components/ShellFoldWorkbenchHost.ets'), /screenWindowScope: this\.floatWindow\.screenSubWindowScope/);
+  assert.match(read('platform/NativeFloatWindow.ets'), /this\.screenSubWindowScope = screenDesc\?\.scope \|\| ''/);
 });

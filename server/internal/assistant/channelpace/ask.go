@@ -31,7 +31,8 @@ func (e *Retry) Unwrap() error { return e.err }
 // Cause returns the transient error the root wraps in its delivery retry type.
 func (e *Retry) Cause() error { return e.err }
 
-// EndedAskFor is how long a reply to a text ask that ended elsewhere is still read as a late answer to it.
+// EndedAskFor is how long a reply to a text ask that ended elsewhere is still read as a late answer to it, also while an ask
+// from before it waits.
 const EndedAskFor = 10 * time.Minute
 
 // AskBook is the locked channel ask state plus the hub and reply effects AnswerAsk needs. Lock/Unlock bracket the
@@ -49,8 +50,8 @@ type AskBook interface {
 	NoteEndedLocked(*channel.Ask)
 	SaveStateLocked(ctx context.Context) error
 	BindingCurrent(Binding) bool
-	LastEnded(id string) (ask *channel.Ask, at time.Time, ok bool)
-	DeleteLastEnded(id string)
+	EndedAsks(id string) []*channel.Ask    // that ended just now without being answered in the channel
+	ForgetEnded(id string, a *channel.Ask) // nil: all of them
 	Now() time.Time
 	PendingIDs(ctx context.Context) map[string]time.Time
 	ResolveAt(ctx context.Context, ch, askID string, r proto.Resolution, action string, expected *time.Time) (assistantwire.InteractionResolveReceipt, error)
@@ -114,7 +115,10 @@ func AnswerAsk(ctx context.Context, b AskBook, binding Binding, m channel.Messag
 	var a *channel.Ask
 	for _, x := range b.Asks() {
 		switch away := !x.AwayAt.IsZero(); {
-		case x.Channel != id || (x.Later || away) && !channel.ReadsAsAnswer(x, text):
+		case x.Channel != id:
+		case x.Refused != "" && !away && !channel.ReadsAsAnswer(x, text):
+			a = nil // an ordinary message: the owner saw this card last, so the words are for no question from before it
+		case (x.Later || away) && !channel.ReadsAsAnswer(x, text):
 		case away && len(m.Images)+len(m.Files) > 0:
 			a = nil // the conversation gets it, with what it carries: it was not meant for an earlier question either
 		default:
@@ -123,6 +127,22 @@ func AnswerAsk(ctx context.Context, b AskBook, binding Binding, m channel.Messag
 	}
 	if len(b.Asks()) != n || changed {
 		_ = b.SaveStateLocked(ctx)
+	}
+	if late := lateFor(b, id, text, a); a != nil && len(late) > 0 { // it must not reach a, asked before what it is for
+		if len(m.Images)+len(m.Files) > 0 {
+			b.Unlock()
+			return false, nil
+		}
+		said := i18n.T(l, "assistant-channels_plugin.answered_elsewhere")
+		if waits := channel.StillAsks(l, a); waits != "" && a.AwayAt.IsZero() {
+			said += "\n\n" + i18n.T(l, "assistant-channels_plugin.earlier_waits", i18n.Args{"question": i18n.Verbatim(waits)})
+			b.ForgetEnded(id, nil) // told what the next reply answers: nothing that ended comes before it
+		} else {
+			forgetLatest(b, id, late)
+		}
+		b.Unlock()
+		reply(said)
+		return true, nil
 	}
 	if a == nil {
 		b.Unlock()
@@ -145,7 +165,6 @@ func AnswerAsk(ctx context.Context, b AskBook, binding Binding, m channel.Messag
 			return true, err
 		}
 	}
-	b.DeleteLastEnded(id) // this reply answers one still waiting: an ask that ended before it is past
 	// A question ask can sit at its final step while it is otherwise still pending: after a crash between ReadAnswer
 	// and its resolve, or while the final resolve is still in flight. ReadAnswer only says "answer it in the app"
 	// there, so step its last question back first, letting this reply finish it.
@@ -162,6 +181,7 @@ func AnswerAsk(ctx context.Context, b AskBook, binding Binding, m channel.Messag
 	var nextQuestion string
 	if !done && again == "" {
 		nextQuestion = channel.QuestionText(l, a, a.Step)
+		a.At = b.Now() // asked now: what ended before this is not what a number answers
 	}
 	_ = b.SaveStateLocked(ctx)
 	b.Unlock()
@@ -187,9 +207,7 @@ func AnswerAsk(ctx context.Context, b AskBook, binding Binding, m channel.Messag
 	left := !receipt.OK && (receipt.Reason == assistantwire.InteractionResolveReasonUnreadable || receipt.Status == "pending")
 	if err == nil {
 		b.SetAsks(slices.DeleteFunc(b.Asks(), func(x *channel.Ask) bool { return sameOccurrence(x) && !left }))
-		if e, _, ok := b.LastEnded(id); ok && e.ID == a.ID && e.CreatedAt.Equal(a.CreatedAt) {
-			b.DeleteLastEnded(id) // answered here: interaction.ended came before the resolve returned
-		}
+		b.ForgetEnded(id, a) // answered here: interaction.ended came before the resolve returned
 	} else {
 		// The answer never reached the hub: keep the ask so the owner can send it again, instead of losing a
 		// multi-question ask's answers so far. ReadAnswer took its last question's answer and moved Step on; step back
@@ -202,6 +220,9 @@ func AnswerAsk(ctx context.Context, b AskBook, binding Binding, m channel.Messag
 		if x.Channel == id && x.AwayAt.IsZero() && !sameOccurrence(x) {
 			more++
 		}
+	}
+	if err == nil { // else the owner is asked to send it again
+		forgetUnneeded(b, id)
 	}
 	_ = b.SaveStateLocked(ctx)
 	b.Unlock()
@@ -221,18 +242,47 @@ func AnswerAsk(ctx context.Context, b AskBook, binding Binding, m channel.Messag
 	return true, err
 }
 
-// AnsweredElsewhere reports whether text reads as a late reply to the channel's latest ask that ended elsewhere. When
-// it does, the owner is told so and the words do not go into the conversation as a new message; any other message
-// forgets that ask.
+// An ask that ended just now protects the channel's asks from before it: a reply that reads as its answer must reach none of
+// them. That lasts for EndedAskFor, until the owner is told of it or of what the next reply answers, or no ask is left to
+// protect (forgetUnneeded).
+
+// lateFor is the asks of the channel that ended just now and that text reads as the answer to. With waits, an ask still in the
+// book that would take text, only those asked after waits.
+func lateFor(b AskBook, id, text string, waits *channel.Ask) []*channel.Ask {
+	return slices.DeleteFunc(b.EndedAsks(id), func(e *channel.Ask) bool {
+		return waits != nil && !e.At.After(waits.At) || !channel.ReadsAsAnswer(e, text)
+	})
+}
+
+// forgetLatest forgets the one of late that was asked last: the owner was just told of it, and what else ended is still not
+// what the next reply answers.
+func forgetLatest(b AskBook, id string, late []*channel.Ask) {
+	b.ForgetEnded(id, slices.MaxFunc(late, func(x, y *channel.Ask) int { return x.At.Compare(y.At) }))
+	forgetUnneeded(b, id)
+}
+
+func forgetUnneeded(b AskBook, id string) {
+	if !slices.ContainsFunc(b.Asks(), func(x *channel.Ask) bool { return x.Channel == id }) {
+		b.ForgetEnded(id, nil)
+	}
+}
+
+// AnsweredElsewhere reports whether text reads as a late reply to one of the channel's asks that ended elsewhere just now,
+// while no ask in the book would take it. When it does, the owner is told so and the words do not go into the conversation as
+// a new message; with a picture or a file they do.
 func AnsweredElsewhere(ctx context.Context, b AskBook, id string, m channel.Message, text string, reply func(string)) bool {
 	b.Lock()
-	e, at, ok := b.LastEnded(id)
-	b.DeleteLastEnded(id)
-	fresh := ok && b.Now().Sub(at) < EndedAskFor
-	b.Unlock()
-	if !fresh || len(m.Images) > 0 || len(m.Files) > 0 || !channel.ReadsAsAnswer(e, text) {
-		return false
+	late := lateFor(b, id, text, nil)
+	told := len(late) > 0 && len(m.Images)+len(m.Files) == 0
+	switch {
+	case told:
+		forgetLatest(b, id, late)
+	case len(late) == 0:
+		forgetUnneeded(b, id)
 	}
-	reply(i18n.T(b.BotLang(ctx), "assistant-channels_plugin.answered_elsewhere"))
-	return true
+	b.Unlock()
+	if told {
+		reply(i18n.T(b.BotLang(ctx), "assistant-channels_plugin.answered_elsewhere"))
+	}
+	return told
 }

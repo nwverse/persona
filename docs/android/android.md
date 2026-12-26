@@ -484,10 +484,14 @@ does on its own), so that one is a tap away and says what it needs. The web's si
 same rows (docs/protocol/protocol.md "Personal Agent source status", `bot`).
 
 - **Where**: on top of the Agents list, under Needs you and above Pinned and the computers, on the phone's page, in the
-  separate list and in the merged sidebar. It ships hidden, as every new entry (`docs/architecture/core-ui-governance.md`):
-  **Settings › Appearance › Interface layout › Other pages › Agents › Agents list › Bots › Show**, once for phones and once
-  for wide windows, stored on the hub (`core/agents.directory-bots`, `SecondaryAction.DirectoryBots`, Android only; Show
-  or Hide, since it has a place of its own). A hub that does not know the entry yet keeps it hidden.
+  separate list and in the merged sidebar.
+- **When it is shown (#42489)**: while one of the computers lists a bot's chat among its Agents, so for people who have bots
+  and use their engine in Persona, with nothing to set up. The hub decides it in the answer the app reads when it connects
+  (docs/protocol/protocol.md "Optional UI placements"); without a bot, and on a hub before #42489, it is hidden. **Settings ›
+  Appearance › Interface layout › Other pages › Agents › Agents list › Bots** says what holds now, and Show or Hide there wins
+  over that default from then on, once for phones and once for wide windows, stored on the hub
+  (`core/agents.directory-bots`, `SecondaryAction.DirectoryBots`, Android only; no More and no order, since it has a place of
+  its own). Restore goes back to the default.
 - **Rows** (`AgentsBots.kt`, drawn by `AgentBotRow`): the bot's letter on its own hue with its agent's mark, its name, and
   one line of what matters now: the question it asks (else Needs you), Working, Paused, Offline when its computer is out of
   reach, or its newest words (else what it is for). At the end how many of its items need the user, else when it was last
@@ -510,7 +514,7 @@ same rows (docs/protocol/protocol.md "Personal Agent source status", `bot`).
   runs stay folded under the Home Chat rather than unfolding.
   Until the bots are loaded, or when a bot has no row in the section (its computer is filtered out, a search matches its
   chat words instead of its name, History, or the Agent console's Running view), its chat stays reachable in the list. While
-  the Bots section is hidden (the default), or whenever a bot session remains in the list (including non-home bot chats and
+  the Bots section is hidden, or whenever a bot session remains in the list (including non-home bot chats and
   search results, and in the Forward sheet), its row draws a neutral **Bot** tag (`JTag` with decorative
   `PersonaIcons.personalAgents`, localized in `en`, `zh-Hans`, `ja`, spoken by TalkBack). Search matches `Session.bot.name`
   as well as the session's title so a bot's chat is found either way.
@@ -3363,6 +3367,7 @@ The same card and rules as the web's (#3434, `web/src/lib/workflows.ts`): the ru
 
 Same as iOS (`docs/apple/ios.md` ("Translation")) / web (`docs/web/web.md`): Auto-translate uses hub model purpose translate for content not in target (default Simplified Chinese). Mail default on, selected Lark chats default none, others' messages only.
 
+- Switched off by the owner (model purpose `translate`, `docs/assistant/model-config.md` "Switching off"): each chat reads `TranslationTransport.switchedOff` as it opens (`ReplyTranslationManager.readSwitch`) and notes a 409 `model_switched_off`; replies then have no Translate in the footer or the menu unless one is showing, and a mail shows its original without an error. The switch itself is on the web.
 - Local settings survive hub change/re-pair: `TranslationSettings` / `TranslationPrefs` core:contracts, targets same assistantwire/inbox.go TranslateLanguages, unknown defaults; `StoredTranslationSettings` App SharedPreferences persona-translate, iOS translate.* keys, selected chat names JSON, malformed empty.
 - Sync: `WiredDeviceSettings` reads device prefs translate on each connect (`GET /api/v1/devices/{id}/prefs`), sends PUT translate if local enabled/target/mail differ, all 3 including false; sends on changes, unreadable hub treated absent; failed retries next change/connect (`syncTranslation`). Hub pretranslates new mail (`assistant/inbox_collect.go`) into item translations[target]. Selected Lark chats stay local.
 - `TranslationSettingsPage`: AI below Model configuration, target/Off summary; toggle, model translate summary/link, enabled target sheet, scope mail toggle/Lark N chats or No translation, selected rows with ✕. Picker selected first (even absent recently), pinned then recent via `ConnectorsManagement.larkChatChoices`: `/api/v1/lark/pinned` skip legacy, `/api/v1/lark/conversations?scope=chats&limit=60`, search name. Hide Lark section if `LocalLarkFeatures.chats` false. Demo explanation only.

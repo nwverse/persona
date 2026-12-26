@@ -969,10 +969,18 @@ anthropics/claude-code#97074). Anthropic documents no such weighting, so this is
 - **What changes**: live text arrives a content block at a time (an interactive Claude Code writes no partial messages); a long
   message (any message with its live snapshot) reaches the model inside Claude Code's own `<pasted_content>` wrapper, as a long
   message typed into an Agent's terminal does (the transcript readers drop it); an image is saved to a private file and the
-  message names its path; Claude Code's tmux variables are unset in the pane, so it is never taken for an Agent in tmux; queue-strip "Send now" and cancelling a queued message answer with an
-  error; permission mode and effort are start flags, so changing one resumes the conversation in a new process (as
+  message names its path; Claude Code's tmux variables are unset in the pane, so it is never taken for an Agent in tmux; queue-strip "Send now" answers with an
+  error, and a queued message can be taken back only before the bridge starts typing it (below); permission mode and effort are start flags, so changing one resumes the conversation in a new process (as
   `bypassPermissions` always has; a busy one finishes its turn first). Guests, meeting rooms, supervision rounds (`--resume-session-at`
   is print-only), plan mode, warm spares (none is warmed while the switch is on) and Codex keep running as before.
+- **Taking a waiting message back** (`tuisubmit/input_withdraw.go`): the bridge types one message at a time, so later ones wait in
+  it. It prints `{"type":"persona_input_waiting","waiting":[ids],"withdrawn":id}` as that changes, and the row lists the owner's
+  as `capabilities.queue_withdraw` with `queue_edit: false`. A withdrawal names one `client_msg_id`; it and the start of typing
+  share one lock, and its accepted file is deleted and it is settled as cancelled before the answer, so no later process
+  replays it; a file that cannot be deleted refuses the withdrawal. From the
+  first keystroke on the answer is `queue_taken`: Claude Code's own queue names no message, and Persona does not pull the whole
+  queue back and paste it again. The message that started the turn, a replay an earlier process left and a message to a bridge
+  older than this are never offered.
 - **Starts no message makes**: the manager also answers `claude_interactive` on `assistant.model`, so a process the node starts
   by itself (compacting a stopped conversation, resending what lost background tasks were doing after a restart) runs in the
   same kind of Claude Code as a send would start, and the next message does not restart it into the other kind.
@@ -1003,7 +1011,8 @@ anthropics/claude-code#97074). Anthropic documents no such weighting, so this is
   `TestFallbackThatCannotRunSaysNothing`, `TestALongInteractiveCommandStartsInTmux`, `TestATmuxThatRefusesToStartSaysWhy`,
   `TestTUIScriptQuotesEveryArgument`, `TestAMessageWithNoModelPickKeepsInteractive`,
   `TestInteractiveClaudeCodeDescendsFromTheBridge`, `TestTheInteractivePaneGetsThePrintModePWD`, `TestFallbackGetsThePrintModePWD`
-  (`node/assistant_tui_test.go`),
+  `TestInteractiveQueueWithdrawsOneMessageByID` (`node/assistant_tui_test.go`), `TestWithdrawnInputIsNeverTyped`, `TestWithdrawnInputIsNotReplayed`,
+  `TestInputBeingTypedCannotBeWithdrawn`, `TestWithdrawRacesTyping` (`tuisubmit/input_withdraw_test.go`),
   `TestSendParamsClaudeInteractive`, `TestClaudeInteractiveSetting` (`assistant/claude_interactive_test.go`).
 
 ## Next-message suggestions (#4644)
@@ -1252,12 +1261,15 @@ The apps draw web addresses only: a picture named by a path on a computer (`![al
 
 **Audience**: assistant owners (stable low-latency replies across restarts and hub updates) and server maintainers.
 
-Persona renders an assistant conversation's opening content — fixed instructions, supervision policy (including direction notes), tone card, and optional router system prompt — once at conversation creation and persists it as a single versioned `opening_freeze` record on the conversation's `node_sessions` state (`server/internal/node/assistant/opening_freeze.go`, `server/internal/db/node_sessions.go`).
+Persona renders an assistant conversation's opening content — fixed instructions, supervision policy (including direction notes), tone card, optional router system prompt, the always-loaded tool list and, for Antigravity, the skill list — once per conversation and persists it as a single versioned `opening_freeze` record on the conversation's `node_sessions` state (`server/internal/node/assistant/opening_freeze.go`, `server/internal/db/node_sessions.go`).
 
 - **Shared directory files stay constant**: `assistant.prepare` writes the directory's latest rendered instructions into dot-prefixed `.persona-assistant-prepared-claude.md` and `.persona-assistant-prepared-agents.md`, removes Persona-generated `.claude/rules/persona-assistant-*.md` and `.agents/rules/persona-assistant-*.md` chunks (leaving user-owned rule files untouched), and writes only the short constant `SharedAssistantStub` to shared `CLAUDE.md` and `AGENTS.md`. Updating devices, connectors, phone tools, extensions, or hub prompts can no longer invalidate another conversation's prefix cache or duplicate instructions across shared files and per-session channels.
 - **Per-runtime delivery**: Claude receives the frozen system layer via `--append-system-prompt` (switching to `--append-system-prompt-file` above 64 KiB on Unix or 2 KiB on Windows); Codex receives it via `developerInstructions` on both `thread/start` and `thread/resume`; runtimes declaring `caps.supervision_policy` (Antigravity, Kiro, OpenCode, Pi) receive it out of band through `supervision_instructions` (Antigravity spills past 48 KB into `p2/`, `p3/`, ... subdirectories passed via `additionalDirectories`); runtimes without `caps.supervision_policy` receive the frozen fixed instructions via turn context.
 - **No instruction-change restarts**: every later send, resume, eviction, process restart, node restart, or hub upgrade restores the saved `opening_freeze` record byte-for-byte. The old `InstructionsDigest` / `InstructionsStale` instruction-change restart check is deleted; only granted-skill `--allowedTools` changes (`NoAskStale`) still trigger a fresh Claude process.
 - **Compaction-only replacement & legacy compatibility**: only context compaction (`MarkOpeningCompacted`, triggered by Claude `compact_boundary`, Codex `thread/compacted` / `contextCompaction`, or Antigravity compaction) sets `needs_refresh = true` so the next start, resume, or send replaces the record with the current version and increments its monotonic `revision`. New conversations always start on the current version. Legacy conversations without an `opening_freeze` record continue on existing behavior until their first compaction adopts and freezes revision `1`. Guests and visitors never hold an `opening_freeze` record. Older nodes omitting `opening_freeze` preserve the persisted record on conflict merge.
+- **Tools**: the record keeps the first non-empty `tools/list` result and `initialize` instructions the conversation's `personad mcp` sent, as the exact JSON text (`tool_list`, with the catalog digest it was captured at), and every later process answers with those bytes (`server/internal/mcpserver/opening_list.go`, `server/internal/node/mcp_tools_changes.go`). It is fixed with the first message, since nothing reached the model before. Search and calls always use the current catalog: a new or changed tool is found through `persona_tools_search` and called through `persona_tool_call`, and calling a removed tool the list still names returns an error that says so. A list without `persona_tool_call` is not frozen, because a tool added later could not be reached. Supervision rounds, routines, guests, visitors and programs that take the tools unfolded keep their own live lists. The node and the manager authorize every call as before; the frozen list grants nothing.
+- **Skills**: Claude Code and Codex keep the first skill list in their own transcript and append later changes as a new message, so nothing is stored for them. Antigravity builds the list into its system prompt again on every turn. For it the record keeps the rendered names, descriptions and paths (`skill_list`), which go out with `supervision_instructions`, and the companion hides the shared directory from agy's own listing for that conversation. `SKILL.md` files stay the live ones and are read on use. Remote Antigravity agents cannot read this computer's files, so no list is recorded for them.
+- **No catalog-change restarts**: a send no longer asks for the catalog or replaces a process because it changed, and a conversation with a record gets no `notifications/tools/list_changed`. A process is still replaced when it listed no Persona tools at all (#35070), before the first message, and, if the list differs, on the first idle send after a compaction. When the catalog check of that send fails, the message goes in on the old list and the whole record waits for the next idle send.
 - **Immediate rules ride the live snapshot**: rules that must reach an already-running conversation before compaction (tone card edits/removals in both standard and direct contexts, rulebook corrections, and direction-note edits/removals for leaders) are carried in deduplicated `<persona-context>` snapshot sections rather than mutating the frozen opening. Both direction notes (for leaders) and tone cards (once a tone card set exists) emit a fixed cleared notice under the same section heading when emptied so removals override earlier frozen opening content even after a node restart. `.persona-supervision.md` is always kept written and up to date on disk so frozen guided-slim or direct main conversations remain readable if slim/direct instructions are later turned off.
 
 Consecutive supervision messages for one task can reuse decisions in the same live Assistant process.
@@ -2728,7 +2740,7 @@ operation then read as accepted and the bubble waited for the transcript and wen
   | In doubt | the time ran out, or the link dropped while it went (`relayInDoubt`) | queued | looked for in the conversation, then tried again under the same `once_id` (#10690) |
   | Not now | a node error with no code, `internal`, `machine_offline` (also in the shapes the bus and the manager's own computers give it), `node_closed` | queued | stays queued |
   | Not now, by a code | `busy`, `adapter_busy`, `compacting`, `runtime_away`, `assistant_control_failed`, `adapter_timeout`, `adapter_unavailable`, `adapter_revision_mismatch`, `handover`, `node_restarting`, `deadline` | returned to the sender until decision 1 of #11393 is answered | stays queued |
-  | The owner fixes the setup | `claude_missing`, `launcher_missing`, `no_device`, `node_outdated` (the manager's devices layer answers it before the node is reached), the conversation's model pick that cannot run there (`launcher_out_of_scope`, `launcher_own_service`, `launcher_other_kind`, `assistant_launcher_profile_switch`), and every other refusal of an external launcher's connection (`adapter_disabled`, `adapter_credentials_missing`, `adapter_config_conflict` and the rest of `relayAdapterSetupCodes`) | returned | stays queued and goes in once the setup is fixed |
+  | The owner fixes the setup | `claude_missing`, `launcher_missing`, `no_device`, `node_outdated` (the manager's devices layer answers it before the node is reached), the conversation's model pick that cannot run there (`launcher_out_of_scope`, `launcher_own_service`, `launcher_other_kind`, `assistant_launcher_profile_switch`), and every other refusal of an external launcher's connection (`adapter_disabled`, `adapter_credentials_missing`, `adapter_config_conflict` and the rest of `RelayAdapterSetupCodes`) | returned | stays queued and goes in once the setup is fixed; the owner, and each conversation that sent one, are told once (`recordSetupFailureLocked`) |
   | Gone | the conversation "is gone" | returned | dropped |
   | The manager's own | an error the manager raises without a code (a pick, model or connection that is gone or cannot be read) | returned | stays queued |
   | Refused for good | any other code, `assistant_supervision_runtime` included | returned | leaves delivery once, by its kind (below) |
@@ -4362,7 +4374,7 @@ conversationSpacesListed notes the space of each assistant conversation in machi
 other than the assistant's own is known at once; the store is written off the list's way (writeListedSpaces), so a store that does not answer
 holds up no list: while it is written, a conversation listed is told by the list. Only the assistant's own computers
 (spaceBackfillMachines) and the computer recorded when a conversation started (originByStart) may note a non-strict
-space; any other computer's row is accepted only when its space has strictPolicy (which only hides).
+space; any other computer's row is accepted only when its space has the strictest policy (which only hides).
 
 #### writeListedSpaces
 

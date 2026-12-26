@@ -57,6 +57,9 @@ func (s Setting) Get(ctx context.Context) (string, error) {
 	if s.backgroundActivity != nil {
 		_ = s.backgroundActivity.Reconcile(ctx, &state)
 	}
+	if s.bots.now() {
+		showBots(&state)
+	}
 	defaults, err := recommended(state)
 	if err != nil {
 		return "", err

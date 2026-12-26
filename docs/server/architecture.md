@@ -1453,6 +1453,11 @@ shrink — `internal/assistant` as the Manager control-plane business tree, the 
 freezes and the rolling-upgrade gates — is recorded in
 [Control-plane evolution](../architecture/control-plane-evolution.md) (#34788).
 
+**The root implementing a component's `Host` is a transitional pattern** (#42495). The entries below describe it because
+that is how packages left the root, but it is not the target: a `Host` method through which a component asks the root for
+a business decision moves to the owner of that decision, and the root is left with construction, registration, start and
+stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Domain-convergence guardrails").
+
 - **The platform base** (`server/internal/assistant/platform`, #22547) is what every component reaches the assistant
   through: `platform.Base`, sixteen methods a component needs of the assistant as a whole (the store, the request's
   language and the user's time zone, the hub's hello, a device or app call, the sessions and devices, publishing an
@@ -2970,10 +2975,13 @@ freezes and the rolling-upgrade gates — is recorded in
   make it stricter (`Tables.Usage`). `usage.go` moved with the codemod (`server/scripts/assistant_extract/sceneuse.map`
   has the replay command and the hand edits). A track's rules name their scenes and rules by wire names that stay in
   the root's `track_kinds.go`, which checks each rule against them when a kind or a track is saved: the library reads
-  them from the `Tables` the root builds from those maps (`usageTables`), never from a copy. An extension's grant
-  stays the root's `extensionGrant` in `extension_trust.go` (its `Hides` is the knowledge base's `DocGrant` and reads
-  the root's categories), which the library takes as a `Grant`; `policyOf`, which returns the root's `TrackPolicy`,
-  stays beside that type in `track_registry.go`. The root's aliases for the library's types and constants, `scenes`,
+  them from the `Tables` the root builds from those maps (`usageTables`), never from a copy. What an
+  extension may read is the library's value `Grant` (`grant.go`: `OwnerGrant`, `CategoryGrant`, the zero value for
+  none), which decides by itself what it covers (#42495). The root's `extensionGrant` in `extension_trust.go` only
+  carries one, built from the stored trust; its `Hides` is the knowledge base's `DocGrant`, which reads the root's
+  categories. A space's policy (`TrackPolicy`, `policy.go`) is the library's too: only `Tables.PolicyOf` and
+  `StrictPolicy` make one, its switches are read through predicates, and the root (`track_registry.go`, `health.go`)
+  reads the space's data and passes it in. The root's aliases for the library's types and constants, `scenes`,
   `usageTables` and the forwarders `usage` and `baseUsage` live in `track_kinds.go`, so the files that use them (among
   them `track_registry.go` and `track_settings_test.go`) keep their names. The root's usage tests stay in the root
   (they read its categories,

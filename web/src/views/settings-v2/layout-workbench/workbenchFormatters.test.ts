@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { beforeAll, describe, expect, it } from "vitest";
 import { initI18n, t } from "../../../i18n";
-import { getWorkbenchRegion, type WorkbenchManagementLink } from "../interface-layout-catalog";
+import { getWorkbenchRegion, limitConfigForScope, type WorkbenchManagementLink } from "../interface-layout-catalog";
 import type { LayoutHistoryEntry } from "../interface-layout-history";
 import {
   formatClients,
@@ -53,6 +53,27 @@ describe("workbenchFormatters", () => {
     for (const id of ["core/agents.history-actions", "core/agents.workspace-board-toolbar"]) {
       expect(getWorkbenchRegion(id)?.limitConfig, id).toBeUndefined();
     }
+  });
+
+  it("omits Web limit controls for surfaces without a More menu while keeping Harmony and Agents directory limits", () => {
+    for (const id of [
+      "core/conversation.task-tray",
+      "core/overview.header",
+      "core/inbox.list-toolbar",
+      "core/tasks.board-toolbar",
+    ]) {
+      const region = getWorkbenchRegion(id)!;
+      expect(limitConfigForScope(region, "web:regular"), `${id}@web:regular`).toBeUndefined();
+      expect(limitConfigForScope(region, "web:compact"), `${id}@web:compact`).toBeUndefined();
+    }
+    for (const id of ["core/inbox.list-toolbar", "core/tasks.board-toolbar"]) {
+      const region = getWorkbenchRegion(id)!;
+      expect(limitConfigForScope(region, "harmony:compact"), `${id}@harmony:compact`).toBeDefined();
+      expect(limitConfigForScope(region, "harmony:regular"), `${id}@harmony:regular`).toBeDefined();
+    }
+    const agentsDir = getWorkbenchRegion("core/agents.directory-actions")!;
+    expect(limitConfigForScope(agentsDir, "web:regular")).toBeDefined();
+    expect(limitConfigForScope(agentsDir, "web:compact")).toBeDefined();
   });
 
   it("formats history relative times, reasons, and multi-source summaries", () => {
