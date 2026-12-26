@@ -305,10 +305,10 @@ export struct ShellAssistantLabel {
   build() {
     Row({ space: 8 }) {
       Stack({ alignContent: Alignment.BottomEnd }) {
-        Image(this.look.avatarUri || $r('app.media.phone_persona_face')).width(38).height(38).objectFit(ImageFit.Cover).borderRadius(19)
+        Image(this.look.avatarUri || $r('app.media.phone_persona_face')).width(34).height(34).objectFit(ImageFit.Cover).borderRadius(17)
         if (Wire.has(this.row.data(), 'online')) Circle().width(10).height(10)
           .fill(Wire.bool(this.row.data(), 'online') ? Colors.positive : Colors.secondary)
-          .stroke(Colors.surface).strokeWidth(2)
+          .stroke(Colors.phoneDrawerSurface).strokeWidth(2)
       }
       Column({ space: 1 }) {
         Row({ space: 4 }) {

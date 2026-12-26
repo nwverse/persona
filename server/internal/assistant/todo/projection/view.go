@@ -1266,6 +1266,7 @@ func moments(f *Facts, now time.Time) []time.Time {
 		add(u.Add(inactiveAfter))
 	}
 	add(f.DecisionLaterUntil)
+	add(DecisionFreshnessNextChange(f, now))
 	if sv := f.Supervision; sv != nil && sv.Parked != nil {
 		add(sv.Parked.FollowUpAt)
 	}

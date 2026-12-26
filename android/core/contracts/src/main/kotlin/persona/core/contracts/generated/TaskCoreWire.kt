@@ -377,6 +377,16 @@ data class TaskSummary(
      */
     val needs: CoreTaskNeeds? = null,
     /**
+     * Server-owned decision freshness group for an open owner decision: current or recheck
+     * (assistantwire.DecisionFreshness). Absent on closed or non-decision rows and from older managers; clients fall
+     * back to their local rule.
+     */
+    val freshness: String? = null,
+    /**
+     * Stable reason code behind freshness (needs_recheck_age, source_expired, lifecycle_state, aged).
+     */
+    @SerialName("freshness_reason") val freshnessReason: String? = null,
+    /**
      * The collaboration-role pipeline projection while that Labs switch is on; absent while it is off.
      */
     @SerialName("role_pipeline") val rolePipeline: RolePipelineSummary? = null,
