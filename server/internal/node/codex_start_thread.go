@@ -200,9 +200,6 @@ func (t *codexPreparedThread) sendFirst(ctx context.Context, text string, began 
 	})
 }
 
-// putAway forgets a thread that was archived just now, or whose archive Codex did not answer.
-func (t *codexPreparedThread) putAway() { t.path = ""; t.discard() }
-
 func (t *codexPreparedThread) discard() {
 	c := t.server
 	c.mu.Lock()

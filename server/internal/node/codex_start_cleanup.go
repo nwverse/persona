@@ -200,7 +200,8 @@ func (n *Node) closeFailedCodexStart(ctx context.Context, start codexAbandonedSt
 		return codexstart.ErrUsed // something is under way in it, such as a Clear Context that starts it again here
 	}
 	defer unlock()
-	return codexstart.CloseUnused(ctx, start.leaf(), ports, func() bool { return start.used(n) }, start.thread.putAway)
+	return codexstart.CloseUnused(ctx, start.leaf(), ports, func() bool { return start.used(n) },
+		func() { start.thread.path = ""; start.thread.discard() }) // it was archived just now, or Codex did not answer
 }
 
 func (n *Node) deleteFailedAgent(session, pane string) {

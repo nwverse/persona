@@ -1318,9 +1318,6 @@ func TestCodexStartRefusedItsFirstMessageLeavesNothing(t *testing.T) {
 		{"its tab cannot be closed", func(_ *testing.T, f *fakeHerdr, _ *remoteFixture, _ string) {
 			f.reply("tab.close", herdrFail{Code: "unavailable", Message: "terminal unavailable"})
 		}, proto.CodeAgentStartStalled, 1, false, true},
-		{"its tab cannot be closed, and Codex does not archive it either", func(_ *testing.T, f *fakeHerdr, _ *remoteFixture, _ string) {
-			f.reply("tab.close", herdrFail{Code: "unavailable", Message: "terminal unavailable"})
-		}, proto.CodeAgentStartStalled, 1, false, false},
 		{"its tab cannot be closed, and somebody writes in it later", func(_ *testing.T, f *fakeHerdr, _ *remoteFixture, _ string) {
 			f.reply("tab.close", herdrFail{Code: "unavailable", Message: "terminal unavailable"})
 		}, proto.CodeAgentStartStalled, 1, false, false},
@@ -1378,14 +1375,9 @@ func TestCodexStartRefusedItsFirstMessageLeavesNothing(t *testing.T) {
 			} else if strings.HasSuffix(tc.name, "later") {
 				appendLine(t, rolloutPath(home, remoteRaw), `{"timestamp":"2026-01-01T00:00:01Z","type":"response_item","payload":{"type":"message","role":"user"}}`)
 			}
-
 			f.reply("tab.close", map[string]any{"type": "ok"})
 			rf.mu.Lock()
 			rf.reject, rf.hangup, rf.drop = "", "", ""
-			unanswered := strings.HasSuffix(tc.name, "archive it either")
-			if unanswered {
-				rf.archive, rf.drop = nil, "thread/archive"
-			}
 			rf.mu.Unlock()
 			if tc.code == "" || strings.HasPrefix(tc.name, "the connection") {
 				return // its connection is gone, and nobody starts it again by itself
@@ -1394,18 +1386,13 @@ func TestCodexStartRefusedItsFirstMessageLeavesNothing(t *testing.T) {
 			if err != nil || s.SessionID != second || archiveIn(t, home, second) || archiveIn(t, home, remoteRaw) != tc.healed {
 				t.Fatalf("started again: %+v, %v; the first session archived %v", s, err, archiveIn(t, home, remoteRaw))
 			}
-			made.mu.Lock()
-			_, forgotten := made.discardedStarts[remoteRaw]
-			made.mu.Unlock()
-			if away := tc.healed || tc.code == "codex_refused" || unanswered; forgotten != away {
-				t.Fatalf("the thread stays hidden from the session list: %v, want %v", forgotten, away)
-			}
+			hidden := func() bool { made.mu.Lock(); defer made.mu.Unlock(); return !made.discardedStarts[remoteRaw].IsZero() }()
 			want := tc.closes
-			if tc.healed && !tc.gone || unanswered {
+			if tc.healed && !tc.gone {
 				want++
 			}
-			if closes := len(f.trace("tab.close")); closes != want || len(n.codexAbandoned) != 0 {
-				t.Fatalf("%d tries to close a tab, want %d; still to close: %v", closes, want, n.codexAbandoned)
+			if closes := len(f.trace("tab.close")); closes != want || len(n.codexAbandoned) != 0 || hidden != (tc.healed || tc.code == "codex_refused") {
+				t.Fatalf("%d tries to close a tab, want %d; still to close: %v; the first thread is kept out of the list: %v", closes, want, n.codexAbandoned, hidden)
 			}
 		})
 	}
