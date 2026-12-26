@@ -164,16 +164,16 @@ func launcherModelsOf(h *runtimeConn, name string) (proto.LauncherModels, bool) 
 
 // runtimeStartParams are what session.start passes to a runtime.
 type runtimeStartParams struct {
-	Cwd, Prompt, Launcher         string
-	Model, PermissionMode, Effort string
-	PlanThen                      string // mode after approval for a Claude Desktop plan start
-	Orchestrator                  *proto.OrchestratorConfig
-	ModelSource                   modelhttp.Source
-	ClientMsgID                   string
-	Images                        []proto.Image
-	WorkspaceID                   string // a space of the runtime's to start in (one of its sessions' space_id)
-	DesktopProjectID              string // the exact native desktop project selected in the project board
-	Resume                        string // the Claude session to take over and continue (caps.resume)
+	Cwd, Prompt, Launcher                string
+	Model, PermissionMode, Effort, Title string // Title: explicit caller-supplied session title (omitted for placeholders)
+	PlanThen                             string // mode after approval for a Claude Desktop plan start
+	Orchestrator                         *proto.OrchestratorConfig
+	ModelSource                          modelhttp.Source
+	ClientMsgID                          string
+	Images                               []proto.Image
+	WorkspaceID                          string // a space of the runtime's to start in (one of its sessions' space_id)
+	DesktopProjectID                     string // the exact native desktop project selected in the project board
+	Resume                               string // the Claude session to take over and continue (caps.resume)
 	// SessionID: the id the hub named for a new session (session.start's session_id, #8130): the manager finds a
 	// start whose answer it lost by it. A runtime that can give its session that id does (Paseo); one that cannot
 	// picks its own, and the manager looks among the sessions Persona started instead (started_by_persona).
