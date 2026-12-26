@@ -712,6 +712,83 @@ test('MathMarkdown isolates dollar signs per table cell and ignores 4-space inde
   // A 4-space indented ``` inside a real fence does not close the fence.
   const nestedIndentedClose = '```\n    ```\n$x^2$\n```';
   assert.equal(rewriteMathMarkdown(nestedIndentedClose), nestedIndentedClose);
+
+  // Pipe-free paragraph line ends table mode (matching Markdown.ts), so following $|x|$ still rewrites.
+  const tableThenParagraphThenMath = '| a | b |\n|---|---|\n| 1 | 2 |\nNote:\n$|x|$ holds';
+  assert.equal(
+    rewriteMathMarkdown(tableThenParagraphThenMath),
+    `| a | b |\n|---|---|\n| 1 | 2 |\nNote:\n${img('|x|')} holds`
+  );
+
+  // Pipes inside backtick code spans stay in the same table cell (matching Markdown.ts), so trailing math rewrites.
+  const codeSpanPipeCell = '| Code | Notes |\n|---|---|\n| `x|y` and $z^2$ | ok |';
+  assert.equal(
+    rewriteMathMarkdown(codeSpanPipeCell),
+    `| Code | Notes |\n|---|---|\n| \`x|y\` and ${img('z^2')} | ok |`
+  );
+
+  // List-nested fences (2-space opener with 4-space closer, or 4-space nested fence) open and close cleanly.
+  const listFenceMixedIndent = '- item\n  ```ts\n  const x = $a$;\n    ```\nAfter $x^2$';
+  assert.equal(
+    rewriteMathMarkdown(listFenceMixedIndent),
+    `- item\n  \`\`\`ts\n  const x = $a$;\n    \`\`\`\nAfter ${img('x^2')}`
+  );
+  const listFourSpaceFence = '1. item\n    ```ts\n    const x = $a$;\n    ```\nAfter $x^2$';
+  assert.equal(
+    rewriteMathMarkdown(listFourSpaceFence),
+    `1. item\n    \`\`\`ts\n    const x = $a$;\n    \`\`\`\nAfter ${img('x^2')}`
+  );
+
+  // Spaced thematic breaks (* * * / - - -) must not create a list-indent context.
+  const ruleThenIndentedFence = '* * *\n    ```ts\nAfter $x^2$';
+  assert.equal(
+    rewriteMathMarkdown(ruleThenIndentedFence),
+    `* * *\n    \`\`\`ts\nAfter ${img('x^2')}`
+  );
+  const dashRuleThenIndentedFence = '- - -\n    ```ts\nAfter $x^2$';
+  assert.equal(
+    rewriteMathMarkdown(dashRuleThenIndentedFence),
+    `- - -\n    \`\`\`ts\nAfter ${img('x^2')}`
+  );
+
+  // An unclosed list-nested fence ends when a dedented line terminates the list item.
+  const unclosedListFence = '1. item\n    ```ts\n    const x = $a$;\nAfter $x^2$';
+  assert.equal(
+    rewriteMathMarkdown(unclosedListFence),
+    `1. item\n    \`\`\`ts\n    const x = $a$;\nAfter ${img('x^2')}`
+  );
+  // A dedented ``` after an unclosed list fence ends the list item and opens a top-level fence.
+  const dedentedFenceAfterList = '1. item\n    ```ts\n    const x = $a$;\n```\n$x^2$';
+  assert.equal(rewriteMathMarkdown(dedentedFenceAfterList), dedentedFenceAfterList);
+
+  // Escaped-pipe and code-span-only lines do not continue or open tables (matching Markdown.ts hasTableSeparator).
+  for (const breaker of ['Note \\| text', 'Note \\|', 'Use `a|b`', 'Use `a\\|b`']) {
+    const md = `| a | b |\n|---|---|\n| 1 | 2 |\n${breaker}\n$|x|$`;
+    assert.equal(
+      rewriteMathMarkdown(md),
+      `| a | b |\n|---|---|\n| 1 | 2 |\n${breaker}\n\`\`\`math\n|x|\n\`\`\``,
+      `table breaker: ${breaker}`
+    );
+  }
+  // Display math with only escaped pipes right after a table terminates the table instead of rewriting as a row.
+  assert.equal(
+    rewriteMathMarkdown('| a | b |\n|---|---|\n| 1 | 2 |\n$\\|x\\|$'),
+    '| a | b |\n|---|---|\n| 1 | 2 |\n```math\n\\|x\\|\n```'
+  );
+  // Escaped-pipe and code-span-only lines before a single-column delimiter row do not open a phantom table.
+  for (const fakeHeader of ['Note \\| text', 'Note \\|', 'Use `a|b`']) {
+    const md = `${fakeHeader}\n|---|\n$|x|$`;
+    assert.equal(
+      rewriteMathMarkdown(md),
+      `${fakeHeader}\n|---|\n\`\`\`math\n|x|\n\`\`\``,
+      `non-table header: ${fakeHeader}`
+    );
+  }
+  // An unescaped trailing pipe after an even number of backslashes still continues the table.
+  assert.equal(
+    rewriteMathMarkdown('| a | b |\n|---|---|\n| 1 | 2 |\nNote \\\\|\n| $p\\|q$ | $r$ |'),
+    `| a | b |\n|---|---|\n| 1 | 2 |\nNote \\\\|\n| ${img('p\\|q')} | ${img('r')} |`
+  );
 });
 
 test('MarkdownRenderCache blocks percent-encoded/query rawfile traversals, validates matte buffer bounds, and encodes lone surrogates as U+FFFD in sha256Hex', async () => {
