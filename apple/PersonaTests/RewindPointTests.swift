@@ -394,6 +394,31 @@ struct RewindPointTests {
         }
     }
 
+    /// The chat shows another conversation before a rewind is answered, or while the list leaves for a branch: both stay with
+    /// the conversation they were asked for.
+    @Test func whatWasAskedStaysInItsConversationWhenTheChatMovesOn() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "rewind-target-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let app = AppModel(stateFolder: folder), menu = MessageMenu()
+        let other = SessionKey(machineID: "box", sessionID: "other")
+        var forked: [SessionKey] = []
+        func show(_ key: SessionKey) { // as the chat binds its menu
+            menu.shows(key, viewing: nil, readOnly: false)
+            menu.edit = { app.putIntoComposer(key, $0) }
+            menu.fork = { _ in forked.append(key) }
+        }
+        app.drafts[other] = "Half a thought"
+        show(Self.key)
+        let hub = RewindPointSheet.hub(app, Self.key), fork = menu.branching(from: Self.key)
+        show(other)
+        hub.compose("Book the second hotel")
+        #expect(app.drafts[Self.key] == "Book the second hotel")
+        #expect(app.drafts[other] == "Half a thought")
+        fork?("supA#0")
+        #expect(forked == [Self.key])
+        #expect(menu.branching(from: Self.key) == nil) // tapped in a sheet already leaving
+    }
+
     /// The bar is as wide as its actions, for a message the chat's own list does not hold too.
     @Test func theBarCountsTheActionsItShows() throws {
         let menu = MessageMenu()

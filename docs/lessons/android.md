@@ -1,5 +1,13 @@
 # Lessons: Android
 
+## A task read receipt can change without changing activity (#42022)
+
+Overview reads the narrow task list. A seen mark on the detail alone left completions in Unread after a refresh.
+Read `seen_at` even when `updated_at` is unchanged. If a previously known mark disappears from the summary, an
+older manager may have omitted it. Use the bounded detail read to distinguish that case from an explicit undo.
+Only the full task revision validates both windows. A 304 for the active page still requires the closed rows.
+Check both directions with the same completion time, then finish the task again after the mark.
+
 ## Check the source again when switching workspace or restoring a recent folder (#42023)
 
 Two engines can report the same launcher name or working directory. Switching back to a folder can clear the workspace
