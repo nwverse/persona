@@ -236,7 +236,7 @@ export class HealthHistoryModel {
 
   async exportDataset(
     dataset: HealthHistoryDataset = this.dataset,
-    query: Pick<HealthHistoryQuery, 'after' | 'limit' | 'types'> = {}
+    query?: HealthHistoryQuery
   ): Promise<HealthHistoryExportResult | undefined> {
     const client = this.client;
     if (!client || client.demo) return undefined;

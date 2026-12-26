@@ -1,4 +1,5 @@
 import type { ChildCard } from '../core/ChildCards';
+import { plainPreview } from '../core/AgentRowPreview';
 import { LengthMetrics } from '@kit.ArkUI';
 import type { CollaborationCall } from '../core/CollaborationTranscript';
 import { collaborationRoleLabel } from '../core/CollaborationRoles';
@@ -683,7 +684,7 @@ export struct ChildSessionCard {
     return status === 'running' ? Colors.working : status === 'failed' ? Colors.danger : status === 'stopped' ? Colors.secondary : Colors.positive;
   }
   private subtitleText(): string {
-    const parts = [this.card.agent, this.card.model, this.card.lastText].filter((part: string) => !!part);
+    const parts = [this.card.agent, this.card.model, plainPreview(this.card.lastText)].filter((part: string) => !!part);
     return parts.length === 0 && this.card.status === 'running' ? tr('subagent_starting') : parts.join(' · ');
   }
 

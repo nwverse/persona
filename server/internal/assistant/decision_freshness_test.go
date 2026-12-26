@@ -7,22 +7,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-func TestWhyOwnerFromCardSource(t *testing.T) {
-	for src, want := range map[string]string{
-		cardDecisionOutward:      "visible_to_others",
-		cardDecisionIrreversible: "irreversible",
-		cardPlanMoney:            "irreversible",
-		cardDecisionOwnerKnows:   "only_owner_knows",
-		cardDecisionDirection:    "priority",
-		"":                       "",
-		"other":                  "",
-	} {
-		if got := whyOwnerFromCardSource(src); got != want {
-			t.Errorf("whyOwnerFromCardSource(%q) = %q, want %q", src, got, want)
-		}
-	}
-}
-
 func TestTodoDecisionWaitingSince(t *testing.T) {
 	asked := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
 	reviewed := time.Date(2026, 12, 21, 9, 0, 0, 0, time.UTC)

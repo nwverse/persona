@@ -28,27 +28,23 @@ export struct ComposerHoldHint {
   @Param minHeight: number = Tokens.touch;
 
   build() {
-    Row({ space: 3 }) {
-      SymbolGlyph($r('sys.symbol.mic'))
-        .fontSize('13vp')
-        .fontColor([Colors.secondary])
-        .flexShrink(0)
+    Row({ space: 4 }) {
       Text(tr(this.queued ? 'talk_hold_to_add_note' : 'talk_hold_to_transcribe'))
-        .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
-        .minFontScale(0.70)
-        .maxFontScale(Tokens.typeMaxScale('caption'))
-        .fontColor(Colors.secondary)
+        .fontSize(Tokens.typeSize('secondary', nativeEnvironment.isCompactSlab))
+        .minFontScale(0.75)
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor(Colors.tertiary)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .flexShrink(1)
     }
     .width('100%')
     .constraintSize({ minHeight: this.minHeight })
-    .justifyContent(FlexAlign.Center)
+    .justifyContent(FlexAlign.Start)
     .alignItems(VerticalAlign.Center)
-    .padding({ left: 6, right: 6 })
+    .padding({ left: 10, right: 8 })
     .borderRadius(Tokens.radiusCapsule)
-    .backgroundColor(this.pressed ? Colors.pressOverlay : Colors.control)
+    .backgroundColor(this.pressed ? Colors.pressOverlay : Color.Transparent)
     .hitTestBehavior(HitTestMode.None)
     .accessibilityLevel('no')
     .id('chat.composer.hold_hint')

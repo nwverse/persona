@@ -299,7 +299,7 @@ In `.prose-j`, tracking and line height step together from h1 through h4 (−0.0
 
 Web replies and public shares balance headings, use pretty wrapping for body text and limit prose to 65ch. Wide blocks keep the available column width, even inside lists and quotes. Headings leave more space above than below. Inline code uses 0.88em in replies and 0.875em in shares. Fenced code inherits the block size.
 
-Web Appearance offers interface and code font choices (#10243, #14456), independent of text size. The defaults use Hub-hosted Inter and JetBrains Mono for Latin characters and the existing fallback stacks for other glyphs. The reading serif preset applies to rendered prose, and the Georgia preset still applies to the interface. Reuse settings rows, native selectors, the switch, and the chat prose and code styles. The live preview shows how the choices work together and flags possible fallback. Custom reveals an installed-family field and, on browsers that support it, a button to browse local fonts. Share choices across the owner's browsers by default, with an explicit browser override for machine-specific choices. Details in `docs/web/web.md`, “Theme color and text size”.
+Web Appearance offers interface and code font choices (#10243, #14456), independent of text size. Latin text uses metric-adjusted local fonts until the Hub-hosted Inter (normal and italic) and JetBrains Mono faces load after first paint. Other scripts keep their native fallbacks. The reading serif preset applies to rendered prose, and the Georgia preset still applies to the interface. Reuse settings rows, native selectors, the switch, and the chat prose and code styles. The live preview shows how the choices work together and flags possible fallback. Custom reveals an installed-family field and, on browsers that support it, a button to browse local fonts. Share choices across the owner's browsers by default, with an explicit browser override for machine-specific choices. Details in `docs/web/web.md`, “Theme color and text size”.
 
 ### 2.3 Spacing
 
@@ -4310,7 +4310,8 @@ is enabled, failed writes keep the last confirmed value, and changing one option
 
 Shared native Select controls retain a 48vp minimum target and leave their height to ArkUI content sizing; a fixed 48vp height would clip 3.2× text. See the [native Select sizing rules](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/ts-basic-components-select).
 
-The Agent quick filter uses the existing native Select when the actual pane cannot fit all five full localized segment labels. Native text measurement and the explicit segment padding determine fit; a font scale of 1.5× or above also uses Select. Search and filter keep their compact row at ordinary text sizes. This content-filter fallback is independent of the two-icon Persona/Agents peer control. At accessibility sizes a narrow native selector may ellipsize its displayed value; its complete localized value and menu options remain available.
+The [Agent directory filters](../harmony/harmony.md#compact-native-actions) use a horizontal list of
+buttons. They filter content independently of the Assistant and Agents navigation controls.
 
 Native `WithTheme` supplies light and dark system tokens; an own-message subtree supplies readable bubble tokens.
 Avatar choices use intrinsic native list groups and Radio controls, with no fixed-height nested list or descriptive

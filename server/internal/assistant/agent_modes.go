@@ -57,7 +57,7 @@ func (s *Service) toolAgentModes(ctx context.Context, machine, self string, args
 		}
 	} else {
 		summary := agentLabel(c) + " · " + am.Name + "\n\n" + changesSummary
-		if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "agent_modes", "", summary, approvalInput); err != nil {
+		if ok, outcome, err := s.confirmOutboundTo(ctx, machine, self, am.ID, c.SessionID, false, "agent_modes", "", summary, approvalInput); err != nil {
 			return "", err
 		} else if !ok {
 			return outboundNotDone(outcome, "The user declined on the phone: nothing changed.", "nothing changed"), nil

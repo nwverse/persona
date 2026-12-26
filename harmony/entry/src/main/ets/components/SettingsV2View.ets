@@ -130,6 +130,8 @@ function categoryTint(id: SettingsV2CategoryId): ResourceColor {
 
 function categoryWash(id: SettingsV2CategoryId): ResourceColor {
   switch (id) {
+    case 'general': return Colors.needsWash;
+    case 'appearance': return Colors.aiWash;
     case 'notifications': return Colors.dangerWash;
     case 'assistant':
     case 'knowledge':
@@ -1717,11 +1719,11 @@ export struct SettingsV2Home {
             ForEach(this.sections, (section: SettingsV2GroupSection) => {
               ListItem() {
                 Column() {
-                  if (section.group.assistantScoped) {
+                  if (section.group.assistantScoped && section.group.id === this.firstScopedGroupId()) {
                     SettingsV2ScopeBanner({
                       model: this.model,
                       elevated: this.elevated,
-                      showSwitcher: section.group.id === this.firstScopedGroupId()
+                      showSwitcher: true
                     })
                   }
                   PersonaSectionLabel({ text: tr(section.group.titleKey) })
@@ -1756,6 +1758,7 @@ export struct SettingsV2Home {
         }
       }
       .cachedCount(5)
+      .scrollBar(BarState.Off)
       .width('100%')
       .height('100%')
       .padding({

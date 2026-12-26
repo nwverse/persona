@@ -1,4 +1,5 @@
 import { common } from '@kit.AbilityKit';
+import { i18n } from '@kit.LocalizationKit';
 import { Colors } from '../design/Colors';
 import { IconActions } from '../design/IconActions';
 import { ButtonStyles } from '../design/Controls';
@@ -121,8 +122,21 @@ export struct OverviewPage {
 
   private todayDateText(): string {
     const now = new Date();
+    let loc = (this.model.language || '').trim();
+    if (!loc || loc === 'default') {
+      try { loc = i18n.System.getSystemLanguage(); } catch (_) { loc = ''; }
+    }
+    const normalized = loc.toLowerCase();
+    if (normalized.startsWith('zh')) {
+      const days = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+      return (now.getMonth() + 1) + '月' + now.getDate() + '日 ' + days[now.getDay()];
+    }
+    if (normalized.startsWith('ja')) {
+      const days = ['日', '月', '火', '水', '木', '金', '土'];
+      return (now.getMonth() + 1) + '月' + now.getDate() + '日（' + days[now.getDay()] + '）';
+    }
     try {
-      return now.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+      return now.toLocaleDateString(loc || 'en-US', { weekday: 'short', month: 'short', day: 'numeric' });
     } catch (_) {
       return (now.getMonth() + 1) + '/' + now.getDate();
     }
@@ -294,7 +308,9 @@ export struct OverviewPage {
             }, (frac: number, idx: number) => String(idx) + ':' + String(Math.round(frac * 100)))
           }
           .width('100%')
-        } else if (this.overview.computers.fleet.cpuPercent !== null) {
+        } else if (this.overview.computers.fleet.cpuPercent !== null &&
+          (Math.round(this.overview.computers.fleet.cpuPercent ?? 0) > 0 ||
+            Math.round(this.overview.computers.fleet.memoryPercent ?? 0) > 0)) {
           Text(
             'CPU ' + String(Math.round(this.overview.computers.fleet.cpuPercent ?? 0)) + '% · MEM ' +
               String(Math.round(this.overview.computers.fleet.memoryPercent ?? 0)) + '%'
@@ -344,9 +360,10 @@ export struct OverviewPage {
       .alignItems(HorizontalAlign.Start)
     }
     .layoutWeight(1)
-    .constraintSize({ minHeight: 118 })
+    .constraintSize({ minHeight: 126 })
+    .align(Alignment.TopStart)
     .padding(Tokens.spaceM)
-    .backgroundColor(Colors.sheetCard)
+    .backgroundColor(Colors.surface)
     .borderRadius(PhoneStyle.cardRadius)
     .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
     .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -434,9 +451,10 @@ export struct OverviewPage {
       .alignItems(HorizontalAlign.Start)
     }
     .layoutWeight(1)
-    .constraintSize({ minHeight: 118 })
+    .constraintSize({ minHeight: 126 })
+    .align(Alignment.TopStart)
     .padding(Tokens.spaceM)
-    .backgroundColor(Colors.sheetCard)
+    .backgroundColor(Colors.surface)
     .borderRadius(PhoneStyle.cardRadius)
     .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
     .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -455,7 +473,7 @@ export struct OverviewPage {
     Button({ type: ButtonType.Normal }) {
       Column({ space: Tokens.spaceXs }) {
         Row({ space: Tokens.spaceXs }) {
-          SymbolGlyph($r('sys.symbol.books_vertical_fill'))
+          SymbolGlyph($r('sys.symbol.book'))
             .fontSize('15vp')
             .fontColor([Colors.ai])
           Text(tr('overview_tile_knowledge'))
@@ -526,9 +544,10 @@ export struct OverviewPage {
       .alignItems(HorizontalAlign.Start)
     }
     .layoutWeight(1)
-    .constraintSize({ minHeight: 112 })
+    .constraintSize({ minHeight: 124 })
+    .align(Alignment.TopStart)
     .padding(Tokens.spaceM)
-    .backgroundColor(Colors.sheetCard)
+    .backgroundColor(Colors.surface)
     .borderRadius(PhoneStyle.cardRadius)
     .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
     .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -608,9 +627,10 @@ export struct OverviewPage {
       .alignItems(HorizontalAlign.Start)
     }
     .layoutWeight(1)
-    .constraintSize({ minHeight: 112 })
+    .constraintSize({ minHeight: 124 })
+    .align(Alignment.TopStart)
     .padding(Tokens.spaceM)
-    .backgroundColor(Colors.sheetCard)
+    .backgroundColor(Colors.surface)
     .borderRadius(PhoneStyle.cardRadius)
     .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
     .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -701,7 +721,7 @@ export struct OverviewPage {
             .width('100%')
             .constraintSize({ minHeight: Tokens.controlBar })
             .padding(Tokens.spaceM)
-            .backgroundColor(Colors.sheetCard)
+            .backgroundColor(Colors.surface)
             .borderRadius(PhoneStyle.cardRadius)
             .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
             .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -790,7 +810,7 @@ export struct OverviewPage {
         }
         .width('100%')
         .padding(Tokens.spaceL)
-        .backgroundColor(Colors.sheetCard)
+        .backgroundColor(Colors.surface)
         .borderRadius(PhoneStyle.cardRadius)
         .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -812,7 +832,7 @@ export struct OverviewPage {
           .fontColor(Colors.secondary)
           .width('100%')
           .padding(Tokens.spaceM)
-          .backgroundColor(Colors.sheetCard)
+          .backgroundColor(Colors.surface)
           .borderRadius(PhoneStyle.cardRadius)
           .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
       } else {
@@ -870,7 +890,7 @@ export struct OverviewPage {
           }, (item: OverviewNeedsYouItem) => item.id + ':' + String(item.urgent))
         }
         .width('100%')
-        .backgroundColor(Colors.sheetCard)
+        .backgroundColor(Colors.surface)
         .borderRadius(PhoneStyle.cardRadius)
         .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -908,7 +928,7 @@ export struct OverviewPage {
           .fontColor(Colors.secondary)
           .width('100%')
           .padding(Tokens.spaceM)
-          .backgroundColor(Colors.sheetCard)
+          .backgroundColor(Colors.surface)
           .borderRadius(PhoneStyle.cardRadius)
           .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
       } else {
@@ -964,7 +984,7 @@ export struct OverviewPage {
               .width('100%')
               .constraintSize({ minHeight: Tokens.controlBar })
               .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceS, bottom: Tokens.spaceS })
-              .backgroundColor(Colors.sheetCard)
+              .backgroundColor(Colors.surface)
               .borderRadius(PhoneStyle.cardRadius)
               .border({
                 width: PhoneStyle.surfaceEdgeWidth(0.5),
@@ -1122,7 +1142,8 @@ export struct OverviewPage {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(Colors.canvas)
+    .scrollBar(BarState.Off)
+    .backgroundColor(Colors.grouped)
     .align(Alignment.TopStart)
     .onAreaChange((_old: Area, area: Area) => {
       const w = Number(area.width);

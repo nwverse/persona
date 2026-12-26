@@ -1,5 +1,6 @@
 import { ContentItemV2 } from '@kit.ArkUI';
 import { PhoneOutlineIcon } from '../design/PhoneOutlineIcon';
+import { PhoneStyle } from '../design/PhoneStyle';
 import { Symbols } from '../design/Symbols';
 import { AgentDecisionQueue, AgentDecisionCard } from '../models/AgentDecisionQueue';
 import { InteractionDecisionForm } from './InteractionDecisionForm';
@@ -737,7 +738,9 @@ export struct AssistantActivityCards {
         .fontColor(Colors.secondary).width('100%')
       this.receiptActions(item, projection, todoId, todo)
     }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
-      .backgroundColor(Colors.grouped)
+      .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius).clip(true)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
   }
 
   @Computed get answerRows(): Record<string, Object>[] {
@@ -780,7 +783,9 @@ export struct AssistantActivityCards {
         }.width('100%').alignItems(HorizontalAlign.Start)
       }, (_entry: Record<string, Object>, index: number): string => String(index))
     }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
-      .backgroundColor($r('sys.color.comp_background_tertiary'))
+      .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius).clip(true)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
   }
 
   private formatFeedMarkdown(text: string, outward: boolean): string {
@@ -867,7 +872,9 @@ export struct AssistantActivityCards {
         })
       }
     }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
-      .backgroundColor($r('sys.color.comp_background_tertiary'))
+      .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius).clip(true)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
   }
 
   @Builder routed() {
@@ -884,7 +891,9 @@ export struct AssistantActivityCards {
         .maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('sys.color.font_secondary'))
     }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
-      .backgroundColor($r('sys.color.comp_background_tertiary'))
+      .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius).clip(true)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
   }
 
   @Builder report() {
@@ -923,7 +932,9 @@ export struct AssistantActivityCards {
         .maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('sys.color.font_secondary'))
     }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
-      .backgroundColor($r('sys.color.comp_background_tertiary'))
+      .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius).clip(true)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
   }
 
   // Only the message ID is fixed for this mount. All mutable fields come from the live parameter.
@@ -1017,7 +1028,9 @@ export struct AssistantActivityCards {
           this.inboxButton(this.item)
         }, (revision: number): string => String(revision))
       }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
-        .backgroundColor($r('sys.color.comp_background_tertiary'))
+        .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius).clip(true)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+        .shadow(PhoneStyle.cardElevation(this.environment.dark))
     }
   }
 
@@ -1057,8 +1070,10 @@ export struct AssistantActivityCards {
           onLink: (address: string): void => this.onLink(address)
         })
       }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
-        .backgroundColor($r('sys.color.comp_background_tertiary'))
-        .borderRadius(Tokens.radiusCard)
+        .backgroundColor(Colors.surface)
+        .borderRadius(PhoneStyle.cardRadius).clip(true)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+        .shadow(PhoneStyle.cardElevation(this.environment.dark))
     }
   }
 

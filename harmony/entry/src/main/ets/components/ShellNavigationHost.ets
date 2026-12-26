@@ -328,14 +328,11 @@ export struct ShellDrawerBackdrop {
   @Require @Param phone: ShellPhoneNavigation;
 
   build() {
-    Row() {
-      Row().width(this.phone.drawerFraction * this.phone.drawerWidth()).height('100%')
-        .background(Colors.phoneDrawerSurface, { ignoresLayoutSafeAreaEdges: [LayoutSafeAreaEdge.BOTTOM] })
-      Stack() {
-        Row().width('100%').height('100%').background(Colors.canvas, { ignoresLayoutSafeAreaEdges: [LayoutSafeAreaEdge.BOTTOM] })
-        Row().width('100%').height('100%').opacity(this.phone.drawerFraction)
-          .background(Colors.subtleScrim, { ignoresLayoutSafeAreaEdges: [LayoutSafeAreaEdge.BOTTOM] })
-      }.layoutWeight(1).height('100%')
-    }.width('100%').height('100%').hitTestBehavior(HitTestMode.None).accessibilityLevel('no-hide-descendants')
+    Row()
+      .width('100%')
+      .height('100%')
+      .background(Colors.phoneDrawerSurface, { ignoresLayoutSafeAreaEdges: [LayoutSafeAreaEdge.BOTTOM] })
+      .hitTestBehavior(HitTestMode.None)
+      .accessibilityLevel('no-hide-descendants')
   }
 }
