@@ -673,9 +673,6 @@ func (s *Service) endAutoReview(ctx context.Context, todoID, id string, e review
 			a.ReworkRound = reviewerRounds + 1
 			v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: reviewRework, By: reviewerBy, Round: round,
 				StalledReworkRounds: stalled, Note: clip(a.Findings, 2000)})
-			if len(v.Reviews) > 20 {
-				v.Reviews = v.Reviews[len(v.Reviews)-20:]
-			}
 			rework = true
 		default:
 			if a.State == autoBlocking && a.Error == "" && (!codereview.CanAutoRework(reviewerRounds) || v.stalledReworkRounds() >= reworkCap || v.Round >= maxTotalReworkRounds) {
@@ -788,8 +785,12 @@ func (s *Service) sendAutoReviewRework(ctx context.Context, t Todo, worker proto
 			if !currentRework(v) {
 				return false
 			}
+			last := len(v.Reviews) - 1
+			if last < 0 || v.Reviews[last].Verdict != reviewRework || v.Reviews[last].By != reviewerBy || v.Reviews[last].Round != round {
+				return false
+			}
 			v.State, v.Waits, v.ResumedAt = reviewPending, nil, nil
-			v.Round, v.StalledReworkRounds, v.Reviews = before.Round, before.StalledReworkRounds, before.Reviews
+			v.Round, v.StalledReworkRounds, v.Reviews = before.Round, before.StalledReworkRounds, v.Reviews[:last]
 			v.AutoReview.Error = reason
 			codereview.CancelReworkDispatchAttempt(&v.AutoReview.ReworkState, attemptToken, run.ID, run.Round, worker.MachineID, worker.SessionID)
 			if before.AutoReview != nil {

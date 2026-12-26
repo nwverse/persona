@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -182,11 +183,18 @@ func TestSpoolReplayWiredDirectlyWithStopLossNodeStateFiltersHookAndNotify(t *te
 		t.Fatal(err)
 	}
 
+	for _, which := range []string{"drop", "keep"} { // as `personad notify` asks: standby knows only its pane
+		req := nodeclient.Request{Kind: "notify", Input: json.RawMessage(`{"title":"Build done"}`), Pane: which}
+		if _, err := sp.Add(NewEntry("pane-"+which, now, "notify", req)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	var sentHooks, sentNotifies []string
 	r := (&Replay{
 		ahead:     &ReplayAhead{},
 		questions: &Questions{},
-		ownPane:   func(s string) string { return s },
+		ownPane:   func(pane string) string { return "own-" + pane },
 		observe:   func(nodeclient.Request, hookwire.Input, time.Time) (string, bool) { return "", true },
 		send: func(e event) error {
 			sentHooks = append(sentHooks, e.SpoolID)
@@ -197,9 +205,7 @@ func TestSpoolReplayWiredDirectlyWithStopLossNodeStateFiltersHookAndNotify(t *te
 			return nodeclient.NotifyReply{}, nil
 		},
 		logf: func(string, ...any) {},
-	}).WithControlBarrier(ns.ControlReady(), func(kind string, req nodeclient.Request) bool {
-		return ns.AllowSpoolInput(kind, req.Input, lookup)
-	})
+	}).WithStopLoss(&ns, lookup, func(pane string) string { return map[string]string{"own-drop": "s-drop", "own-keep": "s-keep"}[pane] }, func(string) string { return "" })
 
 	stateReady := make(chan struct{})
 	close(stateReady)
@@ -210,8 +216,8 @@ func TestSpoolReplayWiredDirectlyWithStopLossNodeStateFiltersHookAndNotify(t *te
 	if len(sentHooks) != 1 || sentHooks[0] != "hk-keep" {
 		t.Fatalf("sentHooks = %v, want [hk-keep]", sentHooks)
 	}
-	if len(sentNotifies) != 1 || sentNotifies[0] != "nt-keep" {
-		t.Fatalf("sentNotifies = %v, want [nt-keep]", sentNotifies)
+	if !slices.Equal(sentNotifies, []string{"nt-keep", "pane-keep"}) {
+		t.Fatalf("sentNotifies = %v, want [nt-keep pane-keep]", sentNotifies)
 	}
 	if left := sp.Load(); len(left) != 0 {
 		t.Fatalf("spool left = %d, want 0", len(left))

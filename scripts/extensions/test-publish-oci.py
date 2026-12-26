@@ -373,7 +373,8 @@ class PublisherTests(CatalogFixture, unittest.TestCase):
         args = self.args(plan=str(self.directory / "plan.json"), output=str(self.directory / "refreshed"),
                          catalog=str(self.catalog_path), refresh_metadata=True)
         pathlib.Path(args.plan).write_bytes(catalog.encode(plan))
-        metadata = {"downloads_updated_at": "2026-01-02T03:04:05Z", "downloads": {"demo": 123}}
+        metadata = {"downloads_updated_at": "2026-01-02T03:04:05Z", "downloads": {"demo": 123},
+                    "not_public": []}
         with mock.patch.object(publisher, "cutover_gate"), \
              mock.patch.object(publisher.catalog_l10n, "load_registry", return_value=demo_l10n), \
              mock.patch.object(publisher.downloads, "snapshot", return_value=metadata):
@@ -397,7 +398,8 @@ class PublisherTests(CatalogFixture, unittest.TestCase):
         args = self.args(plan=str(self.directory / "plan-l10n.json"),
                          output=str(self.directory / "l10n-out"), catalog=str(self.catalog_path))
         pathlib.Path(args.plan).write_bytes(catalog.encode(plan))
-        metadata = {"downloads_updated_at": "2026-01-02T03:04:05Z", "downloads": {"demo": 9}}
+        metadata = {"downloads_updated_at": "2026-01-02T03:04:05Z", "downloads": {"demo": 9},
+                    "not_public": []}
         with mock.patch.object(publisher, "cutover_gate"), \
              mock.patch.object(publisher.catalog_l10n, "load_registry", return_value=demo_l10n), \
              mock.patch.object(publisher.downloads, "snapshot", return_value=metadata), \

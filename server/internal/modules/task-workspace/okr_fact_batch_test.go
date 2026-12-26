@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/modules/task-workspace/okr"
 	"github.com/nwverse/persona/server/internal/modules/task-workspace/okr/okrwire"
 )
 
@@ -278,8 +279,7 @@ func TestFactOverLimitReportsFailClosed(t *testing.T) {
 	}
 
 	// Structured rows are capped before any reduction work.
-	provider := &fakeFactContracts{spec: countLatencySpec("latency-v1")}
-	s.directions = provider
+	s.schedules = &approvedManifestSchedule{direction: factTestDirection, spec: countLatencySpec("latency-v1")}
 	rows := make([]okrwire.FactRow, okrFactMaxRows+1)
 	for i := range rows {
 		rows[i] = okrwire.FactRow{Values: map[okrwire.FactColumnID]okrwire.FactValue{
@@ -574,19 +574,50 @@ func (f *tenureFake) AuthorizeDirectionLead(_ context.Context, call modapi.ToolC
 	return modapi.WorkspaceTenureID(f.tenure), nil
 }
 
-type fakeFactContracts struct {
-	spec okrwire.FactSpec
+// approvedManifestSchedule serves an owner-approved OwnedSchedule whose
+// Collector.Manifest is rendered directly from spec, exercising the production
+// resolveFactContract path with a single source of truth.
+type approvedManifestSchedule struct {
+	direction string
+	spec      okrwire.FactSpec
+	err       error
 }
 
-func (f *fakeFactContracts) Direction(_ context.Context, id modapi.WorkspaceDirectionID) (modapi.WorkspaceDirection, error) {
-	return modapi.WorkspaceDirection{ID: id, TenureID: modapi.WorkspaceTenureID(factTestTenure)}, nil
-}
-
-func (f *fakeFactContracts) FactContract(_ context.Context, _ string, version string) (okrwire.FactSpec, bool, error) {
-	if version != f.spec.Version {
-		return okrwire.FactSpec{}, false, nil
+func (a *approvedManifestSchedule) Inspect(_ context.Context, key string) (modapi.OwnedSchedule, error) {
+	if a.err != nil {
+		return modapi.OwnedSchedule{}, a.err
 	}
-	return f.spec, true, nil
+	if key != directionCollectionKey(a.direction) {
+		return modapi.OwnedSchedule{}, modapi.ErrScheduleNotEligible
+	}
+	def := okrwire.MeasurementDefinition{
+		Version:           a.spec.Version,
+		ExpectedCadence:   24 * time.Hour,
+		DeclaredReadScope: []string{"testdata/sample.json"},
+		Script: okrwire.MeasurementScript{
+			Interpreter:    "/bin/sh",
+			Source:         "#!/bin/sh\nprintf '{\"version\":1,\"payload\":{}}'\n",
+			Directory:      "/",
+			TimeoutSeconds: 60,
+		},
+		FactSpec: a.spec,
+	}
+	manifest, err := okr.RenderMeasurementManifest(def)
+	if err != nil {
+		return modapi.OwnedSchedule{}, err
+	}
+	return modapi.OwnedSchedule{
+		OwnerKey: key,
+		TaskID:   "task-approved",
+		Approved: true,
+		Enabled:  true,
+		Collector: modapi.CollectorGrant{
+			Approved:    true,
+			AllowManual: true,
+			Consumer:    okrCollectionSlot,
+			Manifest:    manifest,
+		},
+	}, nil
 }
 
 func countLatencySpec(version string) okrwire.FactSpec {
@@ -604,7 +635,7 @@ func countLatencySpec(version string) okrwire.FactSpec {
 // TestStructuredReportFactSnapshotDerivesObservation exercises the #41238 contract through the atomic batch.
 func TestStructuredReportFactSnapshotDerivesObservation(t *testing.T) {
 	s, _ := factTestStore(t)
-	s.directions = &fakeFactContracts{spec: countLatencySpec("latency-v1")}
+	s.schedules = &approvedManifestSchedule{direction: factTestDirection, spec: countLatencySpec("latency-v1")}
 	ctx := t.Context()
 	at := time.Date(2026, 12, 22, 11, 0, 0, 0, time.UTC)
 	rows := []okrwire.FactRow{

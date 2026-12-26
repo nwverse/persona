@@ -93,6 +93,14 @@ import type { OverallAdoptionIdentity, UIPlacementChoice, UIPlacementFormFactor,
 import { UIPlacementReads } from '../core/UIPlacementReads';
 import type { UIPlacementEditorStatus, UIPlacementOverallOutcome, UIPlacementUndoOutcome } from '../core/UIPlacementReads';
 import { publicPlacementAccess, UI_PLACEMENTS_FEATURE } from '../core/UIPlacementsLegacyCompat';
+import {
+  resolveHarmonyTimelineReadPolicy,
+  sessionHistorySupportsFoldClasses,
+  transcriptFoldModeKey,
+  type HarmonyTimelineReadPolicy,
+  type ManagerTimelineCapability,
+  type TranscriptTimelineQuery,
+} from '../core/TimelinePolicy';
 import { isSidebarThreeColumnActive, secondaryPlacementPatch, secondaryPlacementReset, sidebarConversationsVariantPatch } from '../core/SecondaryPlacements';
 import type { SecondaryPlacementGroup, SecondaryPlacementSection, SidebarConversationVariantChoice } from '../core/SecondaryPlacements';
 import type { UIPlacementAccess, UIPlacementRead } from '../core/UIPlacementsLegacyCompat';
@@ -813,8 +821,8 @@ export class ClientModel {
   @Trace legacySidebarDerivedNavServer: boolean = false;
   /** Device form factor used to resolve form-scoped placement layers; updated by the conversation shell. */
   private backgroundFoldFormFactor: UIPlacementFormFactor = 'compact';
-  /** Last effective fold value already pushed to the transcript; the first sync only seeds it. */
-  private backgroundFoldApplied: boolean | undefined = undefined;
+  /** Last effective fold/timeline mode key already pushed to the transcript; the first sync only seeds it. */
+  private backgroundFoldAppliedKey: string | undefined = undefined;
   @Trace launchDisplayRevision: number = 0;
   @Trace sidebarConfig: string = '';
   @Trace private chatTotal: SidebarChatTotal | undefined = undefined;
@@ -1726,18 +1734,93 @@ export class ClientModel {
     this.syncTranscriptBackgroundFold();
   }
 
+  /** True when `row` is a direction (leader) conversation belonging to this profile/manager. */
+  isDirectionActivityRow(row: ResourceRow): boolean {
+    if (row.kind !== 'conversation' || !row.id) return false;
+    if ((row.group && row.group !== this.profile.id) || (row.manager && row.manager !== this.profile.manager)) return false;
+    const leaders = Wire.strings(Wire.parse(this.sidebarConfig), 'leaders');
+    return leaders.includes(row.id);
+  }
+
+  private managerTimelineCapabilities(): ManagerTimelineCapability[] {
+    return (this.managers || []).map((row: ResourceRow): ManagerTimelineCapability => {
+      const data = row.data();
+      const features = Array.isArray(data['features']) ? Wire.strings(data, 'features') : undefined;
+      return {
+        id: row.id,
+        online: Wire.has(data, 'online') ? Wire.bool(data, 'online') : undefined,
+        assistantTimelineV1: Wire.has(data, 'assistant_timeline_v1') ? Wire.bool(data, 'assistant_timeline_v1') : undefined,
+        foldClasses: Wire.has(data, 'fold_classes') ? Wire.bool(data, 'fold_classes') : undefined,
+        features,
+      };
+    });
+  }
+
+  sessionSupportsTimelineFoldClasses(row: ResourceRow): boolean {
+    const sessionManager = row.manager || Wire.text(row.data(), 'manager') || '';
+    return sessionHistorySupportsFoldClasses(
+      sessionManager,
+      this.profile.manager,
+      this.rosterDefaultId,
+      this.managerTimelineCapabilities(),
+      this.features || [],
+    );
+  }
+
+  /**
+   * Read-only timeline policy for `row` (#37328): requires `ui_placements_timeline_v2` on the
+   * public placement owner, `layout.timeline.adopted === true`, `fold_classes` support on `row`'s
+   * history Manager, and main/direction scope (excluding full log, drawer, and detached main chat).
+   */
+  timelineReadPolicyFor(row: ResourceRow, fullLog: boolean = false, notificationDrawer: boolean = false): HarmonyTimelineReadPolicy | undefined {
+    const isMain = this.isMainActivityRow(row);
+    const isDirection = !isMain && this.isDirectionActivityRow(row);
+    const manager = row.manager || Wire.text(row.data(), 'manager') || '';
+    const detachMainBackground = isMain && this.mainBackgroundToNotificationsFor(manager);
+    return resolveHarmonyTimelineReadPolicy(
+      this.publicPlacementRead,
+      this.backgroundFoldFormFactor,
+      this.sessionSupportsTimelineFoldClasses(row),
+      {
+        rowKind: row.kind,
+        isMain,
+        isDirection,
+        fullLog,
+        notificationDrawer,
+        detachMainBackground,
+      },
+    );
+  }
+
+  transcriptTimelineQueryFor(row: ResourceRow, fullLog: boolean = false, notificationDrawer: boolean = false): TranscriptTimelineQuery | undefined {
+    const policy = this.timelineReadPolicyFor(row, fullLog, notificationDrawer);
+    if (!policy) return undefined;
+    return {
+      foldClasses: policy.foldClasses,
+      timelineMeta: true,
+      policyKey: policy.key,
+    };
+  }
+
   private syncTranscriptBackgroundFold(): void {
     const enabled = this.backgroundFoldEnabled();
-    this.transcript?.setBackgroundFoldEnabled?.(enabled);
+    const timeline = this.selected?.id ? this.transcriptTimelineQueryFor(this.selected) : undefined;
+    const modeKey = transcriptFoldModeKey(enabled, timeline);
+    if (this.transcript?.setBackgroundFoldMode) {
+      this.transcript.setBackgroundFoldMode(enabled, timeline);
+    } else {
+      this.transcript?.setBackgroundFoldEnabled?.(enabled);
+      this.transcript?.setTimelineQuery?.(timeline);
+    }
     // The first sync seeds the value the transcript was constructed with; only a real policy change
-    // re-reads the open chat with the new fold_background hint (mirrors Android
+    // re-reads the open chat with the new fold hint (mirrors Android
     // HubChatRepository.setBackgroundFoldRequest: same value is a no-op, a change dispatches FetchLatest).
-    if (this.backgroundFoldApplied === undefined) {
-      this.backgroundFoldApplied = enabled;
+    if (this.backgroundFoldAppliedKey === undefined) {
+      this.backgroundFoldAppliedKey = modeKey;
       return;
     }
-    if (this.backgroundFoldApplied === enabled) return;
-    this.backgroundFoldApplied = enabled;
+    if (this.backgroundFoldAppliedKey === modeKey) return;
+    this.backgroundFoldAppliedKey = modeKey;
     this.reloadOpenChatForBackgroundFold();
   }
 
@@ -1844,6 +1927,11 @@ export class ClientModel {
     } else {
       await this.placementReads.patch(patch);
     }
+  }
+
+  async editTimelinePlacement(patch: UIPlacementPatch | undefined): Promise<boolean> {
+    if (!patch || !this.connected || this.viewerRole !== 'full') return false;
+    return this.placementReads.patch(patch);
   }
 
   async resetConversationPlacements(formFactor: UIPlacementFormFactor, section: ConversationPlacementSection): Promise<void> {
@@ -3438,8 +3526,9 @@ export class ClientModel {
     if (!this.transcript || this.transcriptKey !== target || !this.transcriptOwner?.()) {
       this.closeTranscript(); this.transcriptKey = target;
       const initialBackgroundFold = this.backgroundFoldEnabled();
-      // The new transcript is built with this hint, so it is the baseline for change detection.
-      this.backgroundFoldApplied = initialBackgroundFold;
+      const initialTimeline = this.transcriptTimelineQueryFor(row);
+      // The new transcript is built with this mode, so it is the baseline for change detection.
+      this.backgroundFoldAppliedKey = transcriptFoldModeKey(initialBackgroundFold, initialTimeline);
       chatTrace.noteStoreMade(target, 0, 0);
       this.transcriptOwner = ownsChat;
       const active = (): boolean => this.transcriptOwner === ownsChat && ownsChat();
@@ -3471,6 +3560,7 @@ export class ClientModel {
         this.publishMessages();
       }, true, {
         backgroundFold: initialBackgroundFold,
+        timeline: initialTimeline,
         onLoadState: (state: TranscriptLoadState): void => {
           if (active()) this.applyTranscriptLoadState(state);
         }

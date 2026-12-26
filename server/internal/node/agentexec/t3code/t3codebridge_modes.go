@@ -50,14 +50,16 @@ var t3codeRuntimeModes = []string{"approval-required", "auto-accept-edits", "aut
 
 // t3codeStart is what a new thread starts with: the provider and model passed to T3 Code (sel, its options holding the
 // effort; nil: T3 Code's default model), the provider and model it runs with as far as the bridge knows, its effort
-// level as far as the bridge knows (one of proto.EffortWords; "": the model's own default) and the runtime and
-// interaction modes passed ("": T3 Code's default).
+// level as far as the bridge knows (one of proto.EffortWords; "": the model's own default), the runtime and
+// interaction modes passed ("": T3 Code's default) and an explicit title when the caller gave one.
 type t3codeStart struct {
 	sel                          *t3codeModelSelection
 	instance, model              string
 	effort                       string
 	runtimeMode, interactionMode string
-	generateTitle                bool // the launch asks T3 Code to name the thread (t3codebridge_titles.go)
+	title                        string // explicit caller-supplied title ("" asks T3 Code to name the thread)
+	generateTitle                bool   // the launch asks T3 Code to name the thread (t3codebridge_titles.go)
+	worktreePath                 string // external Git linked worktree root bound via existing_worktree (t3codebridge_worktree.go)
 }
 
 // startFor is what a new thread in project p starts with for what its start asked (modelFor, then the effort and the
@@ -68,7 +70,7 @@ func (b *t3codeBridge) startFor(ctx context.Context, p t3codeProject, asked t3co
 	if err != nil {
 		return t3codeStart{}, err
 	}
-	st := t3codeStart{sel: sel}
+	st := t3codeStart{sel: sel, title: asked.title}
 	switch {
 	case sel != nil:
 		st.instance, st.model = sel.InstanceID, sel.Model

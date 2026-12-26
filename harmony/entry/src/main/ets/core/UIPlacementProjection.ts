@@ -6,6 +6,8 @@ import type { UIPlacementAdoptRecommendation, UIPlacementBucket, UIPlacementConf
   UIPlacementVariantID, UIPlacementVisibility } from '../models/UIPlacementsWire';
 import type { UIPlacementEditorStatus } from './UIPlacementReads';
 import type { UIPlacementRead } from './UIPlacementsLegacyCompat';
+import { findResolvedRegion, resolveRegionWithFallback } from './UIPlacementResolve';
+import type { HarmonyReleasedEntry, HarmonyReleasedRegion } from './UIPlacementResolve';
 
 export type UIPlacementFormFactor = 'compact' | 'regular';
 
@@ -141,11 +143,12 @@ export interface UIPlacementRow {
 export interface NativePlacementActions {
   visibility: Map<UIPlacementID, UIPlacementVisibility>;
   edited: Set<UIPlacementID>;
+  /** Explicit order leaves from `read.layout.baseline` / `read.layout.overrides` for this host scope. */
   orders: UIPlacementID[][];
   presentation?: ProjectedPlacementBucket;
 }
 
-/** Use the bundled positions until the Hub accepts a binding. Native order stays until an order leaf is accepted. */
+/** Use server `resolved` when present; otherwise merge released constants with `effective`/projected layout. */
 export function nativePlacementActions(read: UIPlacementRead | undefined, region: UIPlacementRegion,
   formFactor: UIPlacementFormFactor, options: readonly UIPlacementOption[], pinOnlyOnEdit: boolean): NativePlacementActions {
   const visibility = new Map<UIPlacementID, UIPlacementVisibility>();
@@ -153,6 +156,51 @@ export function nativePlacementActions(read: UIPlacementRead | undefined, region
   const edited = new Set<UIPlacementID>();
   const orders: UIPlacementID[][] = [];
   if (!read) return { visibility, edited, orders };
+  const clientScope = harmonyPlacementScope(formFactor);
+  const scopes = ['global', formFactor, clientScope];
+  for (const bucket of [...layers(read.layout.baseline, region.id, scopes), ...layers(read.layout.overrides, region.id, scopes)]) {
+    if (Array.isArray(bucket.order) && bucket.order.length) orders.push(bucket.order);
+  }
+  const serverResolved = findResolvedRegion(read.resolved, clientScope, region.id);
+  if (serverResolved) {
+    // Only core/conversation.header enforces a numeric limit; nativePlacementActions keeps with/without-resolved parity without static limit trimming.
+    const released: HarmonyReleasedRegion = {
+      regionId: region.id,
+      countRule: 'none',
+      entries: options.map((option: UIPlacementOption): HarmonyReleasedEntry => ({
+        id: option.id,
+        visibility: option.unboundVisibility ?? option.defaultVisibility,
+      })),
+    };
+    const resolved = resolveRegionWithFallback(read, clientScope, released).bucket;
+    const presentationEntries: UIPlacementEntry[] = [];
+    for (const entry of resolved.entries) {
+      if (entry.source === 'override') edited.add(entry.id);
+      if (pinOnlyOnEdit && entry.visibility === 'pinned' && visibility.get(entry.id) === 'more' && entry.source !== 'override') {
+        // Preserve native menu-only safety until explicitly overridden.
+      } else {
+        visibility.set(entry.id, entry.visibility);
+      }
+      const wireEntry: UIPlacementEntry = { id: entry.id, visibility: entry.visibility, binding: { hosts: ['harmony'] } };
+      if (entry.slot !== undefined) wireEntry.slot = entry.slot;
+      if (entry.variant !== undefined) wireEntry.variant = entry.variant;
+      presentationEntries.push(wireEntry);
+    }
+    let presentation: ProjectedPlacementBucket | undefined;
+    if (read.entryPresentation) {
+      const projected = projectUIPlacements(read.layout, read.recommendation, region, formFactor);
+      presentation = {
+        scope: resolved.scope,
+        region_id: resolved.region_id,
+        entries: presentationEntries,
+        limit: resolved.limit,
+        variant: resolved.variant,
+        indent: resolved.indent,
+        entry_choices: projected.entry_choices,
+      };
+    }
+    return { visibility, edited, orders, presentation };
+  }
   const projected = projectUIPlacements(read.layout, read.recommendation, region, formFactor);
   const overrides = resolveUIPlacementBuckets(region, formFactor, [], read.layout.overrides);
   for (const entry of projected.entries ?? []) {
@@ -161,14 +209,11 @@ export function nativePlacementActions(read: UIPlacementRead | undefined, region
     if (pinOnlyOnEdit && entry.visibility === 'pinned' && visibility.get(entry.id) === 'more' && !edited.has(entry.id)) continue;
     if (entry.visibility) visibility.set(entry.id, entry.visibility);
   }
-  const scopes = ['global', formFactor, harmonyPlacementScope(formFactor)];
-  for (const bucket of [...layers(read.layout.baseline, region.id, scopes), ...layers(read.layout.overrides, region.id, scopes)]) {
-    if (Array.isArray(bucket.order) && bucket.order.length) orders.push(bucket.order);
-  }
   return { visibility, edited, orders, presentation: read.entryPresentation ? projected : undefined };
 }
 
 export function nativeActionOrder(ids: string[], layout: NativePlacementActions): string[] {
+  if (layout.orders.length === 0) return ids;
   const visible = new Set(ids);
   return orderWithAnchors(ids, layout.orders).filter((id: string) => visible.has(id));
 }

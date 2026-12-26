@@ -468,9 +468,8 @@ With the trial on, the overview offers an optional **Offline exercise library**.
 [Free Exercise DB archive](https://github.com/yuhonas/free-exercise-db/tree/583f22e9361376e76762d4bb95129254717a6cb5)
 (99,776,481 bytes). The default Manager checks the archive hash and installs the exercise index and JPEGs under
 `health-assets/catalog/` in its own data directory. The original [Unlicense text](https://github.com/yuhonas/free-exercise-db/blob/583f22e9361376e76762d4bb95129254717a6cb5/LICENSE.md)
-is saved as `UNLICENSE` alongside each version. The trusted release and reviewed exercise matches are listed in
-`server/internal/modules/health/offline_catalog_archive.go`. To update the release, verify the archive hash, entry count,
-unpacked size, license and reviewed matches together. Deep links, page reads and training messages never start a download.
+is saved as `UNLICENSE` alongside each version. The legacy in-process offline catalog implementation has been retired;
+live Health runs through the standalone `extensions/health/` package. Deep links, page reads and training messages never start a download.
 
 A matched exercise can show two static demonstration frames and the source's English instructions below personal
 settings. View version 15 supports a local frame switch and collapsible steps. Older clients have a server action
@@ -498,8 +497,9 @@ existing report prompt. Three scenarios in English, Simplified Chinese and Japan
 ## Water and protein
 
 Persona keeps water and protein entries in the default assistant manager's database (#13175).
-The server half is the Health module (`server/internal/modules/health`, docs/architecture/core-and-modules.md
-"Health"); a hub built or switched without it serves none of the routes below and announces no `health_intake`.
+The legacy built-in Health server module has been retired in favor of the standalone `extensions/health/` package
+(docs/architecture/core-and-modules.md "Health"), while Core retains permanent read-only history routes and X5-A claim migration;
+without a claimed Health extension, a hub serves none of the writable routes below and announces no `health_intake`.
 These are Persona's own records, counted independently of other apps' dietary samples below.
 An entry has a UUID, kind, amount (ml or g), measurement time and optional food note. Recording
 the same UUID again returns the original. Delete marks an entry as undone; it never revives on

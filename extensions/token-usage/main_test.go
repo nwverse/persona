@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/exttest"
 	"github.com/nwverse/persona/sdk/go/wire"
 
+	"github.com/nwverse/persona-extensions/extensions/token-usage/internal/budget"
 	"github.com/nwverse/persona-extensions/extensions/token-usage/internal/mcp"
 	"github.com/nwverse/persona-extensions/extensions/token-usage/internal/ui"
 )
@@ -108,5 +109,32 @@ func TestDispatch(t *testing.T) {
 	handled, err = dispatch(nil, strings.NewReader(""), &out)
 	if err != nil || handled {
 		t.Fatalf("no command should belong to ext.Main, handled %v err %v", handled, err)
+	}
+}
+
+// A rejected tool call must leave the session usable for a corrected request.
+func TestBudgetScopeRetry(t *testing.T) {
+	dir := t.TempDir()
+	input := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"budget_set","arguments":{"span":"day","limit":1000}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"budget_set","arguments":{"span":"day","model_name":"alpha","limit":50}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"budget_set","arguments":{"span":"day","model":"alpha","limit":50}}}
+`
+	var out bytes.Buffer
+	if err := runMCP([]string{"--data", dir}, strings.NewReader(input), &out); err != nil {
+		t.Fatal(err)
+	}
+	dec := json.NewDecoder(&out)
+	for id := 1; id <= 3; id++ {
+		var reply struct {
+			ID     int
+			Result *struct{ IsError bool }
+		}
+		if err := dec.Decode(&reply); err != nil || reply.ID != id || reply.Result == nil || reply.Result.IsError != (id == 2) {
+			t.Fatalf("unexpected reply for call %d: %+v (%v)", id, reply, err)
+		}
+	}
+	want := []budget.Budget{{Span: budget.Daily, Limit: 1000}, {Span: budget.Daily, Model: "alpha", Limit: 50}}
+	if got, err := budget.Open(dir).List(); err != nil || !slices.Equal(got, want) {
+		t.Fatalf("saved budgets %v, want %v (err %v)", got, want, err)
 	}
 }

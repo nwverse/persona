@@ -36,7 +36,7 @@ import { href, navigate, type Route } from "../../lib/router";
 import { inDesktopApp, openInNewTabLabel } from "../../lib/open-in-tab";
 import { resolveTodoOriginConversation, sessionRelationRoute } from "../../lib/session-relations";
 import { t } from "../../i18n";
-import { useFeed } from "../../lib/feed";
+import { plannedTaskForTodo, useFeed } from "../../lib/feed";
 import { TaskWorkspaceLine } from "./TaskWorkspace";
 import { TaskGlanceBand, TaskGlanceCard } from "./TaskGlance";
 import type { TaskGlance } from "../../lib/task-glance";
@@ -124,7 +124,7 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
   const defaultAgent = useStore((s) => todo ? mostUrgentAgent({ ...todo, agents }, taskSessionLookup(s))?.agent : undefined);
   const plans = useFeed((s) => s.plans);
   const deferred = useFeed((s) => todo ? s.later[decisionLaterKey(todo)] : undefined);
-  const planned = Object.values(plans).flatMap((p) => p.tasks).find((t) => t.todo_id === todoId);
+  const planned = plannedTaskForTodo(plans, todoId, todo?.plan_id);
   // The collaboration-role stage rail (Labs: collaboration_roles). Read before any early return: hooks run in order.
   const rolesOn = useStore((s) => s.assistant?.collaboration_roles === true);
   const pipelineRail = rolesOn && todo

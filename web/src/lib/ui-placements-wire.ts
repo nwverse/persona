@@ -437,11 +437,11 @@ export interface UIPlacementTarget {
 /**
  * A confirmed or planned leaf. Binding adopts the recommended group and host applicability, and seeds visibility when
  * the entry has none. Order, slot and entry_variant are addressed by entry in legacy confirmations; plan changes
- * address region-level order, limit, variant and indent without an entry ID and use timeline_position for timeline
- * changes.
+ * address region-level order, limit, variant and indent without an entry ID. Timeline changes use
+ * UIPlacementTimelinePlanChange instead.
  */
-export type UIPlacementLeaf = "binding" | "visibility" | "order" | "limit" | "variant" | "slot" | "entry_variant" | "indent" | "timeline_position";
-export const UIPLACEMENT_LEAFS: readonly UIPlacementLeaf[] = ["binding", "visibility", "order", "limit", "variant", "slot", "entry_variant", "indent", "timeline_position"];
+export type UIPlacementLeaf = "binding" | "visibility" | "order" | "limit" | "variant" | "slot" | "entry_variant" | "indent";
+export const UIPLACEMENT_LEAFS: readonly UIPlacementLeaf[] = ["binding", "visibility", "order", "limit", "variant", "slot", "entry_variant", "indent"];
 
 /** A UIPlacementLeaf this app does not know, kept as it came. */
 export interface UnknownUIPlacementLeaf {
@@ -742,12 +742,13 @@ export interface UIPlacementPlanSource {
 export interface UIPlacementPlanValue {
   visibility?: UIPlacementVisibility;
   slot?: UIPlacementSlotID;
-  /** The region variant ID or entry variant ID when leaf is variant or entry_variant. */
-  variant?: string;
+  /** The region variant ID when leaf is variant. */
+  variant?: UIPlacementVariantID;
+  /** The entry variant ID when leaf is binding or entry_variant. */
+  entry_variant?: UIPlacementEntryVariantID;
   order?: UIPlacementID[];
   limit?: number;
   indent?: UIPlacementIndent;
-  position?: UIPlacementTimelinePosition;
 }
 
 /**
@@ -788,7 +789,21 @@ export interface UIPlacementPlanChange {
 }
 
 /**
+ * One selectable timeline class position change in a server-computed diff plan. Clients treat key as an opaque
+ * string.
+ */
+export interface UIPlacementTimelinePlanChange {
+  key: string;
+  class_id: UIPlacementTimelineClassID;
+  write_scope: UIPlacementScope;
+  current?: UIPlacementTimelinePosition;
+  target: UIPlacementTimelinePosition;
+  state: UIPlacementPlanChangeState;
+}
+
+/**
  * A stateless server-computed diff plan for one client scope against the current recommendation or a named preset.
+ * Keys across changes and timeline_changes must be unique within a plan.
  */
 export interface UIPlacementPlan {
   owner: UIPlacementOwnerRef;
@@ -797,11 +812,12 @@ export interface UIPlacementPlan {
   source: UIPlacementPlanSource;
   plan_digest: string;
   changes: UIPlacementPlanChange[];
+  timeline_changes?: UIPlacementTimelinePlanChange[];
 }
 
 /**
- * Batch-exclusive operation applying selected opaque keys from a server-computed diff plan against its revision and
- * plan_digest.
+ * Batch-exclusive operation applying selected opaque keys from a server-computed diff plan's changes and
+ * timeline_changes against its revision and plan_digest.
  */
 export interface UIPlacementApplyPlan {
   op: "apply_plan";

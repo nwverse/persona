@@ -80,11 +80,10 @@ type AssistantClaudeMD struct {
 	// memory and to propose the user's own collaboration rules for lasting preferences instead.
 	AutoMemoryOff bool
 
-	// CompactInstructions selects the compaction block embedded in CLAUDE.md (#32648). Empty mode renders the shipped
-	// template; Custom uses CompactCustom verbatim; None emits no block (the runtime's built-in compact prompt).
-	CompactMode       string
-	CompactCustom     string
-	CompactSizeClause string
+	// CompactMode selects the optional compaction block embedded in CLAUDE.md (#32648, #42266). Default and none emit
+	// nothing so each runtime uses its native compaction; custom emits CompactCustom verbatim.
+	CompactMode   string
+	CompactCustom string
 
 	// LarkCLI: hub.json configures lark-cli (docs/plans/plan-lark-cli.md), on the assistant's PATH.
 	LarkCLI bool
@@ -148,14 +147,7 @@ func UrgentRuleBuiltinIn(id, language string) string {
 }
 
 func RenderAssistantClaudeMD(d AssistantClaudeMD) string {
-	// Callers that build the struct directly (tests, other render paths) get the historical 4 KB clause; the
-	// assistant service always supplies the configured clause explicitly (#32648).
-	if d.CompactMode == "" {
-		d.CompactMode = CompactModeDefault
-	}
-	if d.CompactMode == CompactModeDefault && d.CompactSizeClause == "" {
-		d.CompactSizeClause = CompactSizeClause(d.Language, DefaultCompactMaxBytes)
-	}
+	d.CompactMode = NormalizeCompactMode(d.CompactMode)
 	if d.Direct {
 		return render("assistant/direct_claude_md", d)
 	}
@@ -183,7 +175,7 @@ type AssistantHealthClaudeMD struct {
 }
 
 func RenderAssistantHealthClaudeMD(d AssistantHealthClaudeMD) string {
-	d.AutoCompact.defaults(d.Language)
+	d.AutoCompact.CompactMode = NormalizeCompactMode(d.AutoCompact.CompactMode)
 	return render("assistant/health_claude_md", d)
 }
 
@@ -616,10 +608,17 @@ type AssistantContext struct {
 	Direct bool
 	// ToneCard: the conversation's tone card (RenderToneCard), "" for none. A section of its own under a fixed heading,
 	// so the node's section diff sends it again only when it changes: Claude keeps a resumed conversation's system
-	// prompt until it is compacted, and this makes a saved card apply from the next message. Language is the owner's
-	// (answerLanguage: "" Chinese, "English", "日本語") and names only that heading.
-	ToneCard string
-	Language string
+	// prompt until it is compacted, and this makes a saved card apply from the next message. ToneCardCleared keeps that
+	// same section heading with an explicit retraction notice when a previously configured tone card set has no active
+	// card for this conversation, so removals override frozen opening cards even after a node restart.
+	// DirectionNotes / DirectionNotesCleared carry a direction leader's (or noted conversation's) live direction notes
+	// under a single deduplicated section heading so edits and removals override frozen opening notes even after restart.
+	// Language is the owner's (answerLanguage: "" Chinese, "English", "日本語") and names only those headings.
+	ToneCard              string
+	ToneCardCleared       bool
+	DirectionNotes        string
+	DirectionNotesCleared bool
+	Language              string
 }
 
 // ContextDirection is one current leader as the main conversation is told of it: its conversation id and name.
