@@ -27,6 +27,7 @@ import {
   durationText,
   evidenceState,
   localStamp,
+  outcomeModelLabel,
   shortModelName,
   taskTypeLabel,
 } from "../../lib/dispatch-usage-view";
@@ -251,15 +252,15 @@ const EVENT_LABEL: Record<string, string> = {
 /** Build the compact reason line for one event from the safe read-only detail keys. Null/empty stays absent. */
 function eventSummaryParts(d: TaskEventDetail): string[] {
   const parts: string[] = [];
-  const headline = d.reason || d.summary || d.note;
+  // Fixed action codes are not explanations (see isMeaningfulEventReason on the server).
+  const headline = [d.reason, d.summary, d.note].find(value =>
+    value?.trim() && !/^(rework_escalation|rework|escalation|next|retry|stay)$/.test(value.trim()));
   if (headline) parts.push(headline);
   if (d.round !== null && d.round !== undefined) parts.push(t("dispatch.detail.event_round", { round: d.round }));
-  if (d.reworkKind) parts.push(d.reworkKind);
-  if (d.verdict && d.verdict !== headline) parts.push(d.verdict);
   if (d.fromModel && d.toModel) {
-    parts.push(`${shortModelName(d.fromModel)} → ${shortModelName(d.toModel)}`);
+    parts.push(`${outcomeModelLabel(shortModelName(d.fromModel))} → ${outcomeModelLabel(shortModelName(d.toModel))}`);
   } else if (d.toModel) {
-    parts.push(shortModelName(d.toModel));
+    parts.push(outcomeModelLabel(shortModelName(d.toModel)));
   }
   return parts;
 }
@@ -277,11 +278,11 @@ function EventRow({ e }: { e: TaskOutcomeEvent }) {
       <div className="min-w-0">
         <div>
           <span className="text-ink">{labelKey ? t(labelKey) : dispatchEnumLabel(e.kind)}</span>
-          {stateLabel && stateLabel !== rawState && <span className="ml-1 text-submeta text-ink-3">· {stateLabel}</span>}
+          {!(e.kind === "quality_rework" && rawState === "rework") && stateLabel && stateLabel !== rawState && <span className="ml-1 text-submeta text-ink-3">· {stateLabel}</span>}
           {stamp && <span className="ml-2 text-submeta text-ink-3 tabular-nums" title={e.at ?? ""}>{stamp}</span>}
         </div>
         {summary.length > 0 && (
-          <p className="mt-0.5 text-label text-ink-2" data-event-summary>
+          <p className="mt-0.5 wrap-anywhere text-label text-ink-2" data-event-summary>
             {summary.join(" · ")}
           </p>
         )}

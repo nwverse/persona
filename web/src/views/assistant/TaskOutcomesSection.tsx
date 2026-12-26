@@ -182,7 +182,7 @@ function ModelRow({ row, max, phone, selected, onPick, pending, showUsage }: {
   const name = <span className="wrap-anywhere text-left font-medium" title={row.technicalIds.join(" · ")}>{model}</span>;
   const contents = phone ? (
     <span className="flex flex-col gap-1.5" data-model-compare-card={row.model}>
-      <span className="flex justify-between gap-2">{name}<span>{t("dispatch.review.count", { n: row.tasks })}</span></span>
+      <span className="flex justify-between gap-2">{name}<span>{t("dispatch.compare.rework_task_full", { count: row.tasks })}</span></span>
       {net}
       {!pending && <span className="flex flex-wrap justify-between gap-x-2" data-phone-first-pass>{t("dispatch.compare.col_first_pass")}{rate}</span>}
       <span className="flex flex-wrap justify-between gap-x-2" data-phone-rework>{t("dispatch.compare.col_rework")}{rework}</span>
@@ -336,7 +336,7 @@ function OutcomeRow({ task, phone, onOpen, showUsage }: { showUsage: boolean; ta
     <span className="flex flex-col gap-1">
       <span className="flex items-center gap-1.5">
         {knownType && <Pill size="sm">{taskTypeLabel(task.taskType)}</Pill>}
-        <span className="min-w-0 flex-1 truncate text-meta text-ink">{task.title || t("dispatch.tasks.untitled")}</span>
+        <span className="min-w-0 flex-1 wrap-anywhere text-meta text-ink">{task.title || t("dispatch.tasks.untitled")}</span>
         {projected.openDetailVisible && <Icon name="chevronRight" size={13} className="shrink-0 text-ink-3" />}
       </span>
       <span className="flex items-start gap-1.5 text-submeta text-ink-3">
@@ -486,6 +486,7 @@ export function TaskOutcomesSection({ range }: { range: number }) {
   const [pending, setPending] = useState(false);
   const [model, setModel] = useState("");
   const [search, setSearch] = useState("");
+  const [sort, setSort] = useState("net");
   const [order, setOrder] = useState("net");
   const [limit, setLimit] = useState(TASK_LIST_PREVIEW);
   const list = useRef<HTMLDivElement>(null);
@@ -500,6 +501,7 @@ export function TaskOutcomesSection({ range }: { range: number }) {
     projected.filterUnknownVisible, projected.reworkVisible, projected.resetVisible, projected.openDetailVisible, filter, closeDetail]);
   const clearFilters = useCallback(() => {
     setModel("");
+    setOrder("net");
     setSearch("");
     setFilter("all");
     setLimit(TASK_LIST_PREVIEW);
@@ -507,13 +509,13 @@ export function TaskOutcomesSection({ range }: { range: number }) {
   const drill = (key: string, rework = false) => {
     clearFilters();
     setModel(key);
-    setOrder("net");
     if (rework) setFilter("rework");
     list.current?.focus({ preventScroll: true });
     list.current?.scrollIntoView?.({ block: "start" });
   };
   useEffect(() => {
     clearFilters();
+    setSort("net");
     setProject("");
     setTypeFilter("all");
     setNature("all");
@@ -555,8 +557,11 @@ export function TaskOutcomesSection({ range }: { range: number }) {
     if (activeOrder === "rework") return matches.sort((a, b) => (b.outcome?.qualityReworks ?? 0) - (a.outcome?.qualityReworks ?? 0));
     return showUsage ? sortTasksByNet(matches) : matches;
   }, [cohort, selected, filter, activeOrder, search, showUsage]);
+  const filteredGroup = useMemo(() => {
+    if (!selected || !tasks.length) return null;
+    return tasks.length === selected.tasks ? selected : summarizeByPrimaryModel(tasks)[0];
+  }, [selected, tasks]);
   const toggleExpanded = () => setLimit(v => v >= tasks.length ? TASK_LIST_PREVIEW : v + TASK_LIST_PREVIEW);
-  const [sort, setSort] = useState("net");
   const modelOrder = !projected.sortVisible || (isOpen && sort === "first") || (!showUsage && sort === "net")
     ? (showUsage ? "net" : "tasks") : sort;
   const sorted = useMemo(() => sortedModels(groups, modelOrder), [groups, modelOrder]);
@@ -662,7 +667,10 @@ export function TaskOutcomesSection({ range }: { range: number }) {
             <div className="scroll-mt-4 rounded-card bg-surface px-3 py-3 shadow-card" ref={list} tabIndex={-1}>
               <div className="flex flex-wrap items-center gap-2">
                 <h3 className="text-card-title font-semibold text-ink">{t("dispatch.review.tasks")} · {tasks.length}</h3>
-                {selected && <span className="text-label text-accent-ink">{outcomeModelLabel(selected.model)} · {t("dispatch.review.summary", { n: selected.reworkTasks, times: selected.reworkCount })}</span>}
+                {selected && <span className="text-label text-accent-ink">
+                  {outcomeModelLabel(selected.model)}
+                  {filteredGroup && <> · {t("dispatch.review.summary", { n: filteredGroup.reworkTasks, times: filteredGroup.reworkCount })}</>}
+                </span>}
                 {projected.resetVisible && (selected || filter !== "all" || search) && (
                   <button type="button" data-ui-placement={TASK_OUTCOMES_RESET} className="ml-auto text-label text-accent-ink" onClick={clearFilters}>{t("dispatch.review.reset")}</button>
                 )}
