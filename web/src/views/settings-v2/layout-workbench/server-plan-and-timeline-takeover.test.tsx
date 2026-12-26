@@ -193,6 +193,7 @@ beforeAll(async () => {
     import("./RegionAdoptionDialog"),
     import("./PresetApplyDialog"),
     import("./BackgroundScene"),
+    import("./BackgroundTakeoverDialog"),
   ]);
 });
 
@@ -718,6 +719,84 @@ describe("server-driven plan UI, error handling, and timeline takeover (#42204 /
 
     await act(async () => root.render(<AutomationPage manager="layout-manager" onTriageModel={() => {}} />));
     await vi.waitFor(() => expect(host.querySelector('[data-settings-row="background-folded"]')).not.toBeNull());
+  });
+
+  it("keeps dismissed recommendations hidden when revision and plan_digest change but recommendation.digest stays the same, and resurfaces on a new recommendation.digest", async () => {
+    const recPlanBase = PLAN_FIXTURES[0]!.expected.plan;
+    let currentSnap = makeBaseSnapshot({ revision: "r-dismiss-1" });
+    currentSnap.recommendation.digest = "rec-digest-stable";
+    let currentPlan: UIPlacementPlan = {
+      ...recPlanBase,
+      revision: uIPlacementRevision("r-dismiss-1"),
+      plan_digest: "plan-digest-rev-1",
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = new URL(input, window.location.origin);
+        if (url.pathname === "/api/v1/navigation/placements/plan") {
+          return Response.json(currentPlan);
+        }
+        if (url.pathname === "/api/v1/navigation/placements") {
+          return Response.json(currentSnap);
+        }
+        return Response.json({});
+      }),
+    );
+
+    connect();
+    MockSocket.last.onopen?.();
+    MockSocket.last.push({
+      type: "hello",
+      features: [UI_PLACEMENTS_FEATURE, "ui_placements_entry_presentation_v1", "ui_placements_plan_v1"],
+      ui_placements_owner: OWNER,
+    });
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await vi.waitFor(() =>
+      expect(host.querySelector<HTMLElement>('[data-testid="uil-overall-adopt-banner"]')).not.toBeNull(),
+    );
+
+    expect(
+      host.querySelector<HTMLElement>('[data-testid="uil-overall-adopt-banner"]')?.dataset.overallAdoptDigest,
+    ).toBe("rec-digest-stable");
+
+    // Dismiss recommendation banner.
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-overall-adopt-dismiss"]')!.click());
+    await flush();
+    expect(host.querySelector('[data-testid="uil-overall-adopt-banner"]')).toBeNull();
+
+    // User edits an unrelated layout item: both layout.revision and plan_digest change, recommendation.digest does NOT.
+    currentSnap = makeBaseSnapshot({ revision: "r-dismiss-2" });
+    currentSnap.recommendation.digest = "rec-digest-stable";
+    currentPlan = {
+      ...recPlanBase,
+      revision: uIPlacementRevision("r-dismiss-2"),
+      plan_digest: "plan-digest-rev-2",
+    };
+    await act(async () => {
+      MockSocket.last.push({ type: "ui_placements_changed", owner: OWNER });
+    });
+    await vi.waitFor(() => expect(publicPlacementsSnapshot()?.layout.revision).toBe("r-dismiss-2"));
+    await flush(12);
+    expect(host.querySelector('[data-testid="uil-overall-adopt-banner"]')).toBeNull();
+
+    // When the server publishes a newer recommendation.digest, the banner resurfaces.
+    currentSnap = makeBaseSnapshot({ revision: "r-dismiss-3" });
+    currentSnap.recommendation.digest = "rec-digest-next";
+    currentPlan = {
+      ...recPlanBase,
+      revision: uIPlacementRevision("r-dismiss-3"),
+      plan_digest: "plan-digest-rev-3",
+    };
+    await act(async () => {
+      MockSocket.last.push({ type: "ui_placements_changed", owner: OWNER });
+    });
+    await vi.waitFor(() =>
+      expect(
+        host.querySelector<HTMLElement>('[data-testid="uil-overall-adopt-banner"]')?.dataset.overallAdoptDigest,
+      ).toBe("rec-digest-next"),
+    );
   });
 
   it("ships all new plan and timeline-takeover strings across en, zh-Hans, and ja", () => {

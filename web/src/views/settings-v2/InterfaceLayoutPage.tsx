@@ -43,12 +43,16 @@ const TimelineWorkbenchScene = lazyPage(() =>
   import("./layout-workbench/BackgroundScene").then((m) => m.TimelineWorkbenchScene),
 );
 
+const BackgroundTakeoverDialog = lazyPage(() =>
+  import("./layout-workbench/BackgroundTakeoverDialog").then((m) => m.TimelineTakeoverDialog),
+);
+
 export type { InterfaceLayoutPageProps } from "./layout-workbench/useWorkbenchNavigation";
 
 export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
   const controller = useWorkbenchController({ onNavigate });
   const [transferMode, setTransferMode] = useState<LayoutTransferMode | null>(null);
-  const { navigation, layout, sidebar, restore, status, undo, protectedUndo, adoption, overallAdoption, preset, edits } = controller;
+  const { navigation, layout, sidebar, restore, status, undo, protectedUndo, adoption, overallAdoption, preset, timelineTakeover, edits } = controller;
   const {
     formFactor,
     scene,
@@ -430,6 +434,22 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
           />
         </Suspense>
       )}
+      {timelineTakeover.pending && layout.snapshot && typeof document !== "undefined" &&
+        createPortal(
+          <Suspense fallback={null}>
+            <BackgroundTakeoverDialog
+              snapshot={layout.snapshot}
+              scope={timelineTakeover.pending.scope}
+              pendingOps={timelineTakeover.pending.followUpOps}
+              canWrite={canWritePlacements}
+              busy={status.busy}
+              conflictNotice={timelineTakeover.conflictNotice}
+              onConfirm={(keepInactive) => void timelineTakeover.confirm(keepInactive)}
+              onCancel={timelineTakeover.cancel}
+            />
+          </Suspense>,
+          document.body,
+        )}
       {transferMode && typeof document !== "undefined" &&
         createPortal(
           <Suspense fallback={null}>

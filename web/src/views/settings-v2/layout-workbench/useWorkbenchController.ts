@@ -647,10 +647,10 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
       overrideCount,
       dormantCount,
       regionCount: serverRegionSummaries.size + ((serverRecPlan.timeline_changes?.length ?? 0) > 0 ? 1 : 0),
-      digest: serverRecPlan.plan_digest,
+      digest: snapshot?.recommendation.digest ?? "",
       scope: serverRecPlan.scope,
     };
-  }, [serverRecPlan, serverRegionSummaries.size, useServerPlan]);
+  }, [serverRecPlan, serverRegionSummaries.size, snapshot?.recommendation.digest, useServerPlan]);
 
   const overallAdoptionPlan = useMemo<OverallAdoptionPlan>(() => {
     if (useServerPlan) {
@@ -692,9 +692,7 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
     return map;
   }, [overallAdoptionPlan.regions, useServerPlan]);
 
-  const activeDismissDigest = useServerPlan
-    ? (serverRecPlan?.plan_digest ?? snapshot?.recommendation.digest)
-    : overallAdoptionPlan.recommendationDigest;
+  const activeDismissDigest = snapshot?.recommendation.digest;
 
   const overallAdoptionDismissed = useDismissedRecommendationDigest(
     snapshot?.layout.owner,

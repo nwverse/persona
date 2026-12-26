@@ -17,7 +17,6 @@ import { DisclosureBody, DisclosureHeader, DisclosureSection } from "../../../ui
 import { Icon } from "../../../ui/icons";
 import { scrollBehavior } from "../../../ui/stream/motion";
 import { TimelineAssistantBehaviorSection } from "./BackgroundBehaviorSection";
-import { TimelineTakeoverDialog } from "./TimelineTakeoverDialog";
 import {
   TIMELINE_PROTECTED_RULES,
   buildTimelinePreviewProjection,
@@ -1024,19 +1023,6 @@ export function TimelineWorkbenchScene({
           </div>
         )}
       </div>
-
-      {timelineTakeover.pending && snapshot && (
-        <TimelineTakeoverDialog
-          snapshot={snapshot}
-          scope={timelineTakeover.pending.scope}
-          pendingOps={timelineTakeover.pending.followUpOps}
-          canWrite={canWritePlacements}
-          busy={busy}
-          conflictNotice={timelineTakeover.conflictNotice}
-          onConfirm={(keepInactive) => void timelineTakeover.confirm(keepInactive)}
-          onCancel={timelineTakeover.cancel}
-        />
-      )}
     </div>
   );
 }
