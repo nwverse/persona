@@ -37,17 +37,37 @@ func ReplyRefused(ix proto.Interaction) bool {
 	})
 }
 
-// refusedText is what a channel says of ix, a card ReplyRefused: where it is answered, never how to reply.
-func refusedText(l i18n.Lang, ix proto.Interaction) string {
+// Where a card ReplyRefused is answered (Ask.Refused).
+const (
+	refusedInApp      = "app"
+	refusedInTerminal = "terminal"
+)
+
+// refuse has a wait as the refused card ix, and is what a channel says of it: where it is answered, never how to reply.
+func refuse(l i18n.Lang, ix proto.Interaction, a *Ask) string {
+	a.Refused, a.Later = refusedInApp, true
 	if !ix.TerminalOnly {
 		return i18n.T(l, "channel-asks.other", i18n.Args{"summary": cmp.Or(FirstLine(ix.Summary), toolName(l, ix))})
 	}
-	if ix.Kind != proto.IxScreen {
-		return ToReadText(ix) + "\n\n" + i18n.T(l, "assistant-codex_delivery.terminal_only")
+	a.Refused = refusedInTerminal
+	a.numberOptions(ix) // so that a number is known to be meant for it
+	what := ToReadText(ix)
+	if ix.Kind == proto.IxScreen {
+		if what = ix.Summary; ix.Dialog != nil {
+			what = cmp.Or(strings.TrimSpace(ix.Dialog.Question), what)
+		}
+		what = Clip(what, 1500)
 	}
-	what := ix.Summary
-	if ix.Dialog != nil {
-		what = cmp.Or(strings.TrimSpace(ix.Dialog.Question), what)
+	return what + "\n\n" + refusedWhere(l, a)
+}
+
+// refusedWhere says where the refused card a waits for is answered.
+func refusedWhere(l i18n.Lang, a *Ask) string {
+	switch {
+	case a.Refused != refusedInTerminal:
+		return i18n.T(l, "channel-asks.again_app")
+	case a.Kind == proto.IxScreen:
+		return i18n.T(l, "assistant-codex_delivery.terminal_review")
 	}
-	return Clip(what, 1500) + "\n\n" + i18n.T(l, "assistant-codex_delivery.terminal_review")
+	return i18n.T(l, "assistant-codex_delivery.terminal_only")
 }

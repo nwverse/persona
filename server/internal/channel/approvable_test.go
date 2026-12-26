@@ -3,6 +3,7 @@ package channel
 import (
 	"encoding/json"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -55,12 +56,17 @@ func TestAskTextOfACardTheCoreRefuses(t *testing.T) {
 			"Trust these hooks?\n\nReview the hooks in the original Codex terminal."},
 	} {
 		a := NewAsk("examplechat", tc.ix, time.Now())
-		text, answerable := AskText(i18n.En, tc.ix, a)
-		if answerable || text != tc.want {
-			t.Errorf("%s: answerable %v, text %q, want %q", name, answerable, text, tc.want)
+		text, waits := AskText(i18n.En, tc.ix, a)
+		if !waits || text != tc.want {
+			t.Errorf("%s: waits %v, text %q, want %q", name, waits, text, tc.want)
 		}
-		if len(a.Options) != 0 {
-			t.Errorf("%s: numbered options %v on a card no reply answers", name, a.Options)
+		for _, reply := range []string{"allow", "deny", "1", "main"} {
+			if r, done, again := ReadAnswer(i18n.En, a, reply); done || again == "" || !reflect.DeepEqual(r, proto.Resolution{}) {
+				t.Errorf("%s: %q was read as %+v (done %v), told %q", name, reply, r, done, again)
+			}
+		}
+		if ReadsAsAnswer(a, "how is the build?") || StillAsks(i18n.En, a) != "" {
+			t.Errorf("%s: takes other words, or asks again for a reply", name)
 		}
 		if !ReplyRefused(tc.ix) {
 			t.Errorf("%s: ReplyRefused is false", name)
