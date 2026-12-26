@@ -582,20 +582,96 @@ export interface FeedTail {
   historyLoaded?: boolean;
   earlier?: { through: number; done: Promise<void> };
 }
+/** Client mirror of the persisted feed clear fence (`clear_epoch` / `clear_before_seq`). The hub persists this
+ *  fence in `assistant_feed_causal_state` and applies it to default feed reads (`docs/protocol/protocol.md`,
+ *  "Chat feed causal anchors"); the client derives the same boundary from the wire `clear_floor_at` and observed
+ *  causal epochs/sequences so in-flight or late rows obey the same rule. Feed `causal_seq` is an independent
+ *  per-conversation counter and is never compared with the transcript `clear_floor_seq` coordinate. */
+export interface FeedClearFence {
+  /** Positive causal epoch of the latest committed clear (`clear_epoch`). */
+  clearEpoch: number;
+  /** Highest pre-clear feed causal sequence (`clear_before_seq`). */
+  clearBeforeSeq: number;
+}
+
+interface FeedCausalHighWater {
+  epoch: number;
+  seq: number;
+  epochMaxSeq: Map<number, number>;
+}
+
 // A live item or Today's card can arrive before the first HTTP snapshot. Null marks a legacy snapshot.
 const feedReads = new Map<string, FeedTail | null>();
 const clearFloors = new Map<string, bigint>();
 const clearFloorSeqs = new Map<string, number>();
+const clearFences = new Map<string, FeedClearFence>();
+// The hub does not emit its persisted clear_epoch/clear_before_seq on the feed wire; it filters default reads with
+// them server-side. A locally estimated fence is provisional only when the clear boundary had no causal evidence at
+// all; the first batch of eligible post-clear rows finalizes it, aligning upward once to that batch's lowest epoch when
+// it is newer and then freezing. A branch rewrite also freezes the clear fence because rewrites advance causal_epoch
+// without moving the clear fence.
+const clearFenceProvisional = new Map<string, boolean>();
+const causalHighWater = new Map<string, FeedCausalHighWater>();
+const causalGenerations = new Map<string, number>();
+const feedBranchRewinds = new Map<string, FeedBranchRewind>();
+// Cards whose anchor is outside both rewind maps and not retracted: held invisibly until the anchor item
+// arrives through a transcript page, then promoted into st.feeds. Bounded by the mounted feed item bound.
+const deferredRewindCards = new Map<string, Map<string, FeedItem>>();
+interface FeedBranchRewriteBump {
+  /** How much this rewrite raised the local causal generation. */
+  delta: number;
+  /** True when no clear fence existed yet as this rewrite applied; only such a rewrite can turn out to be the
+   *  post-clear page for the clear boundary that arrives later. */
+  beforeAnyClearFence: boolean;
+  /** Lowest transcript item seq visible after the rewrite, compared with the wire clear_floor_seq at a boundary. */
+  visibleTranscriptMinSeq?: number;
+}
+const branchRewriteBumps = new Map<string, FeedBranchRewriteBump[]>();
+const settledFallbacks = new Map<string, Set<string>>();
+const EMPTY_CARD_IDS: ReadonlySet<string> = new Set();
+interface ClearBoundaryState {
+  /** Counterpart signal expected for the last applied clear boundary: an at-only boundary awaits its seq, a seq-only
+   *  boundary awaits its at. A repeated signal for the same boundary must not advance the fence a second time. */
+  pending: "none" | "seq" | "at";
+  /** The clear_floor_at of the pending at-only boundary while `pending === "seq"`. */
+  pendingAt?: bigint;
+  /** The clear_floor_seq of the pending seq-only boundary while `pending === "at"`. */
+  pendingSeq?: number;
+}
+const clearBoundaries = new Map<string, ClearBoundaryState>();
 const clearFloorListeners = new Set<(conversation: string, floorAt: number) => void>();
 const clearFloorSeqListeners = new Set<() => void>();
 let clearScope = conversationDeletionScope();
-function feedClearFloor(conversation: string) {
-  if (clearScope !== conversationDeletionScope()) {
-    clearFloors.clear();
-    clearFloorSeqs.clear();
-    feedReads.clear();
-    clearScope = conversationDeletionScope();
+function resetFeedConversationMemory() {
+  clearFloors.clear();
+  clearFloorSeqs.clear();
+  clearFences.clear();
+  clearFenceProvisional.clear();
+  causalHighWater.clear();
+  causalGenerations.clear();
+  feedBranchRewinds.clear();
+  deferredRewindCards.clear();
+  branchRewriteBumps.clear();
+  settledFallbacks.clear();
+  clearBoundaries.clear();
+  feedReads.clear();
+  clearScope = conversationDeletionScope();
+}
+function clearBoundaryState(conversation: string): ClearBoundaryState {
+  let state = clearBoundaries.get(conversation);
+  if (!state) {
+    state = { pending: "none" };
+    clearBoundaries.set(conversation, state);
   }
+  return state;
+}
+function clearPendingBoundary(state: ClearBoundaryState): void {
+  state.pending = "none";
+  delete state.pendingAt;
+  delete state.pendingSeq;
+}
+function feedClearFloor(conversation: string) {
+  if (clearScope !== conversationDeletionScope()) resetFeedConversationMemory();
   return clearFloors.get(conversation);
 }
 
@@ -603,6 +679,254 @@ function feedClearFloor(conversation: string) {
 export function feedClearFloorAt(conversation: string): number | undefined {
   const floor = feedClearFloor(conversation);
   return floor === undefined ? undefined : Number(floor / 1_000_000n);
+}
+
+/** The authoritative clear boundary of a conversation in epoch nanoseconds, or undefined when none is known. */
+export function feedClearFloorAtNs(conversation: string): bigint | undefined {
+  return feedClearFloor(conversation);
+}
+
+/** The conversation's local feed clear fence (`clear_epoch` / `clear_before_seq`) once a clear boundary is known. */
+export function feedClearFence(conversation: string): FeedClearFence | undefined {
+  feedClearFloor(conversation);
+  return clearFences.get(conversation);
+}
+
+/** Whether a feed row is a legacy pre-U7 row (`causal_epoch = 0` and `causal_seq = 0`), governed by clear_floor_at. */
+export function feedCardIsLegacyClear(item: FeedItem): boolean {
+  const epoch = u7PositiveInt(item.causal_epoch) ?? 0;
+  const seq = u7PositiveInt(item.causal_seq) ?? 0;
+  return epoch <= 0 && seq <= 0;
+}
+
+/** Mirrors the persisted feed clear fence rule for one default-window feed row. Legacy epoch-0/seq-0 rows keep the
+ *  wire `clear_floor_at` time window; every other row belongs to the post-clear generation only when its causal_epoch
+ *  reached clearEpoch and its causal_seq is strictly above clearBeforeSeq. Never compares feed causal_seq with the
+ *  transcript clear_floor_seq coordinate. */
+export function feedCardSurvivesClearFence(
+  item: FeedItem,
+  fence: FeedClearFence | undefined,
+  clearFloorAtNs?: bigint | null,
+): boolean {
+  if (feedCardIsLegacyClear(item)) {
+    if (clearFloorAtNs === undefined || clearFloorAtNs === null) return true;
+    return (timeNs(item.at) ?? 0n) > clearFloorAtNs;
+  }
+  if (!fence || fence.clearEpoch <= 0) return true;
+  const epoch = u7PositiveInt(item.causal_epoch) ?? 0;
+  const seq = u7PositiveInt(item.causal_seq) ?? 0;
+  return epoch >= fence.clearEpoch && seq > fence.clearBeforeSeq;
+}
+
+function recordFeedCausalHighWater(conversation: string, item: FeedItem): void {
+  if (feedCardIsLegacyClear(item)) return;
+  const epoch = u7PositiveInt(item.causal_epoch) ?? 0;
+  const seq = u7PositiveInt(item.causal_seq) ?? 0;
+  if (epoch <= 0 && seq <= 0) return;
+  const highWater = causalHighWater.get(conversation) ?? { epoch: 0, seq: 0, epochMaxSeq: new Map<number, number>() };
+  if (epoch > highWater.epoch) highWater.epoch = epoch;
+  if (seq > highWater.seq) highWater.seq = seq;
+  if (epoch > 0) highWater.epochMaxSeq.set(epoch, Math.max(highWater.epochMaxSeq.get(epoch) ?? 0, seq));
+  causalHighWater.set(conversation, highWater);
+}
+
+/** Advance the local feed clear fence to the next committed clear generation. The server advances causal_epoch on
+ *  each clear (and on authority branch rewinds); observed epochs and sequences give clearBeforeSeq without ever using
+ *  the transcript clear_floor_seq coordinate. */
+function advanceFeedClearFence(conversation: string, observedEpochCap?: number): FeedClearFence {
+  const generation = causalGenerations.get(conversation) ?? 1;
+  const highWater = causalHighWater.get(conversation);
+  const rawObservedEpoch = highWater?.epoch ?? 0;
+  const observedEpoch = observedEpochCap === undefined ? rawObservedEpoch : Math.min(rawObservedEpoch, observedEpochCap);
+  const clearEpoch = Math.max(2, generation + 1, observedEpoch);
+  let observedBefore = 0;
+  if (highWater) {
+    if (clearEpoch > observedEpoch) {
+      observedBefore = highWater.seq;
+    } else {
+      for (const [epoch, seq] of highWater.epochMaxSeq) {
+        if (epoch < clearEpoch) observedBefore = Math.max(observedBefore, seq);
+      }
+    }
+  }
+  const previous = clearFences.get(conversation);
+  const fence: FeedClearFence = {
+    clearEpoch,
+    clearBeforeSeq: Math.max(previous?.clearBeforeSeq ?? 0, observedBefore),
+  };
+  clearFences.set(conversation, fence);
+  clearFenceProvisional.set(conversation, !highWater || (highWater.epoch <= 0 && highWater.seq <= 0));
+  causalGenerations.set(conversation, observedEpochCap === undefined ? clearEpoch : Math.max(clearEpoch, rawObservedEpoch));
+  return fence;
+}
+
+/** Finalize a provisional clear fence from one received batch. Eligible post-clear rows are inspected as a batch so the
+ *  lowest observed epoch wins regardless of arrival order: an equal-epoch row confirms the inferred fence and freezes
+ *  it, while a truly newer generation (for example an empty-store clear inferred clearEpoch 2 but the hub writes epoch
+ *  3) aligns upward once. Keep clearBeforeSeq unchanged so out-of-order same-generation rows with a smaller sequence
+ *  stay accepted, and continue later clears from the aligned generation. Rows below the fence never take part. */
+function finalizeProvisionalFeedClearFence(items: FeedItem[]): void {
+  const minPostEpoch = new Map<string, number>();
+  for (const item of items) {
+    const conversation = item.conversation;
+    if (!clearFenceProvisional.get(conversation)) continue;
+    const fence = clearFences.get(conversation);
+    if (!fence || fence.clearEpoch <= 0 || feedCardIsLegacyClear(item)) continue;
+    if (!feedCardSurvivesClearFence(item, fence, feedClearFloor(conversation))) continue;
+    const rewind = feedBranchRewinds.get(conversation);
+    if (rewind && feedCardRetiredByBranchRewind(item, rewind)) continue;
+    const epoch = u7PositiveInt(item.causal_epoch) ?? 0;
+    if (epoch < fence.clearEpoch) continue;
+    const current = minPostEpoch.get(conversation);
+    if (current === undefined || epoch < current) minPostEpoch.set(conversation, epoch);
+  }
+  for (const [conversation, minEpoch] of minPostEpoch) {
+    const fence = clearFences.get(conversation);
+    if (!fence || fence.clearEpoch <= 0 || !clearFenceProvisional.get(conversation)) continue;
+    if (minEpoch > fence.clearEpoch) {
+      clearFences.set(conversation, { clearEpoch: minEpoch, clearBeforeSeq: fence.clearBeforeSeq });
+      const generation = causalGenerations.get(conversation) ?? 1;
+      causalGenerations.set(conversation, Math.max(generation, minEpoch));
+    }
+    clearFenceProvisional.set(conversation, false);
+  }
+}
+
+/** Whether a feed row survives the active fence after an upward generation alignment; legacy rows keep their
+ *  clear_floor_at window instead of the causal fence. */
+function feedCardSurvivesAlignedFence(item: FeedItem, fence: FeedClearFence | undefined): boolean {
+  return feedCardIsLegacyClear(item) || feedCardSurvivesClearFence(item, fence);
+}
+
+/** Apply the clear_floor_at side of a boundary paired with an earlier clear_floor_seq-only signal: update the floor,
+ *  legacy time window and cursors without advancing the fence a second time. */
+function applyClearFloorAtSnapshot(conversation: string, nextAt: bigint): void {
+  clearFloors.set(conversation, nextAt);
+  feedReads.delete(conversation);
+  clearConversationCardSnapshot(conversation);
+  settledFallbacks.delete(conversation);
+  feedBranchRewinds.delete(conversation);
+  clearDeferredRewindCards(conversation);
+  const beforeClearFeeds = { ...st.beforeClearFeeds };
+  const taskCards = { ...st.taskCards };
+  delete beforeClearFeeds[conversation];
+  delete taskCards[conversation];
+  const current = st.feeds[conversation] ?? [];
+  const fence = clearFences.get(conversation);
+  const after = current.filter((item) => feedCardSurvivesClearFence(item, fence, nextAt));
+  feedChars.set(`after:${conversation}`, after.reduce((sum, item) => sum + feedItemChars(item), 0));
+  set({ feeds: { ...st.feeds, [conversation]: after }, beforeClearFeeds, taskCards });
+  for (const listener of [...clearFloorListeners]) listener(conversation, Number(nextAt / 1_000_000n));
+}
+
+/** Reconcile local branch-rewrite generation bumps with an arriving clear boundary. A rewrite applied before any clear
+ *  fence existed whose visible transcript items all sit above the wire clear_floor_seq belongs to the post-clear page
+ *  (or to a rewrite performed after the clear), so it must not push this boundary's clear_epoch to a later generation. */
+function reconcileBranchRewriteBumps(conversation: string, boundarySeq: number | undefined): number | undefined {
+  const bumps = branchRewriteBumps.get(conversation);
+  if (!bumps?.length) return undefined;
+  branchRewriteBumps.delete(conversation);
+  if (boundarySeq === undefined) return undefined;
+  let postClearBumps = 0;
+  for (const bump of bumps) {
+    if (bump.beforeAnyClearFence && bump.visibleTranscriptMinSeq !== undefined && bump.visibleTranscriptMinSeq > boundarySeq) {
+      postClearBumps += bump.delta;
+    }
+  }
+  if (postClearBumps <= 0) return undefined;
+  const generation = causalGenerations.get(conversation) ?? 1;
+  const adjusted = Math.max(1, generation - postClearBumps);
+  causalGenerations.set(conversation, adjusted);
+  return Math.max(2, adjusted + 1);
+}
+
+/** Advance the feed clear fence and replace the pre-clear causal window at most once per committed clear boundary.
+ *  Paired `clear_floor_at` / `clear_floor_seq` signals for the same clear apply together (in either order); a new
+ *  boundary advances the fence once from the current generation. */
+function applyClearBoundary(conversation: string, nextAt: bigint | undefined, nextSeq: number | undefined): void {
+  const previousAt = feedClearFloor(conversation);
+  const previousSeq = clearFloorSeqs.get(conversation);
+  const atAdvance = nextAt !== undefined && (previousAt === undefined || nextAt > previousAt);
+  const seqAdvance = nextSeq !== undefined && (previousSeq === undefined || nextSeq > previousSeq);
+  const state = clearBoundaryState(conversation);
+  const atProvided = nextAt !== undefined;
+  const seqProvided = nextSeq !== undefined;
+  // Stale replays from an older boundary (older at/seq, or a pair older than the pending boundary) are ignored: they
+  // never clear pending pairing state and never advance the fence.
+  const staleAt = atProvided && previousAt !== undefined && nextAt < previousAt;
+  const staleSeq = seqProvided && previousSeq !== undefined && nextSeq < previousSeq;
+  const beforePendingAt = atProvided && (staleAt
+    || (state.pending === "seq" && state.pendingAt !== undefined && nextAt < state.pendingAt));
+  const beforePendingSeq = seqProvided && (staleSeq
+    || (state.pending === "at" && state.pendingSeq !== undefined && nextSeq < state.pendingSeq));
+  if (beforePendingAt || beforePendingSeq) return;
+  if (!atAdvance && !seqAdvance) {
+    // An equal seq completes an at-only pending boundary whose new clear kept the same clear_floor_seq.
+    if (state.pending === "seq" && seqProvided && !atAdvance) clearPendingBoundary(state);
+    return;
+  }
+  if (state.pending === "seq" && seqProvided && !atAdvance) {
+    clearPendingBoundary(state);
+    if (seqAdvance) {
+      clearFloorSeqs.set(conversation, nextSeq!);
+      for (const listener of [...clearFloorSeqListeners]) listener();
+    }
+    return;
+  }
+  if (state.pending === "at" && atAdvance && !seqAdvance) {
+    clearPendingBoundary(state);
+    if (seqProvided && nextSeq !== undefined) clearFloorSeqs.set(conversation, Math.max(previousSeq ?? 0, nextSeq));
+    applyClearFloorAtSnapshot(conversation, nextAt!);
+    return;
+  }
+  let beforeClearFeeds = st.beforeClearFeeds;
+  let taskCards = st.taskCards;
+  if (atAdvance) {
+    clearFloors.set(conversation, nextAt!);
+    feedReads.delete(conversation);
+    clearConversationCardSnapshot(conversation);
+    beforeClearFeeds = { ...beforeClearFeeds };
+    taskCards = { ...taskCards };
+    delete beforeClearFeeds[conversation];
+    delete taskCards[conversation];
+  }
+  if (seqAdvance) clearFloorSeqs.set(conversation, nextSeq!);
+  const clearEpochCap = reconcileBranchRewriteBumps(conversation, clearFloorSeqs.get(conversation));
+  settledFallbacks.delete(conversation);
+  feedBranchRewinds.delete(conversation);
+  clearDeferredRewindCards(conversation);
+  const current = st.feeds[conversation] ?? [];
+  for (const item of current) recordFeedCausalHighWater(conversation, item);
+  const fence = advanceFeedClearFence(conversation, clearEpochCap);
+  const floorForFilter = atAdvance ? nextAt! : feedClearFloor(conversation);
+  const after = current.filter((item) => feedCardSurvivesClearFence(item, fence, floorForFilter));
+  feedChars.set(`after:${conversation}`, after.reduce((sum, item) => sum + feedItemChars(item), 0));
+  set({
+    feeds: { ...st.feeds, [conversation]: after },
+    ...(atAdvance ? { beforeClearFeeds, taskCards } : {}),
+  });
+  if (atAdvance) for (const listener of [...clearFloorListeners]) listener(conversation, Number(nextAt! / 1_000_000n));
+  if (seqAdvance) for (const listener of [...clearFloorSeqListeners]) listener();
+  clearPendingBoundary(state);
+  if (atAdvance && !seqProvided) {
+    state.pending = "seq";
+    state.pendingAt = nextAt;
+  } else if (seqAdvance && !atProvided) {
+    state.pending = "at";
+    state.pendingSeq = nextSeq;
+  }
+}
+
+/** Settled fallback card ids remembered for a conversation across turns. */
+export function feedSettledFallbackIds(conversation: string): ReadonlySet<string> {
+  feedClearFloor(conversation);
+  return settledFallbacks.get(conversation) ?? EMPTY_CARD_IDS;
+}
+
+/** Forget a conversation's persisted settled fallback state (authoritative rewrite, clear or scope switch). */
+export function clearFeedSettledFallback(conversation?: string): void {
+  if (conversation === undefined) settledFallbacks.clear();
+  else settledFallbacks.delete(conversation);
 }
 
 /** The conversation's exclusive wire clear_floor_seq when known, otherwise undefined. */
@@ -628,13 +952,21 @@ export function onFeedClearFloorSeq(listener: () => void): () => void {
   return () => { clearFloorSeqListeners.delete(listener); };
 }
 
+/** Apply one clear boundary as a pair (`clear_floor_at`, `clear_floor_seq`) from a feed page, catch-up or clear
+ *  receipt. Applying the same boundary again, or later supplying its paired value, never advances the fence twice. */
+export function setFeedClearBoundary(conversation: string, clear: { at?: string | null; seq?: number | null }): void {
+  const nextAt = typeof clear.at === "string" && clear.at.length > 0 ? timeNs(clear.at) : null;
+  const rawSeq = clear.seq;
+  const nextSeq = typeof rawSeq === "number" && Number.isFinite(rawSeq) && Number.isInteger(rawSeq) && rawSeq >= 0
+    ? rawSeq : undefined;
+  if (nextAt === null && nextSeq === undefined) return;
+  applyClearBoundary(conversation, nextAt ?? undefined, nextSeq);
+}
+
 /** Record a feed page's exclusive wire clear_floor_seq when it advances. */
 export function setFeedClearFloorSeq(conversation: string, seq: number | undefined): void {
   if (typeof seq !== "number" || !Number.isFinite(seq) || !Number.isInteger(seq) || seq < 0) return;
-  const previous = feedClearFloorSeq(conversation);
-  if (previous !== undefined && seq <= previous) return;
-  clearFloorSeqs.set(conversation, seq);
-  for (const listener of [...clearFloorSeqListeners]) listener();
+  applyClearBoundary(conversation, undefined, seq);
 }
 
 /** Subscribe to the conversation's wire clear_floor_seq for live U7 clipping. */
@@ -654,19 +986,8 @@ export function useFeedClearFloorSeq(conversation: string | undefined): number |
 /** Reset the default and expanded cursors and snapshots when a newer clear boundary becomes known. */
 export function setFeedClearFloor(conversation: string, at: string) {
   const next = timeNs(at);
-  const previous = feedClearFloor(conversation);
-  if (next === null || previous !== undefined && next <= previous) return;
-  clearFloors.set(conversation, next);
-  feedReads.delete(conversation);
-  clearConversationCardSnapshot(conversation);
-  const beforeClearFeeds = { ...st.beforeClearFeeds };
-  const taskCards = { ...st.taskCards };
-  delete beforeClearFeeds[conversation];
-  delete taskCards[conversation];
-  const after = (st.feeds[conversation] ?? []).filter((item) => u7HasCausalFields(item) || (timeNs(item.at) ?? 0n) > next);
-  feedChars.set(`after:${conversation}`, after.reduce((sum, item) => sum + feedItemChars(item), 0));
-  set({ feeds: { ...st.feeds, [conversation]: after }, beforeClearFeeds, taskCards });
-  for (const listener of [...clearFloorListeners]) listener(conversation, Number(next / 1_000_000n));
+  if (next === null) return;
+  applyClearBoundary(conversation, next, undefined);
 }
 let feedRevision = 0;
 let feedEpoch = 0;
@@ -820,6 +1141,50 @@ export function itemPlan(item: FeedItem): TaskPlan | undefined {
   return p && p.id === item.ref && p.conversation === item.conversation && Array.isArray(p.tasks) ? p : undefined;
 }
 
+// The to-dos each set of plans lists, by conversation. The chat asks for every task item at every render, streaming
+// included; the store replaces its plans whenever one of them changes.
+const plannedTodos = new WeakMap<Readonly<Record<string, TaskPlan>>, Map<string, Set<string>>>();
+
+/** Whether a plan of the conversation lists the to-do of `task` item `it`: the plan's own item draws its card. */
+export function plannedTaskItem(it: FeedItem, plans: Readonly<Record<string, TaskPlan>>): boolean {
+  let planned = plannedTodos.get(plans);
+  if (!planned) {
+    planned = new Map();
+    for (const plan of Object.values(plans)) {
+      const todos = planned.get(plan.conversation) ?? new Set<string>();
+      for (const task of plan.tasks) if (task.todo_id) todos.add(task.todo_id);
+      planned.set(plan.conversation, todos);
+    }
+    plannedTodos.set(plans, planned);
+  }
+  return Boolean(it.ref && planned.get(it.conversation)?.has(it.ref));
+}
+
+/** Whether a Persona chat draws anything for this item (views/assistant/Tasks.tsx FeedLineView, `simplified`). One that
+ *  is known to draw nothing has no place in the chat from the start: its row would hold one until it is measured. An item
+ *  of a kind not known here has one. */
+export function feedItemDrawn(it: FeedItem, plans: Readonly<Record<string, TaskPlan>> = {}, later: Readonly<Record<string, boolean>> = {}): boolean {
+  switch (it.kind) {
+    case "receipt":
+    case "review":
+    case "report":
+      return false;
+    case "plan":
+      return Boolean((it.ref ? plans[it.ref] : undefined) ?? itemPlan(it));
+    case "task":
+      return it.body?.reason === "handover" || Boolean(it.ref) && !plannedTaskItem(it, plans);
+    case "message":
+      return Boolean(it.ref) && !later[it.id] && Boolean(cardSent(it) || cardFiled(it));
+    case "notice":
+      return feedNotice(it) !== undefined;
+    case "view":
+    case "inbox_suggestion":
+      return Boolean(it.ref);
+    default:
+      return true;
+  }
+}
+
 export function receiveFeedItems(items: FeedItem[]) {
   received(items);
 }
@@ -833,47 +1198,272 @@ export interface FeedBranchRewind {
   visibleItemIds?: ReadonlySet<string>;
   /** Retracted transcript item ids; cards anchored to them retire atomically. */
   removedItemIds?: ReadonlySet<string>;
+  /** Retracted turn identities; cards whose `turn_id` names one retire like removed anchor items. */
+  removedTurnIds?: ReadonlySet<string>;
   /** Exact card ids retired at the rewrite; when set, only these cards retire so later cards are unaffected. */
   retiredCardIds?: ReadonlySet<string>;
+  /** Pre-rewrite causal generation; cards carrying a newer causal_epoch are genuine post-rewrite replacements. */
+  rewriteEpoch?: number;
+  /** Lowest transcript item seq visible after the rewrite; lets an out-of-order clear boundary tell a post-clear page
+   *  rewrite from a rewrite that preceded the clear. */
+  visibleTranscriptMinSeq?: number;
+  /** True when older transcript history was still unloaded at the rewrite (`hasMore`). Tracked for context and
+   *  diagnostics; unknown anchors are deferred until their anchor item loads regardless of exhaustion. */
+  earlierHistoryPending?: boolean;
   /** Replacement cards installed in the same state update after retraction filtering. */
   replacementCards?: readonly FeedItem[];
 }
 
-/** Whether an authoritative branch rewind retires a feed card. Anchored cards follow their anchor item's effective
- *  causal sequence or disappearance; an unanchored card's independent feed causal_seq is never compared with the
- *  transcript boundary. */
-export function feedCardRetiredByBranchRewind(card: FeedItem, rewind: FeedBranchRewind): boolean {
-  if (rewind.retiredCardIds) return rewind.retiredCardIds.has(card.id);
-  const anchor = typeof card.after_item_id === "string" && card.after_item_id.length > 0 ? card.after_item_id : null;
-  if (anchor === null) return false;
-  if (rewind.removedItemIds?.has(anchor)) return true;
-  if (rewind.visibleItemIds && !rewind.visibleItemIds.has(anchor)) return true;
-  if (rewind.anchorCausalSeqs) {
-    const anchorSeq = rewind.anchorCausalSeqs.get(anchor);
-    if (anchorSeq === undefined) return !rewind.visibleItemIds?.has(anchor);
-    return anchorSeq > rewind.toTurn;
-  }
-  return false;
+function nonEmptyId(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
 }
 
-/** Apply an authoritative branch rewind to one conversation's feed atomically, without an intermediate stale list. */
-export function applyFeedBranchRewind(conversation: string, rewind: FeedBranchRewind): void {
+/** Three-way branch-rewind verdict for one card. Never compares a card's independent feed `causal_seq` counter with
+ *  transcript-space sequences: only transcript-item anchor sequences (`anchorCausalSeqs` / `visibleItemIds`) and
+ *  explicit removals decide retirement, while unknown anchors are deferred until their transcript item arrives. */
+export type FeedBranchRewindVerdict = "keep" | "defer" | "retire";
+
+export function feedCardBranchRewindVerdict(card: FeedItem, rewind: FeedBranchRewind): FeedBranchRewindVerdict {
+  if (rewind.replacementCards?.some((replacement) => replacement.id === card.id)) return "keep";
+  const anchor = nonEmptyId(card.after_item_id);
+  const turn = nonEmptyId(card.turn_id);
+  if (anchor !== null && rewind.removedItemIds?.has(anchor)) return "retire";
+  if (turn !== null && (rewind.removedTurnIds?.has(turn) || rewind.removedItemIds?.has(turn))) return "retire";
+  const postRewriteReplacement = rewind.rewriteEpoch !== undefined
+    && (u7PositiveInt(card.causal_epoch) ?? 0) > rewind.rewriteEpoch;
+  if (rewind.retiredCardIds?.has(card.id)) return postRewriteReplacement ? "keep" : "retire";
+  if (postRewriteReplacement) return "keep";
+  if (anchor === null) return "keep";
+  const anchorSeq = rewind.anchorCausalSeqs?.get(anchor);
+  if (anchorSeq !== undefined) return anchorSeq > rewind.toTurn ? "retire" : "keep";
+  if (rewind.visibleItemIds?.has(anchor)) return "keep";
+  if (!rewind.visibleItemIds && !rewind.anchorCausalSeqs) return "keep";
+  return "defer";
+}
+
+/** Whether a branch rewind keeps a feed card visible in the active feed or timeline. Deferred unknown-anchor cards
+ *  are not kept until their anchor item loads and promotes them. */
+export function feedCardRetiredByBranchRewind(card: FeedItem, rewind: FeedBranchRewind): boolean {
+  return feedCardBranchRewindVerdict(card, rewind) !== "keep";
+}
+
+function mergeBranchRewind(previous: FeedBranchRewind | undefined, next: FeedBranchRewind): FeedBranchRewind {
+  const removedItemIds = new Set([...(previous?.removedItemIds ?? []), ...(next.removedItemIds ?? [])]);
+  const removedTurnIds = new Set([...(previous?.removedTurnIds ?? []), ...(next.removedTurnIds ?? [])]);
+  const retiredCardIds = new Set([...(previous?.retiredCardIds ?? []), ...(next.retiredCardIds ?? [])]);
+  return {
+    ...next,
+    anchorCausalSeqs: next.anchorCausalSeqs ?? previous?.anchorCausalSeqs,
+    visibleItemIds: next.visibleItemIds ?? previous?.visibleItemIds,
+    visibleTranscriptMinSeq: next.visibleTranscriptMinSeq ?? previous?.visibleTranscriptMinSeq,
+    earlierHistoryPending: next.earlierHistoryPending ?? previous?.earlierHistoryPending,
+    removedItemIds: removedItemIds.size ? removedItemIds : undefined,
+    removedTurnIds: removedTurnIds.size ? removedTurnIds : undefined,
+    retiredCardIds: retiredCardIds.size ? retiredCardIds : undefined,
+    replacementCards: next.replacementCards,
+  };
+}
+
+function deferRewindCard(conversation: string, card: FeedItem): void {
+  let buffer = deferredRewindCards.get(conversation);
+  if (!buffer) {
+    buffer = new Map();
+    deferredRewindCards.set(conversation, buffer);
+  }
+  buffer.delete(card.id);
+  buffer.set(card.id, card);
+  if (buffer.size > MAX_FEED_ITEMS) {
+    const ordered = [...buffer.values()].sort(compareFeedTime);
+    for (const stale of ordered.slice(0, buffer.size - MAX_FEED_ITEMS)) buffer.delete(stale.id);
+  }
+}
+
+function undeferRewindCard(conversation: string, id: string): void {
+  const buffer = deferredRewindCards.get(conversation);
+  if (!buffer) return;
+  buffer.delete(id);
+  if (!buffer.size) deferredRewindCards.delete(conversation);
+}
+
+function replaceDeferredRewindCards(conversation: string, cards: readonly FeedItem[]): void {
+  if (!cards.length) {
+    deferredRewindCards.delete(conversation);
+    return;
+  }
+  const buffer = new Map<string, FeedItem>();
+  for (const card of cards) buffer.set(card.id, card);
+  if (buffer.size > MAX_FEED_ITEMS) {
+    const ordered = [...buffer.values()].sort(compareFeedTime);
+    for (const stale of ordered.slice(0, buffer.size - MAX_FEED_ITEMS)) buffer.delete(stale.id);
+  }
+  deferredRewindCards.set(conversation, buffer);
+}
+
+function clearDeferredRewindCards(conversation: string): void {
+  deferredRewindCards.delete(conversation);
+}
+
+/** Extend a stored branch rewind with transcript items loaded after the rewrite (older pages when scrolling up, or
+ *  newer pages of a live turn), so deferred cards anchored to them promote into the active feed and timeline. Unknown
+ *  anchors are never discarded solely because earlier history has finished loading: a forward card may arrive before
+ *  its transcript item does. */
+export function extendFeedBranchRewindTranscript(
+  conversation: string,
+  items: readonly Pick<Item, "id" | "seq" | "causal_seq">[],
+  earlierHistoryPending: boolean,
+): FeedBranchRewind | undefined {
+  const current = feedBranchRewinds.get(conversation);
+  if (!current) return undefined;
+  const visibleItemIds = new Set(current.visibleItemIds ?? []);
+  let visibleTranscriptMinSeq = current.visibleTranscriptMinSeq;
+  let changed = earlierHistoryPending !== Boolean(current.earlierHistoryPending);
+  for (const item of items) {
+    const id = nonEmptyId(item.id);
+    if (id === null) continue;
+    if (!visibleItemIds.has(id)) {
+      visibleItemIds.add(id);
+      changed = true;
+    }
+    const transcriptSeq = typeof item.seq === "number" && Number.isFinite(item.seq) && item.seq > 0
+      ? item.seq
+      : u7WebItemCausalSeq(item);
+    if (transcriptSeq > 0 && (visibleTranscriptMinSeq === undefined || transcriptSeq < visibleTranscriptMinSeq)) {
+      visibleTranscriptMinSeq = transcriptSeq;
+      changed = true;
+    }
+  }
+  let next: FeedBranchRewind = changed
+    ? {
+      ...current,
+      visibleItemIds,
+      ...(visibleTranscriptMinSeq !== undefined ? { visibleTranscriptMinSeq } : {}),
+      earlierHistoryPending,
+    }
+    : current;
+  let promoted: FeedItem[] = [];
+  const deferred = deferredRewindCards.get(conversation);
+  if (deferred?.size) {
+    const remaining: FeedItem[] = [];
+    const retiredNow: string[] = [];
+    for (const card of deferred.values()) {
+      const verdict = feedCardBranchRewindVerdict(card, next);
+      if (verdict === "keep") promoted.push(card);
+      else if (verdict === "retire") retiredNow.push(card.id);
+      else remaining.push(card);
+    }
+    replaceDeferredRewindCards(conversation, remaining);
+    if (retiredNow.length) {
+      next = { ...next, retiredCardIds: new Set([...(next.retiredCardIds ?? []), ...retiredNow]) };
+    }
+  }
+  if (next !== current) feedBranchRewinds.set(conversation, next);
+  if (promoted.length) {
+    for (const card of promoted) recordFeedCausalHighWater(conversation, card);
+    received(promoted, undefined, false, false, false);
+  }
+  return next;
+}
+
+/** Forget a conversation's stored branch-rewind filter and deferred buffer when a clear boundary supersedes prior
+ *  rewrites or a conversation resets. */
+export function clearFeedBranchRewind(conversation: string): void {
+  feedBranchRewinds.delete(conversation);
+  clearDeferredRewindCards(conversation);
+}
+
+/** Apply an authoritative branch rewind to one conversation's feed atomically, without an intermediate stale list.
+ *  Cards classified defer move out of the active feed into the deferred buffer without becoming retired, so they can
+ *  promote once their anchor loads. Returns the normalized rewind context for display-side filtering. */
+export function applyFeedBranchRewind(conversation: string, rewind: FeedBranchRewind): FeedBranchRewind {
+  const generation = causalGenerations.get(conversation) ?? 1;
+  const highWater = causalHighWater.get(conversation);
+  const beforeAnyClearFence = !clearFences.has(conversation);
+  const nextGeneration = Math.max(generation + 1, highWater?.epoch ?? 0);
+  let context = mergeBranchRewind(feedBranchRewinds.get(conversation), {
+    ...rewind,
+    rewriteEpoch: rewind.rewriteEpoch ?? generation,
+  });
+  feedBranchRewinds.set(conversation, context);
+  settledFallbacks.delete(conversation);
+  if (clearFences.has(conversation)) clearFenceProvisional.set(conversation, false);
+  causalGenerations.set(conversation, nextGeneration);
+  const delta = nextGeneration - generation;
+  if (delta > 0) {
+    const bumps = branchRewriteBumps.get(conversation) ?? [];
+    bumps.push({ delta, beforeAnyClearFence, visibleTranscriptMinSeq: rewind.visibleTranscriptMinSeq });
+    branchRewriteBumps.set(conversation, bumps);
+  }
   const current = st.feeds[conversation] ?? [];
-  const kept = current.filter((card) => !feedCardRetiredByBranchRewind(card, rewind));
+  const existingDeferred = deferredRewindCards.get(conversation);
+  const seen = new Set<string>();
+  const kept: FeedItem[] = [];
+  const deferred: FeedItem[] = [];
+  const newlyRetired = new Set<string>();
+  const consider = (card: FeedItem): void => {
+    if (seen.has(card.id)) return;
+    seen.add(card.id);
+    const verdict = feedCardBranchRewindVerdict(card, context);
+    if (verdict === "retire") {
+      newlyRetired.add(card.id);
+      return;
+    }
+    if (verdict === "defer") {
+      deferred.push(card);
+      return;
+    }
+    kept.push(card);
+  };
+  for (const card of current) consider(card);
+  if (existingDeferred) for (const card of existingDeferred.values()) consider(card);
   const replacement = (rewind.replacementCards ?? []).filter((card) => card.conversation === conversation);
-  if (!replacement.length && kept.length === current.length) return;
-  set({ feeds: { ...st.feeds, [conversation]: mergeInto(kept, [...replacement]) } });
+  const replacementIds = new Set(replacement.map((card) => card.id));
+  const keptWithoutReplaced = kept.filter((card) => !replacementIds.has(card.id));
+  const deferredWithoutReplaced = deferred.filter((card) => !replacementIds.has(card.id));
+  replaceDeferredRewindCards(conversation, deferredWithoutReplaced);
+  if (newlyRetired.size) {
+    context = { ...context, retiredCardIds: new Set([...(context.retiredCardIds ?? []), ...newlyRetired]) };
+    feedBranchRewinds.set(conversation, context);
+  }
+  for (const card of keptWithoutReplaced) recordFeedCausalHighWater(conversation, card);
+  for (const card of replacement) recordFeedCausalHighWater(conversation, card);
+  const merged = mergeInto(keptWithoutReplaced, [...replacement]);
+  if (replacement.length || merged.length !== current.length || merged.some((card, index) => card !== current[index])) {
+    set({ feeds: { ...st.feeds, [conversation]: merged } });
+  }
+  return context;
 }
 
 function received(items: FeedItem[], plans?: Record<string, TaskPlan>, beforeClear = false, history = false, maintenance = false) {
   items = items.filter((it) => !deletedConversationID(it.conversation));
+  if (!beforeClear) finalizeProvisionalFeedClearFence(items);
   const feeds = { ...(beforeClear ? st.beforeClearFeeds : st.feeds) };
   let currentPlans = st.plans;
   // one merge per conversation: merging item by item re-sorted the whole feed once per item of a 500-item page
   const byConversation = new Map<string, Map<string, FeedItem>>();
   for (const it of items) {
     const floor = feedClearFloor(it.conversation);
-    if (floor !== undefined && !u7HasCausalFields(it) && ((timeNs(it.at) ?? 0n) <= floor) !== beforeClear) continue;
+    if (!beforeClear) {
+      const fence = clearFences.get(it.conversation);
+      if (!feedCardSurvivesClearFence(it, fence, floor)) continue;
+      const rewind = feedBranchRewinds.get(it.conversation);
+      if (rewind) {
+        const verdict = feedCardBranchRewindVerdict(it, rewind);
+        if (verdict === "retire") {
+          undeferRewindCard(it.conversation, it.id);
+          continue;
+        }
+        if (verdict === "defer") {
+          const active = Boolean(byConversation.get(it.conversation)?.has(it.id))
+            || Boolean(st.feeds[it.conversation]?.some((old) => old.id === it.id));
+          if (!active) deferRewindCard(it.conversation, it);
+          continue;
+        }
+        undeferRewindCard(it.conversation, it.id);
+      }
+      recordFeedCausalHighWater(it.conversation, it);
+    } else if (floor !== undefined && !u7HasCausalFields(it) && ((timeNs(it.at) ?? 0n) <= floor) !== beforeClear) {
+      continue;
+    }
     if (it.kind === "plan") {
       const plan = itemPlan(it);
       const live = plan && currentPlans[plan.id];
@@ -895,12 +1485,29 @@ function received(items: FeedItem[], plans?: Record<string, TaskPlan>, beforeCle
     byConversation.set(it.conversation, group);
   }
   for (const [c, group] of byConversation) {
-    const previous = feeds[c] ?? [];
-    const merged = mergeInto(previous, [...group.values()]);
+    const activeFence = beforeClear ? undefined : clearFences.get(c);
+    const previousAll = feeds[c] ?? [];
+    // A newer causal generation observed in this batch aligns the fence upward; drop buffered rows from older
+    // generations and same-batch rows that no longer pass the aligned fence.
+    const previous = activeFence && activeFence.clearEpoch > 0
+      ? previousAll.filter((item) => feedCardSurvivesAlignedFence(item, activeFence))
+      : previousAll;
+    const incoming = beforeClear
+      ? [...group.values()]
+      : [...group.values()].filter((item) => feedCardSurvivesAlignedFence(item, activeFence));
+    if (previous.length !== previousAll.length && settledFallbacks.has(c)) {
+      const keptIds = new Set(previous.map((item) => item.id));
+      const settled = settledFallbacks.get(c);
+      for (const item of previousAll) if (!keptIds.has(item.id)) settled?.delete(item.id);
+    }
+    if (!incoming.length && previous.length === previousAll.length) continue;
+    const merged = mergeInto(previous, incoming);
     const charKey = `${beforeClear ? "before" : "after"}:${c}`;
     const previousById = new Map(previous.map((item) => [item.id, item]));
-    let chars = feedChars.get(charKey) ?? previous.reduce((sum, item) => sum + feedItemChars(item), 0);
-    for (const item of group.values()) {
+    let chars = previous.length === previousAll.length
+      ? (feedChars.get(charKey) ?? previous.reduce((sum, item) => sum + feedItemChars(item), 0))
+      : previous.reduce((sum, item) => sum + feedItemChars(item), 0);
+    for (const item of incoming) {
       const old = previousById.get(item.id);
       if (old) chars -= feedItemChars(old);
       chars += feedItemChars(item);
@@ -1038,8 +1645,9 @@ async function readFeedPages(conversation: string, { beforeClear = false, signal
     const query = cursor ? `?cursor=${enc(cursor)}&snapshot=0` : `?paginate=1${last ? `&since=${enc(last)}` : ""}`;
     const res = await api<FeedPage>(endpoint + query + (beforeClear ? "&before_clear=1" : ""), { headers, signal });
     if (signal?.aborted || !canApplyFeed(conversation, scope, epoch)) return;
-    if (res.clear_floor_at) setFeedClearFloor(conversation, res.clear_floor_at);
-    if (res.clear_floor_seq !== undefined) setFeedClearFloorSeq(conversation, res.clear_floor_seq);
+    if (res.clear_floor_at || res.clear_floor_seq !== undefined) {
+      setFeedClearBoundary(conversation, { at: res.clear_floor_at, seq: res.clear_floor_seq });
+    }
     const currentFloor = feedClearFloor(conversation);
     if (currentFloor !== undefined && timeNs(res.clear_floor_at) !== currentFloor) return;
     if (cursor && floor !== currentFloor) return;
@@ -1070,7 +1678,9 @@ async function readFeedPages(conversation: string, { beforeClear = false, signal
 
 function applyFeedPage(conversation: string, res: FeedPage, readingAt: number, owner: string | undefined,
   { beforeClear = false, history = false } = {}) {
-  if (res.clear_floor_seq !== undefined) setFeedClearFloorSeq(conversation, res.clear_floor_seq);
+  if (res.clear_floor_at || res.clear_floor_seq !== undefined) {
+    setFeedClearBoundary(conversation, { at: res.clear_floor_at, seq: res.clear_floor_seq });
+  }
   if (!beforeClear && !st.feeds[conversation]) set({ feeds: { ...st.feeds, [conversation]: [] } });
   const manager = owner ?? defaultManager();
   const plans: Record<string, TaskPlan> = {};
@@ -1117,8 +1727,9 @@ async function readFeedTail(conversation: string, manager: string, tailSize: num
   const first = await api<FeedPage>(`${endpoint}?tail=${tailSize}&plans=ref`, { headers });
   if (!canApplyFeed(conversation, scope, epoch)) return true;
   if (!first.watermark) return false; // the manager may have rolled back since the roster was read
-  if (first.clear_floor_at) setFeedClearFloor(conversation, first.clear_floor_at);
-  if (first.clear_floor_seq !== undefined) setFeedClearFloorSeq(conversation, first.clear_floor_seq);
+  if (first.clear_floor_at || first.clear_floor_seq !== undefined) {
+    setFeedClearBoundary(conversation, { at: first.clear_floor_at, seq: first.clear_floor_seq });
+  }
   const floor = timeNs(first.clear_floor_at);
   if (floor !== (feedClearFloor(conversation) ?? null)) return true;
 
@@ -1133,8 +1744,9 @@ async function readFeedTail(conversation: string, manager: string, tailSize: num
     seen.add(cursor);
     const page = await api<FeedPage>(`${endpoint}?pending_cursor=${enc(cursor)}&plans=ref`, { headers });
     if (!canApplyFeed(conversation, scope, epoch)) return true;
-    if (page.clear_floor_at) setFeedClearFloor(conversation, page.clear_floor_at);
-    if (page.clear_floor_seq !== undefined) setFeedClearFloorSeq(conversation, page.clear_floor_seq);
+    if (page.clear_floor_at || page.clear_floor_seq !== undefined) {
+      setFeedClearBoundary(conversation, { at: page.clear_floor_at, seq: page.clear_floor_seq });
+    }
     if (floor !== timeNs(page.clear_floor_at) || floor !== (feedClearFloor(conversation) ?? null)) return true;
     items.push(...(page.pending_items ?? []));
     Object.assign(plans, page.plans);
@@ -1487,14 +2099,22 @@ export function loadedFrom(items: Item[]): number | undefined {
 export interface DisplayLinesOptions {
   /** Transcript items backing the lines, used for U7 causal anchor resolution and item causal sequences. */
   items?: readonly Item[];
+  /** Conversation scope for persisted settled fallback state; when absent, derived from the feed items. */
+  conversation?: string;
   /** True when the transcript is settled (not live); enables the deterministic settled fallback for held cards. */
   settled?: boolean;
   /** True when the transcript ended in an error; enables the settled fallback even with older pages remaining. */
   error?: boolean;
   /** True while older transcript history can still arrive; missing-anchor cards stay held for that page. */
   hasMore?: boolean;
-  /** Inclusive effective causal sequence clear floor (wire clear_floor_seq + 1); 0 or absent means none. */
+  /** Inclusive transcript-space effective causal sequence clear floor (wire clear_floor_seq + 1); 0 means none. */
   clearFloor?: number;
+  /** Local equivalent of the persisted feed clear fence (`clear_epoch` / `clear_before_seq`) for feed rows.
+   *  Omitted: looked up for the conversation; null: explicitly disabled (before-clear history). */
+  feedClearFence?: FeedClearFence | null;
+  /** Clear floor timestamp in nanoseconds for legacy feed rows, from the wire `clear_floor_at`.
+   *  Omitted: looked up for the conversation; null: explicitly disabled. */
+  feedClearFloorAtNs?: bigint | null;
   /** Explicit U7 causal capability hint; otherwise inferred from assistant feed causal fields. */
   causalFields?: boolean;
   /** Authoritative branch rewind retirements and replacements applied before projection. */
@@ -1679,27 +2299,56 @@ function causalDisplayLines(
   const visibleLineEntries = lineEntries.filter((entry) => u7EffectiveCausalSeq(entry.entry) >= clearFloor);
   const allAnchorIndex = u7BuildAnchorIndex(lineEntries.map((entry) => entry.entry));
   const anchorIndex = u7BuildAnchorIndex(visibleLineEntries.map((entry) => entry.entry));
+  const scope = options?.conversation ?? causalCards.find((card) => typeof card.conversation === "string" && card.conversation.length > 0)?.conversation ?? "";
+  const fence = options?.feedClearFence === null
+    ? undefined
+    : options?.feedClearFence ?? (scope ? feedClearFence(scope) : undefined);
+  const floorAtNs = options?.feedClearFloorAtNs !== undefined
+    ? options.feedClearFloorAtNs
+    : (scope ? feedClearFloorAtNs(scope) : undefined);
   const activeCards = causalCards.filter((card) => {
+    if (!feedCardSurvivesClearFence(card, fence, floorAtNs)) return false;
     const anchorId = typeof card.after_item_id === "string" && card.after_item_id.length > 0 ? card.after_item_id : null;
     const anchorTarget = anchorId !== null ? allAnchorIndex.get(anchorId) : undefined;
-    const effective = anchorTarget !== undefined ? anchorTarget.causalSeq : (u7PositiveInt(card.causal_seq) ?? 0);
-    return clearFloor <= 0 || effective >= clearFloor;
+    if (anchorTarget !== undefined) return clearFloor <= 0 || anchorTarget.causalSeq >= clearFloor;
+    // Unanchored or missing-anchor feed rows use the feed clear fence, never the transcript clear_floor_seq coordinate.
+    return true;
   });
   const cards = activeCards.map(feedCardEntry);
   const cardById = new Map(activeCards.map((card) => [card.id, card]));
+  const activeCardIds = new Set(activeCards.map((card) => card.id));
+  const replacementIds = new Set((options?.branchRewind?.replacementCards ?? []).map((card) => card.id));
+  const priorSettled = settledFallbacks.get(scope);
   const resolved = new Set<string>();
   const settled = new Set<string>();
   const settleEnabled = Boolean(options?.settled || options?.error);
   const settleMissingAnchor = Boolean(options?.error || (options?.settled && !options?.hasMore));
   for (const card of activeCards) {
     const anchorId = typeof card.after_item_id === "string" && card.after_item_id.length > 0 ? card.after_item_id : null;
+    const persisted = Boolean(priorSettled?.has(card.id) && !replacementIds.has(card.id));
     if (anchorId !== null) {
-      if (anchorIndex.has(anchorId)) resolved.add(card.id);
+      if (anchorIndex.has(anchorId)) {
+        resolved.add(card.id);
+        continue;
+      }
+      if (persisted) settled.add(card.id);
       else if (!allAnchorIndex.has(anchorId) && settleMissingAnchor) settled.add(card.id);
-    } else if (settleEnabled) {
+    } else if (persisted || settleEnabled) {
       settled.add(card.id);
     }
   }
+  // Persist each card's settled fallback state across later turns, scoped by conversation. Resolved, clipped, fenced,
+  // retired or replaced cards drop their old state; a replacement card starts fresh.
+  const presentCards = new Set(causalCards.map((card) => card.id));
+  const nextSettled = new Set([...(priorSettled ?? [])].filter((id) => !options?.branchRewind || presentCards.has(id)));
+  for (const id of replacementIds) nextSettled.delete(id);
+  for (const id of options?.branchRewind?.retiredCardIds ?? []) nextSettled.delete(id);
+  for (const card of causalCards) {
+    if (!activeCardIds.has(card.id) || resolved.has(card.id)) nextSettled.delete(card.id);
+  }
+  for (const id of settled) nextSettled.add(id);
+  if (nextSettled.size) settledFallbacks.set(scope, nextSettled);
+  else settledFallbacks.delete(scope);
   const projected = u7ProjectEntries({
     hubCausal: true,
     transcript: lineEntries.map((entry) => entry.entry),
@@ -1794,6 +2443,8 @@ onConversationDeleted((_mid, sid) => {
   const beforeClearFeeds = { ...st.beforeClearFeeds };
   delete feeds[sid]; delete taskCards[sid]; delete routes[sid]; delete trays[sid];
   delete beforeClearFeeds[sid]; clearFloors.delete(sid); clearFloorSeqs.delete(sid);
+  clearFences.delete(sid); clearFenceProvisional.delete(sid); causalHighWater.delete(sid); causalGenerations.delete(sid);
+  feedBranchRewinds.delete(sid); deferredRewindCards.delete(sid); branchRewriteBumps.delete(sid); settledFallbacks.delete(sid); clearBoundaries.delete(sid);
   feedReads.delete(sid);
   again.delete(sid); todayAsked.delete(sid);
   feedChars.delete(`after:${sid}`); feedChars.delete(`before:${sid}`);
@@ -1808,7 +2459,7 @@ onConversationDeleted((_mid, sid) => {
 
 function resetFeedState() {
   st = emptyFeedState();
-  for (const memory of [feedReads, clearFloors, clearFloorSeqs, feedChars, itemRevisions, planRevisions, loading, again, todayAsked, reconnectFeeds]) memory.clear();
+  for (const memory of [feedReads, clearFloors, clearFloorSeqs, clearFences, clearFenceProvisional, causalHighWater, causalGenerations, feedBranchRewinds, deferredRewindCards, branchRewriteBumps, settledFallbacks, clearBoundaries, feedChars, itemRevisions, planRevisions, loading, again, todayAsked, reconnectFeeds]) memory.clear();
   feedMounts = new MountReferences();
   draftOwners = new WeakMap();
   feedEpoch++;

@@ -897,6 +897,9 @@ func (s *Service) launchWorkTurn1PlanReplacement(ctx, linkCtx context.Context, t
 	if repl.Reroute != nil {
 		repl.Reroute.Reason = finalNotice
 	}
+	s.restage(linkCtx, repl.TodoID, func(st *todoStage) {
+		st.NoReportChannelSessions = taskapp.RecordNoReportChannel(st.NoReportChannelSessions, s.canonical(mid), sid, repl.verifiedReportChannel)
+	})
 	lerr := s.linkPlanAgent(linkCtx, repl, mid, sid, false)
 	if errors.Is(lerr, db.ErrTodoCompleted) {
 		lerr = s.linkPlanAgent(linkCtx, repl, mid, sid, true)

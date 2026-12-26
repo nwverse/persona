@@ -4,7 +4,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { FeedItem } from "../../lib/feed";
+import type { FeedItem, TaskPlan } from "../../lib/feed";
 import type { Item, Session } from "../../lib/types";
 import { t } from "../../i18n";
 import type { Transcript } from "./useTranscript";
@@ -61,6 +61,7 @@ const feedSpies = vi.hoisted(() => ({
 const feedState = vi.hoisted(() => ({
   items: [] as FeedItem[],
   feeds: {} as Record<string, FeedItem[]>,
+  plans: {} as Record<string, TaskPlan>,
   listeners: new Set<() => void>(),
   set(next: FeedItem[]) {
     feedState.items = next;
@@ -94,8 +95,8 @@ vi.mock("../../lib/feed", async (orig) => {
           feedState.listeners.add(l);
           return () => feedState.listeners.delete(l);
         },
-        () => select({ ...real.getFeedState(), feeds: { main: feedState.items, ...feedState.feeds } }),
-        () => select({ ...real.getFeedState(), feeds: { main: feedState.items, ...feedState.feeds } }),
+        () => select({ ...real.getFeedState(), plans: feedState.plans, feeds: { main: feedState.items, ...feedState.feeds } }),
+        () => select({ ...real.getFeedState(), plans: feedState.plans, feeds: { main: feedState.items, ...feedState.feeds } }),
       ),
     displayLines: (...args: Parameters<typeof real.displayLines>) => {
       feedSpies.displayLines(...args);
@@ -142,6 +143,7 @@ beforeEach(() => {
   transcriptState.reset({ items: baseItems, hasMore: true, streaming: "", streamEnded: false });
   feedState.items = [oldFeedItem, currentFeedItem];
   feedState.feeds = { main: [oldFeedItem, currentFeedItem] };
+  feedState.plans = {};
   Object.assign(getState(), {
     loaded: true,
     assistant: { machine_id: "m", main: "main", conversations: [] },
@@ -226,6 +228,28 @@ describe("ChatView assistant displayLines memoization", () => {
     });
     expect(host.textContent).toContain("Older historical notice");
     expect(feedSpies.displayLines).toHaveBeenCalledTimes(1);
+  });
+
+  it("has an empty row for what draws nothing", async () => {
+    const message = (id: string, body: Record<string, unknown>): FeedItem => ({ id, conversation: "main", at: currentFeedItem.at, kind: "message", ref: "t1", body });
+    const task = (id: string): FeedItem => ({ id, conversation: "main", at: currentFeedItem.at, kind: "task", ref: id });
+    feedState.plans = { p1: { id: "p1", conversation: "main", state: "started", tasks: [{ title: "Check", prompt: "", machine: "m", cwd: "/w", todo_id: "planned-1" }] } as TaskPlan };
+    feedState.set([message("draft", { text: "Hello" }), message("sent", { text: "Hello", sent: "Hello", sent_at: currentFeedItem.at }), currentFeedItem,
+      task("planned-1"), { ...currentFeedItem, id: "between" }, task("own-1")]);
+    transcriptState.reset({ hasMore: false, items: [...baseItems,
+      { id: "a1", seq: 101, role: "assistant", kind: "text", text: "First reply", model: "claude-opus-5-6", ts: "2026-11-15T10:01:00Z" } as Item,
+      { id: "switch", seq: 102, role: "system", kind: "notice", text: "", model_switch: "claude-sonnet-5-6", ts: "2026-11-15T10:02:00Z" } as Item,
+      { id: "u2", seq: 103, role: "user", kind: "text", text: "And now?", ts: "2026-11-15T10:03:00Z" }] });
+    await act(async () => {
+      root.render(<ChatView mid="m" sid="main" assistant />);
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    const rows = [...host.querySelectorAll<HTMLElement>("[data-flow-row]")];
+    const drawn = new Map(rows.map((row) => [row.dataset.flowRow!, row.childElementCount > 0]));
+    expect(["feed-sent", "feed-current-notice", "feed-own-1", "feed-draft"].map((key) => drawn.get(key))).toEqual([true, true, true, false]);
+    expect(host.textContent).toContain("And now?");
+    // the divider under the reply says it; the line is still a row, which the chat can find
+    expect(rows.find((row) => row.dataset.line?.includes("switch"))?.childElementCount).toBe(0);
   });
 
   it("holds unanchored timelineFeed task cards while an Assistant conversation is loading, then interleaves by historyFrom once items arrive", async () => {

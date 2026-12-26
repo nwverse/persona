@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/localpath"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Git linked worktrees (docs/integrations/engines.md "T3 Code"). Persona's concurrent tasks often run in an external
@@ -197,10 +196,11 @@ func t3codeResolveGitPath(base, raw string) string {
 // errT3CodeWorktreeUnsupported refuses launching a thread in an external Git linked worktree when the running T3 Code
 // server does not advertise `workspaceStrategy` on `t3_thread_launch`, rather than silently starting in the project root.
 func errT3CodeWorktreeUnsupported() error {
-	return &rpc.Error{
-		Code:    "unsupported",
-		Message: "unsupported: 当前 T3 Code 版本不支持在外部 Git worktree 启动线程（t3_thread_launch 缺少 workspaceStrategy），请升级 T3 Code 或在主项目目录启动",
-	}
+	return refusal(
+		"unsupported",
+		"unsupported: 当前 T3 Code 版本不支持在外部 Git worktree 启动线程（t3_thread_launch 缺少 workspaceStrategy），请升级 T3 Code 或在主项目目录启动",
+		nil,
+	)
 }
 
 // rememberWorktreeLocked records the worktree path Persona launched th in so its row reflects the worktree even before

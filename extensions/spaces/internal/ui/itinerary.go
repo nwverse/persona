@@ -98,6 +98,9 @@ func (c *ctx) itinerary() *wire.View {
 		c.packing(v, r)
 	case "costs":
 		c.costs(v, r)
+		if t.CostsVisible() {
+			c.sharedCosts(v, t)
+		}
 	case "review":
 		issues := slices.DeleteFunc(r.Plans, func(p travel.Plan) bool { return !p.NeedsReview() })
 		if r.Totals.DateOnly > 0 {
@@ -234,6 +237,9 @@ func (c *ctx) planRow(p travel.Plan) (wire.Component, string) {
 		badge = &wire.Badge{Text: c.tr("checking"), Tone: wire.ToneCaution}
 	} else {
 		timing = c.tr("date_only")
+		if p.EndDate != "" && p.EndDate != p.Date {
+			timing = parts(timing, dateRange(p.Date, p.EndDate))
+		}
 	}
 	if p.Outside {
 		timing = parts(timing, c.tr(string(travel.Outside)))

@@ -354,6 +354,28 @@ data class AssistantConversation(
                 }
             }
 
+            val timelineById: Map<String, IndexedValue<persona.core.contracts.generated.TimelineEntryMeta>>
+            val timelineBySeq: Map<Long, IndexedValue<persona.core.contracts.generated.TimelineEntryMeta>>
+            if (folding.timelinePolicy != null && folding.timelineEntries.isNotEmpty()) {
+                val byIdMap = HashMap<String, IndexedValue<persona.core.contracts.generated.TimelineEntryMeta>>(folding.timelineEntries.size)
+                val bySeqMap = HashMap<Long, IndexedValue<persona.core.contracts.generated.TimelineEntryMeta>>(folding.timelineEntries.size)
+                folding.timelineEntries.forEachIndexed { idx, meta ->
+                    val indexed = IndexedValue(idx, meta)
+                    byIdMap.putIfAbsent(meta.id.raw, indexed)
+                    val seq = meta.anchor.seq
+                    if (meta.anchor.sourceKind == persona.core.contracts.generated.TimelineSourceKind.Transcript &&
+                        seq != null && seq > 0L
+                    ) {
+                        bySeqMap.putIfAbsent(seq, indexed)
+                    }
+                }
+                timelineById = byIdMap
+                timelineBySeq = bySeqMap
+            } else {
+                timelineById = emptyMap()
+                timelineBySeq = emptyMap()
+            }
+
             var i = 0
             while (i < lines.size) {
                 val id = owners[i]
@@ -383,17 +405,20 @@ data class AssistantConversation(
                 val promoted = if (timelinePolicy != null) {
                     val first = ordered.firstOrNull()
                     val matchedMeta = first?.let { opening ->
-                        val byId = "transcript:round:${opening.id}"
-                        val bySeq = "transcript:round:seq:${opening.seq}"
-                        folding.timelineEntries.firstOrNull { meta ->
-                            meta.id.raw == byId ||
-                                (opening.seq > 0 && meta.id.raw == bySeq) ||
-                                (opening.seq > 0 && meta.anchor.sourceKind == persona.core.contracts.generated.TimelineSourceKind.Transcript &&
-                                    meta.anchor.seq == opening.seq.toLong())
+                        var best = timelineById["transcript:round:${opening.id}"]
+                        if (opening.seq > 0) {
+                            timelineById["transcript:round:seq:${opening.seq}"]?.let {
+                                if (best == null || it.index < best.index) best = it
+                            }
+                            timelineBySeq[opening.seq.toLong()]?.let {
+                                if (best == null || it.index < best.index) best = it
+                            }
                         }
+                        best?.value
                     }
                     // Fail-visible invariants under timeline mode (#37328): unfinished (live), failed, pending/awaiting
-                    // confirmation, owner-answered, locked_outside metadata, or unknown classes always stay outside.
+                    // confirmation, owner-answered, locked_outside metadata, unknown classes, or missing round metadata
+                    // (e.g. truncated final round, live increment, or cache restore) always stay outside.
                     val unsafeClientState = live ||
                         id in answeredAbsorbedRounds ||
                         members.any { it is ChatLine.ApiError } ||
@@ -403,7 +428,7 @@ data class AssistantConversation(
                     when {
                         unsafeClientState -> true
                         matchedMeta != null -> assessTimelineEntry(matchedMeta, timelinePolicy).disposition != TimelineDisposition.Inside
-                        else -> !timelinePolicy.includes(timelineClassForUnifiedCategory(category))
+                        else -> true
                     }
                 } else if (source.kind == "reaction") {
                     id in absorbedRounds || id in answeredAbsorbedRounds || live ||
