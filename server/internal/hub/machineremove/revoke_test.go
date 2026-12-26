@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/wireids"
+	"pgregory.net/rapid"
 )
 
 type fakeRevokePort struct {
@@ -22,6 +23,7 @@ type fakeRevokePort struct {
 	creds        map[wireids.MachineID][]wireids.DeviceID
 	connectors   map[wireids.MachineID]bool
 	persisted    map[wireids.MachineID]RevocationRecord
+	unrevokeErrs map[wireids.MachineID]error
 	targets      []MemberRevokeTarget
 	meshErrs     map[wireids.HubID]error
 	meshCalls    []string
@@ -36,12 +38,13 @@ type fakeRevokePort struct {
 
 func newFakeRevokePort() *fakeRevokePort {
 	return &fakeRevokePort{
-		isCenter:   true,
-		uids:       map[wireids.MachineID]devicewire.NodeUID{},
-		creds:      map[wireids.MachineID][]wireids.DeviceID{},
-		connectors: map[wireids.MachineID]bool{},
-		persisted:  map[wireids.MachineID]RevocationRecord{},
-		meshErrs:   map[wireids.HubID]error{},
+		isCenter:     true,
+		uids:         map[wireids.MachineID]devicewire.NodeUID{},
+		creds:        map[wireids.MachineID][]wireids.DeviceID{},
+		connectors:   map[wireids.MachineID]bool{},
+		persisted:    map[wireids.MachineID]RevocationRecord{},
+		unrevokeErrs: map[wireids.MachineID]error{},
+		meshErrs:     map[wireids.HubID]error{},
 	}
 }
 
@@ -78,6 +81,9 @@ func (f *fakeRevokePort) PersistRevoke(_ context.Context, id wireids.MachineID, 
 func (f *fakeRevokePort) PersistUnrevoke(_ context.Context, id wireids.MachineID) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.unrevokeErrs[id]; err != nil {
+		return false, err
+	}
 	_, ok := f.persisted[id]
 	delete(f.persisted, id)
 	return ok, nil
@@ -359,4 +365,192 @@ func TestServeRevokeProtectsCoRevokedUIDAliasesFromSameVersionSync(t *testing.T)
 			}
 		})
 	}
+}
+
+func TestServeUnrevokeAndUnrevokeMachineClearStandaloneUID(t *testing.T) {
+	// 1. Member receives an unseen revoked UID from SyncFromCenter, then Center directly unrevokes it via ServeUnrevoke.
+	member := newFakeRevokePort()
+	member.isCenter = false
+	member.primary = "hub-center"
+	SyncFromCenter(t.Context(), member, 1, 1, nil, nil, []devicewire.NodeUID{"uid-unseen"})
+	if !member.Book().IsRevoked("", "uid-unseen") {
+		t.Fatal("expected standalone uid-unseen revoked after SyncFromCenter")
+	}
+	pushesBefore, broadcastsBefore := member.configPushes, member.broadcasts
+	rawAns, err := ServeUnrevoke(t.Context(), member, "hub-center", json.RawMessage(`{"machine_id":"center-id","origin_id":"center-id","machine_uid":"uid-unseen"}`))
+	if err != nil {
+		t.Fatalf("ServeUnrevoke: %v", err)
+	}
+	ans, ok := rawAns.(meshUnrevokeAnswer)
+	if !ok || !ans.Unrevoked {
+		t.Fatalf("ServeUnrevoke answer = %#v, want Unrevoked=true", rawAns)
+	}
+	if member.Book().IsRevoked("", "uid-unseen") {
+		t.Fatal("ServeUnrevoke left standalone uid-unseen revoked")
+	}
+	if member.configPushes <= pushesBefore || member.broadcasts <= broadcastsBefore {
+		t.Fatalf("expected config push and broadcast on standalone UID unrevoke, got pushes %d->%d broadcasts %d->%d",
+			pushesBefore, member.configPushes, broadcastsBefore, member.broadcasts)
+	}
+
+	// 2. UnrevokeMachine clears a standalone UID resolved via ResolveUID(id).
+	p := newFakeRevokePort()
+	p.uids["m-local"] = "uid-standalone"
+	p.Book().AddUID("uid-standalone", "")
+	res, err := UnrevokeMachine(t.Context(), p, "m-local", "admin", "admin")
+	if err != nil {
+		t.Fatalf("UnrevokeMachine: %v", err)
+	}
+	if !res.Unrevoked {
+		t.Fatal("expected Unrevoked=true when standalone UID was cleared")
+	}
+	if p.Book().IsRevoked("", "uid-standalone") {
+		t.Fatal("UnrevokeMachine left standalone uid-standalone revoked")
+	}
+}
+
+func TestUnrevokeAliasPersistErrorPreservesInMemoryRevocationAndFloor(t *testing.T) {
+	// 1. Center UnrevokeMachine must keep alias and shared UID revoked in memory when PersistUnrevoke fails for the alias.
+	p := newFakeRevokePort()
+	p.isCenter = true
+	p.uids["m-primary"] = "uid-shared"
+	p.uids["m-alias"] = "uid-shared"
+	if _, err := RevokeMachine(t.Context(), p, "m-primary", "", "compromised", "admin", "admin"); err != nil {
+		t.Fatalf("RevokeMachine: %v", err)
+	}
+	p.unrevokeErrs["m-alias"] = errors.New("db write failed")
+	if _, err := UnrevokeMachine(t.Context(), p, "m-primary", "admin", "admin"); err != nil {
+		t.Fatalf("UnrevokeMachine: %v", err)
+	}
+	if p.Book().IsRevoked("m-primary", "") {
+		t.Fatal("expected m-primary unrevoked after PersistUnrevoke succeeded")
+	}
+	if !p.Book().IsRevoked("m-alias", "") || !p.Book().IsRevoked("", "uid-shared") {
+		t.Fatal("failed alias PersistUnrevoke stripped m-alias or uid-shared from in-memory blacklist")
+	}
+
+	// 2. Member ServeUnrevoke must preserve directUnrevokeFloor for an alias whose unrevoke failed.
+	member := newFakeRevokePort()
+	member.isCenter = false
+	member.primary = "hub-center"
+	member.uids["m-primary"] = "uid-shared"
+	member.uids["m-alias"] = "uid-shared"
+	SyncFromCenter(t.Context(), member, 1, 2, nil, nil, nil)
+	if _, err := ServeRevoke(t.Context(), member, "hub-center", json.RawMessage(`{"machine_id":"m-primary","machine_uid":"uid-shared","reason":"urgent"}`)); err != nil {
+		t.Fatalf("ServeRevoke: %v", err)
+	}
+	member.unrevokeErrs["m-alias"] = errors.New("db write failed")
+	if _, err := ServeUnrevoke(t.Context(), member, "hub-center", json.RawMessage(`{"machine_id":"m-primary","machine_uid":"uid-shared"}`)); err != nil {
+		t.Fatalf("ServeUnrevoke: %v", err)
+	}
+	// Clear the DB error before the stale same-version snapshot arrives; the floor must protect m-alias.
+	delete(member.unrevokeErrs, "m-alias")
+	SyncFromCenter(t.Context(), member, 1, 2, nil, nil, nil)
+	if !member.Book().IsRevoked("m-alias", "") || !member.Book().IsRevoked("", "uid-shared") {
+		t.Fatal("same-version SyncFromCenter unrevoked alias whose ServeUnrevoke had failed")
+	}
+}
+
+func TestRevokeBookLoadAndAddPreserveOwnedUIDAndPruneStaleUID(t *testing.T) {
+	var b RevokeBook
+	if err := b.Load([]RevocationRecord{
+		{MachineID: "m1", MachineUID: "uid-old"},
+		{MachineID: "m1", MachineUID: "uid-new"},
+		{MachineID: "", MachineUID: "uid-new"},
+	}, nil); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if b.IsRevoked("", "uid-old") {
+		t.Fatal("Load retained stale uid-old after later record updated m1's MachineUID")
+	}
+	if b.PruneStandaloneUIDs(nil) {
+		t.Fatal("PruneStandaloneUIDs unexpectedly pruned uid-new owned by m1")
+	}
+	if !b.IsRevoked("m1", "") || !b.IsRevoked("", "uid-new") {
+		t.Fatal("uid-new owned by m1 was lost after PruneStandaloneUIDs")
+	}
+
+	b.Add(RevocationRecord{MachineID: "", MachineUID: "uid-new"})
+	if b.PruneStandaloneUIDs(nil) {
+		t.Fatal("Add with empty MachineID corrupted owned uid-new into a prunable standalone UID")
+	}
+	if !b.IsRevoked("", "uid-new") {
+		t.Fatal("owned uid-new lost after Add(empty ID) + PruneStandaloneUIDs")
+	}
+}
+
+func TestRevokeBookInvariantsRapid(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		var b RevokeBook
+		idGen := rapid.SampledFrom([]wireids.MachineID{"", "m1", "m2", "m3"})
+		uidGen := rapid.SampledFrom([]devicewire.NodeUID{"", "u1", "u2", "u3"})
+
+		checkInvariants := func() {
+			b.mu.RLock()
+			defer b.mu.RUnlock()
+			for id, rec := range b.byID {
+				if id == "" {
+					t.Fatalf("empty MachineID stored in byID: %+v", rec)
+				}
+				if rec.MachineUID != "" {
+					owner, ok := b.byUID[rec.MachineUID]
+					if !ok || owner == "" {
+						t.Fatalf("byID[%q] has MachineUID=%q, but byUID[%q]=%q (ok=%v)", id, rec.MachineUID, rec.MachineUID, owner, ok)
+					}
+					ownerRec, ownerOK := b.byID[owner]
+					if !ownerOK || ownerRec.MachineUID != rec.MachineUID {
+						t.Fatalf("byUID[%q] points to %q (ok=%v, uid=%q), want record owning %q", rec.MachineUID, owner, ownerOK, ownerRec.MachineUID, rec.MachineUID)
+					}
+				}
+			}
+			for uid, owner := range b.byUID {
+				if uid == "" {
+					t.Fatalf("empty MachineUID stored in byUID")
+				}
+				if owner == "" {
+					for id, rec := range b.byID {
+						if rec.MachineUID == uid {
+							t.Fatalf("standalone byUID[%q]==\"\" contradicts byID[%q].MachineUID==%q", uid, id, rec.MachineUID)
+						}
+					}
+				} else {
+					ownerRec, ok := b.byID[owner]
+					if !ok || ownerRec.MachineUID != uid {
+						t.Fatalf("dangling byUID[%q]=%q (ok=%v, rec.MachineUID=%q)", uid, owner, ok, ownerRec.MachineUID)
+					}
+				}
+			}
+		}
+
+		steps := rapid.IntRange(1, 30).Draw(t, "steps")
+		for range steps {
+			switch rapid.IntRange(0, 5).Draw(t, "op") {
+			case 0: // Load
+				n := rapid.IntRange(0, 6).Draw(t, "n")
+				recs := make([]RevocationRecord, n)
+				for i := range recs {
+					recs[i] = RevocationRecord{MachineID: idGen.Draw(t, "id"), MachineUID: uidGen.Draw(t, "uid")}
+				}
+				_ = b.Load(recs, nil)
+			case 1: // Add
+				b.Add(RevocationRecord{MachineID: idGen.Draw(t, "id"), MachineUID: uidGen.Draw(t, "uid")})
+			case 2: // AddUID (standalone)
+				b.AddUID(uidGen.Draw(t, "uid"), "")
+			case 3: // Remove
+				b.Remove(idGen.Draw(t, "id"))
+			case 4: // RemoveStandaloneUID
+				b.RemoveStandaloneUID(uidGen.Draw(t, "uid"))
+			case 5: // PruneStandaloneUIDs
+				keep := map[devicewire.NodeUID]bool{}
+				if rapid.Bool().Draw(t, "keep_u1") {
+					keep["u1"] = true
+				}
+				if rapid.Bool().Draw(t, "keep_u2") {
+					keep["u2"] = true
+				}
+				b.PruneStandaloneUIDs(keep)
+			}
+			checkInvariants()
+		}
+	})
 }
