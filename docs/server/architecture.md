@@ -2975,9 +2975,11 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   make it stricter (`Tables.Usage`). `usage.go` moved with the codemod (`server/scripts/assistant_extract/sceneuse.map`
   has the replay command and the hand edits). A track's rules name their scenes and rules by wire names that stay in
   the root's `track_kinds.go`, which checks each rule against them when a kind or a track is saved: the library reads
-  them from the `Tables` the root builds from those maps (`usageTables`), never from a copy. An extension's grant
-  stays the root's `extensionGrant` in `extension_trust.go` (its `Hides` is the knowledge base's `DocGrant` and reads
-  the root's categories), which the library takes as a `Grant`; `policyOf`, which returns the root's `TrackPolicy`,
+  them from the `Tables` the root builds from those maps (`usageTables`), never from a copy. What an
+  extension may read is the library's value `Grant` (`grant.go`: `OwnerGrant`, `CategoryGrant`, the zero value for
+  none), which decides by itself what it covers (#42495). The root's `extensionGrant` in `extension_trust.go` only
+  carries one, built from the stored trust; its `Hides` is the knowledge base's `DocGrant`, which reads the root's
+  categories. `policyOf`, which returns the root's `TrackPolicy`,
   stays beside that type in `track_registry.go`. The root's aliases for the library's types and constants, `scenes`,
   `usageTables` and the forwarders `usage` and `baseUsage` live in `track_kinds.go`, so the files that use them (among
   them `track_registry.go` and `track_settings_test.go`) keep their names. The root's usage tests stay in the root

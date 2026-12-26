@@ -5,31 +5,9 @@ package assistant
 import (
 	"fmt"
 	"testing"
-)
 
-// Extensions (scene 6): one the user owns reads everything; a third-party one reads sensitive information only with a
-// grant for each of its categories, and never information whose categories are not known.
-func TestUsageExtensionGrants(t *testing.T) {
-	both := infoUse{Categories: []string{categoryFinance, categoryHealth}, Known: true}
-	for _, c := range []struct {
-		name  string
-		info  infoUse
-		grant extensionGrant
-		want  usageRule
-	}{
-		{"owner, sensitive", both, extensionGrant{Owner: true}, usageAllow},
-		{"owner, untagged", infoUse{}, extensionGrant{Owner: true}, usageAllow},
-		{"third party, no grant", both, extensionGrant{}, usageDeny},
-		{"third party, one of two granted", both, extensionGrant{Categories: []string{categoryFinance}}, usageDeny},
-		{"third party, both granted", both, extensionGrant{Categories: []string{categoryHealth, categoryFinance}}, usageAllow},
-		{"third party, untagged", infoUse{}, extensionGrant{Categories: infoCategories}, usageDeny},
-		{"third party, general", infoUse{Known: true}, extensionGrant{}, usageAllow},
-	} {
-		if got := usage(c.info, sceneExtension, c.grant); got != c.want {
-			t.Errorf("%s = %d, want %d", c.name, got, c.want)
-		}
-	}
-}
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
+)
 
 // The switches the call sites read follow usage: none for general information, all for anything else; so the health
 // space (its default category health) keeps every switch on, the main space none, and an unknown track every one.
