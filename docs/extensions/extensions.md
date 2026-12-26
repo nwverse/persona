@@ -3396,8 +3396,8 @@ With a marketplace version on offer it is that version's `upgrade.state`. Withou
 | `market_handoff` | Why it stays built in |
 | --- | --- |
 | `needs_permission` | A newer build of the built-in itself asks for more than the owner approved, even under the same version. It keeps running on the older approval; `pending_permissions` lists what it asks for. `personad extension upgrade <id> --approve-builtin` or the app approves it, and the move follows by itself |
-| `disabled` | It is switched off. It moves after it is switched on |
-| `not_saved` | It runs as compiled in, or was uninstalled: there is no saved installation to continue. The owner's first change saves one |
+| `disabled` | It is switched off, whether or not it was ever saved. It moves after it is switched on |
+| `not_saved` | It is on and runs as compiled in, or was uninstalled: there is no saved installation to continue. The owner's first change saves one, or they confirm its package in the list below |
 | `module_off` | The module it belongs to is switched off. No list shows the extension, so only `GET …/-/upgrades` reports it |
 | `hub_json` | The voice extension taken over from an entry written in `hub.json`: its settings are changed there only |
 | `manual` | It moves only when the owner installs the official package |
@@ -3407,6 +3407,15 @@ With a marketplace version on offer it is that version's `upgrade.state`. Withou
 | `blocked` | Its saved installation cannot be verified: an identity conflict, a failed migration, or a row that changed |
 
 A client shows an unknown value as "built in". Code: `server/internal/extmgr/extension_autohandoff_rules.go` (`autoHandoffHold`, the same rule that decides the move).
+
+**One list, one confirmation (#42544).** The built-ins in use that only the owner can move, `not_saved` and `needs_permission`, are in `handoff_review` of `GET /api/v1/extensions/-/upgrades`, so nobody is asked once per extension. The web shows them behind one card, on Settings › Integrations and on the server's update page, only while something waits.
+
+- Each line has `id`, `name`, `reason` and `ready`. A ready one also has `market`, `version`, `permissions`, `added_permissions` and `permissions_digest`. One that is not ready has `detail`: the marketplace cannot be read (try again later), does not list it, or has a package that cannot take its place. It keeps running either way.
+- Reading the list downloads, installs, grants and saves nothing. A switched-off built-in is never in it.
+- Confirming uses the marketplace's own `POST …/-/catalog/preview` and `POST …/{id}/-/upgrade`, one line after another. The client installs a preview only when it takes over the built-in, has the digest that was listed and brings no other extension. One that fails leaves its feature as it was and does not stop the others.
+- A built-in that was never saved is saved as it stands when a valid confirmation arrives, just before its package goes in (`saveConfirmedBuiltin`; the marketplace page's own upgrade too). The package then continues that installation. Without a row it would start as a new one, and Mail would no longer see the accounts added before.
+
+**What an update would pause.** A release names the standard built-ins it carries (`builtin_extensions`, [hub-update.md](../operations/hub-update.md#4-version-manifest)). With `?carried=<ids, comma-separated>` the same route adds `pauses`: the built-ins in use that are not among them. The web lists them in the update's confirmation. It is a reminder: when the list cannot be read the update starts as before, and automatic updates do not wait for it. Code: `server/internal/extmgr/extension_handoff_review.go`.
 
 ### Backup before an upgrade
 

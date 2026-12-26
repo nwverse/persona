@@ -623,7 +623,7 @@ func handleUnlinkedStageDelivery(ctx context.Context, h DeliveryHost, loaded *as
 func Outstanding(byTodo map[string]*assistantwire.RolePipeline) map[string]*assistantwire.RolePipeline {
 	var out map[string]*assistantwire.RolePipeline
 	for id, p := range byTodo {
-		if p != nil && (p.Delivery != nil || NeedsReceiptWatch(p) || automaticNudgeNeedsProbe(p) || hasPendingRecovery(p) || PendingParallelStarts(p)) {
+		if p != nil && (p.Delivery != nil || NeedsReceiptWatch(p) || automaticNudgeNeedsProbe(p) || hasPendingRecovery(p) || PendingParallelStarts(p) || mayHandOver(p)) {
 			if out == nil {
 				out = map[string]*assistantwire.RolePipeline{}
 			}

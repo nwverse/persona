@@ -23,12 +23,15 @@ func TestManagedAgyProfileEnrichmentSubagentStopAndCompactionRecovery(t *testing
 	profileDir := filepath.Join(dir, "profiles", "work", ".gemini", "antigravity-cli")
 
 	const (
-		rtID    = "agy-work"
-		conv    = "11111111-2222-4333-8444-555555555591"
-		subConv = "22222222-3333-4444-8555-666666666692"
-		sid     = rtID + "-" + conv
-		remConv = "33333333-4444-4555-8666-777777777793"
-		remSID  = "agy-remote-" + remConv
+		rtID     = "agy-work"
+		conv     = "11111111-2222-4333-8444-555555555591"
+		subConv  = "22222222-3333-4444-8555-666666666692"
+		sid      = rtID + "-" + conv
+		wrapRT   = "agy-wrap"
+		wrapConv = "44444444-5555-4666-8777-888888888894"
+		wrapSID  = "agywrap-" + wrapConv
+		remConv  = "33333333-4444-4555-8666-777777777793"
+		remSID   = "agy-remote-" + remConv
 	)
 
 	// Write transcript and background log ONLY under the managed profile data dir (not default agyDir).
@@ -63,6 +66,19 @@ func TestManagedAgyProfileEnrichmentSubagentStopAndCompactionRecovery(t *testing
 	if err := os.WriteFile(transcriptPath, []byte(strings.Join(initialLines, "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	wrapDir := filepath.Join(dir, "profiles", "wrap", ".gemini", "antigravity-cli")
+	wrapLogsDir := filepath.Join(wrapDir, "brain", wrapConv, ".system_generated", "logs")
+	if err := os.MkdirAll(wrapLogsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wrapTranscriptPath := filepath.Join(wrapLogsDir, "transcript.jsonl")
+	wrapLines := []string{
+		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"` + ts(0) + `","content":"Check wrap"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","status":"RUNNING","created_at":"` + ts(1) + `","tool_calls":[{"name":"run_command","args":{"CommandLine":"go version"}}]}`,
+	}
+	if err := os.WriteFile(wrapTranscriptPath, []byte(strings.Join(wrapLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	remTranscriptPath := filepath.Join(remLogsDir, "transcript.jsonl")
 	remLines := []string{
 		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"` + ts(0) + `","content":"Remote ping"}`,
@@ -90,6 +106,11 @@ func TestManagedAgyProfileEnrichmentSubagentStopAndCompactionRecovery(t *testing
 					"sessions": map[string]any{
 						sid: map[string]any{
 							"launcher": "agy-work",
+							"cwd":      dir,
+							"is_main":  true,
+						},
+						wrapSID: map[string]any{
+							"launcher": "agy-wrap",
 							"cwd":      dir,
 							"is_main":  true,
 						},
@@ -149,6 +170,27 @@ func TestManagedAgyProfileEnrichmentSubagentStopAndCompactionRecovery(t *testing
 		nil,
 	)
 
+	dialFakeRuntime(t, cfg.RuntimePath, "custom-prefix-agy-wrap",
+		map[string]any{
+			"runtime":  wrapRT,
+			"agent":    "agy",
+			"data_dir": wrapDir,
+			"caps":     map[string]any{"send": true},
+		},
+		[]any{
+			map[string]any{
+				"session_id":         wrapSID,
+				"agent":              "agy",
+				"source_instance_id": wrapRT,
+				"cwd":                dir,
+				"status":             "working",
+				"acp_active":         false,
+				"updated_at":         ts(1),
+			},
+		},
+		nil,
+	)
+
 	dialFakeRuntime(t, cfg.RuntimePath, "remote-agy",
 		map[string]any{
 			"runtime": "agy-remote",
@@ -198,13 +240,19 @@ func TestManagedAgyProfileEnrichmentSubagentStopAndCompactionRecovery(t *testing
 	if len(managed.Subagents) != 1 || managed.Subagents[0].Running {
 		t.Fatalf("managed profile subagents = %+v, want 1 stopped (Running=false) subagent", managed.Subagents)
 	}
+	if wrap, ok := rows[wrapSID]; !ok || wrap.Activity == "" {
+		t.Fatalf("custom-prefix profile session missing transcript-derived activity overlay: %+v", wrap)
+	}
 	if rem, ok := rows[remSID]; ok && rem.Activity != "" {
 		t.Fatalf("remote agy session unexpectedly received local transcript activity: %+v", rem)
 	}
 
-	// Append a native CHECKPOINT step to both transcripts and trigger another sessions.list.
+	// Append a native CHECKPOINT step to all transcripts and trigger another sessions.list.
 	checkpointLine := `{"step_index":5,"type":"CHECKPOINT","status":"DONE","created_at":"` + ts(10) + `"}` + "\n"
 	if err := os.WriteFile(transcriptPath, []byte(strings.Join(initialLines, "\n")+"\n"+checkpointLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wrapTranscriptPath, []byte(strings.Join(wrapLines, "\n")+"\n"+checkpointLine), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(remTranscriptPath, []byte(strings.Join(remLines, "\n")+"\n"+checkpointLine), 0o600); err != nil {
@@ -212,10 +260,10 @@ func TestManagedAgyProfileEnrichmentSubagentStopAndCompactionRecovery(t *testing
 	}
 	_ = listSessions()
 
-	pollUntil(t, 3*time.Second, "managed profile compaction recovery persisted", func() bool {
+	pollUntil(t, 3*time.Second, "managed and custom-prefix profile compaction recovery persisted", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return recoveries[sid] != ""
+		return recoveries[sid] != "" && recoveries[wrapSID] != ""
 	})
 	mu.Lock()
 	remRec := recoveries[remSID]

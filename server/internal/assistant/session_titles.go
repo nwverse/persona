@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -26,8 +27,8 @@ func isGenericInteractionTitle(title string) bool {
 		strings.EqualFold(t, "assistant")
 }
 
-func interactionTrackPolicyBlocked(pol TrackPolicy) bool {
-	return pol.Redact || pol.DenyMainRead || pol.ConfirmOutbound
+func interactionTrackPolicyBlocked(pol sceneuse.TrackPolicy) bool {
+	return pol.Redacts() || pol.DeniesMainRead() || pol.ConfirmsOutbound()
 }
 
 type cachedAgentDirs interface {

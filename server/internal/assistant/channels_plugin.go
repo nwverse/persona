@@ -528,7 +528,7 @@ func (p channelPorts) Session(ctx context.Context, machine, session string) (pro
 	return p.s.session(ctx, machine, session)
 }
 func (p channelPorts) MirrorRedact(ctx context.Context, sess proto.Session) bool {
-	return p.s.trackPolicy(ctx, spaceOf(sess)).Redact
+	return p.s.trackPolicy(ctx, spaceOf(sess)).Redacts()
 }
 func (p channelPorts) TransientRetryTurn(ctx context.Context, sess proto.Session) bool {
 	return p.s.transientRetryTurn(ctx, sess)

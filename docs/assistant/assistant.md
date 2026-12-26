@@ -4374,7 +4374,7 @@ conversationSpacesListed notes the space of each assistant conversation in machi
 other than the assistant's own is known at once; the store is written off the list's way (writeListedSpaces), so a store that does not answer
 holds up no list: while it is written, a conversation listed is told by the list. Only the assistant's own computers
 (spaceBackfillMachines) and the computer recorded when a conversation started (originByStart) may note a non-strict
-space; any other computer's row is accepted only when its space has strictPolicy (which only hides).
+space; any other computer's row is accepted only when its space has the strictest policy (which only hides).
 
 #### writeListedSpaces
 
