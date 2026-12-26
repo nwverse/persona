@@ -120,5 +120,8 @@
   "web_push_ok_one": "{count} browser gets notifications while Persona is closed",
   "web_push_ok_other": "{count} browsers get notifications while Persona is closed",
   "web_push_route": "Through {service}",
-  "web_push_stale": "{route}, but subscribed with an earlier key: it subscribes again the next time a Persona page opens in it"
+  "web_push_stale": "{route}, but subscribed with an earlier key: it subscribes again the next time a Persona page opens in it",
+  "item_front": "Front process",
+  "front_wait_computer": "Still runs the previous program: since {since} it waits for {computer} to confirm that it is idle ({reason})",
+  "front_wait": "Still runs the previous program: since {since} it waits for the computers to confirm that they are idle ({reason})"
 }

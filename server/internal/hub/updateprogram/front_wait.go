@@ -1,0 +1,168 @@
+package updateprogram
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/hubedge"
+	"github.com/nwverse/persona/server/internal/i18n"
+)
+
+// FrontWait is what the hub's front process (hubedge, which holds the port) waits for before the hub replaces it after
+// an update: every computer to confirm that it is idle. It has no limit, so it says in the log what holds it, and
+// `personad hub doctor` asks the running hub for it (#42083). A nil one notes nothing.
+type FrontWait struct {
+	name func(machine string) string
+	logf func(string, ...any)
+
+	mu      sync.Mutex
+	refusal error     // the last answer of a check (Watch)
+	since   time.Time // when the wait was first refused; zero: nothing waits
+	what    frontRefusal
+	machine string                     // what's computer by name
+	said    map[frontRefusal]time.Time // when each refusal was last logged
+}
+
+// frontRefusal is what refused: a computer ("" is none in particular) and the reason's code, or the edge's own words.
+type frontRefusal struct{ machine, reason string }
+
+// frontWaitSay is how long a refusal that was logged is not logged again, whatever came between.
+const frontWaitSay = time.Hour
+
+// NewFrontWait names computers with name and writes with logf.
+func NewFrontWait(name func(machine string) string, logf func(string, ...any)) *FrontWait {
+	return &FrontWait{name: name, logf: logf}
+}
+
+// Watch is check, with its answer remembered: the edge returns a refusal as text only.
+func (w *FrontWait) Watch(check func() error) func() error {
+	return func() error {
+		err := check()
+		w.mu.Lock()
+		w.refusal = err
+		w.mu.Unlock()
+		return err
+	}
+}
+
+// refused notes that a try to replace the front process was refused with err.
+func (w *FrontWait) refused(err error) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	refusal := w.refusal
+	w.refusal = nil
+	w.mu.Unlock()
+	machine, reason, ok := IdleRefusalParts(refusal)
+	if !ok { // the edge's own reason, such as no answer in time
+		reason = strings.TrimPrefix(err.Error(), hubedge.ErrBusy.Error()+": ")
+	}
+	name := ""
+	if machine != "" {
+		name = w.name(machine) // under no lock: the view is read under the updater's
+	}
+
+	w.mu.Lock()
+	now := time.Now()
+	if w.since.IsZero() {
+		w.since, w.said = now, map[frontRefusal]time.Time{}
+	}
+	w.what, w.machine = frontRefusal{machine, reason}, name
+	for k, at := range w.said {
+		if now.Sub(at) >= frontWaitSay {
+			delete(w.said, k)
+		}
+	}
+	_, quiet := w.said[w.what]
+	if !quiet {
+		w.said[w.what] = now
+	}
+	since := w.since
+	w.mu.Unlock()
+	if quiet {
+		return
+	}
+	who := "the computers"
+	if name != "" {
+		who = "computer " + name
+	}
+	w.logf("update: the hub's front process still runs the previous program: %s cannot confirm being idle (%s); waiting since %s", who, reason, since.Format(time.RFC3339))
+}
+
+// over ends the wait: the front process was replaced (err nil), or no try is made any more.
+func (w *FrontWait) over(err error) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	since := w.since
+	w.since, w.what, w.machine, w.said, w.refusal = time.Time{}, frontRefusal{}, "", nil, nil
+	w.mu.Unlock()
+	if !since.IsZero() && err == nil {
+		w.logf("update: the hub's front process is no longer waited for, after %s", time.Since(since).Round(time.Second))
+	}
+}
+
+// FrontWaitView is the wait in GET /api/v1/hub/update, for `personad hub doctor`.
+type FrontWaitView = frontWaitView
+
+type frontWaitView struct {
+	Since     time.Time `json:"since"`
+	MachineID string    `json:"machine_id,omitempty"`
+	Machine   string    `json:"machine,omitempty"`
+	Reason    string    `json:"reason"` // a refusal's code (IdleRefusalParts), or the edge's own words
+}
+
+// View is the wait now; nil when nothing waits.
+func (w *FrontWait) View() *FrontWaitView {
+	if w == nil {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.since.IsZero() {
+		return nil
+	}
+	return &FrontWaitView{Since: w.since, MachineID: w.what.machine, Machine: w.machine, Reason: w.what.reason}
+}
+
+// ReportDoctorFrontWait asks the running hub through get whether its front process waits, and for what. A hub that
+// does not say (an older one) leaves the doctor as it was.
+func ReportDoctorFrontWait(ctx context.Context, get func(context.Context, string) (*http.Response, error), l i18n.Lang, info func(item, detail string)) {
+	resp, err := get(ctx, "/api/v1/hub/update")
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Wait *FrontWaitView `json:"front_process_wait"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&body) != nil || body.Wait == nil {
+		return
+	}
+	who := body.Wait.Machine
+	if who == "" {
+		who = body.Wait.MachineID
+	}
+	key, args := "hub-doctor.front_wait", i18n.Args{"since": body.Wait.Since.Local().Format("2006-01-02 15:04"), "reason": frontWaitReason(l, body.Wait.Reason)}
+	if who != "" {
+		key, args["computer"] = "hub-doctor.front_wait_computer", i18n.Verbatim(who)
+	}
+	info(i18n.T(l, "hub-doctor.item_front"), i18n.T(l, key, args))
+}
+
+func frontWaitReason(l i18n.Lang, reason string) string {
+	switch reason {
+	case BusyConversationTurn, BusyConversationNeedsYou, "session_busy_or_unknown":
+		return updateText(l, "broadcast_busy")
+	case BusyMachineRedeploying:
+		return updateText(l, "busy_redeploying")
+	}
+	return updateText(l, idleRefusalTextKey(reason))
+}

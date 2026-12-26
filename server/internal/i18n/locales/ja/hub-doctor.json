@@ -120,5 +120,8 @@
   "web_push_ok_one": "{count} 個のブラウザが Persona を閉じていても通知を受け取れます",
   "web_push_ok_other": "{count} 個のブラウザが Persona を閉じていても通知を受け取れます",
   "web_push_route": "{service} 経由",
-  "web_push_stale": "{route}。ただし以前の鍵で登録されています。次にそのブラウザで Persona のページを開くと登録し直します"
+  "web_push_stale": "{route}。ただし以前の鍵で登録されています。次にそのブラウザで Persona のページを開くと登録し直します",
+  "item_front": "ハブの入口プロセス",
+  "front_wait_computer": "更新前のプログラムのままです。{since}から「{computer}」のアイドル確認を待っています（{reason}）",
+  "front_wait": "更新前のプログラムのままです。{since}から各コンピューターのアイドル確認を待っています（{reason}）"
 }

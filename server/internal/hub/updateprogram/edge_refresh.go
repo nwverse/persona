@@ -94,10 +94,10 @@ func (c Confirmation) Matches(ctx context.Context, dir, control, slot string, bu
 	return err == nil && ResumeEdgeRefresh(dir, status, slot, build, c.started, c.proof, binary) && ctx.Err() == nil
 }
 
-// WaitForRefresh retries only explicit busy responses. Loading a lost
+// WaitForRefresh retries only explicit busy responses, which wait notes. Loading a lost
 // confirmation has its own bounded retry before any refresh can be sent.
 func WaitForRefresh(ctx context.Context, every time.Duration, resume bool, load func(context.Context) error,
-	reserve func() (Confirmation, func(), bool), attempt func(Confirmation, bool) (bool, error)) error {
+	reserve func() (Confirmation, func(), bool), attempt func(Confirmation, bool) (bool, error), wait *FrontWait) error {
 	told, failures := !resume, 0
 	for {
 		select {
@@ -122,8 +122,10 @@ func WaitForRefresh(ctx context.Context, every time.Duration, resume bool, load 
 		told, err = attempt(c, told)
 		release()
 		if !errors.Is(err, hubedge.ErrBusy) {
+			wait.over(err)
 			return err
 		}
+		wait.refused(err)
 	}
 }
 
