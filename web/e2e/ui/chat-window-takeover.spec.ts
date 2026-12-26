@@ -17,17 +17,21 @@ const items = (turns: number, chat = ""): Row[] => Array.from({ length: turns },
   ];
 }).flat();
 
-/** Brings a question 120 px under the view's top, paging up until it is there. */
+/** Brings a question 120 px under the view's top, paging up until it is there, and stays until it holds: rows come in
+ *  plain and are drawn in full a moment later, and a jump the page has not heard of yet is then not kept. */
 async function readUpTo(page: Page, turn: number) {
-  await expect.poll(() => page.evaluate((question) => {
-    const view = document.querySelector<HTMLElement>("[data-chat-scroll]")!;
-    const row = [...view.querySelectorAll("[data-user-bubble]")].find((el) => el.textContent?.includes(question));
-    view.dispatchEvent(new WheelEvent("wheel", { deltaY: -200, bubbles: true }));
-    if (row) view.scrollTop += row.getBoundingClientRect().top - view.getBoundingClientRect().top - 120;
-    else view.scrollTop = Math.max(0, view.scrollTop - 500);
-    return row ? Math.round(row.getBoundingClientRect().top - view.getBoundingClientRect().top) : null;
-  }, `Question ${turn}:`), { intervals: [80], timeout: 20_000 }).toBe(120);
-  await page.waitForTimeout(500);
+  await expect(async () => {
+    await expect.poll(() => page.evaluate((question) => {
+      const view = document.querySelector<HTMLElement>("[data-chat-scroll]")!;
+      const row = [...view.querySelectorAll("[data-user-bubble]")].find((el) => el.textContent?.includes(question));
+      view.dispatchEvent(new WheelEvent("wheel", { deltaY: -200, bubbles: true }));
+      if (row) view.scrollTop += row.getBoundingClientRect().top - view.getBoundingClientRect().top - 120;
+      else view.scrollTop = Math.max(0, view.scrollTop - 500);
+      return row ? Math.round(row.getBoundingClientRect().top - view.getBoundingClientRect().top) : null;
+    }, `Question ${turn}:`), { intervals: [80], timeout: 20_000 }).toBe(120);
+    await page.waitForTimeout(500);
+    expect(Math.round(await place(page, turn))).toBe(120);
+  }).toPass({ timeout: 30_000 });
 }
 
 /** Opens the chat and reads up to `READ`. The newest page is two turns, older ones ten. `warm`: another chat was a window
