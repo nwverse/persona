@@ -27,6 +27,11 @@ import {
   isServerBackgroundFold,
   type ExpandedBackgroundFold,
 } from '../core/UnifiedBackgroundFold';
+import {
+  transcriptFoldModeKey,
+  transcriptFoldQueryParams,
+  type TranscriptTimelineQuery,
+} from '../core/TimelinePolicy';
 import type { ItemsLoadFailure } from '../core/ItemsLoadRecovery';
 import {
   classifyItemsError,
@@ -54,6 +59,12 @@ export interface TranscriptModelOptions {
    * to true; an older hub simply ignores the unknown query parameter.
    */
   readonly backgroundFold?: boolean;
+  /**
+   * Adopted timeline read query (`timeline_meta=1` / `fold_classes=...`) for `latest` and `before_seq`
+   * pages. When `foldClasses` is defined, `fold_background=1` is never sent; incremental `after_seq`
+   * reads and `from_seq..through_seq` range expansions never send either fold parameter.
+   */
+  readonly timeline?: TranscriptTimelineQuery;
 }
 
 // One full provider snapshot. The Hub transport's own connection state is tracked separately.
@@ -214,6 +225,7 @@ export class TranscriptModel {
   // Default folded list reads ask the hub for server background folds (#35466). A temporary full-log
   // read disables it; incremental/range reads never use it. Unknown param is ignored by old hubs.
   private backgroundFoldEnabled: boolean = true;
+  private timelineQuery: TranscriptTimelineQuery | undefined = undefined;
   // Session-memory-only expansion cache for scope="background" placeholders (never persisted).
   private readonly backgroundFoldCache: BackgroundFoldSessionCache = new BackgroundFoldSessionCache();
   private readonly backgroundFoldOps: Map<string, Promise<ExpandedBackgroundFold>> = new Map();
@@ -235,6 +247,7 @@ export class TranscriptModel {
     this.autoRetryEnabled = options?.autoRetry ?? true;
     this.retryDelaysMs = options?.retryDelaysMs ?? ITEMS_AUTO_RETRY_DELAYS_MS;
     this.backgroundFoldEnabled = options?.backgroundFold ?? true;
+    this.timelineQuery = options?.timeline;
     const chatScope = row.machine + '/' + (row.session || row.id);
     this.driver = new CoreContinuityDriver(chatScope, {
       clientFactory: options?.continuityCoreFactory,
@@ -559,16 +572,42 @@ export class TranscriptModel {
     return '/api/v1/sessions/' + segment(this.row.machine) + '/' + segment(this.row.session || this.row.id) + '/items?' + query;
   }
   /**
-   * `fold_background=1` is only for default-folded list reads (latest page and before_seq pages).
-   * It is intentionally absent from after_seq increments, from_seq..through_seq range expansion
-   * (which carries fold_work=1) and from export/full-log reads. Older hubs ignore unknown params.
+   * Fold parameters (`fold_classes=...` when an adopted timeline policy is active, otherwise
+   * `fold_background=1` in legacy default-folded mode) apply only to `latest` and `before_seq` list
+   * reads. Incremental `after_seq` reads, `from_seq..through_seq` range expansions, and full-log
+   * reads never send fold parameters.
    */
   private backgroundFoldParam(): string {
-    return this.backgroundFoldEnabled ? '&fold_background=1' : '';
+    return transcriptFoldQueryParams(this.backgroundFoldEnabled, this.timelineQuery);
   }
   /** Temporarily switch list reads to the full-log shape (e.g. an explicit full transcript view). */
   setBackgroundFoldEnabled(enabled: boolean): void {
+    if (this.backgroundFoldEnabled === enabled) return;
     this.backgroundFoldEnabled = enabled;
+    this.bufferedOlder = undefined;
+    this.warmedBefore = -1;
+  }
+  /** Update the read-only timeline fold query; invalidates any prefetched older page for the prior policy. */
+  setTimelineQuery(timeline: TranscriptTimelineQuery | undefined): void {
+    if (transcriptFoldModeKey(this.backgroundFoldEnabled, this.timelineQuery) ===
+      transcriptFoldModeKey(this.backgroundFoldEnabled, timeline)) {
+      this.timelineQuery = timeline;
+      return;
+    }
+    this.timelineQuery = timeline;
+    this.bufferedOlder = undefined;
+    this.warmedBefore = -1;
+  }
+  /** Atomically update both legacy fold flag and timeline query for an open transcript. */
+  setBackgroundFoldMode(enabled: boolean, timeline: TranscriptTimelineQuery | undefined): void {
+    const prevKey = transcriptFoldModeKey(this.backgroundFoldEnabled, this.timelineQuery);
+    const nextKey = transcriptFoldModeKey(enabled, timeline);
+    this.backgroundFoldEnabled = enabled;
+    this.timelineQuery = timeline;
+    if (prevKey !== nextKey) {
+      this.bufferedOlder = undefined;
+      this.warmedBefore = -1;
+    }
   }
   getBackgroundFoldExpansion(foldId: string): ExpandedBackgroundFold | undefined {
     return this.backgroundFoldCache.get(foldId);
