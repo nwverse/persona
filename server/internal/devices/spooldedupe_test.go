@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -587,7 +588,12 @@ func TestNotifyWhoseConnectionEndedMeanwhileIsNotSentTwice(t *testing.T) {
 	for name, tc := range map[string]struct {
 		err  error
 		sent int
-	}{"the hub was asked": {context.Canceled, 1}, "nothing went out": {rpc.ErrNotSent, 2}} {
+	}{
+		"the hub was asked": {context.Canceled, 1},
+		"nothing went out":  {errors.Join(rpc.ErrNotSent, context.Canceled), 2},
+		"no link to it":     {bus.ErrOffline, 2},
+		"the hub said no":   {&rpc.Error{Code: "no_device", Message: "no device"}, 2},
+	} {
 		d := newTestDevices(t)
 		connection, end := context.WithCancel(t.Context())
 		asked := 0
