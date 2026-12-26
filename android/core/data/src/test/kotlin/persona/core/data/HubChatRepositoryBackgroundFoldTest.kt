@@ -1,6 +1,7 @@
 package persona.core.data
 
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -252,9 +253,13 @@ class HubChatRepositoryBackgroundFoldTest {
             sessions = FakeSessions(),
             scope = scope,
         )
+        val foldSet = setOf(
+            persona.core.contracts.generated.TimelineEntryClass.PatrolFollowup,
+            persona.core.contracts.generated.TimelineEntryClass.Supervision,
+        )
         repo.setBackgroundFoldPolicy(
             key,
-            persona.core.contracts.api.BackgroundFoldRequest.Timeline("patrol_followup,supervision"),
+            persona.core.contracts.api.BackgroundFoldRequest.Timeline(foldSet),
         )
         val snapshots = CopyOnWriteArrayList<ChatSnapshot>()
         val observer: Job = scope.launch { repo.observe(key).collect { snapshots += it } }
@@ -262,7 +267,7 @@ class HubChatRepositoryBackgroundFoldTest {
             awaitUntil { snapshots.any { it.items.any { item -> item.seq == 20 } && it.timelineEntries.isNotEmpty() } }
             val latestQuery = queries.first { it.beforeSeq == null && it.afterSeq == null && it.fromSeq == null }
             assertTrue(latestQuery.timelineMeta)
-            assertEquals("patrol_followup,supervision", latestQuery.foldClasses)
+            assertEquals(foldSet, latestQuery.foldClasses)
             assertFalse(latestQuery.foldBackground)
 
             // Older pagination must preserve the exact before_seq anchor (20) and keep timeline fold_classes.
@@ -271,18 +276,170 @@ class HubChatRepositoryBackgroundFoldTest {
             val olderQuery = queries.first { it.beforeSeq != null }
             assertEquals(20, olderQuery.beforeSeq)
             assertTrue(olderQuery.timelineMeta)
-            assertEquals("patrol_followup,supervision", olderQuery.foldClasses)
+            assertEquals(foldSet, olderQuery.foldClasses)
             assertFalse(olderQuery.foldBackground)
             val mergedMetaIds = snapshots.last().timelineEntries.map { it.id.raw }.toSet()
             assertEquals(setOf("transcript:round:bg-20", "transcript:round:bg-5"), mergedMetaIds)
 
-            // Switching to all-outside adopted timeline triggers reload with foldClasses="" and no foldBackground.
-            repo.setBackgroundFoldPolicy(key, persona.core.contracts.api.BackgroundFoldRequest.Timeline(""))
-            awaitUntil { queries.any { it.beforeSeq == null && it.timelineMeta && it.foldClasses == "" } }
+            // Switching to all-outside adopted timeline triggers reload with empty foldClasses and no foldBackground.
+            repo.setBackgroundFoldPolicy(key, persona.core.contracts.api.BackgroundFoldRequest.Timeline(emptySet()))
+            awaitUntil { queries.any { it.beforeSeq == null && it.timelineMeta && it.foldClasses == emptySet<persona.core.contracts.generated.TimelineEntryClass>() } }
             assertTrue(queries.none { it.afterSeq != null && (it.timelineMeta || it.foldClasses != null) })
         } finally {
             observer.cancelAndJoin()
             job.cancel()
         }
+    }
+
+    @Test
+    fun olderPageTimelineMetadataIsDiscardedWhenHistoryGenerationChangesInFlight() = runBlocking {
+        val job = SupervisorJob()
+        val scope = CoroutineScope(job + Dispatchers.Default)
+        val olderStarted = CompletableDeferred<Unit>()
+        val releaseOlder = CompletableDeferred<Unit>()
+        var latestFetchCount = 0
+
+        val initialMeta = persona.core.contracts.generated.TimelineEntryMeta(
+            id = persona.core.contracts.generated.TimelineEntryID("transcript:round:h1-20"),
+            classId = persona.core.contracts.generated.TimelineEntryClass.PatrolFollowup,
+            eligibility = persona.core.contracts.generated.TimelineEligibility.Movable,
+            anchor = persona.core.contracts.generated.TimelineAnchor(
+                sourceKind = persona.core.contracts.generated.TimelineSourceKind.Transcript,
+                seq = 20L, throughSeq = 21L,
+            ),
+        )
+        val staleOlderMeta = persona.core.contracts.generated.TimelineEntryMeta(
+            id = persona.core.contracts.generated.TimelineEntryID("transcript:round:stale-older-5"),
+            classId = persona.core.contracts.generated.TimelineEntryClass.PatrolFollowup,
+            eligibility = persona.core.contracts.generated.TimelineEligibility.Movable,
+            anchor = persona.core.contracts.generated.TimelineAnchor(
+                sourceKind = persona.core.contracts.generated.TimelineSourceKind.Transcript,
+                seq = 5L, throughSeq = 6L,
+            ),
+        )
+        val newerHistoryMeta = persona.core.contracts.generated.TimelineEntryMeta(
+            id = persona.core.contracts.generated.TimelineEntryID("transcript:round:h2-10"),
+            classId = persona.core.contracts.generated.TimelineEntryClass.Supervision,
+            eligibility = persona.core.contracts.generated.TimelineEligibility.Movable,
+            anchor = persona.core.contracts.generated.TimelineAnchor(
+                sourceKind = persona.core.contracts.generated.TimelineSourceKind.Transcript,
+                seq = 10L, throughSeq = 11L,
+            ),
+        )
+
+        val transport = FakeChatTransport().apply {
+            fetch = { query ->
+                when {
+                    query.beforeSeq != null -> {
+                        olderStarted.complete(Unit)
+                        releaseOlder.await()
+                        // Deliberately omit `history` so only the historyGeneration check catches the race.
+                        ItemsResponse(
+                            items = listOf(Item("stale-5", 5, role = "user", kind = "text", text = "stale older")),
+                            hasMore = false, fromSeq = 5, toSeq = 5, history = null,
+                            timelineEntries = listOf(staleOlderMeta),
+                        )
+                    }
+                    else -> {
+                        latestFetchCount++
+                        if (latestFetchCount == 1) {
+                            ItemsResponse(
+                                items = listOf(Item("h1-20", 20, role = "user", kind = "text", text = "v1")),
+                                hasMore = true, fromSeq = 20, toSeq = 20, history = "hist-1",
+                                timelineEntries = listOf(initialMeta),
+                            )
+                        } else {
+                            ItemsResponse(
+                                items = listOf(Item("h2-10", 10, role = "user", kind = "text", text = "v2")),
+                                hasMore = false, fromSeq = 10, toSeq = 10, history = "hist-2",
+                                timelineEntries = listOf(newerHistoryMeta),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        val repo = HubChatRepository(
+            transport = transport,
+            connection = FakeConnection(),
+            cache = FakeItemsCache(CachedChat()),
+            sessions = FakeSessions(),
+            scope = scope,
+            continuityFactory = { chat, applied -> AsyncTestContinuityAdapter(chat, applied) },
+        )
+        repo.setBackgroundFoldPolicy(
+            key,
+            persona.core.contracts.api.BackgroundFoldRequest.Timeline(
+                setOf(persona.core.contracts.generated.TimelineEntryClass.PatrolFollowup),
+            ),
+        )
+        val snapshots = CopyOnWriteArrayList<ChatSnapshot>()
+        val observer: Job = scope.launch { repo.observe(key).collect { snapshots += it } }
+        try {
+            awaitUntil { snapshots.any { it.items.any { item -> item.id == "h1-20" } } }
+            val olderJob = scope.launch { repo.loadOlder(key) }
+            olderStarted.await()
+
+            // Rewrite history to a new generation while the older-page request is still in flight.
+            repo.retryLatest(key)
+            awaitUntil { snapshots.any { it.items.any { item -> item.id == "h2-10" } } }
+
+            // Release the stale older response and wait for loadOlderAsync to finish.
+            releaseOlder.complete(Unit)
+            olderJob.join()
+
+            val finalMetaIds = snapshots.last().timelineEntries.map { it.id.raw }.toSet()
+            assertEquals(setOf("transcript:round:h2-10"), finalMetaIds)
+            assertFalse(finalMetaIds.contains("transcript:round:stale-older-5"))
+        } finally {
+            observer.cancelAndJoin()
+            job.cancel()
+        }
+    }
+
+    private class AsyncTestContinuityAdapter(
+        chat: String,
+        private val onApplied: (ContinuityAdapter.Applied) -> Unit,
+    ) : ContinuityAdapter {
+        private val delegate = KotlinContinuityAdapter(chat)
+        override val state: ContinuityAdapter.State get() = delegate.state
+        override val behind: Boolean get() = delegate.behind
+        override val asynchronous: Boolean get() = true
+
+        override suspend fun accept(input: ContinuityAdapter.Input, operation: Long?): ContinuityAdapter.Applied? {
+            val applied = delegate.accept(input, operation)
+            val op = operation?.let {
+                ContinuityAdapter.Operation(
+                    id = it,
+                    requests = applied.requests,
+                    content = input.isContent,
+                    fillResponse = input.isFillResponse,
+                )
+            }
+            onApplied(
+                applied.copy(
+                    operations = listOfNotNull(op),
+                    reloadApplied = input is ContinuityAdapter.Input.Reload || input is ContinuityAdapter.Input.Latest,
+                    afterApplied = input is ContinuityAdapter.Input.After,
+                    contentApplied = input.isContent,
+                    stateChanged = true,
+                ),
+            )
+            return null
+        }
+
+        private val ContinuityAdapter.Input.isContent: Boolean
+            get() = this is ContinuityAdapter.Input.Latest ||
+                this is ContinuityAdapter.Input.Reload ||
+                this is ContinuityAdapter.Input.Older ||
+                this is ContinuityAdapter.Input.After ||
+                this is ContinuityAdapter.Input.Push
+
+        private val ContinuityAdapter.Input.isFillResponse: Boolean
+            get() = this is ContinuityAdapter.Input.Latest ||
+                this is ContinuityAdapter.Input.Reload ||
+                this is ContinuityAdapter.Input.After
+
+        override fun close() = delegate.close()
     }
 }

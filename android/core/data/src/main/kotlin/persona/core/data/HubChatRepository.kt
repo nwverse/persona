@@ -823,8 +823,10 @@ class HubChatRepository(
                 currentCoroutineContext().ensureActive()
                 val stale = page.history != null && history != null && page.history != history
                 if (!stale) {
-                    entry.lock.withLock { page.timelineEntries.forEach { entry.timelineEntries[it.id.raw] = it } }
-                    awaitActionsAsync(entry, Input.Older(page.items, page.hasMore), generation)
+                    val accepted = awaitActionsAsync(entry, Input.Older(page.items, page.hasMore), generation) != null
+                    if (accepted && entry.inputs.withLock { generation == entry.historyGeneration }) {
+                        entry.lock.withLock { page.timelineEntries.forEach { entry.timelineEntries[it.id.raw] = it } }
+                    }
                 }
                 entry.lock.withLock { publish(entry) }
                 persist(entry)
