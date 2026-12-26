@@ -601,7 +601,11 @@ func UnrevokeMachine(ctx context.Context, p RevokePort, id wireids.MachineID, ac
 				book.Remove(aliasID)
 			}
 		}
-		if !aliasFailed && !hasRevokedUIDAlias(book, p, uid) && book.RemoveStandaloneUID(uid) {
+		if aliasFailed || hasRevokedUIDAlias(book, p, uid) {
+			if !book.IsRevoked("", uid) {
+				book.AddUID(uid, "")
+			}
+		} else if book.RemoveStandaloneUID(uid) {
 			removed = true
 		}
 	}
@@ -805,7 +809,11 @@ func ServeUnrevoke(ctx context.Context, p RevokePort, from wireids.HubID, params
 				book.clearDirectFloorLocked(aliasID)
 			}
 		}
-		if !originFailed && !uidAliasFailed && !hasRevokedUIDAlias(book, p, c.MachineUID) && book.RemoveStandaloneUID(c.MachineUID) {
+		if originFailed || uidAliasFailed || hasRevokedUIDAlias(book, p, c.MachineUID) {
+			if !book.IsRevoked("", c.MachineUID) {
+				book.AddUID(c.MachineUID, "")
+			}
+		} else if book.RemoveStandaloneUID(c.MachineUID) {
 			unrevoked = true
 			p.PushDevicesConfig()
 			p.BroadcastChanged()
@@ -941,6 +949,11 @@ func SyncFromCenter(ctx context.Context, p RevokePort, epoch, rev int64, entries
 				book.clearDirectFloorLocked(existing.MachineID)
 				changed = true
 			}
+		}
+	}
+	for _, rem := range book.List() {
+		if uid := p.ResolveUID(rem.MachineID); uid != "" {
+			wantUIDs[uid] = true
 		}
 	}
 	if book.PruneStandaloneUIDs(wantUIDs) {

@@ -496,6 +496,47 @@ func TestUnrevokeAliasPersistErrorPreservesInMemoryRevocationAndFloor(t *testing
 	if !memberEmpty.Book().IsRevoked("m2", "") || !memberEmpty.Book().IsRevoked("m3-new", "uid-shared") {
 		t.Fatal("ServeUnrevoke dropped standalone uid-shared ban while empty-UID alias m2 remained revoked")
 	}
+
+	// 5. Primary row owns MachineUID in byUID, while legacy alias m2 has empty stored MachineUID.
+	//    Removing primary deletes byUID[uid]; when m2's PersistUnrevoke fails, the UID ban must be recreated
+	//    as a standalone UID entry until m2 is also unrevoked.
+	pMixed := newFakeRevokePort()
+	pMixed.isCenter = true
+	pMixed.Book().Add(RevocationRecord{MachineID: "m1", MachineUID: "uid-shared"})
+	pMixed.Book().Add(RevocationRecord{MachineID: "m2"})
+	pMixed.uids["m1"] = "uid-shared"
+	pMixed.uids["m2"] = "uid-shared"
+	pMixed.unrevokeErrs["m2"] = errors.New("db write failed")
+	if _, err := UnrevokeMachine(t.Context(), pMixed, "m1", "admin", "admin"); err != nil {
+		t.Fatalf("UnrevokeMachine(m1 mixed): %v", err)
+	}
+	if pMixed.Book().IsRevoked("m1", "") {
+		t.Fatal("expected m1 unrevoked after PersistUnrevoke succeeded")
+	}
+	if !pMixed.Book().IsRevoked("m2", "") || !pMixed.Book().IsRevoked("m3-new", "uid-shared") {
+		t.Fatal("UnrevokeMachine lost uid-shared ban after primary removal when empty-UID alias m2 failed to unrevoke")
+	}
+	delete(pMixed.unrevokeErrs, "m2")
+	if _, err := UnrevokeMachine(t.Context(), pMixed, "m2", "admin", "admin"); err != nil {
+		t.Fatalf("UnrevokeMachine(m2 mixed retry): %v", err)
+	}
+	if pMixed.Book().IsRevoked("m2", "") || pMixed.Book().IsRevoked("m3-new", "uid-shared") {
+		t.Fatal("expected m2 and recreated standalone uid-shared ban to clear on retry")
+	}
+
+	// 6. Member ServeUnrevoke with primary owning MachineUID and unresolved empty-UID OriginID failing.
+	memberMixed := newFakeRevokePort()
+	memberMixed.isCenter = false
+	memberMixed.primary = "hub-center"
+	memberMixed.Book().Add(RevocationRecord{MachineID: "m1", MachineUID: "uid-shared"})
+	memberMixed.Book().Add(RevocationRecord{MachineID: "m2"})
+	memberMixed.unrevokeErrs["m2"] = errors.New("db write failed")
+	if _, err := ServeUnrevoke(t.Context(), memberMixed, "hub-center", json.RawMessage(`{"machine_id":"m1","origin_id":"m2","machine_uid":"uid-shared"}`)); err != nil {
+		t.Fatalf("ServeUnrevoke(mixed): %v", err)
+	}
+	if !memberMixed.Book().IsRevoked("m2", "") || !memberMixed.Book().IsRevoked("m3-new", "uid-shared") {
+		t.Fatal("ServeUnrevoke lost uid-shared ban when empty-UID origin alias m2 failed to unrevoke")
+	}
 }
 
 func TestRevokeBookLoadAndAddPreserveOwnedUIDAndPruneStaleUID(t *testing.T) {
