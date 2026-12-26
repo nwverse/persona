@@ -84,7 +84,7 @@ func ResolveAndFilterDiscoveredGatewayTiers(
 	if !known {
 		return models
 	}
-	return FilterDiscoveredGatewayTiers(env, models)
+	return filterDiscoveredGatewayTiers(env, models)
 }
 
 // PickOwnSettings returns the explicit --settings path from probeArgs if set,
@@ -104,7 +104,7 @@ func PickOwnSettings(probeArgs []string, discoveredOwn string) string {
 	return cmp.Or(arg, discoveredOwn)
 }
 
-// FilterDiscoveredGatewayTiers removes unconfigured built-in Claude Code tier
+// filterDiscoveredGatewayTiers removes unconfigured built-in Claude Code tier
 // alias rows that fell back to an undeclared claude-* default model ID on a
 // discovered custom-gateway launcher.
 //
@@ -129,7 +129,7 @@ func PickOwnSettings(probeArgs []string, discoveredOwn string) string {
 //     model row in models (e.g. returned by the gateway's own /v1/models list).
 //
 // The input slice is never mutated.
-func FilterDiscoveredGatewayTiers(env map[string]string, models []proto.AgentModel) []proto.AgentModel {
+func filterDiscoveredGatewayTiers(env map[string]string, models []proto.AgentModel) []proto.AgentModel {
 	if len(models) == 0 || len(env) == 0 {
 		return models
 	}

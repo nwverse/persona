@@ -10,13 +10,13 @@ import (
 	"sync"
 )
 
-// ForkLineMost bounds how far back a transcript's line is followed;
-// ForkHeadMost how much of a transcript's first record is read for the session
+// forkLineMost bounds how far back a transcript's line is followed;
+// forkHeadMost how much of a transcript's first record is read for the session
 // it was forked from (a first prompt may carry an image, and forkedFrom is its
 // last key).
 const (
-	ForkLineMost = 64
-	ForkHeadMost = 8 << 20
+	forkLineMost = 64
+	forkHeadMost = 8 << 20
 )
 
 // ForkLineCache caches each transcript's line (ForkLine), by its path: the
@@ -49,7 +49,7 @@ func (c *ForkLineCache) Line(p string, ownPath func(string) string, validID func
 		return line
 	}
 	seen := map[string]bool{p: true}
-	for at := p; at != "" && len(line) < ForkLineMost; {
+	for at := p; at != "" && len(line) < forkLineMost; {
 		parent, whole := ForkedFrom(at, validID)
 		if !whole {
 			return line // being written: not kept
@@ -72,16 +72,16 @@ func (c *ForkLineCache) Line(p string, ownPath func(string) string, validID func
 
 // ForkedFrom is the session the transcript at path was forked from (its first
 // record's forkedFrom.sessionId), "" for none; whole is false while that record
-// is still being written (no end of line yet, within ForkHeadMost).
+// is still being written (no end of line yet, within forkHeadMost).
 func ForkedFrom(path string, validID func(string) bool) (parent string, whole bool) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", true // nothing to read: the line ends here
 	}
 	defer f.Close()
-	line, err := bufio.NewReaderSize(io.LimitReader(f, ForkHeadMost), 64<<10).ReadBytes('\n')
+	line, err := bufio.NewReaderSize(io.LimitReader(f, forkHeadMost), 64<<10).ReadBytes('\n')
 	if errors.Is(err, io.EOF) {
-		return "", len(line) >= ForkHeadMost // past the bound: given up on, not waited for
+		return "", len(line) >= forkHeadMost // past the bound: given up on, not waited for
 	}
 	if err != nil {
 		return "", true

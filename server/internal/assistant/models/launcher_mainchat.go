@@ -386,12 +386,24 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 	r := c.MainChatFitState(ctx, machine, name, false)
 	wait, fallbacks := c.LauncherRecovery(ctx, machine, name)
 	recovered := r.Fit == MainChatGone && r.Transient && wait > 0
+	if r.Fit != MainChatFits && sid != "" {
+		if switching, _ := c.conversationMoving(machine, sid); switching {
+			return "", nil // the message waits for the switch in the queue
+		}
+	}
 	if recovered {
 		c.host.Logf("[%s] resolved assistant launcher %s is missing; refreshing discovery for up to %s", machine, name, wait)
 		r = c.WaitMainChatLauncher(ctx, machine, name, wait)
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+	if recovered && sid != "" {
+		if switching, segment := c.conversationMoving(machine, sid); switching {
+			return "", nil
+		} else if segment != "" { // it switched while the message waited
+			return "", c.host.LogicalRefusal(ctx, "segment_clear_epoch_changed")
+		}
 	}
 	if r.Fit == MainChatFits {
 		model, _ := params["model"].(string)
@@ -442,12 +454,12 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 	kind := c.MainChatLauncherKind(ctx, machine, name)
 	var from proto.Session // the session a message continues; a new conversation has none, nor a profile to keep
 	if sid != "" {
-		from, _ = c.host.Session(ctx, machine, sid)
+		var known bool
+		if from, known = c.host.Session(ctx, machine, sid); known && kind == "" && from.SourceKind != proto.SourceRuntime {
+			kind = AssistantKind(proto.SessionEngineAgent(from)) // a deleted launcher left nothing else to tell it by
+		}
 	}
 	to, left := c.mainChatInsteadFrom(ctx, d, name, kind, launchers, fallbacks, from.Launcher)
-	model, _ := params["model"].(string)
-	// An unreadable catalog normally keeps the requested model. A canceled request must never authorize a fallback.
-	kept := to != "" && model != "" && c.LauncherHasModel(WithLauncherPurpose(ctx, "assistant"), machine, to, model)
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -459,6 +471,18 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 			return "", r.refusal
 		}
 		return "", i18n.Err("assistant-start.launcher_no_substitute", i18n.Args{"launcher": name, "machine": where})
+	}
+	return c.runInstead(ctx, machine, purpose, name, to, picked, params)
+}
+
+// runInstead has params run on the owner's substitute to in place of launcher name, keeping their model where to has it,
+// and leaves the note that says so. params are changed only once everything is resolved.
+func (c *Component) runInstead(ctx context.Context, machine, purpose, name, to string, picked bool, params map[string]any) (note string, err error) {
+	model, _ := params["model"].(string)
+	// An unreadable catalog normally keeps the requested model. A canceled request must never authorize a fallback.
+	kept := model != "" && c.LauncherHasModel(WithLauncherPurpose(ctx, "assistant"), machine, to, model)
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	next := maps.Clone(params)
 	next["launcher"] = to
@@ -473,7 +497,8 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 	if err != nil {
 		return "", err
 	}
-	args := i18n.Args{"launcher": name, "machine": where, "to": to, "model": model}
+	d, _ := c.host.Device(ctx, machine)
+	args := i18n.Args{"launcher": name, "machine": textfmt.FirstNonEmpty(d.Name, machine), "to": to, "model": model}
 	key := "assistant-start.launcher_swapped"
 	if model != "" && !kept {
 		key = "assistant-start.launcher_swapped_model"

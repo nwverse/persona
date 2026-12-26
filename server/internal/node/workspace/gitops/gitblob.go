@@ -49,7 +49,7 @@ func (n *Service) GitBlob(ctx context.Context, p proto.GitBlobRequest) (*proto.G
 		return nil, fmt.Errorf("not a git repository")
 	}
 	root = strings.TrimSpace(root)
-	if err := n.GuardRepoPath(root, path); err != nil { // its versions are the file's content
+	if err := n.guardRepoPath(root, path); err != nil { // its versions are the file's content
 		return nil, err
 	}
 	spec := p.Rev + ":" + path

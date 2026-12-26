@@ -20,13 +20,13 @@ func TestRapidHunkStartSideArithmetic(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		start := rapid.IntRange(0, 1<<20).Draw(t, "start")
 		if rapid.Bool().Draw(t, "zeroCount") {
-			if got := HunkStart(strconv.Itoa(start), "0"); got != start+1 {
+			if got := hunkStart(strconv.Itoa(start), "0"); got != start+1 {
 				t.Fatalf("zero-count side start = %d, want %d", got, start+1)
 			}
 			return
 		}
 		count := rapid.IntRange(1, 1<<20).Draw(t, "count")
-		if got := HunkStart(strconv.Itoa(start), strconv.Itoa(count)); got != start {
+		if got := hunkStart(strconv.Itoa(start), strconv.Itoa(count)); got != start {
 			t.Fatalf("side start = %d, want header start %d", got, start)
 		}
 	})
@@ -39,12 +39,12 @@ func TestRapidHeaderNamesAndQuoteRoundTrip(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		path := rapid.StringMatching(pattern).Draw(t, "path")
 		rawLine := "diff --git a/" + path + " b/" + path
-		if !HeaderNames(rawLine, path) {
+		if !headerNames(rawLine, path) {
 			t.Fatalf("raw suffix not recognized for %q", path)
 		}
-		quotedLine := `diff --git a/x "b/` + GitQuote(path) + `"`
-		if !HeaderNames(quotedLine, path) {
-			t.Fatalf("quoted suffix not recognized for %q (quoted %q)", path, GitQuote(path))
+		quotedLine := `diff --git a/x "b/` + gitQuote(path) + `"`
+		if !headerNames(quotedLine, path) {
+			t.Fatalf("quoted suffix not recognized for %q (quoted %q)", path, gitQuote(path))
 		}
 	})
 }

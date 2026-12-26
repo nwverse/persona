@@ -103,7 +103,7 @@ func PlanEngineSwitch(ctx context.Context, h PlanHost, id string, ps proto.Pendi
 	case agyAgent:
 		p.Cwd = AgyCwd(h, id, a)
 	}
-	if !DirExists(p.Cwd) {
+	if !dirExists(p.Cwd) {
 		return nil, EngineUnsupported("Persona cannot tell which folder its conversation belongs to")
 	}
 	if err := CheckEngineLauncher(ctx, h, ps.Launcher, to, ps.Model); err != nil {
@@ -115,17 +115,17 @@ func PlanEngineSwitch(ctx context.Context, h PlanHost, id string, ps proto.Pendi
 	p.Fresh = Execution{Model: ps.Model}
 	switch to {
 	case codexEng:
-		if ps.Effort != EffortAuto {
+		if ps.Effort != effortAuto {
 			p.Fresh.Effort = ps.Effort
 		}
 	case agyAgent:
 		effort := ps.Effort
-		if effort == EffortAuto {
+		if effort == effortAuto {
 			effort = ""
 		}
 		model, err := h.AgyPaneStartModel(ctx, ps.Launcher, ps.Model, effort)
 		if err != nil {
-			return nil, Refusal(proto.CodeSwitchModelLocked, fmt.Sprintf("launcher %s would not run model %s: %v", ps.Launcher, ps.Model, err))
+			return nil, refusal(proto.CodeSwitchModelLocked, fmt.Sprintf("launcher %s would not run model %s: %v", ps.Launcher, ps.Model, err))
 		}
 		p.Fresh = Execution{Model: model, Effort: effort}
 	}
@@ -157,7 +157,7 @@ func PlanSwitch(ctx context.Context, h PlanHost, id string, ps proto.PendingSwit
 	if ps.Model != "" && !proto.ValidModelID(ps.Model) {
 		return nil, fmt.Errorf("invalid model %q", ps.Model)
 	}
-	if err := ValidModes("", ps.Effort); err != nil {
+	if err := validModes("", ps.Effort); err != nil {
 		return nil, err
 	}
 	a, hh, ref, err := h.SwitchSession(ctx, id, false)
@@ -183,7 +183,7 @@ func PlanSwitch(ctx context.Context, h PlanHost, id string, ps proto.PendingSwit
 	if forward.Model == "" {
 		model, ok := h.SwitchModel(ps.Launcher, cwd, dir, dirKnown)
 		if !ok {
-			return nil, Refusal(proto.CodeSwitchPickModel, fmt.Sprintf("what launcher %s runs by default cannot be seen: pick one of its models", ps.Launcher))
+			return nil, refusal(proto.CodeSwitchPickModel, fmt.Sprintf("what launcher %s runs by default cannot be seen: pick one of its models", ps.Launcher))
 		}
 		forward.Model = model
 	}
@@ -227,11 +227,11 @@ func LauncherEngine(ctx context.Context, h PlanHost, launcher string) (string, e
 		return "", err
 	}
 	if !h.KnownLauncher(ctx, launcher) {
-		return "", Refusal(proto.CodeSwitchLauncherMissing, fmt.Sprintf("launcher %s is not on this computer", launcher))
+		return "", refusal(proto.CodeSwitchLauncherMissing, fmt.Sprintf("launcher %s is not on this computer", launcher))
 	}
 	if rid := h.RuntimeEngineID(launcher); rid != "" {
 		if rid != agyAgent || !HasAgyCLILauncher(ctx, h, launcher) {
-			return "", Refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s belongs to a runtime", launcher))
+			return "", refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s belongs to a runtime", launcher))
 		}
 	}
 	return h.ResolveFamily(ctx, launcher)
@@ -270,10 +270,10 @@ func AgyParked(h PlanHost, id, fallbackCwd string) (cwd, why string) {
 		return "", "an Antigravity process has it open"
 	}
 	cwd = fallbackCwd
-	if st, ok := h.Session(id); ok && st.Cwd != "" && DirExists(st.Cwd) {
+	if st, ok := h.Session(id); ok && st.Cwd != "" && dirExists(st.Cwd) {
 		cwd = st.Cwd
 	}
-	if !DirExists(cwd) {
+	if !dirExists(cwd) {
 		return "", "its folder cannot be told"
 	}
 	return cwd, ""
@@ -286,7 +286,7 @@ func CheckEngineLauncher(ctx context.Context, h PlanHost, launcher, to, model st
 		return err
 	}
 	if agent != to {
-		return Refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s runs %s, not %s", launcher, agent, EngineName(to)))
+		return refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s runs %s, not %s", launcher, agent, EngineName(to)))
 	}
 	switch to {
 	case codexEng:
@@ -294,21 +294,21 @@ func CheckEngineLauncher(ctx context.Context, h PlanHost, launcher, to, model st
 			if err := h.CodexFunctionLauncher(ctx, launcher, true); err != nil {
 				return EngineUnsupported(err.Error())
 			}
-			return Refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s does not run Codex", launcher))
+			return refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s does not run Codex", launcher))
 		}
 	case agyAgent:
-		if IsDesktopLauncher(launcher) {
-			return Refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s does not run Antigravity in a terminal", launcher))
+		if isDesktopLauncher(launcher) {
+			return refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s does not run Antigravity in a terminal", launcher))
 		}
 		return nil
 	default:
 		if err := h.CodexFunctionLauncher(ctx, launcher, true); err != nil {
-			return Refusal(proto.CodeSwitchOtherAgent, err.Error())
+			return refusal(proto.CodeSwitchOtherAgent, err.Error())
 		}
 	}
 	if model != "" {
 		if _, err := h.LauncherModelCheck(ctx, launcher, model); err != nil {
-			return Refusal(proto.CodeSwitchModelLocked, fmt.Sprintf("launcher %s would not run model %s: %v", launcher, model, err))
+			return refusal(proto.CodeSwitchModelLocked, fmt.Sprintf("launcher %s would not run model %s: %v", launcher, model, err))
 		}
 	}
 	return nil
@@ -338,7 +338,7 @@ func ClaudeParked(ctx context.Context, h PlanHost, id string, ps proto.PendingSw
 		return "", "", r.Error()
 	}
 	cwd = SwitchCwd(h, id, host.Agent{})
-	if !DirExists(cwd) {
+	if !dirExists(cwd) {
 		return "", "", "its folder cannot be told"
 	}
 	dir, known := h.LauncherClaudeDir(ctx, ps.Launcher)
@@ -369,7 +369,7 @@ func CodexParked(ctx context.Context, h PlanHost, id, launcher string) (cwd, why
 		return "", "a resume of it may still be coming up"
 	}
 	cwd = h.CodexCwd(id)
-	if !DirExists(cwd) {
+	if !dirExists(cwd) {
 		return "", "its folder cannot be told"
 	}
 	return cwd, ""
@@ -445,10 +445,10 @@ func SwitchCwd(h PlanHost, id string, a host.Agent) string {
 		if c == "" {
 			continue
 		}
-		if ClaudeProjectName(c) == project {
+		if claudeProjectName(c) == project {
 			return c
 		}
-		if real, err := filepath.EvalSymlinks(c); err == nil && ClaudeProjectName(real) == project {
+		if real, err := filepath.EvalSymlinks(c); err == nil && claudeProjectName(real) == project {
 			return c
 		}
 	}
@@ -464,33 +464,33 @@ func CheckSwitchLauncher(ctx context.Context, h PlanHost, id, launcher, model st
 		return "", false, err
 	}
 	if !h.KnownLauncher(ctx, launcher) {
-		return "", false, Refusal(proto.CodeSwitchLauncherMissing, fmt.Sprintf("launcher %s is not on this computer", launcher))
+		return "", false, refusal(proto.CodeSwitchLauncherMissing, fmt.Sprintf("launcher %s is not on this computer", launcher))
 	}
 	if rid := h.RuntimeEngineID(launcher); rid != "" {
-		return "", false, Refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s belongs to a runtime, not to Claude Code", launcher))
+		return "", false, refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s belongs to a runtime, not to Claude Code", launcher))
 	}
-	if IsDesktopLauncher(launcher) {
-		return "", false, Refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s starts a new session in Claude's desktop app, not this one in its terminal", launcher))
+	if isDesktopLauncher(launcher) {
+		return "", false, refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s starts a new session in Claude's desktop app, not this one in its terminal", launcher))
 	}
 	if agent := h.LauncherModelsAgent(ctx, launcher, ""); agent != claudeEng {
-		return "", false, Refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s runs %s, not Claude Code", launcher, agent))
+		return "", false, refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s runs %s, not Claude Code", launcher, agent))
 	}
 	if model != "" {
 		if _, err := h.LauncherModelCheck(ctx, launcher, model); err != nil {
-			return "", false, Refusal(proto.CodeSwitchModelLocked, fmt.Sprintf("launcher %s would not run model %s: %v", launcher, model, err))
+			return "", false, refusal(proto.CodeSwitchModelLocked, fmt.Sprintf("launcher %s would not run model %s: %v", launcher, model, err))
 		}
 	}
 	dir, known := h.LauncherClaudeDir(ctx, launcher)
 	return dir, known, h.CheckSwitchConfigDir(id, launcher, dir, known)
 }
 
-// IsDesktopLauncher reports a Claude desktop-app launcher name.
-func IsDesktopLauncher(name string) bool {
+// isDesktopLauncher reports a Claude desktop-app launcher name.
+func isDesktopLauncher(name string) bool {
 	return name == "claude-desktop"
 }
 
-// ClaudeProjectName normalizes a directory to the project slug Claude uses.
-func ClaudeProjectName(dir string) string {
+// claudeProjectName normalizes a directory to the project slug Claude uses.
+func claudeProjectName(dir string) string {
 	var b strings.Builder
 	for _, c := range filepath.Clean(dir) {
 		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' {
@@ -502,8 +502,8 @@ func ClaudeProjectName(dir string) string {
 	return b.String()
 }
 
-// DirExists reports whether path is an existing directory.
-func DirExists(p string) bool {
+// dirExists reports whether path is an existing directory.
+func dirExists(p string) bool {
 	if p == "" {
 		return false
 	}

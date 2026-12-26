@@ -112,12 +112,13 @@ type FeishuBotSettings struct {
 // BotFeatures are the parts that can be switched on one by one: kept here with the credentials, acted on by the
 // assistant (assistantwire.FeishuFeatures is the same).
 type BotFeatures struct {
-	Main     bool `json:"main"`      // messages go to Persona: the main conversation, unless the chat switched to another
-	Cards    bool `json:"cards"`     // questions and approvals of what the chat drives show there as cards
-	AllCards bool `json:"all_cards"` // and those of every agent and conversation
-	Pushes   bool `json:"pushes"`    // notify_user and scheduled tasks' results go there too
-	Sync     bool `json:"sync"`      // the main conversation's turns from elsewhere (the app, a task) are mirrored there
-	Agents   bool `json:"agents"`    // coding agents on every computer can be driven from the chat
+	Main         bool `json:"main"`          // messages go to Persona: the main conversation, unless the chat switched to another
+	Cards        bool `json:"cards"`         // questions and approvals of what the chat drives show there as cards
+	PersonaCards bool `json:"persona_cards"` // opt-in: questions and approvals of sessions started by Persona
+	AllCards     bool `json:"all_cards"`     // and those of every agent and conversation
+	Pushes       bool `json:"pushes"`        // notify_user and scheduled tasks' results go there too
+	Sync         bool `json:"sync"`          // the main conversation's turns from elsewhere (the app, a task) are mirrored there
+	Agents       bool `json:"agents"`        // coding agents on every computer can be driven from the chat
 	// Reports: how the main conversation's tasks go (done, waiting for the user, cut off) is told in the chat, a few
 	// at a time (#2768). On by default, and for settings saved before it: they have no such key.
 	Reports bool `json:"reports"`

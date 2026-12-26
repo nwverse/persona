@@ -87,52 +87,16 @@ func TestHerdrRestoreFailureLeavesSessionOffline(t *testing.T) {
 	}
 }
 
+// Pure classic.Host restore-error queries (Agents, Agent, truncated pane list)
+// moved to agentexec/termhost/herdr/classic/hostherdr_restore_test.go; this
+// test keeps the Node-level listSessions fallback check.
 func TestHerdrAgentQueriesCheckPaneRestoreError(t *testing.T) {
 	n, f, home := herdrNode(t)
 	failedHerdrRestore(f, home)
-	h := n.hosts.Get(host.Herdr)
-	ctx := context.Background()
-
-	agents, err := h.Agents(ctx)
-	if err != nil || len(agents) != 1 || agents[0].SessionID() != sidB {
-		t.Fatalf("agent list = %+v, %v", agents, err)
-	}
-	if a, err := h.Agent(ctx, host.ParsePane("w1:p1")); a != nil || !errors.Is(err, errTerminalFinished) {
-		t.Fatalf("broken agent lookup = %+v, %v", a, err)
-	}
-	if a, err := h.Agent(ctx, host.ParsePane("w1:p2")); err != nil || a == nil || a.SessionID() != sidB {
-		t.Fatalf("healthy agent lookup = %+v, %v", a, err)
-	}
-
 	f.reply("session.snapshot", herdrFail{Code: "internal", Message: "snapshot unavailable"})
 	rows := byID(listSessions(t, n))
 	if a := rows[sidA]; a.PaneID != "" || a.Status == proto.StatusIdle || rows[sidB].PaneID != "w1:p2" {
 		t.Fatalf("fallback published the broken agent or lost the healthy one: %+v", rows)
-	}
-}
-
-func TestHerdrAgentSessionWithoutAgentChecksPaneRestoreError(t *testing.T) {
-	n, f, home := herdrNode(t)
-	ghost := claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", home, "")
-	delete(ghost, "agent")
-	f.reply("agent.get", map[string]any{"agent": ghost})
-	broken := maps.Clone(ghost)
-	broken["restore_error"] = "Saved directory is unavailable."
-	f.reply("pane.get", map[string]any{"pane": broken})
-	h := n.hosts.Get(host.Herdr)
-	if a, err := h.Agent(t.Context(), host.ParsePane("w1:p1")); a != nil || !errors.Is(err, errTerminalFinished) {
-		t.Fatalf("agent lookup = %+v, %v, want a finished terminal", a, err)
-	}
-}
-
-func TestHerdrAgentListChecksIndividualPanesWhenPaneListIsTruncated(t *testing.T) {
-	n, f, home := herdrNode(t)
-	failedHerdrRestore(f, home)
-	f.limitReplies(8192)
-	f.reply("pane.list", map[string]any{"panes": []any{map[string]any{"padding": strings.Repeat("x", 9000)}}})
-	agents, err := n.hosts.Get(host.Herdr).Agents(context.Background())
-	if err != nil || len(agents) != 1 || agents[0].SessionID() != sidB {
-		t.Fatalf("truncated pane list fallback = %+v, %v", agents, err)
 	}
 }
 

@@ -42,10 +42,10 @@ func (s core) feishuCardWanted(ctx context.Context, ix proto.Interaction) bool {
 		return true
 	}
 	eligible := s.h.AskDirect(ctx, ix)
-	if !eligible && !f.AllCards {
+	if !eligible && !f.AllCards && !(f.PersonaCards && s.h.AskPersonaStarted(ctx, ix)) {
 		return false
 	}
-	// The direct write-approval route is independent of all_cards, but not of the sensitive-content boundary.
+	// Non-driven routes stay subject to the sensitive-content boundary.
 	return !s.h.AskSensitive(ctx, ix)
 }
 
@@ -105,22 +105,23 @@ func (s core) postInteractionCard(ctx context.Context, ix proto.Interaction) err
 	post := &botCardPost{done: make(chan struct{}), card: botCard{Ix: ix}}
 	dc := &s.t.detached
 	dc.mu.Lock()
-	s.book(ctx, func(b chatBook) {
-		if current, ok := b.Card(ix.ID); ok {
-			if !current.Ix.CreatedAt.IsZero() && !ix.CreatedAt.IsZero() && ix.CreatedAt.Before(current.Ix.CreatedAt) {
-				return // a newer post won while this older occurrence was in flight
+	if d, ok := dc.cards[ix.ID]; !ok || differentBotCardOccurrence(d.card.Ix, ix) {
+		s.book(ctx, func(b chatBook) {
+			if current, ok := b.Card(ix.ID); ok {
+				if !current.Ix.CreatedAt.IsZero() && !ix.CreatedAt.IsZero() && ix.CreatedAt.Before(current.Ix.CreatedAt) {
+					return
+				}
+				if !differentBotCardOccurrence(current.Ix, ix) {
+					return
+				}
+				old := current
+				replaced = &old
 			}
-			if !differentBotCardOccurrence(current.Ix, ix) {
-				return
-			}
-			old := current
-			replaced = &old
-		}
-		// The in-flight claim carries the occurrence too. An old terminal event or
-		// callback can no longer delete a replacement's placeholder by ID alone.
-		b.KeepCard(ix.ID, &botCard{Ix: ix})
-		claimed = true
-	})
+			// Keep the occurrence on the in-flight claim so stale callbacks cannot clear a replacement.
+			b.KeepCard(ix.ID, &botCard{Ix: ix})
+			claimed = true
+		})
+	}
 	if claimed {
 		if dc.posting == nil {
 			dc.posting = map[string]*botCardPost{}

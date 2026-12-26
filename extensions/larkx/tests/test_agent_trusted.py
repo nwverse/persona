@@ -66,21 +66,47 @@ class TrustedRuleValidationTest(unittest.TestCase):
     def test_valid_rules_across_all_scopes_and_prefix_formats(self):
         rules = normalize_agent_trusted_rules([
             {"sender_id": TRUSTED, "scope": "chat", "chat_id": GROUP_CHAT},
-            {"sender_id": TRUSTED, "scope": "dm", "prefixes": "/agent, >>; !ai\n/ask", "allow_mention": True},
-            {"sender_id": TRUSTED_2, "scope": "group", "prefixes": "/ops，/helpme；>>", "require_mention": True},
-            {"sender_id": TRUSTED_2, "scope": "all", "prefixes": ["/agent", ">>"], "allow_mention": False, "require_mention": None},
+            {"sender_id": TRUSTED, "scope": "dm", "prefixes": "/agent, >>; !ai\n/ask", "allow_mention": True, "allow_bot": None},
+            {"sender_id": TRUSTED_2, "scope": "group", "prefixes": "/ops，/helpme；>>", "require_mention": True, "allow_bot": True},
+            {"sender_id": TRUSTED_2, "scope": "all", "prefixes": ["/agent", ">>"], "allow_mention": False, "require_mention": None, "allow_bot": False},
         ])
         self.assertEqual(len(rules), 4)
         self.assertEqual(rules[0].prefixes, (DEFAULT_TRUSTED_PREFIX,))
         self.assertFalse(rules[0].allow_mention)
         self.assertFalse(rules[0].require_mention)
+        self.assertFalse(rules[0].allow_bot)
         self.assertEqual(rules[1].prefixes, ("/agent", ">>", "!ai", "/ask"))
         self.assertTrue(rules[1].allow_mention)
         self.assertFalse(rules[1].require_mention)
+        self.assertFalse(rules[1].allow_bot)
         self.assertEqual(rules[2].prefixes, ("/ops", "/helpme", ">>"))
         self.assertTrue(rules[2].require_mention)
+        self.assertTrue(rules[2].allow_bot)
         self.assertEqual(rules[3].prefixes, ("/agent", ">>"))
         self.assertFalse(rules[3].require_mention)
+        self.assertFalse(rules[3].allow_bot)
+
+    def test_allow_bot_validation_and_deduplication(self):
+        # allow_bot=False and allow_bot=True for the same sender/scope are distinct rules (sig includes allow_bot).
+        rules = normalize_agent_trusted_rules([
+            {"sender_id": TRUSTED, "scope": "group", "prefixes": "/agent", "allow_bot": False},
+            {"sender_id": TRUSTED, "scope": "group", "prefixes": "/agent", "allow_bot": True},
+        ])
+        self.assertEqual(len(rules), 2)
+        self.assertFalse(rules[0].allow_bot)
+        self.assertTrue(rules[1].allow_bot)
+
+        # None normalizes to False and collides with explicit False in deduplication.
+        with self.assertRaises(ValueError):
+            normalize_agent_trusted_rules([
+                {"sender_id": TRUSTED, "scope": "group", "prefixes": "/agent", "allow_bot": None},
+                {"sender_id": TRUSTED, "scope": "group", "prefixes": "/agent", "allow_bot": False},
+            ])
+        with self.assertRaises(ValueError):
+            normalize_agent_trusted_rules([
+                {"sender_id": TRUSTED, "scope": "group", "prefixes": "/agent", "allow_bot": True},
+                {"sender_id": TRUSTED, "scope": "group", "prefixes": "/AGENT", "allow_bot": True},
+            ])
 
     def test_invalid_rule_shapes_and_fields_are_rejected(self):
         bad_cases = [
@@ -102,6 +128,9 @@ class TrustedRuleValidationTest(unittest.TestCase):
             [{"sender_id": TRUSTED, "scope": "dm", "allow_mention": 1}],
             [{"sender_id": TRUSTED, "scope": "dm", "require_mention": "true"}],
             [{"sender_id": TRUSTED, "scope": "dm", "require_mention": 1}],
+            [{"sender_id": TRUSTED, "scope": "dm", "allow_bot": "true"}],
+            [{"sender_id": TRUSTED, "scope": "dm", "allow_bot": 1}],
+            [{"sender_id": TRUSTED, "scope": "dm", "allow_bot": 0}],
             [{"sender_id": TRUSTED, "scope": "all", "allow_mention": True, "require_mention": True}],
             [{"sender_id": TRUSTED, "scope": "all", "prefixes": "/agent", "require_mention": True},
              {"sender_id": TRUSTED, "scope": "all", "require_mention": True}],
@@ -161,6 +190,13 @@ class TrustedRuleValidationTest(unittest.TestCase):
         self.assertEqual(classify_trusted_chat_kind("dm", store_kind="bot"), ("", True))
         self.assertEqual(classify_trusted_chat_kind("dm", store_bot=True), ("", True))
         self.assertEqual(classify_trusted_chat_kind("official"), ("", True))
+        # allow_bot_chat=True permits 1:1 bot chats while keeping official/system blocked and group/dm conflicts fail-closed.
+        self.assertEqual(classify_trusted_chat_kind("dm", store_kind="bot", store_bot=True, allow_bot_chat=True), ("dm", False))
+        self.assertEqual(classify_trusted_chat_kind("bot", store_kind="bot", store_bot=True, allow_bot_chat=True), ("dm", False))
+        self.assertEqual(classify_trusted_chat_kind("group", store_kind="bot", store_bot=True, allow_bot_chat=True), ("", False))
+        self.assertEqual(classify_trusted_chat_kind("group", store_kind="group", store_bot=False, allow_bot_chat=True), ("group", False))
+        self.assertEqual(classify_trusted_chat_kind("dm", store_kind="official", allow_bot_chat=True), ("", True))
+        self.assertEqual(classify_trusted_chat_kind("system", allow_bot_chat=True), ("", True))
 
     def test_plugin_initialize_rejects_invalid_agent_trusted_rules(self):
         with tempfile.TemporaryDirectory() as data_dir:
@@ -798,6 +834,233 @@ class TrustedAgentRuntimeTest(unittest.TestCase):
         self.assertEqual(self.handed()["id"], "m_gu_ok")
         c.channel_send({"ref": "gu-1", "reply_to": "m_gu_ok", "text": "guest answer", "kind": "answer"})
         self.assertEqual(self.backend.sent[-1][1], "guest answer\n\nGuest AI")
+
+    def test_allow_bot_default_false_blocks_bot_agent_and_cached_bot_member(self):
+        self.set_rules([{"sender_id": TRUSTED, "scope": "all", "allow_mention": True}])
+
+        # sender_type="bot" and "agent" are blocked when allow_bot is False (default).
+        for stype in ("bot", "agent", "system", "app"):
+            m_bot = message("m_block_" + stype, GROUP_CHAT, 1, sender=TRUSTED, kind="group", text="/agent nope")
+            m_bot["sender_type"] = stype
+            self.send_live(m_bot)
+
+        # Cached group member marked as kind="bot" is blocked even when sender_type is empty or "user".
+        with self.c._lock:
+            self.c._members_cache[GROUP_CHAT] = (
+                time.time(), 100, [{"id": TRUSTED, "name": "TrustedBot", "kind": "bot"}],
+            )
+        m_cached_bot = message("m_block_cached", GROUP_CHAT, 2, sender=TRUSTED, kind="group", text="/agent nope")
+        m_cached_bot["sender_type"] = "user"
+        self.send_live(m_cached_bot)
+        self.nothing_handed()
+
+    def test_allow_bot_true_with_require_mention_and_unknown_sender_type(self):
+        self.set_rules([
+            {"sender_id": TRUSTED, "scope": "group", "prefixes": "/agent", "require_mention": True, "allow_bot": True},
+        ])
+
+        # Pure /agent without @me does not trigger.
+        m_prefix_only = message("m_ab_prefix", GROUP_CHAT, 1, sender=TRUSTED, kind="group", text="/agent run check")
+        m_prefix_only["sender_type"] = "bot"
+        self.send_live(m_prefix_only)
+
+        # Pure @me without /agent does not trigger.
+        m_at_only = with_mentions(
+            message("m_ab_at", GROUP_CHAT, 2, sender=TRUSTED, kind="group", text=OWNER_LABEL + " run check"),
+            (ME, OWNER_LABEL),
+        )
+        m_at_only["sender_type"] = "bot"
+        self.send_live(m_at_only)
+
+        # Unknown non-user sender_type stays rejected even when allow_bot=True.
+        m_unknown_type = with_mentions(
+            message("m_ab_unk", GROUP_CHAT, 3, sender=TRUSTED, kind="group", text=OWNER_LABEL + " /agent run check"),
+            (ME, OWNER_LABEL),
+        )
+        m_unknown_type["sender_type"] = "system"
+        self.send_live(m_unknown_type)
+        self.nothing_handed()
+
+        # @me + /agent triggers for sender_type="bot", sender_type="agent", and cached bot member.
+        m_bot_ok = with_mentions(
+            message("m_ab_bot_ok", GROUP_CHAT, 4, sender=TRUSTED, kind="group", text=OWNER_LABEL + " /agent bot task"),
+            (ME, OWNER_LABEL),
+        )
+        m_bot_ok["sender_type"] = "bot"
+        self.send_live(m_bot_ok)
+        got = self.handed()
+        self.assertEqual(got["id"], "m_ab_bot_ok")
+        self.assertEqual(got["text"], "bot task")
+        res = self.c.channel_send({"ref": "ref_ab_1", "text": "bot done", "kind": "answer", "reply_to": "m_ab_bot_ok"})
+        self.assertIn("message_id", res)
+
+        m_agent_ok = with_mentions(
+            message("m_ab_agent_ok", GROUP_CHAT, 5, sender=TRUSTED, kind="group", text=OWNER_LABEL + " /agent agent task"),
+            (ME, OWNER_LABEL),
+        )
+        m_agent_ok["sender_type"] = "agent"
+        self.send_live(m_agent_ok)
+        self.assertEqual(self.handed()["text"], "agent task")
+
+        with self.c._lock:
+            self.c._members_cache[GROUP_CHAT] = (
+                time.time(), 100, [{"id": TRUSTED, "name": "TrustedBot", "kind": "bot"}],
+            )
+        m_cached_ok = with_mentions(
+            message("m_ab_cached_ok", GROUP_CHAT, 6, sender=TRUSTED, kind="group", text=OWNER_LABEL + " /agent cached task"),
+            (ME, OWNER_LABEL),
+        )
+        m_cached_ok["sender_type"] = ""
+        self.send_live(m_cached_ok)
+        self.assertEqual(self.handed()["text"], "cached task")
+
+    def test_mixed_allow_bot_rules_for_same_sender_isolate_bot_to_allow_bot_true_only(self):
+        # Same sender_id has a broad allow_bot=False rule (scope=all, prefix=>>, allow_mention=True)
+        # and a narrower allow_bot=True rule (scope=chat GROUP_CHAT, prefix=/agent, require_mention=True).
+        self.set_rules([
+            {"sender_id": TRUSTED, "scope": "all", "prefixes": ">>", "allow_mention": True, "allow_bot": False},
+            {"sender_id": TRUSTED, "scope": "chat", "chat_id": GROUP_CHAT, "prefixes": "/agent", "require_mention": True, "allow_bot": True},
+        ])
+
+        # Bot sender cannot use the allow_bot=False rule's prefix, mention-only, or other chat.
+        m_b1 = message("m_mix_b1", GROUP_CHAT, 1, sender=TRUSTED, kind="group", text=">>from bot")
+        m_b1["sender_type"] = "bot"
+        self.send_live(m_b1)
+        m_b2 = with_mentions(
+            message("m_mix_b2", GROUP_CHAT, 2, sender=TRUSTED, kind="group", text=OWNER_LABEL + " mention from bot"),
+            (ME, OWNER_LABEL),
+        )
+        m_b2["sender_type"] = "bot"
+        self.send_live(m_b2)
+        m_b3 = with_mentions(
+            message("m_mix_b3", GROUP_CHAT_2, 3, sender=TRUSTED, kind="group", text=OWNER_LABEL + " /agent wrong chat"),
+            (ME, OWNER_LABEL),
+        )
+        m_b3["sender_type"] = "bot"
+        self.send_live(m_b3)
+        self.nothing_handed()
+
+        # Bot sender succeeds on the allow_bot=True rule.
+        m_b4 = with_mentions(
+            message("m_mix_b4", GROUP_CHAT, 4, sender=TRUSTED, kind="group", text=OWNER_LABEL + " /agent allowed bot"),
+            (ME, OWNER_LABEL),
+        )
+        m_b4["sender_type"] = "bot"
+        self.send_live(m_b4)
+        got = self.handed()
+        self.assertEqual(got["id"], "m_mix_b4")
+        self.assertEqual(got["text"], "allowed bot")
+        self.assertIn("指定会话（chat，chat_id=" + GROUP_CHAT + "）", got["forward"])
+
+        # Human sender with the same ID can still match the allow_bot=False rule as before.
+        self.send_live(message("m_mix_u1", GROUP_CHAT_2, 5, sender=TRUSTED, kind="group", text=">>human ok"))
+        self.assertEqual(self.handed()["text"], "human ok")
+
+    def test_allow_bot_in_1to1_bot_chat_scopes_and_fail_closed_guards(self):
+        self.store.upsert_feed_chat({"id": "c_bot_dm", "kind": "bot", "bot": True, "name": "TrustedBot"}, time.time())
+        self.store.upsert_feed_chat({"id": "c_official", "kind": "official", "bot": False, "name": "Official"}, time.time())
+
+        # Without allow_bot=True, bot 1:1 chat stays blocked even if sender_type="user".
+        self.set_rules([{"sender_id": TRUSTED, "scope": "chat", "chat_id": "c_bot_dm"}])
+        self.send_live(message("m_bdm_no", "c_bot_dm", 1, sender=TRUSTED, kind="dm", text="/agent blocked"))
+        self.nothing_handed()
+
+        # scope="chat" with allow_bot=True works in 1:1 bot chat.
+        self.set_rules([{"sender_id": TRUSTED, "scope": "chat", "chat_id": "c_bot_dm", "allow_bot": True}])
+        m_chat = message("m_bdm_chat", "c_bot_dm", 2, sender=TRUSTED, kind="dm", text="/agent bot dm chat")
+        m_chat["sender_type"] = "bot"
+        self.send_live(m_chat)
+        self.assertEqual(self.handed()["text"], "bot dm chat")
+
+        # scope="all" with allow_bot=True works in 1:1 bot chat, while official chat remains blocked.
+        self.hub.received.clear()
+        self.set_rules([{"sender_id": TRUSTED, "scope": "all", "allow_bot": True}])
+        m_off = message("m_off_no", "c_official", 1, sender=TRUSTED, kind="dm", text="/agent official no")
+        m_off["sender_type"] = "bot"
+        self.send_live(m_off)
+        self.nothing_handed()
+
+        m_all = message("m_bdm_all", "c_bot_dm", 3, sender=TRUSTED, kind="dm", text="/agent bot dm all")
+        m_all["sender_type"] = "bot"
+        self.send_live(m_all)
+        self.assertEqual(self.handed()["text"], "bot dm all")
+
+        # scope="dm" with allow_bot=True matches 1:1 bot chat; scope="group" with allow_bot=True does NOT match 1:1 bot chat.
+        self.hub.received.clear()
+        self.set_rules([{"sender_id": TRUSTED, "scope": "group", "allow_bot": True}])
+        m_grp_no = message("m_bdm_grp_no", "c_bot_dm", 4, sender=TRUSTED, kind="dm", text="/agent not a group")
+        m_grp_no["sender_type"] = "bot"
+        self.send_live(m_grp_no)
+        self.nothing_handed()
+
+        self.set_rules([{"sender_id": TRUSTED, "scope": "dm", "allow_bot": True}])
+        m_dm_ok = message("m_bdm_dm_ok", "c_bot_dm", 5, sender=TRUSTED, kind="dm", text="/agent bot dm scope")
+        m_dm_ok["sender_type"] = "bot"
+        self.send_live(m_dm_ok)
+        self.assertEqual(self.handed()["text"], "bot dm scope")
+
+    def test_allow_bot_preserves_all_anti_loop_and_safety_guards(self):
+        c = Connector(self.backend, self.store, self.hub, suffix="Owner AI", guest_suffix="Guest AI")
+        c._ready.set()
+        c._signed_in = True
+        c._account_id = ME
+        c._own_chats = {ME: "c_me"}
+        c.mention = True
+        c.trusted_rules = normalize_agent_trusted_rules([
+            {"sender_id": TRUSTED, "scope": "all", "prefixes": "/agent", "allow_mention": True, "allow_bot": True},
+        ])
+        self.c = c
+
+        # 1. AI reply suffixes (both agent_reply_suffix and guest_dm_reply_suffix)
+        for idx, tail in enumerate(("\n\nOwner AI", "\n\nGuest AI"), start=1):
+            m_suf = message(f"m_ab_suf_{idx}", GROUP_CHAT, idx, sender=TRUSTED, kind="group", text="/agent loop" + tail)
+            m_suf["sender_type"] = "bot"
+            self.send_live(m_suf)
+            m_suf_at = with_mentions(
+                message(f"m_ab_suf_at_{idx}", GROUP_CHAT, idx + 10, sender=TRUSTED, kind="group",
+                        text=OWNER_LABEL + " loop" + tail),
+                (ME, OWNER_LABEL),
+            )
+            m_suf_at["sender_type"] = "bot"
+            self.send_live(m_suf_at)
+
+        # 2. Recalled and deleted messages
+        m_rec = message("m_ab_rec", GROUP_CHAT, 20, sender=TRUSTED, kind="group", text="/agent recalled")
+        m_rec["sender_type"] = "bot"
+        m_rec["recalled"] = True
+        self.send_live(m_rec)
+        m_del = message("m_ab_del", GROUP_CHAT, 21, sender=TRUSTED, kind="group", text="/agent deleted")
+        m_del["sender_type"] = "bot"
+        m_del["deleted"] = True
+        self.send_live(m_del)
+
+        # 3. System / non-text messages
+        m_sys = message("m_ab_sys", GROUP_CHAT, 22, sender=TRUSTED, kind="group", msg_type="SYSTEM", text="/agent sys")
+        m_sys["sender_type"] = "bot"
+        self.send_live(m_sys)
+
+        # 4. Old message & history backfill
+        m_old = message("m_ab_old", GROUP_CHAT, 23, sender=TRUSTED, kind="group",
+                        text="/agent old", at=time.time() - 3600)
+        m_old["sender_type"] = "bot"
+        self.send_live(m_old)
+        m_hist = message("m_ab_hist", GROUP_CHAT, 24, sender=TRUSTED, kind="group", text="/agent hist")
+        m_hist["sender_type"] = "bot"
+        self.c.on_message(m_hist)
+
+        # 5. Claimed hook message
+        self.store.claim_send("hook:m_ab_hook")
+        m_hook = message("m_ab_hook", GROUP_CHAT, 25, sender=TRUSTED, kind="group", text="/agent hooked")
+        m_hook["sender_type"] = "bot"
+        self.send_live(m_hook)
+
+        # 6. Chat filters still block denied chats for allow_bot rules
+        self.c.chat_filters = {("group_chat_filters", "agent"): ("denylist", frozenset((GROUP_CHAT_2,)))}
+        m_filt = message("m_ab_filt", GROUP_CHAT_2, 26, sender=TRUSTED, kind="group", text="/agent filtered")
+        m_filt["sender_type"] = "bot"
+        self.send_live(m_filt)
+
+        self.nothing_handed()
 
 
 if __name__ == "__main__":
