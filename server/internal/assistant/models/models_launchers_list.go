@@ -951,21 +951,27 @@ func (s *Component) AskLauncherModels(ctx context.Context, machine, name string,
 		}
 	}
 	res.ModelPolicy = s.launcherModelPolicy(ctx, name, storedLauncher, managed, res)
-	// Older nodes may omit effort_rule / effort_options on Cursor catalogs; backfill them here so clients do not need
-	// per-agent rules while rolling upgrades are in flight.
-	if res.Agent == "cursor" {
-		if res.EffortRule == "" {
-			res.EffortRule = proto.EffortRuleListed
+	// Supply per-model options so clients with an older, fixed Codex effort
+	// vocabulary can still use modes explicitly listed by a native model.
+	if res.Agent == "cursor" && res.EffortRule == "" {
+		res.EffortRule = proto.EffortRuleListed
+	}
+	for i, m := range res.Models {
+		if m.Custom || m.NoEffort || len(m.EffortOptions) != 0 || len(m.Efforts) == 0 {
+			continue
 		}
-		for i, m := range res.Models {
-			if !m.Custom && len(m.EffortOptions) == 0 && len(m.Efforts) > 0 {
-				opts := make([]proto.ModelEffortOption, 0, len(m.Efforts))
-				for _, level := range m.Efforts {
-					opts = append(opts, proto.ModelEffortOption{ID: proto.EffortID(level), Model: m.EffortModels[level]})
-				}
-				res.Models[i].EffortOptions = opts
+		persistent := !managed && name == "codex" && res.Agent == "codex" && slices.Contains(m.Efforts, proto.CodexPersistentEffort)
+		if res.Agent != "cursor" && !persistent {
+			continue
+		}
+		opts := make([]proto.ModelEffortOption, 0, len(m.Efforts))
+		for _, level := range m.Efforts {
+			if persistent && !proto.ValidModelRunEffort("codex", level) {
+				continue
 			}
+			opts = append(opts, proto.ModelEffortOption{ID: proto.EffortID(level), Model: m.EffortModels[level]})
 		}
+		res.Models[i].EffortOptions = opts
 	}
 	s.cacheLauncherModelRows(ctx, machine, name, res.Models, started)
 	s.cacheLauncherLocalDefault(ctx, machine, name, res.Agent, res.LocalDefault)

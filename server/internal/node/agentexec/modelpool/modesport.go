@@ -170,7 +170,7 @@ func ValidateAssistantModes(ctx context.Context, launcher, mode, effort string, 
 	if effort == "" || slices.Contains(assistantEffortLevels, effort) {
 		return nil
 	}
-	if !slices.Contains(proto.CodexEffortLevels, effort) {
+	if !proto.ValidModelRunEffort("codex", effort) {
 		return p.ValidModes(mode, effort)
 	}
 	if launcher == "" {
@@ -194,19 +194,19 @@ func ValidateAssistantSessionModes(ctx context.Context, id, mode, effort string,
 	if effort == "" || slices.Contains(assistantEffortLevels, effort) {
 		return nil
 	}
-	if !slices.Contains(proto.CodexEffortLevels, effort) {
+	if !proto.ValidModelRunEffort("codex", effort) {
 		return p.ValidModes(mode, effort)
 	}
 	if agent, alive, found := p.SessionProc(id); found && alive {
 		if agent == "codex" || agent == traexAgent {
-			return nil
+			return ValidateModesForAgent(agent, mode, effort)
 		}
 		return p.ValidModes(mode, effort)
 	}
 	launcher := p.StateLauncher(id)
 	if launcher == "" {
 		if agent := p.ConversationAgent(id); agent == "codex" || agent == traexAgent {
-			return nil
+			return ValidateModesForAgent(agent, mode, effort)
 		}
 	}
 	if err := ValidateAssistantModes(ctx, launcher, mode, effort, p); err != nil {

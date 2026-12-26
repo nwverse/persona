@@ -550,7 +550,7 @@ func (s *Component) applyRelayDefault(ctx context.Context, machine, sid string, 
 // through POST …/modes (#2416), and the next message would otherwise put the pick's back. A conversation without a
 // pick keeps its modes on the node, so they change nothing here.
 func (c *Component) pickEffortSet(ctx context.Context, machine, sid, effort string) {
-	if !slices.Contains(pickEfforts, effort) {
+	if !ValidPickEffort(effort) {
 		return
 	}
 	before, ok := c.ModelPickOf(ctx, machine, sid)
@@ -648,7 +648,7 @@ func (c *Component) PlanModelPick(ctx context.Context, sid, machine string, in p
 	switch {
 	case in.Launcher == "":
 		return ModelPick{}, RefusePick(http.StatusBadRequest, i18n.Err("assistant-model_pick.err_launcher_required"))
-	case in.Effort != "" && !slices.Contains(pickEfforts, in.Effort):
+	case in.Effort != "" && !ValidPickEffort(in.Effort):
 		return ModelPick{}, RefusePick(http.StatusBadRequest, i18n.Err("assistant-model_pick.err_effort", i18n.Args{"effort": in.Effort}))
 	}
 	if err := CheckModelID(in.Model); err != nil {
@@ -1437,7 +1437,8 @@ func (c *Component) CheckSendLauncherFit(ctx context.Context, machine, sid, laun
 
 // ValidPickEffort reports whether effort is one a conversation pick may carry.
 func ValidPickEffort(effort string) bool {
-	return slices.Contains(pickEfforts, strings.TrimSpace(effort))
+	effort = strings.TrimSpace(effort)
+	return effort == proto.CodexPersistentEffort || slices.Contains(pickEfforts, effort)
 }
 
 // KeepStartPick keeps an explicit launcher / model / effort (or runtime / channel route) a conversation was started

@@ -204,6 +204,12 @@ not screen reading or typing into the terminal. Panes it cannot join retain the 
 
 ## Thinking effort
 
+Native Codex can advertise `persistent` for long-running work (#43147). It is an opt-in per-model mode.
+The hub carries it in the existing model effort options so a client can offer it without extending the fallback
+list. The model catalog must explicitly include the mode. A missing or incompatible model rejects the choice
+instead of clamping it to an ordinary level. The choice survives follow-up turns. It does not select Fast,
+change the default, or add a rung to automatic effort escalation.
+
 Since 2026-11-04 (#1709), Codex sessions controlled by the phone through app-server can have their thinking effort changed on the phone: send-capable "Codex live" sessions in Agents
 (`source_kind: codex_app_server`), and herdr panes already joined to the shared daemon ("Sessions on the daemon" above, "Connection: app-server").
 Messages to them already use `turn/start` / `turn/steer`; thinking effort is the thread's own setting, requiring no terminal typing (`node/codex_effort.go`).

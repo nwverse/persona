@@ -744,6 +744,8 @@ const (
 	ReasonBridgedExperimental CombinationReasonCode = "bridged_experimental"
 	// ReasonBridgeWarning notes one of the channel's own words about the edge.
 	ReasonBridgeWarning CombinationReasonCode = "bridge_warning"
+	// ReasonEffortUnsupported blocks a model-specific mode that cannot be approximated.
+	ReasonEffortUnsupported CombinationReasonCode = "effort_unsupported"
 	// ReasonEffortClamped notes an effort the model does not take, run at the nearest one it does.
 	ReasonEffortClamped CombinationReasonCode = "effort_clamped"
 	// ReasonEffortIgnored notes an effort the runtime has no setting for.
@@ -761,7 +763,7 @@ func (c CombinationReasonCode) Blocks() bool {
 	switch c {
 	case ReasonRuntimeUnknown, ReasonChannelUnknown, ReasonNoCommonProtocol, ReasonModelNotOffered,
 		ReasonMachineUnknown, ReasonRuntimeNotReady, ReasonChannelNotReady, ReasonChannelNotLoggedIn, ReasonChannelOutOfScope, ReasonRuntimeUnmanaged,
-		ReasonNotAssistantCapable:
+		ReasonNotAssistantCapable, ReasonEffortUnsupported:
 		return true
 	}
 	return false

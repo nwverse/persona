@@ -12,6 +12,7 @@
   "reason_channel_out_of_scope": "Channel \"{channel}\" is not shared with {machine}.",
   "reason_bridged_experimental": "Channel \"{channel}\" reaches this through a compatibility bridge (experimental). It may have known issues and is not a default recommendation.",
   "reason_bridge_warning": "Compatibility bridge note: {warning}",
+  "reason_effort_unsupported": "{model} does not advertise the {effort} mode. Choose an available mode.",
   "reason_effort_clamped": "{model} does not take thinking level {effort}; it will run at {clamped}.",
   "reason_effort_ignored": "\"{runtime}\" takes no thinking level, so {effort} has no effect.",
   "reason_model_unlisted": "Channel \"{channel}\" doesn't list {model}; it is passed through as given, so whether it works is only known when it runs.",
