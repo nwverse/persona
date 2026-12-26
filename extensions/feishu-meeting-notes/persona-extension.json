@@ -1,0 +1,215 @@
+{
+  "manifest_version": 1,
+  "id": "feishu-meeting-notes",
+  "name": "飞书会议纪要",
+  "description": "不入会，只读获取你参加过的会议纪要和逐字稿。",
+  "tags": [
+    "飞书",
+    "会议"
+  ],
+  "version": "0.1.0",
+  "icon": "assets/icon.png",
+  "publisher": "nwverse",
+  "engines": {
+    "extension_protocol": 1
+  },
+  "runtime": {
+    "command": "bin/feishu-meeting-notes"
+  },
+  "node": {
+    "command": {
+      "linux-amd64": "bin/collector-linux-amd64",
+      "linux-arm64": "bin/collector-linux-arm64",
+      "darwin-amd64": "bin/collector-darwin-amd64",
+      "darwin-arm64": "bin/collector-darwin-arm64"
+    },
+    "machines": "machines",
+    "permissions": {
+      "files": true,
+      "network": [
+        "*.feishu.cn",
+        "*.larksuite.com"
+      ]
+    }
+  },
+  "permissions": {
+    "hub": [
+      "kb.write"
+    ]
+  },
+  "activation_events": [
+    "on_startup"
+  ],
+  "configuration": {
+    "type": "object",
+    "properties": {
+      "machines": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "format": "machine",
+          "x-os": [
+            "linux",
+            "darwin"
+          ]
+        },
+        "maxItems": 1,
+        "uniqueItems": true,
+        "title": "采集电脑",
+        "description": "选择一台已登录 lark-cli 的电脑。逐字稿仅存放在这里，保留 90 天。"
+      },
+      "profile": {
+        "type": "string",
+        "default": "",
+        "title": "lark-cli 配置",
+        "description": "留空使用默认用户配置。"
+      },
+      "consent": {
+        "type": "boolean",
+        "default": false,
+        "title": "我已确认记录权限，开启同步",
+        "description": "仅在符合相关规定时开启。用助手读取的内容可能发给所选模型。"
+      },
+      "interval": {
+        "type": "integer",
+        "default": 10,
+        "minimum": 5,
+        "maximum": 1440,
+        "title": "轮询间隔（分钟）",
+        "description": "从上次扫描完成后开始计时。"
+      },
+      "days": {
+        "type": "integer",
+        "default": 3,
+        "minimum": 1,
+        "maximum": 30,
+        "title": "回溯天数",
+        "description": "首次扫描和手动同步的范围。"
+      },
+      "include": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "uniqueItems": true,
+        "title": "标题包含",
+        "description": "每项一个关键词，匹配任一项。留空不限制。"
+      },
+      "exclude": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "uniqueItems": true,
+        "title": "标题排除（优先）",
+        "description": "每项一个关键词，匹配任一项。留空不限制。"
+      },
+      "knowledge": {
+        "type": "boolean",
+        "default": false,
+        "title": "同步到知识库",
+        "description": "只写摘要和待办。关闭后保留已有副本。"
+      }
+    }
+  },
+  "contributes": {
+    "mcp_tools": [
+      {
+        "id": "feishumeetingnotes_list",
+        "description": "List local meetings and sync status.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "offset": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
+        },
+        "access": "read",
+        "external_data": true
+      },
+      {
+        "id": "feishumeetingnotes_get",
+        "description": "Read stored meeting notes by local ID.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "id"
+          ]
+        },
+        "access": "read",
+        "external_data": true
+      },
+      {
+        "id": "feishumeetingnotes_transcript",
+        "description": "Read one transcript page by local ID.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "id"
+          ]
+        },
+        "access": "read",
+        "external_data": true
+      },
+      {
+        "id": "feishumeetingnotes_search",
+        "description": "Find local transcripts containing a keyword.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string",
+              "minLength": 1
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "query"
+          ]
+        },
+        "access": "read",
+        "external_data": true
+      },
+      {
+        "id": "feishumeetingnotes_sync",
+        "description": "Queue a scan using saved privacy settings.",
+        "input_schema": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "access": "write",
+        "audience": "owner_internal"
+      }
+    ]
+  }
+}

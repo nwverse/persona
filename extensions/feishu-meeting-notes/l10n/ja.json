@@ -1,0 +1,53 @@
+{
+  "configuration": {
+    "machines": {
+      "title": "収集用の端末",
+      "description": "lark-cli にログイン済みの端末を1台選択します。文字起こしはその端末に90日間保存されます。"
+    },
+    "profile": {
+      "title": "lark-cli プロファイル",
+      "description": "空欄の場合は既定のユーザー設定を使います。"
+    },
+    "consent": {
+      "title": "許可を確認して同期を開始",
+      "description": "関連規定を確認してください。アシスタントで読む内容は選択したモデルに送られる場合があります。"
+    },
+    "interval": {
+      "title": "間隔（分）",
+      "description": "各スキャンの終了後に待つ時間です。"
+    },
+    "days": {
+      "title": "対象期間（日）",
+      "description": "初回と手動同期の対象です。"
+    },
+    "include": {
+      "title": "タイトルに含む",
+      "description": "1項目につき1語。いずれかに一致するものが対象です。空欄で制限なし。"
+    },
+    "exclude": {
+      "title": "タイトルから除外（優先）",
+      "description": "1項目につき1語。いずれかに一致するものが対象です。空欄で制限なし。"
+    },
+    "knowledge": {
+      "title": "ナレッジベースに同期",
+      "description": "要約とタスクのみ。オフにしても過去のコピーは残ります。"
+    }
+  },
+  "mcp_tools": {
+    "feishumeetingnotes_list": {
+      "description": "会議と同期状況を表示します。"
+    },
+    "feishumeetingnotes_get": {
+      "description": "指定した会議の議事録を読みます。"
+    },
+    "feishumeetingnotes_transcript": {
+      "description": "文字起こしをページごとに読みます。"
+    },
+    "feishumeetingnotes_search": {
+      "description": "文字起こしを検索します。"
+    },
+    "feishumeetingnotes_sync": {
+      "description": "保存した設定で今すぐ同期します。"
+    }
+  }
+}

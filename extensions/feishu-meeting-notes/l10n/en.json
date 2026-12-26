@@ -1,0 +1,53 @@
+{
+  "configuration": {
+    "machines": {
+      "title": "Computer",
+      "description": "Choose one computer signed in to lark-cli. Transcripts stay there for 90 days."
+    },
+    "profile": {
+      "title": "lark-cli profile",
+      "description": "Leave blank for the default user profile."
+    },
+    "consent": {
+      "title": "I have permission to sync",
+      "description": "Check applicable rules first. Content read through the assistant may reach the selected model."
+    },
+    "interval": {
+      "title": "Interval (minutes)",
+      "description": "Wait after each scan."
+    },
+    "days": {
+      "title": "Lookback (days)",
+      "description": "Window for initial and manual scans."
+    },
+    "include": {
+      "title": "Include titles containing",
+      "description": "One keyword per entry. Any match counts. Leave empty for no filter."
+    },
+    "exclude": {
+      "title": "Exclude titles containing (takes priority)",
+      "description": "One keyword per entry. Any match counts. Leave empty for no filter."
+    },
+    "knowledge": {
+      "title": "Sync to knowledge base",
+      "description": "Only summaries and action items. Turning this off keeps existing copies."
+    }
+  },
+  "mcp_tools": {
+    "feishumeetingnotes_list": {
+      "description": "List local meetings and sync status."
+    },
+    "feishumeetingnotes_get": {
+      "description": "Read stored meeting notes by local ID."
+    },
+    "feishumeetingnotes_transcript": {
+      "description": "Read one transcript page by local ID."
+    },
+    "feishumeetingnotes_search": {
+      "description": "Find local transcripts containing a keyword."
+    },
+    "feishumeetingnotes_sync": {
+      "description": "Queue a scan using saved privacy settings."
+    }
+  }
+}

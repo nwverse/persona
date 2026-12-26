@@ -1,0 +1,53 @@
+{
+  "configuration": {
+    "machines": {
+      "title": "采集电脑",
+      "description": "选择一台已登录 lark-cli 的电脑。逐字稿仅存放在这里，保留 90 天。"
+    },
+    "profile": {
+      "title": "lark-cli 配置",
+      "description": "留空使用默认用户配置。"
+    },
+    "consent": {
+      "title": "我已确认记录权限，开启同步",
+      "description": "仅在符合相关规定时开启。用助手读取的内容可能发给所选模型。"
+    },
+    "interval": {
+      "title": "轮询间隔（分钟）",
+      "description": "从上次扫描完成后开始计时。"
+    },
+    "days": {
+      "title": "回溯天数",
+      "description": "首次扫描和手动同步的范围。"
+    },
+    "include": {
+      "title": "标题包含",
+      "description": "每项一个关键词，匹配任一项。留空不限制。"
+    },
+    "exclude": {
+      "title": "标题排除（优先）",
+      "description": "每项一个关键词，匹配任一项。留空不限制。"
+    },
+    "knowledge": {
+      "title": "同步到知识库",
+      "description": "只写摘要和待办。关闭后保留已有副本。"
+    }
+  },
+  "mcp_tools": {
+    "feishumeetingnotes_list": {
+      "description": "列出本地会议与同步状态。"
+    },
+    "feishumeetingnotes_get": {
+      "description": "读取指定会议纪要。"
+    },
+    "feishumeetingnotes_transcript": {
+      "description": "按页读取逐字稿。"
+    },
+    "feishumeetingnotes_search": {
+      "description": "搜索本地逐字稿。"
+    },
+    "feishumeetingnotes_sync": {
+      "description": "立即检查近期会议，按设置保存。"
+    }
+  }
+}
