@@ -110,6 +110,11 @@ func QueueChanged(expected, now []string) bool {
 	return expected != nil && !slices.Equal(expected, now)
 }
 
+// QueueChangedRefusal answers an edit chosen on another queue. The hub words it by its reason.
+func QueueChangedRefusal() error {
+	return queueRefusal("queue_changed", "the queue changed meanwhile: look again", map[string]any{"reason": "queue_changed"})
+}
+
 // W122QueueEdit leaves the listed indexes queued in order and cancels the rest. The queue is read, compared with
 // expected and edited under the lock a message goes in with.
 func W122QueueEdit(d W122QueueDeps, ctx context.Context, id string, keep []int, expected []string) (proto.QueueEdit, error) {
@@ -137,7 +142,7 @@ func W122QueueEdit(d W122QueueDeps, ctx context.Context, id string, keep []int, 
 		answer.Images = nil
 	}
 	if QueueChanged(expected, answer.Queue) {
-		return answer, d.W122Refusal("queue_changed", "the queue changed meanwhile: look again")
+		return answer, QueueChangedRefusal()
 	}
 	seen := map[int]bool{}
 	for _, k := range keep {

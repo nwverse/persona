@@ -31,7 +31,7 @@ func CodexEditQueue(ctx context.Context, call CodexQueueCallFunc, d CodexEditQue
 	texts, images, drop, again, planOK := PlanCodexQueueEdit(entries, keep)
 	answer := proto.QueueEdit{Queue: texts, Images: images}
 	if !planOK || QueueChanged(expected, texts) {
-		return answer, queueRefusal("queue_changed", "the queue changed meanwhile: look again", nil)
+		return answer, QueueChangedRefusal()
 	}
 	deleted := map[int]bool{}
 	for _, i := range drop {

@@ -49,7 +49,7 @@ func (n *Node) editQueue(ctx context.Context, id string, keep []int, expected []
 	}
 	if nodeassistant.QueueChanged(expected, queue) {
 		n.notifySessionsSoon()
-		return queue, refusal("queue_changed", "the queue changed meanwhile: look again", nil)
+		return queue, nodeassistant.QueueChangedRefusal()
 	}
 	reconcile := false
 	defer func() {

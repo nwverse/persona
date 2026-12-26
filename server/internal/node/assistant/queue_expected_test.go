@@ -4,16 +4,37 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-type expectedRefusal struct{ code string }
+type zhWriter struct{ *httptest.ResponseRecorder }
 
-func (e expectedRefusal) Error() string { return e.code }
+func (zhWriter) Lang() i18n.Lang { return i18n.ZhHans }
+
+// wantQueueChanged fails unless err reaches a Chinese client as queue_changed, in its language.
+func wantQueueChanged(t *testing.T, err error) {
+	t.Helper()
+	var refused *rpc.Error
+	if !errors.As(err, &refused) {
+		t.Fatalf("edit = %v, want a refusal", err)
+	}
+	rec := httptest.NewRecorder()
+	apierr.Call(zhWriter{rec}, err)
+	var body struct{ Code, Error string }
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	const words = "排队消息在此期间已有变化，因此没有进行任何更改。请查看最新的排队消息后再试。" // i18n-ignore
+	if rec.Code != http.StatusConflict || body.Code != "queue_changed" || body.Error != words {
+		t.Fatalf("a Chinese client hears %d %+v", rec.Code, body)
+	}
+}
 
 // expectedQueue is a conversation's queue whose lock the test sees held.
 type expectedQueue struct {
@@ -33,10 +54,12 @@ func (q *expectedQueue) W122WritesTake(string) func() {
 	q.held++
 	return func() { q.held-- }
 }
-func (q *expectedQueue) W122LifeTake(string) func()                               { return func() {} }
-func (q *expectedQueue) W122QueueProc(string) (W122QueueProc, error)              { return expectedProc{q: q}, nil }
-func (q *expectedQueue) W122NotifySessions()                                      {}
-func (q *expectedQueue) W122Refusal(code, _ string) error                         { return expectedRefusal{code} }
+func (q *expectedQueue) W122LifeTake(string) func()                  { return func() {} }
+func (q *expectedQueue) W122QueueProc(string) (W122QueueProc, error) { return expectedProc{q: q}, nil }
+func (q *expectedQueue) W122NotifySessions()                         {}
+func (q *expectedQueue) W122Refusal(code, message string) error {
+	return queueRefusal(code, message, nil)
+}
 func (q *expectedQueue) W122WriteAgain(context.Context, any, W122QueueItem) error { return nil }
 func (q *expectedQueue) W122CodexEdit(_ context.Context, _ any, _ []int, expected []string) (proto.QueueEdit, error) {
 	q.codex = expected
@@ -79,15 +102,14 @@ func TestQueueEditRefusesAnotherQueueThanExpected(t *testing.T) {
 	q := &expectedQueue{queue: []W122QueueItem{item("1", "A")}}
 	q.arrive = func() { q.queue = append(q.queue, item("2", "B")) }
 	_, err := W122QueueEdit(q, t.Context(), "s", []int{}, []string{"A"})
-	if err != (expectedRefusal{"queue_changed"}) || !slices.Equal(q.ids(), []string{"1", "2"}) {
-		t.Fatalf("edit = %v, queue %q; want queue_changed and both kept", err, q.ids())
+	if wantQueueChanged(t, err); !slices.Equal(q.ids(), []string{"1", "2"}) {
+		t.Fatalf("queue %q; want both kept", q.ids())
 	}
 	if edit, err := W122QueueEdit(q, t.Context(), "s", []int{1}, []string{"A", "B"}); err != nil || !slices.Equal(edit.Queue, []string{"A", "B"}) || !slices.Equal(q.ids(), []string{"2"}) {
 		t.Fatalf("edit = %+v, %v, queue %q; want only B kept", edit, err, q.ids())
 	}
-	if _, err := W122QueueEdit(q, t.Context(), "s", []int{}, []string{}); err != (expectedRefusal{"queue_changed"}) {
-		t.Fatalf("an empty expected queue = %v, want queue_changed", err)
-	}
+	_, err = W122QueueEdit(q, t.Context(), "s", []int{}, []string{}) // an empty expected queue is one too
+	wantQueueChanged(t, err)
 	if _, err := W122QueueEdit(q, t.Context(), "s", []int{}, nil); err != nil || len(q.queue) != 0 {
 		t.Fatalf("an app that names no queue = %v, queue %q; want it emptied as before", err, q.ids())
 	}
@@ -105,8 +127,7 @@ func TestCodexQueueEditRefusesAnotherQueueThanExpected(t *testing.T) {
 		return json.Unmarshal([]byte(`{"data":[{"id":"1","input":[{"type":"text","text":"A"}]},{"id":"2","input":[{"type":"text","text":"B"}]}]}`), out)
 	}
 	_, err := CodexEditQueue(t.Context(), call, nil, "thread", []int{1}, []string{"B"}, func() string { return "" })
-	var refused *rpc.Error
-	if !errors.As(err, &refused) || refused.Code != "queue_changed" || len(methods) != 1 {
-		t.Fatalf("edit = %v, calls %q; want queue_changed after the read only", err, methods)
+	if wantQueueChanged(t, err); len(methods) != 1 {
+		t.Fatalf("calls %q; want the read only", methods)
 	}
 }
