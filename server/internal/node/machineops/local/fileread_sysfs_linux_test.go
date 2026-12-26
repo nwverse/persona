@@ -1,4 +1,4 @@
-package node
+package local
 
 import (
 	"bytes"
@@ -40,7 +40,7 @@ func sysfsFixture(path string) ([]byte, os.FileInfo, error) {
 	if err != nil || !isSysfs {
 		return nil, nil, fmt.Errorf("descriptor is not verified as sysfs: %v", err)
 	}
-	data, err := io.ReadAll(io.LimitReader(f, maxFileBytes+1))
+	data, err := io.ReadAll(io.LimitReader(f, MaxFileBytes+1))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -48,7 +48,7 @@ func sysfsFixture(path string) ([]byte, os.FileInfo, error) {
 	if err != nil || !sameFileRead(before, after) {
 		return nil, nil, fmt.Errorf("metadata changed during fixture read: %v", err)
 	}
-	if len(data) == 0 || len(data) > maxFileBytes || int64(len(data)) >= before.Size() || !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
+	if len(data) == 0 || len(data) > MaxFileBytes || int64(len(data)) >= before.Size() || !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
 		return nil, nil, fmt.Errorf("not a short, nonempty UTF-8 attribute (reported %d, read %d)", before.Size(), len(data))
 	}
 	return data, before, nil
@@ -73,9 +73,9 @@ func TestReadFileRealLinuxSysfs(t *testing.T) {
 			reasons = append(reasons, fmt.Sprintf("%s: content or metadata was not stable", path))
 			continue
 		}
-		n := &Node{home: t.TempDir()}
-		first, firstErr := n.readFile(path, "", 0, false)
-		atEnd, endErr := n.readFile(path, "", int64(len(data)), false)
+		host := testFileReadHost{home: t.TempDir()}
+		first, firstErr := ReadFile(host, nil, path, "", 0, false)
+		atEnd, endErr := ReadFile(host, nil, path, "", int64(len(data)), false)
 		final, finalStat, finalErr := sysfsFixture(path)
 		if finalErr != nil || !sameFileRead(st, finalStat) || !bytes.Equal(data, final) {
 			reasons = append(reasons, fmt.Sprintf("%s: content or metadata changed during the test", path))

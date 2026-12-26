@@ -14,8 +14,8 @@ import (
 	"time"
 )
 
-// MaxItems bounds the count of a folder's entries (a folder of millions is "more than 10 000").
-const MaxItems = 10000
+// maxItems bounds the count of a folder's entries (a folder of millions is "more than 10 000").
+const maxItems = 10000
 
 // Owner is the uid, gid and the times only the system's own stat has. Fields are unexported so the
 // application package adds no exported-field record; callers read them through accessors.
@@ -61,7 +61,7 @@ func UnixMode(m fs.FileMode) int {
 	return bits
 }
 
-// CountItems counts a folder's entries, up to MaxItems; more is true when the cap was exceeded.
+// CountItems counts a folder's entries, up to maxItems; more is true when the cap was exceeded.
 func CountItems(dir string) (*int, bool) {
 	f, err := os.Open(dir)
 	if err != nil {
@@ -69,15 +69,15 @@ func CountItems(dir string) (*int, bool) {
 	}
 	defer f.Close()
 	count := 0
-	for count <= MaxItems {
+	for count <= maxItems {
 		names, err := f.Readdirnames(1000)
 		count += len(names)
 		if err != nil {
 			break
 		}
 	}
-	if count > MaxItems {
-		c := MaxItems
+	if count > maxItems {
+		c := maxItems
 		return &c, true
 	}
 	return &count, false
