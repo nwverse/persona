@@ -58,7 +58,7 @@ type workload struct {
 	Repeats       int    `json:"in_session_repeats"`
 	Waiting       int    `json:"waiting_seconds"`
 	Active        int    `json:"answer_seconds"`
-	DueLeft       int    `json:"due_at_last_midnight"`
+	DueLeft       int    `json:"due_before_final_midnight"`
 	Unseen        int    `json:"unseen_remaining"`
 	PeakDue       int    `json:"peak_due_at_start"`
 	PeakDate      string `json:"peak_date,omitempty"`
@@ -176,7 +176,7 @@ func projectWorkload(ctx context.Context, s forecastSnapshot, opt forecastOption
 		// Prefer the most starts with no scheduled work or eligible starts
 		// left at the end of any study session. Ties prefer the smaller cap.
 		// A plan with no study time or cards cannot demonstrate capacity.
-		if summary.Fits && summary.Answers > 0 && summary.Introduced > bestStarts {
+		if out.Now.Unseen > 0 && summary.Fits && summary.Answers > 0 && summary.Introduced > bestStarts {
 			candidate := limit
 			out.Best = &candidate
 			bestStarts = summary.Introduced

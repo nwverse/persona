@@ -180,7 +180,13 @@ func (q *forecastQueue) session(ctx context.Context, day int, w studyWindow, loc
 		row.NewAvailable = min(len(q.unseen), max(0, allowance))
 	}
 	interval := time.Duration(opt.Seconds) * time.Second
-	last := w.end.Add(-interval)
+	cutoff := w.end
+	// An answer recorded exactly at midnight would consume tomorrow's
+	// allowance. Keep the last grade strictly inside this civil date.
+	if cutoff.Equal(w.midnight) {
+		cutoff = cutoff.Add(-time.Nanosecond)
+	}
+	last := cutoff.Add(-interval)
 	cursor := w.start
 	var waiting time.Duration
 	for !cursor.After(last) {
@@ -213,7 +219,7 @@ func (q *forecastQueue) session(ctx context.Context, day int, w studyWindow, loc
 	row.Active = row.Answers * opt.Seconds
 	row.Waiting = int(waiting / time.Second)
 	row.Unused = row.Budget - row.Active - row.Waiting
-	row.DueAtEnd = q.due(w.end)
+	row.DueAtEnd = q.due(cutoff)
 	// A card due at the following midnight belongs to the next civil day.
 	row.DueTonight = q.due(w.midnight.Add(-time.Nanosecond))
 	row.Carry = len(q.unseen)
