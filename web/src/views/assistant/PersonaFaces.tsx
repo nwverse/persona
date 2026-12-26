@@ -88,17 +88,14 @@ function useFaceSource(url: string): { src: string | undefined; failed: boolean;
       return;
     }
     setAt({ key, blobFailed: cur.blobFailed, trying: true });
-    if (displayedBlob) {
-      // The first reader starts a replacement. Later readers can join it or use the new blob.
-      evictFaceBlob(url, displayedBlob);
-      void loadFaceBlob(url).then(
-        (blobURL) => settle(blobURL ? { blob: blobURL, retry: blobURL } : { failed: true }),
-        () => settle({ failed: true }),
-      );
-      return;
-    }
-    void signURL(url, { fresh: true }).then(
-      (signed) => settle(signed ? { retry: signed } : { failed: true }),
+    // The first reader starts a replacement. Later readers can join it or use the new blob.
+    if (displayedBlob) evictFaceBlob(url, displayedBlob);
+    const recovery = displayedBlob ? loadFaceBlob(url) : signURL(url, { fresh: true });
+    void recovery.then(
+      (retry) => {
+        if (!retry) return settle({ failed: true });
+        settle(displayedBlob ? { blob: retry, retry } : { retry });
+      },
       () => settle({ failed: true }),
     );
   };
