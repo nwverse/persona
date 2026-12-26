@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import { mkdtempSync, readlinkSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir, uptime } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -191,6 +191,7 @@ test('whose data it is, as this system says: a link is followed', { skip: proces
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   for (const [link, to] of [['here', dir], ['there', '/dev'], ['lost', '/nowhere']]) symlinkSync(to, join(dir, link))
   if (process.platform === 'darwin') assert.equal(onOwnDisk([dir, join(dir, 'here')]), true)
+  else if (readlinkSync('/proc/self/ns/pid') !== HOST) assert.equal(onOwnDisk(['/']), true, "a container's own file system")
   assert.equal(onOwnDisk([join(dir, 'here')]), onOwnDisk([dir]))
   assert.equal(onOwnDisk([join(dir, 'there')]), false)
   assert.equal(onOwnDisk([join(dir, 'lost')]), false)
