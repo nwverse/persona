@@ -28,7 +28,37 @@ const (
 	PullReasonDayRollover       = "day_rollover"
 	PullReasonPluginRestart     = "plugin_restart"
 	PullReasonRetry             = "retry"
+	PullReasonUntargeted        = "untargeted"
 )
+
+// SourceFreshWindow returns the source-cache freshness window: SourceCacheFresh
+// for regular reads, or 2*SourceCacheFresh for read-only scene fallback borrows.
+func SourceFreshWindow(scene bool) time.Duration {
+	if scene {
+		return 2 * SourceCacheFresh
+	}
+	return SourceCacheFresh
+}
+
+// ChangedDirtyReason returns the pull reason recorded when a live memory.changed
+// notification marks a source dirty.
+func ChangedDirtyReason(restarted bool, dataGen uint64) string {
+	switch {
+	case restarted:
+		return PullReasonPluginRestart
+	case dataGen > 0:
+		return PullReasonGenerationChanged
+	default:
+		return PullReasonEvent
+	}
+}
+
+// InitialProcReady reports whether a read that began before the extension
+// process was ready (beginGen == 0) completed after the process became ready
+// (curGen > 0) without an intervening generation advance.
+func InitialProcReady(beginGen, stateGen, curGen uint64) bool {
+	return beginGen == 0 && curGen > 0 && (stateGen == 0 || stateGen == curGen)
+}
 
 // DayRolledOver reports whether now falls on a later calendar day than cachedAt in
 // now's location so date-sensitive memory views refresh once across midnight.
@@ -75,7 +105,7 @@ func ResolvePullReason(restarted, dirty, lastFailed, reconfigured, cachedOK bool
 	case now.Sub(cachedAt) >= fresh:
 		return PullReasonFallbackTTL
 	default:
-		return PullReasonFallbackTTL
+		return PullReasonUntargeted
 	}
 }
 
@@ -87,7 +117,7 @@ func FormatFullPullLog(extID, contribution, reason string, duration time.Duratio
 		duration = 0
 	}
 	if reason == "" {
-		reason = PullReasonFallbackTTL
+		reason = PullReasonUntargeted
 	}
 	return fmt.Sprintf("plugin %s: memory.entries: full pull contribution=%s reason=%s duration=%s pages=%d ok=%t",
 		extID, contribution, reason, duration, pages, ok)

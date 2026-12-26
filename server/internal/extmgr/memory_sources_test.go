@@ -1032,7 +1032,7 @@ func TestMemorySourcesEventDrivenRefreshAndStructuredLogs(t *testing.T) {
 	}
 
 	// 7. Partial read failure (page 2 fails after page 1 succeeded) logs pages=1 ok=false,
-	// and subsequent retry logs reason=retry.
+	// and subsequent retry logs reason=retry for A and reason=untargeted for fresh healthy sibling B.
 	callerA.failAt = "p2"
 	callerA.err = errors.New("boom")
 	h.extensions.memoryChanged(hpA, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 1}`))
@@ -1051,15 +1051,375 @@ func TestMemorySourcesEventDrivenRefreshAndStructuredLogs(t *testing.T) {
 		t.Fatalf("expected retry recovery, got %v", reads[0].Err)
 	}
 	retryLogs := takeLogs()
-	if len(retryLogs) < 1 || !strings.Contains(retryLogs[0], "contribution=memory-a reason=retry duration=120ms pages=2 ok=true") {
+	if len(retryLogs) < 2 ||
+		!strings.Contains(retryLogs[0], "contribution=memory-a reason=retry duration=120ms pages=2 ok=true") ||
+		!strings.Contains(retryLogs[1], "contribution=memory-b reason=untargeted duration=40ms pages=1 ok=true") {
 		t.Fatalf("unexpected retry logs: %v", retryLogs)
 	}
 
-	// 8. Config/install drop marks source reconfigured so next pull logs reason=generation_changed.
+	// 8. Config/install drop marks A reconfigured so next untargeted pull logs reason=generation_changed
+	// for A and reason=untargeted (not fallback_ttl) for fresh healthy sibling B.
 	h.extensions.memory.dropExtension("qa-mem-a")
 	_ = h.MemorySourceReads(ctx, memoryTestBounds())
 	reconfigLogs := takeLogs()
-	if len(reconfigLogs) < 1 || !strings.Contains(reconfigLogs[0], "contribution=memory-a reason=generation_changed duration=120ms pages=2 ok=true") {
+	if len(reconfigLogs) < 2 ||
+		!strings.Contains(reconfigLogs[0], "contribution=memory-a reason=generation_changed duration=120ms pages=2 ok=true") ||
+		!strings.Contains(reconfigLogs[1], "contribution=memory-b reason=untargeted duration=40ms pages=1 ok=true") {
 		t.Fatalf("unexpected reconfigured logs: %v", reconfigLogs)
+	}
+}
+
+type hookMemoryCaller struct {
+	call func(ctx context.Context, method string, params, out any) error
+}
+
+func (c hookMemoryCaller) Call(ctx context.Context, method string, params, out any) error {
+	return c.call(ctx, method, params, out)
+}
+
+// TestMemorySceneReadOnlyPreservesRestartNotificationAndReconfigured verifies that
+// MemorySceneReads keeps memorySourcesTracker strictly read-only:
+//   - a scene read arriving between a process generation increment and async memorySourceUp
+//     does not advance st.procGen or clear st.cachedOK (even on unfiltered scene fallback),
+//     so memorySourceUp still notifies downstream caches and the next full pull logs reason=plugin_restart;
+//   - a scene read after dropExtension does not create t.entries[key] or consume t.reconfigured[key],
+//     so the next full pull still logs reason=generation_changed.
+func TestMemorySceneReadOnlyPreservesRestartNotificationAndReconfigured(t *testing.T) {
+	ctx := context.Background()
+	h, _ := extensionTestHub(t)
+	installForTest(t, h, memorySourcePackage(t))
+	p := h.extensions.reg.SnapshotExact("qa-memory")
+	hp := h.extensions.get("qa-memory")
+	key := memorySourceKey{extension: "qa-memory", contribution: "memory"}
+
+	var logMu sync.Mutex
+	var logs []string
+	h.extensions.logf = func(format string, args ...any) {
+		logMu.Lock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+		logMu.Unlock()
+	}
+	takeLogs := func() []string {
+		logMu.Lock()
+		defer logMu.Unlock()
+		out := slices.Clone(logs)
+		logs = nil
+		return out
+	}
+
+	var genMu sync.Mutex
+	curGen := uint64(1)
+	h.extensions.memory.procGen = func(*hubExtension) uint64 {
+		genMu.Lock()
+		defer genMu.Unlock()
+		return curGen
+	}
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	h.extensions.memory.now = func() time.Time { return now }
+
+	var bodyMu sync.Mutex
+	body := "v1-before-restart"
+	rejectQuery := true
+	h.extensions.memory.caller = func(string) memoryCaller {
+		return hookMemoryCaller{call: func(_ context.Context, _ string, params, out any) error {
+			req := params.(wire.MemoryEntriesParams)
+			bodyMu.Lock()
+			txt, rq := body, rejectQuery
+			bodyMu.Unlock()
+			if rq && req.Query != "" {
+				return errors.New("json: unknown field query")
+			}
+			*(out.(*json.RawMessage)) = json.RawMessage(fmt.Sprintf(`{"entries": [{"id": "m1", "text": %q, "status": "active"}], "tagged": true, "has_more": false}`, txt))
+			return nil
+		}}
+	}
+
+	notified := 0
+	h.OnMemorySourcesChanged(func(context.Context) { notified++ })
+
+	// 1. Prime shared pool at procGen=1.
+	reads := h.MemorySourceReads(ctx, memoryTestBounds())
+	if len(reads) != 1 || reads[0].Err != nil {
+		t.Fatalf("cold pull failed: %+v", reads)
+	}
+	_ = takeLogs()
+
+	// 2. Simulate in-place restart: host.Proc bumps generation to 2 BEFORE async OnUp runs.
+	genMu.Lock()
+	curGen = 2
+	genMu.Unlock()
+	bodyMu.Lock()
+	body = "v2-after-restart"
+	bodyMu.Unlock()
+
+	// Interleave MemorySceneReads (including unfiltered fallback) before memorySourceUp;
+	// shared tracker state must remain untouched.
+	sceneReads := h.MemorySceneReads(ctx, memoryTestBounds(), wire.MemoryEntriesParams{Query: "demo"})
+	if len(sceneReads) != 1 || sceneReads[0].Err != nil || sceneReads[0].Pages[0].Entries[0].Text != "v2-after-restart" {
+		t.Fatalf("scene read failed: %+v", sceneReads)
+	}
+	sceneFallbackLogs := takeLogs()
+	if len(sceneFallbackLogs) != 1 || !strings.Contains(sceneFallbackLogs[0], "contribution=memory reason=plugin_restart") {
+		t.Fatalf("unexpected scene fallback logs: %v", sceneFallbackLogs)
+	}
+	h.extensions.memory.mu.Lock()
+	st := h.extensions.memory.entries[key]
+	gotProcGen, gotCachedOK := st.procGen, st.cachedOK
+	h.extensions.memory.mu.Unlock()
+	if gotProcGen != 1 || !gotCachedOK {
+		t.Fatalf("MemorySceneReads mutated shared state: procGen=%d cachedOK=%t, want procGen=1 cachedOK=true", gotProcGen, gotCachedOK)
+	}
+	if notified != 0 {
+		t.Fatalf("scene read unexpectedly notified=%d", notified)
+	}
+
+	// 3. Async memorySourceUp runs now: it must still detect 1 -> 2 and notify downstream caches.
+	h.extensions.memorySourceUp(hp, p)
+	if notified != 1 {
+		t.Fatalf("memorySourceUp after interleaved scene read notified=%d, want 1", notified)
+	}
+	_ = takeLogs()
+	reads = h.MemorySourceReads(ctx, memoryTestBounds())
+	if len(reads) != 1 || reads[0].Err != nil || reads[0].Pages[0].Entries[0].Text != "v2-after-restart" {
+		t.Fatalf("post-restart read = %+v", reads)
+	}
+	restartLogs := takeLogs()
+	if len(restartLogs) != 1 || !strings.Contains(restartLogs[0], "contribution=memory reason=plugin_restart") {
+		t.Fatalf("unexpected restart logs: %v", restartLogs)
+	}
+
+	// 4. After dropExtension, MemorySceneReads must neither recreate t.entries[key] nor delete t.reconfigured[key].
+	h.extensions.memory.dropExtension("qa-memory")
+	_ = h.MemorySceneReads(ctx, memoryTestBounds(), wire.MemoryEntriesParams{Query: "demo"})
+	h.extensions.memory.mu.Lock()
+	_, hasEntry := h.extensions.memory.entries[key]
+	stillReconfigured := h.extensions.memory.reconfigured[key]
+	h.extensions.memory.mu.Unlock()
+	if hasEntry || !stillReconfigured {
+		t.Fatalf("MemorySceneReads mutated drop state: hasEntry=%t reconfigured=%t, want false true", hasEntry, stillReconfigured)
+	}
+	_ = takeLogs()
+	reads = h.MemorySourceReads(ctx, memoryTestBounds())
+	if len(reads) != 1 || reads[0].Err != nil {
+		t.Fatalf("post-drop read = %+v", reads)
+	}
+	reconfigLogs := takeLogs()
+	if len(reconfigLogs) != 1 || !strings.Contains(reconfigLogs[0], "contribution=memory reason=generation_changed") {
+		t.Fatalf("unexpected post-drop logs: %v", reconfigLogs)
+	}
+}
+
+// TestMemorySourceInitialReadyNoDuplicatePull verifies that when an onCall or starting
+// extension has procGen==0 at beginRead and becomes ready (procGen=1) during the pull,
+// finishRead commits the fetched snapshot and advances st.procGen without triggering a
+// back-to-back duplicate pull on OnUp—regardless of whether OnUp runs before or after finishRead.
+func TestMemorySourceInitialReadyNoDuplicatePull(t *testing.T) {
+	ctx := context.Background()
+	key := memorySourceKey{extension: "qa-memory", contribution: "memory"}
+
+	for _, tc := range []struct {
+		name           string
+		onUpDuringCall bool
+	}{
+		{name: "finishRead_before_OnUp", onUpDuringCall: false},
+		{name: "OnUp_before_finishRead", onUpDuringCall: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _ := extensionTestHub(t)
+			installForTest(t, h, memorySourcePackage(t))
+			p := h.extensions.reg.SnapshotExact("qa-memory")
+			hp := h.extensions.get("qa-memory")
+
+			var genMu sync.Mutex
+			curGen := uint64(0)
+			h.extensions.memory.procGen = func(*hubExtension) uint64 {
+				genMu.Lock()
+				defer genMu.Unlock()
+				return curGen
+			}
+			now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+			h.extensions.memory.now = func() time.Time { return now }
+
+			var notifyMu sync.Mutex
+			notified := 0
+			h.OnMemorySourcesChanged(func(context.Context) {
+				notifyMu.Lock()
+				notified++
+				notifyMu.Unlock()
+			})
+
+			calls := 0
+			h.extensions.memory.caller = func(string) memoryCaller {
+				return hookMemoryCaller{call: func(_ context.Context, _ string, _ any, out any) error {
+					calls++
+					genMu.Lock()
+					curGen = 1
+					genMu.Unlock()
+					if tc.onUpDuringCall {
+						h.extensions.memorySourceUp(hp, p)
+					}
+					*(out.(*json.RawMessage)) = json.RawMessage(`{"entries": [{"id": "m1", "text": "initial-ready", "status": "active"}], "tagged": true, "has_more": false}`)
+					return nil
+				}}
+			}
+
+			reads := h.MemorySourceReads(ctx, memoryTestBounds())
+			if len(reads) != 1 || reads[0].Err != nil || reads[0].Pages[0].Entries[0].Text != "initial-ready" {
+				t.Fatalf("initial read failed: %+v", reads)
+			}
+			if !tc.onUpDuringCall {
+				h.extensions.memorySourceUp(hp, p)
+			}
+
+			notifyMu.Lock()
+			gotNotified := notified
+			notifyMu.Unlock()
+			if gotNotified != 0 {
+				t.Fatalf("initial startup fired spurious OnUp notification=%d, want 0", gotNotified)
+			}
+			h.extensions.memory.mu.Lock()
+			st := h.extensions.memory.entries[key]
+			gotProcGen, gotCachedOK, gotDirty := st.procGen, st.cachedOK, st.dirty
+			h.extensions.memory.mu.Unlock()
+			if gotProcGen != 1 || !gotCachedOK || gotDirty {
+				t.Fatalf("state after initial ready: procGen=%d cachedOK=%t dirty=%t, want 1 true false", gotProcGen, gotCachedOK, gotDirty)
+			}
+			if calls != 1 {
+				t.Fatalf("initial read calls=%d, want 1", calls)
+			}
+
+			// A real subsequent in-place restart (1 -> 2) must still fire OnUp notification.
+			genMu.Lock()
+			curGen = 2
+			genMu.Unlock()
+			h.extensions.memorySourceUp(hp, p)
+			notifyMu.Lock()
+			gotNotified = notified
+			notifyMu.Unlock()
+			if gotNotified != 1 {
+				t.Fatalf("subsequent restart notified=%d, want 1", gotNotified)
+			}
+		})
+	}
+
+	// If a cold procGen==0 read fails before the process comes up, a subsequent OnUp must notify to recover immediately.
+	t.Run("failed_cold_read_notifies_on_late_OnUp", func(t *testing.T) {
+		h, _ := extensionTestHub(t)
+		installForTest(t, h, memorySourcePackage(t))
+		p := h.extensions.reg.SnapshotExact("qa-memory")
+		hp := h.extensions.get("qa-memory")
+
+		var genMu sync.Mutex
+		curGen := uint64(0)
+		h.extensions.memory.procGen = func(*hubExtension) uint64 {
+			genMu.Lock()
+			defer genMu.Unlock()
+			return curGen
+		}
+		h.extensions.memory.caller = func(string) memoryCaller {
+			return hookMemoryCaller{call: func(context.Context, string, any, any) error {
+				return errors.New("still starting")
+			}}
+		}
+		notified := 0
+		h.OnMemorySourcesChanged(func(context.Context) { notified++ })
+
+		reads := h.MemorySourceReads(ctx, memoryTestBounds())
+		if len(reads) != 1 || reads[0].Err == nil {
+			t.Fatalf("expected cold startup failure, got %+v", reads)
+		}
+		genMu.Lock()
+		curGen = 1
+		genMu.Unlock()
+		h.extensions.memorySourceUp(hp, p)
+		if notified != 1 {
+			t.Fatalf("late OnUp after failed cold read notified=%d, want 1", notified)
+		}
+	})
+}
+
+// TestMemorySourceConcurrentChangedRejectsStaleFinishRead verifies under -race that a
+// concurrent memory.changed arriving while MemorySourceReads is blocked inside
+// readMemoryQueryCounted prevents finishRead from committing the stale snapshot, preserves
+// dirty=true, and ensures the next MemorySourceReads pulls the updated entries.
+func TestMemorySourceConcurrentChangedRejectsStaleFinishRead(t *testing.T) {
+	ctx := context.Background()
+	h, _ := extensionTestHub(t)
+	installForTest(t, h, memorySourcePackage(t))
+	p := h.extensions.reg.SnapshotExact("qa-memory")
+	hp := h.extensions.get("qa-memory")
+	key := memorySourceKey{extension: "qa-memory", contribution: "memory"}
+
+	h.extensions.memory.procGen = func(*hubExtension) uint64 { return 1 }
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	h.extensions.memory.now = func() time.Time { return now }
+
+	var notifyMu sync.Mutex
+	notified := 0
+	h.OnMemorySourcesChanged(func(context.Context) {
+		notifyMu.Lock()
+		notified++
+		notifyMu.Unlock()
+	})
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var callMu sync.Mutex
+	calls := 0
+	h.extensions.memory.caller = func(string) memoryCaller {
+		return hookMemoryCaller{call: func(_ context.Context, _ string, _ any, out any) error {
+			callMu.Lock()
+			calls++
+			n := calls
+			callMu.Unlock()
+			if n == 1 {
+				close(started)
+				<-release
+				*(out.(*json.RawMessage)) = json.RawMessage(`{"entries": [{"id": "m1", "text": "stale-v1", "status": "active"}], "tagged": true, "has_more": false}`)
+				return nil
+			}
+			*(out.(*json.RawMessage)) = json.RawMessage(`{"entries": [{"id": "m1", "text": "fresh-v2", "status": "active"}], "tagged": true, "has_more": false}`)
+			return nil
+		}}
+	}
+
+	readDone := make(chan []MemorySourceRead, 1)
+	go func() {
+		readDone <- h.MemorySourceReads(ctx, memoryTestBounds())
+	}()
+
+	<-started
+	// Fire memory.changed concurrently while the first MemorySourceReads is in flight.
+	h.extensions.memoryChanged(hp, p, json.RawMessage(`{"contribution": "memory", "data_generation": 1, "reason": "mark_wrong"}`))
+	close(release)
+	<-readDone
+
+	notifyMu.Lock()
+	gotNotified := notified
+	notifyMu.Unlock()
+	if gotNotified != 1 {
+		t.Fatalf("concurrent memory.changed notified=%d, want 1", gotNotified)
+	}
+
+	h.extensions.memory.mu.Lock()
+	st := h.extensions.memory.entries[key]
+	gotDirty, gotCachedOK := st.dirty, st.cachedOK
+	h.extensions.memory.mu.Unlock()
+	if !gotDirty || gotCachedOK {
+		t.Fatalf("stale finishRead must be rejected: dirty=%t cachedOK=%t, want true false", gotDirty, gotCachedOK)
+	}
+
+	// Next MemorySourceReads must pull fresh-v2 and populate cache cleanly.
+	reads := h.MemorySourceReads(ctx, memoryTestBounds())
+	if len(reads) != 1 || reads[0].Err != nil || reads[0].Pages[0].Entries[0].Text != "fresh-v2" {
+		t.Fatalf("follow-up pull = %+v, want fresh-v2", reads)
+	}
+	h.extensions.memory.mu.Lock()
+	st = h.extensions.memory.entries[key]
+	gotDirty, gotCachedOK = st.dirty, st.cachedOK
+	cachedText := st.cached.Pages[0].Entries[0].Text
+	h.extensions.memory.mu.Unlock()
+	if gotDirty || !gotCachedOK || cachedText != "fresh-v2" {
+		t.Fatalf("state after follow-up pull: dirty=%t cachedOK=%t text=%q", gotDirty, gotCachedOK, cachedText)
 	}
 }

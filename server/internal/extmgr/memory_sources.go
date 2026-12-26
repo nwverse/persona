@@ -177,14 +177,7 @@ func (t *memorySourcesTracker) markChanged(hp *hubExtension, keys []memorySource
 		st.dirtySeq++
 		st.cachedOK = false
 		st.lastFailed = false
-		switch {
-		case restarted:
-			st.dirtyReason = memoryrpc.PullReasonPluginRestart
-		case dataGen > 0:
-			st.dirtyReason = memoryrpc.PullReasonGenerationChanged
-		default:
-			st.dirtyReason = memoryrpc.PullReasonEvent
-		}
+		st.dirtyReason = memoryrpc.ChangedDirtyReason(restarted, dataGen)
 		changed = true
 	}
 	if changed {
@@ -195,6 +188,9 @@ func (t *memorySourcesTracker) markChanged(hp *hubExtension, keys []memorySource
 
 func (t *memorySourcesTracker) markProcessUp(hp *hubExtension, keys []memorySourceKey) bool {
 	procGen := t.procGeneration(hp)
+	if procGen == 0 {
+		return false
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	changed := false
@@ -203,12 +199,12 @@ func (t *memorySourcesTracker) markProcessUp(hp *hubExtension, keys []memorySour
 		if st == nil || (st.runtime == hp && st.procGen == procGen) {
 			continue
 		}
-		st.runtime = hp
-		st.procGen = procGen
-		st.lastGen = 0
-		st.cachedOK = false
-		st.lastFailed = false
-		st.dirty = true
+		if st.runtime == hp && st.procGen == 0 && !st.cachedOK && !st.lastFailed {
+			st.procGen = procGen
+			continue
+		}
+		st.runtime, st.procGen, st.lastGen = hp, procGen, 0
+		st.cachedOK, st.lastFailed, st.dirty = false, false, true
 		st.dirtySeq++
 		st.dirtyReason = memoryrpc.PullReasonPluginRestart
 		changed = true
@@ -233,7 +229,14 @@ func (t *memorySourcesTracker) beginRead(key memorySourceKey, hp *hubExtension, 
 	defer t.mu.Unlock()
 	restarted, reconfigured := false, false
 	st := t.entries[key]
-	if st == nil {
+	if scene {
+		if st == nil {
+			return MemorySourceRead{}, false, 0, procGen, memoryrpc.ResolvePullReason(false, false, false, t.reconfigured[key], false, "", time.Time{}, now, memoryrpc.SourceFreshWindow(true))
+		}
+		if st.runtime != hp || st.procGen != procGen {
+			return MemorySourceRead{}, false, st.dirtySeq, procGen, memoryrpc.PullReasonPluginRestart
+		}
+	} else if st == nil {
 		st = &memorySourceState{runtime: hp, procGen: procGen}
 		if t.entries == nil {
 			t.entries = map[memorySourceKey]*memorySourceState{}
@@ -244,19 +247,12 @@ func (t *memorySourcesTracker) beginRead(key memorySourceKey, hp *hubExtension, 
 			delete(t.reconfigured, key)
 		}
 	} else if st.runtime != hp || st.procGen != procGen {
-		st.runtime = hp
-		st.procGen = procGen
-		st.lastGen = 0
-		st.cachedOK = false
-		st.lastFailed = false
-		restarted = true
+		st.runtime, st.procGen, st.lastGen = hp, procGen, 0
+		st.cachedOK, st.lastFailed, restarted = false, false, true
 	}
 	// A short scene request can borrow the last good pool across the
-	// refresh boundary, but never past the hub's stale-data limit.
-	fresh := memorySourceCacheFresh
-	if scene {
-		fresh = 2 * memorySourceCacheFresh
-	}
+	// 15m refresh boundary, up to 2*memorySourceCacheFresh (30m) on the same day.
+	fresh := memoryrpc.SourceFreshWindow(scene)
 	if memoryrpc.CanReuseSourceCache(targeted, st.dirty, st.cachedOK, st.cachedAt, now, fresh) {
 		return cloneMemorySourceRead(st.cached), true, st.dirtySeq, procGen, ""
 	}
@@ -269,20 +265,19 @@ func (t *memorySourcesTracker) finishRead(key memorySourceKey, hp *hubExtension,
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	st := t.entries[key]
-	if st == nil || st.runtime != hp || st.procGen != procGen || curProcGen != procGen || st.dirtySeq != seq {
+	initialReady := st != nil && memoryrpc.InitialProcReady(procGen, st.procGen, curProcGen)
+	if st == nil || st.runtime != hp || st.dirtySeq != seq || (!(st.procGen == procGen && curProcGen == procGen) && !initialReady) {
 		return
 	}
 	if read.Err != nil {
-		st.cachedOK = false
-		st.lastFailed = true
+		st.cachedOK, st.lastFailed = false, true
 		return
 	}
-	st.dirty = false
-	st.dirtyReason = ""
-	st.lastFailed = false
-	st.cached = cloneMemorySourceRead(read)
-	st.cachedAt = now
-	st.cachedOK = true
+	if initialReady {
+		st.procGen = curProcGen
+	}
+	st.dirty, st.dirtyReason, st.lastFailed = false, "", false
+	st.cached, st.cachedAt, st.cachedOK = cloneMemorySourceRead(read), now, true
 }
 
 func cloneMemorySourceRead(r MemorySourceRead) MemorySourceRead {

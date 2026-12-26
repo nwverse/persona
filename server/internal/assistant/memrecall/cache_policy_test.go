@@ -104,7 +104,7 @@ func TestCacheStaleWindowBoundaries(t *testing.T) {
 		t.Fatal("empty previous batch must not report keep-stale")
 	}
 	if CacheShouldKeepStale(true, true, time.Time{}, t0.Add(time.Minute)) {
-		t.Fatal("zero goodAt must not keep stale batch")
+		t.Fatal("zero staleSince must not keep stale batch")
 	}
 
 	if CacheStaleExpired(false, t0, t0.Add(20*time.Minute)) {
@@ -117,6 +117,6 @@ func TestCacheStaleWindowBoundaries(t *testing.T) {
 		t.Fatal("failed cache past 15m must expire")
 	}
 	if CacheStaleExpired(true, time.Time{}, t0.Add(20*time.Minute)) {
-		t.Fatal("zero goodAt must not report stale expired")
+		t.Fatal("zero staleSince must not report stale expired")
 	}
 }

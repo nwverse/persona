@@ -61,8 +61,8 @@ func CacheRefreshWindow(failed bool, failures int) time.Duration {
 
 // CacheShouldKeepStale reports whether a failed read on generation gen should keep the
 // existing non-empty good batch instead of overwriting it with an empty/partial batch.
-func CacheShouldKeepStale(sameGen, hasPrevBatch bool, goodAt, now time.Time) bool {
-	return sameGen && hasPrevBatch && !goodAt.IsZero() && now.Sub(goodAt) <= CacheStaleMax
+func CacheShouldKeepStale(sameGen, hasPrevBatch bool, staleSince, now time.Time) bool {
+	return sameGen && hasPrevBatch && !staleSince.IsZero() && now.Sub(staleSince) <= CacheStaleMax
 }
 
 // CacheStaleExpired reports whether a retained batch during ongoing failures has exceeded

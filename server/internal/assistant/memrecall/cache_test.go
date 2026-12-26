@@ -133,15 +133,15 @@ func TestBatchCacheStaleWhileRevalidateAndBackoff(t *testing.T) {
 		t.Fatalf("backoff #3 fired early: reads=%d", src.readCount(t, c))
 	}
 
-	// 31s after #3 (>= 30s): retry #4 fails -> stays capped at 30s, still within 15m of goodAt.
+	// 31s after #3 (>= 30s): retry #4 fails -> stays capped at 30s, still within 15m of staleSince.
 	src.advance(2 * time.Second)
 	if got, _ = c.Get(ctx, time.Second, errSlow); !slices.Equal(got, []string{"proj-alpha:rule-1"}) || src.readCount(t, c) != 5 {
 		t.Fatalf("fail #4: got=%v reads=%d", got, src.readCount(t, c))
 	}
 
-	// 3. Advance past 15m from goodAt while still inside the 30s retry window:
+	// 3. Advance past 15m from staleSince while still inside the 30s retry window:
 	// stale batch must be cleared immediately rather than served indefinitely.
-	src.advance(14 * time.Minute) // > 15m from t=0
+	src.advance(14 * time.Minute) // > 15m from first failure (staleSince)
 	if got, _ = c.Get(ctx, time.Second, errSlow); len(got) != 0 || src.readCount(t, c) != 6 {
 		t.Fatalf("past 15m stale ceiling: got=%v reads=%d, want empty", got, src.readCount(t, c))
 	}
@@ -231,7 +231,7 @@ func TestBatchCacheConcurrentReadsAndGenBump(t *testing.T) {
 
 // TestBatchCacheInvalidateAndNotifyChange verifies immediate single-event invalidation,
 // non-blocking push refresh, coalescing of concurrent notifications mid-read, preserved
-// 60s periodic polling after recovery, and preserved 10s->20s->30s failure backoff.
+// 15m fallback polling after recovery, and preserved 10s->20s->30s failure backoff.
 func TestBatchCacheInvalidateAndNotifyChange(t *testing.T) {
 	ctx := context.Background()
 	errSlow := errors.New("slow")
@@ -241,12 +241,12 @@ func TestBatchCacheInvalidateAndNotifyChange(t *testing.T) {
 	}
 	c := NewBatchCache(src.read, src.generation, func(b []string) bool { return len(b) > 0 }, src.clock)
 
-	// 1. Prime cache; within 60s window no re-read happens.
+	// 1. Prime cache; within 15m window no re-read happens.
 	if got, err := c.Get(ctx, time.Second, errSlow); err != nil || !slices.Equal(got, []string{"entry-v1"}) || src.readCount(t, c) != 1 {
 		t.Fatalf("initial read: got=%v err=%v reads=%d", got, err, src.readCount(t, c))
 	}
 
-	// 2. Lazy Invalidate() bypasses the 60s CacheFresh window on next Get without advancing clock.
+	// 2. Lazy Invalidate() bypasses the 15m CacheFresh window on next Get without advancing clock.
 	src.mu.Lock()
 	src.batch = []string{"entry-v2"}
 	src.mu.Unlock()
