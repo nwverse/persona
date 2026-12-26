@@ -14807,6 +14807,106 @@
     {
       "name": "conversation_layout_compact_restore",
       "value": "Restore all settings changed together, including any background activity preferences on other devices."
+    },
+    {
+      "name": "timeline_class_today_briefing",
+      "value": "Today briefing"
+    },
+    {
+      "name": "timeline_class_active_task_card",
+      "value": "Active task card"
+    },
+    {
+      "name": "timeline_class_answered_receipt",
+      "value": "Answered receipt"
+    },
+    {
+      "name": "timeline_class_draft_suggestion",
+      "value": "Draft suggestion"
+    },
+    {
+      "name": "timeline_class_dynamic_view_report",
+      "value": "Dynamic view report"
+    },
+    {
+      "name": "timeline_class_compaction_recap",
+      "value": "Compaction recap"
+    },
+    {
+      "name": "timeline_class_mode_change",
+      "value": "Mode change"
+    },
+    {
+      "name": "timeline_class_device_handoff",
+      "value": "Device handoff"
+    },
+    {
+      "name": "timeline_editor_position_inside",
+      "value": "Fold in timeline"
+    },
+    {
+      "name": "timeline_editor_position_outside",
+      "value": "Show separately"
+    },
+    {
+      "name": "timeline_editor_disclosure",
+      "value": "Default state"
+    },
+    {
+      "name": "timeline_editor_disclosure_collapsed",
+      "value": "Collapsed"
+    },
+    {
+      "name": "timeline_editor_disclosure_expanded",
+      "value": "Expanded"
+    },
+    {
+      "name": "timeline_editor_grouping",
+      "value": "Grouping"
+    },
+    {
+      "name": "timeline_editor_grouping_adjacent",
+      "value": "Adjacent"
+    },
+    {
+      "name": "timeline_editor_grouping_same_class",
+      "value": "Same category"
+    },
+    {
+      "name": "timeline_editor_grouping_single",
+      "value": "Separate"
+    },
+    {
+      "name": "timeline_editor_style",
+      "value": "Style"
+    },
+    {
+      "name": "timeline_editor_style_compact",
+      "value": "Compact"
+    },
+    {
+      "name": "timeline_editor_style_card",
+      "value": "Card"
+    },
+    {
+      "name": "timeline_takeover_title",
+      "value": "Enable shared timeline folding"
+    },
+    {
+      "name": "timeline_takeover_all_assistants_notice",
+      "value": "Applies to all assistants. After your first timeline edit, all assistants follow the same shared timeline folding rules."
+    },
+    {
+      "name": "timeline_takeover_inactive_heading",
+      "value": "Saved inactive timeline choices"
+    },
+    {
+      "name": "timeline_takeover_keep_inactive",
+      "value": "Keep saved inactive choices"
+    },
+    {
+      "name": "timeline_takeover_confirm",
+      "value": "Apply to all assistants"
     }
   ]
 }

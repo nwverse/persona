@@ -9,12 +9,18 @@ import type { SecondaryPlacementGroup, SecondaryPlacementSection, SidebarConvers
 import { isSidebarDerivedNavEnabled } from '../core/LabsSettings';
 import { layoutSectionTitleKey } from '../core/LayoutSections';
 import type { LayoutSection } from '../core/LayoutSections';
+import { harmonyTimelineEditor, timelineClassLabelKey, timelineClearOverridePatch, timelinePositionEditPatch,
+  timelineSceneEditPatch } from '../core/TimelineEdits';
+import type { HarmonyTimelineClassRow, HarmonyTimelineEditor, HarmonyTimelineInactiveChoice,
+  HarmonyTimelinePositionChoice, HarmonyTimelineSceneUpdate } from '../core/TimelineEdits';
 import { COMPACT_FOCUS_PRESET_ID, overallDefaultSelectedKeys, overallRecommendationDismissKey,
   planOverallLayoutAdoption, placementEditorWritable, placementMovePatch, planPresetApply, presetApplyPatch,
   protectedUndoPatch } from '../core/UIPlacementProjection';
 import type { HarmonyOverallAdoptionChange, HarmonyOverallAdoptionPlan, HarmonyOverallAdoptionRegion,
   HarmonyPresetApplyPlan, UIPlacementChoice, UIPlacementFormFactor, UIPlacementRegion, UIPlacementRow } from '../core/UIPlacementProjection';
 import type { UIPlacementEditorStatus, UIPlacementOverallOutcome } from '../core/UIPlacementReads';
+import type { UIPlacementPatch, UIPlacementTimelineDisclosure, UIPlacementTimelineGrouping,
+  UIPlacementTimelinePosition, UIPlacementTimelineStyle } from '../models/UIPlacementsWire';
 import { Colors } from '../design/Colors';
 import { ButtonStyles, SelectStyles } from '../design/Controls';
 import { PhoneSettingsRow } from '../design/PhoneStyle';
@@ -38,6 +44,14 @@ function groupLabel(group: SecondaryPlacementGroup): string {
   return group === 'tasks' ? 'conversation_layout_tasks' : group;
 }
 
+interface PendingTimelineEdit {
+  readonly kind: 'position' | 'scene';
+  readonly classId?: HarmonyTimelineClassRow['classId'];
+  readonly position?: UIPlacementTimelinePosition;
+  readonly scene?: HarmonyTimelineSceneUpdate;
+  readonly summary: string;
+}
+
 @ComponentV2
 export struct ConversationLayoutSettings {
   @Require @Param model: ClientModel;
@@ -56,8 +70,15 @@ export struct ConversationLayoutSettings {
   @Local private overallError: string = '';
   @Local private dismissedRecommendationKeys: string[] = [];
   @Local private undoingProtected: boolean = false;
+  @Local private timelineTakeoverOpen: boolean = false;
+  @Local private timelineKeepInactive: boolean = false;
+  @Local private timelinePendingEdit: PendingTimelineEdit | undefined = undefined;
+  @Local private timelineApplying: boolean = false;
+  @Local private timelineTakeoverInset: number = 0;
   private overallRevision: string = '';
   private overallDigest: string = '';
+  private timelineTakeoverRevision: string = '';
+  private timelineTakeoverDigest: string = '';
   private styleOwner: string = '';
   private get promptStore(): SavedPromptsStore { return savedPromptsFor(this.model); }
 
@@ -156,6 +177,29 @@ export struct ConversationLayoutSettings {
   measureOverallSheet(): void {
     if (this.overallOpen) {
       this.overallInset = nativeSheetInset(this.getUIContext(), 'settings.overall-recommendation.sheet', this.environment.safeBottomPx);
+    }
+  }
+
+  @Monitor('environment.safeBottomPx')
+  measureTimelineTakeoverSheet(): void {
+    if (this.timelineTakeoverOpen) {
+      this.timelineTakeoverInset = nativeSheetInset(
+        this.getUIContext(), 'settings.timeline-takeover.sheet', this.environment.safeBottomPx);
+    }
+  }
+
+  @Computed get timelineEditor(): HarmonyTimelineEditor | undefined {
+    return harmonyTimelineEditor(this.model.publicPlacementRead, this.formFactor, this.model.publicPlacementEditorStatus);
+  }
+
+  @Monitor('active', 'model', 'model.connected', 'formFactor', 'model.publicPlacementRead')
+  closeTimelineTakeoverOnChange(): void {
+    if (!this.timelineTakeoverOpen) return;
+    const editor = this.timelineEditor;
+    if (!this.active || !this.model.connected || !editor || !editor.needsTakeover ||
+      editor.revision !== this.timelineTakeoverRevision || editor.recommendationDigest !== this.timelineTakeoverDigest) {
+      this.timelineTakeoverOpen = false;
+      this.timelinePendingEdit = undefined;
     }
   }
 
@@ -637,14 +681,275 @@ export struct ConversationLayoutSettings {
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
+  private timelinePositionChoices(row: HarmonyTimelineClassRow): HarmonyTimelinePositionChoice[] {
+    return row.canRestore ? ['inside', 'outside', 'restore'] : ['inside', 'outside'];
+  }
+
+  private timelinePositionLabel(choice: HarmonyTimelinePositionChoice): string {
+    switch (choice) {
+      case 'inside': return tr('timeline_editor_position_inside');
+      case 'outside': return tr('timeline_editor_position_outside');
+      case 'restore': return tr('conversation_layout_restore');
+    }
+  }
+
+  private timelineDisclosureLabel(disclosure: UIPlacementTimelineDisclosure): string {
+    return tr(disclosure === 'expanded' ? 'timeline_editor_disclosure_expanded' : 'timeline_editor_disclosure_collapsed');
+  }
+
+  private timelineGroupingLabel(grouping: UIPlacementTimelineGrouping): string {
+    if (grouping === 'same_class') return tr('timeline_editor_grouping_same_class');
+    if (grouping === 'single') return tr('timeline_editor_grouping_single');
+    return tr('timeline_editor_grouping_adjacent');
+  }
+
+  private timelineStyleLabel(style: UIPlacementTimelineStyle): string {
+    return tr(style === 'card' ? 'timeline_editor_style_card' : 'timeline_editor_style_compact');
+  }
+
+  private requestTimelinePosition(row: HarmonyTimelineClassRow, index: number, key: string): void {
+    if (!this.active || key !== this.editorKey() || this.model.viewerRole !== 'full') return;
+    const editor = this.timelineEditor;
+    const read = this.model.publicPlacementRead;
+    if (!editor || !read || !editor.canEdit) return;
+    const current = editor.rows.find((candidate: HarmonyTimelineClassRow) => candidate.classId === row.classId);
+    const choice = this.timelinePositionChoices(row)[index];
+    if (!current || !choice || choice === current.position) return;
+    if (choice === 'restore') {
+      const patch = timelineClearOverridePatch(read, this.formFactor, 'position', current.classId);
+      if (patch) void this.model.editTimelinePlacement(patch);
+      return;
+    }
+    if (editor.needsTakeover) {
+      this.timelinePendingEdit = {
+        kind: 'position',
+        classId: current.classId,
+        position: choice,
+        summary: tr(current.labelKey) + ' · ' + this.timelinePositionLabel(choice),
+      };
+      this.timelineKeepInactive = false;
+      this.timelineTakeoverRevision = editor.revision;
+      this.timelineTakeoverDigest = editor.recommendationDigest;
+      this.timelineTakeoverOpen = true;
+      return;
+    }
+    const patch = timelinePositionEditPatch(read, this.formFactor, current.classId, choice);
+    if (patch) void this.model.editTimelinePlacement(patch);
+  }
+
+  private requestTimelineScene(scene: HarmonyTimelineSceneUpdate, summary: string, key: string): void {
+    if (!this.active || key !== this.editorKey() || this.model.viewerRole !== 'full') return;
+    const editor = this.timelineEditor;
+    const read = this.model.publicPlacementRead;
+    if (!editor || !read || !editor.canEdit) return;
+    if (editor.needsTakeover) {
+      this.timelinePendingEdit = { kind: 'scene', scene, summary };
+      this.timelineKeepInactive = false;
+      this.timelineTakeoverRevision = editor.revision;
+      this.timelineTakeoverDigest = editor.recommendationDigest;
+      this.timelineTakeoverOpen = true;
+      return;
+    }
+    const patch = timelineSceneEditPatch(read, this.formFactor, scene);
+    if (patch) void this.model.editTimelinePlacement(patch);
+  }
+
+  private async confirmTimelineTakeover(): Promise<void> {
+    if (this.timelineApplying) return;
+    const editor = this.timelineEditor;
+    const read = this.model.publicPlacementRead;
+    const pending = this.timelinePendingEdit;
+    if (!editor || !read || !pending || !editor.needsTakeover || !editor.canEdit ||
+      editor.revision !== this.timelineTakeoverRevision || editor.recommendationDigest !== this.timelineTakeoverDigest) {
+      this.timelineTakeoverOpen = false;
+      this.timelinePendingEdit = undefined;
+      return;
+    }
+    const keepInactive = editor.inactiveChoices.length > 0 ? this.timelineKeepInactive : undefined;
+    let patch: UIPlacementPatch | undefined;
+    if (pending.kind === 'position' && pending.classId && pending.position) {
+      patch = timelinePositionEditPatch(read, this.formFactor, pending.classId, pending.position, keepInactive);
+    } else if (pending.kind === 'scene' && pending.scene) {
+      patch = timelineSceneEditPatch(read, this.formFactor, pending.scene, keepInactive);
+    }
+    if (!patch) {
+      this.timelineTakeoverOpen = false;
+      this.timelinePendingEdit = undefined;
+      return;
+    }
+    this.timelineApplying = true;
+    try {
+      await this.model.editTimelinePlacement(patch);
+    } finally {
+      this.timelineApplying = false;
+      this.timelineTakeoverOpen = false;
+      this.timelinePendingEdit = undefined;
+    }
+  }
+
+  @Builder timelineClassRow(row: HarmonyTimelineClassRow, key: string) {
+    Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
+      this.rowTitle(tr(row.labelKey))
+      Select(this.timelinePositionChoices(row).map((choice: HarmonyTimelinePositionChoice): SelectOption => ({
+        value: this.timelinePositionLabel(choice),
+      })))
+        .attributeModifier(SelectStyles.inline)
+        .selected(Math.max(0, this.timelinePositionChoices(row).indexOf(row.position)))
+        .value(this.timelinePositionLabel(row.position))
+        .enabled(this.active && this.model.viewerRole === 'full' && row.canEdit)
+        .accessibilityText(tr(row.labelKey) + ' · ' + this.timelinePositionLabel(row.position))
+        .onSelect((index: number) => this.requestTimelinePosition(row, index, key))
+        .id('settings.conversation-layout.timeline.' + row.classId)
+    }.width('100%').padding(Tokens.inset)
+  }
+
+  @Builder timelineSceneCard(editor: HarmonyTimelineEditor, key: string) {
+    Column() {
+      if (editor.disclosures.length > 0) {
+        Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
+          this.rowTitle(tr('timeline_editor_disclosure'))
+          Select(editor.disclosures.map((option: UIPlacementTimelineDisclosure): SelectOption => ({
+            value: this.timelineDisclosureLabel(option),
+          })))
+            .attributeModifier(SelectStyles.inline)
+            .selected(Math.max(0, editor.disclosures.indexOf(editor.disclosure)))
+            .value(this.timelineDisclosureLabel(editor.disclosure))
+            .enabled(this.active && this.model.viewerRole === 'full' && editor.canEdit)
+            .accessibilityText(tr('timeline_editor_disclosure') + ' · ' + this.timelineDisclosureLabel(editor.disclosure))
+            .onSelect((index: number) => {
+              const next = editor.disclosures[index];
+              if (next && next !== editor.disclosure) {
+                this.requestTimelineScene({ initial_disclosure: next },
+                  tr('timeline_editor_disclosure') + ' · ' + this.timelineDisclosureLabel(next), key);
+              }
+            })
+            .id('settings.conversation-layout.timeline.disclosure')
+        }.width('100%').padding(Tokens.inset)
+      }
+      if (editor.groupings.length > 0) {
+        if (editor.disclosures.length > 0) Divider().strokeWidth(Tokens.divider).color(Colors.divider)
+        Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
+          this.rowTitle(tr('timeline_editor_grouping'))
+          Select(editor.groupings.map((option: UIPlacementTimelineGrouping): SelectOption => ({
+            value: this.timelineGroupingLabel(option),
+          })))
+            .attributeModifier(SelectStyles.inline)
+            .selected(Math.max(0, editor.groupings.indexOf(editor.grouping)))
+            .value(this.timelineGroupingLabel(editor.grouping))
+            .enabled(this.active && this.model.viewerRole === 'full' && editor.canEdit)
+            .accessibilityText(tr('timeline_editor_grouping') + ' · ' + this.timelineGroupingLabel(editor.grouping))
+            .onSelect((index: number) => {
+              const next = editor.groupings[index];
+              if (next && next !== editor.grouping) {
+                this.requestTimelineScene({ grouping: next },
+                  tr('timeline_editor_grouping') + ' · ' + this.timelineGroupingLabel(next), key);
+              }
+            })
+            .id('settings.conversation-layout.timeline.grouping')
+        }.width('100%').padding(Tokens.inset)
+      }
+      if (editor.styles.length > 0) {
+        if (editor.disclosures.length > 0 || editor.groupings.length > 0) Divider().strokeWidth(Tokens.divider).color(Colors.divider)
+        Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
+          this.rowTitle(tr('timeline_editor_style'))
+          Select(editor.styles.map((option: UIPlacementTimelineStyle): SelectOption => ({
+            value: this.timelineStyleLabel(option),
+          })))
+            .attributeModifier(SelectStyles.inline)
+            .selected(Math.max(0, editor.styles.indexOf(editor.style)))
+            .value(this.timelineStyleLabel(editor.style))
+            .enabled(this.active && this.model.viewerRole === 'full' && editor.canEdit)
+            .accessibilityText(tr('timeline_editor_style') + ' · ' + this.timelineStyleLabel(editor.style))
+            .onSelect((index: number) => {
+              const next = editor.styles[index];
+              if (next && next !== editor.style) {
+                this.requestTimelineScene({ style: next },
+                  tr('timeline_editor_style') + ' · ' + this.timelineStyleLabel(next), key);
+              }
+            })
+            .id('settings.conversation-layout.timeline.style')
+        }.width('100%').padding(Tokens.inset)
+      }
+    }.backgroundColor(Colors.surface).borderRadius(Tokens.card).width('100%')
+  }
+
+  @Builder timelineTakeoverSheet() {
+    Scroll() {
+      Column({ space: Tokens.gap }) {
+        this.detail('timeline_takeover_all_assistants_notice')
+        if (this.timelinePendingEdit) {
+          Column() {
+            Text(this.timelinePendingEdit.summary)
+              .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle'))
+              .fontColor(Colors.ink).width('100%').padding(Tokens.inset)
+          }.backgroundColor(Colors.surface).borderRadius(Tokens.card).width('100%')
+        }
+        if (this.timelineEditor && this.timelineEditor.inactiveChoices.length > 0) {
+          this.sectionHeading('timeline_takeover_inactive_heading')
+          Column() {
+            ForEach(this.timelineEditor.inactiveChoices, (choice: HarmonyTimelineInactiveChoice, index: number) => {
+              if (index > 0) Divider().strokeWidth(Tokens.divider).color(Colors.divider)
+              Text(tr(timelineClassLabelKey(choice.classId)) + ' · ' + this.timelinePositionLabel(choice.position))
+                .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontColor(Colors.secondary).width('100%').padding(Tokens.inset)
+            }, (choice: HarmonyTimelineInactiveChoice) => choice.scope + ':' + choice.classId + ':' + choice.position)
+          }.backgroundColor(Colors.surface).borderRadius(Tokens.card).width('100%')
+          Row({ space: Tokens.gap }) {
+            this.rowTitle(tr('timeline_takeover_keep_inactive'))
+            Blank().layoutWeight(1)
+            Toggle({ type: ToggleType.Switch, isOn: this.timelineKeepInactive })
+              .selectedColor(Colors.action)
+              .enabled(!this.timelineApplying)
+              .accessibilityText(tr('timeline_takeover_keep_inactive'))
+              .onChange((isOn: boolean) => { this.timelineKeepInactive = isOn; })
+              .id('settings.timeline-takeover.keep-inactive')
+          }.width('100%').padding(Tokens.inset).backgroundColor(Colors.surface).borderRadius(Tokens.card)
+        }
+        Row({ space: Tokens.gap }) {
+          Button(tr('cancel')).attributeModifier(ButtonStyles.secondary).layoutWeight(1)
+            .enabled(!this.timelineApplying)
+            .onClick(() => {
+              this.timelineTakeoverOpen = false;
+              this.timelinePendingEdit = undefined;
+            })
+          Button(tr('timeline_takeover_confirm')).attributeModifier(ButtonStyles.primary).layoutWeight(1)
+            .enabled(!this.timelineApplying)
+            .onClick(() => { void this.confirmTimelineTakeover(); })
+            .id('settings.timeline-takeover.confirm')
+        }.width('100%')
+      }.width('100%').padding({ left: Tokens.page, right: Tokens.page, bottom: Tokens.page + this.timelineTakeoverInset })
+    }.width('100%').id('settings.timeline-takeover.sheet').onAreaChange(() => this.measureTimelineTakeoverSheet())
+  }
+
   @Builder backgroundActivitySection() {
     Column({ space: Tokens.gap }) {
       this.sectionHeading('background_activity')
-      Column() {
-        this.backgroundActivityRow()
-      }.backgroundColor(Colors.surface).borderRadius(Tokens.card).width('100%')
-      this.detail('conversation_layout_background_activity_hint')
+      if (this.timelineEditor) {
+        if (this.timelineEditor.needsTakeover) this.detail('timeline_takeover_all_assistants_notice')
+        Column() {
+          ForEach(this.timelineEditor.rows, (row: HarmonyTimelineClassRow, index: number) => {
+            if (index > 0) Divider().strokeWidth(Tokens.divider).color(Colors.divider)
+            this.timelineClassRow(row, this.editorKey())
+          }, (row: HarmonyTimelineClassRow) => this.editorKey() + ':' + row.classId + ':' +
+            row.position + ':' + String(row.canEdit) + ':' + String(row.canRestore))
+        }.backgroundColor(Colors.surface).borderRadius(Tokens.card).width('100%')
+        if (this.timelineEditor.disclosures.length > 0 || this.timelineEditor.groupings.length > 0 ||
+          this.timelineEditor.styles.length > 0) {
+          this.timelineSceneCard(this.timelineEditor, this.editorKey())
+        }
+      } else {
+        Column() {
+          this.backgroundActivityRow()
+        }.backgroundColor(Colors.surface).borderRadius(Tokens.card).width('100%')
+        this.detail('conversation_layout_background_activity_hint')
+      }
     }.width('100%').alignItems(HorizontalAlign.Start)
+      .bindSheet($$this.timelineTakeoverOpen, this.timelineTakeoverSheet(), {
+        title: { title: tr('timeline_takeover_title') }, height: SheetSize.MEDIUM, showClose: true,
+        onAppear: () => this.measureTimelineTakeoverSheet()
+      })
   }
 
   @Builder placementRows(section: LayoutSection) {

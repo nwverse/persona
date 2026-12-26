@@ -1846,6 +1846,11 @@ export class ClientModel {
     }
   }
 
+  async editTimelinePlacement(patch: UIPlacementPatch | undefined): Promise<boolean> {
+    if (!patch || !this.connected || this.viewerRole !== 'full') return false;
+    return this.placementReads.patch(patch);
+  }
+
   async resetConversationPlacements(formFactor: UIPlacementFormFactor, section: ConversationPlacementSection): Promise<void> {
     const read = this.publicPlacementRead;
     if (!read || !this.connected || this.viewerRole !== 'full') return;
