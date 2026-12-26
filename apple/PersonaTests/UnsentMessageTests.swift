@@ -121,16 +121,29 @@ struct UnsentMessageTests {
         #expect(next.chat(key).pending.map(\.state) == [.sent])
     }
 
-    /// Killed the moment after Send, before a save that waits for more changes would run: the next launch has the message and
-    /// sends it, once.
-    @Test(arguments: [false, true]) func aMessageIsKeptFromTheMomentItIsSent(handOff: Bool) async throws {
+    /// How a message comes to wait: written offline, handed over offline from the Inbox, handed over while an effort change is
+    /// under way (it never gets as far as a request), deleted and brought back.
+    enum Waits: CaseIterable { case written, handedOver, heldForEffort, broughtBack }
+
+    /// Killed the moment after, before a save that waits for more changes would run: the next launch has the message and sends
+    /// it, once.
+    @Test(arguments: Waits.allCases) func aMessageIsKeptFromTheMomentItWaits(_ how: Waits) async throws {
         let chat = Transcript(), hub = hub(chat), first = try app(hub)
-        if handOff {
+        if how == .heldForEffort { first.effortRequests[key] = "high" }
+        switch how {
+        case .written: #expect(first.sendNow(key, text: "继续"))
+        case .handedOver, .heldForEffort:
             let sending = Task { await first.sendForHandOff(key, text: "继续") }
             defer { sending.cancel() }
             while first.chat(key).pending.isEmpty { await Task.yield() }
-        } else {
+            if how == .heldForEffort { try await until { first.chat(key).pending.first?.state == .waiting } }
+        case .broughtBack:
             #expect(first.sendNow(key, text: "继续"))
+            try await until { first.chat(key).pending.first?.state == .waiting }
+            let message = try #require(first.chat(key).pending.first)
+            first.discard(key, message)
+            first.outboxWriter.flush() // the deletion is on disk when Undo is tapped
+            first.undoDiscard(key, message, at: 0)
         }
         let written = try #require(first.chat(key).pending.first)
         await CacheWrites.drain() // what was handed to the disk by now, and nothing a timer would still add
@@ -138,7 +151,8 @@ struct UnsentMessageTests {
         let next = try app(hub)
         defer { finish(first, next) }
         next.restoreOutbox()
-        try #require(next.chat(key).pending.map(\.id) == [written.id], "killed right after Send, the app lost the message")
+        try #require(next.chat(key).pending.map(\.id) == [written.id], "killed right after, the app lost the message")
+        guard how != .heldForEffort else { return } // it goes once the effort is confirmed (`OutboxFlushTests`)
         first.outboxRetry.values.forEach { $0.cancel() }
         try await reconnect(next, hub)
         #expect(hub.sent("POST", messages).count == 1 && next.chat(key).pending.map(\.state) == [.sent])

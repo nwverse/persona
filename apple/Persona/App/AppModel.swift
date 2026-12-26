@@ -6749,7 +6749,8 @@ final class AppModel {
         _ = applySwitchPlan(to: &msg, key: key, isOwnerComposer: isOwnerComposer)
         #endif
         store.pending.append(msg)
-        saveSent()
+        // One that leaves at once is written before its request does (`pendingDelivery`), which waits for that write alone.
+        if msg.state != .waiting, socket(key.group)?.takesWrites == true { saveOutbox() } else { saveSent() }
         Haptics.tap()
         if msg.state == .waiting { flushOutbox() } else { deliver(key, msg) }
         return true
@@ -6883,7 +6884,7 @@ final class AppModel {
         guard !store.pending.contains(where: { $0.id == msg.id }),
               !store.items.contains(where: { PendingMessage.tied($0, to: msg.id) == true }) else { return }
         store.pending.insert(msg, at: min(i, store.pending.count))
-        saveOutbox()
+        saveSent()
         if msg.state == .waiting { flushOutbox() }
     }
 

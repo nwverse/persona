@@ -67,8 +67,9 @@ extension AppModel {
             store.pending[i].failure = Self.mayHaveArrived // for the hand-off sheet, where sending again is a new message
         }
         if wait.outcome == .sent { _ = completeInboxHandOff(key, store.pending[i]) }
+        // Come to wait before any request wrote it (no connection, an effort change under way): it is on disk now.
+        if wait.outcome.state == .waiting, store.pending[i].dispatched == false { saveSent() } else { saveOutbox() }
         if wait.outcome == .sent, store.pending[i].wordsSeen == true { store.settleSeen(id) } // its copy is in the chat
-        saveOutbox()
         switch wait.outcome {
         case .sent:
             Task {
@@ -414,10 +415,9 @@ extension AppModel {
         outboxWriter.run { [weak self] in self?.writeOutbox() }
     }
 
-    /// A message the person just sent is written at once, not with the burst's one save 0.3 s later (`outboxWriter`): the app
-    /// killed in between came back without it, gone from the chat with nothing to send again. One that goes out right away is
-    /// written before its request anyway (`pendingDelivery`); one that waits for the connection was not. The main actor only
-    /// lists what waits; the encoding and the file are the cache queue's (`CacheWrites`).
+    /// For a message that waits, or just came back: written at once, not with the burst's one save 0.3 s later
+    /// (`outboxWriter`). The app killed in between came back without it, gone from the chat with nothing to send again. The
+    /// main actor only lists what waits; the encoding and the file are the cache queue's (`CacheWrites`).
     func saveSent() {
         saveOutbox()
         outboxWriter.flush()
