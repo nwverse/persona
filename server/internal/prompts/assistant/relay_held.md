@@ -1,0 +1,4 @@
+🔔 The message you sent with {{.Tool}} to the conversation "{{.Title}}" ({{.ID}}) has not been delivered yet: {{if eq .Code "launcher_missing"}}the launcher that conversation runs on is not on its computer any more, and nothing set up there can take its place{{else}}its computer or launcher cannot run it until the user puts something right there{{end}} ({{.Code}}). It waits there and is delivered by itself once the user has put that right, as is anything else you send it meanwhile. Do not send it again.{{with .Excerpt}}
+It began: {{.}}{{end}}
+(This is a notice from Persona, not a message from the user, nor from that conversation. You get it once until a message is delivered there. The user has been told as well.)
+If it cannot wait, take it over yourself or tell the user, in their language, what depends on it. If nothing needs doing, no reply is needed.

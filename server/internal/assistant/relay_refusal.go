@@ -29,11 +29,7 @@ const (
 	relayFailedRefused = supervisequeue.FailureRefused
 )
 
-var (
-	relayBusyCodes         = supervisequeue.RelayBusyCodes
-	relayAdapterSetupCodes = supervisequeue.RelayAdapterSetupCodes
-	relaySetupCodes        = supervisequeue.RelaySetupCodes
-)
+var relayBusyCodes, relaySetupCodes = supervisequeue.RelayBusyCodes, supervisequeue.RelaySetupCodes
 
 func relayFailureOf(err error) relayFailure {
 	code, coded := relayErrCode(err)
@@ -62,7 +58,6 @@ func roleChangeBusy(err error) bool { return supervisequeue.IsConversationBusy(e
 func refusedForGood(err error) bool {
 	return err != nil && relayFailureOf(err) == relayFailedRefused
 }
-func relayPermanentRPCError(err error) (string, bool) { return supervisequeue.PermanentRPCError(err) }
 
 // approvalResultFrom starts the From of an approval result's relay message (approval_journal.go), which is otherwise a
 const approvalResultFrom = "approval-result-"
@@ -137,7 +132,7 @@ func (s *Service) relayRefused(machine, to string, head *relayMsg, err error) (s
 	case msg.Tool == "conversation_send" || msg.Tool == "conversation_new":
 		what = "its sender is told"
 		s.handovers.Ended(msg.Handover, code) // a hand-over of the owner's words it carried (relayfold/handover.go)
-		return false, func(ctx context.Context) { s.tellRelayRefused(ctx, machine, to, msg, code) }
+		return false, func(ctx context.Context) { s.tellRelayRefused(ctx, machine, to, msg, code, false) }
 	case msg.Tool == noticeTool && strings.HasPrefix(msg.From, coordWakeFrom):
 		what = "it leaves the queue; silent coordination wake does not push"
 		return false, nil
@@ -308,7 +303,7 @@ func relayRefusedBody(tool, code string) string {
 const relayRefusedTool = "relay_refused"
 
 // tellRelayRefused gives msg's sender one line saying its message to conversation to was not delivered and will not
-func (s *Service) tellRelayRefused(ctx context.Context, machine, to string, msg relayMsg, code string) {
+func (s *Service) tellRelayRefused(ctx context.Context, machine, to string, msg relayMsg, code string, held bool) {
 	if msg.From == "" || msg.From == to {
 		return
 	}
@@ -316,7 +311,7 @@ func (s *Service) tellRelayRefused(ctx context.Context, machine, to string, msg 
 	if c, ok := s.session(ctx, machine, to); ok {
 		name = conversationName(c, s.settings(ctx).Main)
 	}
-	text := prompts.RenderRelayRefused(prompts.RelayRefused{Language: answerLanguage(s.hello(ctx).Locale), Tool: msg.Tool, ID: to, Title: name, Code: code, Excerpt: clip(oneLine(msg.Text), 120)})
+	text := prompts.RenderRelayRefused(prompts.RelayRefused{Language: answerLanguage(s.hello(ctx).Locale), Tool: msg.Tool, ID: to, Title: name, Code: code, Excerpt: clip(oneLine(msg.Text), 120), Held: held})
 	s.relayOrQueue(ctx, msg.From, relayMsg{From: to, FromTitle: "对话「" + name + "」", Tool: relayRefusedTool, Text: text, // i18n-ignore: the queue's label, as the task notices'
 		At: time.Now().UTC()})
 }

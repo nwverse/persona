@@ -325,24 +325,29 @@ func (tc afterRemoval) want() string {
 	return ""
 }
 
+func drawAfterRemoval(rt *rapid.T) afterRemoval {
+	tc := afterRemoval{
+		profile:     rapid.SampledFrom([]string{"", "key", "login", "unknown"}).Draw(rt, "profile"),
+		follows:     rapid.Bool().Draw(rt, "follows"),
+		task:        rapid.Bool().Draw(rt, "task"),
+		model:       rapid.SampledFrom([]string{"", "m"}).Draw(rt, "model"),
+		defModel:    rapid.SampledFrom([]string{"", "m-default"}).Draw(rt, "default model"),
+		def:         rapid.SampledFrom([]string{"claude", "shell", "cx", "gw-key", "gw-login", "away"}).Draw(rt, "default"),
+		backup:      rapid.SampledFrom([]string{"", "shell", "cx", "gw-key"}).Draw(rt, "backup"),
+		limited:     rapid.Bool().Draw(rt, "limited"),
+		substitutes: rapid.SampledFrom([][]string{nil, {"shell"}, {"cx", "gw-key"}, {"gw-login", "gw-key"}}).Draw(rt, "substitutes"),
+	}
+	if tc.def == tc.backup {
+		tc.backup = ""
+	}
+	return tc
+}
+
 // Whatever is set up, a message goes to the same launcher whether deleting its conversation's launcher moved the
 // conversation or the message is the first to ask, and only where the rule lets it.
 func TestAfterRemovalBothWaysAgree(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
-		tc := afterRemoval{
-			profile:     rapid.SampledFrom([]string{"", "key", "login", "unknown"}).Draw(rt, "profile"),
-			follows:     rapid.Bool().Draw(rt, "follows"),
-			task:        rapid.Bool().Draw(rt, "task"),
-			model:       rapid.SampledFrom([]string{"", "m"}).Draw(rt, "model"),
-			defModel:    rapid.SampledFrom([]string{"", "m-default"}).Draw(rt, "default model"),
-			def:         rapid.SampledFrom([]string{"claude", "shell", "cx", "gw-key", "gw-login", "away"}).Draw(rt, "default"),
-			backup:      rapid.SampledFrom([]string{"", "shell", "cx", "gw-key"}).Draw(rt, "backup"),
-			limited:     rapid.Bool().Draw(rt, "limited"),
-			substitutes: rapid.SampledFrom([][]string{nil, {"shell"}, {"cx", "gw-key"}, {"gw-login", "gw-key"}}).Draw(rt, "substitutes"),
-		}
-		if tc.def == tc.backup {
-			tc.backup = ""
-		}
+		tc := drawAfterRemoval(rt)
 		c := tc.component(t)
 		later, with := tc.next(t, c, "own", tc.model, "high")
 		moved := c.ResetLogicalPick(withRemovedLauncherPrune(t.Context()), "assistant", tc.follows || tc.task, "server", "server", "own", "claude", "claude", "own", afterRemovalEngine).Launcher

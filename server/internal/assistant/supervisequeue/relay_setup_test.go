@@ -555,3 +555,36 @@ func checkSupervisionSetup(t rapid.TB, events []string) {
 		}
 	}
 }
+
+// The conversation that sent a held message is told once until one goes in, for each reason; Persona's own notices, and
+// a conversation writing to itself, have nobody to tell.
+func TestMarkSenderNotice(t *testing.T) {
+	const code = proto.CodeLauncherMissing
+	notified, _ := supervisequeue.MarkSetupNotice(nil, "chat", code)
+	for _, one := range []struct {
+		from, tool, code string
+		want             bool
+	}{
+		{"lead", "conversation_send", code, true},
+		{"lead", "conversation_send", code, false},
+		{"lead", "conversation_new", code, false},
+		{"lead", "conversation_send", proto.CodeNodeOutdated, true},
+		{"other", "conversation_new", code, true},
+		{"", "conversation_send", code, false},
+		{"chat", "conversation_send", code, false},
+		{"supervise", "supervise", code, false},
+	} {
+		next, newly := supervisequeue.MarkSenderNotice(notified, "chat", one.from, one.tool, one.code)
+		if newly != one.want {
+			t.Errorf("%+v: told %v", one, newly)
+		}
+		notified = next
+	}
+	if _, again := supervisequeue.MarkSetupNotice(notified, "chat", code); again {
+		t.Error("the owner would be told again")
+	}
+	notified, _ = supervisequeue.ClearSetupNotice(notified, "chat") // a message went in
+	if _, newly := supervisequeue.MarkSenderNotice(notified, "chat", "lead", "conversation_send", code); !newly {
+		t.Error("the sender is not told of the next time")
+	}
+}

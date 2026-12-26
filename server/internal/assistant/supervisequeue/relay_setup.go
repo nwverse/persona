@@ -1,6 +1,7 @@
 package supervisequeue
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -419,6 +420,27 @@ func MarkSetupNotice(notified map[string][]string, conv, code string) (map[strin
 	}
 	next[conv] = append(slices.Clone(next[conv]), code)
 	return next, true
+}
+
+// MarkSenderNotice records that conversation from, which sent conv a message with tool, has been told that messages to
+// conv are held for code: once until one goes in, however many it sent. Only a conversation's own message has a sender.
+func MarkSenderNotice(notified map[string][]string, conv, from, tool, code string) (map[string][]string, bool) {
+	if from == "" || from == conv || code == "" || tool != "conversation_send" && tool != "conversation_new" {
+		return notified, false
+	}
+	return MarkSetupNotice(notified, conv, "told:"+from+":"+code)
+}
+
+// HeldNotices tells whoever has not been told that a conversation's messages are held; nil when both have been.
+func HeldNotices(owner bool, tellOwner func(context.Context), sender bool, tellSender func(context.Context)) func(context.Context) {
+	var tell func(context.Context)
+	if owner {
+		tell = tellOwner
+	}
+	if sender {
+		tell = ChainCtxFunc(tell, tellSender)
+	}
+	return tell
 }
 
 // ClearSetupNotice removes all recorded setup notices for conv (e.g. after a successful delivery or launcher pick change).

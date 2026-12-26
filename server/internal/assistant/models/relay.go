@@ -3,12 +3,15 @@ package models
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/usagelimit"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -138,6 +141,58 @@ func (c *Component) checkSupervisionQuota(ctx context.Context, machine, sid stri
 	return nil
 }
 
+// relayOffRemoved finds what a message relayed to switched conversation sid runs on when removed, the launcher it was
+// switched to, was deleted: what a message typed there runs on (ApplyLogicalSegmentDefault), a pinned direction lead its
+// pin. When nothing can go on with the conversation the message waits like one for any launcher that is missing: the
+// refusal has its code. done is false when the launcher was not deleted, or runs again.
+func (c *Component) relayOffRemoved(ctx context.Context, machine, sid, purpose string, follows bool, params map[string]any, removed string) (done bool, err error) {
+	if _, ok := c.launcherRemoved(ctx, removed); !ok {
+		return false, nil
+	}
+	conv, err := c.host.LogicalPickConversation(ctx, machine, sid)
+	if err != nil || conv == nil {
+		return false, nil // the pick was read from it just now: the next try looks again
+	}
+	a, ok := conv.Active()
+	if !ok || a.Launcher != removed || a.Engine == "" {
+		return false, nil
+	}
+	ctx = WithLauncherPurpose(ctx, "assistant")
+	purpose, route := cmp.Or(purpose, "assistant"), conv.Route(a.ID)
+	engine := func(name string) (string, error) {
+		return AssistantKind(c.LauncherAgent(WithUnhidden(ctx, name), a.MachineID, name)), nil
+	}
+	next := maps.Clone(params)
+	if l, model, effort, pinned := c.DirectionPinLauncher(ctx, sid); pinned && a.Model == "" && !proto.IsExternalLauncher(l) && !c.LauncherLeavesProfile(ctx)(removed, l) {
+		if e, _ := engine(l); e == a.Engine {
+			err := c.ModelPickRefusal(ctx, a.MachineID, l, c.host.Lang(ctx), true)
+			if err == nil {
+				err = PreservePermissionMode(next, func() error {
+					return c.ApplyAndCheckPickFor(ctx, a.MachineID, purpose, next, ModelPick{MachineID: a.MachineID, Launcher: l, Model: model, Effort: effort})
+				})
+			}
+			if err == nil {
+				maps.Copy(params, next)
+			}
+			return true, err
+		}
+	}
+	launcher, done, err := c.ApplyLogicalSegmentDefault(ctx, purpose, machine, sid, a.MachineID, a.Launcher, a.Engine, route.Runtime, route.Channel, a.Model, a.Effort, a.PermissionMode, "", "", false, follows, next, engine)
+	if refusal, ok := errors.AsType[*i18n.Message](err); ok && strings.HasPrefix(refusal.Key, "assistant-start.launcher_") {
+		data, _ := json.Marshal(map[string]any{"delivered": "none", "retryable": false, "launcher": removed})
+		return true, &rpc.Error{Code: proto.CodeLauncherMissing, Message: refusal.Text(c.host.Lang(ctx)), Data: data}
+	}
+	if err != nil {
+		return true, rpc.NotSent(err)
+	}
+	if !done || launcher == removed {
+		return false, nil
+	}
+	clear(params)
+	maps.Copy(params, next)
+	return true, nil
+}
+
 // ApplyRelay resolves the turn without changing the recipient's saved pick. A
 // conversation's own pick is authoritative for both user and supervision turns.
 // Only the dedicated background supervisor identity may resolve PurposeSupervise;
@@ -151,6 +206,14 @@ func (c *Component) ApplyRelay(ctx context.Context, machine, sid, purpose string
 	}
 	_, leadPinned := c.DirectionModelPin(ctx, sid)
 	follows := !leadPinned && (purpose == PurposeMain || purpose == PurposeSupervise || (purpose != "" && (followsDefault || c.FollowsDefaults(ctx, machine, sid))))
+	if kept && pick.Source == assistantwire.ModelPickSourceSwitch {
+		if done, err := c.relayOffRemoved(ctx, machine, sid, purpose, follows, params, pick.Launcher); done {
+			if err == nil && supervision {
+				err = c.checkSupervisionQuota(WithPoolMachine(ctx, machine), machine, sid, params)
+			}
+			return err
+		}
+	}
 	if !supervision {
 		if kept {
 			return c.relayOnPickFor(ctx, machine, sid, cmp.Or(purpose, "assistant"), params, pick)
