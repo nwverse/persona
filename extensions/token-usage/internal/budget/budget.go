@@ -4,9 +4,11 @@
 package budget
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -452,9 +454,16 @@ func (f *File) loadLocked() (*State, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A write replaces the whole document. Reject fields we cannot round-trip,
+	// including unknown fields inside a budget or a sent alert.
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
 	var st State
-	if err := json.Unmarshal(raw, &st); err != nil {
+	if err := dec.Decode(&st); err != nil {
 		return nil, fmt.Errorf("预算文件 %s 不能解析，已拒绝读取：%w", f.path(), err)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("unexpected data after the budget document")
 	}
 	if st.Format != format {
 		return nil, fmt.Errorf("预算文件 %s 的格式是 %d，只能读取格式 %d", f.path(), st.Format, format)
