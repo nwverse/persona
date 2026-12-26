@@ -469,26 +469,25 @@ func (s *Service) handUndeliveredDecision(ctx context.Context, id string, askedA
 	l := s.botLang(ctx)
 	g := superviseSignal{Todo: id, Kind: sigIdle, Key: supervisequeue.DecisionHandoffKey(askedAt), Handoff: true,
 		Detail: i18n.T(l, agentdelivery.HandoffText(cause), i18n.Args{"decision": clip(oneLine(choice), 200), "error": decisionNotDeliveredReason(cause, l)})}
-	if s.handoffSuppressedOrTold(ctx, g) {
-		return true
-	}
-	if s.signalReplacing(nil, g) || s.store() != nil && s.supervisePendingDurably([]superviseSignal{g}) {
-		return true
-	}
-	return s.handoffSuppressedOrTold(ctx, g)
+	return s.queueHandoff(ctx, g)
+}
+
+// queueHandoff reports that the supervisor was told of g, will be told of it, also after a restart, or is not to be.
+func (s *Service) queueHandoff(ctx context.Context, g superviseSignal) bool {
+	return s.handoffSuppressedOrTold(ctx, g) || s.signalReplacing(nil, g) ||
+		s.store() != nil && s.supervisePendingDurably([]superviseSignal{g}) || s.handoffSuppressedOrTold(ctx, g)
 }
 
 // withdrawDecisionHandoff takes back an unconfirmed answer handed to the supervisor: its Agent has it after all. One
-// the supervisor was told of already is followed by a word saying so.
-func (s *Service) withdrawDecisionHandoff(ctx context.Context, id string, askedAt time.Time, choice string) {
+// the supervisor was told of already is followed by a word saying so. False: it could not be saved, try again later.
+func (s *Service) withdrawDecisionHandoff(ctx context.Context, id string, askedAt time.Time, choice string) bool {
 	g := superviseSignal{Todo: id, Kind: sigIdle, Key: supervisequeue.DecisionHandoffKey(askedAt), Handoff: true}
 	if !s.handoffSuppressedOrTold(ctx, g) {
-		s.retractSuperviseSignal(g)
-		return
+		return s.retractSuperviseSignal(g)
 	}
 	g.Key += "|arrived"
 	g.Detail = i18n.T(s.botLang(ctx), "assistant-reports.decision_arrived_late", i18n.Args{"decision": clip(oneLine(choice), 200)})
-	s.signalReplacing(nil, g)
+	return s.queueHandoff(ctx, g)
 }
 
 func (s *Service) handoffSuppressedOrTold(ctx context.Context, g superviseSignal) bool {

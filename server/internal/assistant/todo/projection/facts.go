@@ -92,6 +92,10 @@ type Facts struct {
 	Ask                *Ask            `json:"ask,omitempty"`
 	DecisionReview     *DecisionReview `json:"decision_review,omitempty"`
 	DecisionLaterUntil time.Time       `json:"-"` // the row's decision_later.later_until (the adapter copies it)
+	// Decision freshness inputs copied from the row's lifecycle projection for the Core Task summary.
+	LifecycleState assistantwire.OverviewLifecycleState `json:"-"`
+	ExpiresAt      time.Time                            `json:"-"`
+	AskTodo        bool                                 `json:"-"`
 	// RestoredAt: the owner's latest restore from Inactive, which counts as activity; SomedayUntil: until when the owner
 	// put it off (somedayNoDate and later: with no date), which counts as activity once it passed. The list carries both
 	// once the hub keeps them (#10226).

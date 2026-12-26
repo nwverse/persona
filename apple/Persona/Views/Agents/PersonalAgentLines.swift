@@ -268,7 +268,7 @@ nonisolated struct PersonalAgentStep: Identifiable, Hashable, Sendable {
                 raw = fieldPreview(fields)
             }
         case .output:
-            raw = text.isEmpty ? fieldPreview(fields) : text
+            raw = text.isEmpty ? outputPreview(fields) : text
         case .background, .subagent:
             let parts = [label, singleLine(text)].filter { !$0.isEmpty }
             raw = parts.joined(separator: " · ")
@@ -276,6 +276,12 @@ nonisolated struct PersonalAgentStep: Identifiable, Hashable, Sendable {
             raw = text
         }
         return clipPreview(singleLine(raw))
+    }
+
+    /// A result of several parts folds to the first words in it, without the path of the field they are in.
+    private static func outputPreview(_ fields: [Field]) -> String {
+        let words = fields.first { !$0.value.isEmpty && ($0.name == "text" || $0.name.hasSuffix(".text")) }
+        return words?.value ?? fieldPreview(fields)
     }
 
     private static func fieldPreview(_ fields: [Field]) -> String {

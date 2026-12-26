@@ -12,6 +12,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { createConnection, createServer } from 'node:net'
 import http from 'node:http'
 import {
@@ -494,6 +495,21 @@ async function setupCompanion(t, { gatewayBaseUrl = 'http://127.0.0.1:1/v1', too
 
   return { dir, hub, companion, providerConfig, launcherModels }
 }
+
+test('session.items only claims a session after Pi records it, even before its first turn', async (t) => {
+  const { hub, companion } = await setupCompanion(t)
+  const id = randomUUID()
+  const probe = () => hub.peer.call('session.items', { session_id: id, limit: 1 })
+
+  await assert.rejects(probe(), { code: 'not_found' })
+  assert.equal(companion.store.has(id), false)
+
+  companion.store.create({ id })
+  const page = await probe()
+  assert.deepEqual(page.items, [])
+  assert.equal(page.to_seq, 0)
+  assert.equal(page.history, `pi-companion:${id}:root`)
+})
 
 // ---------------------------------------------------------------------------
 // Always-on proxy stack (no Pi CLI required)

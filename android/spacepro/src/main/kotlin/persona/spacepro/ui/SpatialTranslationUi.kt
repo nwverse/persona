@@ -230,9 +230,10 @@ fun SpatialTranslationSection(
                                 )
                             }
                         }
-                        if (entry.renderedTranslation.isNotBlank()) {
+                        val displayedText = entry.renderForMode(state.displayMode)
+                        if (displayedText.isNotBlank()) {
                             Text(
-                                text = entry.renderedTranslation,
+                                text = displayedText,
                                 style = spatialSubtitleStyle(),
                                 color = palette.primaryInk,
                             )

@@ -208,12 +208,12 @@ func TestCursorAssistantSignedOut(t *testing.T) {
 		want[i18n.T(l, "rpc-errors.assistant_cursor_signed_out")] = true
 	}
 	_, err := c.callRaw("assistant.send", map[string]any{"launcher": "cursor", "text": "new chat"})
-	if rpcCodeOf(err) != cursor.ECodeCursorACPAuthRequired || !want[err.Error()] {
+	if rpcCodeOf(err) != cursor.CodeACPAuthRequired || !want[err.Error()] {
 		t.Fatalf("new chat while signed out: code=%q err=%v", rpcCodeOf(err), err)
 	}
 	waitUntil(t, 8*time.Second, "the refusal in the running conversation", func() bool {
 		if _, err := c.callRaw("assistant.send", map[string]any{"session_id": c.sid, "text": "still there?"}); err != nil {
-			return rpcCodeOf(err) == cursor.ECodeCursorACPAuthRequired && want[err.Error()]
+			return rpcCodeOf(err) == cursor.CodeACPAuthRequired && want[err.Error()]
 		}
 		for _, it := range c.sessionItems(c.sid) {
 			if strings.Contains(it.Text, "cursor-agent login") {
@@ -247,7 +247,7 @@ func TestCursorAssistantSignedOutAfterTheWorkerEnded(t *testing.T) {
 	}
 	_, err := c.callRaw("session.send", map[string]any{"session_id": c.sid, "text": "still there?", "client_msg_id": "cold-1"})
 	var refused *rpc.Error
-	if !errors.As(err, &refused) || refused.Code != cursor.ECodeCursorACPAuthRequired {
+	if !errors.As(err, &refused) || refused.Code != cursor.CodeACPAuthRequired {
 		t.Fatalf("send while signed out: %v", err)
 	}
 	var data struct {

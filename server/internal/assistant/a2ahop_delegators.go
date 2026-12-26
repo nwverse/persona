@@ -440,7 +440,7 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 			st := s.settings(ctx)
 			return a2ahop.SettingsView{
 				Main:                      st.Main,
-				OrchestrationPolicy:       st.OrchestrationPolicy,
+				RelayMaxHops:              st.relayHopLimit(),
 				RelayNoInterruptOwnerTurn: st.RelayNoInterruptOwnerTurn,
 			}
 		},

@@ -857,7 +857,7 @@ struct WatchInteractionView: View {
                 if !requiresQuestionReviewOnPhone || isReadOnly, let blockedReason {
                     Text(blockedReason)
                         .font(Theme.Font.caption)
-                        .foregroundStyle(currentInteraction.readInApp != nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(Theme.cautionText))
+                        .foregroundStyle(currentInteraction.codexSourceBlock?.isAnswerInApp == true ? AnyShapeStyle(.secondary) : AnyShapeStyle(Theme.cautionText))
                 }
                 if let delivery = currentInteraction.answerDeliveryState {
                     Text(answerDeliveryMessage(delivery)).font(Theme.Font.caption).foregroundStyle(.secondary)
@@ -883,19 +883,18 @@ struct WatchInteractionView: View {
             if let fallback = currentInteraction.contextView?.fallback {
                 Text(verbatim: fallback).font(Theme.Font.secondary)
             }
-            ForEach(ReadQuestions.parse(currentInteraction.questions)) { block in
+            ForEach(ReadQuestions.parse(currentInteraction)) { block in
                 if let header = block.header, !header.isEmpty {
                     Text(header).font(Theme.Font.caption).foregroundStyle(.secondary)
                 }
                 if !block.question.isEmpty {
                     Text(block.question).font(.headline)
                 }
+                if Question.hasBody(block.body), let body = block.body {
+                    Text(body).font(.footnote).foregroundStyle(.secondary)
+                }
                 ForEach(block.options) { opt in
-                    let (label, _) = QuestionOption.display(opt.label)
-                    Text(verbatim: "• \(label)").font(.footnote)
-                    if let desc = opt.description, !desc.isEmpty {
-                        Text(desc).font(.caption2).foregroundStyle(.secondary)
-                    }
+                    WatchReadOnlyChoiceRow(choice: opt)
                 }
             }
         case .plan:
@@ -949,10 +948,7 @@ struct WatchInteractionView: View {
                                 HStack(spacing: Theme.Space.sm) {
                                     Text(text).font(.footnote).lineLimit(1).minimumScaleFactor(0.8)
                                     if recommended {
-                                        Text(LocalizedStringResource("watch.recommended", defaultValue: "Pick", comment: "Tag on the recommended answer, beside it on one watch button: as short as possible")).font(.caption2.weight(.semibold)).foregroundStyle(Theme.ai)
-                                            .padding(.horizontal, 5).padding(.vertical, 1)
-                                            .background(Theme.aiTint, in: .capsule)
-                                            .fixedSize()
+                                        WatchRecommendedTag()
                                     }
                                     Spacer(minLength: 0)
                                     if picks[q.question, default: []].contains(opt.label) { Image(systemName: Theme.Icon.done) }
