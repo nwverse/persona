@@ -30,7 +30,7 @@ var authorManifest []byte
 var manifest = pluginkit.PackagedManifest(authorManifest)
 
 const extensionID = "hindsight-memory"
-const version = "0.1.16"
+const version = "0.1.17"
 
 func protocolManifest(raw []byte) []byte {
 	var fields map[string]json.RawMessage

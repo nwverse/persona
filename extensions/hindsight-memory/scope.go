@@ -83,6 +83,36 @@ func (e *engine) retainRPC(ctx context.Context, raw json.RawMessage) (any, error
 
 func topicTag(topic string) string { return "persona-topic:" + digest(topic) }
 
+// sharedOnly reports the worker/shared read grant, which can see
+// shared_with_workers records but never assistant_only or owner_only ones.
+func (a access) sharedOnly() bool {
+	return len(a.Visibility) == 1 && a.Visibility[0] == "shared_with_workers"
+}
+
+// topicAllows narrows a topic-bearing read after the strict scope, partition
+// and visibility grant has already been checked by permits. A record matches
+// when its own topic coordinate equals the requested one. On a worker/shared
+// read, a topic-less record in the global/main pool that was explicitly shared
+// with workers also matches: global shares are not owned by a project. Owner
+// reads keep strict topic matching so a direction conversation does not pull
+// unrelated global records, and the filter can never widen scope or visibility.
+func (a access) topicAllows(d documentRecord) bool {
+	if a.topic == "" || d.knowledgeTopic() == a.topic {
+		return true
+	}
+	return a.sharedOnly() && d.globalSharedWithoutTopic()
+}
+
+// globalSharedWithoutTopic reports the authoritative global/main records that
+// carry no project or direction coordinate and are explicitly shared with
+// workers. Private global records and records derived from a project, topic,
+// task or personal source do not qualify.
+func (d documentRecord) globalSharedWithoutTopic() bool {
+	return d.knowledgeTopic() == "" &&
+		d.Scope.Kind == "global" && d.Scope.ID == "main" &&
+		d.Visibility == "shared_with_workers"
+}
+
 func (d documentRecord) knowledgeTopic() string {
 	if d.Topic != "" {
 		return d.Topic
