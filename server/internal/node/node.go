@@ -617,7 +617,7 @@ type Node struct {
 	// activeAsks value for standalone and test Nodes.
 	activeAsksShared *hooks.ActiveAsks
 	outsideListed    map[string]bool // sessions last listed by claudeSessions (guarded by mu; claudebg.go)
-	outsideListGen   atomic.Uint64   // bumped when outside approval state changes so pollAgents drops stale snapshots
+	outsideListGen   atomic.Uint64   // bumped when outside approval state or the hosts change so a list built before is dropped
 
 	// dialogWait: first messages waiting for the dialog that kept them out to be answered (firstprompt.go).
 	dialogWait sync.WaitGroup
@@ -1068,8 +1068,11 @@ func (n *Node) startState(ctx context.Context, adopted []*assistantProc) {
 	if n.spool != nil {
 		n.replayed = make(chan struct{})
 		go func() {
-			if n.replaySpool(ctx, n.spool) { // notifications the manager did not take: again on this connection
+			n.replaySpool(ctx, n.spool)
+			select {
+			case <-n.stateReady: // what the manager did not take, or the last connection kept late
 				n.replay().RetryNotifications(ctx, n.spool)
+			case <-ctx.Done():
 			}
 		}()
 	}
@@ -1508,6 +1511,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		Async            bool                          `json:"async"`
 		DeferMCP         bool                          `json:"defer_mcp"` // a supervised agy start links its role before MCP and the first prompt
 		Title            *string                       `json:"title"`
+		TitlePlaceholder *bool                         `json:"title_placeholder"` // true: local tab placeholder; false: explicit title; nil: legacy peer
 		PermissionMode   string                        `json:"permission_mode"`
 		EnforceReadonly  bool                          `json:"enforce_readonly"` // hub-resolved readonly capability, independent of the legacy permission mode (Y1)
 		PlanThen         string                        `json:"plan_then"`        // session.start in plan mode: the mode after its plan (planthen.go)
@@ -1543,7 +1547,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		ClientMsgID      string                        `json:"client_msg_id"`
 		AtItemID         string                        `json:"at_item_id"` // session.fork: the reply to branch off at
 		Side             bool                          `json:"side"`       // session.fork: a side chat with text as its question (fork_side.go)
-		Lang             string                        `json:"lang"`       // session.fork with side and assistant.compact: the interface language
+		Lang             string                        `json:"lang"`       // session.fork with side, assistant.compact and session.send (Cursor's sign-in notice only): the interface language
 		Refresh          bool                          `json:"refresh"`    // launchers.models/list: ask again, not the kept list
 		CacheOnly        bool                          `json:"cache_only"` // launchers.list: read the last completed shell discovery without waiting
 		Purpose          string                        `json:"purpose"`    // launchers.models/check: assistant runs outside the Agent engine
@@ -1600,8 +1604,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 	}
 	if p.VisitorBind != "" {
-		if !p.Visitor || p.Guest != nil || p.ResumeSessionID != "" || !(method == "assistant.send" && p.NewSessionID != "" && p.SessionID == "" ||
-			method == "session.start" && p.Host == proto.HostAgy && p.SessionID != "" && p.InPane == "") {
+		if !p.Visitor || p.Guest != nil || p.ResumeSessionID != "" || !(method == "assistant.send" && p.NewSessionID != "" && p.SessionID == "" || method == "session.start" && p.Host == proto.HostAgy && p.SessionID != "" && p.InPane == "") {
 			return nil, nodekit.ErrVisitorMismatch
 		}
 		ctx = nodekit.WithVisitorBinding(ctx, p.VisitorBind)
@@ -2058,7 +2061,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		var opts sendOpts
 		_ = json.Unmarshal(params, &opts)
-		return n.side(ctx, p.SessionID, p.Text, p.Lang, opts.ClientMsgID)
+		return n.side(ctx, p.SessionID, p.Text, p.Lang, opts.ClientMsgID, p.Images)
 	}
 	// A session of a runtime (runtimes.go): the runtime answers every call about it, also for an older session it no
 	// longer lists; one whose runtime is away is refused, never resumed in a terminal as a Claude session. An
@@ -2177,7 +2180,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// Source evidence is opt-in on the very first handshake. An empty
 			// feature list cannot be upgraded by a subsequent info probe.
 			n.sourceSend.CompareAndSwap(nil, new(slices.Contains(q.ManagerFeatures, nodeproto.SourcePermissions)))
-			resident.ApplyManagerFeatures(q.ManagerFeatures, &n.managerInfoOnce, &n.managerToolVisibility, &n.managerNetTunnel, &n.managerRouteLeases, &n.managerListPatch, &n.managerGoalWait)
+			resident.ApplyManagerFeatures(q.ManagerFeatures, &n.managerInfoOnce, &n.managerToolVisibility, &n.managerNetTunnel, &n.managerRouteLeases, &n.managerListPatch, &n.managerGoalWait, n.hookOut.FirstTry())
 			n.resident.ManagerEpochs().NoteHandshake(&n.mgrEpoch, q.ManagerScope, q.ManagerEpoch, rpc.CallerEpoch(ctx))
 			n.resident.HandoverHold().ObserveHandshake(ctx, &n.mgrEpoch, n.peer, q.ManagerEpoch, rpc.CallerEpoch(ctx), q.Probation)
 			if q.RouteEpochPrefix != "" {
@@ -2903,6 +2906,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				}
 			}()
 		}
+		requestedHost := p.Host
 		if p.ResumeSessionID != "" && p.Host == "" {
 			resumeCtx, err := n.forkTerminal(n.withResumeHost(ctx, p.ResumeSessionID), p.ResumeSessionID)
 			if err != nil {
@@ -2979,12 +2983,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				return nil, err
 			}
 		}
-		tab := ""
-		if p.TabName != nil {
-			tab = *p.TabName
-		}
+		tab := runtimeextras.DerefString(p.TabName)
 		rp = runtimeStartParams{Cwd: p.Cwd, Prompt: nodekit.TaskFallback(nodekit.TaskFallback(p.Prompt, p.TaskInstructions), p.TaskAttachments), Launcher: p.Launcher, Model: p.Model, PermissionMode: p.PermissionMode,
-			Effort: p.Effort, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Orchestrator: p.Orchestrator, ModelSource: p.ModelSource, WorkspaceID: p.WorkspaceID, DesktopProjectID: p.DesktopProjectID, Resume: p.ResumeSessionID, AgentType: p.AgentType, ClientMsgID: p.ClientMsgID, Images: runtimeImages, RequireLauncher: p.RequireLauncher, DeferMCP: p.DeferMCP}
+			Effort: p.Effort, Title: runtimeextras.ExplicitRuntimeTitle(p.Title, p.TabName, p.TitlePlaceholder), PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Orchestrator: p.Orchestrator, ModelSource: p.ModelSource, WorkspaceID: p.WorkspaceID, DesktopProjectID: p.DesktopProjectID, Resume: p.ResumeSessionID, AgentType: p.AgentType, ClientMsgID: p.ClientMsgID, Images: runtimeImages, RequireLauncher: p.RequireLauncher, DeferMCP: p.DeferMCP}
 		if (isDesktopLauncher(p.Launcher) || isCodexAppLauncher(p.Launcher)) &&
 			strings.TrimSpace(p.Prompt) == "" && strings.TrimSpace(p.TaskAttachments) == "" {
 			// Platform instructions configure a task; they are not a desktop conversation's first message.
@@ -3028,6 +3029,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 			work.runtime, work.runtimeModel = h, cmp.Or(rp.Model, model)
 		}
+		if p.ResumeSessionID == "" && rp.SessionID != "" {
+			if err := n.checkReadonlySessionIDReplayRoute(ctx, p.Host, p.Launcher, p.AgentType, rp.SessionID); err != nil {
+				return nil, err
+			}
+		}
 		if p.VisitorRuntime != "" && (isDesktopLauncher(p.Launcher) || isCodexAppLauncher(p.Launcher) || p.VisitorRuntime == opencodeRuntimeID) {
 			return nil, nodekit.ErrVisitorMismatch
 		}
@@ -3069,8 +3075,20 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				return n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 			}
 		}
-		if err := n.checkStartHost(p.Host); err != nil {
-			return nil, err
+		startHostErr := n.checkStartHost(p.Host)
+		if method == "session.start" && p.ResumeSessionID != "" {
+			if err := n.checkReadonlyResumeHost(requestedHost, p.ResumeSessionID); err != nil {
+				return nil, err
+			}
+		}
+		if startHostErr != nil && !(p.Host == proto.HostAgy && p.ResumeSessionID != "" && runtimeextras.ReadonlyResumeHostMatchesAgy(n.enforcedReadonlyRuntimeOf(p.ResumeSessionID))) {
+			return nil, startHostErr
+		}
+		if method == "session.start" && p.ResumeSessionID != "" {
+			if s, instead, err, handled := n.runtimeResume(withStartHost(ctx, p.Host), rp); handled {
+				res, err := n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
+				return withInstead(res, err, instead)
+			}
 		}
 		ctx = withStartHost(ctx, p.Host)
 		if _, ok := engineRuntimes[n.startKind(ctx)]; ok { // the start's host is a runtime (Paseo): it is its (runtimecontrol.go)
@@ -3474,7 +3492,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 					}
 					// The assistant branch returns before sendCompacting, so carry compact_if_full into assistantSend.
 					msgCtx = runtimeextras.WithAgyMigrateAuthMode(compactbeforeinput.WithExplicit(msgCtx, opts.CompactIfFull), params)
-					_, err := n.assistantSend(withStoppedBackgroundTasks(withSkillOwner(msgCtx, p.SkillOwner), p.StoppedBackgroundTasks), p.SessionID, assistantCwd, p.Launcher, p.Text, p.Images, "", p.Effort, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, Visitor: p.Visitor, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: interject, Interactive: p.Interactive, TUISubmitConfirm: p.TUISubmitConfirm}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions).withSessionProfile(p.SessionProfile, p.SystemPrompt))
+					_, err := n.assistantSend(withStoppedBackgroundTasks(withSkillOwner(cursor.WithNoticeLang(msgCtx, i18n.Lang(p.Lang)), p.SkillOwner), p.StoppedBackgroundTasks), p.SessionID, assistantCwd, p.Launcher, p.Text, p.Images, "", p.Effort, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, Visitor: p.Visitor, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: interject, Interactive: p.Interactive, TUISubmitConfirm: p.TUISubmitConfirm}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions).withSessionProfile(p.SessionProfile, p.SystemPrompt))
 					return err
 				}
 				if err := runtimeextras.ApplyAgyNativeMigrateFromContext(runtimeextras.WithAgyMigrateAuthMode(ctx, params), false, true, nil); err != nil {
@@ -4450,14 +4468,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if n.assistantPrepared == nil {
 			n.assistantPrepared = map[string]assistantPrepareState{}
 		}
-		var guidedReference string
-		if a.Space == nil {
-			guidedReference = a.SupervisionReference
-		}
+		guidedReference, supervisionReference := nodekit.GuidedReferenceFor(a.Space != nil, a.PromptProfile, a.SupervisionReference)
 		n.assistantPrepared[key] = assistantPrepareState{connectors: a.Connectors, clis: a.CLIs, workGuide: a.WorkGuideMD != "", workGuideFeatures: a.WorkGuideFeatures,
-			guidedReference: guidedReference,
-			settingsSkill:   a.SettingsV2 == nil || *a.SettingsV2,
-			trackKind:       trackKindValue(a.TrackKind), categories: prepCats, categoriesKnown: prepCatsKnown, mcpMounts: a.MCPMounts,
+			guidedReference: guidedReference, supervisionReference: supervisionReference,
+			settingsSkill: a.SettingsV2 == nil || *a.SettingsV2,
+			trackKind:     trackKindValue(a.TrackKind), categories: prepCats, categoriesKnown: prepCatsKnown, mcpMounts: a.MCPMounts,
 			direct: a.Space == nil && a.PromptProfile == nodekit.PromptProfileDirect}
 		n.mu.Unlock()
 		var need []string
@@ -4495,11 +4510,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			if err != nil {
 				return nil, err
 			}
-			md := []byte(nodeassistant.SpaceInstructions(a.ClaudeMD, spaceMD))
-			for _, name := range []string{"CLAUDE.md", "AGENTS.md"} {
-				if err := nodeassistant.WriteIfChanged(filepath.Join(dir, name), md); err != nil {
-					return nil, err
-				}
+			md := nodeassistant.SpaceInstructions(a.ClaudeMD, spaceMD)
+			if err := nodeassistant.WriteAssistantInstructionFiles(dir, md, md); err != nil {
+				return nil, err
 			}
 			return map[string]any{"cwd": dir, "plugin_skills_need": need, "space_md_digest": spacedocadapt.Read(spaceMD).Digest}, nil
 		}
@@ -4524,7 +4537,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		if err := nodekit.WriteSupervisionReference(dir, a.PromptProfile, a.SupervisionReference, nodeassistant.WriteIfChanged); err != nil {
-			if guidedReference == "" {
+			if a.PromptProfile == nodekit.PromptProfileDirect {
 				return nil, err
 			}
 			n.logf("assistant: guided supervision reference unavailable, keeping inline instructions: %v", err)

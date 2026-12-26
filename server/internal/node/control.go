@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	codexcli "github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -267,10 +268,8 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			return nil, err
 		}
 	}
-	if backend := localws.LaunchFrom(ctx); backend != nil && codex && !codexModeIsReadOnly(mode) {
-		for _, repo := range backend.Repositories() {
-			argv = append(argv, "--add-dir", repo.CommonDir)
-		}
+	if backend := localws.LaunchFrom(ctx); backend != nil && codex && !execution.EnforceReadonly {
+		argv = codexcli.WorktreeArgs(argv, mode, backend.Repositories(), codexValueFlags)
 	}
 	if codex && execution.SecretTicket != "" { // Codex would start without the values (secretenv.go)
 		return nil, refusal(secretEnvAgentCode, secretEnvAgentText, nil)
@@ -980,7 +979,7 @@ func (n *Node) workspaceFor(ctx context.Context, launch host.Launcher, cwd strin
 // engines.changed), other than missing: what an engine_missing refusal offers to switch to. Nothing is probed here.
 func (n *Node) otherAvailableEngines(missing string) []string {
 	var others []string
-	for _, id := range proto.AvailableEngineHosts(n.engRep.found()) {
+	for _, id := range proto.AvailableEngineHosts(n.engRep.Found()) {
 		if id != missing {
 			others = append(others, id)
 		}

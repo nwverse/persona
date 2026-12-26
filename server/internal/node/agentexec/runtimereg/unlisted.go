@@ -5,9 +5,9 @@ import (
 	"time"
 )
 
-// UnlistedMax bounds what one runtime may name: more than a week of anyone's
+// unlistedMax bounds what one runtime may name: more than a week of anyone's
 // archived sessions.
-const UnlistedMax = 2000
+const unlistedMax = 2000
 
 // UnlistedKeep is how long what a runtime named stands once it is gone, and the
 // rows it listed whose conversation is a transcript here (away rows): as long
@@ -27,16 +27,16 @@ type unlistedOf struct {
 type Unlisted = unlistedOf
 
 // UnlistedSet builds the set of valid Claude session ids a push names, keeping
-// the last UnlistedMax of them (a runtime naming more than fit says which
+// the last unlistedMax of them (a runtime naming more than fit says which
 // matter most last). nil when it names none.
 func UnlistedSet(ids []string, validID func(string) bool) map[string]bool {
 	var out map[string]bool
-	for i := len(ids) - 1; i >= 0 && len(out) < UnlistedMax; i-- {
+	for i := len(ids) - 1; i >= 0 && len(out) < unlistedMax; i-- {
 		if !validID(ids[i]) {
 			continue
 		}
 		if out == nil {
-			out = make(map[string]bool, min(len(ids), UnlistedMax))
+			out = make(map[string]bool, min(len(ids), unlistedMax))
 		}
 		out[ids[i]] = true
 	}
@@ -73,19 +73,6 @@ func SetChanged(old, m map[string]bool) bool {
 // (Gone zero) or within UnlistedKeep of the last departure.
 func Retained(u Unlisted, id string, now time.Time) bool {
 	return u.Set[id] && (u.Gone.IsZero() || now.Sub(u.Gone) <= UnlistedKeep)
-}
-
-// PruneExpired drops runtime entries whose departure is past the keep window,
-// returning the runtime ids removed.
-func PruneExpiredUnlisted(unlisted map[string]Unlisted, now time.Time) []string {
-	var removed []string
-	for id, u := range unlisted {
-		if !u.Gone.IsZero() && now.Sub(u.Gone) > UnlistedKeep {
-			delete(unlisted, id)
-			removed = append(removed, id)
-		}
-	}
-	return removed
 }
 
 // AllTranscripts unions every retained runtime's named transcript set,

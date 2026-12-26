@@ -81,37 +81,6 @@ type keptRecord = federation.KeptRecord
 // topologyView is the current lock-free routing picture; nil while the mesh is not running.
 func (h *Hub) topologyView() *federation.TopologyView { return h.mesh.view.Load() }
 
-// meshView projects topologyView for legacy callers (sharing_host.go) that
-// inspect hubs and reachableIDs directly. New callers should use topologyView.
-type meshView struct {
-	view *federation.TopologyView
-	hubs map[string]*viewHub
-}
-
-type viewHub struct {
-	rec       *hubRecord
-	reachable bool
-}
-
-func (v *meshView) reachableIDs() []string {
-	if v == nil {
-		return nil
-	}
-	return v.view.ReachableIDs()
-}
-
-func (h *Hub) meshView() *meshView {
-	v := h.topologyView()
-	if v == nil {
-		return nil
-	}
-	hubs := make(map[string]*viewHub, v.Len())
-	for id, vh := range v.AllHubs {
-		hubs[id] = &viewHub{rec: vh.Rec, reachable: vh.Reachable}
-	}
-	return &meshView{view: v, hubs: hubs}
-}
-
 // meshTouch schedules this hub's record to be built and, when it changed, sent.
 func (h *Hub) meshTouch() { h.peerComponent().MeshTouch() }
 

@@ -475,14 +475,15 @@ type FeishuRecalled struct {
 
 // FeishuFeatures are the Feishu bot's switches (settings bots.feishu, the hub's with its credentials).
 type FeishuFeatures struct {
-	Main     bool `json:"main"`
-	Cards    bool `json:"cards"`
-	AllCards bool `json:"all_cards"`
-	Pushes   bool `json:"pushes"`
-	Sync     bool `json:"sync"`
-	Agents   bool `json:"agents"`
-	Reports  bool `json:"reports"` // the main conversation's tasks are told in the chat (#2768)
-	Board    bool `json:"board"`   // /tasks keeps one standing "waiting for you" card, edited in place (#6052)
+	Main         bool `json:"main"`
+	Cards        bool `json:"cards"`
+	PersonaCards bool `json:"persona_cards"`
+	AllCards     bool `json:"all_cards"`
+	Pushes       bool `json:"pushes"`
+	Sync         bool `json:"sync"`
+	Agents       bool `json:"agents"`
+	Reports      bool `json:"reports"` // the main conversation's tasks are told in the chat (#2768)
+	Board        bool `json:"board"`   // /tasks keeps one standing "waiting for you" card, edited in place (#6052)
 	// Workbench: /home, /today and /inbox, the standing board drawn as a pinned home card, a workbench button on every
 	// card, a permission field in /start and the companion bots' hooks (#1961).
 	Workbench bool `json:"workbench"`
@@ -582,8 +583,8 @@ type InteractionAnnounced struct {
 	Interaction proto.Interaction `json:"interaction"`
 }
 
-// InteractionEnded is interaction.ended's params: Resolution when it was answered (how, for its cards), nil when it
-// ended otherwise (withdrawn, expired, answered and gone).
+// InteractionEnded is interaction.ended's params: Resolution when it was answered (how, for its cards) or put away
+// (proto.DismissedUnreadable), nil when it ended otherwise (withdrawn, expired, answered and gone).
 type InteractionEnded struct {
 	Interaction proto.Interaction `json:"interaction"`
 	Resolution  *proto.Resolution `json:"resolution,omitempty"`

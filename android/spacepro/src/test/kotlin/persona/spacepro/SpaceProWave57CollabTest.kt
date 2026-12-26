@@ -40,7 +40,7 @@ class SpaceProWave57CollabTest {
             settingsValue = settingsValue.copy(enabled = enabled)
             settingsValue
         }
-        var conversationsHandler: suspend () -> ExtensionMessagingConversationPage = {
+        var conversationsHandler: suspend (String?) -> ExtensionMessagingConversationPage = {
             ExtensionMessagingConversationPage(
                 conversations = listOf(ExtensionMessagingConversation(id = "g1", name = "Architecture")),
             )
@@ -63,7 +63,7 @@ class SpaceProWave57CollabTest {
         override suspend fun settings() = settingsHandler()
         override suspend fun setEnabled(enabled: Boolean) = setEnabledHandler(enabled)
         override suspend fun sources() = ExtensionMessagingSources()
-        override suspend fun conversations(cursor: String?) = conversationsHandler()
+        override suspend fun conversations(cursor: String?) = conversationsHandler(cursor)
         override suspend fun create(input: CollabCreate) = detailHandler(GroupID("new"))
         override suspend fun detail(group: GroupID) = detailHandler(group)
         override suspend fun send(group: GroupID, message: ExtensionMessagingOutgoing) = ExtensionMessagingSendReceipt()
@@ -93,7 +93,7 @@ class SpaceProWave57CollabTest {
         // Mid-stop refresh cannot overwrite stopped state.
         val started = CompletableDeferred<Unit>()
         val gate = CompletableDeferred<Unit>()
-        fake.conversationsHandler = {
+        fake.conversationsHandler = { _ ->
             started.complete(Unit)
             gate.await()
             ExtensionMessagingConversationPage(conversations = listOf(ExtensionMessagingConversation(id = "stale", name = "Stale")))
@@ -107,7 +107,7 @@ class SpaceProWave57CollabTest {
         assertFalse(coordinator.state.value.loading)
 
         // Domain 404 codes (collab_off / no_manager) do not flip supported to false.
-        fake.conversationsHandler = { throw HubFailure(HubError.Server, status = 404, code = "collab_off") }
+        fake.conversationsHandler = { _ -> throw HubFailure(HubError.Server, status = 404, code = "collab_off") }
         coordinator.refresh()
         assertTrue(coordinator.state.value.supported)
         assertFalse(coordinator.state.value.isEnabled)
@@ -168,7 +168,7 @@ class SpaceProWave57CollabTest {
         }
         val reloadStarted = CompletableDeferred<Unit>()
         val reloadGate = CompletableDeferred<Unit>()
-        fake.conversationsHandler = {
+        fake.conversationsHandler = { _ ->
             reloadStarted.complete(Unit)
             reloadGate.await()
             ExtensionMessagingConversationPage()
@@ -205,7 +205,7 @@ class SpaceProWave57CollabTest {
 
         // Read-only settings block startRoundtable and stopRun, and wire 403 maps to ERROR_READ_ONLY.
         fake.settingsValue = CollabSettings(enabled = true, writable = false)
-        fake.conversationsHandler = { ExtensionMessagingConversationPage() }
+        fake.conversationsHandler = { _ -> ExtensionMessagingConversationPage() }
         coordinator.refresh()
         assertFalse(coordinator.startRoundtable(GroupID("g1"), "Valid topic"))
         assertEquals(SpatialCollabPolicy.ERROR_READ_ONLY, coordinator.state.value.errorKey)
@@ -215,6 +215,72 @@ class SpaceProWave57CollabTest {
             HubFailure(HubError.Server, status = 403, code = "messaging_write_needs_device"),
         )
         assertEquals(SpatialCollabPolicy.ERROR_READ_ONLY, wireKey)
+    }
+
+    @Test
+    fun refreshPagesAllConversationsAndReconcilesOpenGroupDetail() = runBlocking {
+        val fake = FakeCollabTransport()
+        val seenCursors = mutableListOf<String?>()
+        fake.conversationsHandler = { cursor ->
+            seenCursors += cursor
+            when (cursor) {
+                null -> ExtensionMessagingConversationPage(
+                    conversations = listOf(ExtensionMessagingConversation(id = "g1", name = "Page 1")),
+                    nextCursor = "cursor-2",
+                )
+                "cursor-2" -> ExtensionMessagingConversationPage(
+                    conversations = listOf(ExtensionMessagingConversation(id = "g2", name = "Page 2")),
+                    nextCursor = "cursor-2", // Repeated cursor must terminate cleanly.
+                )
+                else -> ExtensionMessagingConversationPage()
+            }
+        }
+        var currentRun: GroupRun? = GroupRun(
+            id = GroupRunID("r1"),
+            groupId = GroupID("g1"),
+            topic = "Sync",
+            status = GroupRunStatus.Running,
+            currentRound = 1,
+        )
+        fake.detailHandler = { gid ->
+            CollabDetail(
+                group = CollabGroup(id = gid, name = if (gid.raw == "g1") "Page 1" else "Page 2"),
+                members = emptyList(),
+                messages = emptyList(),
+                activeRun = if (gid.raw == "g1") currentRun else null,
+            )
+        }
+        val coordinator = SpatialCollabCoordinator({ fake }, { 1L })
+        coordinator.refresh()
+        assertEquals(listOf("g1", "g2"), coordinator.state.value.conversations.map { it.id })
+        assertEquals(listOf(null, "cursor-2"), seenCursors)
+
+        // Open g1 while run is active, then transition run externally to Converged and refresh.
+        assertTrue(coordinator.openGroup(GroupID("g1")))
+        assertEquals(GroupRunStatus.Running, coordinator.state.value.activeRun?.status)
+
+        currentRun = null
+        coordinator.refresh()
+        assertEquals(GroupID("g1"), coordinator.state.value.selectedGroupId)
+        assertNull(coordinator.state.value.activeRun)
+
+        // Concurrent openGroup(g2) during refresh must not be clobbered by g1's older detail.
+        val detailStarted = CompletableDeferred<Unit>()
+        val detailGate = CompletableDeferred<Unit>()
+        fake.detailHandler = { gid ->
+            if (gid.raw == "g1") {
+                detailStarted.complete(Unit)
+                detailGate.await()
+            }
+            CollabDetail(group = CollabGroup(id = gid, name = gid.raw), members = emptyList(), messages = emptyList(), activeRun = null)
+        }
+        val refreshJob = async { coordinator.refresh() }
+        detailStarted.await()
+        assertTrue(coordinator.openGroup(GroupID("g2")))
+        detailGate.complete(Unit)
+        refreshJob.await()
+        assertEquals(GroupID("g2"), coordinator.state.value.selectedGroupId)
+        assertEquals(GroupID("g2"), coordinator.state.value.activeDetail?.group?.id)
     }
 
     @Test

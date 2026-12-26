@@ -327,6 +327,7 @@ func (h *Hub) waitClientOp(w http.ResponseWriter, r *http.Request, op *db.Client
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
+		op = clientop.Converge(ctx, h.store, op, time.Now())
 		switch op.State {
 		case "done", "failed":
 			var result clientOpResult
@@ -395,12 +396,7 @@ func (h *Hub) getClientOp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The reconciliation marker belongs only to the stored receipt.
-	var res clientOpResult
-	if op.Kind == "assistant_start" && op.State == "unknown" && json.Unmarshal(op.Result, &res) == nil && res.ReconcileStart {
-		res.ReconcileStart = false
-		op.Result, _ = json.Marshal(res)
-	}
-	writeJSON(w, clientop.WithModelInput(r.Context(), h.store, op, h.requestLang(r)))
+	writeJSON(w, clientop.ReadView(r.Context(), h.store, op, h.requestLang(r), time.Now()))
 }
 
 // clientOpsCleanupEvery bounds the periodic client_ops cleanup (var for tests).

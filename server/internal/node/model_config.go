@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -22,6 +23,7 @@ type modelExecution struct {
 	modelswitch.Execution
 	startEcho       *echoRecord
 	taskSpace       *taskSpace
+	opening         *nodeassistant.OpeningRecord
 	launcherGuessed bool
 	supervision     bool // the turn is the manager's supervision delivery identity (message_source "supervision"); protects recovery and cancellation
 }
@@ -106,9 +108,6 @@ func (n *Node) catalogFingerprint(launcher string) string {
 func modelStartKey(l proto.ManagedLauncher, model string) []byte {
 	return modelswitch.ModelStartKey(l, model)
 }
-func modelStartEnv(l proto.ManagedLauncher, model string) (map[string]string, int) {
-	return modelswitch.ModelStartEnv(l, model)
-}
 func (n *Node) processKeyDiff(launcher string, before, after modelExecution) string {
 	b, a := fingerprintFields(before, false), fingerprintFields(after, false)
 	if b.Fingerprint != a.Fingerprint {
@@ -186,24 +185,14 @@ func resolveRouterSessionState(p assistantwire.SessionProfile, s string, e bool)
 func resolveRouterMode(r bool, m string, e bool) (string, error) {
 	return modelswitch.ResolveRouterMode(r, m, e)
 }
-
-var (
-	modelCommand  = modelswitch.ModelCommand
-	modelOutcome  = modelswitch.ModelOutcome
-	modelRecorded = modelswitch.ModelRecorded
-)
+func modelCommand(model string) (string, error) { return modelswitch.ModelCommand(model) }
 
 type (
-	modelUnconfirmed = modelswitch.ModelUnconfirmed
-	pendingModel     = modelswitch.PendingModel
-	awaitedModel     = modelswitch.AwaitedModel
+	pendingModel = modelswitch.PendingModel
+	awaitedModel = modelswitch.AwaitedModel
 )
 
-const (
-	modelRecordMost = modelswitch.ModelRecordMost
-	pendingModelTTL = modelswitch.PendingModelTTL
-	awaitedModelTTL = modelswitch.AwaitedModelTTL
-)
+const pendingModelTTL = modelswitch.PendingModelTTL
 
 // modelLook stays root-owned because white-box tests shorten the same variable
 // the setModel poll loop reads.

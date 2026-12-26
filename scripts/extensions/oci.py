@@ -121,6 +121,11 @@ class Registry:
         if credential and not username:
             raise ValueError("registry username is required")
 
+    def _http_error(self, action, status):
+        if not self.credential and status in (401, 403):
+            return ValueError("%s (HTTP %s: package may be private or not yet public)" % (action, status))
+        return ValueError("%s (HTTP %s)" % (action, status))
+
     def authorize(self):
         # Fixed HTTPS endpoint and exact scope, not a server-supplied challenge/realm.
         scope = "repository:" + self.path + (":pull,push" if self.credential else ":pull")
@@ -131,7 +136,7 @@ class Registry:
             headers["Authorization"] = "Basic " + basic
         status, _, body = self.transport("GET", url, headers, limit=1024 * 1024)
         if status != 200:
-            raise ValueError("OCI token request failed (HTTP %s)" % status)
+            raise self._http_error("OCI token request failed", status)
         self.token = catalog.loads(body).get("token")
         if not isinstance(self.token, str) or not self.token:
             raise ValueError("OCI token response is missing token")
@@ -160,7 +165,7 @@ class Registry:
         if status == 404:
             raise Missing()
         if status not in (200, 201, 202, 204):
-            raise ValueError("OCI %s failed (HTTP %s)" % (method, status))
+            raise self._http_error("OCI %s failed" % method, status)
         return response_headers, body
 
     def read_manifest(self, ref):

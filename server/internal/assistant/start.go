@@ -78,9 +78,9 @@ func (s *Service) claudeMD(ctx context.Context, here string, larkCLI bool) strin
 	return prompts.RenderAssistantClaudeMD(s.assistantPrompt(ctx, here, larkCLI, s.settings(ctx)))
 }
 
-func (s *Service) automaticCompactPolicy(ctx context.Context, language string) prompts.AutoCompact {
+func (s *Service) automaticCompactPolicy(ctx context.Context) prompts.AutoCompact {
 	c := assistantsettings.ReadCompact(ctx, s.store())
-	return prompts.AutoCompact{CompactMode: c.Mode, CompactCustom: c.Custom, CompactSizeClause: prompts.CompactSizeClause(language, c.MaxBytes)}
+	return prompts.AutoCompact{CompactMode: c.Mode, CompactCustom: c.Custom}
 }
 
 func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool, settings Settings) prompts.AssistantClaudeMD {
@@ -90,7 +90,7 @@ func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool
 		KnowledgeDir: s.knowledge.Dir(), LarkCLI: larkCLI, Language: answerLanguage(hello.Locale), VisualAnswersDensity: assistantsettings.VisualAnswersDensityMode(settings.VisualAnswersDensity),
 		BackgroundSupervisor: s.backgroundOn(settings), UrgentCall: s.urgentcall().Prompt(ctx),
 		CollaborationRoles: settings.collaborationRolesOn(), SOTAToolSurface: s.sotaToolSurfaceOn(ctx), WriteBoundary: !s.commandGate.Features().Boundary().IsZero(),
-		PromptRuntimeSlim: settings.promptRuntimeSlimOn(), Direct: settings.directPromptOn(), AutoMemoryOff: hello.Assistant.AutoMemoryOff, CompactMode: compact.Mode, CompactCustom: compact.Custom, CompactSizeClause: prompts.CompactSizeClause(answerLanguage(hello.Locale), compact.MaxBytes)}
+		PromptRuntimeSlim: settings.promptRuntimeSlimOn(), Direct: settings.directPromptOn(), AutoMemoryOff: hello.Assistant.AutoMemoryOff, CompactMode: compact.Mode, CompactCustom: compact.Custom}
 	phoneTools := s.phoneTools(ctx)
 	phoneNames := make([]string, len(phoneTools))
 	for i, tool := range phoneTools {
@@ -182,7 +182,7 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 	// The digest of the hub's own part lets the extensions' data instructions ride along when it changes (the
 	// conversation restarts for it anyway) instead of restarting it on their own (extmgr extension_assistant_data.go).
 	pluginParams := map[string]any{"machine_id": machine}
-	var own, onDemand, viewsGuide, supervisionRef string
+	var own, onDemand, viewsGuide, supervisionRef, promptProfile string
 	var nonClaude nodeproto.AssistantInstructionVariants
 	settings := s.settings(ctx)
 	if tmpl == trackTemplateAssistant {
@@ -194,9 +194,8 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 		nonClaude = instprep.RenderInstructionVariants(d, workGuide)
 		sum := sha256.Sum256([]byte(own))
 		pluginParams["base_digest"] = hex.EncodeToString(sum[:16])
-		if d.Direct || d.PromptRuntimeSlim && !settings.autonomousOn() {
-			supervisionRef = prompts.RenderSupervisionReference(settings.supervisionParts(supervisionrole.RoleMain()))
-		}
+		supervisionRef = prompts.RenderSupervisionReference(settings.supervisionParts(supervisionrole.RoleMain()))
+		promptProfile = assistantsettings.PromptProfileFor(d.Direct, d.PromptRuntimeSlim && !settings.autonomousOn())
 	}
 	if err := s.appCall(ctx, AppPlugins, PluginsAssistant, pluginParams, &plugins); err != nil {
 		return "", false, err
@@ -248,7 +247,7 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 		inboxreconcile.ObserveMounts(ctx, began)
 		skillPins = s.fleet.telemetry.PinnedSkills(ctx, tmpl == trackTemplateSpace, s.lang(ctx).Name())
 	}
-	given := preparedState{md: md, supervisionRef: supervisionRef, skills: digests, nodeVersion: node.Version, workGuide: assembled.WorkGuideMD() != "", workGuideFeatures: workGuideFeatures,
+	given := preparedState{md: md, supervisionRef: supervisionRef, promptProfile: promptProfile, skills: digests, nodeVersion: node.Version, workGuide: assembled.WorkGuideMD() != "", workGuideFeatures: workGuideFeatures,
 		viewsGuide: assembled.ViewsGuideMD() != "", deny: string(denyKey), extGuidesDigest: prepExt.GuidesDigest(),
 		trackKind: kind, categories: strings.Join(prepCats, ","), categoriesKnown: floorKnown, mcpRevision: mounts.Revision, pinnedSkills: len(skillPins.Names) > 0,
 		settingsSkillDefault: ok && nodes.NodeAnnounced(machine, nodeproto.AssistantSettingsSkillDefault)}
@@ -275,8 +274,8 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 	}
 	if supervisionRef != "" {
 		params["supervision_reference"] = supervisionRef
-		if settings.directPromptOn() {
-			params["prompt_profile"] = assistantsettings.PromptProfileDirect
+		if promptProfile != "" {
+			params["prompt_profile"] = promptProfile
 		}
 	}
 	// Older nodes read only claude_md, so they retain every complete instruction. New nodes select each compact
@@ -344,12 +343,10 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 	return prep.Cwd, true, nil
 }
 
-// preparedState is what prepareSpaceIf gave a node for a directory: the CLAUDE.md, the plugin skills (skillDigests),
-// built-in guide selection, denied track directories (trackDenyDirs, as JSON), and the track's kind and categories.
-// The node build and settings skill default can change even when the instructions stay the same.
+// preparedState is what prepareSpaceIf gave a node for a directory.
 type preparedState struct {
 	md, skills, deny, nodeVersion string
-	supervisionRef                string // Full main policy for direct or slim guided instructions.
+	supervisionRef, promptProfile string // Full main policy and prompt profile for .persona-supervision.md and guided slim.
 	settingsSkillDefault          bool
 	mcpRevision                   string
 	pinnedSkills                  bool
@@ -370,7 +367,6 @@ func skillDigests(raw json.RawMessage) (string, bool) { return instprep.SkillDig
 const instructionsEvery = time.Minute
 
 // instructionsLoop refreshes instructions at startup and while conversations stay open (#3235).
-// The node reloads changed instructions on the next idle message (assistantProc.instructionsStale).
 func (s *Service) instructionsLoop(ctx context.Context) {
 	t := time.NewTicker(instructionsEvery)
 	defer t.Stop()
@@ -716,13 +712,9 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 	} else if (p.Runtime != "" || p.Channel != "") && p.GuestTools == nil && !p.TaskExecution {
 		s.models().KeepStartRoutePick(ctx, &sess, p.Runtime, p.Channel, p.Model, p.Effort)
 	}
-	if startup := ctx.Value(supervisionStartup{}); startup != nil && sess.SessionID != "" {
-		if role, ok := startup.(supervisionrole.Role); ok {
-			// The node has accepted both the compact policy and this id. Record that exact baseline before any follow-up
-			// can find the new process working; a pre-id record could not identify the process it belonged to.
-			if err := s.recordAcceptedSupervisionRole(context.WithoutCancel(ctx), machine, sess.SessionID, role); err != nil {
-				s.logf("record accepted assistant supervision role: %v", err)
-			}
+	if role, ok := s.supervisionPolicyOf().AcceptedStartRole(ctx.Value(supervisionStartup{}), params); ok && sess.SessionID != "" {
+		if err := s.recordAcceptedSupervisionRole(context.WithoutCancel(ctx), machine, sess.SessionID, role); err != nil {
+			s.logf("record accepted assistant supervision role: %v", err)
 		}
 	}
 	if res.CodexTitle && p.GuestTools == nil && !p.Untitled && sess.SessionID != "" {
@@ -1147,11 +1139,7 @@ func (s *Service) startMainLocked(ctx context.Context, p StartParams) (proto.Ses
 			}
 		} else if err := s.models().ModelPickRefusal(ctx, s.settings(ctx).MachineID, carried.Launcher, s.models().RequestCtxLang(ctx), true); err != nil {
 			// Ordinary carried picks keep the existing one-refusal behavior. An external choice is retained for retry.
-			s.dropCarriedPick(ctx, handoff)
-			if !models.StoredPickRefused(err) {
-				err = models.RefusePick(http.StatusBadRequest, err) // it can't run assistant chats
-			}
-			return proto.Session{}, err
+			return proto.Session{}, models.HandleCarriedPickRefusal(err, func() { s.dropCarriedPick(ctx, handoff) }) // it can't run assistant chats
 		}
 		p.Launcher, p.Model, p.Effort = carried.Launcher, carried.Model, carried.Effort
 	}
@@ -1989,8 +1977,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 	if err := s.putInboxPermissionMode(ctx, p.MachineID, p.SessionID, params, origin, originKnown); err != nil {
 		return nil, false, err
 	}
-	delete(params, "categories") // only the manager may attest conversation categories, including on early returns
-	delete(params, "categories_unknown")
+	startops.DropCategories(params) // only the manager may attest conversation categories, including on early returns
 	text, _ := params["text"].(string)
 	own := !contextTagRe.MatchString(text)
 	params["is_main"] = false
@@ -1998,7 +1985,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 		return nil, false, err
 	}
 	if err := s.roomRefusesSend(ctx, p.MachineID, p.SessionID, p.Lang); err != nil {
-		return nil, false, err // an ended room: 409 meeting_ended (meeting_room.go)
+		return nil, false, err // a room whose recording is not ready: 400 with its words (meetingbook)
 	}
 	if s.isGuest(ctx, p.MachineID, p.SessionID) {
 		// A guest conversation keeps what it started on: no launcher, model or mode picked for a message (the node
@@ -2018,6 +2005,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 		}
 	}
 	s.putConversationCategories(ctx, p.MachineID, p.SessionID, params)
+	params["lang"] = string(s.appLang(ctx, p.Lang)) // the node words a signed-out Cursor's turn in it; older nodes ignore it
 	// sendModel has successful early returns for native and external picks. Attach mode provenance at their common
 	// exit too; on an error the params are not sent. Inbox keeps its dedicated policy, and guests returned above.
 	inputMode, _ := params["permission_mode"].(string)
@@ -2068,7 +2056,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 		if errors.As(err, &other) {
 			return nil, false, other.RpcError(s.appLang(ctx, p.Lang)) // 409 launcher_other_kind, with the kinds for the app
 		}
-		if models.StoredPickRefused(err) {
+		if models.PassThroughPickError(err) {
 			return nil, false, err // the conversation's pick is out of scope or gone: its code goes to the app (model_pick.go)
 		}
 		return nil, false, badRequest(err, s.appLang(ctx, p.Lang)) // a typed model that is no id is the app's user's to read

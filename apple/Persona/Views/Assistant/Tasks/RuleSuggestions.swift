@@ -63,6 +63,8 @@ import PersonaWire
     /// The manager a to-do's requests name (`TodoStore.named`) and a conversation's (`AppModel.feedManager`).
     @ObservationIgnored private let named: (String) -> String?
     @ObservationIgnored private let feedManager: (String, String) -> String?
+    /// Whether an interaction card carrying a rule suggestion may be acted on (`AppModel.canActOnCard`, #42000).
+    @ObservationIgnored private let canAnswerInteraction: (String) -> Bool
     @ObservationIgnored private let now: () -> Date
 
     init(api: @escaping (String) -> APIClient? = { AppModel.shared.api($0) },
@@ -70,13 +72,17 @@ import PersonaWire
          changed: @escaping (Card, TodoDecisionRuleSuggestionID) -> Void = { RuleSuggestions.reread($0, answered: $1) },
          named: @escaping (String) -> String? = { TodoStore.shared.named($0) },
          feedManager: @escaping (String, String) -> String? = { AppModel.shared.feedManager(of: $0, group: $1) },
-         now: @escaping () -> Date = { .now }) {
+         now: @escaping () -> Date = { .now },
+         canAnswerInteraction: @escaping (String) -> Bool = { uid in
+             AppModel.shared.interactions[uid].map { AppModel.shared.canActOnCard($0) } ?? true
+         }) {
         self.api = api
         self.failed = failed
         self.changed = changed
         self.named = named
         self.feedManager = feedManager
         self.now = now
+        self.canAnswerInteraction = canAnswerInteraction
     }
 
     /// The live `changed`. The hub words a to-do's decision each time the to-dos are read and sends a pending card
@@ -146,6 +152,7 @@ import PersonaWire
     }
 
     private func send(_ answer: Answer, _ suggestion: TodoDecisionRuleSuggestion, card: Card, group: String) async {
+        if case .interaction(let uid, _) = card, !canAnswerInteraction(uid) { return }
         let key = Self.key(suggestion, group)
         guard suggestion.offered, sending[key] == nil, !quiet(key) else { return }
         guard let api = api(group)?.manager(manager(of: card, group: group)) else {

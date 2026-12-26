@@ -21,6 +21,23 @@ class CatalogTests(unittest.TestCase):
                    binding={path: {"bindings": ["headerPlacements"]}})
         self.assertEqual(slots.Catalog(json.dumps({"slots": [row]})).source_paths, {path})
 
+    def test_a_symbol_absent_from_the_base_can_drop_its_stale_registration(self):
+        original = slots.Catalog(catalog(OLD))
+        candidate = slots.Catalog(catalog(OLD, binding={OLD: {"containers": ["Actions"]}}))
+        before = {OLD: b"struct Actions { var body: some View { Text(\"Ready\") } }"}
+        after = {OLD: before[OLD]}
+        self.assertEqual(original.losses(candidate, before=before, after=after), [])
+
+        live = {OLD: SOURCE.encode()}
+        errors = original.losses(candidate, before=live, after=live)
+        self.assertTrue(any("builders / menu" in error and "removed managed slot" in error
+                            for error in errors), errors)
+        revived = original.losses(candidate, before=before, after=live)
+        self.assertTrue(any("builders / menu" in error and "removed managed slot" in error
+                            for error in revived), revived)
+        missing_base = original.losses(candidate, after=after)
+        self.assertIn("removed managed slot", str(missing_base))
+
 
 class SlotSourceTests(CommandCase):
     def ui(self):
@@ -613,6 +630,66 @@ class RetirementContractTests(unittest.TestCase):
                       "https://github.com/nwverse/persona/issues/34278"):
             record = ret_record(issue=issue)
             slots.Catalog(ret_catalog([self.shell], [record]))
+
+    def test_web_header_caller_and_child_retirements_lock_list_entries(self):
+        caller = "web/src/modules/health/Health.tsx"
+        child = "web/src/views/chat/RetiredChild.tsx"
+        web_row = {
+            "client": "web",
+            "surface": "conversation-header",
+            "adapter": "react",
+            "binding": {
+                "container": {
+                    "path": HEADER_PATH, "component": "Header", "element": "header",
+                    "shellHeaders": {"web/src/views/AgentsPage.tsx": "AgentsPage"},
+                },
+                "builders": {
+                    "offers": "offeredHeaderActions", "menu": ["own"],
+                    "arrays": {"web/src/views/ConversationMenuItems.tsx": {"conversationMenuItems": "own"}},
+                    "callers": [caller, "web/src/views/spaces/Space.tsx"],
+                },
+                "bindings": {
+                    "toolbar": "ChatHeaderActions", "shell": "ShellHeaderSlots", "menu": "Menu",
+                    "placements": "web/src/views/chat/conversation-header-placements.ts",
+                    "children": [child, "web/src/ui/atoms.tsx"],
+                    "renderers": {"web/src/views/assistant/AssistantChat.tsx": ["AssistantHeader"]},
+                },
+            },
+        }
+        base = slots.Catalog(json.dumps({"slots": [web_row]}))
+        caller_record = {
+            "path": caller,
+            "slots": [{"client": "web", "surface": "conversation-header", "adapter": "react",
+                       "role": "builders", "symbol": "callers"}],
+            "reason": "Legacy Health module page retired in favor of the standalone Health extension.",
+            "issue": "#41609",
+        }
+        child_record = {
+            "path": child,
+            "slots": [{"client": "web", "surface": "conversation-header", "adapter": "react",
+                       "role": "bindings", "symbol": "children"}],
+            "reason": "Retired helper child deleted along with its owning host.",
+            "issue": "#41609",
+        }
+        candidate_row = json.loads(json.dumps(web_row))
+        candidate_row["binding"]["builders"]["callers"] = ["web/src/views/spaces/Space.tsx"]
+        candidate_row["binding"]["bindings"]["children"] = ["web/src/ui/atoms.tsx"]
+        candidate = slots.Catalog(json.dumps({"slots": [candidate_row], "retirements": [caller_record, child_record]}))
+        self.assertEqual(
+            base.losses(candidate, before={caller: b"export function Health() {}", child: b"export function RetiredChild() {}"},
+                        after={caller: None, child: None}),
+            [],
+        )
+        # Without the retirement ledger, removing a caller or child still fails closed.
+        unrecorded = slots.Catalog(json.dumps({"slots": [candidate_row]}))
+        errors = base.losses(unrecorded, before={caller: b"export function Health() {}", child: b"export function RetiredChild() {}"},
+                             after={caller: None, child: None})
+        self.assertTrue(any("builders / callers / [] / " + caller in e for e in errors), errors)
+        self.assertTrue(any("bindings / children / [] / " + child in e for e in errors), errors)
+        # A live source cannot be retired by the ledger.
+        live_errors = base.losses(candidate, before={caller: b"export function Health() {}", child: b"export function RetiredChild() {}"},
+                                  after={caller: b"export function Health() {}", child: None})
+        self.assertTrue(any(caller in e and "source still exists in the merge" in e for e in live_errors), live_errors)
 
 
 class RetirementCommandTests(CommandCase):

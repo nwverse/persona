@@ -229,6 +229,21 @@ func (b *Starts) Catalog(machine, sessionID string) (catalog StartCatalog, known
 	return match.catalog, true, true
 }
 
+// HasExact reports whether an active start on machine already bound exact sessionID.
+func (b *Starts) HasExact(machine, sessionID string) bool {
+	if b == nil || machine == "" || sessionID == "" {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for start := range b.starts[machine] {
+		if start.session == sessionID {
+			return true
+		}
+	}
+	return false
+}
+
 // IsMeetingRoomCwd reports whether cwd is a meeting room conversation's working directory (<state dir>/guest-meeting/<id>).
 func IsMeetingRoomCwd(cwd string) bool {
 	if cwd == "" {

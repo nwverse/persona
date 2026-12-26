@@ -27,10 +27,11 @@ up inside ordinary words); app bundles keep the strict substring match except fo
 word tokens of the exact SHA-256-pinned, unmodified public Mermaid resource. Complete words, nonalphabetic values,
 long values and generic IP/email checks remain active there; any changed byte falls back to strict app matching.
 --whole-short also reads every gzip member and zstd frame inside a file: a Go build embeds code compressed (the runtime
-packages, server/internal/runtimepkg, are zstd tars of JavaScript, named .tar.gz; the web client's hashed assets are
+packages, server/internal/runtimepkg, are a zstd tar of JavaScript, named .tar.gz; the web client's hashed assets are
 stored gzipped), and its printable strings are noise until it is unpacked. Each is scanned like the rest of the file,
 besides the file's own bytes. zstd needs Python 3.14 or a zstd command that works. Without both, a file with a zstd
-frame fails.
+frame fails. So does a file that names an archive of runtime packages when none of what was unpacked has the files that
+name stands for: an archive in a form this check cannot read must not count as clean.
 Prints the file and the kind of hit, never the value.
 For public Go builds, narrowly scoped dependency constants are classified separately from private data. This requires
 a build with exactly the tags of server/build-tags.txt (the public marker and ts_omit_ feature tags), and unreplaced
@@ -47,6 +48,7 @@ import base64
 import datetime
 import functools
 import hashlib
+import io
 import ipaddress
 import itertools
 import json
@@ -1009,7 +1011,7 @@ def zstd_frames(data, limit=GZIP_MEMBER_LIMIT):
     start = data.find(ZSTD_MAGIC)
     while start >= 0:
         # The magic is also a constant in the code of every program that reads zstd. A frame's next byte has bit 3 clear,
-        # and none of ours names a dictionary (the two lowest bits).
+        # and none of ours names a dictionary (the two lowest bits). A runtime archive that does is reported (files_hash).
         if start + 4 < len(data) and not data[start + 4] & 0b1011:
             if zstd is not None:
                 pieces = _zstd_library_pieces(data, start, limit)
@@ -1020,6 +1022,23 @@ def zstd_frames(data, limit=GZIP_MEMBER_LIMIT):
             if unpacked := b"".join(pieces):
                 yield unpacked
         start = data.find(ZSTD_MAGIC, start + 1)
+
+
+# The archive of runtime packages a Go build embeds (server/internal/runtimepkg, archiveSuffix), by its path in the build.
+# The name ends in the first 16 hex digits of the hash of the files in it.
+RUNTIME_ARCHIVE = re.compile(rb"dist/[a-z0-9][a-z0-9._-]{0,63}-([0-9a-f]{16})[.]tar[.]gz")
+ARCHIVE_UNREAD = "an archive of runtime packages this check did not read"
+
+
+def files_hash(member):
+    """What such a name has for an unpacked member (runtimepkg.Hash): None when the member is no complete tar."""
+    try:
+        with tarfile.open(fileobj=io.BytesIO(member), mode="r:") as archive:
+            files = {entry.name: hashlib.sha256(archive.extractfile(entry).read()).hexdigest() for entry in archive if entry.isfile()}
+    except (tarfile.TarError, OSError):
+        return None
+    lines = "".join("%s\0%s\n" % (name, files[name]) for name in sorted(files))
+    return hashlib.sha256(lines.encode("utf-8", "surrogateescape")).hexdigest()[:16].encode()
 
 
 def packed_members(data, unavailable=None):
@@ -1315,7 +1334,10 @@ def main():
                         if src_depth > LZFSE_MAX_DEPTH:
                             kinds.add("unreadable lzfse stream")
                             continue
+                        unread = set(RUNTIME_ARCHIVE.findall(src))
                         for member in packed_members(src, lambda: kinds.add(ZSTD_UNREADABLE)):
+                            if unread:
+                                unread.discard(files_hash(member))
                             scan_stream((m.group(0).decode("ascii") for m in PRINTABLE.finditer(member)), generic=True)
                             if _is_lzfse_prefix(member) or member[:6] == b"bplist":
                                 gz_decoded = []
@@ -1331,6 +1353,8 @@ def main():
                                     scan_stream(_bytes_texts(decoded, private_only=True), generic=False)
                                     if holds_packed(decoded):
                                         gzip_queue.append((decoded, src_depth + 1))
+                        if unread:
+                            kinds.add(ARCHIVE_UNREAD)
                 bad += [(bundle_entry(member_path, root), k) for k in sorted(kinds)]
     for f, k in bad:
         print("%s: %s" % (f, k))

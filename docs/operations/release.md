@@ -460,7 +460,14 @@ curl -fsSL <publish.site_url>/install.sh | sh   # install to ~/.persona/bin/pers
   explicitly `missing_evidence`, never invented), requires the current compiled policy to match the HEAD projection, and runs
   a deterministic directed-graph BFS proving every evidence-complete release reaches HEAD through legal edges that never raise
   the client floor and the database floor/cutover in the same step. The coupled release-PR chain additionally validates the
-  immutable `--plan`; the ledger gate is the plan-free baseline every build path shares. The CI install harness
+  immutable `--plan`; the ledger gate is the plan-free baseline every build path shares. A stable plan pins its baseline from
+  GitHub and never reads the ledger for it. A beta plan has no pinned baseline, so the last verified ledger entry in the
+  beta's own source is its baseline: `release_pr.py` refuses to plan a beta when that entry is older than the latest published
+  stable release. To fix it, append one `verified` entry per missing stable tag, oldest first, without touching existing
+  entries: `commit` is `git rev-parse <tag>^{commit}`, `snapshot_sha256` is the SHA-256 of
+  `git show <tag>:server/internal/upgrade/testdata/release-policy.json` and `policy` is that file's content (a tag without the
+  file goes into `missing_evidence`). Update the expected tags in `server/internal/upgrade/release_graph_test.go`, merge to
+  `main`, then cut the beta from a commit that contains the entries. The CI install harness
   `scripts/ci/core-install.py` builds `v0.0.0-ci-*` packages and is not a release path, so it intentionally does not run the
   gate.
 - Build four platforms (linux / darwin × amd64 / arm64), with `-tags "$(cat server/build-tags.txt)" -trimpath -s -w`, embedding `channel=release`, build number (UTC `YYYYMMDDHHMM`) and `updateURL`

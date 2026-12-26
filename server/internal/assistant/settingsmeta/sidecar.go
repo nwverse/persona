@@ -125,7 +125,6 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	add(account, experimental, medium, "choice:inline", settings.ExtensionInstructionsModeKey)
 	add(account, advanced, medium, "choice:default", settings.CompactInstructionsModeKey)
 	add(account, advanced, medium, "empty:text", settings.CompactInstructionsCustomKey)
-	assistant(advanced, medium, "int:4096", "compact_summary_max_bytes")
 	assistant(basic, medium, on, "main_tasks_quiet", "approval_mirror_main")
 	assistant(advanced, medium, on,
 		"promise_check", "idle_auto_compact", "agy_idle_auto_compact", "kb_topics", "tool_folding",
@@ -150,6 +149,7 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	add(account, advanced, low, "none", settings.CapabilityUsageKey)
 	add(account, experimental, medium, "choice:legacy", settings.ToolSurfaceKey)
 	assistant(advanced, medium, "int:2", "max_rework_rounds")
+	add(account, advanced, high, "int:3", settings.RelayMaxHopsKey)
 	add(account, experimental, medium, "empty:object", settings.ReworkEscalationKey)
 	add(account, advanced, medium, "empty:object", settings.TerminalCooldownKey, settings.KBRewritePacingKey)
 	add(account, advanced, medium, "empty:object", settings.ReportLinesKey)

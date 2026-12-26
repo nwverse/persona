@@ -254,9 +254,8 @@ func desktopIndexFiles(dirs []string) (entries, markers []string) {
 }
 
 // readClaudeDesktopIndex reads the index under home; a file is parsed again only when it changed.
-// ReadIndexDirs reads the index from explicit data directories (the node owns
-// its test-overridable directory resolver).
-func ReadIndexDirs(dirs []string) ClaudeDesktopIndex {
+// readIndexDirs reads the index from explicit data directories.
+func readIndexDirs(dirs []string) ClaudeDesktopIndex {
 	paths, markers := desktopIndexFiles(dirs)
 	deleted, markerPaths := filterDeletedMarkers(markers)
 	x := ClaudeDesktopIndex{Visible: map[string]bool{}, Earlier: map[string][]ClaudeDesktopNow{}, About: map[string]ClaudeDesktopAbout{},
@@ -265,7 +264,7 @@ func ReadIndexDirs(dirs []string) ClaudeDesktopIndex {
 	for _, dir := range dirs {
 		if environments, err := readClaudeDesktopEnvironments(dir); err == nil {
 			for _, environment := range environments {
-				x.Environments[claudeDesktopEnvironmentID(dir, environment.AccountID, environment.ID)] = environment
+				x.Environments[EnvironmentID(dir, environment.AccountID, environment.ID)] = environment
 			}
 		}
 	}
@@ -339,7 +338,7 @@ func ReadIndexDirs(dirs []string) ClaudeDesktopIndex {
 			if e.Environment != "" {
 				accountDir := filepath.Dir(filepath.Dir(p))
 				profileDir := filepath.Dir(filepath.Dir(accountDir))
-				environment = claudeDesktopEnvironmentID(profileDir, filepath.Base(accountDir), e.Environment)
+				environment = EnvironmentID(profileDir, filepath.Base(accountDir), e.Environment)
 			}
 			x.About[e.Transcript] = ClaudeDesktopAbout{Title: e.Title, Cwd: e.Cwd, OriginCwd: e.OriginCwd, Local: e.Local, Environment: environment}
 			if e.OriginCwd != "" {
@@ -643,7 +642,7 @@ const desktopEntryGrace = 2 * time.Minute
 // DeletedTranscript is shared by offline discovery and exact transcript reads.
 // Persona-kept sessions and independent forks survive deletion in the desktop app.
 func (x ClaudeDesktopIndex) DeletedTranscript(id string, written time.Time, kept, forked bool) bool {
-	return !kept && !forked && x.Gone(id, written)
+	return !kept && !forked && x.gone(id, written)
 }
 
 // DeletedExplicit reports whether id is explicitly marked deleted by a deleted_<id> tombstone or a retained
@@ -658,7 +657,7 @@ func (x ClaudeDesktopIndex) DeletedExplicit(id string, kept, forked bool) bool {
 // so, or the index has readable entries and the transcript was last written (written) longer than desktopEntryGrace ago.
 // A local-only marker without an observed association never widens the age fallback. The caller asks only about a
 // transcript whose entrypoint is the desktop app's.
-func (x ClaudeDesktopIndex) Gone(id string, written time.Time) bool {
+func (x ClaudeDesktopIndex) gone(id string, written time.Time) bool {
 	return !x.Named[id] && (x.Deleted[id] || x.DeletedFromEntry[id] || x.Entries > 0 && time.Since(written) > desktopEntryGrace)
 }
 

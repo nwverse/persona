@@ -300,7 +300,8 @@ func planStageFrom(ctx context.Context, h ManagerHost, todoID string, p *assista
 // BlockStage records a bounded blocked receipt when a stage cannot be dispatched at all.
 func BlockStage(ctx context.Context, h ManagerHost, todoID string, p *assistantwire.RolePipeline, stageIndex int, err error) error {
 	h.Logf("task %s: stage %d handoff: %v", todoID, stageIndex+1, err)
-	in := assistantwire.RolePipelineReceipt{StageIndex: stageIndex, Kind: assistantwire.RoleReceiptBlocked, Summary: textfmt.Clip(textfmt.OneLine(err.Error()), 300)}
+	in := assistantwire.RolePipelineReceipt{StageIndex: stageIndex, Kind: assistantwire.RoleReceiptBlocked, Summary: textfmt.Clip(textfmt.OneLine(err.Error()), 300),
+		NotStarted: assistantwire.RolePipelineStartRefused}
 	var none *assistantwire.NoReadonlyAgentError
 	if errors.As(err, &none) {
 		in.NotStarted = assistantwire.RolePipelineNoReadonlyAgent

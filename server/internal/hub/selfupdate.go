@@ -108,12 +108,15 @@ type updater struct {
 	// Hooks the tests replace: run another binary in this process, start the watchdog, find the running binary,
 	// alert the phones.
 	exec func(path string) error
+	// clientPolicy is the rules clients are admitted by; nil means the compiled ones.
+	clientPolicy *hubPolicy
 	// handover asks the edge to switch to target, the update to build (a slot only, else nil); nil once this slot is
 	// released, else why the new one did not come up.
 	handover func(ctx context.Context, target string, build int64) error
 	// edgeConfirmed tells the edge the update this slot is the result of is confirmed (a slot only, else nil).
 	edgeConfirmed func()
 	edgeRefresh   func(context.Context, string) error
+	frontWait     *updateprogram.FrontWait // for the edge's replacement
 	startWatch    func(prev, pendingPath string) error
 	target        func() (string, error)
 	// self is the binary this hub runs as (runningBinary): persona-hub goes on as the persona-hub the update
@@ -193,13 +196,9 @@ func newUpdater(h *Hub) *updater {
 	u := &updater{h: h, dir: update.Dir(), client: &http.Client{Timeout: updateDownloadLimit, Transport: transport},
 		checkScheduleCh: make(chan struct{}, 1),
 		devRun:          update.DevelopmentRequest,
-		exec: func(path string) error {
-			// The sockets systemd passed go on to the new binary (listen.go): it could not listen otherwise.
-			// The hub's arguments; `hub …` when it runs as persona-hub and path is personad (update.TargetArgs).
-			return execKeepingListeners(path, append([]string{path}, update.TargetArgs(os.Args, path)...), os.Environ())
-		},
-		startWatch: updateprogram.StartWatchdog, target: ServerBinary, self: updateprogram.RunningBinary, services: systemServices(), confirmIn: updateConfirmIn, idleEvery: updateIdleEvery,
-		manualIdle: updateManualIdle, state: "idle",
+		exec:            execHubBinary,
+		startWatch:      updateprogram.StartWatchdog, target: ServerBinary, self: updateprogram.RunningBinary, services: systemServices(), confirmIn: updateConfirmIn, idleEvery: updateIdleEvery,
+		manualIdle: updateManualIdle, state: "idle", frontWait: updateprogram.NewFrontWait(h.machineName, h.logf),
 		notify: func(title, body string) {
 			h.push.send(map[string]any{"aps": map[string]any{
 				"alert": map[string]any{"title": title, "body": body}, "sound": "default", "thread-id": "hub_update",
@@ -210,8 +209,7 @@ func newUpdater(h *Hub) *updater {
 	transport.Proxy = u.proxyFor
 	if h.slot != nil {
 		u.exec = u.slotExec
-		h.slot.SetIdle(u.canHandoverIdle)
-		h.slot.SetReleaseCheck(func() error { return h.verifyIdleRoster(true) })
+		u.frontWait.WatchSlot(h.slot, u.canHandoverIdle, func() error { return h.verifyIdleRoster(true) })
 		u.handover = func(ctx context.Context, target string, build int64) error {
 			return hubedge.RunChildHandoverSwitch(ctx, h.slot, target, build, !u.forceRequested(), h.cfg != nil && h.cfg.Assistant.StartsBuiltin(),
 				func() bool { return h.bus.handover.IsHolding(busAssistant) },
@@ -276,47 +274,91 @@ func ServerBinary() (string, error) { return updateprogram.ResolveServerBinary()
 // A release without persona-hub leaves it on personad, the same build, rather than on a persona-hub the update did
 // not replace.
 // startWatchdog runs `<old binary> update-watch <pending>` in its own session, its output in update/watch.log.
-// boot runs once, first thing when the hub starts, before the config or the database: a new version that keeps
-// dying (in a service manager's restart loop) goes back after updateMaxStarts starts; an old version that finds a
-// marker for an update it is not (the watchdog or a person put it back) clears it for recording. A marker a watchdog
-// claimed and then died with (update.Unclaim) counts as the marker. It says whether this process has an update of its
-// own to confirm. Recovery failures stop startup before config/database work.
-func (u *updater) boot() (bool, error) {
-	return updateprogram.BootRecovery(updateprogram.BootDeps{
-		Dir: u.dir, Build: u.h.build.Number,
-		Text: func(name string, args ...i18n.Args) string { return su(u.h.userLang(), name, args...) },
-		Logf: u.h.logf, Rollback: u.rollback, RecoverInterrupted: u.recoverInterruptedInstall,
-		FinishPreCutoverRollback: u.finishPreCutoverRollback, RestorePrograms: u.restorePrograms,
-		MarkRolledBack:    u.markRolledBack,
-		MustConfirm:       func() { u.confirmed.Store(false) },
-		SetControlledBoot: func(p *update.Pending) { u.controlledBoot = p },
+func execHubBinary(path string) error {
+	// The sockets systemd passed go on to the new binary (listen.go): it could not listen otherwise.
+	// The hub's arguments; `hub …` when it runs as persona-hub and path is personad (update.TargetArgs).
+	return execKeepingListeners(path, append([]string{path}, update.TargetArgs(os.Args, path)...), os.Environ())
+}
+
+func execPreHubSlot(slot *hubedge.Slot, logger *log.Logger, path string) error {
+	if !slot.Serving() {
+		logger.Printf("update: starting again on %s", path)
+		os.Exit(hubedge.RespawnCode)
+	}
+	return slot.Switch(context.Background(), path, "", hubedge.KindRollback, 0)
+}
+
+// newPreHubBoot constructs the pre-Hub startup update lifecycle controller used before hub.json
+// or the database exists. It holds no Hub, Config, store, or push handle.
+func newPreHubBoot(b update.Build, logger *log.Logger, slot *hubedge.Slot) *updateprogram.Boot {
+	execFn := execHubBinary
+	if slot != nil {
+		execFn = func(path string) error { return execPreHubSlot(slot, logger, path) }
+	}
+	return updateprogram.NewBoot(updateprogram.BootOptions{
+		Dir:     update.Dir(),
+		Build:   b.Number,
+		Standby: slot != nil && slot.Standby,
+		Logf:    logger.Printf,
+		Exec:    execFn,
 	})
 }
 
-// BootRecoveryForTest runs the real startup recovery against a disposable update home; subpackage tests cannot
-// reach the unexported boot and updater. Production startup uses the same method.
-func BootRecoveryForTest(dir string, build int64) (bool, error) {
-	return (&updater{h: &Hub{build: update.Build{Number: build}, logger: log.New(io.Discard, "", 0)}, dir: dir}).boot()
+func (u *updater) rollbackDeps() updateprogram.RollbackDeps {
+	var cfgDir string
+	var logf func(string, ...any)
+	var mirrorSent func(context.Context) error
+	var onInstallStateErr func(update.Pending)
+	if u.h != nil {
+		cfgDir = configDir(u.h.cfg)
+		logf = u.h.logf
+		if u.h.push != nil {
+			mirrorSent = u.h.push.mirrorSent
+		}
+		onInstallStateErr = func(p update.Pending) {
+			if p.ControlledReady {
+				u.clearControlledProgress()
+			}
+			_ = u.admitUpdate()
+		}
+	}
+	return updateprogram.RollbackDeps{
+		Dir:               u.dir,
+		ConfigDir:         cfgDir,
+		Logf:              logf,
+		Exec:              u.exec,
+		MirrorSent:        mirrorSent,
+		OnInstallStateErr: onInstallStateErr,
+	}
 }
 
-func (u *updater) recoverInterruptedInstall(p update.Pending) (bool, error) {
-	reason := su(u.h.userLang(), "reason_went_back")
-	if u.h.build.Number == p.ToBuild {
-		if err := u.rollback(p, reason); err != nil {
-			return false, err
-		}
-		return true, nil // exec normally does not return
-	}
-	if err := u.restorePrograms(p); err != nil {
-		u.h.logf("update: interrupted installation recovery retained: %v", err)
-		return false, err
-	}
-	u.markRolledBack(p, reason)
-	update.ClearDevelopmentAdoption(u.dir, p)
-	if !u.adoptionUnresolved() {
-		u.removeDownloads(u.stagedDir(p.ToBuild))
-	}
-	return false, nil
+// boot runs startup recovery through the updateprogram Boot controller and records any controlled cutover
+// candidate on u for root tests and runtime startup flows.
+func (u *updater) boot() (bool, error) {
+	deps := u.rollbackDeps()
+	b := updateprogram.NewBoot(updateprogram.BootOptions{
+		Dir:               deps.Dir,
+		Build:             u.h.build.Number,
+		ConfigDir:         deps.ConfigDir,
+		Lang:              u.h.userLang,
+		Logf:              deps.Logf,
+		Exec:              deps.Exec,
+		MirrorSent:        deps.MirrorSent,
+		OnInstallStateErr: deps.OnInstallStateErr,
+		MustConfirm:       func() { u.confirmed.Store(false) },
+	})
+	updating, err := b.Recover()
+	u.controlledBoot = b.ControlledBoot()
+	return updating, err
+}
+
+// BootRecoveryForTest runs the real startup recovery against a disposable update home; subpackage tests cannot
+// reach the unexported boot and updater. Production startup uses the same pre-Hub Boot controller.
+func BootRecoveryForTest(dir string, build int64) (bool, error) {
+	return updateprogram.NewBoot(updateprogram.BootOptions{
+		Dir:   dir,
+		Build: build,
+	}).Recover()
 }
 
 // start loads the settings, records an update that went back, confirms one under way, removes the downloads nothing
@@ -612,10 +654,6 @@ func (u *updater) recordWithProofLocked(ctx context.Context, r updateRecord, pro
 	return u.saveLocked(ctx)
 }
 
-func (u *updater) markRolledBack(p update.Pending, reason string) {
-	updateprogram.MarkRolledBack(u.dir, p, reason, u.h.logf)
-}
-
 // recordRolledBack puts an update that went back into the history and the bad builds, once the database is there.
 func (u *updater) recordRolledBack(ctx context.Context) {
 	var rb update.RolledBack
@@ -830,8 +868,8 @@ func (u *updater) refreshEdgeWhenIdle(ctx context.Context, resume bool) {
 	if u.h.slot != nil {
 		slot = u.h.slot.Name
 	}
-	attempt := updateprogram.RefreshAttempt(ctx, resume, u.dir, ControlPath(), slot, u.h.build, u.self, u.canHandoverIdle, u.edgeConfirmed, u.edgeRefresh)
-	if err := updateprogram.WaitForRefresh(ctx, u.idleEvery, resume, u.load, u.reserveEdgeRefresh, attempt); err != nil && ctx.Err() == nil {
+	attempt := updateprogram.RefreshAttempt(ctx, resume, u.dir, ControlPath(), slot, u.h.build, u.self, u.frontWait.Watch(u.canHandoverIdle), u.edgeConfirmed, u.edgeRefresh)
+	if err := updateprogram.WaitForRefresh(ctx, u.idleEvery, resume, u.load, u.reserveEdgeRefresh, attempt, u.frontWait); err != nil && ctx.Err() == nil {
 		u.h.logf("update: edge refresh: %v", err)
 	}
 }
@@ -863,33 +901,7 @@ func (u *updater) offline(ids []string) []string {
 // rollback restores the complete transaction before recording success or
 // deleting recovery material. It returns only when restoring or exec fails.
 func (u *updater) rollback(p update.Pending, reason string) error {
-	u.h.logf("update: going back to %s: %s", p.FromVersion, reason)
-	if err := u.restorePrograms(p); err != nil {
-		u.h.logf("update: restore %s: %v", p.Prev, err)
-		return err
-	}
-	u.markRolledBack(p, reason)
-	// Keep development recovery evidence until the restored executable runs.
-	// A successful exec never returns; the old build clears the journal at boot.
-	if p.Development == nil && !u.adoptionUnresolved() {
-		u.removeDownloads(u.stagedDir(p.ToBuild))
-	}
-	// The old build reads only the hub.push_sent setting, and an exec skips the stop that writes it (push_grading.go).
-	if err := u.h.push.mirrorSent(context.Background()); err != nil {
-		u.h.logf("update: delivered pushes for %s: %v", p.FromVersion, err)
-	}
-	if err := updateprogram.RevertRuntimeReusedToolsForRollback(configDir(u.h.cfg), u.dir); err != nil {
-		u.h.logf("update: reused tools for %s: %v", p.FromVersion, err)
-	}
-	if err := u.exec(p.RunPath()); err != nil {
-		u.h.logf("update: run %s: %v", p.RunPath(), err)
-		return err
-	}
-	update.ClearDevelopmentAdoption(u.dir, p)
-	if !u.adoptionUnresolved() {
-		u.removeDownloads(u.stagedDir(p.ToBuild))
-	}
-	return nil
+	return updateprogram.Rollback(u.rollbackDeps(), p, reason)
 }
 
 // settleFailedRollback finishes an update whose rollback could not start so the serving build keeps serving, the
@@ -998,7 +1010,7 @@ func (u *updater) viewLocked(l i18n.Lang, managers []updatelayers.ManagerInput, 
 		DevelopmentProgress: u.developmentProgress, DevelopmentStarted: u.developmentStarted,
 		BackupConfig: u.developmentBackupConfigLocked, ConfigPresent: u.h.cfg != nil, ConfigDir: configDir(u.h.cfg),
 		Release: u.release, Blocked: u.blocked, Upgrade: u.upgradeStatus, UpgradeBridge: u.upgradeBridge,
-		UpgradeProblem: u.upgradeProblem,
+		UpgradeProblem: u.upgradeProblem, FrontWait: u.frontWait.View(),
 		Layers: func() *assistantwire.RedactedUpdateLayers {
 			rl := updatelayers.Redact(u.layersLocked(time.Now(), managers, nodes))
 			return &rl
@@ -1022,8 +1034,18 @@ type imageView = updateprogram.ImageView
 
 var errUpgradeRecovery = updateprogram.ErrUpgradeRecovery
 
-func (client requestClient) incompatibility(minAppBuild, minClientProtocol int) (string, error) {
-	return updateprogram.ClientIncompatibility(minAppBuild, minClientProtocol, updateprogram.BuildInfo{
+type hubPolicy = installupgrade.HubPolicy
+
+// admissionPolicy is the rules this Hub admits clients by: always its own, never a candidate's.
+func (h *Hub) admissionPolicy() hubPolicy {
+	if h.upd != nil && h.upd.clientPolicy != nil {
+		return *h.upd.clientPolicy
+	}
+	return installupgrade.RunningHubPolicy()
+}
+
+func (client requestClient) incompatibility(policy hubPolicy) (string, error) {
+	return updateprogram.ClientIncompatibility(policy, updateprogram.BuildInfo{
 		Platform: client.Platform, Channel: client.Channel, Build: client.Build,
 		ClientProtocol: client.ClientProtocol, MinHubProtocol: client.MinHubProtocol,
 	})
@@ -1073,29 +1095,11 @@ func (u *updater) admitUpdate() error {
 }
 
 func (u *updater) confirmControlled(p update.Pending) (func() error, error) {
-	store := installState(u.dir)
-	status, err := store.Inspect()
-	if err != nil {
-		return nil, err
-	}
-	if p.ControlledAttempt == "" && status.Phase() == installupgrade.NoAttempt() {
-		return nil, nil
-	}
-	if status.Phase() != installupgrade.Committed() || !updateprogram.MatchesCutoverCandidate(status, p) || p.ToBuild != u.h.build.Number {
-		return nil, installupgrade.ErrInstallState
-	}
-	return func() error { return store.Resolve(status.AttemptID()) }, nil
+	return updateprogram.ConfirmControlled(u.dir, u.h.build.Number, p)
 }
 
 func (u *updater) restorePrograms(p update.Pending) error {
-	err := installState(u.dir).RollbackPrograms(p.ControlledAttempt, func() error { return update.RestoreAll(p) })
-	if errors.Is(err, installupgrade.ErrInstallState) {
-		if p.ControlledReady {
-			u.clearControlledProgress()
-		}
-		_ = u.admitUpdate()
-	}
-	return err
+	return updateprogram.RestorePrograms(u.rollbackDeps(), p)
 }
 
 // A development attempt owns the interruptible work from reservation through

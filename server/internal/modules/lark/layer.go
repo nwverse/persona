@@ -194,8 +194,9 @@ type Host interface {
 	AskView(ctx context.Context, ix proto.Interaction) assistantwire.AskView
 	AskRoute(ctx context.Context, ix proto.Interaction) assistantwire.AskRoute
 	AskSensitive(ctx context.Context, ix proto.Interaction) bool
-	// AskDirect admits an eligible owner-decision Assistant write approval independently of all_cards.
 	AskDirect(ctx context.Context, ix proto.Interaction) bool
+	AskPersonaStarted(ctx context.Context, ix proto.Interaction) bool
+	SameMachine(a, b string) bool
 	AskState(id string) (ended, pending bool)
 	// AskStateFor binds the terminal marker and announcement to ix's exact occurrence.
 	AskStateFor(ix proto.Interaction) (ended, pending bool)
@@ -481,18 +482,21 @@ func (l *Layer) AskEnded(ix proto.Interaction, how string, inChat bool) {
 	l.chat().feishuInteractionEnded(ix, how, inChat)
 }
 
-// AskDetached: the cards ids are about to end because their node went away; they are kept for grace in case they
-// come back (AskBack).
-func (l *Layer) AskDetached(ids []string, grace time.Duration) { l.chat().feishuDetach(ids, grace) }
-
-// AskBack: ix is back on the apps after its node reconnected within grace: its card asks again.
-func (l *Layer) AskBack(ix proto.Interaction, grace time.Duration) {
-	l.chat().feishuCardBack(ix, grace)
+// AskDetached: the cards ids are about to end because their node went away, or their terminal cannot be read (reason);
+// they are kept for grace in case they come back (AskBack).
+func (l *Layer) AskDetached(ids []string, grace time.Duration, reason string) {
+	l.chat().feishuDetach(ids, grace, reason)
 }
+
+// AskBack: ix is back on the apps within its grace: its card asks again.
+func (l *Layer) AskBack(ix proto.Interaction) { l.chat().feishuCardBack(ix) }
 
 // AsksCatchUp closes the cards whose interaction is over for good; pending are the interactions up now.
 func (l *Layer) AsksCatchUp(ctx context.Context, pending map[string]proto.Interaction) {
 	l.chat().closeEndedBotCards(ctx, pending, true)
+}
+func (l *Layer) AskSessionVerified(machine string, sessionIDs []string) {
+	l.chat().feishuSessionVerified(machine, sessionIDs)
 }
 
 // AskCard and AnsweredCard are the card asking ix and the card it becomes once over, as posted: for the assistant's

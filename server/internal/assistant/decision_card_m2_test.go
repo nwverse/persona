@@ -645,7 +645,8 @@ func TestDecisionStoryFirstPostSaveFailureRetriesWithoutRestart(t *testing.T) {
 
 func TestDecisionStoryPostAskDoesNotMountOverNewerRound(t *testing.T) {
 	needsLarkLayer(t)
-	for _, kind := range []string{"resolved", "new-round"} {
+	// "old park": the caller read the to-do before the review that ended its old owner-priority park (#9564).
+	for _, kind := range []string{"resolved", "new-round", "resolved, old park", "new-round, old park"} {
 		t.Run(kind, func(t *testing.T) {
 			st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 			s, f, todo, _, _ := conclusionServiceOn(t, st, true)
@@ -653,6 +654,9 @@ func TestDecisionStoryPostAskDoesNotMountOverNewerRound(t *testing.T) {
 			s.todos.todos[todo.ID].Supervision.State = reviewNeedsUser
 			s.todos.mu.Unlock()
 			cur := todoNow(s, todo.ID)
+			if strings.HasSuffix(kind, "old park") {
+				cur.Supervision = &Supervision{State: reviewNeedsUser, Reviews: []TaskReview{{Verdict: reviewParked, WaitingOn: parkOwnerPriority}}}
+			}
 			ask := acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: time.Now().UTC(), Headline: "Proceed?", Recommend: "Approve"}
 			s.accept.asks = map[string]*acceptAsk{todo.ID: {}}
 			s.accept.loaded = true
@@ -660,7 +664,7 @@ func TestDecisionStoryPostAskDoesNotMountOverNewerRound(t *testing.T) {
 			f.answerApp(AppFeishu, FeishuPost, func(json.RawMessage) (any, error) {
 				s.accept.mu.Lock()
 				next := copyAcceptAsk(s.accept.asks[todo.ID].prepared)
-				if kind == "resolved" {
+				if strings.HasPrefix(kind, "resolved") {
 					next.AcceptedAt = time.Now().UTC()
 				} else {
 					next.AskedAt = next.AskedAt.Add(time.Minute)
@@ -1869,12 +1873,12 @@ func TestDecisionCardDecoupledBudgetRealisticChineseAndMixedOptions(t *testing.T
 			s.tbriefs.mu.Unlock()
 
 			waitsForReview(t, s, f, todo.ID, "Ready for decision.")
+			s.sendReports() // the turn's own progress report is not one of the decision's cards
 			before := len(posts())
 			reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 				"verdict": "needs_user", "why_owner": whyVisible, "headline": tc.headline, "evidence_detail": metricsDetail,
 				"recommend": tc.rec, "options": tc.options, "cost_of_waiting": tc.cost, "link": mrURL,
 			})
-
 			after := posts()[before:]
 			if len(after) != 1 {
 				t.Fatalf("posted %d cards, want 1", len(after))

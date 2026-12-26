@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -37,7 +38,7 @@ var errProbeUnseen = usagequota.ErrProbeUnseen
 // probeScript runs launcher `name` with the agents stubbed; a file for it is reported, not run (pathlaunchers.go).
 func probeScript(name string, args ...string) string {
 	if runtime.GOOS == "windows" {
-		return powerShellProbeScript(name, args)
+		return hostproc.PowerShellProbeScript(name, args)
 	}
 	command := name
 	for _, arg := range args {
@@ -103,7 +104,7 @@ func shellEnvProbe(ctx context.Context) (Probe, error) {
 	defer cancel()
 	script := probeEnv + "\n" + probeShellEnv
 	if runtime.GOOS == "windows" {
-		script = powerShellProbeEnvironment
+		script = hostproc.PowerShellProbeEnvironment
 	}
 	cmd := loginShell(ctx, script)
 	killGroupOnCancel(cmd)

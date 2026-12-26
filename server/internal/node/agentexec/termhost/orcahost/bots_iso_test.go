@@ -222,6 +222,12 @@ func TestOrcaIsolatedBots(t *testing.T) {
 	within("Home Chat of each bot under its name", func() bool {
 		return n.chat(helperName).SpaceName == helperName && n.chat(checkerName).SpaceName == checkerName
 	})
+	wantHelperBot := orcawire.BotRef{ID: helperID, Name: helperName, Home: true}
+	wantCheckerBot := orcawire.BotRef{ID: checkerID, Name: checkerName, Home: true}
+	within("bot mark on each Home Chat", func() bool {
+		hb, cb := n.chat(helperName).Bot, n.chat(checkerName).Bot
+		return hb != nil && *hb == wantHelperBot && cb != nil && *cb == wantCheckerBot
+	})
 	helperChat, checkerChat := string(n.chat(helperName).SessionID), string(n.chat(checkerName).SessionID)
 
 	call := func(method string, params map[string]any, out any) {
@@ -292,6 +298,44 @@ func TestOrcaIsolatedBots(t *testing.T) {
 	}
 	if !ran || !printed || !said {
 		t.Errorf("the chat has the command: %v, what it printed: %v, the answer: %v", ran, printed, said)
+	}
+
+	// A bot's Home Chat whose last words are a plain question still asks nothing (#42034):
+	// no Asks on the row, and no unread mark or AwaitsReply when decoded into proto.Session.
+	send(helperChat, "Check the release branch.")
+	got(helper, "Check the release branch.")
+	helper.Reply(t, "The branch is clean. Should I merge it today?")
+	within("question reply on Home Chat at rest", func() bool {
+		row := n.chat(helperName)
+		return row.Status == proto.StatusDone && strings.Contains(row.LastText, "Should I merge it today?")
+	})
+	questionRow := n.chat(helperName)
+	if questionRow.Bot == nil || *questionRow.Bot != wantHelperBot {
+		t.Fatalf("question turn bot mark = %+v, want %+v", questionRow.Bot, wantHelperBot)
+	}
+	if questionRow.Asks != "" {
+		t.Fatalf("bot Home Chat row leaked Asks = %q", questionRow.Asks)
+	}
+	rawRow, err := json.Marshal(questionRow)
+	if err != nil {
+		t.Fatalf("marshal question row: %v", err)
+	}
+	if !strings.Contains(string(rawRow), `"bot":{"id":"`+helperID+`","name":"`+helperName+`","home":true}`) {
+		t.Fatalf("wire row missing exact bot object: %s", rawRow)
+	}
+	var sess proto.Session
+	if err := json.Unmarshal(rawRow, &sess); err != nil {
+		t.Fatalf("unmarshal question row into proto.Session: %v", err)
+	}
+	if b := sess.Bot(); b == nil || *b != (proto.BotRef{ID: helperID, Name: helperName, Home: true}) {
+		t.Fatalf("decoded proto.Session.Bot() = %+v", b)
+	}
+	// What the hub settles the chat by. TestOrcaBotQuestionRowAwaitsNoReply (internal/assistant/fleetstate) takes a row
+	// like this one from here: idle, awaiting no reply.
+	if sess.Status != proto.StatusDone || sess.LastText != questionRow.LastText || sess.PendingInteractions != 0 ||
+		sess.RuntimeMarkedUnread() || sess.QuietEnd() || sess.AwaitsReply || sess.Asks != "" {
+		t.Fatalf("decoded question row: status=%q last_text=%q pending=%d marked_unread=%v quiet=%v awaits=%v asks=%q", sess.Status,
+			sess.LastText, sess.PendingInteractions, sess.RuntimeMarkedUnread(), sess.QuietEnd(), sess.AwaitsReply, sess.Asks)
 	}
 
 	// A turn with nothing to say, of a paused bot, written in pieces while its chat is open (session.watch, #41424).

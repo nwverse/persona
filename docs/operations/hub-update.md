@@ -164,14 +164,14 @@ The [deployment script](../../scripts/deploy/deploy.sh) writes the local deploym
 
 ### Runner nodes and Hub self-update
 
-During a blue-green Hub switch, sessions on a remote resident node (`node_update: true`)
-that explicitly announces the optional `node_runner_v1` capability do not block Hub self-update,
-including when automatic node updates are enabled. A deploying computer still blocks. Local
-nodes, ephemeral nodes, missing capabilities and non-slot restarts keep their existing policy.
-This does not authorize a node hot update: that separately requires `node_hot_update_v1`.
-There is no protocol-floor change; older hubs ignore the optional capability and newer hubs
-keep the conservative behavior for older nodes.
+The [Hub restart check](../../server/internal/hub/updateprogram/switch_idle.go) skips sessions on remote nodes
+that advertise `session_host_v1` with a positive protocol version. The sessions survive a Hub restart even if
+the node cannot update itself. Older nodes advertising `node_runner_v1` get that exemption only for a remote
+resident node (`node_update: true`) during a blue-green switch. A Hub-only slot switch has additional exemptions
+for remote resident nodes and terminals hosted by herdr, Herdr App or Orca.
 
+A planned Edge switch checks native activity separately. Updating the node binary itself follows the
+[node handover rules](node-update.md#hot-update).
 
 ## Automatic private Hub releases
 
@@ -412,7 +412,23 @@ Ordinary automatic/manual updates wait for the shared Hub idle check before back
 working turns, conversations awaiting blocking user input, and active redeploys can hold the update.
 Non-waiting `ask_user` cards and persistent exact owner-action proposal cards alone do not hold it;
 running turns, blocked terminals and other approvals still do.
+A computer whose terminal app is not running, or not installed, has no terminals to wait for; one whose terminal app
+runs but cannot be asked (no answer, no permission, a truncated reply) has not confirmed that it is idle and holds the update.
 A manual attempt stops waiting after two hours; it does not force a restart at that deadline.
+When only computers were in the way at that deadline, the message names the computer and the reason instead of saying
+the assistant and Agents were busy.
+A refusal at the last moment, when the new program is already in place, puts the old one back and waits again; the status
+then names the computer and the reason too.
+**Apply backup** for a version from before backup policy version 11 also puts the tool links back into the layout that
+version reads, with the built-in assistant stopped so that nothing writes there. The assistant's own computers can only be
+asked through it, so they confirm that they are idle, and take no new work for six seconds, right before it stops. The last
+question before the switch then goes to the other managers' computers only. If anything fails after that, the assistant is
+started again.
+After a confirmed update the hub also replaces its front process (`hub edge`), which holds the port. It asks for that
+every 30 seconds until every computer confirms that it is idle and the installed program passes its upgrade check,
+without a deadline. The hub's log says what the wait is for when a reason is new, and then at most once an hour for
+each; `personad hub doctor` names the reason, the computer if one is in the way, and how long the hub that runs now has
+waited in all.
 Choosing **Update now** explicitly bypasses this Hub wait and can interrupt local or connection-owned
 conversations. Independent remote resident-node conversations can survive a Hub reconnection.
 The idle check is not a lock against new turns: a turn starting during the subsequent backup/switch
@@ -1303,11 +1319,13 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
 8. **Rollback**, two layers:
    - **The new process itself**: if conditions are not met within 2 minutes, or startup count exceeds 3 (repeated crashes under a service manager), replace with `.prev` and `exec` it.
      If the startup count cannot be written to `pending.json` (disk full, read-only, wrong directory owner), roll back immediately too: without a stored count, repeated crashes can never reach 3 (#2613).
+     The count only replaces a marker that is still there. When the watchdog claimed it meanwhile, this start is not counted and the update stays unconfirmed until the watchdog replaces the program.
      If the directory remains unwritable (read-only, wrong owner), the rollback record cannot be written and `pending.json` cannot be deleted either: this rollback does not enter history, mark a bad version or send a push; after 3 minutes the watchdog restarts the already-rolled-back hub once more, and every later startup logs a deletion failure.
    - **With an entry process**, a new process that needs to roll back asks it to switch to the old binary: if already serving, perform a `rollback` switch; if not yet serving (startup count exceeded),
      exit with code 75 so the entry process immediately restarts the restored old version at the same path. In the two cases below, the entry process handles rollback: restore the files from pending, write the rollback marker, start the old version:
      - The new version fails to activate;
      - The new version does not report "confirmed" within 3 minutes.
+     Before it restores anything, the entry process claims the marker with the watchdog's rename (below), so a confirm that came first keeps the new version and one that comes later records nothing. Unlike the watchdog it never goes back without the claim: if the marker cannot move, the programs stay as they are and recovery is retained. A failed restore puts the marker back, and so does the next start when the entry process died while it held the claim.
    - **Watchdog** (without an entry process; code from the old binary, `personad update-watch`, started separately before exec and detached from the process group):
      if it does not see the new build number and "confirmed" from the local `/api/v1/health` within 3 minutes, it rolls back itself:
      - Under systemd (with `INVOCATION_ID`) or launchd: restore `.prev`, kill the main process, and let the service manager start the old binary;
@@ -1622,7 +1640,7 @@ scenario follows the Hub's rebuilt package index through a standalone Manager's 
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/api/v1/hub/update` | `{version, build, channel, can_update, supports_preview, latest?{version, build, released, notes, bad}, state, progress, busy[]{machine, session, title}, error, auto, auto_update_nodes, auto_notice, hide_update_notice, check_interval_minutes, last_check, update_url?, update_url_from?, update_proxy?, source_behind?, process}` (`update_url` to `source_behind`: "Update source"; `source_behind` only when true; `process`: "Running since and errors" below) |
+| GET | `/api/v1/hub/update` | `{version, build, channel, can_update, supports_preview, latest?{version, build, released, notes, bad}, state, progress, busy[]{machine, session, title}, error, auto, auto_update_nodes, auto_notice, hide_update_notice, check_interval_minutes, last_check, update_url?, update_url_from?, update_proxy?, source_behind?, front_process_wait?{since, machine_id?, machine?, reason}, process}` (`front_process_wait`: what the hub's front process waits for before it is replaced, below; `update_url` to `source_behind`: "Update source"; `source_behind` only when true; `process`: "Running since and errors" below) |
 | GET | `/api/v1/hub/errors/summary` | Read-only error totals and redacted groups, with full credentials. See "Running since and errors" below. |
 | POST | `/api/v1/hub/update/check` | Check immediately. An optional `{"preview": true}` refreshes status without automatic installation. A client that can poll adds `?async=1`. |
 | GET | `/api/v1/hub/update/check/{id}` | Read the progress or final result of an asynchronous check. Requires the same full credentials as the check. |
@@ -1802,5 +1820,5 @@ The private publication and Hub-only session policies are described in "Automati
 
 ### Runner handover during node updates
 
-The optional hot-update node contract is described in [node-update.md](node-update.md)
-("Capability-gated Runner handover"). It does not enable fleet-wide idle bypass for legacy nodes.
+See [session host handover](node-update.md#session-host-handover) for current nodes and
+[capability-gated Runner handover](node-update.md#capability-gated-runner-handover) for older nodes.

@@ -328,6 +328,17 @@ func TestClassifyUncodedUnavailableSetupRefusals(t *testing.T) {
 			wantNotTake: true,
 		},
 		{
+			name: "explicit codex_default_model_unavailable code",
+			err: &rpc.Error{
+				Code:    "codex_default_model_unavailable",
+				Message: "launcher has no usable default model",
+				Data:    json.RawMessage(`{"launcher":"relay-codex","retryable":false,"delivered":"none"}`),
+			},
+			wantCode:    "codex_default_model_unavailable",
+			wantClass:   supervisequeue.FailureSetup,
+			wantNotTake: true,
+		},
+		{
 			name:        "internal signed out",
 			err:         &rpc.Error{Code: "internal", Message: "Account signed out; authenticate again"},
 			wantCode:    "assistant_auth_required",

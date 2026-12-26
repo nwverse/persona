@@ -92,33 +92,33 @@ func (f *BgFlow) OutsideClaude(id string, grace, forget time.Duration) (BgProc, 
 		return BgProc{}, false
 	}
 	for _, c := range f.h.LiveClaudes() {
-		if c.sessionID == id && (f.OutsideSource(c, grace, forget) != "" || f.appSpare && DesktopAppSpare(c)) {
+		if c.sessionID == id && (f.OutsideSource(c, grace, forget) != "" || f.appSpare && desktopAppSpare(c)) {
 			return c, true
 		}
 	}
 	return BgProc{}, false
 }
 
-// DesktopAppSpare reports a warm claude the desktop app started (its entrypoint) and has not run a turn in yet. For a
+// desktopAppSpare reports a warm claude the desktop app started (its entrypoint) and has not run a turn in yet. For a
 // session the app owns it is that session's own claude in the app, not one open elsewhere (#37657); a terminal's or a
 // program's spare is not.
-func DesktopAppSpare(c BgProc) bool {
+func desktopAppSpare(c BgProc) bool {
 	return c.spare && c.parkedJobID == "" && bgDesktopEntrypoint(c.entrypoint)
 }
 
-// DesktopAppSparePID is the pid of the desktop app's own warm claude for session id (DesktopAppSpare), 0 when none:
+// DesktopAppSparePID is the pid of the desktop app's own warm claude for session id (desktopAppSpare), 0 when none:
 // the one claude the app's send path for a session the app owns does not take for one open elsewhere (#37657).
 func (f *BgFlow) DesktopAppSparePID(id string) int {
 	for _, c := range f.h.LiveClaudes() {
-		if c.sessionID == id && c.pid > 0 && DesktopAppSpare(c) {
+		if c.sessionID == id && c.pid > 0 && desktopAppSpare(c) {
 			return c.pid
 		}
 	}
 	return 0
 }
 
-// OutsidePane is the tmux pane an outside claude runs in, "" when none.
-func (f *BgFlow) OutsidePane(c BgProc) string {
+// outsidePane is the tmux pane an outside claude runs in, "" when none.
+func (f *BgFlow) outsidePane(c BgProc) string {
 	return OutsidePane(c.tmux, f.h.PaneEnvOfPID(c.pid))
 }
 
@@ -137,10 +137,10 @@ func (f *BgFlow) ClaudeInPane(c BgProc, grace, forget time.Duration) bool {
 	return f.h.GraceObserve(c.pid, c.procStart, time.Now(), grace, forget)
 }
 
-// LiveClaudePane returns a readable terminal pane hosting claude c, or "".
+// liveClaudePane returns a readable terminal pane hosting claude c, or "".
 // Persona-managed panes only match an interactive CLI Claude that owns the pane.
-func (f *BgFlow) LiveClaudePane(c BgProc, id string) string {
-	if pane := f.OutsidePane(c); pane != "" {
+func (f *BgFlow) liveClaudePane(c BgProc, id string) string {
+	if pane := f.outsidePane(c); pane != "" {
 		return pane
 	}
 	if c.entrypoint != "cli" {
@@ -256,13 +256,13 @@ func (f *BgFlow) DrivenClaudePane(id string) (string, bool) {
 	return filtered[0], true
 }
 
-// SettingsDefaultMode reads permissions.defaultMode from Claude Code's effective
+// settingsDefaultMode reads permissions.defaultMode from Claude Code's effective
 // settings hierarchy using this flow's managed settings configuration (or
 // platform defaults when not overridden).
-func (f *BgFlow) SettingsDefaultMode(args []string, cwd, configDir, home string) string {
+func (f *BgFlow) settingsDefaultMode(args []string, cwd, configDir, home string) string {
 	files, dirs := f.managedFiles, f.managedDirs
 	if !f.managedOverride {
-		files, dirs = DefaultManagedSettingsFiles(), DefaultManagedSettingsDirs()
+		files, dirs = defaultManagedSettingsFiles(), defaultManagedSettingsDirs()
 	}
 	return SettingsDefaultMode(files, dirs, args, cwd, configDir, home)
 }
@@ -272,7 +272,7 @@ func (f *BgFlow) SettingsDefaultMode(args []string, cwd, configDir, home string)
 func (f *BgFlow) PeerSessionModeAt(ctx context.Context, c BgProc, id string) string {
 	mode := ""
 	var modeAt time.Time
-	if pane := f.LiveClaudePane(c, id); pane != "" {
+	if pane := f.liveClaudePane(c, id); pane != "" {
 		readCtx := ctx
 		var cancel context.CancelFunc
 		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
@@ -312,7 +312,7 @@ func (f *BgFlow) PeerSessionModeAt(ctx context.Context, c BgProc, id string) str
 			if args, err := f.h.ProcessArgv(c.pid); err == nil {
 				if argMode := ArgsPermissionMode(args); argMode != "" {
 					mode = argMode
-				} else if cfgMode := f.SettingsDefaultMode(args, c.cwd, configDir, f.h.Home()); cfgMode != "" {
+				} else if cfgMode := f.settingsDefaultMode(args, c.cwd, configDir, f.h.Home()); cfgMode != "" {
 					mode = cfgMode
 				}
 			}
@@ -503,31 +503,31 @@ func (f *BgFlow) SessionsIn(procs []BgProc, rows []proto.Session, seen map[strin
 			continue
 		}
 		listed[id] = true
-		s.Capabilities, s.ReadOnlyReason = OutsideCapabilities(c)
+		s.Capabilities, s.ReadOnlyReason = outsideCapabilities(c)
 		pluginCaps := f.h.CcPluginCaps(id, c.pid)
-		if pluginCaps.Input() {
+		if pluginCaps.input {
 			if s.Capabilities == nil {
 				s.Capabilities = &proto.SessionCapabilities{Read: true}
 			}
 			s.Capabilities.Send = true
 			s.Capabilities.PluginInput = true // the owner's messages go in as their input
 			s.ReadOnlyReason = ""
-			if pluginCaps.Settings() {
+			if pluginCaps.settings {
 				s.Capabilities.Model = proto.Bool(true)
 				s.Efforts = slices.Clone(proto.EffortLevels)
 			}
 		}
-		if s.Capabilities != nil && c.status == "busy" && pluginCaps.Interrupt() {
+		if s.Capabilities != nil && c.status == "busy" && pluginCaps.interrupt {
 			s.Capabilities.Interrupt = true
 		}
-		pluginPerms := pluginCaps.Permissions()
-		pluginPassedOver := pluginCaps.ClassicPassedOver()
+		pluginPerms := pluginCaps.permissions
+		pluginPassedOver := pluginCaps.classicPassedOver
 		if s.Capabilities != nil && pluginPerms {
 			s.Capabilities.Approve = true
 		}
 		// A claude in a tmux pane says where it runs and no hooks of Persona's run there: the pane's screen is what its
 		// approval shows on, so it gets that screen and the keys into it.
-		if pane := f.OutsidePane(c); pane != "" {
+		if pane := f.outsidePane(c); pane != "" {
 			s.PaneID = pane
 			if s.Capabilities == nil {
 				s.Capabilities = &proto.SessionCapabilities{Read: true}
@@ -559,7 +559,7 @@ func (f *BgFlow) SessionsIn(procs []BgProc, rows []proto.Session, seen map[strin
 			s.AttentionReason = endAsk
 		}
 		if desktopArchived && !s.Assistant && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle) {
-			SettleDownstreamArchived(&s)
+			settleDownstreamArchived(&s)
 		}
 		hasActiveCard := f.h.HasActiveCard(id)
 		hasPublishedAsk := s.Capabilities != nil && s.Capabilities.Send && s.PaneID == "" && f.h.HasOutsideAsk(id)
@@ -591,7 +591,7 @@ func (f *BgFlow) SessionsIn(procs []BgProc, rows []proto.Session, seen map[strin
 		if s.Title == "" && c.nameSource != "derived" {
 			s.Title = c.name
 		}
-		Untitled(&s, mv)
+		untitled(&s, mv)
 		if s.Title == "" {
 			s.Title = c.name
 		}

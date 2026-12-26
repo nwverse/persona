@@ -34,6 +34,10 @@ struct ConversationLayoutSettingsPage: View {
                 }
                 if let editor, editor.status == .ready, editor.feedback != nil {
                     LayoutPlacementStatus(editor: editor, id: "layout-recommendation-status")
+                } else if let reader, let editor, editor.canRetry {
+                    LayoutPlacementStatus(editor: editor, id: "layout-recommendation-status")
+                    Button("Try Again") { reader.retry() }
+                        .accessibilityIdentifier("layout-recommendation-retry")
                 }
                 if let undoNotice {
                     Text(verbatim: undoNotice)
@@ -635,6 +639,7 @@ extension MessageFooterPlacement {
         case .forward: "Forward [Message Menu]"
         case .shareImage: "Share as Image…"
         case .star: "Star"
+        case .react: "React to Message"
         case .edit: "Edit [Message Menu 051836]"
         case .selectText: "Select Text [Message Menu 4d8efc]"
         case .rewindConversation: "Rewind Chat Only"

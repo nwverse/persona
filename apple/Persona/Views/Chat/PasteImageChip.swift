@@ -26,7 +26,13 @@ import UniformTypeIdentifiers
     typealias Reader = @Sendable () -> Snapshot
     typealias ChangeCountReader = @Sendable () -> Int
 
-    static let shared = PasteboardImages(center: .default, read: PasteboardImages.readSnapshot)
+    #if os(iOS)
+    static let hiddenKey = "ui.hideInlinePaste"
+    static let shared = PasteboardImages(center: .default, read: readSnapshot,
+                                         observing: !StoredValue(wrappedValue: false, hiddenKey).wrappedValue)
+    #else
+    static let shared = PasteboardImages(center: .default, read: readSnapshot)
+    #endif
 
     private(set) var offer: Offer?
     var offered: Bool { offer != nil }
@@ -34,6 +40,7 @@ import UniformTypeIdentifiers
     @ObservationIgnored private var handled = -1
     /// The copy which produced the current offer.
     private(set) var offerCount: Int?
+    @ObservationIgnored private let center: NotificationCenter
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
     @ObservationIgnored private let reader: Reader
     @ObservationIgnored private let changeCountReader: ChangeCountReader
@@ -41,10 +48,27 @@ import UniformTypeIdentifiers
     @ObservationIgnored private var readTask: Task<Void, Never>?
     @ObservationIgnored private var dirty = false
 
-    init(center: NotificationCenter, read: @escaping Reader,
+    init(center: NotificationCenter, read: @escaping Reader, observing: Bool = true,
          changeCount: @escaping ChangeCountReader = { UIPasteboard.general.changeCount }) {
+        self.center = center
         reader = read
         changeCountReader = changeCount
+        setObserving(observing)
+    }
+
+    private var isObserving: Bool { !observers.isEmpty }
+
+    /// Both the standard and PromptBar placeholders draw from this one offer.
+    func setObserving(_ enabled: Bool) {
+        guard enabled != isObserving else { return }
+        guard enabled else {
+            for observer in observers { center.removeObserver(observer) }
+            observers.removeAll()
+            offer = nil
+            offerCount = nil
+            dirty = false
+            return
+        }
         for name in [UIPasteboard.changedNotification, UIApplication.didBecomeActiveNotification] {
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.refresh() }
@@ -54,6 +78,7 @@ import UniformTypeIdentifiers
     }
 
     func refresh() {
+        guard isObserving else { return }
         if readTask != nil {
             dirty = true
             return
@@ -121,6 +146,10 @@ import UniformTypeIdentifiers
         dirty = false
         let reader = reader
         readTask = Task { @MainActor [weak self] in
+            guard self?.isObserving == true else {
+                self?.readTask = nil
+                return
+            }
             let snapshot = await Task.detached { reader() }.value
             self?.finishRead(snapshot)
         }
@@ -128,6 +157,8 @@ import UniformTypeIdentifiers
 
     private func finishRead(_ snapshot: Snapshot) {
         readTask = nil
+        // A read started before hiding must neither publish an offer nor schedule a retry.
+        guard isObserving else { return }
         if snapshot.retry || dirty {
             startRead()
             return
@@ -168,11 +199,10 @@ struct ComposerPastePlaceholder: View {
     var focused: Bool
     var pasteText: (String) -> Void
     var pasteImage: ((UIImage) -> Void)?
-    @State private var board = PasteboardImages.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var activeOffer: PasteboardImages.Offer? {
-        Self.activeOffer(focused: focused, offer: board.offer, supportsImage: pasteImage != nil)
+        Self.activeOffer(focused: focused, offer: PasteboardImages.shared.offer, supportsImage: pasteImage != nil)
     }
 
     var body: some View {
@@ -231,7 +261,7 @@ struct ComposerPastePlaceholder: View {
     private func handlePaste(_ offer: PasteboardImages.Offer, providers: [NSItemProvider]) {
         Haptics.tap()
         // The system PasteButton already authorized and handed over the current copy.
-        board.take()
+        PasteboardImages.shared.take()
         switch offer {
         case .text:
             Task { @MainActor in
@@ -252,9 +282,10 @@ struct ComposerPastePlaceholder: View {
 }
 
 extension ComposerPastePlaceholder {
-    /// Whether the inline paste capsule should be shown for the current focus, clipboard offer, and image handler.
-    static func activeOffer(focused: Bool, offer: PasteboardImages.Offer?, supportsImage: Bool) -> PasteboardImages.Offer? {
-        guard focused, let offer else { return nil }
+    /// Defer the shared observer's first read until an empty field actually has focus.
+    static func activeOffer(focused: Bool, offer: @autoclosure () -> PasteboardImages.Offer?,
+                            supportsImage: Bool) -> PasteboardImages.Offer? {
+        guard focused, let offer = offer() else { return nil }
         if offer == .image, !supportsImage { return nil }
         return offer
     }

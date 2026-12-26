@@ -2123,6 +2123,9 @@ from attributable foreground progress. Log growth, transport activity, and a ste
 unconfirmed result needs reconciliation before replay. Classifying it as a transient error would send an automatic
 Continue through Assistant recovery (#25841).
 
+Do not take open ACP requests as proof that agy still works (#41373). A turn that messages joined holds several, and a
+model error can end it with one never answered. The record and agy's summary say that the turn is over.
+
 In compact replies, agy inserts one newline on each side of `<truncated N bytes>` (#33494). Counting them adds
 two bytes and prevents the five-second foreground check from matching the stream. Remove only that pair before
 comparing the retained text and UTF-8 byte count. The reply can have its own newlines at either cut.

@@ -7,7 +7,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import persona.core.contracts.api.CollabDetail
 import persona.core.contracts.api.CollabTransport
+import persona.core.contracts.generated.ExtensionMessagingConversation
 import persona.core.contracts.generated.GroupID
 import persona.core.contracts.generated.GroupRunID
 import persona.core.hub.HubFailure
@@ -44,6 +46,13 @@ class SpatialCollabCoordinator(
         }
     }
 
+    private data class RefreshSnapshot(
+        val seq: Long,
+        val startCommitSeq: Long,
+        val selectedAtStart: GroupID?,
+        val detailAtStart: Long,
+    )
+
     suspend fun refresh() {
         val hubGen = hubGenerationProvider()
         val api = apiProvider()
@@ -51,21 +60,26 @@ class SpatialCollabCoordinator(
             recordError(hubGen, SpatialCollabPolicy.ERROR_HUB_UNAVAILABLE, clearLoading = true)
             return
         }
-        val (seq, startCommitSeq) = synchronized(stateLock) {
+        val snap = synchronized(stateLock) {
             if (hubGen != hubGenerationProvider()) return
             syncGenLocked(hubGen)
             val next = refreshSeq + 1L
             refreshSeq = next
             _state.value = _state.value.copy(loading = true, errorKey = null, errorDetail = null)
-            next to mutationCommitSeq
+            RefreshSnapshot(
+                seq = next,
+                startCommitSeq = mutationCommitSeq,
+                selectedAtStart = _state.value.selectedGroupId,
+                detailAtStart = detailSeq,
+            )
         }
         var readingSettings = true
         try {
             var settings = withContext(ioDispatcher) { api.settings() }
             readingSettings = false
-            val convs = if (settings.enabled) {
+            var convs: List<ExtensionMessagingConversation> = if (settings.enabled) {
                 try {
-                    withContext(ioDispatcher) { api.conversations(null).conversations }
+                    loadAllConversations(api)
                 } catch (err: HubFailure) {
                     if (err.code == "collab_off") {
                         settings = settings.copy(enabled = false)
@@ -77,15 +91,47 @@ class SpatialCollabCoordinator(
             } else {
                 emptyList()
             }
+            var refreshedDetail: CollabDetail? = null
+            var detailReconciled = false
+            val selectedAtStart = snap.selectedAtStart
+            if (settings.enabled && selectedAtStart != null && convs.any { it.id == selectedAtStart.raw }) {
+                try {
+                    refreshedDetail = withContext(ioDispatcher) { api.detail(selectedAtStart) }
+                    detailReconciled = true
+                } catch (err: HubFailure) {
+                    when {
+                        err.code == "collab_off" -> {
+                            settings = settings.copy(enabled = false)
+                            convs = emptyList()
+                        }
+                        err.status == 404 && err.code != "no_manager" -> {
+                            convs = convs.filterNot { it.id == selectedAtStart.raw }
+                            refreshedDetail = null
+                            detailReconciled = true
+                        }
+                        else -> throw err
+                    }
+                }
+            }
             synchronized(stateLock) {
-                if (hubGen != hubGenerationProvider() || seq != refreshSeq || startCommitSeq != mutationCommitSeq) {
-                    if (hubGen == hubGenerationProvider() && seq == refreshSeq) {
+                if (hubGen != hubGenerationProvider() || snap.seq != refreshSeq || snap.startCommitSeq != mutationCommitSeq) {
+                    if (hubGen == hubGenerationProvider() && snap.seq == refreshSeq) {
                         _state.value = _state.value.copy(loading = false)
                     }
                     return
                 }
                 val prevSelected = _state.value.selectedGroupId
-                val nextState = SpatialCollabReducer.applyLoaded(_state.value, hubGen, settings, convs)
+                val replaceDetail = detailReconciled &&
+                    detailSeq == snap.detailAtStart &&
+                    prevSelected == selectedAtStart
+                val nextState = SpatialCollabReducer.applyLoaded(
+                    state = _state.value,
+                    hubGeneration = hubGen,
+                    settings = settings,
+                    conversations = convs,
+                    refreshedDetail = refreshedDetail,
+                    replaceDetail = replaceDetail,
+                )
                 if (!settings.enabled || (prevSelected != null && nextState.selectedGroupId != prevSelected)) {
                     detailSeq += 1L
                 }
@@ -93,7 +139,7 @@ class SpatialCollabCoordinator(
             }
         } catch (ce: CancellationException) {
             synchronized(stateLock) {
-                if (hubGen == hubGenerationProvider() && seq == refreshSeq) {
+                if (hubGen == hubGenerationProvider() && snap.seq == refreshSeq) {
                     _state.value = _state.value.copy(loading = false)
                 }
             }
@@ -101,7 +147,7 @@ class SpatialCollabCoordinator(
         } catch (error: Throwable) {
             val (key, detail) = SpatialCollabPolicy.mapFailure(error, fromSettings = readingSettings)
             synchronized(stateLock) {
-                if (hubGen != hubGenerationProvider() || seq != refreshSeq) return
+                if (hubGen != hubGenerationProvider() || snap.seq != refreshSeq) return
                 _state.value = if (key == SpatialCollabPolicy.ERROR_UNSUPPORTED) {
                     detailSeq += 1L
                     _state.value.copy(
@@ -201,7 +247,7 @@ class SpatialCollabCoordinator(
         // Phase 2: follow-up conversations reload fenced strictly on (reloadSeq, reloadCommitSeq).
         val (reloadSeq, reloadCommitSeq) = reloadFence
         val reloadResult = try {
-            Result.success(withContext(ioDispatcher) { api.conversations(null).conversations })
+            Result.success(loadAllConversations(api))
         } catch (ce: CancellationException) {
             synchronized(stateLock) {
                 if (hubGen == hubGenerationProvider()) {
@@ -370,6 +416,20 @@ class SpatialCollabCoordinator(
         }
     }
 
+    private suspend fun loadAllConversations(api: CollabTransport): List<ExtensionMessagingConversation> {
+        val all = ArrayList<ExtensionMessagingConversation>()
+        val seenCursors = HashSet<String>()
+        var cursor: String? = null
+        repeat(MAX_CONVERSATION_PAGES) {
+            val page = withContext(ioDispatcher) { api.conversations(cursor) }
+            all.addAll(page.conversations)
+            val next = page.nextCursor?.takeIf { it.isNotBlank() } ?: return all
+            if (!seenCursors.add(next)) return all
+            cursor = next
+        }
+        return all
+    }
+
     private fun syncGenLocked(currentGen: Long) {
         if (_state.value.hubGeneration != currentGen) {
             refreshSeq += 1L
@@ -377,5 +437,9 @@ class SpatialCollabCoordinator(
             detailSeq += 1L
             _state.value = SpatialCollabReducer.resetForHub(currentGen)
         }
+    }
+
+    private companion object {
+        const val MAX_CONVERSATION_PAGES = 32
     }
 }

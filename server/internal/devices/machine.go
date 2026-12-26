@@ -148,6 +148,7 @@ type Machine struct {
 	deploying            bool
 	deployErr            string
 	deployFailedInstance proto.NodeInstanceID
+	deploySizeCliff      bootstrapSizeCliffState
 	deployPhase          string
 	deploySource         string
 	deployVersion        string
@@ -165,6 +166,10 @@ type Machine struct {
 	// deployNotice: the last target a failed automatic update was told to the owner for (deploy_notice.go), under its
 	// own lock: deciding reads and writes the Store.
 	deployNotice deployNoticeState
+	// deployRecordMu serializes deployment record transitions between startRPCDeploymentRunOf
+	// and pauseQueuedSizeCliffRecord so a queued pause cannot clobber a concurrently started deploy.
+	// Always acquired outside mu.
+	deployRecordMu sync.Mutex
 	// via is how the connection runs (local | ssh | tailcat | link | service | hub), path how tailcat's packets go.
 	via, path                  string
 	directFailed, switchedBack time.Time
@@ -1249,6 +1254,7 @@ func (m *Machine) setSessionsStateDelta(list []proto.Session, markInitial, compl
 	m.sessionsUnforwarded = false
 	m.lastSeen = time.Now().UTC()
 	m.mu.Unlock()
+	m.d.bumpSessionsSeq()
 	m.lanes.observeSessions(list)
 	m.sendRouteFences(fences)
 	return annotated
@@ -1515,6 +1521,9 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 				m.recordDeltaLocked(SessionDelta{changed: changed})
 			}
 			m.mu.Unlock()
+			if len(changed) > 0 {
+				m.d.bumpSessionsSeq()
+			}
 		}
 	case "session.items":
 		var p struct {
@@ -1775,6 +1784,9 @@ func (m *Machine) passOn(ctx context.Context, method string, params json.RawMess
 	if err != nil {
 		if ctx.Err() != nil { // the node's connection ended (ctx is its): the hub's part ends too
 			_ = m.d.opts.Hub.Notify(devicewire.EventRequestEnd, devicewire.RequestEnd{MachineID: m.cfg.ID, Request: key})
+			if errors.Is(err, ctx.Err()) && !errors.Is(err, rpc.ErrNotSent) { // the wait for the answer ended: the hub may have it
+				err = fmt.Errorf("%w: %w", rpc.ErrDropped, err)
+			}
 		}
 		return nil, err
 	}

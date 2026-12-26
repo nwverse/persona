@@ -2,7 +2,7 @@ import { useRpgRoleIcons } from "../../ui/RpgRoleIcon";
 // Collapsible summary card and consecutive-run batching for multi-task hand-offs (#17766).
 // Loaded with task feed entries, keeping the grouping and its copy off the cold first screen.
 import { Fragment, memo, useContext, useEffect, useId, useMemo, useState } from "react";
-import { feedItemManager, field, hasDeferredPlanTasks, itemPlan, useFeed, type FeedItem, type PlanTask, type TaskPlan } from "../../lib/feed";
+import { feedItemManager, field, hasDeferredPlanTasks, itemPlan, plannedTaskItem, useFeed, type FeedItem, type PlanTask, type TaskPlan } from "../../lib/feed";
 import { failedToStart, interruption, isCancelled, isSupersededFailedStart, todoStatus, type Todo, type TodoAgent } from "../../lib/todos";
 import { supersededFailedStarts, supersededFailedStartTargets, workTitleKey, type SupersededTarget } from "../../lib/todo-triage";
 import { stateOf } from "../../lib/format";
@@ -710,8 +710,7 @@ function FeedHandoffsBatch({ groupKey, items, plans }: { groupKey: string; items
           out.push(key === h.key ? h : { ...h, key });
         }
       } else if (item.kind === "task" && item.ref) {
-        const planned = Object.values(plans).some((p) => p.conversation === item.conversation && p.tasks.some((task) => task.todo_id === item.ref));
-        if (planned) continue;
+        if (plannedTaskItem(item, plans)) continue;
         const wake = feedWake(field(item, "wake"));
         const todo = s.todos.find((x) => x.id === item.ref);
         const manager = todo?.manager ?? feedItemManager(item) ?? defaultManager();

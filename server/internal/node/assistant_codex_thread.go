@@ -64,10 +64,9 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	if err := c.send(map[string]any{"jsonrpc": "2.0", "method": "initialized"}); err != nil {
 		return err
 	}
-	if c.p.agent == "codex" && c.p.model.Model == "" && (c.p.launcher == "" || c.p.launcher == "codex") {
-		if err := validateCodexConfigModel(firstNonEmpty(init.CodexHome, n.codexHome())); err != nil {
-			return err
-		}
+	startModel, err := nodeassistant.ResolveCodexStartModel(ctx, c.p.agent, c.p.launcher, c.p.model.Model, resume, firstNonEmpty(init.CodexHome, n.codexHome()), c.p.cmd, validateCodexConfigModel, n.managedLauncher, managedEnv, c.call)
+	if err != nil {
+		return err
 	}
 	if !c.p.visitor {
 		// The extensions' skills are installed for Claude under .claude/skills (assistantLarkEnv); Codex reads the same format.
@@ -132,13 +131,11 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 			params["approvalPolicy"], params["sandbox"] = "on-request", "workspace-write"
 		}
 	}
-	if c.p.model.Model != "" {
-		params["model"] = c.p.model.Model
+	if startModel != "" {
+		params["model"] = startModel
 	}
 	if !c.p.visitor {
-		// AGENTS.md supplies the bounded entry. Codex has no native .agents/rules loader, so the exact remainder
-		// travels on both start and resume through its authoritative developer-instruction channel.
-		remainder, err := nodeassistant.AssistantInstructionRemainder(cwd, true)
+		remainder, err := nodeassistant.CodexFallbackRemainder(c.p.model.FixedInstructions, cwd)
 		if err != nil {
 			return err
 		}

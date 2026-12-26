@@ -246,7 +246,7 @@ func IsAuthRequiredErr(err error) bool {
 		return false
 	}
 	code := ErrCode(err)
-	if proto.IsAgySignInRefusal(code) {
+	if proto.IsAgySignInRefusal(code) || code == codeCursorSignedOut {
 		return true
 	}
 	return (code == "" || code == "internal") && IsAuthRequiredText(err.Error())
@@ -266,6 +266,17 @@ func ErrLauncher(err error, fallbacks ...string) string {
 		}
 	}
 	return proto.SignInLauncher(fallbacks...)
+}
+
+// codeCursorSignedOut is the node's refusal of a message while cursor-agent is signed out (node/agentexec/cursor).
+const codeCursorSignedOut = "cursor_acp_auth_required"
+
+// AuthRequiredErrReason is AuthRequiredReason for a refused try: Cursor's says what the send itself would have said.
+func AuthRequiredErrReason(lang i18n.Lang, err error, launcher string) string {
+	if ErrCode(err) == codeCursorSignedOut {
+		return i18n.T(lang, "rpc-errors.assistant_cursor_signed_out")
+	}
+	return AuthRequiredReason(lang, launcher)
 }
 
 // AuthRequiredReason returns the localized sign-in failure line shown on a kept message bubble, naming launcher

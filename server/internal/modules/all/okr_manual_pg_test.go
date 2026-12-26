@@ -1,4 +1,4 @@
-//go:build !persona_without_health && !persona_core_only
+//go:build !persona_without_task_workspace && !persona_core_only
 
 package all
 
@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -18,11 +19,55 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/modules/task-workspace"
 	"github.com/nwverse/persona/server/internal/modules/task-workspace/okr"
 	"github.com/nwverse/persona/server/internal/modules/task-workspace/okr/okrwire"
 )
+
+func TestMain(m *testing.M) { os.Exit(dbtest.Main(m)) }
+
+var pgOkrTemplate = sync.OnceValues(func() (string, error) {
+	ctx := context.Background()
+	u, err := dbtest.Template(ctx, os.Getenv(dbtest.Env))
+	if err != nil {
+		return "", err
+	}
+	d, err := db.Open(ctx, u, db.ManagerSet)
+	if err != nil {
+		return "", err
+	}
+	d.Close()
+	return db.DatabaseName(u), nil
+})
+
+func pgOkrDB(t *testing.T) *db.DB {
+	t.Helper()
+	base := os.Getenv(dbtest.Env)
+	if base == "" {
+		t.Skip("PERSONA_TEST_DATABASE_URL not set")
+	}
+	template, err := pgOkrTemplate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := dbtest.Copy(t.Context(), base, template)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := dbtest.Return(dbtest.ForTest(context.Background(), t.Name()), base, u); err != nil {
+			t.Logf("dbtest: database not reused: %v", err)
+		}
+	})
+	d, err := db.Open(t.Context(), u, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.Close)
+	return d
+}
 
 // pgOkrSpaceRecords binds the kernel record engine to the task-workspace
 // module space, exactly as the manager host does for a loaded module.
@@ -144,6 +189,9 @@ type pgOkrSchedules struct {
 
 	inspectCalls int
 	eventCalls   int
+	// running holds the owned tasks with an occurrence under way: as the scheduler's one occurrence per task
+	// (schedule.ErrTaskBusy), another event run of the same task answers modapi.ErrOwnedRunBusy without running.
+	running map[string]bool
 	// eventUnknown makes RunOwnedEvent report a lost node outcome after the
 	// module admission entered execution, without delivering an artifact.
 	eventUnknown bool
@@ -263,6 +311,7 @@ func (p *pgOkrSchedules) AuthorizeCollector(_ context.Context, key string, spec 
 	}
 	cur.Collector = modapi.CollectorGrant{
 		Approved: true, AllowManual: spec.AllowManual, Consumer: pgOkrSlot, Generation: cur.Generation,
+		Manifest: spec.Manifest,
 	}
 	p.tasks[key] = cur
 	return cur, nil
@@ -322,6 +371,15 @@ func hashOkrRequest(key, requestID string) uint64 {
 // event slot, using the stable event key as the run identity.
 func (p *pgOkrSchedules) RunOwnedEvent(ctx context.Context, key, eventKey, eventName string, _ time.Time) (modapi.OwnedEventRun, error) {
 	p.mu.Lock()
+	if p.running[key] {
+		p.mu.Unlock()
+		return modapi.OwnedEventRun{RunID: modapi.ScheduleRunID("run_" + fmt.Sprintf("%016x", hashOkrRequest(key, eventKey)))}, modapi.ErrOwnedRunBusy
+	}
+	if p.running == nil {
+		p.running = map[string]bool{}
+	}
+	p.running[key] = true
+	defer func() { p.mu.Lock(); delete(p.running, key); p.mu.Unlock() }()
 	p.eventCalls++
 	cur := p.tasks[key]
 	consumer := p.consumers[pgOkrSlot]
@@ -437,7 +495,7 @@ type pgOkrEnv struct {
 
 func newPgOkrEnv(t *testing.T, name string) *pgOkrEnv {
 	t.Helper()
-	database := healthDB(t)
+	database := pgOkrDB(t)
 
 	direction := "pg-" + name
 	tenure := "term"
@@ -545,8 +603,26 @@ func (e *pgOkrEnv) setupCycleAndArm() {
 			Baseline: okrFloat(100), Target: okrFloat(80), DefinitionVersion: "v1",
 		}},
 		Series: []okrwire.MetricSeries{{
-			ID: "primary", MetricID: "latency", EnvFingerprint: "linux-amd64", Role: okr.SeriesPrimary,
+			ID: "primary", MetricID: "latency", EnvFingerprint: "linux-amd64", Role: okr.SeriesPrimary, ExpectedCadence: 24 * time.Hour,
 		}},
+		Measurement: &okrwire.MeasurementDefinition{
+			Version:           "pg-v1",
+			ExpectedCadence:   24 * time.Hour,
+			DeclaredReadScope: []string{"testdata/sample.json"},
+			Script: okrwire.MeasurementScript{
+				Interpreter:    "/bin/sh",
+				Source:         "#!/bin/sh\nprintf '{\"version\":1,\"payload\":{}}'\n",
+				Directory:      "/",
+				TimeoutSeconds: 60,
+			},
+			FactSpec: okrwire.FactSpec{
+				Version:      "pg-v1",
+				RowKey:       "item_id",
+				PopulationID: "sample_items",
+				Columns:      []okrwire.FactColumn{{ID: "item_id", Type: okrwire.FactColumnTypeID, Required: true}},
+				Reductions:   []okrwire.MetricReduction{{ID: "latency", Op: okrwire.MetricReductionCount}},
+			},
+		},
 	}
 	if status, body := e.raw(http.MethodPost, "/cycles", cycle); status != http.StatusOK {
 		e.t.Fatalf("cycle status %d body=%v", status, body)

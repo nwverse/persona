@@ -115,7 +115,9 @@ export function withRuntimeConversations(profile: AssistantInfo, conversations: 
     const before = profile.conversations[index];
     return row === before || (row.machine_id === before.machine_id && row.session_id === before.session_id
       && row.manager === before.manager && row.assistant === before.assistant && row.origin === before.origin
-      && row.archived === before.archived && row.deleted === before.deleted && sameTags(row.tags, before.tags));
+      && row.archived === before.archived && row.deleted === before.deleted
+      && row.listed_in_agents === before.listed_in_agents && row.unlisted === before.unlisted && row.space === before.space
+      && sameTags(row.tags, before.tags));
   })) return keepGroupSnapshot(profile, next);
   return next;
 }

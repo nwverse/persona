@@ -194,6 +194,3 @@ func CodexBareKey(key string) bool {
 
 func envValue(env []string, k string) string { return modelhttp.CodexEnvValue(env, k) }
 func envNames(env []string) []string         { return modelhttp.CodexEnvNames(env) }
-
-// TomlString JSON-quotes a string for TOML inline tables.
-func TomlString(s string) string { return modelhttp.CodexTomlString(s) }

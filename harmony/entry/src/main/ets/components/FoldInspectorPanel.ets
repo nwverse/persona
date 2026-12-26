@@ -952,6 +952,8 @@ export struct FoldInspectorPanel {
           .minFontScale(Tokens.typeMinScale('label'))
           .maxFontScale(Tokens.typeMaxScale('label'))
           .fontColor(Colors.secondary)
+          .constraintSize({ maxWidth: '48%' })
+          .flexShrink(1)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
         Text(value)
@@ -1075,7 +1077,7 @@ export struct FoldInspectorPanel {
           .fontColor(this.workbenchTab === index ? Colors.ink : Colors.secondary)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        if (this.showShortcutHints && !this.isCompactPane) {
+        if (this.showShortcutHints && !this.isCompactPane && this.env.fontScale < 1.3) {
           Text('⌘' + String(index + 1))
             .fontSize(Tokens.cappedFontVp('badge', this.env.fontScale, this.isCompactPane))
             .fontFamily('monospace')
@@ -1930,6 +1932,8 @@ export struct FoldInspectorPanel {
                         Haptics.selection();
                         this.onPopOutScreenWindow(machine);
                       })
+                      .visibility(this.model.screenShareAllowedFor(machine) || this.screenWindowPoppedOut && this.screenWindowMachineId === machine.id
+                        ? Visibility.Visible : Visibility.None)
                       .id('fold.workbench.machine.popout.' + machine.id)
                     }
                   }.width('100%').alignItems(VerticalAlign.Center)

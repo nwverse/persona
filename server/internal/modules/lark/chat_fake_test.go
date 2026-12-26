@@ -49,6 +49,7 @@ type chatData struct {
 	route          func(ix proto.Interaction) assistantwire.AskRoute
 	sensitive      func(ix proto.Interaction) bool
 	direct         func(ix proto.Interaction) bool
+	personaStarted func(ix proto.Interaction) bool
 	state          func(id string) (ended, pending bool)
 	pendingIx      func(id string) (proto.Interaction, bool)
 	deadline       func(ix proto.Interaction) (time.Time, bool)
@@ -384,6 +385,8 @@ func (s *Service) EndedText(l i18n.Lang, status, fallback string) string {
 		return i18n.T(l, "assistant-answered.ended_caller_gone")
 	case "failed":
 		return i18n.T(l, "assistant-answered.ended_failed")
+	case proto.DismissedUnreadable:
+		return i18n.T(l, "assistant-answered.ended_unreadable")
 	}
 	return i18n.T(l, fallback)
 }
@@ -432,6 +435,15 @@ func (s *Service) AskDirect(_ context.Context, ix proto.Interaction) bool {
 	}
 	return false
 }
+
+func (s *Service) AskPersonaStarted(_ context.Context, ix proto.Interaction) bool {
+	if f := s.ch().personaStarted; f != nil {
+		return f(ix)
+	}
+	return false
+}
+
+func (s *Service) SameMachine(a, b string) bool { return a == b }
 
 // AskState is the core's record of interaction id: the test's (state), else not ended and up.
 func (s *Service) AskState(id string) (ended, pending bool) {

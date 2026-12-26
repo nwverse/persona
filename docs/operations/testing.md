@@ -1553,7 +1553,7 @@ unit tests and the core-only smoke test show each half alone, this shows the swi
 real web app.
 
 ```bash
-DOCKER=<docker client> python3 scripts/ci/module-e2e.py --modules voice,health,recording \
+DOCKER=<docker client> python3 scripts/ci/module-e2e.py --modules voice,recording \
     [--checkout <dir>] [--shots ~/persona-pr-shots/<pr>] [--evidence <file>] [--strict-before-hello]
 
 # The core alone against a client: build with -tags persona_core_only and check every module is off (#16243).
@@ -1660,7 +1660,9 @@ live Persona home. A supplied controlled candidate must include the drill fixtur
 standalone Manager origin routing used by `plain-packages`. With `--scenario all`,
 the supplied candidate is used for the controlled scenarios and the normal candidate is built from the checkout.
 
-Client admission is opt-in, separate from `all`. Fetch `v0.16.0`, run `npm ci` in `web/`, and install Playwright
+Client admission is opt-in, separate from `all`. It needs a checkout whose Hub accepts every client
+(`MinClientProtocol` 0) and says so at once on any other: since #34356 main refuses clients below protocol 2, so the
+scenario has no bridge there. On such a checkout, fetch `v0.16.0`, run `npm ci` in `web/`, and install Playwright
 Chromium or point `CHROME_BIN` at its executable in a dedicated browser installation. Run:
 
 ```sh
@@ -1673,6 +1675,33 @@ The offline Web development build uses cached binaries and Web assets instead of
 the Hub's publisher, candidate export, admission and required backup still run. A Chromium tab stays open across
 the switch. The drill waits for the real 15-minute confirmation expiry and a separate Watchdog timeout. Allow
 about half an hour in addition to uncached builds. Do not pass `--to-bin` for this scenario.
+
+### Raising the client minimum from 2 to 3
+
+`client-protocol-3` is also opt-in and separate from `all`. It has the same `npm ci` and Chromium needs and takes
+about ten minutes with cached builds. It changes only `MinClientProtocol`, in a candidate built through a Go overlay.
+The checkout's own floor and release policy stay as they are.
+
+```sh
+python3 scripts/test/upgrade_cutover_drill.py --scenario client-protocol-3 --from-bin "$STABLE_PERSONAD"
+python3 scripts/test/upgrade_cutover_drill.py --scenario client-protocol-3 \
+  --from-bin "$STABLE_PERSONAD" --bridge-bin "$BRIDGE_PERSONAD"
+```
+
+| Part | What it proves |
+| --- | --- |
+| `bridge` | Stable release, then bridge, then floor 3. An outdated app pauses automatic updates. After the confirmed switch its reads, writes and socket are refused, and an open Web tab keeps its draft and offers a reload. The kept predecessor then serves the same databases again. |
+| `skip` | Stable release straight to floor 3. The stable Hub names every outdated native app and waits for confirmation. Afterwards each app reaches only its recovery routes, cannot steer the Hub's update, and works again under the same credential at protocol 3. Going back readmits protocol 2, and raising the floor again needs a new confirmation. |
+| `watchdog` | Floor 3 fails to start, and the Watchdog restores the bridge without help. |
+
+`--from-bin` is the starting release and `--bridge-bin` the bridge. Each must be a stable release built from its own
+tag, so fetch tags first. A newer stable release needs no code change. Without `--from-bin` the drill builds the tag
+in `STABLE`. Without `--bridge-bin` this checkout stands in for the bridge, which rehearses the procedure but is not
+evidence about a published bridge. The `provenance` records say which was used.
+
+The iOS, Mac, Android and HarmonyOS apps are simulated: the drill sends their platform and protocol numbers over
+real HTTP and WebSocket connections and runs none of their code. The Web tab runs this checkout's client code in
+Chromium with its protocol header lowered to 2. Neither replaces checking the released apps on real devices.
 
 Record the JSON phase timings, assertions and final `PASS` in the PR's Verification section. `FAIL` exits with a
 nonzero status. Files and processes are cleaned up at exit, including on interruption and timeout. With
@@ -1976,7 +2005,7 @@ xcrun simctl launch --terminate-running-process $SIM <bundle id> \
   streams that reply into every open chat only to its first n characters and leaves it open there (no transcript line), so a moment can be
   photographed for as long as needed; the same without `upto` writes it. With the preset as written, `upto` 175 is inside a numbered list
   item's code fence, 277 a table's header row just ended, 333 a half-written row, 443 an open `**` with half a link in it, 524 inside a
-  ```` ```mermaid ```` fence. A short Persona chat shows it best: `-tab assistant -openAssistant server/b2e4d6f8-0000-4000-8000-000000000002`.
+  Mermaid code block. Try it in a short Assistant chat with `-tab assistant -openAssistant server/b2e4d6f8-0000-4000-8000-000000000002`.
 - Terminal stream: `MOCK_TERMINAL_STREAM=1` (hello `terminal_stream`) sends a fake Claude full frame after subscription, then one frame/second advancing spinner;
   `MOCK_TERMINAL_FIXTURE=apple/PersonaTests/Fixtures/terminal-observe.jsonl` replays real herdr frames (colors, boxed Chinese, emoji, links, 200-character line).
   `-openPane terminal`, `-terminalWrap NO` disables wrapping, `-terminalPages 1` loads one page (mock `/screen/before` gives colored history).

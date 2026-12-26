@@ -98,7 +98,7 @@ func (s Scene) matches(entries []Entry, dedup *memrecall.TurnDedup, norm func(st
 
 // Dynamic keeps a single per-turn budget across topic, entity and style lines.
 func (s Scene) Dynamic(entries []Entry, lang string, limit int, dedup *memrecall.TurnDedup, norm func(string) string, tail func(Entry) string, styles func() []string) (string, []proto.AssistantEntry) {
-	return s.DynamicWithRecall(nil, entries, lang, limit, dedup, norm, tail, styles)
+	return s.DynamicWithRecall(memrecall.UnifiedRecallOutcome{}, entries, lang, limit, dedup, norm, tail, styles)
 }
 
 // ApplyTurnProvenance marks non-owner supervision, scheduled, or automated turn
@@ -129,9 +129,12 @@ func ApplyTurnProvenance(own memrecall.SpaceOwnership, query string) (memrecall.
 	return own, query
 }
 
-// DynamicWithRecall merges compact unified memory.recall lines ahead of entity
-// and style lines inside one shared per-turn byte budget and deduplication set.
-func (s Scene) DynamicWithRecall(recallLines []string, entries []Entry, lang string, limit int, dedup *memrecall.TurnDedup, norm func(string) string, tail func(Entry) string, styles func() []string) (string, []proto.AssistantEntry) {
+// DynamicWithRecall renders compact unified memory.recall lines and, unless
+// unified recall returned normally (suppressing legacy backfill), merges legacy
+// scene, entity and body-match entries inside one shared per-turn byte budget
+// and deduplication set. Communication-style lines remain governed solely by
+// Space == "" and remaining budget.
+func (s Scene) DynamicWithRecall(recall memrecall.UnifiedRecallOutcome, entries []Entry, lang string, limit int, dedup *memrecall.TurnDedup, norm func(string) string, tail func(Entry) string, styles func() []string) (string, []proto.AssistantEntry) {
 	d := prompts.StandingMemory{Language: lang}
 	seen := map[string]bool{}
 	add := func(raw string) bool {
@@ -145,18 +148,20 @@ func (s Scene) DynamicWithRecall(recallLines []string, entries []Entry, lang str
 		d.Entries = append(d.Entries, prompts.MemoryEntry{Text: line})
 		return true
 	}
-	for _, raw := range recallLines {
+	for _, raw := range recall.Lines() {
 		add(raw)
 	}
 	var delivered []proto.AssistantEntry
-	for _, e := range s.matches(entries, dedup, norm) {
-		id := ExtensionEntryIDPrefix + e.record.ID
-		if !dedup.Has(id, norm(e.record.Text)) && add(e.Guarded(lang)+tail(e)) {
-			dedup.Add(id, norm(e.record.Text))
-			delivered = append(delivered, proto.AssistantEntry{ID: proto.AssistantEntryID(id), MemoryExtension: e.source})
+	if !recall.SuppressLegacy() {
+		for _, e := range s.matches(entries, dedup, norm) {
+			id := ExtensionEntryIDPrefix + e.record.ID
+			if !dedup.Has(id, norm(e.record.Text)) && add(e.Guarded(lang)+tail(e)) {
+				dedup.Add(id, norm(e.record.Text))
+				delivered = append(delivered, proto.AssistantEntry{ID: proto.AssistantEntryID(id), MemoryExtension: e.source})
+			}
 		}
 	}
-	if limit > 0 && s.params.Space == "" {
+	if limit > 0 && s.params.Space == "" && styles != nil {
 		for _, style := range styles() {
 			add(style)
 		}

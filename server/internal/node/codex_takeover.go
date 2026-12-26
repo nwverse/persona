@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -391,9 +392,7 @@ func (n *Node) takeoverWriters(src codexSource) ([]codexWriter, error) {
 		return n.takeovers.writers(src)
 	}
 	// Discovery's shared process snapshot lasts ten seconds, which is unsafe at a writer handoff.
-	procSnapshot.Lock()
-	procSnapshot.at = time.Time{}
-	procSnapshot.Unlock()
+	hostproc.InvalidateProcSnapshot()
 	n.codices.mu.Lock()
 	scan := n.codices.checked
 	n.codices.mu.Unlock()

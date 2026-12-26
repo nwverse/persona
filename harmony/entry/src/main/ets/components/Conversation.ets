@@ -2236,7 +2236,7 @@ export struct Conversation {
   @Builder itemsLoadErrorBanner() { ConversationItemsLoadErrorBanner({ model: this.model }) }
 
   @LocalBuilder streamNavigation() {
-    TranscriptNavigation({ messages: this.messages, handoffComputer: this.dock.handoffComputer,
+    TranscriptNavigation({ messages: this.messages, handoffComputer: this.dock.desktopWait ? this.dock.handoffComputer : undefined,
       admission: (): boolean => this.admission(), onOpenInChatScreen: (row: ResourceRow): void => this.onOpenInChatScreen(row) })
   }
   @LocalBuilder readingContent() {
@@ -2259,7 +2259,7 @@ export struct Conversation {
     })
     ConversationStreamOverlay({
       messages: this.messages, revisionResult: this.messages.revisionResult, revisionCacheError: this.messages.revisionCacheError,
-      showHandoff: !!this.dock.handoffComputer && !this.viewingHistory, navigation: this.streamNavigation,
+      showHandoff: !!this.dock.handoffComputer && !this.viewingHistory && this.dock.desktopWait, navigation: this.streamNavigation,
       onLink: (address: string): void => this.onLink(address),
       openSubagentSession: (sessionId: string): void => this.openSubagentSession(sessionId)
     })
@@ -2391,8 +2391,6 @@ export struct Conversation {
   }
   private composerSurface(): ResourceColor {
     if(this.model.style==='beautiful') return Colors.beautifulSurface;
-    if(this.legacyInterface) return Colors.surface;
-    if(Colors.styleID==='glass') return Colors.elevatedGlass;
     return Colors.surface;
   }
   private composerRim(): ResourceColor {
@@ -2408,9 +2406,9 @@ export struct Conversation {
   }
   @Builder composerRound(size: number = 44, inline: boolean = false) {
     Stack() {
-      Circle().width(inline ? size * 36 / 44 : 40).height(inline ? size * 36 / 44 : 40).fill(this.roundInk())
-      if (IconActions.busy(this.dock.primaryActionKey())) LoadingProgress().width(size * 20 / 44).height(size * 20 / 44).color(this.roundSymbol())
-      else SymbolGlyph(this.dock.primaryStop() ? Symbols.stop : Symbols.send).fontSize(String(inline ? this.dock.readingSize.shellPoints : 22) + 'vp').fontWeight(FontWeight.Bold).fontColor([this.roundSymbol()])
+      Circle().width(inline ? size * 36 / 44 : 36).height(inline ? size * 36 / 44 : 36).fill(this.roundInk())
+      if (IconActions.busy(this.dock.primaryActionKey())) LoadingProgress().width(size * 18 / 44).height(size * 18 / 44).color(this.roundSymbol())
+      else SymbolGlyph(this.dock.primaryStop() ? Symbols.stop : Symbols.send).fontSize(String(inline ? this.dock.readingSize.shellPoints : 19) + 'vp').fontWeight(FontWeight.Bold).fontColor([this.roundSymbol()])
     }.width(size).height(size)
   }
   private pageToolbarSize(): number {
@@ -2612,24 +2610,29 @@ export struct Conversation {
       if (this.dock.sessionIdentity.speed && this.dock.sessionIdentity.effort) Text('·').fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary)
       if (this.dock.sessionIdentity.speed) Text(this.dock.sessionIdentity.speed).fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary)
         .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).flexShrink(1)
-    }.constraintSize({ maxWidth:'48%' })
+    }.constraintSize({ maxWidth:'48%' }).flexShrink(1)
   }
   @Builder composerIdentity() {
     Row({space:Tokens.gap}) {
-      if (this.dock.sessionIdentity.agent) {
-        if (agentBrand(this.dock.sessionIdentity.brand)) {
-          Image(agentBrand(this.dock.sessionIdentity.brand)).width(Tokens.page).height(Tokens.page).objectFit(ImageFit.Contain)
-            .fillColor(agentBrandColor(this.dock.sessionIdentity.brand))
-            .accessibilityText(this.dock.sessionIdentity.agent)
-        } else {
-          SymbolGlyph(Symbols.agents).fontSize(String(Tokens.page) + 'vp').fontColor([Colors.teal]).accessibilityText(this.dock.sessionIdentity.agent)
+      Row({space:Tokens.fine}) {
+        if (this.dock.sessionIdentity.agent) {
+          if (agentBrand(this.dock.sessionIdentity.brand)) {
+            Image(agentBrand(this.dock.sessionIdentity.brand)).width(Tokens.page).height(Tokens.page).objectFit(ImageFit.Contain)
+              .fillColor(agentBrandColor(this.dock.sessionIdentity.brand))
+              .accessibilityText(this.dock.sessionIdentity.agent)
+          } else {
+            SymbolGlyph(Symbols.agents).fontSize(String(Tokens.page) + 'vp').fontColor([Colors.teal]).accessibilityText(this.dock.sessionIdentity.agent)
+          }
         }
-      }
-      if (this.dock.sessionIdentity.model) {
-        Text(this.dock.sessionIdentity.model).fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary)
-          .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
-      } else { Blank().layoutWeight(1) }
-      if (this.dock.sessionIdentity.effort || this.dock.sessionIdentity.speed) this.identityOptions()
+        if (this.dock.sessionIdentity.model) {
+          Text(this.dock.sessionIdentity.model).fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary)
+            .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).flexShrink(1)
+        }
+        if (this.dock.sessionIdentity.model && (this.dock.sessionIdentity.effort || this.dock.sessionIdentity.speed)) {
+          Text('·').fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary)
+        }
+        if (this.dock.sessionIdentity.effort || this.dock.sessionIdentity.speed) this.identityOptions()
+      }.layoutWeight(1).alignItems(VerticalAlign.Center)
       if (this.dock.unifiedContextUsage || this.dock.contextWithoutWindow) {
         ContextUsagePill({
           model: this.model, active: this.active && !this.viewingHistory, usage: this.dock.unifiedContextUsage,
@@ -2674,9 +2677,9 @@ export struct Conversation {
   }
 
   @Builder composerDualShadowUnderlay() {
-    CraftDualShadowUnderlay({ radius: 25, fillColor: this.dropHighlighted ? Colors.selection : this.composerSurface(), tier: 'floating' })
+    CraftDualShadowUnderlay({ radius: 28, fillColor: this.dropHighlighted ? Colors.selection : this.composerSurface(), tier: 'floating' })
   }
-  @Builder composerSpecularTopRim() { CraftSpecularTopRim({ radius: 25 }) }
+  @Builder composerSpecularTopRim() { CraftSpecularTopRim({ radius: 28 }) }
   @LocalBuilder composer() {
     // The shell measures the decorated editor. Its extra paint area never changes editing layout or hit targets.
     ConversationVoiceHost({
@@ -2984,6 +2987,7 @@ export struct Conversation {
                   Text(this.dock.composerPlaceholder()).width('100%').maxLines(1)
                     .minFontSize(String(this.dock.restingSize.promptPoints / 2) + 'vp').maxFontSize(String(this.dock.restingSize.promptPoints) + 'vp')
                     .textOverflow({overflow:TextOverflow.Ellipsis}).fontColor(Colors.tertiary)
+                    .padding({ left: Tokens.gap, right: Tokens.gap })
                     .hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
                 }
               }
@@ -3066,7 +3070,7 @@ export struct Conversation {
       .background(this.composerDualShadowUnderlay)
       .overlay(this.composerSpecularTopRim(), { align: Alignment.Top })
       .border({width:this.dropHighlighted ? 1.5 : this.dock.restingComposer() ? String(this.dock.restingStrokePx()) + 'px' : this.dock.composerStroke,
-        color:this.dropHighlighted ? Colors.link : this.composerRim(),radius:25}).borderRadius(25).width('100%').id('chat.composer')
+        color:this.dropHighlighted ? Colors.link : this.composerRim(),radius:28}).borderRadius(28).width('100%').id('chat.composer')
       .allowDrop([
         uniformTypeDescriptor.UniformDataType.PLAIN_TEXT,
         uniformTypeDescriptor.UniformDataType.TEXT,
@@ -3130,7 +3134,11 @@ export struct Conversation {
           }
         })
       }
-      if (!this.viewingHistory && (this.dock.unifiedContextUsage !== null || !!this.dock.contextWithoutWindow || (this.model.canCompose() && this.dock.sessionIdentity.agent))) this.composerIdentity()
+      if (!this.viewingHistory && (
+        this.model.selected.kind === 'session'
+          ? (this.dock.unifiedContextUsage !== null || !!this.dock.contextWithoutWindow || (this.model.canCompose() && !!this.dock.sessionIdentity.agent))
+          : (this.dock.unifiedContextUsage !== null && this.dock.unifiedContextUsage.usedPercent >= 75)
+      )) this.composerIdentity()
       if (this.viewingHistory) {
         this.branchReadOnlyComposer()
       } else if (this.model.canCompose() && !this.model.decision) {
@@ -3180,7 +3188,7 @@ export struct Conversation {
     else Scroll(this.controlsScroller) {
       ConversationInteractionDock({ dock: this.dock, controls: this.interactionContent,
         onOverflow: (): void => this.revealOverflowingActions() })
-    }.width('100%').height('100%').enableScrollInteraction(!this.dock.assistantDockVisible || this.dock.controlsHeight>this.dock.maxControlsHeight()+1)
+    }.width('100%').height('100%').scrollBar(BarState.Off).enableScrollInteraction(!this.dock.assistantDockVisible || this.dock.controlsHeight>this.dock.maxControlsHeight()+1)
       .onAreaChange(() => this.revealOverflowingActions())
   }
 

@@ -18,7 +18,7 @@ import (
 
 // Status, history, diff and safe pull for the Git panel; every command has a timeout.
 
-const MaxDiffBytes = 512 << 10
+const maxDiffBytes = 512 << 10
 
 type GitCommit struct {
 	Hash    string    `json:"hash"`
@@ -85,10 +85,10 @@ func gitFailed(ctx context.Context, args []string, stderr string, err error) err
 }
 func gitSubcommand(args []string) string { return localws.GitSubcommand(args) }
 
-// GitCapped runs git as git() does, but reads at most limit bytes of what it prints: past that it stops git and returns
+// gitCapped runs git as git() does, but reads at most limit bytes of what it prints: past that it stops git and returns
 // the output up to its last whole line within limit, with truncated set. A huge diff then costs about limit in memory
 // and time, and a cut one never ends mid-line or mid-character.
-func GitCapped(ctx context.Context, dir string, limit int, args ...string) (out string, truncated bool, err error) {
+func gitCapped(ctx context.Context, dir string, limit int, args ...string) (out string, truncated bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
 	defer cancel()
 	cmd := gitCmd(ctx, dir, args...)
@@ -109,7 +109,7 @@ func GitCapped(ctx context.Context, dir string, limit int, args ...string) (out 
 	}
 	waitErr := cmd.Wait()
 	if truncated {
-		return CutAtLine(out, limit), true, nil
+		return cutAtLine(out, limit), true, nil
 	}
 	if waitErr == nil {
 		waitErr = readErr
@@ -120,9 +120,9 @@ func GitCapped(ctx context.Context, dir string, limit int, args ...string) (out 
 	return out, false, nil
 }
 
-// CutAtLine is s cut to at most limit bytes, after its last newline there; with none (a first line longer than
+// cutAtLine is s cut to at most limit bytes, after its last newline there; with none (a first line longer than
 // limit), at the last whole character.
-func CutAtLine(s string, limit int) string {
+func cutAtLine(s string, limit int) string {
 	s = s[:min(limit, len(s))]
 	if i := strings.LastIndexByte(s, '\n'); i >= 0 {
 		return s[:i+1]
@@ -133,7 +133,7 @@ func CutAtLine(s string, limit int) string {
 // guardRepoPath refuses a path in the repository at root (relative to it, as git/status gives it) that file.read
 // would refuse: a key, a credentials folder, the data folder's secrets, iCloud Drive, through any link on the way. A
 // path that is not there is not refused for that (a deleted file's diff, an older version).
-func (n *Service) GuardRepoPath(root, path string) error {
+func (n *Service) guardRepoPath(root, path string) error {
 	return n.d.GuardRepoPath(root, path)
 }
 
@@ -226,23 +226,23 @@ func (n *Service) GitPull(ctx context.Context, cwd string) (*GitPullResult, erro
 	// Refusals are coded (#1888): the hub says the known ones in the client's language (rpc-errors), and git's own
 	// words stay in the message.
 	if !before.IsRepo {
-		return nil, n.d.Refuse(OpNotRepo, "the folder is not in a Git repository")
+		return nil, n.d.Refuse(opNotRepo, "the folder is not in a Git repository")
 	}
 	if before.Branch == "" {
-		return nil, n.d.Refuse(OpDetached, "HEAD is detached: switch to a branch first")
+		return nil, n.d.Refuse(opDetached, "HEAD is detached: switch to a branch first")
 	}
 	if before.Upstream == "" {
-		return nil, n.d.Refuse(OpNoUpstream, before.Branch+" has no upstream branch")
+		return nil, n.d.Refuse(opNoUpstream, before.Branch+" has no upstream branch")
 	}
 	if len(before.Files) > 0 {
-		return nil, n.d.Refuse(OpUncommitted, "the working tree has uncommitted changes: commit or stash them first")
+		return nil, n.d.Refuse(opUncommitted, "the working tree has uncommitted changes: commit or stash them first")
 	}
 	if _, err := gitTimed(ctx, before.Root, 60*time.Second,
 		"-c", "pull.rebase=false", "-c", "merge.autoStash=false", "-c", "rebase.autoStash=false",
 		"pull", "--ff-only", "--no-rebase", "--no-autostash", "--no-recurse-submodules"); err != nil {
-		code := OpPullFailed
+		code := opPullFailed
 		if low := strings.ToLower(err.Error()); strings.Contains(low, "fast-forward") || strings.Contains(low, "diverg") {
-			code = OpNotFastForward
+			code = opNotFastForward
 		}
 		return nil, n.d.Refuse(code, err.Error()+" (nothing was merged, rebased or overwritten)")
 	}
@@ -352,7 +352,7 @@ func (n *Service) GitDiff(ctx context.Context, cwd, path string, staged bool) (s
 	root = strings.TrimSpace(root)
 	// The diff of an untracked file is the whole file: the path is guarded as file.read guards it, and taken as one
 	// file, not a pattern (a "*" would diff every changed file, the guarded ones too).
-	if err := n.GuardRepoPath(root, path); err != nil {
+	if err := n.guardRepoPath(root, path); err != nil {
 		return "", false, err
 	}
 	// A folder ("." or "code") is a pathspec for every changed file under it: each of those is guarded too.
@@ -365,7 +365,7 @@ func (n *Service) GitDiff(ctx context.Context, cwd, path string, staged bool) (s
 			if name == "" {
 				continue
 			}
-			if err := n.GuardRepoPath(root, name); err != nil {
+			if err := n.guardRepoPath(root, name); err != nil {
 				return "", false, err
 			}
 		}
@@ -374,16 +374,16 @@ func (n *Service) GitDiff(ctx context.Context, cwd, path string, staged bool) (s
 	var truncated bool
 	if staged {
 		args := []string{"--literal-pathspecs", "diff", "--cached", "--no-color", "--", path}
-		if from := n.StagedRenameSource(ctx, root, path); from != "" {
+		if from := n.stagedRenameSource(ctx, root, path); from != "" {
 			args = []string{"--literal-pathspecs", "diff", "--cached", "-M", "--no-color", "--", from, path}
 		}
-		out, truncated, err = GitCapped(ctx, root, MaxDiffBytes, args...)
+		out, truncated, err = gitCapped(ctx, root, maxDiffBytes, args...)
 	} else {
-		out, truncated, err = GitCapped(ctx, root, MaxDiffBytes, "--literal-pathspecs", "diff", "--no-color", "--", path)
+		out, truncated, err = gitCapped(ctx, root, maxDiffBytes, "--literal-pathspecs", "diff", "--no-color", "--", path)
 		if err == nil && strings.TrimSpace(out) == "" {
 			if o, _ := git(ctx, root, "--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "--", path); strings.TrimSpace(o) != "" {
 				// --no-index exits 1 when files differ; the output is still the diff.
-				out, truncated, _ = GitCapped(ctx, root, MaxDiffBytes, "diff", "--no-color", "--no-index", "--", "/dev/null", path)
+				out, truncated, _ = gitCapped(ctx, root, maxDiffBytes, "diff", "--no-color", "--no-index", "--", "/dev/null", path)
 				err = nil
 			}
 		}
@@ -398,7 +398,7 @@ func (n *Service) GitDiff(ctx context.Context, cwd, path string, staged bool) (s
 // Rename detection pairs only files inside the pathspec, so without its source a renamed file diffs as wholly new. The
 // source is left out (path diffs alone, as before) when file.read refuses it, or when its name covers more than the
 // one file in the index (it is a folder now): a pathspec takes everything under that name into the diff.
-func (n *Service) StagedRenameSource(ctx context.Context, root, path string) string {
+func (n *Service) stagedRenameSource(ctx context.Context, root, path string) string {
 	o, err := git(ctx, root, "diff", "--cached", "-M", "--name-status", "-z")
 	if err != nil {
 		return ""
@@ -418,7 +418,7 @@ func (n *Service) StagedRenameSource(ctx context.Context, root, path string) str
 			i++
 		}
 	}
-	if from == "" || n.GuardRepoPath(root, from) != nil {
+	if from == "" || n.guardRepoPath(root, from) != nil {
 		return ""
 	}
 	names, err := git(ctx, root, "--literal-pathspecs", "diff", "--cached", "--no-renames", "--name-only", "-z", "--", from)
@@ -482,7 +482,7 @@ func (n *Service) GitShow(ctx context.Context, cwd, hash string) (*GitShow, erro
 	isRefused := func(p string) bool {
 		r, ok := refused[p]
 		if !ok {
-			r = n.GuardRepoPath(root, p) != nil
+			r = n.guardRepoPath(root, p) != nil
 			refused[p] = r
 		}
 		return r
@@ -518,7 +518,7 @@ func (n *Service) GitShow(ctx context.Context, cwd, hash string) (*GitShow, erro
 			res.Files[i].Index = k
 		}
 	}
-	diff, truncated, err := GitCapped(ctx, dir, MaxDiffBytes, append(show("--no-color", "--format=", hash, "--"), exclude...)...)
+	diff, truncated, err := gitCapped(ctx, dir, maxDiffBytes, append(show("--no-color", "--format=", hash, "--"), exclude...)...)
 	if err == nil {
 		res.Diff, res.Truncated = diff, truncated
 	}

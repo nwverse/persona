@@ -24,10 +24,10 @@ type awayOf struct {
 // Away is the node kernel's retained away-runtime record.
 type Away = awayOf
 
-// AwayRow turns a row of a runtime that left into the not-running row the node
+// awayRow turns a row of a runtime that left into the not-running row the node
 // keeps listing: no work the runtime said it ran, no takeover under way, and
 // only read/send controls.
-func AwayRow(s proto.Session) proto.Session {
+func awayRow(s proto.Session) proto.Session {
 	s.Status, s.Queued, s.Background = proto.StatusOffline, nil, nil
 	if s.Hierarchy != nil && len(s.Hierarchy.QueuedUnconfirmed) > 0 {
 		h := *s.Hierarchy
@@ -67,7 +67,7 @@ func BuildAway(daemon string, sessions []proto.Session, transcripts map[string]s
 		if a.Transcripts == nil {
 			a.Transcripts = map[string]string{}
 		}
-		a.Rows = append(a.Rows, AwayRow(s))
+		a.Rows = append(a.Rows, awayRow(s))
 		a.Transcripts[s.SessionID] = t
 		if e := earlier[s.SessionID]; e != nil {
 			if a.Earlier == nil {
@@ -83,9 +83,9 @@ func BuildAway(daemon string, sessions []proto.Session, transcripts map[string]s
 	return a, true
 }
 
-// AwayIDs returns the runtimes that left within keep, id-sorted, and drops
+// awayIDs returns the runtimes that left within keep, id-sorted, and drops
 // those past the window.
-func AwayIDs(away map[string]Away, now time.Time, keep time.Duration) []string {
+func awayIDs(away map[string]Away, now time.Time, keep time.Duration) []string {
 	ids := make([]string, 0, len(away))
 	for id, a := range away {
 		if now.Sub(a.Gone) > keep {
@@ -96,6 +96,29 @@ func AwayIDs(away map[string]Away, now time.Time, keep time.Duration) []string {
 	}
 	sort.Strings(ids)
 	return ids
+}
+
+// AppendAway appends the rows of runtimes that left within keep that are not
+// owned by any connected runtime, deduplicated by session id.
+func AppendAway(dst []proto.Session, away map[string]Away, owned func(string) bool, now time.Time, keep time.Duration) []proto.Session {
+	if len(away) == 0 {
+		return dst
+	}
+	var seen map[string]bool
+	for _, id := range awayIDs(away, now, keep) {
+		for i := range away[id].Rows {
+			sid := away[id].Rows[i].SessionID
+			if (owned != nil && owned(sid)) || seen[sid] {
+				continue
+			}
+			if seen == nil {
+				seen = map[string]bool{}
+			}
+			seen[sid] = true
+			dst = append(dst, away[id].Rows[i])
+		}
+	}
+	return dst
 }
 
 // AwayEarlier returns the earlier sessions of id when it is a transcript row

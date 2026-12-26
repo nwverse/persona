@@ -175,8 +175,16 @@ func (s *okrStore) reconcileSeries(snapshot okrwire.CycleSnapshot, series okrwir
 	if len(breakpoints) > okrRollupBreakpointLimit {
 		breakpoints = breakpoints[len(breakpoints)-okrRollupBreakpointLimit:]
 	}
-	lastMeasuredAt := okrLatestMeasuredAt(series, observations)
+	var lastMeasuredAt time.Time
+	if result.Current != nil {
+		lastMeasuredAt = okrLatestMeasuredAt(series, observations)
+	}
 	hasTimestamps, windows := okrWindowSummaries(result.Entries, lastMeasuredAt, now)
+	if result.Current == nil {
+		for i := range windows {
+			windows[i].Available = false
+		}
+	}
 	state := okrwire.SeriesState{
 		Series:         series,
 		Reconciliation: result.Reconciliation,
