@@ -58,15 +58,15 @@ func ButtonApprovable(ix proto.Interaction, settingsCard bool, uiConfirmTool str
 
 // ButtonAsk is ix as a question with buttons in channel a.Channel: the text question (channel.AskText, which fills in a)
 // and its buttons. ask is nil when it is answered by typing (several questions, several choices, no options or too many)
-// or not in a channel at all; answerable is false for the latter, and the text then says where.
-func ButtonAsk(l i18n.Lang, ix proto.Interaction, a *channel.Ask, settingsCard bool, uiConfirmTool string) (text string, answerable bool, ask *wire.ChannelAsk) {
-	text, answerable = channel.AskText(l, ix, a)
-	if !answerable {
-		return text, false, nil
+// or not in this channel at all: the text then says where. waits is AskText's: a card no button approves waits too, so
+// that a yes typed for it reaches no earlier question (channel.Ask.Refused).
+func ButtonAsk(l i18n.Lang, ix proto.Interaction, a *channel.Ask, settingsCard bool, uiConfirmTool string) (text string, waits bool, ask *wire.ChannelAsk) {
+	text, waits = channel.AskText(l, ix, a)
+	if !waits || a.Refused != "" {
+		return text, waits, nil
 	}
 	if !ButtonApprovable(ix, settingsCard, uiConfirmTool) {
-		a.Options = nil
-		return channel.InAppText(l, ix, a), false, nil
+		return channel.RefuseInApp(l, ix, a), true, nil
 	}
 	buttons := askButtons(l, ix)
 	if len(buttons) == 0 {

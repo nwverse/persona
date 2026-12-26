@@ -83,8 +83,11 @@ func PermissionFits(ix proto.Interaction) bool {
 	return what > 0 && what+label+utf8.RuneCountInString(ix.Reason) <= maxPermissionText
 }
 
-// InAppText says that ix, asked in a's channel, is answered in the app, with a line on what it is about.
-func InAppText(l i18n.Lang, ix proto.Interaction, a *Ask) string {
+// RefuseInApp has a wait as a card this channel may not approve (Ask.Refused), and is the text asking it: ix is answered
+// in the app, with a line on what it is about.
+func RefuseInApp(l i18n.Lang, ix proto.Interaction, a *Ask) string {
+	a.Refused, a.Later = refusedInApp, true
+	a.numberOptions(ix)
 	about := ix.Summary
 	switch {
 	case about != "":

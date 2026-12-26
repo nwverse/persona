@@ -143,9 +143,15 @@ func TestNoButtonApprovesWhatNeedsTheApp(t *testing.T) {
 			ix.Dialog = &dialogwire.Dialog{Question: "Password?", Options: []dialogwire.Option{{Key: "1", Label: "Yes"}}}
 		}),
 	} {
-		text, answerable, got := ask(i18n.En, ix)
-		if answerable || got != nil || strings.Contains(text, "Reply") {
-			t.Errorf("%s: answerable %v, buttons %q, text %q", name, answerable, ids(got), text)
+		a := channel.NewAsk("examplechat", ix, buttonsAt)
+		text, waits, got := ButtonAsk(i18n.En, ix, a, false, uiTool)
+		if waits == (len(ix.Fields) > 0) || got != nil || strings.Contains(text, "Reply") {
+			t.Errorf("%s: waits %v, buttons %q, text %q", name, waits, ids(got), text)
+		}
+		for _, reply := range []string{"allow", "1"} { // typed for it, it is no answer, and with Later it holds back only such words
+			if r, done, again := channel.ReadAnswer(i18n.En, a, reply); waits && (done || again == "" || !a.Later) {
+				t.Errorf("%s: %q was read as %+v, told %q", name, reply, r, again)
+			}
 		}
 		for _, id := range []string{"allow", "always", "o0"} {
 			if r, refused := ButtonPress(i18n.En, "examplechat", ix, false, uiTool, AskToken("examplechat", ix.ID, ix.CreatedAt), id, true); refused == "" {
