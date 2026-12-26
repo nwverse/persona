@@ -290,7 +290,11 @@ func FinishDelivery(ctx context.Context, h DeliveryHost, op *assistantwire.RoleS
 		return ErrConflict
 	}
 	if refusal != nil {
-		_, err = Decide(p, assistantwire.RolePipelineReceipt{StageIndex: p.Current, Kind: assistantwire.RoleReceiptBlocked, Summary: refusal.Error(), NotStarted: assistantwire.RolePipelineStartRefused}, now)
+		in := assistantwire.RolePipelineReceipt{StageIndex: p.Current, Kind: assistantwire.RoleReceiptBlocked, Summary: refusal.Error()}
+		if session == "" && target.SessionID == "" { // else an Agent is there, and only the message or its check failed
+			in.NotStarted = assistantwire.RolePipelineStartRefused
+		}
+		_, err = Decide(p, in, now)
 		if err != nil {
 			return err
 		}

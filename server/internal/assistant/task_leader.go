@@ -825,11 +825,15 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	if !ok {
 		return "", fmt.Errorf("no task %q", a.TodoID)
 	}
-	if cur, supervised, reachable := s.leaderSupervisor(t); !supervised || !reachable || cur.MachineID != lead.MachineID || cur.SessionID != lead.SessionID {
+	leads := func(cur Todo) bool {
+		supervisor, supervised, reachable := s.leaderSupervisor(cur)
+		return supervised && reachable && supervisor.MachineID == lead.MachineID && supervisor.SessionID == lead.SessionID
+	}
+	if !leads(t) {
 		return "", fmt.Errorf("task %s is not one of your workers: you review the workers you handed out with task_plan, nothing else", t.ID)
 	}
 	if a.Verdict == taskapp.ReviewStageResult {
-		return rolepipeline.SupervisorResult(ctx, s.rolePipelineManagerHost(), t.ID, lead.SessionID, a.StageResult, time.Now())
+		return rolepipeline.SupervisorResult(ctx, s.rolePipelineManagerHost(), t.ID, lead.SessionID, a.StageResult, func() bool { cur, ok := s.todoNow(t.ID); return ok && leads(cur) }, time.Now())
 	}
 	if len(a.Options) > 0 {
 		if a.Verdict != reviewNeedsUser {
@@ -841,18 +845,13 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 			}
 		}
 	}
-	for i := range a.Checks {
-		artifacts, err := cleanCriterionArtifacts(t, lead.MachineID, a.Checks[i].Artifacts)
-		if err != nil {
-			return "", fmt.Errorf("checks[%d].%w", i+1, err)
-		}
-		a.Checks[i].Artifacts = artifacts
+	if err := taskapp.CleanCheckArtifacts(a.Checks, func(in []assistantwire.CriterionArtifact) ([]assistantwire.CriterionArtifact, error) {
+		return cleanCriterionArtifacts(t, lead.MachineID, in)
+	}); err != nil {
+		return "", err
 	}
 	if a.Verdict == reviewFindings {
-		return s.reviewInvestigationFindings(ctx, t, a.Findings, a.Checks, lead.SessionID, func(cur Todo) bool {
-			supervisor, supervised, reachable := s.leaderSupervisor(cur)
-			return supervised && reachable && supervisor.MachineID == lead.MachineID && supervisor.SessionID == lead.SessionID
-		})
+		return s.reviewInvestigationFindings(ctx, t, a.Findings, a.Checks, lead.SessionID, leads)
 	}
 	if a.Findings != nil {
 		return "", errors.New("record findings_review with verdict findings before changing task state")

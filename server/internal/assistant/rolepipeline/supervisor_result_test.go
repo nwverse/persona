@@ -12,6 +12,7 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const supervisorID = "conv_lead"
@@ -24,6 +25,20 @@ type supervisorHost struct {
 	dispatched  int
 	reviews     int
 	dispatchErr error
+	facts       TaskFacts
+	sessions    []proto.Session
+	replaced    bool // the task has another supervisor by the time the result is written
+}
+
+// supervisorDelivery is the task side of supervisorHost: its facts and its Agents.
+type supervisorDelivery struct {
+	DeliveryHost
+	h *supervisorHost
+}
+
+func (d supervisorDelivery) TaskFactsFor(context.Context) TaskFacts { return d.h.facts }
+func (d supervisorDelivery) StageSessions(context.Context, *assistantwire.RolePipeline) ([]proto.Session, bool) {
+	return d.h.sessions, true
 }
 
 func newSupervisorHost(p *assistantwire.RolePipeline) *supervisorHost {
@@ -49,10 +64,10 @@ func (h *supervisorHost) MarkReviewState(context.Context, string, *assistantwire
 	h.reviews++
 	return nil
 }
-func (h *supervisorHost) Delivery(string) DeliveryHost { return nil }
+func (h *supervisorHost) Delivery(string) DeliveryHost { return supervisorDelivery{h: h} }
 
 func (h *supervisorHost) hand(in assistantwire.RolePipelineStageResult) (string, error) {
-	return SupervisorResult(context.Background(), h, "t1", supervisorID, &in, time.Now())
+	return SupervisorResult(context.Background(), h, "t1", supervisorID, &in, func() bool { return !h.replaced }, time.Now())
 }
 
 func (h *supervisorHost) doc(t testing.TB) *assistantwire.RolePipeline {
@@ -102,8 +117,8 @@ func TestSupervisorPassesAStageThatDidNotStart(t *testing.T) {
 		t.Fatalf("the record does not say who reviewed what: %+v", last)
 	}
 	// The same call again, for example after a lost answer.
-	if note, err := h.hand(pass()); err != nil || !strings.Contains(note, "recorded already") || h.reviews != 1 {
-		t.Fatalf("repeated: %q, %v, reviews %d", note, err, h.reviews)
+	if note, err := h.hand(pass()); err != nil || !strings.Contains(note, "recorded already") || h.dispatched != 0 {
+		t.Fatalf("repeated: %q, %v", note, err)
 	}
 	if got := len(h.doc(t).Attempts); got != len(p.Attempts) {
 		t.Fatalf("recorded twice: %d attempts", got)
@@ -223,6 +238,14 @@ func TestSupervisorResultRefusals(t *testing.T) {
 			p.StageSessions = []assistantwire.RolePipelineStageSession{{StageIndex: 2, MachineID: "box", SessionID: "s_review", At: now.Add(time.Minute)}}
 		}, nil, "only that Agent reports it"},
 		{"an Agent is being started", func(p *assistantwire.RolePipeline) { p.Delivery = &assistantwire.RoleStageDelivery{Key: "k"} }, nil, "being started"},
+		{"a personal Agent reported it blocked", func(p *assistantwire.RolePipeline) {
+			p.Stages[2].PersonalAgent = &assistantwire.RolePersonalAgent{}
+			p.StageSessions = []assistantwire.RolePipelineStageSession{{StageIndex: 1, MachineID: "box", SessionID: "s_dev", At: p.CreatedAt}}
+			p.Attempts[len(p.Attempts)-1].NotStarted, p.Attempts[len(p.Attempts)-1].PersonalSession = "", "personal"
+		}, nil, "only that Agent reports it"},
+		{"a retry was refused while its Agent is there", func(p *assistantwire.RolePipeline) {
+			p.StageSessions = append(p.StageSessions, assistantwire.RolePipelineStageSession{StageIndex: 2, MachineID: "box", SessionID: "s_review", At: now.Add(time.Minute)})
+		}, nil, "only that Agent reports it"},
 		{"cancelled", func(p *assistantwire.RolePipeline) { p.State = assistantwire.RolePipelineCancelled }, nil, "no stage is waiting"},
 		{"archived", func(p *assistantwire.RolePipeline) { p.ArchivedAt = now }, nil, "no stage is waiting"},
 	} {
@@ -246,12 +269,117 @@ func TestSupervisorResultRefusals(t *testing.T) {
 		})
 	}
 	h := newSupervisorHost(reviewNotStarted(t))
-	if _, err := SupervisorResult(t.Context(), h, "t1", supervisorID, nil, now); err == nil {
+	if _, err := SupervisorResult(t.Context(), h, "t1", supervisorID, nil, nil, now); err == nil {
 		t.Fatal("no result was taken for one")
 	}
 	h.off = true
 	if _, err := h.hand(pass()); !errors.Is(err, ErrOff) {
 		t.Fatalf("collaboration roles are off: %v", err)
+	}
+}
+
+// The owner's decision or hold comes first: the next stage could not start, and nothing would try it again.
+func TestSupervisorResultWaitsForTheOwner(t *testing.T) {
+	working := []proto.Session{{MachineID: "box", SessionID: "s_look", State: proto.StateWorking}}
+	for _, tc := range []struct {
+		name, want string
+		set        func(*supervisorHost)
+	}{
+		{"an open decision", "open decision", func(h *supervisorHost) { h.facts.DecisionOpen = true }},
+		{"not what I asked", "not what they asked", func(h *supervisorHost) { h.facts.OwnerHeld = true }},
+		{"parked", "waiting for something else", func(h *supervisorHost) { h.facts.Waiting = true }},
+		{"closed", "the task is closed", func(h *supervisorHost) { h.facts.Closed = true }},
+		{"not started itself", "did not start", func(h *supervisorHost) { h.facts.StartFailed = true }},
+		{"unread", ErrTaskFactsUnavailable.Error(), func(h *supervisorHost) { h.facts.ReadFailed = true }},
+		{"another supervisor by now", "no longer supervise", func(h *supervisorHost) { h.replaced = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSupervisorHost(reviewNotStarted(t))
+			tc.set(h)
+			before, _ := json.Marshal(h.doc(t))
+			_, err := h.hand(pass())
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %v, want %q in it", err, tc.want)
+			}
+			if after, _ := json.Marshal(h.doc(t)); string(after) != string(before) || h.dispatched+h.reviews != 0 {
+				t.Fatalf("changed:\n%s\n%s", before, after)
+			}
+		})
+	}
+	// Handed over while its Agent works: the next stage would start beside it.
+	p := testPipeline(t, 2)
+	p.StageSessions = []assistantwire.RolePipelineStageSession{{StageIndex: 0, MachineID: "box", SessionID: "s_look", At: time.Now()}}
+	if _, err := ApplyRecovery(p, assistantwire.RolePipelineRecoverRequest{Action: assistantwire.RolePipelineRecoveryActionHandoffSupervisor},
+		TaskFacts{SupervisorSession: supervisorID}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	h := newSupervisorHost(p)
+	h.sessions = working
+	in := assistantwire.RolePipelineStageResult{StageIndex: 0, Round: 1, Verdict: "pass", Reviewed: "traced it", ArtifactRef: "notes.md"}
+	if _, err := h.hand(in); !errors.Is(err, ErrNotAllowed) || !strings.Contains(err.Error(), "still working") {
+		t.Fatalf("beside a working Agent: %v", err)
+	}
+	h.sessions[0].State = proto.StateIdle
+	if _, err := h.hand(in); err != nil {
+		t.Fatal(err)
+	}
+	// The Agent of the stage before may still be finishing its turn: it is not this stage's.
+	h = newSupervisorHost(reviewNotStarted(t))
+	h.sessions = []proto.Session{{MachineID: "box", SessionID: "s_dev", State: proto.StateWorking}}
+	if _, err := h.hand(pass()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// What follows could not start: the same result again starts it, once.
+func TestSupervisorResultAgainStartsWhatFollows(t *testing.T) {
+	h := newSupervisorHost(reviewNotStarted(t))
+	h.dispatchErr = errors.New("the computer is offline")
+	in := pass()
+	in.Verdict, in.Findings = "changes", []string{"x"}
+	for i, want := range []string{"offline", "offline"} {
+		note, err := h.hand(in)
+		if err != nil || !strings.Contains(note, want) || !strings.Contains(note, "Send the same result again") || h.dispatched != i+1 {
+			t.Fatalf("%d: %q, %v, dispatched %d", i, note, err, h.dispatched)
+		}
+	}
+	h.dispatchErr = nil
+	if note, err := h.hand(in); err != nil || !strings.Contains(note, "recorded already") || h.dispatched != 3 {
+		t.Fatalf("%q, %v, dispatched %d", note, err, h.dispatched)
+	}
+	p := h.doc(t)
+	if !BindStageSession(p, assistantwire.RolePipelineStageSession{StageIndex: 1, MachineID: "box", SessionID: "s_dev"}, time.Now().Add(time.Minute)) {
+		t.Fatal("not bound")
+	}
+	if _, err := h.save(p, h.rev, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.hand(in); err != nil || h.dispatched != 3 {
+		t.Fatalf("started beside the Agent that has it: %v, dispatched %d", err, h.dispatched)
+	}
+}
+
+func TestSupervisorAnswersAParallelStageNobodyStarted(t *testing.T) {
+	p := parallelPipeline(t, 2, "@review", "@qa")
+	for _, role := range p.Stages[1].ParallelRoles {
+		if !SeatFailed(p, 1, role, "it could not start", time.Now()) {
+			t.Fatal("the seat did not fail")
+		}
+	}
+	if _, settled := SettleSeats(p, time.Now()); !settled || p.State != assistantwire.RolePipelineNeedsUser {
+		t.Fatalf("settled %v, %s", settled, p.State)
+	}
+	in := assistantwire.RolePipelineStageResult{StageIndex: 1, Round: 1, Verdict: "changes", Reviewed: "checked both", Head: strings.Repeat("a", 40), Findings: []string{"a race"}}
+	h := newSupervisorHost(p)
+	if _, err := h.hand(in); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.doc(t).Reworks[0].Findings; len(got) != 1 || got[0] != "a race" {
+		t.Fatalf("the findings pass for the seats': %q", got)
+	}
+	p.Stages[1].VerifySeats[0].SessionID = "s_seat"
+	if _, err := newSupervisorHost(p).hand(in); !errors.Is(err, ErrNotAllowed) {
+		t.Fatalf("a seat had an Agent: %v", err)
 	}
 }
 
@@ -279,44 +407,49 @@ func TestAStageThatCouldNotStartSaysSo(t *testing.T) {
 	if p, _ = h.snapshot(); last(p) != assistantwire.RolePipelineStartRefused || !stageNotStarted(p) {
 		t.Fatalf("the computer refused: %+v", p.Attempts)
 	}
+	// An Agent started and only then failed its check: it is there.
+	h = atReview(t)
+	p, _ = h.snapshot()
+	if err := PrepareDelivery(p, assistantwire.RolePipelineStageSession{StageIndex: 2, MachineID: "box", ReadOnly: true}, "", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	h.pipeline = p
+	if err := FinishDelivery(t.Context(), h.Delivery("t1"), p.Delivery, "s_new", "", errors.New("wrong permissions"), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ = h.snapshot(); last(p) != "" {
+		t.Fatalf("an Agent that started counts as none: %+v", p.Attempts)
+	}
 }
 
 // A document from before the reason was kept: the stage was blocked and no Agent was ever bound to it in this round.
 func TestStageNotStartedWithoutARecordedReason(t *testing.T) {
 	p := reviewNotStarted(t)
 	p.Attempts[len(p.Attempts)-1].NotStarted = ""
+	if stageNotStarted(p) {
+		t.Fatal("no Agent of this pipeline was ever recorded, so any may have reported")
+	}
+	p.StageSessions = []assistantwire.RolePipelineStageSession{{StageIndex: 1, MachineID: "box", SessionID: "s_dev", At: p.CreatedAt}}
 	if !stageNotStarted(p) {
 		t.Fatal("never bound, and not told")
 	}
 	entered := p.Attempts[1].At
-	p.StageSessions = []assistantwire.RolePipelineStageSession{{StageIndex: 2, MachineID: "box", SessionID: "s_old", At: entered.Add(-time.Hour)}}
+	p.StageSessions = append(p.StageSessions, assistantwire.RolePipelineStageSession{StageIndex: 2, MachineID: "box", SessionID: "s_old", At: entered.Add(-time.Hour)})
 	if !stageNotStarted(p) {
 		t.Fatal("an Agent of an earlier round was taken for this one's")
 	}
-	p.StageSessions[0].At = entered
+	p.StageSessions[1].At = entered
 	if stageNotStarted(p) {
 		t.Fatal("an Agent has the stage")
 	}
 }
 
-func TestSupervisorIsToldWhenTheNextStageCannotStart(t *testing.T) {
-	h := newSupervisorHost(reviewNotStarted(t))
-	h.dispatchErr = errors.New("the computer is offline")
-	in := pass()
-	in.Verdict, in.Findings = "changes", []string{"x"}
-	note, err := h.hand(in)
-	if err != nil || !strings.Contains(note, "recorded") || !strings.Contains(note, "offline") {
-		t.Fatalf("%q, %v", note, err)
-	}
-}
-
-// Whatever the owner, the stage's Agent and the supervisor do in whichever order: a stage has at most one accepted result a
-// round, the supervisor's counts only for a stage nobody had or that was handed to it, and a refusal changes nothing.
+// Whatever the owner, the stage's Agent and the supervisor do in whichever order: a stage passes at most once a round, the supervisor's counts only for a stage nobody had or that was handed to it, and a refusal changes nothing.
 func TestSupervisorResultAmongOtherWriters(t *testing.T) {
 	facts := TaskFacts{SupervisorSession: supervisorID, Lang: "en"}
 	rapid.Check(t, func(rt *rapid.T) {
 		now := time.Unix(1_700_000_000, 0).UTC()
-		p := testPipeline(t, 2)
+		p := testPipeline(t, rapid.IntRange(0, 2).Draw(rt, "rework budget"))
 		p.CreatedAt = now
 		h := newSupervisorHost(p)
 		put := func(p *assistantwire.RolePipeline) {
@@ -370,7 +503,7 @@ func TestSupervisorResultAmongOtherWriters(t *testing.T) {
 				may := handoffClaimed(p) || stageNotStarted(p)
 				repeated := supervisorRecorded(p, supervisorID, &in)
 				before, _ := json.Marshal(p)
-				_, err := SupervisorResult(t.Context(), h, "t1", supervisorID, &in, now)
+				_, err := SupervisorResult(t.Context(), h, "t1", supervisorID, &in, func() bool { return true }, now)
 				after := h.doc(t)
 				raw, _ := json.Marshal(after)
 				if (err != nil || repeated) && string(raw) != string(before) {
@@ -390,13 +523,13 @@ func TestSupervisorResultAmongOtherWriters(t *testing.T) {
 			}
 			accepted := map[[2]int]int{}
 			for _, a := range h.doc(t).Attempts {
-				if a.Accepted {
+				if a.Accepted && a.Verdict != assistantwire.RoleVerdictChanges {
 					accepted[[2]int{a.StageIndex, a.Round}]++
 				}
 			}
 			for at, n := range accepted {
 				if n > 1 {
-					rt.Fatalf("stage %d has %d accepted results in round %d", at[0], n, at[1])
+					rt.Fatalf("stage %d passed %d times in round %d", at[0], n, at[1])
 				}
 			}
 		}
@@ -425,7 +558,7 @@ func TestSupervisorResultRacesTheOwnersRetry(t *testing.T) {
 				passed++
 			}
 		}
-		if retried := p.State == assistantwire.RolePipelineRunning; retried && passed != 0 || !retried && (passed != 1 || h.reviews != 1) {
+		if retried := p.State == assistantwire.RolePipelineRunning; retried && passed != 0 || !retried && (passed != 1 || h.reviews == 0) {
 			t.Fatalf("state %s, %d results, %d reviews", p.State, passed, h.reviews)
 		}
 	}

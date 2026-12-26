@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -48,6 +46,11 @@ import (
 
 func isFormerMain(cfg Settings, id string) bool {
 	return id != "" && slices.ContainsFunc(cfg.Former, func(f FormerMain) bool { return f.SessionID == id })
+}
+
+// reviewsNow asks canReviewLedger again on the task as it is when called.
+func (s *Service) reviewsNow(ctx context.Context, self, id string) func() bool {
+	return func() bool { t, ok := s.todoNow(id); return ok && s.canReviewLedger(ctx, self, t, t.Supervision) }
 }
 
 // canReviewLedger reports whether conversation self is the single conversation currently allowed to review task t
@@ -396,14 +399,11 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 	}
 	if a.Verdict == taskapp.ReviewStageResult {
-		return rolepipeline.SupervisorResult(ctx, s.rolePipelineManagerHost(), t.ID, self, a.StageResult, time.Now())
+		return rolepipeline.SupervisorResult(ctx, s.rolePipelineManagerHost(), t.ID, self, a.StageResult, s.reviewsNow(ctx, self, t.ID), time.Now())
 	}
 	if len(a.Links) > 0 || strings.TrimSpace(a.Link) != "" {
 		st, _ := s.store().(cardreport.Store)
-		roots := []string{strings.TrimSpace(s.visualEvidenceRoot), strings.TrimSpace(s.decisionScratchRoot)}
-		if h, herr := os.UserHomeDir(); herr == nil && h != "" {
-			roots = append(roots, filepath.Join(h, ".scratch"))
-		}
+		roots := cardreport.Roots(s.visualEvidenceRoot, s.decisionScratchRoot)
 		base := strings.TrimSpace(s.webBase(ctx))
 		if base == "" {
 			if b, ok := s.hub.(*BusHub); ok {

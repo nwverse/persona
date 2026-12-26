@@ -170,9 +170,11 @@ it, `not_started` on its blocked attempt), or for a pipeline that was handed to 
 stage={stage_index, round, verdict, reviewed, head?, artifact_ref?, findings?})`. Only the conversation that supervises
 the task now may, only for the current stage and round, and under the stage's own contract; a stage an Agent has is
 reported by that Agent. `reviewed` says what was looked at and becomes the attempt's summary, and the attempt names the
-`supervisor` instead of passing for the stage role's work. A parallel stage is answered as a whole. A refusal changes
-nothing, and the same result sent twice is recorded once. While its supervisor has a pipeline, the pipeline no longer
-holds back the task's own review.
+`supervisor` instead of passing for the stage role's work. A parallel stage is answered as a whole, and counts as never
+started when none of its seats got an Agent. The owner's open decision, hold or wait comes first, and so does a stage
+Agent that still works. A refusal changes nothing. The same result sent again is recorded once, and starts what follows
+if that could not be started before. While its supervisor has a pipeline, the pipeline no longer holds back the task's
+own review.
 
 A review's `changes` sends the work back to the previous stage, at most `max_rework_rounds` times, carrying the review's
 findings, the commit and the summary. At the cap, or on a blocked report, the pipeline moves to `needs_user`.

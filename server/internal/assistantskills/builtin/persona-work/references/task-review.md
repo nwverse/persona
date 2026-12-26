@@ -22,7 +22,7 @@
 
 ## `stage`
 
-- Settles the current stage of the task's collaboration pipeline, never the task. For a stage that did not start (for example, no read-only Agent on its computer), or one handed to you. A stage an Agent has is reported by that Agent.
+- Settles the current stage of the task's collaboration pipeline, never the task. For a stage that did not start (for example, no read-only Agent on its computer), or one handed to you. A stage an Agent has is reported by that Agent; stop it first if it still works. An open owner decision or wait on the task comes first.
 - Do the stage's work first. `stage`: `stage_index` and `round` as the handoff message gives them (a refusal names the current ones), `verdict` (`pass`, or for a review also `changes` with `findings`), `reviewed` (what you looked at; kept with the result), and `head` or `artifact_ref` when the stage's contract asks for one. A review names the exact commit it reviewed.
 - It is recorded as yours, not the stage role's. The next stage starts, `changes` goes back to the earlier stage, and after the last stage the task waits for its usual review.
 
