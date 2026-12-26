@@ -566,7 +566,7 @@ func (s *Service) notifyTaskFailed(ctx context.Context, t Todo, machine, reason 
 	l := s.lang(ctx)
 	title := i18n.T(l, "assistant-tasks.task_failed_title", i18n.Args{"name": t.Title})
 	// the lock screen does not name a task whose push says something sensitive (usage.go, scene 4)
-	if space, _ := s.selfSpace(ctx, t.Origin); s.exitPolicy(ctx, t.Title+"\n"+reason, t.Origin, space).Redact {
+	if space, _ := s.selfSpace(ctx, t.Origin); s.exitPolicy(ctx, t.Title+"\n"+reason, t.Origin, space).Redacts() {
 		title = i18n.T(l, "assistant-tasks.task_failed_title_health")
 	}
 	r := strings.TrimRight(strings.TrimSpace(reason), ".。") // i18n-ignore: trailing full stops trimmed, not text

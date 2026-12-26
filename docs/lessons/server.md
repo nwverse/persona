@@ -3047,6 +3047,13 @@ A controlled Hub restart can come between the database commit and the built-in M
 Keep the matching candidate's pending record while it waits. Claim it by renaming it to the adoption receipt
 before resolving the attempt, so a restart during finalization can still publish the packages and record history.
 
+## Unfinished work needs a reader before a writer, and an unread setting is not "off" (#42316)
+
+The record of an ordinary update's finishing work ships in two releases: first every reader, then the write. A Hub that
+does not know the record would keep it forever and refuse each later update. When the work resumes, settings that could not
+be read must count as a failure: `nodesEnabled` answers false for them, so the packages were skipped, and if the database
+came back a moment later the history was saved and the record that asked for the packages was removed.
+
 ## Notification choices must bind to complete, current options (#5113)
 
 - Display text is not answer data: an alert may clip labels that a runtime would silently accept as a custom answer. Carry complete labels separately, submit indexes with a revision, and map them to the current card's labels before forwarding through resolve. Hash an unambiguous encoding such as JSON; NUL-separated labels collide structurally when a label contains NUL.
@@ -4024,6 +4031,13 @@ journal's verdict before restoring any bytes, even if the new program failed bef
 message. A damaged journal blocks the restore too. Keep the independent recovery checklist and its original
 material. The ordinary case is an absent journal. It takes a local existence check and follows the existing
 rollback path.
+
+A marker that several processes retire by moving it must never be rewritten with a plain save (#42316). The start
+count read `pending.json`, the watchdog renamed it to its claim, and the save made a second marker, so the build being
+undone could still confirm. Exchange the new content with the existing file in one step (`update.SaveExisting`): it
+fails when the marker is gone, and older supervisors that only rename still work. Reading and then restoring without
+the rename has the same gap, which the Edge had. Whoever polls for the marker must also look for the claim
+(`update.HasPendingRecovery`), or going back looks like a confirmation.
 
 ## Deployment wake receipts and notification cooldowns (#22488)
 

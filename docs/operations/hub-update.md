@@ -559,8 +559,8 @@ resolved. Generation 1 still accepts ordinary program restores.
 
 If confirmation stops after the cutover resolves, keep
 `update/development/adopting.json`. The installed candidate uses that receipt to resume
-package publication, history recording and detached Web cleanup. Serving continues on the
-confirmed build.
+package publication, history recording and detached Web cleanup, at the next start or update check.
+Serving continues on the confirmed build.
 
 1. Disable development automation. Stop every data writer and the Hub through their original
    service controls (including its socket/edge), and preserve the failed attempt's markers/logs.
@@ -1103,6 +1103,7 @@ The binary gets three more `-X` variables (`cmd/personad`):
 
 - `nodes`: the other programs a node can run, published with personad (`update.NodePrograms`: `persona-node`, the device's own): `{"persona-node": {"linux-amd64": {name, size, sha256, binary_sha256}, …}}`.
   `node_protocol`, `node_protocol_min`, `node_capabilities`: what the release's nodes announce in `node.info` (`docs/protocol/protocol.md` ("Node handshake")), so a manager of another build sends one only when it drives it (`docs/operations/node-update.md` ("Node packages")). Old hubs ignore all three.
+- `builtin_extensions`: the ids of the standard extensions compiled into the release, written by `personad release manifest` from the program itself; empty when it has none. The status repeats it as `latest.builtin_extensions`, and the web's update confirmation lists the features in use that the release leaves out ([extensions.md](../extensions/extensions.md#built-ins-moving-to-the-marketplace)). It never holds an update. A release from before the field, a development build and a Docker image do not say, so nothing is listed. Old hubs ignore this field.
 - `helpers`: native programs a node installs on demand, by name then platform (`persona-iphone-bridge`: `{"persona-iphone-bridge": {"darwin-arm64": {name, size, sha256, binary_sha256}, …}}`, [iphone-bridge.md](../extensions/iphone-bridge.md) "Releases"). Each has its own version, so no build number is checked in it; a platform the release could not build is left out. Hub and manager updates never swap them. Old hubs ignore this field.
 - `links`: independently installed persona-link downloads: `{"linux-amd64": {name, size, sha256, binary_sha256}, …}`. Windows names keep `.exe` before `.gz`, for example `persona-link-windows-amd64.exe.gz`. The publisher verifies these downloads like the others, but hub and manager updates never install or swap them. Old hubs ignore this field.
 - Every release is also kept at `dl/<version>/` (its node builds, `personad-*` and `persona-node-*`, and this manifest as `manifest.json`; also `dl/X.Y.Z/` for the tag `vX.Y.Z`), where managers fetch the node build of their hub's version; `dl/latest.json` and `dl/*.gz` stay the newest release.
@@ -1315,15 +1316,34 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
    - The database is connected;
    - Every machine that was online before restart reconnects within 2 minutes (offline machines do not count).
    After confirmation cleanup, a local slot checks every 30 seconds for idle before [refreshing the replaced edge](hub-restart.md#blue-green-switching-the-hubs-edge-internalhubedge).
+   An ordinary confirmation still deletes `pending.json` first and keeps no record of the work after it. This version already reads
+   such a record (below), so that a later one can start writing it.
    This separate handoff never uses the earlier **Update Now** override. The replacement edge advertises its own controlled cutover protocol.
+
+   **Finishing record**: `update/development/adopting.json` with `install_complete: true` and either no `controlled_attempt` or one
+   that the switch journal has resolved belongs to a *confirmed* update whose node packages, history or cleanup are not done. While
+   its attempt is still `committed`, the same file belongs to an update that waits for *confirmation*, and only confirming may go on.
+   - The build it installed takes the work up when it starts and at every update check. One goroutine does it at a time.
+   - The packages can be published again without a change, and the history keeps one entry per installation (source, build, commit
+     and start time). The file goes last, and `<build>/` only after it.
+   - If publishing a release's packages, saving the history or removing the file fails, the file and `<build>/` stay, and the update
+     status shows the reason until a later try succeeds. A development build whose packages fail is recorded with that reason and
+     finished, because the next development build brings its own.
+   - When the packages can never be published (a damaged release, for example), turn off automatic node updates. The next check then
+     finishes without them, and a newer release can be installed.
+   - Until the file is gone, new updates, `hub switch`, `deploy.sh`, a Manager that follows the Hub's programs and the conversion of
+     reused tools all wait, whatever the file says (`update.AdoptionUnresolved`). A file for another build is never finished or removed
+     automatically.
 8. **Rollback**, two layers:
    - **The new process itself**: if conditions are not met within 2 minutes, or startup count exceeds 3 (repeated crashes under a service manager), replace with `.prev` and `exec` it.
      If the startup count cannot be written to `pending.json` (disk full, read-only, wrong directory owner), roll back immediately too: without a stored count, repeated crashes can never reach 3 (#2613).
+     The count only replaces a marker that is still there. When the watchdog claimed it meanwhile, this start is not counted and the update stays unconfirmed until the watchdog replaces the program.
      If the directory remains unwritable (read-only, wrong owner), the rollback record cannot be written and `pending.json` cannot be deleted either: this rollback does not enter history, mark a bad version or send a push; after 3 minutes the watchdog restarts the already-rolled-back hub once more, and every later startup logs a deletion failure.
    - **With an entry process**, a new process that needs to roll back asks it to switch to the old binary: if already serving, perform a `rollback` switch; if not yet serving (startup count exceeded),
      exit with code 75 so the entry process immediately restarts the restored old version at the same path. In the two cases below, the entry process handles rollback: restore the files from pending, write the rollback marker, start the old version:
      - The new version fails to activate;
      - The new version does not report "confirmed" within 3 minutes.
+     Before it restores anything, the entry process claims the marker with the watchdog's rename (below), so a confirm that came first keeps the new version and one that comes later records nothing. Unlike the watchdog it never goes back without the claim: if the marker cannot move, the programs stay as they are and recovery is retained. A failed restore puts the marker back, and so does the next start when the entry process died while it held the claim.
    - **Watchdog** (without an entry process; code from the old binary, `personad update-watch`, started separately before exec and detached from the process group):
      if it does not see the new build number and "confirmed" from the local `/api/v1/health` within 3 minutes, it rolls back itself:
      - Under systemd (with `INVOCATION_ID`) or launchd: restore `.prev`, kill the main process, and let the service manager start the old binary;
@@ -1415,6 +1435,8 @@ The journal stays on the installation when an upgrade snapshot is restored.
   On the web, the notice sits directly below Settings in the sidebar's Pages group. Folding Pages hides both rows.
   Reopening it reads the current status. In the phone drawer the notice spans the width beneath the grid row containing Settings.
   Tapping the text opens Settings › Hub. Each adjacent button performs its own action and keeps the sidebar open.
+  On the web, **Update** first asks which features in use the new version leaves out. With any, it opens Settings › Hub,
+  whose confirmation lists them under **These features will pause after the update**; **Update anyway** starts it.
   The web follows the same priority and remembers the last eight dismissals in this browser. It skips the app and hub
   compatibility notices because the hub serves the web client.
 - **Notifications**: after an automatic update installs, push "Hub updated to X"; after rollback, push "Hub update failed" with the reason (hub's `updater.notify`). Manual updates are visible in the App and do not send an extra push.

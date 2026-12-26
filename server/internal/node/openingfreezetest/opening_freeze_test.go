@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -26,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/noderunner"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
@@ -37,6 +39,9 @@ func TestMain(tests *testing.M) {
 			os.Exit(1)
 		}
 		os.Exit(0)
+	}
+	if len(os.Args) > 2 && os.Args[1] == "mcp-list" {
+		os.Exit(listToolsOverMCP(os.Args[2]))
 	}
 	os.Exit(tests.Run())
 }
@@ -69,7 +74,9 @@ type hubStore struct {
 	mu          sync.Mutex
 	states      map[string]json.RawMessage
 	modelReply  map[string]any
+	modelGate   <-chan struct{}
 	contextText string
+	tools       []proto.Tool // the manager's catalog; none answers an empty, unfolded one
 }
 
 func newHubStore() *hubStore {
@@ -82,7 +89,7 @@ func newHubStore() *hubStore {
 func (h *hubStore) setState(id string, raw json.RawMessage) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.states[id] = append(json.RawMessage(nil), raw...)
+	h.states[id] = asJSONB(raw)
 }
 
 func (h *hubStore) getState(id string) json.RawMessage {
@@ -141,12 +148,24 @@ func startNodeHarness(t *testing.T, store *hubStore, withRuntimeHost bool, confi
 		case "assistant.context":
 			return map[string]any{"text": store.contextText}, nil
 		case "assistant.model":
-			if store.modelReply != nil {
-				return store.modelReply, nil
+			gate := store.modelGate
+			reply := store.modelReply
+			store.mu.Unlock()
+			if gate != nil {
+				select {
+				case <-gate:
+				case <-ctx.Done():
+					store.mu.Lock()
+					return nil, ctx.Err()
+				}
+			}
+			store.mu.Lock()
+			if reply != nil {
+				return reply, nil
 			}
 			return nil, fmt.Errorf("unknown method %s", method)
 		case "mcp.tools":
-			return map[string]any{"catalog_digest": "stable-catalog", "tools": []proto.Tool{}}, nil
+			return store.discoveryLocked(params), nil
 		default:
 			return map[string]any{}, nil
 		}
@@ -246,11 +265,42 @@ func (h *nodeHarness) waitIdle(id string) {
 		}
 		for _, s := range reply.Sessions {
 			if s.SessionID == id {
-				return s.Status == proto.StatusIdle || s.Status == proto.StatusDone
+				return (s.Status == proto.StatusIdle || s.Status == proto.StatusDone) && !s.Compaction.Running()
 			}
 		}
 		return false
 	})
+}
+
+// mustSendSettled sends an assistant message and retries with a bounded deadline ONLY on the
+// explicit transient busy/compacting refusals (CodeConversationBusy / CodeConversationCompacting).
+// After a turn or compaction reports idle via sessions.list, a black-box RPC client cannot observe
+// the internal p.reading atomic held until the Codex/Claude notification handler returns or the
+// final compaction-settlement lock release; in production the Hub queues and retries both codes.
+// Any other error fails immediately.
+func (h *nodeHarness) mustSendSettled(params map[string]any, out any) {
+	h.t.Helper()
+	deadline := time.NewTimer(10 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(15 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		err := h.call("assistant.send", params, out)
+		if err == nil {
+			return
+		}
+		var re *rpc.Error
+		if !errors.As(err, &re) || (re.Code != assistantwire.CodeConversationBusy && re.Code != assistantwire.CodeConversationCompacting) {
+			h.t.Fatalf("assistant.send: %v", err)
+		}
+		select {
+		case <-deadline.C:
+			h.t.Fatalf("assistant.send still refused with %q after settle window: %v", re.Code, err)
+		case <-h.t.Context().Done():
+			h.t.Fatalf("assistant.send cancelled while waiting to settle (%s): %v", re.Code, h.t.Context().Err())
+		case <-ticker.C:
+		}
+	}
 }
 
 func setupIsolatedEnv(t *testing.T, home string) {
@@ -302,6 +352,60 @@ func assertSharedStubOnly(t *testing.T, cwd string) {
 		}
 	}
 }
+
+// fakeClaude records its system prompt and pid, lists the tools through the node like a real one when MCP_LIST names
+// this test binary, and compacts when asked.
+const fakeClaude = `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "--version" ] || [ "$arg" = "-v" ]; then
+    printf '2.1.0 (Claude Code)\n'
+    exit 0
+  fi
+done
+sid=""
+sys=""
+sysfile=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    --session-id|--resume) sid="$arg"; prev="" ;;
+    --append-system-prompt) sys="$arg"; prev="" ;;
+    --append-system-prompt-file) sysfile="$arg"; prev="" ;;
+    *)
+      case "$arg" in
+        --session-id|--resume|--append-system-prompt|--append-system-prompt-file) prev="$arg" ;;
+      esac ;;
+  esac
+done
+if [ -z "$sid" ]; then
+  exit 0
+fi
+seq=$(date +%s%N)-$$
+printf '%s\t%s\n' "$sid" "$$" > "$CAPTURE_DIR/$seq.meta"
+if [ -n "$sysfile" ] && [ -f "$sysfile" ]; then
+  cp "$sysfile" "$CAPTURE_DIR/$seq.sys"
+else
+  printf '%s' "$sys" > "$CAPTURE_DIR/$seq.sys"
+fi
+printf '{"type":"system","subtype":"init","session_id":"%s","model":"claude-test"}\n' "$sid"
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"control_request"'*)
+      req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$req_id"
+      ;;
+    *'/compact'*|*'TRIGGER_COMPACT'*)
+      [ -n "$MCP_LIST" ] && [ -z "$listed" ] && listed=1 && PERSONA_ASSISTANT=1 PERSONA_SESSION_ID="$sid" "$MCP_LIST" mcp-list "$CAPTURE_DIR/$sid.tools"
+      printf '{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","post_tokens":500}}\n'
+      printf '{"type":"result","subtype":"success","session_id":"%s","result":"compacted"}\n' "$sid"
+      ;;
+    *'"type":"user"'*)
+      [ -n "$MCP_LIST" ] && [ -z "$listed" ] && listed=1 && PERSONA_ASSISTANT=1 PERSONA_SESSION_ID="$sid" "$MCP_LIST" mcp-list "$CAPTURE_DIR/$sid.tools"
+      printf '{"type":"result","subtype":"success","session_id":"%s","result":"ok"}\n' "$sid"
+      ;;
+  esac
+done
+`
 
 // claudeCapture represents one fake claude process spawn's exact system prompt bytes and PID.
 type claudeCapture struct {
@@ -377,55 +481,6 @@ func TestClaudeOpeningFrozenAcrossChangesAndRestarts(t *testing.T) {
 
 	// Fake claude records exact --append-system-prompt / --append-system-prompt-file bytes and PID,
 	// handles stream-json input/output, and emits compact_boundary when asked to compact.
-	fakeClaude := `#!/bin/sh
-for arg in "$@"; do
-  if [ "$arg" = "--version" ] || [ "$arg" = "-v" ]; then
-    printf '2.1.0 (Claude Code)\n'
-    exit 0
-  fi
-done
-sid=""
-sys=""
-sysfile=""
-prev=""
-for arg in "$@"; do
-  case "$prev" in
-    --session-id|--resume) sid="$arg"; prev="" ;;
-    --append-system-prompt) sys="$arg"; prev="" ;;
-    --append-system-prompt-file) sysfile="$arg"; prev="" ;;
-    *)
-      case "$arg" in
-        --session-id|--resume|--append-system-prompt|--append-system-prompt-file) prev="$arg" ;;
-      esac ;;
-  esac
-done
-if [ -z "$sid" ]; then
-  exit 0
-fi
-seq=$(date +%s%N)-$$
-printf '%s\t%s\n' "$sid" "$$" > "$CAPTURE_DIR/$seq.meta"
-if [ -n "$sysfile" ] && [ -f "$sysfile" ]; then
-  cp "$sysfile" "$CAPTURE_DIR/$seq.sys"
-else
-  printf '%s' "$sys" > "$CAPTURE_DIR/$seq.sys"
-fi
-printf '{"type":"system","subtype":"init","session_id":"%s","model":"claude-test"}\n' "$sid"
-while IFS= read -r line; do
-  case "$line" in
-    *'"type":"control_request"'*)
-      req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
-      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$req_id"
-      ;;
-    *'/compact'*|*'TRIGGER_COMPACT'*)
-      printf '{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","post_tokens":500}}\n'
-      printf '{"type":"result","subtype":"success","session_id":"%s","result":"compacted"}\n' "$sid"
-      ;;
-    *'"type":"user"'*)
-      printf '{"type":"result","subtype":"success","session_id":"%s","result":"ok"}\n' "$sid"
-      ;;
-  esac
-done
-`
 	fakeexe.Write(t, filepath.Join(binDir, "claude"), fakeClaude)
 
 	store := newHubStore()
@@ -558,8 +613,9 @@ done
 	waitUntil(t, 5*time.Second, "needs_refresh persisted after compaction", func() bool {
 		return strings.Contains(string(store.getState(startA.SessionID)), `"needs_refresh":true`)
 	})
+	h.waitIdle(startA.SessionID)
 
-	h.mustCall("assistant.send", map[string]any{
+	h.mustSendSettled(map[string]any{
 		"session_id":               startA.SessionID,
 		"cwd":                      cwd,
 		"launcher":                 "claude",
@@ -660,7 +716,8 @@ done
 	waitUntil(t, 5*time.Second, "legacy session marked needs_refresh", func() bool {
 		return strings.Contains(string(store.getState(legacyID)), `"needs_refresh":true`)
 	})
-	h.mustCall("assistant.send", map[string]any{
+	h.waitIdle(legacyID)
+	h.mustSendSettled(map[string]any{
 		"session_id":               legacyID,
 		"cwd":                      cwd,
 		"launcher":                 "claude",
@@ -707,6 +764,7 @@ func TestFakeCodexOpeningServer(t *testing.T) {
 		rawThread = strings.TrimSpace(string(b))
 	}
 
+	listed := false
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 64*1024), 4<<20)
 	for sc.Scan() {
@@ -751,6 +809,12 @@ func TestFakeCodexOpeningServer(t *testing.T) {
 			}
 			result = map[string]any{"thread": map[string]any{"id": threadID, "path": rollout}}
 		case "turn/start":
+			if !listed && os.Getenv("MCP_LIST") != "" {
+				listed = true
+				list := exec.Command(os.Getenv("MCP_LIST"), "mcp-list", filepath.Join(traceDir, "tools"))
+				list.Env = append(os.Environ(), "PERSONA_ASSISTANT=1", "PERSONA_SESSION_ID="+rawThread)
+				_ = list.Run()
+			}
 			result = map[string]any{"turn": map[string]any{"id": "turn-1"}}
 		case "mcpServerStatus/list":
 			result = map[string]any{"data": []any{map[string]any{"name": "persona", "tools": map[string]any{"kb_search": 1}}}}
@@ -983,8 +1047,9 @@ func TestCodexOpeningFrozenAcrossChangesAndRestarts(t *testing.T) {
 	waitUntil(t, 5*time.Second, "codex needs_refresh persisted", func() bool {
 		return strings.Contains(string(store.getState(startA.SessionID)), `"needs_refresh":true`)
 	})
+	h.waitIdle(startA.SessionID)
 
-	h.mustCall("assistant.send", map[string]any{
+	h.mustSendSettled(map[string]any{
 		"session_id":               startA.SessionID,
 		"cwd":                      cwd,
 		"launcher":                 "codex",
@@ -1000,14 +1065,15 @@ func TestCodexOpeningFrozenAcrossChangesAndRestarts(t *testing.T) {
 	}
 }
 
-// TestAntigravityOpeningFrozenAcrossChangesAndRestarts runs the real integrations/antigravity/lib/runtime.js
-// against a real Node and proves that:
-//   - Opening instructions > 48KB are split across multi-part policy directories (each file <= 24,000 bytes).
-//   - Policy files and additionalDirectories stay byte-for-byte identical across prompt/device/connector
-//     updates, first supervision, tone card edits, and a full Node restart.
-//   - Shared AGENTS.md stays constant SharedAssistantStub and .agents/rules/persona-assistant-*.md is absent.
-//   - New conversations receive v2; compaction refreshes the existing conversation to v2.
-func TestAntigravityOpeningFrozenAcrossChangesAndRestarts(t *testing.T) {
+// agyFixture is a fake agy behind the real companion, for conversations in dir's assistant directory. start runs a
+// companion on a node and returns its stop.
+type agyFixture struct {
+	agyDir, captureLog string
+	start              func(*nodeHarness) func()
+}
+
+func newAgyFixture(t *testing.T, dir string) agyFixture {
+	t.Helper()
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("Node.js is required for Antigravity runtime integration tests")
@@ -1025,13 +1091,6 @@ func TestAntigravityOpeningFrozenAcrossChangesAndRestarts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	dir, err := os.MkdirTemp("/tmp", "of-agy-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	setupIsolatedEnv(t, dir)
-
 	agyDir := filepath.Join(dir, "agy")
 	cwd := identity.AssistantDir(dir)
 	captureLog := filepath.Join(dir, "agy-captures.jsonl")
@@ -1048,6 +1107,7 @@ func TestAntigravityOpeningFrozenAcrossChangesAndRestarts(t *testing.T) {
 	scriptBody := `import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
+import { execFileSync } from 'node:child_process'
 
 const mode = process.argv[2]
 const agyDir = process.env.FIXTURE_AGY_DIR
@@ -1101,6 +1161,14 @@ if (mode === 'runtime') {
     }
     appendFileSync(file, JSON.stringify({ step_index: idx, created_at: new Date().toISOString(), ...s }) + '\n')
   }
+  // A loaded session starts its MCP servers, which list the tools; the first prompt of an unloaded one does.
+  const listed = new Set()
+  const listTools = (rawId) => {
+    if (!process.env.MCP_LIST) return
+    listed.add(rawId)
+    execFileSync(process.env.MCP_LIST, ['mcp-list', join(process.env.CAPTURE_DIR, 'fixture-agy-' + rawId + '.tools')], {
+      env: { ...process.env, PERSONA_ASSISTANT: '1', PERSONA_SESSION_ID: 'fixture-agy-' + rawId } })
+  }
   const recordPolicy = (method, rawId, extra) => {
     const text = readPolicy(policyRoot, rawId)
     appendFileSync(captureLog, JSON.stringify({ method, rawId, text, extra }) + '\n')
@@ -1116,13 +1184,15 @@ if (mode === 'runtime') {
     }
     if (msg.method === 'session/load' || msg.method === 'session/resume') {
       const rawId = msg.params?.sessionId || ''
-      recordPolicy(msg.method, rawId, msg.params?._meta?.additionalDirectories || [])
+      recordPolicy(msg.method, rawId, msg.params?.additionalDirectories || [])
+      listTools(rawId)
       return send({ id: msg.id, result: { currentModeId: 'bypassPermissions' } })
     }
     if (msg.method === 'session/prompt') {
       const rawId = msg.params?.sessionId || ''
       const text = (msg.params?.prompt || []).filter((b) => b.type === 'text').map((b) => b.text || '').join('\n').trim()
       recordPolicy('session/prompt', rawId, text)
+      if (!listed.has(rawId)) listTools(rawId)
       if (text.startsWith('/compact')) {
         writeStep(rawId, { type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE', content: '# Compacted', input_tokens: 1000, cache_read_tokens: 500, output_tokens: 100 })
         writeStep(rawId, { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', content: 'Compacted.' })
@@ -1155,6 +1225,9 @@ if (mode === 'runtime') {
 		"FIXTURE_RUNTIME_URL=" + runtimeURL,
 		"FIXTURE_POLICY_URL=" + policyURL,
 		"FIXTURE_FAKE_BIN=" + fakeBin,
+		"PERSONA_HOME=" + os.Getenv("PERSONA_HOME"),
+		"MCP_LIST=" + os.Getenv("MCP_LIST"),
+		"CAPTURE_DIR=" + os.Getenv("CAPTURE_DIR"),
 	}
 
 	startAgyRuntime := func(h *nodeHarness) func() {
@@ -1197,8 +1270,29 @@ if (mode === 'runtime') {
 			}
 			return false
 		})
+		t.Cleanup(stop)
 		return stop
 	}
+	return agyFixture{agyDir: agyDir, captureLog: captureLog, start: startAgyRuntime}
+}
+
+// TestAntigravityOpeningFrozenAcrossChangesAndRestarts runs the real integrations/antigravity/lib/runtime.js
+// against a real Node and proves that:
+//   - Opening instructions > 48KB are split across multi-part policy directories (each file <= 24,000 bytes).
+//   - Policy files and additionalDirectories stay byte-for-byte identical across prompt/device/connector
+//     updates, first supervision, tone card edits, and a full Node restart.
+//   - Shared AGENTS.md stays constant SharedAssistantStub and .agents/rules/persona-assistant-*.md is absent.
+//   - New conversations receive v2; compaction refreshes the existing conversation to v2.
+func TestAntigravityOpeningFrozenAcrossChangesAndRestarts(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "of-agy-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	setupIsolatedEnv(t, dir)
+
+	fixture := newAgyFixture(t, dir)
+	agyDir, captureLog, startAgyRuntime, cwd := fixture.agyDir, fixture.captureLog, fixture.start, identity.AssistantDir(dir)
 
 	type agyCapture struct {
 		Method string `json:"method"`
@@ -1353,21 +1447,211 @@ if (mode === 'runtime') {
 		return strings.Contains(string(store.getState(startA.SessionID)), `"needs_refresh":true`)
 	})
 	h.waitIdle(startA.SessionID)
-	h.mustCall("assistant.send", map[string]any{
-		"session_id":               startA.SessionID,
-		"cwd":                      cwd,
-		"launcher":                 "fixture-agy",
-		"text":                     "agy post compaction",
-		"supervision_instructions": safetyV2,
-		"supervision_role":         string(assistantwire.SupervisionRoleSide),
-		"style_instructions":       styleV2,
-	}, nil)
-	h.waitIdle(startA.SessionID)
-	promptsA = readAgyCaptures(rawA, "session/prompt")
-	if got := promptsA[len(promptsA)-1].Text; got != wantV2 {
+	got := afterCompaction(t, store, startA.SessionID, wantA, func() string {
+		h.mustSendSettled(map[string]any{
+			"session_id":               startA.SessionID,
+			"cwd":                      cwd,
+			"launcher":                 "fixture-agy",
+			"text":                     "agy post compaction",
+			"supervision_instructions": safetyV2,
+			"supervision_role":         string(assistantwire.SupervisionRoleSide),
+			"style_instructions":       styleV2,
+		}, nil)
+		h.waitIdle(startA.SessionID)
+		promptsA = readAgyCaptures(rawA, "session/prompt")
+		return promptsA[len(promptsA)-1].Text
+	})
+	if got != wantV2 {
 		t.Fatalf("Agy post-compaction policy mismatch (got len=%d want len=%d)", len(got), len(wantV2))
 	}
 	if _, err := os.Stat(filepath.Join(pDirA, "p2")); !os.IsNotExist(err) {
 		t.Fatalf("expected stale overflow p2 dir to be removed after shrinking to v2, err=%v", err)
+	}
+}
+
+// TestGuidedSlimMainReferenceSurvivesSlimOffPrepareAndRestart verifies P1 (#42159 follow-up):
+// a guided slim main conversation freezes the short pointer to .persona-supervision.md, and
+// turning slim instructions off, re-preparing (with either "standard" profile + updated
+// reference or an older hub omitting supervision_reference), and restarting the node keeps
+// .persona-supervision.md readable on disk while preserving the frozen opening bytes and giving
+// newly created main conversations the full inline policy.
+func TestGuidedSlimMainReferenceSurvivesSlimOffPrepareAndRestart(t *testing.T) {
+	home, err := os.MkdirTemp("/tmp", "of-guided-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
+	setupIsolatedEnv(t, home)
+
+	binDir := filepath.Join(home, "bin")
+	captureDir := filepath.Join(home, "captures")
+	cwd := identity.AssistantDir(home)
+	for _, d := range []string{binDir, captureDir, cwd} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	t.Setenv("CAPTURE_DIR", captureDir)
+	fakeexe.Write(t, filepath.Join(binDir, "claude"), `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "--version" ] || [ "$arg" = "-v" ]; then
+    printf '2.1.0 (Claude Code)\n'
+    exit 0
+  fi
+done
+sid=""
+sys=""
+sysfile=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    --session-id|--resume) sid="$arg"; prev="" ;;
+    --append-system-prompt) sys="$arg"; prev="" ;;
+    --append-system-prompt-file) sysfile="$arg"; prev="" ;;
+    *)
+      case "$arg" in
+        --session-id|--resume|--append-system-prompt|--append-system-prompt-file) prev="$arg" ;;
+      esac ;;
+  esac
+done
+if [ -z "$sid" ]; then
+  exit 0
+fi
+seq=$(date +%s%N)-$$
+printf '%s\t%s\n' "$sid" "$$" > "$CAPTURE_DIR/$seq.meta"
+if [ -n "$sysfile" ] && [ -f "$sysfile" ]; then
+  cp "$sysfile" "$CAPTURE_DIR/$seq.sys"
+else
+  printf '%s' "$sys" > "$CAPTURE_DIR/$seq.sys"
+fi
+printf '{"type":"system","subtype":"init","session_id":"%s","model":"claude-test"}\n' "$sid"
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"control_request"'*)
+      req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$req_id"
+      ;;
+    *'"type":"user"'*)
+      printf '{"type":"result","subtype":"success","session_id":"%s","result":"ok"}\n' "$sid"
+      ;;
+  esac
+done
+`)
+
+	store := newHubStore()
+	h := startNodeHarness(t, store, false, map[string]any{"codex": map[string]any{"discovery": false, "homes": []string{home}}})
+
+	promptV1 := "# Assistant Prompt v1\nGuided slim instructions.\n"
+	promptV2 := "# Assistant Prompt v2\nStandard full instructions.\n"
+	fullPolicyV1 := "<!-- persona-supervision-policy: v1 -->\n## Full Main Policy V1\nCheck all task evidence.\n"
+	fullPolicyV2 := "<!-- persona-supervision-policy: v2 -->\n## Full Main Policy V2\nCheck all task evidence with updated rules.\n"
+
+	// 1. Prepare under guided slim (prompt_profile omitted, supervision_reference populated).
+	h.mustCall("assistant.prepare", map[string]any{
+		"dir":                   ".persona/assistant",
+		"claude_md":             promptV1,
+		"supervision_reference": fullPolicyV1,
+	}, nil)
+	refPath := filepath.Join(cwd, prompts.SupervisionReferenceFile)
+	if got, err := os.ReadFile(refPath); err != nil || string(got) != fullPolicyV1 {
+		t.Fatalf("initial reference file = %q err=%v, want fullPolicyV1", string(got), err)
+	}
+
+	// 2. Start main conversation A while guided slim is ON; capture its frozen opening.
+	var startA struct {
+		SessionID string `json:"session_id"`
+	}
+	h.mustCall("assistant.send", map[string]any{
+		"cwd":                      cwd,
+		"launcher":                 "claude",
+		"text":                     "hello main A",
+		"is_main":                  true,
+		"supervision_instructions": fullPolicyV1,
+		"supervision_role":         string(assistantwire.SupervisionRoleMain),
+	}, &startA)
+	h.waitIdle(startA.SessionID)
+	capturesA := capturesForSession(readClaudeCaptures(t, captureDir), startA.SessionID)
+	if len(capturesA) != 1 {
+		t.Fatalf("expected 1 Claude capture for main A, got %d", len(capturesA))
+	}
+	wantA := capturesA[0].System
+	if !strings.Contains(wantA, prompts.SupervisionReferenceFile) || strings.Contains(wantA, "Full Main Policy V1") {
+		t.Fatalf("guided slim main A did not freeze the short pointer: %q", wantA)
+	}
+
+	// 3. Turn slim instructions OFF: hub sends prompt_profile="standard" with current reference.
+	h.mustCall("assistant.prepare", map[string]any{
+		"dir":                   ".persona/assistant",
+		"claude_md":             promptV2,
+		"prompt_profile":        "standard",
+		"supervision_reference": fullPolicyV2,
+	}, nil)
+	if got, err := os.ReadFile(refPath); err != nil || string(got) != fullPolicyV2 {
+		t.Fatalf("after turning slim off (standard profile), %s = %q err=%v, want fullPolicyV2", prompts.SupervisionReferenceFile, string(got), err)
+	}
+
+	// 4. An older hub omitting supervision_reference must also leave .persona-supervision.md readable.
+	h.mustCall("assistant.prepare", map[string]any{
+		"dir":       ".persona/assistant",
+		"claude_md": promptV2,
+	}, nil)
+	if got, err := os.ReadFile(refPath); err != nil || string(got) != fullPolicyV2 {
+		t.Fatalf("after prepare without supervision_reference, %s = %q err=%v, want fullPolicyV2 preserved", prompts.SupervisionReferenceFile, string(got), err)
+	}
+
+	// 5. Full node restart -> prepare again with slim OFF -> send to frozen A and new main B.
+	h.stop()
+	h = startNodeHarness(t, store, false, map[string]any{"codex": map[string]any{"discovery": false, "homes": []string{home}}})
+	h.mustCall("assistant.prepare", map[string]any{
+		"dir":                   ".persona/assistant",
+		"claude_md":             promptV2,
+		"prompt_profile":        "standard",
+		"supervision_reference": fullPolicyV2,
+	}, nil)
+	if got, err := os.ReadFile(refPath); err != nil || string(got) != fullPolicyV2 {
+		t.Fatalf("after restart + slim-off prepare, %s = %q err=%v, want fullPolicyV2", prompts.SupervisionReferenceFile, string(got), err)
+	}
+
+	h.mustSendSettled(map[string]any{
+		"session_id":               startA.SessionID,
+		"cwd":                      cwd,
+		"launcher":                 "claude",
+		"text":                     "after slim off and restart",
+		"is_main":                  true,
+		"supervision_instructions": fullPolicyV2,
+		"supervision_role":         string(assistantwire.SupervisionRoleMain),
+	}, nil)
+	h.waitIdle(startA.SessionID)
+	capturesA = capturesForSession(readClaudeCaptures(t, captureDir), startA.SessionID)
+	if len(capturesA) < 2 {
+		t.Fatalf("expected >= 2 Claude captures for main A after restart, got %d", len(capturesA))
+	}
+	if got := capturesA[len(capturesA)-1].System; got != wantA {
+		t.Fatalf("frozen main A opening drifted after slim-off + restart:\ngot:\n%s\nwant:\n%s", got, wantA)
+	}
+	if got, err := os.ReadFile(refPath); err != nil || string(got) != fullPolicyV2 {
+		t.Fatalf("reference file unreadable after sending to frozen A: %q err=%v", string(got), err)
+	}
+
+	// 6. A new main conversation B created while slim is OFF gets fullPolicyV2 inline (not the pointer).
+	var startB struct {
+		SessionID string `json:"session_id"`
+	}
+	h.mustCall("assistant.send", map[string]any{
+		"cwd":                      cwd,
+		"launcher":                 "claude",
+		"text":                     "hello new main B",
+		"is_main":                  true,
+		"supervision_instructions": fullPolicyV2,
+		"supervision_role":         string(assistantwire.SupervisionRoleMain),
+	}, &startB)
+	h.waitIdle(startB.SessionID)
+	capturesB := capturesForSession(readClaudeCaptures(t, captureDir), startB.SessionID)
+	if len(capturesB) != 1 {
+		t.Fatalf("expected 1 Claude capture for new main B, got %d", len(capturesB))
+	}
+	if !strings.Contains(capturesB[0].System, fullPolicyV2) || strings.Contains(capturesB[0].System, prompts.SupervisionReferenceFile) {
+		t.Fatalf("new main B with slim OFF should receive full inline policy, got:\n%s", capturesB[0].System)
 	}
 }

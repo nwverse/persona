@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { t } from "../i18n";
 import { useCloseOnBack } from "../lib/back-close";
+import { listenZoomGestures, type At } from "../lib/zoom-gestures";
 import { IconButton } from "./atoms";
 import { NARROW, useMedia } from "./media-query";
 import { useEscapeClose, useModalFocus } from "./overlay";
@@ -25,6 +26,12 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 const STEP = 1.25;
+/** Room kept around the drawing. */
+const INSET = 16;
+/** Mermaid's text is 16 px. Shown whole, a drawing opens with at least 12; below that as wide as the window, where that
+ *  makes it clearly bigger. */
+const READABLE = 0.75;
+const BIGGER = 1.3;
 const KEY_PAN: Readonly<Record<string, Point>> = {
   ArrowLeft: { x: 48, y: 0 },
   ArrowRight: { x: -48, y: 0 },
@@ -56,15 +63,23 @@ export function MermaidViewer({ svg, onClose }: { svg: string; onClose: () => vo
     // Mermaid may put an intrinsic max-width directly on the SVG. Size the SVG via its wrapper instead.
     layer.style.width = `${width}px`;
     layer.style.height = `${height}px`;
+    // Reduce Motion gives every element a 1 ms transition, which would draw each step a frame late.
+    layer.style.transition = "none";
 
     function setView({ x, y, zoom }: View) {
       view = { x, y, zoom };
       layer.style.transform = `translate(-50%, -50%) translate(${view.x}px, ${view.y}px) scale(${zoom})`;
     }
 
+    /** How far past the window's edges each side of the drawing reaches, its margin included; below 0 it fits. */
+    function overflow(): Point {
+      return { x: (width * view.zoom - viewport.x) / 2 + INSET, y: (height * view.zoom - viewport.y) / 2 + INSET };
+    }
+
     function panBy({ x, y }: Point) {
-      const maxX = Math.max(0, (width * view.zoom - viewport.x) / 2);
-      const maxY = Math.max(0, (height * view.zoom - viewport.y) / 2);
+      const over = overflow();
+      const maxX = Math.max(0, over.x);
+      const maxY = Math.max(0, over.y);
       // Zoom can leave the drawing off-center. Let pan move it back without snapping or going farther out.
       setView({
         x: clamp(view.x + x, Math.min(view.x, -maxX), Math.max(view.x, maxX)),
@@ -77,27 +92,41 @@ export function MermaidViewer({ svg, onClose }: { svg: string; onClose: () => vo
       setView({ x: 0, y: 0, zoom: fitZoom });
     }
 
+    /** The drawing never leaves the window: longer than it, it covers it; shorter, it stays inside. */
+    function hold() {
+      const over = overflow();
+      const maxX = Math.abs(over.x);
+      const maxY = Math.abs(over.y);
+      setView({ x: clamp(view.x, -maxX, maxX), y: clamp(view.y, -maxY, maxY), zoom: view.zoom });
+    }
+
+    /** The whole drawing while its text can be read; else as wide as the window (at most its own size), from its top. */
+    function openAt(widthZoom: number) {
+      fit();
+      const zoom = Math.min(1, widthZoom);
+      if (fitZoom >= READABLE || zoom < fitZoom * BIGGER) return;
+      setView({ x: 0, y: 0, zoom });
+      setView({ x: 0, y: Math.max(0, overflow().y), zoom });
+    }
+
     function resize() {
       const x = area.clientWidth;
       const y = area.clientHeight;
       if (!x || !y || (x === viewport.x && y === viewport.y)) return;
       const firstLayout = viewport.x === 0;
       viewport = { x, y };
-      const inset = 16;
-      fitZoom = Math.min(Math.max(1, viewport.x - 2 * inset) / width, Math.max(1, viewport.y - 2 * inset) / height);
+      const widthZoom = Math.max(1, viewport.x - 2 * INSET) / width;
+      fitZoom = Math.min(widthZoom, Math.max(1, viewport.y - 2 * INSET) / height);
       if (firstLayout) {
-        fit();
+        openAt(widthZoom);
         return;
       }
-      // Keep the established view and enough of the drawing in reach after a large size change.
-      const reach = (size: number, available: number) => (size + available) / 2 - Math.min(32, size, available);
-      const maxX = reach(width * view.zoom, x);
-      const maxY = reach(height * view.zoom, y);
-      setView({ x: clamp(view.x, -maxX, maxX), y: clamp(view.y, -maxY, maxY), zoom: view.zoom });
+      hold(); // the established view, without a gap that the new size would leave
     }
 
     function zoomFrom(from: Point, to: Point, factor: number) {
-      const zoom = clamp(view.zoom * factor, fitZoom / 4, fitZoom * 16);
+      // At least four times its own size, which a very tall drawing opens at: that can be past 16 times its fit.
+      const zoom = clamp(view.zoom * factor, fitZoom / 4, Math.max(fitZoom * 16, 4));
       if (zoom === view.zoom) {
         if (from.x !== to.x || from.y !== to.y) panBy({ x: to.x - from.x, y: to.y - from.y });
         return;
@@ -107,17 +136,15 @@ export function MermaidViewer({ svg, onClose }: { svg: string; onClose: () => vo
       setView({ x: to.x - (from.x - view.x) * ratio, y: to.y - (from.y - view.y) * ratio, zoom });
     }
 
-    function local(e: MouseEvent): Point {
-      const bounds = area.getBoundingClientRect();
-      return { x: e.clientX - bounds.left - bounds.width / 2, y: e.clientY - bounds.top - bounds.height / 2 };
+    /** A trackpad's, a wheel's or a button's zoom. */
+    function zoomAt(point: Point, factor: number) {
+      zoomFrom(point, point, factor);
+      hold();
     }
 
-    function wheel(e: WheelEvent) {
-      if (e.ctrlKey || e.metaKey) return;
-      e.preventDefault();
-      const point = local(e);
-      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? viewport.y : 1;
-      zoomFrom(point, point, Math.exp(clamp(-e.deltaY * unit * 0.004, -1, 1)));
+    function local(e: At): Point {
+      const bounds = area.getBoundingClientRect();
+      return { x: e.clientX - bounds.left - bounds.width / 2, y: e.clientY - bounds.top - bounds.height / 2 };
     }
 
     function down(e: PointerEvent) {
@@ -148,11 +175,14 @@ export function MermaidViewer({ svg, onClose }: { svg: string; onClose: () => vo
     }
 
     const center = { x: 0, y: 0 };
-    controls.current = { fit, zoom: (factor) => zoomFrom(center, center, factor) };
+    controls.current = { fit, zoom: (factor) => zoomAt(center, factor) };
     resize();
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(resize);
     observer?.observe(area);
-    area.addEventListener("wheel", wheel, { passive: false });
+    const stopGestures = listenZoomGestures(area, {
+      pan: (x, y) => panBy({ x, y }),
+      zoom: (factor, at) => zoomAt(local(at), factor),
+    });
     area.addEventListener("pointerdown", down);
     area.addEventListener("pointermove", move);
     area.addEventListener("pointerup", end);
@@ -163,7 +193,7 @@ export function MermaidViewer({ svg, onClose }: { svg: string; onClose: () => vo
     return () => {
       observer?.disconnect();
       controls.current = null;
-      area.removeEventListener("wheel", wheel);
+      stopGestures();
       area.removeEventListener("pointerdown", down);
       area.removeEventListener("pointermove", move);
       area.removeEventListener("pointerup", end);
@@ -173,15 +203,8 @@ export function MermaidViewer({ svg, onClose }: { svg: string; onClose: () => vo
     };
   }, [svg]);
 
-  useLayoutEffect(() => {
-    const modal = dialog.current!;
-    // A fixed overlay is outside the chat scroll container. Prevent scroll over its chrome and leave browser zoom there.
-    const stopScroll = (event: WheelEvent) => {
-      if (!event.ctrlKey && !event.metaKey) event.preventDefault();
-    };
-    modal.addEventListener("wheel", stopScroll, { passive: false });
-    return () => modal.removeEventListener("wheel", stopScroll);
-  }, []);
+  // A fixed overlay is outside the chat scroll container. Over its bar too, the page neither scrolls nor zooms.
+  useLayoutEffect(() => listenZoomGestures(dialog.current!, { pan: () => {}, zoom: () => {} }), []);
 
   return createPortal(
     <div

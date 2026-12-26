@@ -6,7 +6,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { credentialOwner, getToken, subscribeCredentialOwner } from "../../lib/api";
 import { clearInstanceHighlights, clearSelectionOver, setInstanceHighlights, supportsCustomHighlight } from "../../lib/comment-highlights";
 import { anchorOf, jumpToComment, onJumpToComment, rangeFor, readElementBounds, sameBounds } from "../../lib/comment-marks";
-import { textQuote, type TextAnchor } from "../../lib/comments";
+import { type TextAnchor } from "../../lib/comments";
+import { textQuote } from "../../lib/comments-code";
 import { addQuote, cancelNote, getQuotes, removeQuote, setCommentImages, setNote, useQuotes, type CommentImage, type CommentImagePicker } from "../../lib/drafts";
 import { focusComposer } from "../../lib/card-keys";
 import { selectionAutofocusLab } from "../../lib/labs";

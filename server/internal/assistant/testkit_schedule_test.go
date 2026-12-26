@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -394,11 +395,10 @@ func (e *briefEnv) nudge(ix proto.Interaction) {
 	keepChatCard(e.s, ix.ID, &botCard{MessageID: "om_" + ix.ID, Ix: ix, At: ix.CreatedAt, NudgedAt: e.clk.Now()})
 }
 
-var needsHealthModule = platformtest.NeedsHealthModule
-
-type intakeTestStore struct {
-	memStore
-	platformtest.HealthIntakeRows
+func newClaimedHealthExt(s *Service) *platformtest.ClaimedHealthCompatExt {
+	ext := platformtest.NewClaimedHealthCompatExt()
+	s.SetExtensions(ext)
+	return ext
 }
 
 func intakeHTTP(s *Service, method, path, body, role string) *httptest.ResponseRecorder {
@@ -419,16 +419,15 @@ func healthTellService(t *testing.T) (*Service, *fakeHub, *healthTellMemStore) {
 	f := healthHub()
 	f.devices[0].Online = true
 	f.answerNode(DeviceAssistantPrepare, func(_ string, raw json.RawMessage) (any, error) {
-		var p struct {
-			Dir string `json:"dir"`
-		}
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, err
-		}
+		var p struct{ Dir string }
+		_ = json.Unmarshal(raw, &p)
 		return map[string]any{"cwd": "/home/me/" + p.Dir}, nil
 	})
 	st := &healthTellMemStore{}
 	s := newServiceOn(t, f, st)
+	ext := newClaimedHealthExt(s)
+	ext.TellMux = http.NewServeMux()
+	s.healthTell().RoutesOn(platformtest.RoutesMux(ext.TellMux))
 	setSettings(t, s, func(v *Settings) { v.MachineID = "server" })
 	return s, f, st
 }

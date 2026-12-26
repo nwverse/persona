@@ -298,18 +298,28 @@ func BriefLines(brief Brief, locale string) []string {
 	if brief.Waiting > 0 {
 		lines = append(lines, words.count("brief_waiting", brief.Waiting))
 	}
-	for _, entry := range brief.Entries {
-		if entry.Track != "" {
-			lines = append(lines, words.format("brief_filed_track", "{title}", entry.Title, "{track}", entry.Track))
-		} else {
-			lines = append(lines, words.format("brief_filed", "{title}", entry.Title))
-		}
-	}
-	if brief.More > 0 {
-		lines = append(lines, words.count("brief_more", brief.More))
-	}
+	lines = append(lines, filedLines(words, brief)...)
 	if brief.Sensitive > 0 {
 		lines = append(lines, words.count("brief_count", brief.Sensitive))
 	}
 	return lines
+}
+
+// filedLines are the filed captures that may be named, then how many more there are.
+func filedLines(words messages, brief Brief) []string {
+	var lines []string
+	for _, entry := range brief.Entries {
+		lines = append(lines, filedLine(words, entry))
+	}
+	if brief.More > 0 {
+		lines = append(lines, words.count("brief_more", brief.More))
+	}
+	return lines
+}
+
+func filedLine(words messages, entry BriefEntry) string {
+	if entry.Track == "" {
+		return words.format("brief_filed", "{title}", entry.Title)
+	}
+	return words.format("brief_filed_track", "{title}", entry.Title, "{track}", entry.Track)
 }

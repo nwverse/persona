@@ -225,7 +225,6 @@ func (s *Service) wasEscalated(ctx context.Context, ix proto.Interaction) bool {
 func userApproval(ix proto.Interaction) string                 { return ownercard.Approval(ix) }
 func permissionClass(ix proto.Interaction) proto.DecisionClass { return ownercard.PermissionClass(ix) }
 func readOnlyCommand(ix proto.Interaction) bool                { return shellread.PermissionCard(ix) }
-func userScreen(ix proto.Interaction) string                   { return ownercard.Screen(ix) }
 func supervisedScreen(ix proto.Interaction) bool               { return ownercard.SupervisedScreen(ix) }
 func safeScreenDialog(ix proto.Interaction) bool               { return ownercard.SafeScreenDialog(ix) }
 
@@ -436,7 +435,7 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 		lead, _ = s.supervisorAboveTask(ctx, t)
 	}
 	if ix.Kind == proto.IxScreen {
-		if s.ixPolicy(ctx, ix).ConfirmOutbound || s.todoPolicy(ctx, t).ConfirmOutbound {
+		if s.ixPolicy(ctx, ix).ConfirmsOutbound() || s.todoPolicy(ctx, t).ConfirmsOutbound() {
 			return nil, "", "", false
 		}
 		if lead == "" || lead == cfg.Main {
@@ -1253,7 +1252,7 @@ func (e *interactionExpectation) attribute() {
 	}
 }
 func (s *Service) resolveAttributed(ctx context.Context, ix proto.Interaction, r proto.Resolution, remember, steer bool) (bool, error) {
-	// A standalone receipt is itself a turn. Keep manager-only decisions local.
+	// A standalone receipt can start a turn. Keep manager-only decisions local.
 	if ix.ToolName == workCardTool && !workResolutionSends(ix, r) {
 		r.ReceiptMessage, r.AttachReceipt = "", false
 	}
@@ -1265,14 +1264,14 @@ func (s *Service) resolveAttributed(ctx context.Context, ix proto.Interaction, r
 		r.ReceiptMessage = cardreceipt.ForCard(ix, r.ReceiptMessage)
 		r.AttachReceipt = ix.CanAttachReceipt
 	}
-	if !steer || r.ReceiptMessage == "" || r.AttachReceipt {
+	if !steer || r.ReceiptMessage == "" || r.AttachReceipt || ix.Kind == proto.IxPermission && r.Allow != nil && *r.Allow {
 		err := resolve(nil)
-		return err == nil && r.ReceiptMessage != "", err
+		return err == nil && r.ReceiptMessage != "" && (!steer || r.AttachReceipt), err
 	}
 	return s.deliverAttribution(ctx, ix, r.ReceiptMessage, resolve)
 }
 
-// A hook can take the first attempt before release. Local actions and confirmed
+// Allowed tool resolutions stay on the decision; question and plan receipts may need a separate notice.
 func (s *Service) deliverAttribution(ctx context.Context, ix proto.Interaction, msg string, resolve func(func()) error) (bool, error) {
 	sent, err := cardreceipt.Deliver(ctx, ix, msg, resolve, s.call, writeDelivered)
 	if !sent && err == nil {

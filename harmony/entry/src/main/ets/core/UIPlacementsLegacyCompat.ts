@@ -9,6 +9,7 @@ import type {
   UIPlacementResolvedBucket,
   UIPlacementResolvedEntry,
   UIPlacementResolvedSource,
+  UIPlacementTimelineBucket,
   UIPlacementVisibility,
 } from '../models/UIPlacementsWire';
 
@@ -19,6 +20,9 @@ const VALID_RESOLVED_SOURCES: ReadonlySet<string> = new Set<string>(['override',
 export const UI_PLACEMENTS_FEATURE: string = 'ui_placements_v1';
 const ENTRY_PRESENTATION_FEATURE: string = 'ui_placements_entry_presentation_v1';
 export const UI_PLACEMENTS_RESOLVED_FEATURE: string = 'ui_placements_resolved_v1';
+export const UI_PLACEMENTS_TIMELINE_V1_FEATURE: string = 'ui_placements_timeline_v1';
+export const UI_PLACEMENTS_TIMELINE_V2_FEATURE: string = 'ui_placements_timeline_v2';
+export const ASSISTANT_TIMELINE_V1_FEATURE: string = 'assistant_timeline_v1';
 export const HARMONY_RESOLVED_HOST: UIPlacementHost = 'harmony';
 
 export interface UIPlacementRead {
@@ -32,6 +36,10 @@ export interface UIPlacementRead {
   effective?: UIPlacementBucket[];
   /** Optional server-computed resolved regions returned when `ui_placements_resolved_v1` is negotiated. */
   resolved?: UIPlacementResolvedBucket[];
+  /** Already-resolved timeline buckets from `?timeline=1` when supported by the public owner. */
+  effectiveTimeline?: UIPlacementTimelineBucket[];
+  /** True only when the live Hub hello advertised `ui_placements_timeline_v2` on the public owner. */
+  timelineV2?: boolean;
 }
 
 export interface UIPlacementAccess {
@@ -39,6 +47,8 @@ export interface UIPlacementAccess {
   available: boolean;
   view?: string;
   resolvedHost?: UIPlacementHost;
+  timeline?: boolean;
+  timelineV2?: boolean;
 }
 
 export function placementOwner(raw: Object | undefined): UIPlacementOwnerRef | undefined {
@@ -59,9 +69,13 @@ export function publicPlacementAccess(hello: Record<string, Object>, hubScope: s
   const features = hello['features'];
   if (!Array.isArray(features) || !features.includes(UI_PLACEMENTS_FEATURE)) return { owner, available: false };
   const view = features.includes(ENTRY_PRESENTATION_FEATURE) ? ENTRY_PRESENTATION_FEATURE : '';
+  const timelineV2 = features.includes(UI_PLACEMENTS_TIMELINE_V2_FEATURE);
+  const timeline = timelineV2 || features.includes(UI_PLACEMENTS_TIMELINE_V1_FEATURE);
   const access: UIPlacementAccess = { owner, available: true, view };
   // Per Contract 2.1, `resolved=<host>` may only be requested alongside `view=ui_placements_entry_presentation_v1`.
   if (view && features.includes(UI_PLACEMENTS_RESOLVED_FEATURE)) access.resolvedHost = HARMONY_RESOLVED_HOST;
+  if (timeline) access.timeline = true;
+  if (timelineV2) access.timelineV2 = true;
   return access;
 }
 
@@ -130,6 +144,17 @@ export function decodePlacementResolved(raw: Object | undefined): UIPlacementRes
   return buckets;
 }
 
+export function decodeEffectiveTimeline(raw: Object | undefined): UIPlacementTimelineBucket[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const buckets: UIPlacementTimelineBucket[] = [];
+  for (const item of raw as Object[]) {
+    const bucket = item as UIPlacementTimelineBucket | undefined;
+    if (!bucket || typeof bucket !== 'object' || typeof bucket.scope !== 'string' || bucket.scope.length === 0) continue;
+    buckets.push(bucket);
+  }
+  return buckets;
+}
+
 export function decodePlacementRead(raw: Record<string, Object> | undefined, expected: UIPlacementOwnerRef): UIPlacementRead | undefined {
   const layout = decodePlacementLayout(raw, expected);
   const recommendation = raw?.['recommendation'] as UIPlacementRecommendation | undefined;
@@ -140,5 +165,7 @@ export function decodePlacementRead(raw: Record<string, Object> | undefined, exp
   if (Array.isArray(raw?.['effective'])) read.effective = raw?.['effective'] as UIPlacementBucket[];
   const resolved = decodePlacementResolved(raw?.['resolved'] as Object | undefined);
   if (resolved) read.resolved = resolved;
+  const effectiveTimeline = decodeEffectiveTimeline(raw?.['effective_timeline'] as Object | undefined);
+  if (effectiveTimeline) read.effectiveTimeline = effectiveTimeline;
   return read;
 }

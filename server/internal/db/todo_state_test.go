@@ -34,11 +34,7 @@ func TestTodoStateMigrationUpgrade(t *testing.T) {
 	if err := d.migrateFrom(t.Context(), migrations); err != nil {
 		t.Fatal(err)
 	}
-	if err := putTodoSupervision(t.Context(), d.pool, TodoSupervisionRow{
-		TodoID: "legacy", State: "accepted", Supervisor: "assistant", UpdatedAt: at,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	seedLegacySupervision(t, d, TodoSupervisionRow{TodoID: "legacy", State: "accepted", Supervisor: "assistant", UpdatedAt: at})
 
 	got := readTodoState(t, d, "legacy")
 	if got.State != (TodoStateRecord{}) || !sameMoment(got.Legacy.DoneAt, &at) ||
@@ -163,11 +159,7 @@ func TestTodoStateLegacyWriters(t *testing.T) {
 		!sameMoment(got.Legacy.SomedayUntil, &later) {
 		t.Fatalf("legacy Someday did not replace just the lifecycle: %+v", got)
 	}
-	if err := putTodoSupervision(t.Context(), d.pool, TodoSupervisionRow{
-		TodoID: "mixed", Supervisor: "assistant", State: "pending_review", UpdatedAt: later,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	seedLegacySupervision(t, d, TodoSupervisionRow{TodoID: "mixed", Supervisor: "assistant", State: "pending_review", UpdatedAt: later})
 	if got := readTodoState(t, d, "mixed"); got.State.ExecutionState != "" || got.State.AskID != "" ||
 		got.State.RunEpoch != 4 || got.SupervisionState != "pending_review" {
 		t.Fatalf("legacy supervision did not invalidate execution: %+v", got)
@@ -199,10 +191,8 @@ func TestTodoStateReadsLastReview(t *testing.T) {
 		createTodoState(t, d, id, at)
 	}
 	for id, reviews := range map[string]string{"empty": `[]`, "reviewed": `[{"at":1},` + last + `]`} {
-		if err := putTodoSupervision(ctx, d.pool, TodoSupervisionRow{TodoID: id, Supervisor: "owner", State: "needs_user",
-			Round: 2, Reviews: json.RawMessage(reviews), Waits: json.RawMessage(waits), UpdatedAt: at}); err != nil {
-			t.Fatal(err)
-		}
+		seedLegacySupervision(t, d, TodoSupervisionRow{TodoID: id, Supervisor: "owner", State: "needs_user",
+			Round: 2, Reviews: json.RawMessage(reviews), Waits: json.RawMessage(waits), UpdatedAt: at})
 	}
 	if _, err := d.pool.Exec(ctx, `INSERT INTO todo_repository_sets (todo_id, revision) VALUES ('reviewed', 3)`); err != nil {
 		t.Fatal(err)
@@ -375,6 +365,13 @@ func TestTodoStateRollback(t *testing.T) {
 	}
 	if got := readTodoState(t, d, before.id); !reflect.DeepEqual(got, before) {
 		t.Fatalf("aborted transaction changed canonical or legacy state: %+v", got)
+	}
+}
+
+func seedLegacySupervision(t *testing.T, d *DB, row TodoSupervisionRow) {
+	t.Helper()
+	if err := d.Transaction(t.Context(), func(tx pgx.Tx) error { return putTodoSupervision(t.Context(), tx, row) }); err != nil {
+		t.Fatal(err)
 	}
 }
 
