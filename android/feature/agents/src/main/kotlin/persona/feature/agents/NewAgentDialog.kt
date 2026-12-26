@@ -584,7 +584,10 @@ private fun LazyListScope.newAgentItems(
     item("launcher-search") {
         JSectionHeader(stringResource(if (state.follow != null) R.string.agents_new_launcher_this_time else R.string.agents_new_launcher))
         JSearchField(query, { if (launcherEditable) onQuery(it) }, stringResource(R.string.agents_new_search_launcher))
-        if (!state.loading && state.launchers.isEmpty()) Text(stringResource(R.string.agents_new_no_launchers), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
+        // The initial empty list is a placeholder while the saved computer is being restored.
+        if (activeBlocker?.code == NewAgentStartBlockerCode.NoLaunchers) {
+            Text(stringResource(R.string.agents_new_no_launchers), style = PersonaTheme.type.caption, color = PersonaTheme.palette.detailInk)
+        }
     }
     val launchers = state.launchers.filter { launcher ->
         launcher.agentType == (selectedType ?: "claude") && (query.isBlank() || launcher.name.contains(query, true) ||

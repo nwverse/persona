@@ -25,6 +25,7 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeRight
 import androidx.lifecycle.viewModelScope
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
@@ -40,6 +41,7 @@ import persona.core.contracts.api.AgentStartResult
 import persona.core.contracts.api.AgentDirectories
 import persona.core.contracts.api.AgentLauncher
 import persona.core.contracts.api.AgentWorkspace
+import persona.core.contracts.api.AssistantLaunchers
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.PersonaTheme
 import java.io.File
@@ -112,6 +114,46 @@ class WorkspacePhoneShotsTest {
         }
         choice.performClick()
         assertEquals(row, picked)
+    }
+
+    @Test fun initializingAndReadingLaunchersNeverAdvertiseAnEmptyList() {
+        val startup = CompletableDeferred<String>()
+        val read = CompletableDeferred<AssistantLaunchers>()
+        val delayedStore = object : AgentCreationStore by store {
+            override suspend fun lastMachine(scope: String) = startup.await()
+        }
+        val delayedService = object : AgentCreationService by service {
+            override suspend fun launcherList(machineId: String) = read.await()
+        }
+        val model = NewAgentViewModel(delayedService, delayedStore, MutableStateFlow(computers))
+        var dark by mutableStateOf(false)
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, darkTheme = dark, reduceMotion = true) {
+                NewAgentPage(model, computers, online = true, onBack = {})
+            }
+        }
+        try {
+            val empty = rule.onNodeWithText(rule.activity.getString(R.string.agents_new_no_launchers))
+            val out = File(System.getProperty("persona.shots") ?: "build/workspace-phone-shots").also { it.mkdirs() }
+            for (night in listOf(false, true)) {
+                rule.runOnIdle { dark = night }
+                rule.waitForIdle()
+                val bitmap = rule.onRoot().captureToImage().asAndroidBitmap()
+                out.resolve("initializing-glass-${if (night) "dark" else "light"}.png").outputStream().use {
+                    check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
+                }
+            }
+            rule.onNodeWithText(rule.activity.getString(R.string.agents_new_search_launcher)).assertIsDisplayed()
+            empty.assertDoesNotExist()
+            startup.complete("box")
+            rule.waitUntil(10_000) { model.state.value.loading }
+            empty.assertDoesNotExist()
+            read.complete(AssistantLaunchers(emptyList()))
+            rule.waitUntil(10_000) { !model.state.value.loading }
+            empty.assertIsDisplayed()
+        } finally {
+            model.viewModelScope.cancel()
+        }
     }
 
     @Test fun rememberedComputerIsVisibleAndTheUserCanStillScrollAway() {
