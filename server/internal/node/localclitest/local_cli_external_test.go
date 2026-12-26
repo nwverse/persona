@@ -212,7 +212,7 @@ func startShell(t *testing.T, shell, name string, seed func(*harness) map[string
 	if seed != nil {
 		sessions = seed(h)
 	}
-	n, err := node.New("0.15.0-test")
+	n, err := node.New("0.15.0-test", node.WithCodexScanForTest(func() bool { return true }))
 	if err != nil {
 		t.Fatalf("node.New: %v", err)
 	}

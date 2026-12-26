@@ -137,7 +137,7 @@ func startStandaloneCursorNode(t *testing.T, opts standaloneOpts) *standaloneHar
 	t.Setenv("PERSONA_CURSOR_ACP", "")
 	installFakeCursorAgent(t)
 
-	host, err := node.New("test")
+	host, err := node.New("test", node.WithCodexScanForTest(func() bool { return true }))
 	if err != nil {
 		t.Fatalf("node.New: %v", err)
 	}
