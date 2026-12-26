@@ -70,8 +70,8 @@ example, a note named `meeting.log` stays in the archive. Socket and FIFO entrie
 | `plugins/cache/` | [Extension Manager](../../server/internal/extmgr/extension_market.go) | No | No | Download cache at the former extension location. |
 | `plugins/run/` | [Extension Manager](../../server/internal/extmgr/extension_sandbox.go) | No | No | Transient process directories at the former extension location. |
 | `plugins/machine-tools/` | [Extension Manager](../../server/internal/extension/toolinstall.go) | No | No | Links to host-installed tools at the former extension location. |
-| `health-assets/catalog/` | [Health module](../../server/internal/modules/health/offline_catalog.go) | No | No | Downloaded public exercise demonstrations survive in place. |
-| `managers/*/health-assets/catalog/` | [Health module](../../server/internal/modules/health/offline_catalog.go) | No | No | Downloaded public exercise demonstrations for a local Manager survive in place. |
+| `health-assets/catalog/` | [Assistant manager](../../server/internal/assistant/main.go) | No | No | Legacy downloaded public exercise demonstrations survive in place. |
+| `managers/*/health-assets/catalog/` | [Assistant manager](../../server/internal/assistant/main.go) | No | No | Legacy downloaded public exercise demonstrations for a local Manager survive in place. |
 | `managers/*/cache/` | [Manager image and media services](../../server/internal/assistant/main.go) | No | No | Derived images and other rebuildable Manager caches. |
 | `managers/*/manager.log*` | [Manager service](../../server/internal/manager/service.go) | No | No | Local Manager service logs are operational diagnostics. |
 | `managers/*/bin/` | [Manager resident Node service](../../server/internal/manager/node_service.go) | No | No | Programs under a local Manager's directory: node/ holds its resident Node's own copy, and the Manager's own is beside it where it is updated on its own. |

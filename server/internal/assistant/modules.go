@@ -139,12 +139,12 @@ func (s *Service) moduleFeatures() []string {
 }
 
 func (s *Service) moduleTools(ctx context.Context) []proto.Tool {
-	out := toolscope.ModuleTools(ctx, s.moduleKernel(ctx), s.legacyHealthOn())
+	out := toolscope.ModuleTools(ctx, s.moduleKernel(ctx), false)
 	return append(out, s.origins.publishing.Tools(ctx)...)
 }
 
 func (s *Service) runModuleTool(ctx context.Context, machine, self, name string, args json.RawMessage) (string, error, bool) {
-	return toolscope.RunModuleTool(ctx, s.moduleKernel(ctx), s.origins.publishing, s.legacyHealthOn(), machine, self, name, args, s.reactions().Tool)
+	return toolscope.RunModuleTool(ctx, s.moduleKernel(ctx), s.origins.publishing, false, machine, self, name, args, s.reactions().Tool)
 }
 
 type moduleValue = settings.ModuleValue

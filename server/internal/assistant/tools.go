@@ -3151,15 +3151,11 @@ func agentsListLabel(c proto.Session) string {
 
 var healthToolNames = []string{healthhost.Tool, healthhost.StrengthTool}
 
-// healthTools are advertised only to callers the shared Health authorization admits: in LEGACY the known Health
-// space; in CLAIMED the exact claimed installation and a verified owner assistant Health conversation.
+// healthTools are advertised only to callers the shared Health authorization admits: in CLAIMED the exact claimed
+// installation and a verified owner assistant Health conversation.
 func (s *Service) healthTools(ctx context.Context, machine, session string) []proto.Tool {
-	if s.legacyHealthOn() {
-		if s.agentCallerSpace(ctx, machine, session) != SpaceHealth {
-			return nil
-		}
-	} else if !s.healthClaimed(ctx) || !s.healthTell().AuthorizeTool(ctx, machine, session) {
+	if !s.healthClaimed(ctx) || !s.healthTell().AuthorizeTool(ctx, machine, session) {
 		return nil
 	}
-	return localizedMCPTools(toolsNamed(healthhost.EffectiveAdvertisedToolNames(s.legacyHealthOn(), s.ext)), s.toolLanguage(ctx))
+	return localizedMCPTools(toolsNamed(healthhost.EffectiveAdvertisedToolNames(false, s.ext)), s.toolLanguage(ctx))
 }

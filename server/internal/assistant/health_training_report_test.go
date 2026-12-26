@@ -4,27 +4,28 @@ package assistant
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/healthtell"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/workouts"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func trainingReportFixture(t *testing.T) (*Service, *fakeHub, *db.DB, schedule.Task, workouts.WorkoutReport) {
+func strengthReportTestID(seed string) string {
+	v := sha256.Sum256([]byte(seed))
+	return fmt.Sprintf("%x-%x-%x-%x-%x", v[:4], v[4:6], v[6:8], v[8:10], v[10:16])
+}
+
+func trainingReportFixture(t *testing.T) (*Service, *fakeHub, Store, schedule.Task, workouts.WorkoutReport) {
 	t.Helper()
-	needsHealthModule(t)
-	d := strengthReportTestDB(t)
 	s, f, _ := healthExecutionService(t)
-	s.setStore(func() Store { return d })
 	setSettings(t, s, func(v *Settings) { v.Timezone = "Asia/Tokyo" })
-	if err := d.PutSetting(t.Context(), "health.items", map[string]any{"items": []string{"strength"}, "revision": 1}); err != nil {
-		t.Fatal(err)
-	}
 	w := sampleWorkout()
 	w.ID = strengthReportTestID("training-report-" + randomHex(6))
 	w.Activity = assistantwire.WorkoutActivityStrength
@@ -37,6 +38,15 @@ func trainingReportFixture(t *testing.T) (*Service, *fakeHub, *db.DB, schedule.T
 	w.Start, w.End = midnight.Add(-30*time.Minute), midnight.Add(40*time.Minute)
 	w.EnabledAt = w.Start.Add(-time.Hour)
 	w.Duration = w.End.Sub(w.Start).Seconds()
+	day := w.Start.In(s.location(t.Context())).Format("2006-01-02")
+	if ext, ok := s.ext.(*platformtest.ClaimedHealthCompatExt); ok {
+		ext.WorkoutReport = func(id, _ string) (string, string, bool) {
+			if id == w.ID {
+				return "Strength report for " + id, day, true
+			}
+			return "", "", false
+		}
+	}
 	if err := s.workouts().AcceptForTest(t.Context(), w); err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +54,7 @@ func trainingReportFixture(t *testing.T) (*Service, *fakeHub, *db.DB, schedule.T
 	if !ok {
 		t.Fatal("report task missing")
 	}
-	return s, f, d, task, w
+	return s, f, s.store(), task, w
 }
 
 func putTrainingReportChat(t *testing.T, s *Service, f *fakeHub, day, sid string) {
@@ -133,17 +143,17 @@ func TestStrengthReportReplacesDeletedTrainingChat(t *testing.T) {
 
 func TestNonStrengthReportUnchanged(t *testing.T) {
 	for _, absent := range []bool{false, true} {
-		t.Run(map[bool]string{false: "running", true: "strength-without-module"}[absent], func(t *testing.T) {
+		t.Run(map[bool]string{false: "running", true: "strength-unclaimed"}[absent], func(t *testing.T) {
 			s, f, _ := healthExecutionService(t)
-			if absent {
-				s.healthMod = nil
-			}
 			w := sampleWorkout()
 			if absent {
 				w.Activity = assistantwire.WorkoutActivityStrength
 			}
 			if err := s.workouts().AcceptForTest(context.Background(), w); err != nil {
 				t.Fatal(err)
+			}
+			if absent {
+				s.SetExtensions(nil)
 			}
 			task, ok := taskByID(s, "workout-"+w.ID)
 			if !ok {
