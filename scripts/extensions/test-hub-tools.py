@@ -294,6 +294,24 @@ class EntryTypeTests(unittest.TestCase):
         for m in ({'contributes': {'mcp_tools': 'nope'}}, {'contributes': []}, None):
             self.assertEqual(hub_tools.check_manifest('health', m, HUB), [], m)
 
+    def test_empty_tool_id_is_reported_and_later_items_are_checked(self):
+        # Regression: an {"id": ""} entry appended the prefix diagnostic and then family("") raised, aborting the
+        # whole-repo pass in manifest.py. The empty id is reported, the family check is skipped for it, and the
+        # following entries are still inspected and reported.
+        m = with_tools('notes', '', 'other_find', 'ask_more')
+        bad = hub_tools.check_manifest('notes', m, HUB)
+        self.assertTrue(bad, bad)
+        joined = '\n'.join(bad)
+        self.assertIn("'' must start with the extension prefix notes_", joined)
+        self.assertIn("'other_find' must start with the extension prefix notes_", joined)
+        self.assertTrue(any("'ask_more' starts like the hub's own tools (ask_user)" in line for line in bad), bad)
+        self.assertFalse(any("'' starts like" in line for line in bad), bad)
+
+    def test_family_still_rejects_an_empty_string_directly(self):
+        # The check_manifest skip above must not loosen the family() entry contract.
+        with self.assertRaises(ValueError):
+            hub_tools.family('')
+
 
 class StrictJsonTests(unittest.TestCase):
     REVISION = 'a' * 40
@@ -478,6 +496,24 @@ class UpdateBoundaryTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 hub_tools.update(str(self.root))
         self.assertEqual(self.out.read_bytes(), original)
+        leftovers = [p.name for p in self.root.iterdir() if p.name.startswith('.hub-tools.')]
+        self.assertEqual(leftovers, [])
+
+    def test_update_without_fchmod_still_writes_atomically(self):
+        # Windows has no os.fchmod; update() must take the chmod-by-path fallback instead of raising AttributeError.
+        original_fchmod = getattr(os, 'fchmod', None)
+        if original_fchmod is not None:
+            del os.fchmod
+        try:
+            with mock.patch.object(hub_tools.subprocess, 'run', return_value=self.git_result()):
+                output = self.run_update()
+        finally:
+            if original_fchmod is not None:
+                os.fchmod = original_fchmod
+        self.assertIn('2 tools at %s' % self.SHA, output)
+        data = json.loads(self.out.read_text())
+        self.assertEqual(data['revision'], self.SHA)
+        self.assertEqual(data['tools'], ['kb_search', 'persona_settings'])
         leftovers = [p.name for p in self.root.iterdir() if p.name.startswith('.hub-tools.')]
         self.assertEqual(leftovers, [])
 

@@ -2,6 +2,7 @@ package captures
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/captureswire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -199,16 +201,35 @@ func TestExportWritesTheWholeHistory(t *testing.T) {
 }
 
 func TestAnExportThatFailsNeverLooksComplete(t *testing.T) {
-	if rec := getHistory(historyMux(false, 0), "/export"); rec.Code != http.StatusInternalServerError {
-		t.Fatalf("a store that is down from the start = %d", rec.Code)
-	}
-	defer func() {
-		if got := recover(); got != http.ErrAbortHandler {
-			t.Fatalf("a store that goes down midway ended with %v, want an aborted response", got)
+	for _, reads := range []int{0, 1} { // down from the start, and going down midway
+		if rec := getHistory(historyMux(false, reads), "/export"); rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "cap_") {
+			t.Fatalf("a store that fails after %d reads = %d with %d bytes", reads, rec.Code, rec.Body.Len())
 		}
-	}()
-	getHistory(historyMux(false, 1), "/export")
-	t.Fatal("a partial export ended normally")
+	}
+}
+
+// The hub gets the export as one bus message, its body in base64. An export that would not fit is refused with a way
+// out, and one that is allowed fits.
+func TestAnExportTooLargeForTheBusPointsToPaging(t *testing.T) {
+	if encoded := base64.StdEncoding.EncodedLen(captureExportMost); encoded+1<<20 > bus.MaxMessage {
+		t.Fatalf("an allowed export takes %d bytes of a %d byte message", encoded, bus.MaxMessage)
+	}
+	st := &historyStore{failAfter: -1}
+	text := strings.Repeat("x", 32<<10)
+	for i := range captureExportMost/len(text) + 1 {
+		st.caps = append(st.caps, captureswire.Capture{ID: captureswire.CaptureID(fmt.Sprintf("cap_%05d", i)), Text: text,
+			Status: assistantwire.CaptureNew, CreatedAt: time.UnixMicro(int64(i + 1))})
+	}
+	mux := http.NewServeMux()
+	New(historyHost{muxHost: muxHost{mux: mux}, store: st}).Routes()
+	rec := getHistory(mux, "/export")
+	if body := rec.Body.String(); rec.Code != http.StatusRequestEntityTooLarge || !strings.Contains(body, "capture_export_too_large") ||
+		!strings.Contains(body, "limit and before") || strings.Contains(body, "cap_0") || rec.Header().Get("Content-Disposition") != "" {
+		t.Fatalf("too large an export = %d %v %.300s", rec.Code, rec.Header(), body)
+	}
+	if rec := getHistory(mux, "?limit=1"); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"next"`) {
+		t.Fatalf("paging the same history = %d", rec.Code)
+	}
 }
 
 func TestHistoryIsForFullAccessClients(t *testing.T) {
