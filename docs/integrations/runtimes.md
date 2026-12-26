@@ -344,7 +344,7 @@ session outside Claude Code. If both sources name the same task ID, it counts on
 transcript, and a gateway writes an id of its own, so the transcript alone reads as 200K, or as no window. A window the transcript records itself keeps the transcript's word,
 and so does a session answering as another model: after a refusal's fallback, or when the reply came from a Claude model that is not the one the runtime names. And its `title`
 (#8133): where the transcript records no title (a custom or an AI one), node takes a terminal session's title for its first prompt (`title_source: "prompt"`, which Persona's
-automatic naming may replace), but a runtime's title is the first prompt only when it is what Paseo makes of that prompt (`server/internal/node/runtimetitle.go`). Any other
+automatic naming may replace), but a runtime's title is the first prompt only when it is what Paseo makes of that prompt (`server/internal/node/agentexec/runtimereg/title.go`). Any other
 title (a rename in the runtime, one another agent gave) has no known provenance, and nothing replaces it.
 
 **Sessions the runtime no longer lists** (#4521). A runtime that starts Claude Code's command line itself (Paseo does; a host on the Agent SDKs does not) writes transcripts
@@ -504,10 +504,10 @@ To avoid going to the computer and clicking every time, the plugin is split into
 - **Package**: a set of files and their hash (sorted by path, one `path\0sha256 of content\n` per file, then a sha256 over the whole). Which files belong to a package is listed twice, in Go
   (`Packages` in `server/internal/runtimepkg`) and JS (`PACKAGES` in `runtime-sdk/lib/package.js`), and the two must match
   (guarded by `TestPackagesMatchTheLoader`). Before building personad, run `go generate ./internal/runtimepkg`, which packs these files from `integrations/` and embeds them in the binary
-  (compressed with zstd, a directory several packages share stored once; a package is unpacked the first time node needs it)
+  (in one zstd archive, a directory several packages share stored once; a package is unpacked the first time node needs it)
   (the Dockerfile, `deploy.sh` and `publish.sh` all run it), so node always carries the plugin from the same build as itself. A build that skipped generation carries no package and offers nothing.
-  The compressed form never leaves the program that carries it. A part is named `<directory>-<hash>.tar.gz` although it is zstd: before a released program installs a new one,
-  it looks for that name inside it (`update.CheckRuntimePackages`) and refuses a program that has none.
+  The compressed form never leaves the program that carries it. The archive is named `packages-<hash>.tar.gz` although it is zstd: before a released program installs a new one,
+  it looks for such a name inside it (`update.CheckRuntimePackages`) and refuses a program that has none.
 - **Packed without comments** (#28442): `Generate` packs the `.js` and `.mjs` files of the runtime packages (`Packages`, not `Assets`) without their `//` and `/* */` comments
   (`server/internal/runtimepkg/jscomments.go`). Every line break stays, so line numbers in stack traces still match the files in `integrations/`. A leading `#!` line stays, and so do
   `/*!` comments, comments naming `@license` or `@preserve`, and HTML-like comments (`<!--`, `-->`, which are code in a module). Each file is parsed before and after with
@@ -718,7 +718,8 @@ Its translated explanation asks the owner to enable the account feature with the
 Persona-started Cursor sessions default to Cursor's stdio Agent Client Protocol (`cursor-agent acp`)
 through an in-process `RuntimeHost` bridge connected over `net.Pipe()`
 (`server/internal/node/agentexec/cursor/cursoracp_bridge.go`, `cursoracp_protocol.go`, `cursoracp_history.go`,
-`cursoracp_interactions.go`, `cursoracp_route.go`). Manually opened terminal Cursor sessions continue
+`cursoracp_interactions.go`). The node routes new sessions in `server/internal/node/cursoracp_route_wire.go`.
+Manually opened terminal Cursor sessions continue
 to use terminal panes, hooks, and the disk history reader below.
 
 - **Routing, switch, and fallback.** Ordinary new Cursor starts (`session.start`) route to `cursor-acp`

@@ -300,20 +300,13 @@ function envMoved(l,n){const a=cleanEnv(l)||{},b=cleanEnv(n)||{},C="PERSONA_CATE
   const activeKey = sandbox && profileKey ? profileKey : "";
   return { profile: { sandbox, profileKey: activeKey, key: JSON.stringify([sandbox ?? [], activeKey]) }, generation };
 }
-function workerWriteProfile(acp) {
-  if (!acp?.isAsst || acp.inbox || acp.guest || !Array.isArray(acp.writeProfile?.sandbox) || !acp.writeProfile.sandbox.length) return "";
-  return acp.writeProfile.profileKey || "";
-}
-function isWorkerWriteSandboxed(acp, rawId) {
-  if (!acp?.isAsst || acp.inbox || acp.guest || !Array.isArray(acp.writeProfile?.sandbox) || !acp.writeProfile.sandbox.length) return false;
-  const expected = assistantWriteProfiles.get(rawId);
-  return !expected || expected.profile?.key === acp.writeProfile.key;
-}
-function reportAssistantWorker(acp, rawId, worker = acp?.proc?.pid || 0) {
-  if (!acp?.isAsst || !rawId) return;
-  if (worker && ((acp.inbox && !isAttestedInboxAcp(acp)) || (acp.guest && !isAttestedGuestAcp(acp)))) return;
-  const sandboxed = !!worker && isWorkerWriteSandboxed(acp, rawId);
-  rt.assistantPid(toPersonaId(rawId), worker || 0, { writeSandboxed: sandboxed, writeProfile: sandboxed ? workerWriteProfile(acp) : "" });
+function reportAssistantWorker(acp, rawId, worker) {
+  if (!acp.isAsst || !rawId) return;
+  if (worker && (acp.inbox && !isAttestedInboxAcp(acp) || acp.guest && !isAttestedGuestAcp(acp))) return;
+  const profile = acp.writeProfile, expected = assistantWriteProfiles.get(rawId);
+  const writeSandboxed = !!worker && !acp.inbox && !acp.guest && Array.isArray(profile?.sandbox) &&
+    profile.sandbox.length > 0 && (!expected || expected.profile?.key === profile.key);
+  rt.assistantPid(toPersonaId(rawId), worker, { writeSandboxed, writeProfile: writeSandboxed ? profile.profileKey || "" : "" });
 }
 function rememberAssistantWriteProfile(rawId, update) {
   if (!update) return;
@@ -1833,36 +1826,19 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     "guest_token", "inbox_policy", "guest_policy"]);
   // Keys that always force Edit/resend because the snapshot cannot restore the value.
   const RESUME_HARD_REVIEW_PARAM_KEYS = new Set(["orchestrator"]);
-  function resumeSettingsFingerprintV1(rawId, entry) {
+  function resumeSettingsFingerprint(rawId, entry, legacy = false) {
     const { params, cwd, isAsst, nextPolicy } = entry;
-    // Exact #31491 encoding: six elements, no channel. Keep accepting these stored keys so an
-    // upgrade does not invalidate queues that already resumed correctly.
-    return policyHash(JSON.stringify([cwd, isAsst, nextPolicy,
-      params.mode || effectiveModeOf(rawId), params.model || readStoredModel(rawId),
-      params.effort || readStoredMode(rawId)?.effort]));
-  }
-  function resumeSettingsFingerprint(rawId, entry) {
-    // Current canonical encoding adds the managed-profile channel id (non-secret identity).
-    // Runtime env is rebuilt by the ACP layer / Node resume block and is intentionally excluded.
-    return policyHash(JSON.stringify([...resumeSettingsFingerprintParts(rawId, entry), profileChannelOf(rawId) || ""]));
-  }
-  function resumeSettingsFingerprintParts(rawId, entry) {
-    const { params, cwd, isAsst, nextPolicy } = entry;
-    return [cwd, isAsst, nextPolicy,
+    // Keep the original six fields (#31491) in order. Only the current format
+    // adds the managed profile channel (#34537). Neither stores the worker environment.
+    const parts = [cwd, isAsst, nextPolicy,
       params.mode || effectiveModeOf(rawId), params.model || readStoredModel(rawId),
       params.effort || readStoredMode(rawId)?.effort];
-  }
-  function storedFingerprintMatches(rawId, entry, storedKey) {
-    if (typeof storedKey !== "string" || !storedKey) return false;
-    // Current seven-element encoding (#34537) and the original six-element encoding (#31491).
-    return storedKey === resumeSettingsFingerprint(rawId, entry) ||
-      storedKey === resumeSettingsFingerprintV1(rawId, entry);
+    if (!legacy) parts.push(profileChannelOf(rawId) || "");
+    return policyHash(JSON.stringify(parts));
   }
   function hasActiveWriteAuthority(rawId, params) {
-    // Only an actually enabled/blocked/sandboxed policy is authority the journal cannot keep.
-    // `assistant_write_boundary:false` is the normal disabled state; its generation is just a
-    // policy version and must not veto recovery (the Node permission layer still enforces the
-    // current policy on every write tool call).
+    // A disabled policy's generation alone cannot block recovery. The node
+    // checks the current policy on every write.
     return params.assistant_write_boundary === true || params.assistant_write_blocked === true ||
       params.assistant_sandbox !== undefined || params.assistant_write_profile !== undefined || !!assistantWriteProfiles.get(rawId)?.profile ||
       params.enforce_readonly === true || params.readonly_sandbox !== undefined || isReadonlySession(rawId);
@@ -1897,14 +1873,10 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     if (isInboxSession(rawId) || isGuestSession(rawId)) return;
     // A per-turn orchestrator override is not persisted or re-derivable: distinct review marker.
     if (Object.keys(params).some(k => RESUME_HARD_REVIEW_PARAM_KEYS.has(k))) return RESUME_REVIEW_ORCH_KEY;
-    // Keep enqueue classification conservative (#31491): the live `context` snapshot and versioned
-    // write authority are not journaled, so an entry carrying them is marked for review. Send Now
-    // may clear that marker only on the owner's explicit action and when the Node's persisted
-    // write-boundary record proves the policy is off (see historicalWriteOff in sendNow).
+    // Context and policy generations are absent from the journal. Require
+    // explicit review even for a disabled profile (#31491).
     if (params.context !== undefined || params.assistant_write_generation !== undefined ||
-        params.assistant_sandbox !== undefined || params.assistant_write_profile !== undefined || params.assistant_write_blocked === true ||
-        params.assistant_write_boundary === true || assistantWriteProfiles.get(rawId)?.profile ||
-        params.enforce_readonly === true || params.readonly_sandbox !== undefined || isReadonlySession(rawId)) {
+        hasActiveWriteAuthority(rawId, params)) {
       return RESUME_REVIEW_KEY;
     }
     // `env`/channel are accepted but never fingerprinted or journaled: env carries no credentials
@@ -5961,6 +5933,7 @@ for (let attempt = 0;; attempt++) {
   let resumed = false, rejectedOptions, replaySent = false;
 try{const runSetup=async()=>{resumed=!1;if(acp.guest&&!isAttestedGuestAcp(acp)&&(!hasToken(params.guest_token))){await retireAssistantAcp(acp,void 0,"attestation_failed");throw new RpcError("Guest worker requires valid guest_token attestation",GUEST_POLICY_ERROR_CODE)}if(acp.inbox&&!isAttestedInboxAcp(acp)&&(!hasToken(params.origin_token))){await retireAssistantAcp(acp,void 0,"attestation_failed");throw new RpcError("Inbox worker requires valid origin_token attestation",INBOX_POLICY_ERROR_CODE)}try{if (pin) pin.assertLoaded(); else await acp.ensureStarted();markEntry(entry,"process"),!acp.guest&&nextPolicy&&requireAdditionalDirectories(acp);if(acp.guest&&!isAttestedGuestAcp(acp)){if(!acp.proc||!acp.proc.pid||!hasToken(params.guest_token))throw new RpcError("Guest worker requires valid guest_token attestation",GUEST_POLICY_ERROR_CODE);const gp=guestPolicyFor(rawId,params.guest_policy);if(!gp)throw new RpcError("Guest session requires a valid guest_policy",GUEST_POLICY_ERROR_CODE);const procBefore=acp.proc,pidBefore=procBefore.pid;await rt.attestGuest({session_id:pid,kind:gp.kind,tools:gp.tools,guest_token:params.guest_token,worker_pid:pidBefore});if(!acp.proc||acp.proc!==procBefore||acp.proc.pid!==pidBefore)throw new RpcError("Guest worker exited or changed during guest attestation",GUEST_POLICY_ERROR_CODE);acp.attestedProc=procBefore,acp.attestedPid=pidBefore,rt.assistantPid(pid,pidBefore),guestSessions.set(rawId,{policy:gp,rawPolicy:params.guest_policy??guestSessions.get(rawId)?.rawPolicy??gp,settingsPath:acp.inboxSettingsPath})}if(acp.inbox&&!isAttestedInboxAcp(acp)){if(!acp.proc||!acp.proc.pid||!hasToken(params.origin_token))throw new RpcError("Inbox worker requires valid origin_token attestation",INBOX_POLICY_ERROR_CODE);const procBefore=acp.proc,pidBefore=procBefore.pid,originToken=params.origin_token;params.origin_token="";await rt.attestOrigin({session_id:pid,origin:INBOX_ORIGIN,origin_token:originToken,worker_pid:pidBefore});if(!acp.proc||acp.proc!==procBefore||acp.proc.pid!==pidBefore)throw new RpcError("Inbox worker exited or changed during origin attestation",INBOX_POLICY_ERROR_CODE);acp.attestedProc=procBefore,acp.attestedPid=pidBefore,rt.assistantPid(pid,pidBefore)}acp.inbox&&(params.origin_token="")}catch(err){if(acp.inbox&&!isAttestedInboxAcp(acp)||acp.guest&&!isAttestedGuestAcp(acp))await retireAssistantAcp(acp,void 0,"attestation_failed");throw err}let extraDirs=[];if(!acp.guest&&(nextPolicy||prevPolicy)){const dir=syncPolicy(policyRoot,rawId,nextPolicy,void 0,{role:params?.supervision_role||readPolicyMeta(policyRoot,rawId)?.role||""});dir&&(extraDirs=policyDirsOf(policyRoot,rawId))}
       applyMemory(acp, rawId, params, extraDirs);
+      if (acp.bound && acp.proc?.pid && !acp.inbox && !acp.guest) reportAssistantWorker(acp, rawId, acp.proc.pid);
       const storedModel=params.model?void 0:readStoredModel(rawId),previousModel=storedModel||(params.model?void 0:sessionModels.get(rawId)),previousEffort=readStoredMode(rawId)?.effort,reloaded=await loadSession(acp,rawId,cwd,await mcpServersFor(pid,acp.isAsst,!!acp.guest),extraDirs,undefined,pin);pin?.assertLoaded();if(cancelled())return;markEntry(entry,"session");resumed=!0,unreadableSessions.delete(rawId);
 if (recovery?.options) {
   const selected = recovery.options;
@@ -6235,13 +6208,11 @@ function editQueue({ session_id, keep, expected_queue, expected_unconfirmed }) {
   return { queue, ...(images.some(Boolean) ? { images } : {}) };
 }
 async function sendNow(params) {
-  const { session_id, stop_background, assistant_write_boundary: writeBoundary, assistant_write_generation: writeGeneration, assistant_sandbox: writeSandbox, assistant_write_profile: writeProfile, assistant_write_blocked: writeBlocked, _afterStuckRecovery: afterStuckRecovery } = params;
+  const { session_id, stop_background, assistant_write_boundary: writeBoundary, _afterStuckRecovery: afterStuckRecovery } = params;
   const rawId = ownedId(session_id), pid = toPersonaId(rawId), runner = activeTurns.get(pid);
   if (stop_background) return runner?.waiting && cancelPrompt(rawId, runner.turn); // Stop them and send: head goes next
-  // On the idle/recovery path a direct Send Now may arrive before the session list restored this
-  // conversation. Reload persisted identity first so inbox/guest/channel/cwd checks and the resume
-  // fingerprint are authoritative and getQueue reads the restored queue. Never on a live runner:
-  // restoreQueue must not replace an active queue.
+  // Send Now can precede the session list. Restore identity and cwd before
+  // checking the saved queue, but never overwrite a live worker's queue.
   if (!runner) restorePersonaSession(rawId);
   const queue = getQueue(pid), head = queue.find(sendable);
   if (!head) throw queueRejected(pid, "send_now", "no_sendable_head", unconfirmedQueue());
@@ -6250,26 +6221,19 @@ async function sendNow(params) {
     if (hasLiveWork(pid) || isNativeBusy(rawId)) {
       throw queueRejected(pid, "send_now", "live_work", queuedPromptBusy("agy_prompt_busy"), "agy_prompt_busy");
     }
-    // Node-injected current verified profile (positive generation; omitted for seed/unverified
-    // snapshots). Fresh off/enforce both clear stale markers; execution still gates when active.
-    // Missing field => older Node: fall back to the persisted-record proof (#34785).
-    const nodeProfilePresent = writeBoundary !== undefined;
-    let freshVerifiedAuthority = false;
-    if (nodeProfilePresent) {
-      const update = assistantWriteProfile({ assistant_write_boundary: writeBoundary, assistant_write_generation: writeGeneration, assistant_sandbox: writeSandbox, assistant_write_profile: writeProfile, assistant_write_blocked: writeBlocked }, isAssistant(rawId) && !isInboxSession(rawId) && !isGuestSession(rawId));
-      if (update) {
-        rememberAssistantWriteProfile(rawId, update);
-        freshVerifiedAuthority = Number.isSafeInteger(update.generation) && update.generation > 0;
-      }
-    }
-    const markerAuthorityOK = nodeProfilePresent ? freshVerifiedAuthority : persistedWriteBoundaryOff();
+  }
+  // Refresh the worker profile before a live handoff or a restored queue.
+  const update = writeBoundary === undefined ? undefined :
+    assistantWriteProfile(params, isAssistant(rawId) && !isInboxSession(rawId) && !isGuestSession(rawId));
+  if (update) rememberAssistantWriteProfile(rawId, update);
+  if (!runner) {
+    // Older nodes need proof that writes are unrestricted (#34785).
+    const freshVerifiedAuthority = Number.isSafeInteger(update?.generation) && update.generation > 0;
+    const markerAuthorityOK = writeBoundary === undefined ? persistedWriteBoundaryOff() : freshVerifiedAuthority;
     const changed = detail => queueRejected(pid, "send_now", detail,
       new RpcError(queueNotice("review"), "queue_changed", { delivered: "none" }));
-    // Validate every recovered entry before mutating any persisted resume marker. This map only
-    // computes the prospective key; it must not write entry.input.resumeKey. If a later entry throws
-    // (orchestrator marker / settings drift / authority), no earlier entry has lost its review
-    // marker, so a subsequent queue.edit -> replaceQueue cannot persist a half-migrated queue. Keys
-    // are committed in a second pass only once the whole queue passes.
+    // Commit resume keys only after the entire queue passes validation.
+    // Otherwise a later edit could persist a partial migration and lose review markers.
     const planned = queue.map(entry => {
       if (!entry.recovered || !sendable(entry)) return { entry };
       // Isolated sessions need fresh attestation tokens the journal never stores: never auto-resume.
@@ -6280,30 +6244,15 @@ async function sendNow(params) {
       // The journal stores only text/images/id/key. Rebuild the session-scoped params.
       const next = prepareEntry(rawId, pid, { ...entry.params });
       if (Object.keys(next.params).some(k => RESUME_HARD_REVIEW_PARAM_KEYS.has(k))) throw changed("protected_params");
-      // An in-memory protected write profile is authority the snapshot cannot preserve. A fresh
-      // verified profile injected on this very Send Now is the current authority itself, so it
-      // supersedes that check; execution still gates writes when the injected profile is active.
+      // A saved queue cannot prove write authority. Only a fresh profile can replace it.
       if (!freshVerifiedAuthority && hasActiveWriteAuthority(rawId, next.params)) throw changed("write_authority");
-      // Persistent-settings fingerprint excludes the non-journaled env/context dimensions. Accepts
-      // both the original six-element (#31491) and #34537 seven-element encodings.
-      const fingerprint = resumeSettingsFingerprint(rawId, next);
-      let commitKey;
-      if (storedFingerprintMatches(rawId, next, storedKey)) {
-        commitKey = fingerprint; // canonicalize older encoding
-      } else if (storedKey === RESUME_REVIEW_KEY) {
-        // #34537 marked entries conservatively for context/env/write-generation/unknown causes.
-        // The live context is derived and its durable envelopes are in the message text; env is
-        // rebuilt by ACP. Clear this opaque marker only with an explicit off write-boundary record.
+      const commitKey = resumeSettingsFingerprint(rawId, next);
+      if (storedKey === RESUME_REVIEW_KEY) {
         if (!markerAuthorityOK) throw changed("review_key");
-        commitKey = fingerprint;
-      } else if (typeof storedKey === "string" && storedKey) {
-        // A present fingerprint matching neither encoding is a real settings/channel drift.
-        throw changed("fingerprint_mismatch");
-      } else {
-        // Keyless journals predate resume keys and may hide an authority dimension. Migrate once only
-        // on fresh verified authority (or the persisted off record for an older Node); else gate.
+      } else if (typeof storedKey !== "string" || !storedKey) {
         if (!markerAuthorityOK) throw changed("keyless_boundary_unknown");
-        commitKey = fingerprint;
+      } else if (storedKey !== commitKey && storedKey !== resumeSettingsFingerprint(rawId, next, true)) {
+        throw changed("fingerprint_mismatch");
       }
       return { entry, next, commitKey };
     });
@@ -6322,9 +6271,6 @@ async function sendNow(params) {
       remaining: queuedTurns.get(pid)?.length ?? 0,
     }));
     return startQueue(rawId, pid, first);
-  }
-  if (writeBoundary !== undefined) {
-    rememberAssistantWriteProfile(rawId, assistantWriteProfile({ assistant_write_boundary: writeBoundary, assistant_write_generation: writeGeneration, assistant_sandbox: writeSandbox, assistant_write_profile: writeProfile, assistant_write_blocked: writeBlocked }, isAssistant(rawId) && !isInboxSession(rawId) && !isGuestSession(rawId)));
   }
   if (runner.acp && detectStuckIdleSession(rawId, runner.acp)) {
     const recovered = await recoverStuckIdleSession(rawId, "send_now", { acp: runner.acp });

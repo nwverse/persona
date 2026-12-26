@@ -65,10 +65,14 @@ type visitorNodeHarness struct {
 	mu          sync.Mutex
 	savedStates map[string]json.RawMessage
 	statePuts   []string
+	eventHooks  []func(string, json.RawMessage)
 	bindings    map[string]string
 	ctx         context.Context
 	serve       func(net.Conn)
 	conns       chan net.Conn // a resident node's hub connections
+
+	pullArrived chan struct{}
+	pullGate    chan struct{}
 }
 
 func (h *visitorNodeHarness) checkBinding(key, id string) {
@@ -88,6 +92,13 @@ func (h *visitorNodeHarness) state(id string) json.RawMessage {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return append(json.RawMessage(nil), h.savedStates[id]...)
+}
+
+// addEventHook registers an event observer after Serve started without racing the peer's handler field.
+func (h *visitorNodeHarness) addEventHook(hook func(string, json.RawMessage)) {
+	h.mu.Lock()
+	h.eventHooks = append(h.eventHooks, hook)
+	h.mu.Unlock()
 }
 
 func visitorTestSockDir(t *testing.T) string {
@@ -279,8 +290,33 @@ func (h *visitorNodeHarness) connect() {
 		go h.serve(cNode)
 	}
 	peer := rpc.New("hub", cHub)
-	peer.OnRequest = func(_ context.Context, method string, data json.RawMessage) (any, error) {
+	peer.OnRequest = func(ctx context.Context, method string, data json.RawMessage) (any, error) {
 		switch method {
+		case "launchers.pull":
+			var q struct {
+				Name string `json:"name"`
+			}
+			_ = json.Unmarshal(data, &q)
+			h.mu.Lock()
+			arrived := h.pullArrived
+			gate := h.pullGate
+			h.mu.Unlock()
+			if arrived != nil {
+				select {
+				case arrived <- struct{}{}:
+				default:
+				}
+			}
+			if gate != nil {
+				select {
+				case <-gate:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return map[string]any{"launcher": map[string]any{
+				"name": q.Name, "agent": "agy", "rev": "r1",
+			}}, nil
 		case "visitor.bind":
 			var q struct {
 				Start   string `json:"start"`
@@ -323,18 +359,23 @@ func (h *visitorNodeHarness) connect() {
 		return map[string]any{}, nil
 	}
 	peer.OnEvent = func(event string, raw json.RawMessage) {
-		if event != "state.put" {
-			return
+		if event == "state.put" {
+			var put struct {
+				SessionID string          `json:"session_id"`
+				State     json.RawMessage `json:"state"`
+			}
+			if json.Unmarshal(raw, &put) == nil && put.SessionID != "" {
+				h.mu.Lock()
+				h.savedStates[put.SessionID] = append(json.RawMessage(nil), put.State...)
+				h.statePuts = append(h.statePuts, put.SessionID)
+				h.mu.Unlock()
+			}
 		}
-		var put struct {
-			SessionID string          `json:"session_id"`
-			State     json.RawMessage `json:"state"`
-		}
-		if json.Unmarshal(raw, &put) == nil && put.SessionID != "" {
-			h.mu.Lock()
-			h.savedStates[put.SessionID] = append(json.RawMessage(nil), put.State...)
-			h.statePuts = append(h.statePuts, put.SessionID)
-			h.mu.Unlock()
+		h.mu.Lock()
+		hooks := append([]func(string, json.RawMessage){}, h.eventHooks...)
+		h.mu.Unlock()
+		for _, hook := range hooks {
+			hook(event, raw)
 		}
 	}
 	go func() { _ = peer.Serve(ctx, cHub) }()
@@ -351,7 +392,11 @@ func (h *visitorNodeHarness) connect() {
 		t.Fatalf("node.info did not announce %s: %v", nodeproto.VisitorIsolation, info.Capabilities)
 	}
 	var cfgRes map[string]any
-	_ = peer.Call(callCtx, "node.configure", map[string]any{"hub_features": []string{"persona_contracts_v1"}}, &cfgRes)
+	_ = peer.Call(callCtx, "node.configure", map[string]any{
+		"hub_features": []string{"persona_contracts_v1"},
+		// The test machine may run real Codex processes; /proc discovery would register their homes and scan MBs of real transcripts.
+		"codex": map[string]any{"discovery": false},
+	}, &cfgRes)
 }
 
 func (h *visitorNodeHarness) close() {
@@ -393,6 +438,19 @@ func (h *visitorNodeHarness) call(method string, params any) (json.RawMessage, e
 	var out json.RawMessage
 	err := h.peer.Call(ctx, method, params, &out)
 	return out, err
+}
+
+// blockLaunchersPull arms a gate that stalls the next launchers.pull request until the returned channel closes. The
+// returned arrived channel is closed when the pull reaches the hub handler.
+func (h *visitorNodeHarness) blockLaunchersPull() (arrived <-chan struct{}, release chan struct{}) {
+	h.t.Helper()
+	a := make(chan struct{}, 1)
+	g := make(chan struct{})
+	h.mu.Lock()
+	h.pullArrived = a
+	h.pullGate = g
+	h.mu.Unlock()
+	return a, g
 }
 
 type claudeInvocation struct {

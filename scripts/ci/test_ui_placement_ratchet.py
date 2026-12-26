@@ -1375,5 +1375,188 @@ class RegionBudgetTests(unittest.TestCase):
         self.assertNotIn((self.REGION, "core/a"), covered)
 
 
+def _generated_catalog_from_legacy(root):
+    """Synthesize a valid catalog.gen.json from the live legacy catalog for dual-format guard tests."""
+    sources = {p: (root / p).read_text(encoding="utf-8") for p in ratchet.parity_paths(root)}
+    snap = parity.snapshot(sources, include_legacy=False)
+    legacy_go = {p: ratchet.source_without_comments(t) for p, t in sources.items() if parity.catalog_source(p)}
+    all_pairs = parity.catalog_pairs(legacy_go)
+    regions = {}
+    for region, entry in sorted(all_pairs):
+        regions.setdefault(region, {})[entry] = {"id": entry, "scopes": {}}
+    for key, rec in sorted(snap.defaults.items()):
+        if not rec.supported or key.region not in regions or key.entry_id not in regions[key.region]:
+            continue
+        rel = snap.released[key]
+        entry_obj = regions[key.region][key.entry_id]
+        if rec.protected:
+            entry_obj["protected"] = True
+        entry_obj["scopes"][f"{key.host}:{key.form_factor}"] = {
+            "released": {"visibility": rel.default_visibility},
+            "recommended": {"visibility": rec.default_visibility},
+        }
+    return {
+        "schema_version": 1,
+        "generated_by": "test",
+        "regions": [
+            {
+                "region_id": region_id,
+                "domain": region_id.split("/", 1)[1].split(".", 1)[0],
+                "count_rule": "overflow",
+                "entries": [e for e in entries.values() if e["scopes"]],
+            }
+            for region_id, entries in sorted(regions.items())
+            if any(e["scopes"] for e in entries.values())
+        ],
+    }
+
+
+class DualFormatCatalogGuardTests(unittest.TestCase):
+    setUp = GuardTests.setUp
+    write = GuardTests.write
+    save_baseline = GuardTests.save_baseline
+    run_guard = GuardTests.run_guard
+    git = GuardTests.git
+    commit = GuardTests.commit
+    def _find_entry(self, doc, region_id, entry_id):
+        for region in doc["regions"]:
+            if region["region_id"] == region_id:
+                for entry in region["entries"]:
+                    if entry["id"] == entry_id:
+                        return region, entry
+        raise KeyError((region_id, entry_id))
+
+    def test_generated_catalog_parser_fails_closed_on_malformed_inputs(self):
+        from ui_governance import catalog as cat
+        valid = _generated_catalog_from_legacy(ROOT)
+        parsed = cat.parse(
+            json.dumps(valid),
+            key_type=parity.Key,
+            default_type=parity.Default,
+            unsupported=parity.UNSUPPORTED,
+            scopes=parity.SCOPES,
+        )
+        # Compact Web header keeps its three shipped pinned entries separate from recommended "more".
+        for name in ("locate-in-sidebar", "session-overview", "new-chat"):
+            key = parity.Key("core/conversation.header", f"core/conversation.{name}", "web", "compact")
+            self.assertEqual(parsed.released[key].default_visibility, "pinned")
+            self.assertEqual(parsed.recommended[key].default_visibility, "more")
+
+        for label, payload, pattern in (
+            ("bad_json", "{not json", "malformed JSON"),
+            ("dup_key", '{"schema_version":1,"schema_version":1,"regions":[]}', "duplicate JSON"),
+            ("bad_version", json.dumps({**valid, "schema_version": 2}), "schema_version"),
+            ("bad_count_rule", json.dumps({
+                "schema_version": 1,
+                "regions": [{**valid["regions"][0], "count_rule": "bogus"}],
+            }), "count_rule"),
+            ("unknown_order_entry", json.dumps({
+                "schema_version": 1,
+                "regions": [{
+                    **valid["regions"][0],
+                    "scopes": {"web:regular": {"released": {"order": ["core/unknown.entry"]}}},
+                }],
+            }), "unknown entry ID"),
+        ):
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError, pattern):
+                cat.parse(payload, key_type=parity.Key, default_type=parity.Default,
+                          unsupported=parity.UNSUPPORTED, scopes=parity.SCOPES)
+
+    def test_transition_from_legacy_go_catalog_to_generated_json_passes_both_gates(self):
+        # Verify DualFormatCatalogGuardTests scenarios on GuardTests without re-running the whole base class twice.
+        for path in (registry.SETTINGS, registry.COMPAT):
+            self.write(path, (ROOT / path).read_text(encoding="utf-8"))
+        self.write(budgets.PATH, (ROOT / budgets.PATH).read_text(encoding="utf-8"))
+        self.git("init", "-qb", "main")
+        base = self.commit("Legacy Go catalog on main")
+        doc = _generated_catalog_from_legacy(ROOT)
+        self.write(parity.CATALOG_GEN, json.dumps(doc, indent=2) + "\n")
+        for go_file in list((self.root / CATALOG).glob("recommendation*.go")):
+            go_file.unlink()
+        head = self.commit("Switch to generated catalog.gen.json")
+        status, output = self.run_guard()
+        self.assertEqual(status, 0, output)
+        registry.check(self.root)
+        failures, _, _ = changed_ratchets.check(self.root, base, head)
+        self.assertEqual(failures, [], failures)
+
+    def test_generated_catalog_separates_recommended_drift_from_immutable_released_behavior(self):
+        self.write(budgets.PATH, (ROOT / budgets.PATH).read_text(encoding="utf-8"))
+        doc = _generated_catalog_from_legacy(ROOT)
+        # Seed region order/limit metadata on core/conversation.header so released metadata immutability is tested too.
+        header = next(r for r in doc["regions"] if r["region_id"] == "core/conversation.header")
+        header["scopes"] = {
+            "web:regular": {
+                "released": {
+                    "count_rule": "overflow",
+                    "limit": 5,
+                    "variant": "standard",
+                    "order": ["core/conversation.tasks", "core/conversation.locate-in-sidebar"],
+                }
+            }
+        }
+        _, tasks_entry = self._find_entry(doc, "core/conversation.header", "core/conversation.tasks")
+        tasks_entry["scopes"]["web:regular"]["released"]["slot"] = "primary"
+        tasks_entry["scopes"]["web:regular"]["released"]["mounts"] = {"toolbar": {"visibility": "pinned"}}
+
+        self.write(parity.CATALOG_GEN, json.dumps(doc, indent=2) + "\n")
+        for go_file in list((self.root / CATALOG).glob("recommendation*.go")):
+            go_file.unlink()
+        self.git("init", "-qb", "main")
+        base = self.commit("Generated catalog baseline")
+
+        # 1. Lowering recommended visibility without touching released passes (unadopted users stay unchanged).
+        doc_rec = json.loads(json.dumps(doc))
+        _, tasks_rec = self._find_entry(doc_rec, "core/conversation.header", "core/conversation.tasks")
+        tasks_rec["scopes"]["web:regular"]["recommended"]["visibility"] = "more"
+        self.write(parity.CATALOG_GEN, json.dumps(doc_rec, indent=2) + "\n")
+        golden = (self.root / registry.PROJECTIONS).read_text(encoding="utf-8").replace(
+            "web:regular core/conversation.header core/conversation.tasks=pinned",
+            "web:regular core/conversation.header core/conversation.tasks=more",
+            1,
+        )
+        self.write(registry.PROJECTIONS, golden)
+        head_rec = self.commit("Lower recommended visibility while keeping released pinned")
+        status, output = self.run_guard()
+        self.assertEqual(status, 0, output)
+        failures, _, _ = changed_ratchets.check(self.root, base, head_rec)
+        self.assertEqual(failures, [], failures)
+
+        # 2. Mutating released visibility (down OR up) or released slot/order/limit/count_rule/mounts is refused.
+        self.git("reset", "--hard", "-q", base)
+        doc_rel = json.loads(json.dumps(doc))
+        _, tasks_rel = self._find_entry(doc_rel, "core/conversation.header", "core/conversation.tasks")
+        tasks_rel["scopes"]["web:regular"]["released"]["visibility"] = "more"
+        tasks_rel["scopes"]["web:regular"]["released"]["slot"] = "secondary"
+        tasks_rel["scopes"]["web:regular"]["released"]["mounts"] = {"toolbar": {"visibility": "more"}}
+        header_rel = next(r for r in doc_rel["regions"] if r["region_id"] == "core/conversation.header")
+        header_rel["scopes"]["web:regular"]["released"]["limit"] = 3
+        header_rel["scopes"]["web:regular"]["released"]["count_rule"] = "none"
+        header_rel["scopes"]["web:regular"]["released"]["order"] = [
+            "core/conversation.locate-in-sidebar", "core/conversation.tasks",
+        ]
+        self.write(parity.CATALOG_GEN, json.dumps(doc_rel, indent=2) + "\n")
+        head_rel = self.commit("Mutate immutable released behavior")
+        failures, _, _ = changed_ratchets.check(self.root, base, head_rel)
+        joined = "\n".join(failures)
+        for expected in (
+            "changes immutable released default: pinned -> more",
+            "changes immutable released slot: primary -> secondary",
+            "changes immutable released mounts",
+            "changes immutable released count_rule: overflow -> none",
+            "changes immutable released limit: 5 -> 3",
+            "changes immutable released order",
+            "releases more but the client defaults to pinned",
+        ):
+            self.assertIn(expected, joined)
+
+        # 3. Removing catalog.gen.json once present in base is refused.
+        self.git("reset", "--hard", "-q", base)
+        (self.root / parity.CATALOG_GEN).unlink()
+        head_del = self.commit("Delete generated catalog")
+        failures, _, _ = changed_ratchets.check(self.root, base, head_del)
+        self.assertTrue(any("removes the generated UI placement catalog" in f for f in failures), failures)
+
+
 if __name__ == "__main__":
     unittest.main()
