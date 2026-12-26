@@ -152,24 +152,22 @@ func doneTaskOnGoneAgent(tb testing.TB, s *Service) {
 func readsGoldenFleet(t *testing.T) *Service {
 	t.Helper()
 	s := readsFleet(t, 0, 0)
-	at := time.Date(2026, 10, 1, 9, 30, 0, 0, time.UTC)
-	zero := 0
+	at, zero := time.Date(2026, 10, 1, 9, 30, 0, 0, time.UTC), 0
 	list := []proto.Session{
 		{SessionID: "lead", Agent: "claude", Cwd: "/code/app", Status: proto.StatusWorking, Title: "Lead", UpdatedAt: at,
 			PaneID: "p1", PaneIndex: &zero, SpaceKind: "herdr", SpaceID: "w1", SlotID: "t1", SpaceName: "app"},
 		{SessionID: "worker", Agent: "codex", Cwd: "/code/app", Status: proto.StatusDone, Title: "Worker", UpdatedAt: at,
-			PaneID: "p2", SpaceKind: "herdr", SpaceID: "w1", SlotID: "t1", SpaceName: "app", LastText: "Done."},
+			PaneID: "p2", SpaceKind: "herdr", SpaceID: "w1", SlotID: "t1", SpaceName: "app", LastText: "Done.",
+			Hierarchy: &proto.SessionHierarchy{AgentIntroduced: true}}, // or it would not fold under the lead (#42305)
 		{SessionID: "child", Agent: "claude", Cwd: "/code/app", Status: proto.StatusIdle, Title: "Child", UpdatedAt: at,
 			ParentSessionID: "lead", IsSubagent: true},
 		{SessionID: "archived-listed", Agent: "claude", Cwd: "/code/old", Status: proto.StatusDone, Title: "Old work",
 			UpdatedAt: at, LastText: "Finished."},
 		{SessionID: "plain", Agent: "claude", Cwd: "/code/other", Status: proto.StatusDone, Title: "Other", UpdatedAt: at},
 	}
-	list[1].SetAgentIntroduced(true) // only a worker an Agent started folds under its tab's lead (#42305)
 	s.devs.(*fleetDevs).setSessions("mac", list)
-	ctx := context.Background()
+	ctx, b := context.Background(), &s.agentArchives
 	s.agentPrefs().LoadPromoted(ctx) // as at startup: an unread worker read before it starts a background pass
-	b := &s.agentArchives
 	if err := b.lock(ctx); err != nil {
 		t.Fatal(err)
 	}
