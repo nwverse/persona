@@ -36,7 +36,8 @@ bullets on purpose so the numbered questions that follow stay their own list and
 - **Rung 1 — Standalone extension under top-level `extensions/<id>/` (published to `github:nwverse/persona-extensions`), default first choice.** Every new vertical business feature ships here as an isolated extension package using the existing extension points and granted scopes (zero root dependencies; no imports of `server/internal/**` or sibling extensions). Persona Core (`server/`, client core) is not the default home for new plugins.
 - **Rung 2 — Thin Core seam + standalone extension.** When no extension point covers the need, Core adds the smallest domain-neutral hook (a single-domain hook is allowed only under the controlled *experimental thin seam* rules in the "Is a public capability missing?" question below), and the business rules, data and vendor specifics stay in `extensions/<id>/`.
 - **Rung 3 — Bundled extension (`server/extensions/<id>`), exception only.** Permitted solely for a hard requirement an external package cannot meet, such as offline first use, startup before installation is possible, or migration of an existing installation. Bundling needs Core approval and an entry on the `builtin_standard` allowlist. It is not the default place for a new plugin.
-- **Rung 4 — Persona Core change, last resort.** Only when rungs 1–3 cannot work. The PR carries `core-change` and answers the three falsifiable questions in the PR template (`## Why this must change the core`).
+- **Built-in module (`server/internal/modules/<id>`), after rung 3 and before rung 4.** Permitted only when all three conditions in [How to add a module](../architecture/core-and-modules.md#how-to-add-a-module) hold, for a new feature and for one moved out of Core alike. It is not the default place for a new business feature. It has no number so that existing references to rungs 1–4 stay valid.
+- **Rung 4 — Persona Core change, last resort.** Only when rungs 1–3 and a built-in module cannot work. The PR carries `core-change` and answers the three falsifiable questions in the PR template (`## Why this must change the core`).
 
 The questions below are the detailed version of the same decision; answer them in order.
 
@@ -71,7 +72,11 @@ The questions below are the detailed version of the same decision; answer them i
    surface, the two-domain evidence is mandatory before it merges; until a second independent domain exists, it stays
    behind an existing contract or inside the extension. A seam that never earns a second domain is removed rather than
    allowed to grow into Core. Any such Core addition answers the three Core questions and is reviewed as a Core change.
-4. **Will an existing provider or interface change?** During [handoff and rollback](#moving-a-built-in-provider-to-the-official-marketplace),
+4. **Does it qualify as a built-in module?** Ask this only when questions 1–3 leave no extension route. All three conditions in
+   [How to add a module](../architecture/core-and-modules.md#how-to-add-a-module) must hold, and the PR names its
+   condition 1 reason. Registering the module changes Core paths, so the PR still needs `core-change`, the three Core
+   answers and the Core owners' review. If any condition fails, do not add the module.
+5. **Will an existing provider or interface change?** During [handoff and rollback](#moving-a-built-in-provider-to-the-official-marketplace),
    use the verified installation and host policy in `extension.Registry` to select one active provider.
    Keep one writer per dataset. A manifest cannot transfer another installation's data or credentials.
    Retire each compatibility path only when its [`internal/upgrade` ledger](../../server/internal/upgrade/testdata/retirements.json)
@@ -3410,7 +3415,7 @@ A client shows an unknown value as "built in". Code: `server/internal/extmgr/ext
 
 **One list, one confirmation (#42544).** The built-ins in use that only the owner can move, `not_saved` and `needs_permission`, are in `handoff_review` of `GET /api/v1/extensions/-/upgrades`, so nobody is asked once per extension. The web shows them behind one card, on Settings › Integrations and on the server's update page, only while something waits.
 
-- Each line has `id`, `name`, `reason` and `ready`. A ready one also has `market`, `version`, `permissions`, `added_permissions` and `permissions_digest`. One that is not ready has `detail`: the marketplace cannot be read (try again later), does not list it, or has a package that cannot take its place. It keeps running either way.
+- Each line has `id`, `name`, `reason` and `ready`. A ready one also has `market`, `version`, `permissions`, `added_permissions` and `permissions_digest`. One that is not ready has `detail`: the marketplace cannot be read (try again later), does not list it, has a package that cannot take its place, or has one whose installation involves other extensions, which the owner installs from its marketplace page. It keeps running either way.
 - Reading the list downloads, installs, grants and saves nothing. A switched-off built-in is never in it.
 - Confirming uses the marketplace's own `POST …/-/catalog/preview` and `POST …/{id}/-/upgrade`, one line after another. The client installs a preview only when it takes over the built-in, has the digest that was listed and brings no other extension. One that fails leaves its feature as it was and does not stop the others.
 - A built-in that was never saved is saved as it stands when a valid confirmation arrives, just before its package goes in (`saveConfirmedBuiltin`; the marketplace page's own upgrade too). The package then continues that installation. Without a row it would start as a new one, and Mail would no longer see the accounts added before.

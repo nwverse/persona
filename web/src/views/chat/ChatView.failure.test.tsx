@@ -339,6 +339,9 @@ describe("the working chat's outgoing queue", () => {
         bodies.push(JSON.parse(String(init?.body)));
         return new Promise<Response>((resolve) => replies.push(resolve));
       }
+      if (String(input).includes("/sessions?")) {
+        return Promise.resolve(json({ sessions: [captured.session], remove: [], total: 1, has_more: false, revision: "fresh" }));
+      }
       if (String(input).endsWith("/queue")) return Promise.resolve(editQueue(JSON.parse(String(init?.body)).keep));
       return Promise.resolve(json({}));
     }));
@@ -689,6 +692,27 @@ describe("the working chat's outgoing queue", () => {
     }
   });
 
+  // The queue update can come later than the 4 s the panel waits for it. Then nobody asked the server for anything.
+  it.each((["stays", "another assistant is chosen"] as const).flatMap((who) => ["delete", "edit"].map((how) => [who, how] as const)))(
+    "never says that a queued message was taken back when nothing was asked of the server (%s, %s)", async (who, how) => {
+    await open();
+    const sent = sendFromBox({ text: "Remove this", images: [] });
+    await flush();
+    vi.mocked(toast).mockClear();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      if (who !== "stays") await act(async () => { chooseManager("another"); await vi.advanceTimersByTimeAsync(10); });
+      await act(async () => { replies[0](json({ ok: true, queued: true })); await vi.advanceTimersByTimeAsync(50); await sent; });
+      await act(async () => { rows()[0].querySelector<HTMLButtonElement>(`[data-queue-${how}]`)!.click(); await vi.advanceTimersByTimeAsync(5_000); });
+      expect(editQueue).not.toHaveBeenCalled();
+      expect(toast).toHaveBeenLastCalledWith(t("chat-queuepanel.withdraw_retry"), "error");
+      expect(rows()).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+      act(() => chooseManager(null));
+    }
+  });
+
   it("shows a queued message that was refused after another assistant was chosen", async () => {
     await open();
     const sent = sendFromBox({ text: "Queue this", images: [] });
@@ -738,6 +762,49 @@ describe("the working chat's outgoing queue", () => {
     expect(rows()).toEqual([]);
     expect(host.querySelector("[data-outbox]")).toBeNull();
     expect(host.querySelector('[data-user-bubble][data-send-state="failed"]')?.textContent).toContain(text);
+  });
+
+  it("deletes two identical queued messages with a late old-queue push and restores no ghost bubble on reload", async () => {
+    await open({ ...working, capabilities: { send: true, queue_edit: true } });
+    editQueue.mockImplementation(() => json({ queue: captured.session!.queued }));
+    const ids: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      const sent = sendFromBox({ text: "SS", images: [] });
+      await flush();
+      await finish(i, sent, json({ ok: true, queued: true }));
+      ids.push(bodies[i].client_msg_id);
+    }
+    await pushQueue(["SS", "SS"]);
+    expect(rows()).toHaveLength(2);
+
+    const deleteAt = async (i: number) => {
+      const btn = rows()[i].querySelector<HTMLButtonElement>("[data-queue-delete]")!;
+      expect(btn.disabled).toBe(false);
+      act(() => btn.click());
+      await flush();
+    };
+    await deleteAt(1); // second identical row
+    await pushQueue(["SS"]); // edit push
+    await pushQueue(["SS", "SS"]); // late copy of the pre-edit shape
+    await pushQueue(["SS"]); // confirmed shape restores the surviving row id
+    expect(rows()).toHaveLength(1);
+    await deleteAt(0); // surviving row, must carry its real client id
+    await pushQueue([]);
+    const keptKeys = Object.keys(localStorage).filter((k) => k.startsWith("outbox-msg:"));
+    expect(keptKeys).toHaveLength(0);
+    expect(rows()).toHaveLength(0);
+    expect(getState().outbox[outboxKey("hub", "c1")] ?? []).toEqual([]);
+
+    // Reload: a fresh ChatView remount restores durable outbox entries; both ids were discarded.
+    act(() => root.unmount());
+    const host2 = document.createElement("div");
+    document.body.append(host2);
+    root = createRoot(host2);
+    act(() => root.render(<ChatView mid="hub" sid="c1" />));
+    await flush();
+    expect(host2.querySelectorAll("[data-outbox]")).toHaveLength(0);
+    expect(host2.querySelector("[data-queue-panel]")).toBeNull();
+    host2.remove();
   });
 });
 

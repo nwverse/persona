@@ -1822,6 +1822,9 @@ With Automatic translation enabled, content not in the target language (Simplifi
   by writing system; for Chinese targets, under 20% Han characters or any kana counts as foreign; Latin-script languages cannot be distinguished, so French is not translated for an English target), storing it in Inbox-item
   `translations[target language]` (also in the database, survives restarts). The list directly shows translated titles and summaries (translation icon by the title); opening mail retrieves this first via `translate/mail`, immediately.
   Only runs if some device enabled Translation › Email; disabling stops new translations.
+- **Switched off by the owner** (model purpose `translate`, `docs/assistant/model-config.md` "Switching off"): `TranslationSwitch` reads `disabled` from
+  `GET /api/v1/model-config/purposes/translate` for each group on connect and on coming back to the app, and notes a 409 `model_switched_off`. While off, a reply has no Translate under it or
+  in its long press (one already showing keeps its button), and a mail shows its original without an error. Translations already kept still show. The switch itself is on the web.
 - UI: mail titles and bodies become translations, with "Translated to Simplified Chinese · Show original" above the body; Lark bubbles have a gray translation line below (`LarkTranslationLine`).
 - **Translate under a reply** (#20662, the web's #20453; `App/ReplyTranslation.swift`, `Views/Chat/ReplyTranslationViews.swift`): the footer under each finished exchange's last reply
   (`ReplyUsageFooter`, where its time and cost are; `ReplyUsageLoader` publishes those replies as `replyAnswers`) starts with Translate, into the interface language as on the web (not the target above).
@@ -3171,11 +3174,14 @@ counts as on and hides the switch) is Settings › Assistant › **Fold backgrou
 and leader conversations show their background rounds, and Needs You uses its usual grouping.
 
 The separate **Fold routine replies from other chats** preference (`fold_routine_relay_replies`, #11899) starts off.
-Ordinary completed replies from another conversation appear in the main chat and receive their finished notification.
-When both switches are on, the main chat keeps these replies in the expandable source record and the Hub quiets that
-notification. Explicit requests for the user’s attention and completed replies in leader conversations still appear.
-An older Hub that omits the opt-in keeps the default and hides the new switch. Each change writes only its own field.
-`ChatBackgroundRoundsTests` covers the wire values and transcript projection.
+Completed formal replies from another conversation stay on the main chat timeline (#38608), and this toggle controls
+only their ordinary finished notification. Turning it on skips that notification; explicit requests for the user’s
+attention and completed replies in leader conversations still notify as usual. Quieting routine relay notifications
+independently of **Fold background rounds** (`main_background_folded`, #37328) requires Hub support (#42270); earlier
+Hubs still require background folding to be on for notification suppression. The iOS toggle stays visible and editable
+even when background folding is off so users can always change or restore the preference. An older Hub that omits the
+opt-in keeps the default and hides the switch. Each change writes only its own field. `ChatBackgroundRoundsTests`
+covers the wire values and transcript projection.
 
 ### Server background folds, unified grouping and continuous history (Phase 4A, #35466)
 

@@ -510,10 +510,14 @@ To avoid going to the computer and clicking every time, the plugin is split into
   it looks for such a name inside it (`update.CheckRuntimePackages`) and refuses a program that has none.
 - **Packed without comments and layout** (#28442, #42431): `Generate` packs the `.js` and `.mjs` files of the runtime packages (`Packages`, not `Assets`) without their `//` and `/* */` comments,
   the spaces that no two tokens need, and the line breaks that cannot end a statement (`server/internal/runtimepkg/jscomments.go`). A leading `#!` line stays, and so do
-  `/*!` comments, comments naming `@license` or `@preserve`, and HTML-like comments (`<!--`, `-->`, which are code in a module). Each file is parsed before and after with
+  `/*!`, `///`, `//#` and `//@` comments, comments naming `@license`, `@preserve`, `@ts-…`, `@jsx…` or `__PURE__`, and HTML-like comments (`<!--`, `-->`, which are code in a module). Each file is parsed before and after with
   `github.com/tdewolff/parse/v2/js`. If either does not parse, or the two syntax trees differ, the file keeps its lines; `TestRuntimePackagesStripCleanly` fails when a file in
   `integrations/` would fall back that way. The package hash is computed over the packed files, which is what a loader hashes after unpacking. A runtime started straight from an
   `integrations/` checkout hashes its own files, so node offers it its own package once ("Which wins" below).
+  The TypeScript of the Claude Code plugin (`Assets`) loses only its comments (#43046, `server/internal/runtimepkg/tscomments.go`): nothing there parses types, so its spaces and
+  line breaks stay and every other token stays on its line. A file is packed as it is when it does not lex, or when it has a `/` that only a parser could read (a division or the start of a
+  regular expression, as in `a! / b`); `TestAssetsStripCleanly` fails then. The plugin's `version` does not change for
+  this: node writes the files of the same version over the old ones.
 - **A stack trace of a packed script** names lines that `integrations/` does not have. Token for token the two files are the same, so the place can be found again. From `server/`, with the
   package's hash (it is in the path of the file, `runtime-packages/<package>/<hash>/`, and in hello) and one or more places:
 
@@ -1355,17 +1359,33 @@ fields, including a subscription reset timestamp supplied in native quota metada
 generic `Agent execution terminated due to error.`, the text is the native short error with the `ErrorInfo` reason
 (`INVALID_ARGUMENT (code 400): … (INVALID_MEDIA)`). A 4xx other than 401, 408 and 429 is a request the service refuses
 as it is (a picture in the history it cannot decode, an invalid argument): a Continue sends it again, so it is published
-as `turn_error_kind: "user"` (#11742). The one exception is the service's bare generic 400 with nothing naming a cause (no
+as `turn_error_kind: "user"` (#11742). One exception is the service's bare generic 400 with nothing naming a cause (no
 reason, no field violation, the generic provider message): it is `turn_error_kind: "transient"` with `turn_error_code:
 "upstream_invalid_argument"`, which the default tier never continues by itself and only the autonomous tier recovers within a bounded 1+1 budget (`docs/assistant/agent-work.md`, "Upstream invalid
 argument"). New input clears the session's `turn_error` while the error stays in the
 history; a rewind drops recovered errors past its cut. Rejected ACP prompts also publish their failure through the session's error state.
 agy can also stream a failed model request as the turn's only message text, `⚠ FAILED_PRECONDITION (code 400): …`, end
-the prompt normally, leave the error out of the export and leave its summary behind (#14628). When a turn with no thinking
-or tool activity streams exactly that one-line shape (`streamedErrorInfo` in `integrations/antigravity/lib/errors.js`), it
-is the turn's error, classified by its code like a native error, not a reply. It is kept as an `API Error:` notice on the
+the prompt normally, leave the error out of the export and leave its summary behind (#14628). A standalone terminal
+warning is classified like a native error even after tool activity (`streamedErrorInfo` in
+`integrations/antigravity/src/errors.ts`). It is kept as an `API Error:` notice on the
 turn's input, so it stays in history after later steps export, and that input settles the session `idle`.
 The history token includes the error format so connected clients refresh items cached before this representation.
+
+The other exception is `NOT_FOUND (code 404): Requested entity was not found.` without a specific cause (#19451).
+When agy streams just this warning and ends the prompt normally, the companion can make up to two more attempts.
+After each cancellable delay it checks the session, queued input and transcript again. It needs the original
+user input in the export before sending anything. Before work starts it can reuse the original prompt blocks.
+
+After tool work the companion can ask the same session to continue from its results only for completed local
+file reads, directory listings and searches. Each live call must match an exported call and its completed result.
+A command, write, unknown tool, permission request, ambiguous tool ID or missing result stops automatic recovery.
+This limits the effect of a model repeating a previous action. A continuation can still request another read.
+Both transcript readers hide the automatic inputs and intermediate warnings while preserving user messages,
+tool results and specific errors. Cancellation takes precedence over the warning. A missing model stays a user error.
+
+If recovery stops or exhausts its budget, the remaining warning is a `transient` error with
+`turn_error_code: "runtime_retry_stopped"`. The manager, scheduled runs and Inbox respect that decision so
+the same input does not start a second round of automatic retries. The user can still continue manually.
 
 **Gemini API key provider** (#13762). agy can run on a Gemini API key (`"modelProvider": "gemini"` in agy's `settings.json`, with
 `GEMINI_API_KEY` and, for a self-hosted gateway, `GOOGLE_GEMINI_BASE_URL`) instead of a Google sign-in. The companion is in this mode when
@@ -1706,6 +1726,26 @@ marker. If delivery is uncertain, the input stays visible for review. Its zero-b
 appears in `queued_unconfirmed`. Send Now and automatic handoff skip these inputs. Check the conversation before
 using Edit to recover one or Delete to withdraw it. A review edit can include `expected_queue` and
 `expected_unconfirmed` so a late receipt cannot shift a different input into the selected position.
+
+**When Send Now cuts a turn.** Antigravity answers `cancelled` for a message it has taken, always: of 118 messages cut right
+after they were sent (CLI 1.6.4), all 118 were in its own database, and the model got them with the next one. But 104 were
+missing from its export for good, because an input is written there only 20 to 60 ms after it was sent. The companion reads
+the export, so such a message would vanish from the conversation although it was read. Two rules keep that from happening:
+
+- Before Send Now cuts, it waits until the export shows every message of the running turn (`awaitExported` in
+  `lib/runtime.js`), at most one second for a turn, before and after its cut together. A turn that ends or is stopped
+  meanwhile is not cut, and neither is one when the message Send Now was pressed for was withdrawn. Stop never waits.
+  A message from the queue that is still being prepared is let out first in the same second, so messages go in the order of the
+  presses, also after a restart. One that takes longer than that to prepare goes behind the message pressed after it.
+- After any cut, the next requests wait until 100 ms have passed, and go out in their order (`prompt` in `src/acp.js`). A cut
+  that arrives just as the turn ends hits the request that follows within some 10 ms.
+
+A message from the queue that was cut and that the export still does not show stays in `queued_unconfirmed`: it was
+probably read, so it is not sent again, and the next ones go on. One that was sent directly is not listed there. A message
+that Send Now cut before it was written goes back to the queue, behind the one Send Now was pressed for, unless its sender
+heard that it was not sent. A message belongs to a sender that still waits for its answer, or to the
+queue (`promiseForEntry`). One in the queue stays there until it goes out, is withdrawn, or a turn's setup is refused for good.
+That drops every queued message without a channel of its own, with the error on the row (`refuseQueued`).
 
 An explicit native user input with a matching client ID clears the marker and payload. Without a client ID, a
 completed input is recognized by what it says and when (`claimSteps` in `src/queued-inputs.ts`): the same normalized

@@ -107,19 +107,14 @@ func codexStartHerdr(t *testing.T, delay time.Duration) (*Node, *fakeHerdr, stri
 
 func withCodexLaunchers(t *testing.T, launchers map[string][]string) {
 	t.Helper()
+	saveAndRestoreNodeLauncherState(t)
 	launcherCache.Lock()
-	old, oldAt, oldRC, oldList, oldAliases, oldScripts, oldBin, oldScript, oldShellPath := launcherCache.codex, launcherCache.at, launcherCache.rc, launcherCache.list, launcherCache.codexAliases, launcherCache.scripts, launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath
 	aliases := make(map[string]bool, len(launchers))
 	for name := range launchers {
 		aliases[name] = true
 	}
 	launcherCache.codex, launcherCache.at, launcherCache.rc, launcherCache.list, launcherCache.codexAliases, launcherCache.scripts, launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath = launchers, time.Now(), "", nil, aliases, nil, "", "", ""
 	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.codex, launcherCache.at, launcherCache.rc, launcherCache.list, launcherCache.codexAliases, launcherCache.scripts, launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath = old, oldAt, oldRC, oldList, oldAliases, oldScripts, oldBin, oldScript, oldShellPath
-		launcherCache.Unlock()
-	})
 }
 
 func TestCodexStartAnswersWithTheThread(t *testing.T) {
@@ -183,7 +178,7 @@ func TestCodexStartInAReusedPaneIsNoOlderSession(t *testing.T) {
 	const older = "5b0e9a52-6f3c-4d21-9a7e-2c8b1d4f6e30" // ran in a tab w1:p2 before herdr's restart
 	n.state.put(older, sessionState{Launcher: "claude", Cwd: mkdir(t, filepath.Join(n.home, "elsewhere")), Pane: "w1:p2"})
 	n.mu.Lock()
-	n.panes["w1:p2"] = older // as the hub's stored bindings come back (fetchState)
+	n.panes.Bind(n.paneGrantsLocked(), "w1:p2", older) // as the hub's stored bindings come back (fetchState)
 	n.mu.Unlock()
 	typed := make(chan struct{}, 1)
 	f.after(func(c herdrCall) {
@@ -279,6 +274,9 @@ func TestCodexExecutionArgsBeforePromptSeparator(t *testing.T) {
 }
 
 func TestCodexStartPreservesLauncherConfig(t *testing.T) {
+	if params, _ := codexStartParams([]string{"codex", "--model", "default"}, "/workspace", modelExecution{Model: "default"}); params == nil || params["model"] != nil {
+		t.Fatalf("the placeholder of a legacy hub went to the shared daemon: %v", params) // its forms: codexstart, TestPlanArgsDefaultPlaceholder
+	}
 	for _, argv := range [][]string{
 		{"codex", "-c", `model="custom"`, "-c", "model_provider=local"},
 		{"codex", "--config=model=custom", "--config", "model_provider=local"},

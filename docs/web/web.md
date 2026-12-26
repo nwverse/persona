@@ -1582,6 +1582,10 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
   Translation (`settings-v2/GeneralPage.tsx` `TranslationCard`, within Settings › General; old `?tab=translate` redirects to `?tab=general#settings-translation`): auto-translate, translation model (the default assistant's; opens the `translate` purpose in Model configuration only while the default is the current assistant, else the row says it is the default assistant's and goes nowhere), how a reply's translation shows (**Translating replies › Show translation as**: Original and translation or Translation only, #20453; shown whether auto-translate is on or not), target language, translation scope (mail, selected Lark chats),
   stored in this browser (same key names as iOS AppStorage). Not synced to the hub: hub translation preferences are tied to the phone's push device id (`/devices/{id}/prefs`, sent by iOS and Android; the hub pre-translates incoming messages accordingly), which the web does not have.
   The web translates on demand when opened, and directly uses any hub-pretranslated content.
+  **Allow translation** (shown when the hub's purpose `translate` has `can_disable`) is the assistant's own switch, for every device: it writes `disabled` on that purpose
+  (`docs/assistant/model-config.md` "Switching off"), and while it is off the card's other rows are inactive and say why. Settings › Background AI shows the same switch as Translation's, with
+  automatic mail translation (`inbox_translate_enabled`) under it. Chats read it once a minute at most (`CommentMarks.tsx`, `lib/translation-switch.ts`): while off, replies and selected words offer no
+  Translate, a reply left showing its translation goes back to the original unless the hub still has it, and mail shows its original without an error.
   Devices lists each device's token (this browser first), with inline confirmation for revoking. The hub also returns revoked devices (with `revoked_at`); these are not counted in "Devices N",
   and appear below in Revoked, gray with the revocation time and no second revoke action, matching iOS (#1764). **Settings › Assistant** (`?tab=persona`, formerly `?tab=assistant`) is the current assistant: its name, **Persona appearance** (`?tab=avatar` opens it), its assistants and where it runs. Agent triage is **Settings › Automation › Automatic Agent check-ins**. The workflow-board switch and the agent-display preferences are on **Settings › Agents**, the hub connections on **Settings › Persona server**, and this browser's information is **Settings › Devices › This browser**. Notifications and Shortcuts remain separate categories.
   Active and revoked devices use icons for their kind: a phone outline for phones, a watch face with straps for watches, and the existing globe for web and all other kinds (#3596). The glyphs come from `ui/icons.tsx`; the device type label still appears below the name.
@@ -3029,6 +3033,41 @@ When enabled, a right click on words selected in a
 chat opens Persona's menu with the floating bar's actions instead of the browser's own, from the next right click (see
 "Comments", "The menu over selected words"); Shift + right click keeps the browser's. Off, the browser's menu is back at
 once and nothing is lost.
+
+**Project workspace** (#42786, `web/src/lib/project-workspace.ts`, `web/src/views/knowledge/ProjectWorkspace.tsx`) is a
+Web-only, browser-local experiment under Settings › Labs › Knowledge, off by default. Its choice is stored in this
+browser under `persona.labs.project_workspace` (`1` on, `0` explicitly off; Reset removes the key and returns to off);
+no build-time or owner-specific default exists, and nothing is written to the hub for the switch. While on, the existing
+**Knowledge** entry in a direction chat's header and More menu becomes the linked project's contextual target (its label
+shows the project name and it opens that project's detail), the current row in **Project & notes** opens the same
+detail, and a project detail offers Overview / Workspace / Activity / Related tabs, a rename action and a link back to
+the direction; the one-click Ask Persona send is removed from the project surface and task lessons are collapsed under
+Activity. The Knowledge entry keeps its registered placement; no new header slot is added. Turning the switch off
+restores the original UI immediately, performs no workspace-index read, and leaves bindings, notes and files untouched.
+
+The workspace itself is optional and file-backed. With the trial on, the Web client reads exactly one file,
+`<assistant working directory>/workspaces/projects.json`, on the computer of the currently selected assistant, through
+the existing machine file endpoint and its owner/manager headers; another assistant, manager or owner never supplies a
+folder. The file is a JSON array of direction descriptors with this minimal shape (the example is fictitious):
+
+```json
+[
+  {
+    "project": "field-notes",
+    "name": "Riverside walk",
+    "direction_id": "dir-example-01",
+    "folder": "trips/directions/riverside"
+  }
+]
+```
+
+`project` must equal the knowledge-base project slug shown in the page; `direction_id` is the direction conversation
+id; `folder` is a relative path matching `<group>/directions/<name>` (letters, digits, `_` and `-` only), so absolute
+paths, `..` and extra file segments are rejected. Only descriptors matching the open project are shown, and only
+`CURRENT.md`, `DECISIONS.md`, `INDEX.md`, `FILES.md` and, for expanded cards, `WORKER.md` inside that folder are opened
+in the existing file panel. A missing, unreadable or malformed index shows an unavailable state with Retry; an index
+with no matching descriptor shows an honest "not linked yet" empty state. The file is never uploaded, generated or
+modified by the trial, and no directory listing or other file is read.
 
 **Expand main chat tasks in the sidebar** (#22401) is no longer in Labs: #29760 replaced it with **Expand tasks & agents
 in sidebar** under Settings › Appearance › Icons & Navigation (`web/src/lib/sidebar-conversation-tree.ts`), on by default

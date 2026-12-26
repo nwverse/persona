@@ -20,6 +20,7 @@ import {
   previewLabelFor,
   scopeLabelFor,
 } from "./useWorkbenchNavigation";
+import { WorkbenchNotices } from "./WorkbenchNotices";
 import { WorkbenchSearch } from "./WorkbenchSearch";
 
 const PRIMARY_SCENES: readonly { id: WorkbenchScene; icon: IconName }[] = [
@@ -440,7 +441,10 @@ export function WorkbenchToolbar({
           </div>
 
           {/* 3. Search & Integrated Region Directory */}
-          <WorkbenchSearch controller={controller} />
+          <div className="uil-topbar-find">
+            <WorkbenchSearch controller={controller} />
+            <WorkbenchNotices controller={controller} />
+          </div>
         </div>
 
         <div className="uil-topbar-primary-right">
@@ -475,7 +479,7 @@ export function WorkbenchToolbar({
                     role="menuitem"
                     className="uil-locate-item uil-tools-item"
                     data-testid="uil-preset-trigger"
-                    data-preset-id={preset.plan.presetId}
+                    data-preset-id={preset.presetId}
                     disabled={!canWritePlacements || busy}
                     title={t("settings-ui-layout.preset_compact_focus_hint")}
                     onClick={() => {
@@ -685,6 +689,7 @@ export function WorkbenchToolbar({
           className="uil-sidebar-mode-strip"
           data-testid="uil-sidebar-variant-switcher"
           data-active-variant={sidebarConvRegion.variant}
+          aria-busy={status.isSaving(sidebarConvRegion.region.id) || undefined}
         >
           <span className="uil-sidebar-mode-label">
             {t("settings-ui-layout.variant_conv_switcher_aria")}
