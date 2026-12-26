@@ -55,6 +55,16 @@ function requiresPresentation(operation: UIPlacementOp): boolean {
   }
 }
 
+function requiresTimelineV2(operation: UIPlacementOp): boolean {
+  switch (operation.op) {
+    case 'take_over_timeline':
+    case 'set_timeline_position':
+    case 'set_timeline_scene':
+    case 'clear_timeline_override': return true;
+    default: return false;
+  }
+}
+
 export class UIPlacementReads {
   private active?: PlacementConnection;
   private readonly publicCache = new Map<string, UIPlacementRead>();
@@ -201,7 +211,9 @@ export class UIPlacementReads {
     const read = connection?.current;
     if (!connection?.available || !connection.write || !read || connection.reading || connection.writing ||
       !samePlacementOwner(read.layout.owner, request.owner) ||
-      read.layout.revision !== request.revision || (!connection.view && request.operations.some(requiresPresentation))) {
+      read.layout.revision !== request.revision ||
+      (!connection.view && request.operations.some(requiresPresentation)) ||
+      (!connection.timelineV2 && request.operations.some(requiresTimelineV2))) {
       return 'blocked';
     }
 

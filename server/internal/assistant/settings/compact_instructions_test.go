@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -141,23 +142,13 @@ func TestCompactModesDelivery(t *testing.T) {
 }
 
 func TestRetiredCompactSummaryMaxBytesToolNoError(t *testing.T) {
-	for _, raw := range []string{
-		`{"action":"get","key":"assistant.compact_summary_max_bytes"}`,
-		`{"action":"set","key":"assistant.compact_summary_max_bytes","value":8192}`,
-	} {
-		res := RunTool(t.Context(), &catalogHost{}, assistantwire.ToolCall{Name: ToolName}, json.RawMessage(raw),
-			func(context.Context, assistantwire.ToolCall, BatchRequest) proto.ToolResult {
-				t.Fatal("single call unexpectedly entered batch")
-				return proto.ToolResult{}
-			},
-			func(context.Context, assistantwire.ToolCall, ToolInput) (proto.ToolResult, bool) {
-				t.Fatal("retired key should not reach managed setter")
-				return proto.ToolResult{}, false
-			},
-		)
-		if res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "retired") {
-			t.Fatalf("%s => %+v, want non-error retired notice", raw, res)
-		}
+	cases := []struct {
+		lang       i18n.Lang
+		wantSubstr string
+	}{
+		{lang: i18n.En, wantSubstr: "retired"},
+		{lang: i18n.ZhHans, wantSubstr: "已停用"},
+		{lang: i18n.Ja, wantSubstr: "廃止"},
 	}
 
 	req, isBatch, err := ParseBatchRequest(json.RawMessage(`{"action":"batch","changes":[{"action":"set","key":"assistant.compact_summary_max_bytes","value":8192}]}`))
@@ -168,8 +159,40 @@ func TestRetiredCompactSummaryMaxBytesToolNoError(t *testing.T) {
 		t.Fatal("retired key should not reach prepareSetting")
 		return PreparedSetting{}, nil
 	})
-	plan, err := PrepareBatch(t.Context(), req, i18n.En, hooks)
-	if err != nil || len(plan.entries) != 0 || len(plan.skipped) != 1 || !strings.Contains(plan.skipped[0], "retired") {
-		t.Fatalf("PrepareBatch retired key = (%+v, %v), want 0 entries and 1 retired skip", plan, err)
+
+	for _, tc := range cases {
+		t.Run(string(tc.lang), func(t *testing.T) {
+			want := i18n.T(tc.lang, "assistant-settings_tool.retired_compact_summary_max_bytes")
+			if !strings.Contains(want, tc.wantSubstr) {
+				t.Fatalf("localized retired notice for %s = %q, want substring %q", tc.lang, want, tc.wantSubstr)
+			}
+
+			h := &catalogHost{FakeBase: platformtest.NewBase(t)}
+			h.SetHello(assistantwire.Hello{Locale: string(tc.lang)})
+
+			for _, raw := range []string{
+				`{"action":"get","key":"assistant.compact_summary_max_bytes"}`,
+				`{"action":"set","key":"assistant.compact_summary_max_bytes","value":8192}`,
+			} {
+				res := RunTool(t.Context(), h, assistantwire.ToolCall{Name: ToolName}, json.RawMessage(raw),
+					func(context.Context, assistantwire.ToolCall, BatchRequest) proto.ToolResult {
+						t.Fatal("single call unexpectedly entered batch")
+						return proto.ToolResult{}
+					},
+					func(context.Context, assistantwire.ToolCall, ToolInput) (proto.ToolResult, bool) {
+						t.Fatal("retired key should not reach managed setter")
+						return proto.ToolResult{}, false
+					},
+				)
+				if res.IsError || len(res.Content) == 0 || res.Content[0].Text != want {
+					t.Fatalf("%s (%s) => %+v, want non-error %q", raw, tc.lang, res, want)
+				}
+			}
+
+			plan, err := PrepareBatch(t.Context(), req, tc.lang, hooks)
+			if err != nil || len(plan.entries) != 0 || len(plan.skipped) != 1 || plan.skipped[0] != want {
+				t.Fatalf("PrepareBatch (%s) = (%+v, %v), want 0 entries and 1 skip %q", tc.lang, plan, err, want)
+			}
+		})
 	}
 }

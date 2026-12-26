@@ -966,7 +966,7 @@ The bar uses one row, 13 px medium text, 8 px horizontal and 6 px vertical paddi
   code uses a subtle accent tint and the chip radius without an underline. Ordinary web links keep a fine underline.
 - Web Markdown tables in replies: a column is as narrow as its words. Headers never wrap and have no minimum width; a
   cell whose words fit one line in about 5.5em stays on one line with no minimum; only longer cells keep 7em, so a
-  squeezed table never stacks a sentence a word per line. The copy button (hover or keyboard focus; always on a screen
+  squeezed table never stacks a sentence a word per line. The copy button (header row hover or keyboard focus; always on a screen
   without hover) sits on a cap as tall as the header row in its `--inset` color, with a short fade on its left, and the
   last header cell keeps room for it, so it never covers header words (`docs/web/web.md`, "User bubbles").
 - Model change divider (web, #5034, `ModelChangeDivider`): where an exchange's reply came from another model than the

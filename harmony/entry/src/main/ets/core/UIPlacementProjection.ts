@@ -165,6 +165,7 @@ export function nativePlacementActions(read: UIPlacementRead | undefined, region
   }
   const serverResolved = findResolvedRegion(read.resolved, clientScope, region.id);
   if (serverResolved) {
+    // Only core/conversation.header enforces a numeric limit; nativePlacementActions keeps with/without-resolved parity without static limit trimming.
     const released: HarmonyReleasedRegion = {
       regionId: region.id,
       countRule: 'none',
