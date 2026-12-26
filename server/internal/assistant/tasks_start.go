@@ -269,14 +269,14 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		if err := s.models().PreflightTaskDraft(ctx, models.LaunchResolveReq{Draft: draftIn, Lang: s.lang(ctx), Space: s.taskDispatchSpace(ctx, task.Supervisor)}); err != nil {
 			return nil, planInvalid{err}
 		}
-		settling := permconfirm.Settling(checked) // where and with what this task runs
+		target, folder := permconfirm.Settling(checked)
 		if p.Tasks[i].Machine != "" {
 			if !s.placeTask(ctx, &p.Tasks[i]) {
 				return nil, i18n.Err("assistant-tasks.task_no_machine", i18n.Args{"task": p.Tasks[i].Title, "machine": strconv.Quote(p.Tasks[i].Machine)})
 			}
 			needPreResolve := proto.FasterSpeed(strings.TrimSpace(task.Speed)) || strings.TrimSpace(task.Tier) != "" || task.Continues != ""
 			if (needPreResolve || ownerStarts(ctx) || preview.Resolved == nil) && (task.TodoID == "" || !s.taskStartOnWay(task.TodoID)) {
-				resolved, _, _, _, rerr := s.resolvePlanTask(settling, &preview, launchadapt.DraftFromTaskPlan, s.taskKeep(ctx, &preview))
+				resolved, _, _, _, rerr := s.resolvePlanTask(target, &preview, launchadapt.DraftFromTaskPlan, s.taskKeep(ctx, &preview))
 				if rerr == nil && needPreResolve {
 					preview.Launcher = cmp.Or(resolved.LegacyLauncher, resolved.Runtime)
 					p.Tasks[i].Resolved = preview.Resolved
@@ -316,17 +316,17 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 				return nil, planInvalid{err}
 			}
 		}
-		if err := s.normalizeDispatchWorkspace(settling, "", p.Conversation, task); err != nil {
+		if err := s.normalizeDispatchWorkspace(folder, "", p.Conversation, task); err != nil {
 			return nil, planInvalid{err}
 		}
 		if strings.TrimSpace(task.Cwd) == "" && !task.backendWorkspace() && !s.canInferContainerWorkspace(ctx, *task) && !task.scratchWorkspace() && !task.spaceWorkspace() {
 			return nil, planInvalid{errors.New("title, prompt and cwd are required")}
 		}
 		if p.Tasks[i].Machine != "" {
-			if err := s.resolveTaskWorkspace(settling, &p.Tasks[i]); err != nil {
+			if err := s.resolveTaskWorkspace(folder, &p.Tasks[i]); err != nil {
 				return nil, planInvalid{err}
 			}
-			s.resolveTaskRepo(settling, &p.Tasks[i]) // where it runs after the card's edits (its workspace, not the plan's cwd)
+			s.resolveTaskRepo(target, &p.Tasks[i]) // where it runs after the card's edits (its workspace, not the plan's cwd)
 		} else if p.Tasks[i].ReservedTodoID == "" {
 			p.Tasks[i].ReservedTodoID = firstNonEmpty(p.Tasks[i].ReuseTodo, p.Tasks[i].TodoID, "todo_"+randomHex(8))
 		}

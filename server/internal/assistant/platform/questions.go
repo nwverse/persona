@@ -71,7 +71,6 @@ type checkClock struct {
 	extraEnd time.Time
 	owed     bool     // an extra answer was not waited for to its end
 	missed   []string // computers that did not say in time something that the check needs
-	answered []string // computers that said something, now or in the card's last check
 	passed   []string // those among them that get no more time (PassOver)
 }
 
@@ -89,21 +88,16 @@ func WithQuestions(ctx context.Context, q *Questions, limit, extra time.Duration
 	return context.WithValue(context.WithValue(ctx, questionsKey{}, q), clockKey{}, &checkClock{end: time.Now().Add(limit), extra: extra})
 }
 
-// NextStep is ctx for what follows a check in the same request: with limit and extra again, but nothing more for what the
-// check waited for in vain. A computer that said nothing at all then is passed over (one that was only late with something
-// is not), and an extra answer that was still to come is not waited for.
+// NextStep is ctx for what follows a check in the same request, with a clock of its own. An extra answer that the check
+// went without is not waited for then either.
 func NextStep(ctx context.Context, limit, extra time.Duration) context.Context {
-	c := clockOf(ctx)
-	if c == nil {
+	if !InCheck(ctx) {
 		return ctx
 	}
 	if Owed(ctx) {
 		extra = 0
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	silent := slices.DeleteFunc(slices.Clone(c.missed), func(machine string) bool { return slices.Contains(c.answered, machine) })
-	return context.WithValue(ctx, clockKey{}, &checkClock{end: time.Now().Add(limit), extra: extra, missed: slices.Clone(silent), passed: silent})
+	return context.WithValue(ctx, clockKey{}, &checkClock{end: time.Now().Add(limit), extra: extra})
 }
 
 func clockOf(ctx context.Context) *checkClock {
@@ -264,7 +258,6 @@ func Ask(ctx context.Context, machine, method string, params, out any, ask func(
 	}
 	extra, _ := ctx.Value(extraKey{}).(bool)
 	late := ctx.Err() != nil && !extra // whoever asks has no time left of their own: that says nothing of the computer
-	c := clockOf(ctx)
 	ctx, cancel := InTime(ctx, machine)
 	defer cancel()
 	defer func() {
@@ -305,11 +298,6 @@ func Ask(ctx context.Context, machine, method string, params, out any, ask func(
 		case <-ctx.Done():
 			return true, ctx.Err()
 		}
-	}
-	if it.err == nil && c != nil {
-		c.mu.Lock()
-		c.answered = add(c.answered, machine)
-		c.mu.Unlock()
 	}
 	if it.err != nil || out == nil || len(it.raw) == 0 {
 		return true, it.err

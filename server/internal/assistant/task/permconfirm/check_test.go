@@ -310,74 +310,79 @@ func TestAskingTooLateBlamesNobody(t *testing.T) {
 	})
 }
 
-// One task is ready on a computer that is well, another is on a silent one that used up the check's time. The ready one
-// still has time to settle its folder. The silent computer gets no more, and neither do models that did not come.
-func TestSettlingNextToASilentComputer(t *testing.T) {
+// What a start settles after its check: for each situation of the task's computer in the check, how long the two parts
+// of settling a task take. Neither waits for what the check waited for in vain, and the folder always has its time.
+func TestSettling(t *testing.T) {
+	const list, folder, settings = assistantwire.DeviceLaunchersList, "worktree.prepare", assistantwire.DeviceClaudeSettings
+	type answers map[string]time.Duration
+	for name, tc := range map[string]struct {
+		check          answers       // what the check asks the computer, and when it answers (-1: never)
+		target, folder time.Duration // of one task, whose folder is asked for twice
+	}{
+		"it answers":                      {answers{list: time.Second, folder: time.Second}, 0, 2 * time.Second},
+		"it was late with its settings":   {answers{list: time.Second, folder: time.Second, settings: 20 * time.Second}, 0, 2 * time.Second},
+		"it never says its launchers":     {answers{list: -1, folder: 4 * time.Second}, 0, 8 * time.Second},
+		"it says them only after its end": {answers{list: 14 * time.Second, folder: time.Second}, 0, 2 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var c Checks
+				ask := func(ctx context.Context, machine, method string, after time.Duration) error {
+					_, err := platform.Ask(ctx, machine, method, nil, nil, answer(after))
+					return err
+				}
+				checked := c.Start(t.Context(), "a")
+				for _, method := range []string{folder, settings, list} {
+					if after, asked := tc.check[method]; asked {
+						_ = ask(checked, "box", method, after)
+					}
+				}
+				_ = ask(checked, "silent", folder, -1) // another task's computer
+				for range 4 {                          // tasks
+					start := time.Now()
+					target, where := Settling(checked)
+					_ = ask(target, "box", list, tc.check[list])
+					if took := time.Since(start); took != tc.target {
+						t.Errorf("what it starts with took %s, want %s", took, tc.target)
+					}
+					start = time.Now()
+					for range 2 {
+						if err := ask(where, "box", folder, tc.check[folder]); err != nil {
+							t.Errorf("its folder: %v", err)
+						}
+					}
+					if took := time.Since(start); took != tc.folder {
+						t.Errorf("its folder took %s, want %s", took, tc.folder)
+					}
+					if err := ask(target, "silent", "worktree.status", -1); err == nil || time.Since(start) != tc.folder {
+						t.Errorf("a silent computer took %s", time.Since(start)-tc.folder)
+					}
+				}
+				synctest.Sleep(time.Minute)
+			})
+		})
+	}
+	if target, folder := Settling(t.Context()); target != t.Context() || folder != t.Context() {
+		t.Error("a start without a check has no clock")
+	}
+}
+
+// A start does not wait for a computer's models that its check went without.
+func TestSettlingWithoutTheModels(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var c Checks
-		ctx := c.Start(t.Context(), "a")
 		models := func(ctx context.Context) {
 			ctx, cancel := platform.Extra(ctx, 10*time.Second)
 			defer cancel()
-			_, _ = platform.Ask(ctx, "well", assistantwire.DeviceLaunchersModels, nil, nil, answer(-1))
+			_, _ = platform.Ask(ctx, "box", assistantwire.DeviceLaunchersModels, nil, nil, answer(-1))
 		}
-		models(ctx)
-		_, _ = platform.Ask(ctx, "silent", "worktree.status", nil, nil, answer(-1))
-		if !slices.Equal(platform.Unanswered(ctx), []string{"silent"}) {
-			t.Errorf("unanswered %v", platform.Unanswered(ctx))
-		}
+		checked := c.Start(t.Context(), "a")
+		models(checked)
 		start := time.Now()
-		ctx = Settling(ctx)
-		models(ctx)
-		_, _ = platform.Ask(ctx, "silent", "worktree.prepare", nil, nil, answer(-1))
+		target, _ := Settling(checked)
+		models(target)
 		if time.Since(start) != 0 {
 			t.Errorf("waited %s again", time.Since(start))
-		}
-		for range 3 {
-			if _, err := platform.Ask(ctx, "well", "worktree.prepare", nil, nil, answer(400*time.Millisecond)); err != nil {
-				t.Errorf("the ready task's folder: %v after %s", err, time.Since(start))
-			}
-		}
-		if Settling(t.Context()) != t.Context() {
-			t.Error("a start without a check has no clock")
-		}
-		synctest.Sleep(time.Minute)
-	})
-}
-
-// A start settles its tasks one after the other, and each of them has the time that a check has.
-func TestSettlingSeveralTasks(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var c Checks
-		checked := c.Start(t.Context(), "a")
-		for task := range 6 {
-			settling := Settling(checked)
-			for range 4 {
-				if _, err := platform.Ask(settling, "box", "worktree.prepare", nil, nil, answer(time.Second)); err != nil {
-					t.Fatalf("task %d: %v", task, err)
-				}
-			}
-		}
-	})
-}
-
-// A computer that was late with one thing in the check, but said others, is not passed over afterwards: its task was
-// admitted.
-func TestSettlingOnAComputerThatWasLateOnce(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var c Checks
-		ctx := c.Start(t.Context(), "a")
-		if _, err := platform.Ask(ctx, "box", "worktree.prepare", nil, nil, answer(0)); err != nil {
-			t.Fatal(err)
-		}
-		settings, cancel := context.WithTimeout(ctx, 3*time.Second)
-		defer cancel()
-		_, _ = platform.Ask(settings, "box", assistantwire.DeviceClaudeSettings, nil, nil, answer(4*time.Second))
-		if !platform.Missed(ctx, "box") {
-			t.Error("its settings were not missed")
-		}
-		if _, err := platform.Ask(Settling(ctx), "box", "worktree.prepare", nil, nil, answer(time.Second)); err != nil {
-			t.Errorf("its folder: %v", err)
 		}
 		synctest.Sleep(time.Minute)
 	})
