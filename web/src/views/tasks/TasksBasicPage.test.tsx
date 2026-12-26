@@ -6,12 +6,13 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearTaskCache, getCachedTaskList } from "../../features/tasks";
 import { formatDate, t } from "../../i18n";
+import { currentCountsHub } from "../../lib/counts-view";
 import { ago } from "../../lib/format";
 import type { PublicPlacements } from "../../lib/ui-placements-client";
 import { SIDEBAR_DEFAULT } from "../../lib/layout";
 import { chooseManager, MANAGER_HEADER, resetManagerChoice } from "../../lib/manager-choice";
 import { resetRoster, setRoster } from "../../lib/managers";
-import { applyCompleteSessions, patchAssistant, reset } from "../../lib/store";
+import { applyCompleteSessions, getState, patchAssistant, reset } from "../../lib/store";
 import { stateName } from "../../lib/state-labels";
 import { RESIZE_STEP } from "../../ui/ResizeHandle";
 import {
@@ -959,7 +960,8 @@ describe("TasksBasicPage", () => {
     });
     const decision = task("todo_decide", "Make a rollout decision", "needs_you", "2026-12-01T11:00:00Z");
     const review = task("todo_review", "Review the research report", "pending_review", "2026-12-01T10:30:00Z");
-    const deferred = task("todo_deferred", "Decide later", "needs_you", "2026-12-01T09:00:00Z");
+    const deferred = { ...task("todo_deferred", "Decide later", "needs_you", "2026-12-01T09:00:00Z"),
+      freshness: "recheck", needs: { kind: "decision" } };
     const closed = task("todo_closed", "Closed task", "done", "2026-12-01T08:00:00Z");
     const counts = { open: 3, closed: 500, needs_you: legacy ? 1 : 3 };
     const requestedCursors: (string | null)[] = [];
@@ -997,8 +999,34 @@ describe("TasksBasicPage", () => {
     await flush();
 
     expect(host.textContent).toContain(deferred.title);
+    const stale = host.querySelector('[data-task-row="todo_deferred"]')!;
+    expect(stale.textContent).toContain(t("tasks-core.recheck"));
+    expect(stale.getAttribute("data-needs-you")).toBe("false");
+    expect(host.querySelector('[data-task-row="todo_decide"]')?.getAttribute("data-needs-you")).toBe("true");
+    expect(needsTab.querySelector(".text-attention")?.textContent).toBe(String(counts.needs_you));
     expect(host.querySelector('[data-testid="tasks-load-more-sentinel"]')).toBeNull();
     expect(requestedCursors).toEqual([null, "page2"]);
+  });
+
+  it.each([undefined, 0, 2])("keeps the Requests total separate from the attention hint with a scoped count of %s", async (n) => {
+    const roster = { default: "assistant", managers: [{ id: "assistant", name: "Assistant", online: true, counts_view: true, tasks_contracts_v1: true }] };
+    setRoster(roster);
+    if (n !== undefined) {
+      Object.assign(getState(), {
+        features: ["counts_view", "tasks_contracts_v1"],
+        countsViews: { [currentCountsHub()]: { assistant: { counts: { todos_needs_you: { n } } } } },
+      });
+    }
+    const row = { manager: "assistant", title: "Pick a date", phase: "needs_you", needs: { kind: "decision" }, updated_at: "2026-12-01T11:00:00Z" };
+    vi.stubGlobal("fetch", vi.fn((input: string) => String(input).endsWith("/api/v1/managers") ? json(roster) : json({
+      tasks: [{ ...row, id: "older", freshness: "recheck" }, { ...row, id: "quiet", quiet: true, freshness: "current" }],
+      counts: { open: 5, closed: 0, needs_you: 5 },
+    })));
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+    const tab = [...host.querySelectorAll('[role="radio"]')].find((el) => el.textContent?.includes(t("tasks-core.filter_needs_you")))!;
+    expect(tab.textContent).toContain("5");
+    expect(Boolean(tab.querySelector(".text-attention"))).toBe(n === 2);
   });
 
   it("auto-continues across rolling-upgrade empty pages and stops at the consecutive empty-page safety cap", async () => {
