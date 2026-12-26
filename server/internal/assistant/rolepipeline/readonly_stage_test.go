@@ -176,14 +176,23 @@ func TestReviewThatCouldNotStartSaysWhy(t *testing.T) {
 				}
 			}
 			raw, _ := json.Marshal(p) // as a newer manager may write it
-			newer := strings.ReplaceAll(string(raw), `"start_refusal":"agent_not_readonly"`, `"start_refusal":"a_reason_of_tomorrow"`)
-			if !tc.lasting {
-				newer = strings.ReplaceAll(newer, `"not_started":"`, `"start_refusal":"a_reason_of_tomorrow","not_started":"`)
+			newer := func(detail string) *assistantwire.RolePipeline {
+				doc := strings.ReplaceAll(string(raw), `"start_refusal":"agent_not_readonly"`, `"start_refusal":`+detail)
+				if !tc.lasting {
+					doc = strings.ReplaceAll(doc, `"not_started":"`, `"start_refusal":`+detail+`,"not_started":"`)
+				}
+				read := new(assistantwire.RolePipeline)
+				if err := json.Unmarshal([]byte(doc), read); err != nil {
+					t.Fatalf("start_refusal %s makes the pipeline unreadable: %v", detail, err)
+				}
+				return read
 			}
-			unknown := new(assistantwire.RolePipeline)
-			if err := json.Unmarshal([]byte(newer), unknown); err != nil {
-				t.Fatal(err)
+			for _, detail := range []string{`7`, `{"why":"x"}`, `["x"]`, `true`} {
+				if got := newer(detail).Attempts[len(p.Attempts)-1].StartRefusal; tc.kind != "" && got != assistantwire.RolePipelineStartRefusalUnknown {
+					t.Fatalf("start_refusal %s is read as %q", detail, got)
+				}
 			}
+			unknown := newer(`"a_reason_of_tomorrow"`)
 			if got := unknown.Attempts[len(unknown.Attempts)-1].StartRefusal; tc.kind != "" && got != assistantwire.RolePipelineStartRefusalUnknown {
 				t.Fatalf("a refusal this version does not know is read as %q", got)
 			}

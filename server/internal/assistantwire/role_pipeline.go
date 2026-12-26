@@ -265,12 +265,13 @@ const (
 	RolePipelineStartRefusalUnknown RolePipelineStartRefusal = "unknown"
 )
 
-// UnmarshalJSON reads a value this version does not know as RolePipelineStartRefusalUnknown.
+// UnmarshalJSON reads whatever this version does not know as RolePipelineStartRefusalUnknown, and never fails: the detail
+// must not make its pipeline unreadable.
 func (r *RolePipelineStartRefusal) UnmarshalJSON(data []byte) error {
 	*r = RolePipelineStartRefusalUnknown
 	var value string
-	if err := json.Unmarshal(data, &value); err != nil {
-		return err
+	if json.Unmarshal(data, &value) != nil {
+		return nil
 	}
 	switch known := RolePipelineStartRefusal(value); known {
 	case RolePipelineStartRefusalUnset, RolePipelineStartRefusalAgentNotReadonly:
