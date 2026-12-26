@@ -123,5 +123,7 @@
   "web_push_stale": "{route}。ただし以前の鍵で登録されています。次にそのブラウザで Persona のページを開くと登録し直します",
   "item_front": "ハブの入口プロセス",
   "front_wait_computer": "更新前のプログラムのままです。{since}から「{computer}」のアイドル確認を待っています（{reason}）",
-  "front_wait": "更新前のプログラムのままです。{since}から各コンピューターのアイドル確認を待っています（{reason}）"
+  "front_wait": "更新前のプログラムのままです。{since}から各コンピューターのアイドル確認を待っています（{reason}）",
+  "front_wait_check": "{since}から更新前のプログラムのままです。インストール済みのプログラムがアップグレード確認に合格していません。personad upgrade check で確認してください",
+  "front_reason_old": "そのコンピューターの Persona が古く、確認できません"
 }

@@ -207,8 +207,7 @@ func newUpdater(h *Hub) *updater {
 	transport.Proxy = u.proxyFor
 	if h.slot != nil {
 		u.exec = u.slotExec
-		h.slot.SetIdle(u.frontWait.Watch(u.canHandoverIdle))
-		h.slot.SetReleaseCheck(u.frontWait.Watch(func() error { return h.verifyIdleRoster(true) }))
+		u.frontWait.WatchSlot(h.slot, u.canHandoverIdle, func() error { return h.verifyIdleRoster(true) })
 		u.handover = func(ctx context.Context, target string, build int64) error {
 			return hubedge.RunChildHandoverSwitch(ctx, h.slot, target, build, !u.forceRequested(), h.cfg != nil && h.cfg.Assistant.StartsBuiltin(),
 				func() bool { return h.bus.handover.IsHolding(busAssistant) },
@@ -870,7 +869,7 @@ func (u *updater) refreshEdgeWhenIdle(ctx context.Context, resume bool) {
 	if u.h.slot != nil {
 		slot = u.h.slot.Name
 	}
-	attempt := updateprogram.RefreshAttempt(ctx, resume, u.dir, ControlPath(), slot, u.h.build, u.self, u.canHandoverIdle, u.edgeConfirmed, u.edgeRefresh)
+	attempt := updateprogram.RefreshAttempt(ctx, resume, u.dir, ControlPath(), slot, u.h.build, u.self, u.frontWait.Watch(u.canHandoverIdle), u.edgeConfirmed, u.edgeRefresh)
 	if err := updateprogram.WaitForRefresh(ctx, u.idleEvery, resume, u.load, u.reserveEdgeRefresh, attempt, u.frontWait); err != nil && ctx.Err() == nil {
 		u.h.logf("update: edge refresh: %v", err)
 	}

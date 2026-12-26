@@ -298,7 +298,7 @@ func (s *Slot) RefreshEdge(ctx context.Context, control string, ready func(conte
 		return fmt.Errorf("%w: %s", ErrBusy, err)
 	}
 	if ready == nil || !ready(ctx) {
-		return ErrBusy
+		return ErrNotReady
 	}
 	if err := ctx.Err(); err != nil {
 		return err

@@ -3,6 +3,7 @@ package updateprogram
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -50,6 +51,31 @@ func (w *FrontWait) Watch(check func() error) func() error {
 	}
 }
 
+// idleSlot is the hub's side of the edge (*hubedge.Slot), as far as it takes the idle checks.
+type idleSlot interface {
+	SetIdle(check func() error)
+	SetReleaseCheck(check func() error)
+}
+
+// WatchSlot gives slot its two idle checks, watched.
+func (w *FrontWait) WatchSlot(slot idleSlot, idle, release func() error) {
+	slot.SetIdle(w.Watch(idle))
+	slot.SetReleaseCheck(w.Watch(release))
+}
+
+// trying forgets what a check answered somebody else, such as an update that asked before.
+func (w *FrontWait) trying() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.refusal = nil
+	w.mu.Unlock()
+}
+
+// frontNotReady is the reason's code for hubedge.ErrNotReady: no computer is in the way.
+const frontNotReady = "upgrade_check_failed"
+
 // refused notes that a try to replace the front process was refused with err.
 func (w *FrontWait) refused(err error) {
 	if w == nil {
@@ -60,7 +86,10 @@ func (w *FrontWait) refused(err error) {
 	w.refusal = nil
 	w.mu.Unlock()
 	machine, reason, ok := IdleRefusalParts(refusal)
-	if !ok { // the edge's own reason, such as no answer in time
+	switch {
+	case errors.Is(err, hubedge.ErrNotReady):
+		machine, reason = "", frontNotReady
+	case !ok: // the edge's own reason, such as no answer in time
 		reason = strings.TrimPrefix(err.Error(), hubedge.ErrBusy.Error()+": ")
 	}
 	name := ""
@@ -88,14 +117,18 @@ func (w *FrontWait) refused(err error) {
 	if quiet {
 		return
 	}
-	who := "the computers"
-	if name != "" {
-		who = "computer " + name
+	why := "the idle check says: " + reason
+	switch {
+	case reason == frontNotReady:
+		why = "the installed program does not pass its upgrade check (personad upgrade check)"
+	case name != "":
+		why = "computer " + name + " does not confirm that it is idle: " + reason
 	}
-	w.logf("update: the hub's front process still runs the previous program: %s cannot confirm being idle (%s); waiting since %s", who, reason, since.Format(time.RFC3339))
+	w.logf("update: the hub's front process still runs the previous program, waiting since %s: %s", since.Format(time.RFC3339), why)
 }
 
-// over ends the wait: the front process was replaced (err nil), or no try is made any more.
+// over ends the wait: with err nil the front process was replaced, or needs no try of this hub any more (it is held, or
+// serves another slot). The updater logs an err.
 func (w *FrontWait) over(err error) {
 	if w == nil {
 		return
@@ -116,7 +149,7 @@ type frontWaitView struct {
 	Since     time.Time `json:"since"`
 	MachineID string    `json:"machine_id,omitempty"`
 	Machine   string    `json:"machine,omitempty"`
-	Reason    string    `json:"reason"` // a refusal's code (IdleRefusalParts), or the edge's own words
+	Reason    string    `json:"reason"` // a refusal's code (IdleRefusalParts, frontNotReady), or the edge's own words
 }
 
 // View is the wait now; nil when nothing waits.
@@ -151,7 +184,10 @@ func ReportDoctorFrontWait(ctx context.Context, get func(context.Context, string
 		who = body.Wait.MachineID
 	}
 	key, args := "hub-doctor.front_wait", i18n.Args{"since": body.Wait.Since.Local().Format("2006-01-02 15:04"), "reason": frontWaitReason(l, body.Wait.Reason)}
-	if who != "" {
+	switch {
+	case body.Wait.Reason == frontNotReady:
+		key = "hub-doctor.front_wait_check"
+	case who != "":
 		key, args["computer"] = "hub-doctor.front_wait_computer", i18n.Verbatim(who)
 	}
 	info(i18n.T(l, "hub-doctor.item_front"), i18n.T(l, key, args))
@@ -163,6 +199,8 @@ func frontWaitReason(l i18n.Lang, reason string) string {
 		return updateText(l, "broadcast_busy")
 	case BusyMachineRedeploying:
 		return updateText(l, "busy_redeploying")
+	case "native_idle_unsupported": // the update page's text says "this computer", which in a terminal is the hub's
+		return i18n.T(l, "hub-doctor.front_reason_old")
 	}
 	return updateText(l, idleRefusalTextKey(reason))
 }

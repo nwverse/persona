@@ -119,6 +119,7 @@ func WaitForRefresh(ctx context.Context, every time.Duration, resume bool, load 
 			continue
 		}
 		var err error
+		wait.trying()
 		told, err = attempt(c, told)
 		release()
 		if !errors.Is(err, hubedge.ErrBusy) {
