@@ -20,6 +20,11 @@
   Test a year with week 53, the same local cutoff across a clock change and a
   replacement between index reads. Do not match task identities by title alone.
 
+- A new flashcard answered exactly at midnight consumes the next day's
+  allowance (#42613). Stop forecast sessions before that grade. Compare
+  generated traces against the real review queue, including short learning
+  steps, skipped local times, rest days and a nearly finished day.
+
 - A household preview copied through JSON loses the typed relation slices
   until `Base.Check` restores them (#42513). Check the copy before simulating
   a write. Test the same approval against a reopened store. A pending purchase
