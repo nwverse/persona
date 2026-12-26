@@ -138,9 +138,7 @@ export class UIPlacementReads {
   }
 
   async patch(request: UIPlacementPatch): Promise<boolean> {
-    const connection = this.active;
-    const outcome = await this.submit(request);
-    return outcome === 'ready' && this.active === connection && connection?.current !== undefined;
+    return (await this.submit(request)) === 'ready';
   }
 
   // Apply a server-advertised preset (default compact_focus) as one atomic, preset-tagged batch. The
@@ -241,10 +239,11 @@ export class UIPlacementReads {
       connection.writing = false;
     }
     // Always reconcile writes by rereading the authoritative snapshot for the same owner and view.
-    // The receipt only provides an immediate preview until that reread finishes and never populates the cache.
+    // Once a valid receipt has arrived, the write is saved; reread failures or disconnects are surfaced
+    // via editor status and keep further writes blocked until recovery without reporting the save failed.
     await this.refresh(connection, outcome);
+    if (outcome === 'ready') return 'ready';
     if (this.active !== connection || !connection.available) return 'blocked';
-    if (outcome === 'ready' && !connection.current) return 'unavailable';
     return outcome;
   }
 
