@@ -237,12 +237,16 @@ describe("why an unverified row can't start", () => {
       expect(primary()?.textContent).toBe("正在等 Mac和Linux 回答…");
       expect(primary()?.disabled).toBe(true);
       await act(async () => answer({ ...mixed, unanswered: ["Linux"] }));
-      expect(host.querySelector("[data-plan-permission-unanswered]")?.textContent).toContain("Linux 这会儿答得慢，没查完。");
+      expect(host.querySelector("[data-plan-permission-unanswered]")?.textContent).toContain("Linux 这会儿答得慢，先按已知的来，现在可以开始。");
       expect(primary()?.disabled).toBe(false);
-      expect(previewPlanPermissions).toHaveBeenCalledTimes(1);
+      previewPlanPermissions.mockResolvedValue({ ...mixed, permissions: mixed.permissions.map((row) => ({ ...row, reason: "unverified" })), blocked_count: 2, ready_count: 0, unanswered: ["Linux"] });
+      await act(async () => host.querySelector<HTMLButtonElement>("[data-plan-permission-unanswered] button")?.click());
+      expect(host.querySelector("[data-plan-permission-unanswered]")?.textContent).toContain("Linux 这会儿答得慢，没查完。");
+      expect(primary()?.disabled ?? true).toBe(true);
+      expect(previewPlanPermissions).toHaveBeenCalledTimes(2);
       previewPlanPermissions.mockResolvedValue({ ...mixed, blocked_count: 0, ready_count: 2 });
       await act(async () => host.querySelector<HTMLButtonElement>("[data-plan-permission-unanswered] button")?.click());
-      expect(previewPlanPermissions).toHaveBeenCalledTimes(2);
+      expect(previewPlanPermissions).toHaveBeenCalledTimes(3);
       expect(host.querySelector("[data-plan-permission-unanswered]")).toBeNull();
     } finally {
       vi.useRealTimers();

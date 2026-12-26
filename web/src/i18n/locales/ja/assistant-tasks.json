@@ -27,6 +27,7 @@
   "plan_permission_checking": "起動時の権限を確認中…",
   "plan_permission_waiting": "{names} の応答を待っています…",
   "plan_permission_unanswered": "{names} の応答が遅いため、確認が終わっていません。",
+  "plan_permission_unanswered_ready": "{names} の応答が遅いため、わかっている内容で進めます。今すぐ開始できます。",
   "plan_permission_check_failed": "起動時の権限を確認できませんでした。",
   "plan_permission_check_retry": "再確認",
   "plan_permission_dispatched": "送信済み",

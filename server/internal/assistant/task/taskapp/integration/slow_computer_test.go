@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -441,6 +442,27 @@ func TestAChangeStartsAfresh(t *testing.T) {
 	permHTTP(t, svc, http.MethodPut, "/api/v1/assistant", map[string]any{"default_permission_mode": "acceptEdits"}, "", http.StatusOK)
 	if !prepared(nil) {
 		t.Error("the default permission changed")
+	}
+}
+
+// A folder that becomes a repository after the card was looked at is one for Start as well, once the ten seconds are over
+// for which an answer about a folder is kept anywhere: the task would run in another workspace than the card says.
+func TestStartSeesThatAFolderBecameARepository(t *testing.T) {
+	t.Parallel()
+	h, svc, id := slowCard(t, slowCards["a folder to look at"])
+	before := look(t.Context(), svc, id, nil)
+	if before.ReadyCount != 1 {
+		t.Fatal(before.row())
+	}
+	h.mu.Lock()
+	h.repo = "/code/app"
+	h.mu.Unlock()
+	<-time.After(platform.AnswerTTL)
+	if started := start(t.Context(), svc, id, before); started.code != http.StatusConflict {
+		t.Errorf("Start with the old card: %d; asked %s", started.code, h.timeline())
+	}
+	if after := look(t.Context(), svc, id, nil); after.ReadyCount != 1 || after.Permissions[0].Revision == before.Permissions[0].Revision {
+		t.Errorf("the card still says the old folder: %s", after.row())
 	}
 }
 

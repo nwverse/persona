@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const (
@@ -87,7 +89,7 @@ func TestAQuestionIsAskedOnce(t *testing.T) {
 		if len(Unanswered(ctx)) != 0 {
 			t.Errorf("unanswered: %v", Unanswered(ctx))
 		}
-		synctest.Sleep(answerKept - time.Second)
+		synctest.Sleep(setUpKept - time.Second)
 		next := WithQuestions(t.Context(), &q, 10*time.Second, time.Second)
 		if got, err := c.question(next, "box", listed); got != "box "+listed || err != nil || c.asked.Load() != 1 {
 			t.Fatalf("kept: %q, %v, asked %d times", got, err, c.asked.Load())
@@ -226,6 +228,39 @@ func TestWhatChangesIsAskedEachTime(t *testing.T) {
 		}
 		synctest.Sleep(questionLimit) // nobody waits for it, and it ends
 	})
+}
+
+// What a check may take from an answer that is some time old: how a computer is set up for a minute, where a folder is and
+// which repository it is in for the ten seconds that an AnswerCache keeps it. What decides about a worktree, and the settings
+// of Claude Code, are asked for each time: a commit, another branch or another checkout made meanwhile is seen.
+func TestHowLongAnAnswerServes(t *testing.T) {
+	for method, kept := range map[string]time.Duration{
+		listed: time.Minute, offered: time.Minute, nodeproto.MethodWorkspaceScratchPrepare: time.Minute,
+		folder: 10 * time.Second, "workspace.resolve": 10 * time.Second,
+		proto.MethodGitStatus: 0, assistantwire.DeviceWorktreePrepare: 0, "workspace.naming.resolve": 0, "workspaces.list": 0, "task.worktree.capabilities": 0,
+		assistantwire.DeviceClaudeSettings: 0,
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			c := &computers{after: map[string]time.Duration{"box": 0}}
+			var q Questions
+			ask := func() { // each time in a check of its own
+				if _, err := c.question(WithQuestions(t.Context(), &q, time.Second, 0), "box", method); err != nil {
+					t.Errorf("%s: %v", method, err)
+				}
+			}
+			ask()
+			if kept > 0 {
+				synctest.Sleep(kept - time.Millisecond)
+				if ask(); c.asked.Load() != 1 {
+					t.Errorf("%s was asked %d times within %s", method, c.asked.Load(), kept)
+				}
+				synctest.Sleep(time.Millisecond)
+			}
+			if ask(); c.asked.Load() != 2 {
+				t.Errorf("%s was asked %d times after %s", method, c.asked.Load(), kept)
+			}
+		})
+	}
 }
 
 // An answer from before a computer's launchers changed does not answer for the time after it.

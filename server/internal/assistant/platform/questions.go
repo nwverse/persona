@@ -16,8 +16,8 @@ import (
 )
 
 // Questions are what the checks of one Start card ask the user's computers about where a task will run and with what.
-// Such a question goes on when the waiting ends. The answer to one about how a computer is set up (shared) is kept for the
-// next check of the card, and everyone who needs it waits for the same one, so a slow computer is not asked it again.
+// Such a question goes on when the waiting ends. The answer to one about how a computer is set up is kept for the next
+// check of the card (keptFor), and everyone who needs it waits for the same one, so a slow computer is not asked it again.
 type Questions struct {
 	mu    sync.Mutex
 	sent  map[string]*question
@@ -25,8 +25,9 @@ type Questions struct {
 }
 
 const (
-	// answerKept is how long an answer serves the card's next check.
-	answerKept = time.Minute
+	// setUpKept is how long an answer about how a computer is set up serves the card's next check. Its launchers and their
+	// models are asked for again before that when the assistant hears that they changed (AsOf).
+	setUpKept = time.Minute
 	// lastMoment is what a question still gets when the check's time is over: enough for a computer that is well, so that
 	// one computer's silence does not make the others look silent too. All of them together get at most lastMoments.
 	lastMoment  = 250 * time.Millisecond
@@ -38,21 +39,25 @@ const (
 // timed: a check waits for the answer no longer than its time. Any other question, such as one to the hub or a real
 // request to a model, keeps its own limit and is not kept.
 func timed(method string) bool {
-	if shared(method) || method == assistantwire.DeviceClaudeSettings || method == "launchers.own_service" {
+	if keptFor(method) > 0 || method == assistantwire.DeviceClaudeSettings || method == "launchers.own_service" {
 		return true
 	}
 	area, _, _ := strings.Cut(strings.TrimPrefix(method, "task."), ".")
 	return slices.Contains([]string{"worktree", "workspace", "workspaces", "git", "fs"}, area)
 }
 
-// shared: the answer says how a computer is set up. Claude Code's settings are left out: the assistant does not hear when
-// they change. The scratch folder is the task's own.
-func shared(method string) bool {
+// keptFor is how long the answer to method serves everyone who asks the same, 0: it is asked each time. The scratch folder
+// is the task's own. Where a folder is and which repository it is in is kept no longer than an AnswerCache keeps it. All
+// that decides which worktree a task gets or is confirmed for (git.status, worktree.prepare, the naming) is asked each
+// time, and so are Claude Code's settings: the assistant does not hear when any of that changes.
+func keptFor(method string) time.Duration {
 	switch method {
-	case assistantwire.DeviceLaunchersList, assistantwire.DeviceLaunchersModels, "worktree.status", "workspace.resolve", nodeproto.MethodWorkspaceScratchPrepare:
-		return true
+	case assistantwire.DeviceLaunchersList, assistantwire.DeviceLaunchersModels, nodeproto.MethodWorkspaceScratchPrepare:
+		return setUpKept
+	case "worktree.status", "workspace.resolve":
+		return AnswerTTL
 	}
-	return false
+	return 0
 }
 
 type question struct {
@@ -60,6 +65,7 @@ type question struct {
 	raw  json.RawMessage
 	err  error
 	at   time.Time // when it was answered
+	kept time.Duration
 }
 
 // checkClock is one check's time: it waits for computers until end, and for answers it can do without for extra in all.
@@ -268,11 +274,12 @@ func Ask(ctx context.Context, machine, method string, params, out any, ask func(
 	revision, _ := ctx.Value(revisionKey{}).(string)
 	key := machine + "\x00" + method + "\x00" + string(body) + "\x00" + revision
 	q.mu.Lock()
-	if q.count++; !shared(method) {
+	kept := keptFor(method)
+	if q.count++; kept == 0 {
 		key += "\x00" + strconv.Itoa(q.count)
 	}
 	for k, old := range q.sent {
-		if old.over() && time.Since(old.at) >= answerKept {
+		if old.over() && time.Since(old.at) >= old.kept {
 			delete(q.sent, k)
 		}
 	}
@@ -282,7 +289,7 @@ func Ask(ctx context.Context, machine, method string, params, out any, ask func(
 			q.mu.Unlock()
 			return true, ctx.Err()
 		}
-		it = &question{done: make(chan struct{})}
+		it = &question{done: make(chan struct{}), kept: kept}
 		if q.sent == nil {
 			q.sent = map[string]*question{}
 		}
@@ -313,7 +320,7 @@ func (q *Questions) send(ctx context.Context, key string, it *question, machine,
 		q.mu.Lock()
 		defer q.mu.Unlock()
 		it.raw, it.err, it.at = raw, err, time.Now()
-		if err != nil || !shared(method) {
+		if err != nil || it.kept == 0 {
 			delete(q.sent, key) // the next one asks again
 		}
 		close(it.done)

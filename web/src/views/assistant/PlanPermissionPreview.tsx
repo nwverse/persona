@@ -54,7 +54,7 @@ export function PlanPermissionNotice({ preview, error, changed, retry }: { previ
   );
   const unanswered = preview?.unanswered?.length ? (
     <div role="status" data-plan-permission-unanswered className="flex flex-wrap items-center justify-between gap-2 rounded-control bg-orange-tint px-3 py-2 text-label text-orange">
-      {t("assistant-tasks.plan_permission_unanswered", { names: formatList(preview.unanswered) })}
+      {t(preview.ready_count > 0 ? "assistant-tasks.plan_permission_unanswered_ready" : "assistant-tasks.plan_permission_unanswered", { names: formatList(preview.unanswered) })}
       <Button size="sm" tone="quiet" onClick={retry}>{t("assistant-tasks.plan_permission_check_retry")}</Button>
     </div>
   ) : null;
