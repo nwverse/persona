@@ -1148,6 +1148,11 @@ func TestHindsightRetainRecoversLostSubmission(t *testing.T) {
 				t.Fatalf("superseded retain: %v", err)
 			}
 			a := access{partition: next.partition, Scopes: []scope{next.Scope}, Visibility: []string{next.Visibility}}
+			// The legacy global scope does not authorize the project in the source ID.
+			if got := recallFixture(t, e, a); len(got.Candidates) != 0 {
+				t.Fatalf("replacement visible without project grant: %+v", got)
+			}
+			a.Scopes = append(a.Scopes, scope{"project", "x"})
 			got := recallFixture(t, e, a)
 			if len(got.Candidates) != 1 || got.Candidates[0].Text != next.Content {
 				t.Fatalf("recall after replacement: %+v", got)
@@ -1193,6 +1198,10 @@ func TestHindsightRecallReconcilesAbandonedRetain(t *testing.T) {
 			f.mu.Unlock()
 
 			a := access{partition: seed.partition, Scopes: []scope{seed.Scope}, Visibility: []string{"shared_with_workers", "assistant_only"}}
+			// Grant project access before reconciliation so the pending write
+			// cannot be hidden by the project filter alone.
+			global := a
+			a.Scopes = append(a.Scopes, scope{"project", "x"})
 			got := recallFixture(t, e, a)
 			want := []string{seed.Content}
 			if status == "completed" {
@@ -1220,6 +1229,9 @@ func TestHindsightRecallReconcilesAbandonedRetain(t *testing.T) {
 				got = recallFixture(t, e, a)
 				if len(got.Candidates) != 2 {
 					t.Fatalf("committed retain was not visible after retry: %+v", got)
+				}
+				if got := recallFixture(t, e, global); len(got.Candidates) != 1 || got.Candidates[0].Text != seed.Content {
+					t.Fatalf("retry widened global access: %+v", got)
 				}
 			}
 		})
