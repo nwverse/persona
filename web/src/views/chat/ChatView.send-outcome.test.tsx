@@ -5,7 +5,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Item } from "../../lib/types";
+import type { Item, Session } from "../../lib/types";
 import { FakeSocket, SyncHub } from "./sync/fake-hub";
 
 vi.hoisted(() => {
@@ -124,6 +124,7 @@ const ANSWERS = {
   "waits for ultracode": { status: 409, body: { error: "ultracode queued", delivered: "none", code: "ultracode_pending" } },
   kept: { status: 202, body: { delivered: "later" } },
   "switch refused": { status: 409, body: { error: "the launcher is gone", delivered: "none", code: "switch_launcher_missing" } },
+  queued: { status: 200, body: { queued: true } },
   dropped: { cut: true },
   down: { status: 503, body: { error: "restarting" } },
 };
@@ -238,7 +239,7 @@ it("holds for any mix of when it was sent, its answer, its receipt and the words
   let state = 41_269; // a fixed seed: the same mixes every run
   const pick = <T,>(of: readonly T[]) => of[(state = (state * 1_103_515_245 + 12_345) % 2_147_483_648) % of.length];
   for (let i = 0; i < 40; i++) {
-    const how = pick((Object.keys(ANSWERS) as Answer[]).filter((a) => a !== "waits for ultracode")), said = pick(Object.keys(RECEIPTS) as Receipt[]), where = pick(PLACES);
+    const how = pick((Object.keys(ANSWERS) as Answer[]).filter((a) => a !== "waits for ultracode" && a !== "queued")), said = pick(Object.keys(RECEIPTS) as Receipt[]), where = pick(PLACES);
     const when = pick(["caught up", "first page not read", "from another page", "by Retry", "an equal one before it"] as const);
     const mix = `${i}: ${when}, ${how}, receipt: ${said}, the same words: ${where}`;
     let arrive: (() => void) | undefined;
@@ -484,6 +485,65 @@ describe("who keeps a message's id, a line or a page", () => {
     if (!early) await words();
     await settled(1_000);
     expect(shown()).toEqual([]);
+  });
+
+  describe("one that waits in the Agent's queue when nobody here hears its answer any more", () => {
+    const row = (patch: Partial<Session>) => act(async () => {
+      store.upsertSession({ ...store.getState().sessions[MID]!.find((x) => x.session_id === SID)!, status: "working", state: "working", ...patch });
+    });
+    async function queueIt() {
+      await open();
+      await row({});
+      await settled(200);
+      hub.expectSend("send", WORDS);
+      const box = host.querySelector<HTMLTextAreaElement>("[data-chat-dock] textarea")!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box, WORDS);
+        box.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => { box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
+      await settled(100);
+      expect(onItsWay()).toBe(true);
+      await row({ queued: [WORDS] });
+      await settled(500);
+      expect(host.querySelectorAll("[data-queue-row]")).toHaveLength(1);
+    }
+    const leaves = async () => { await row({ queued: [] }); await settled(500); };
+
+    it.each(["unsure", "refused", "down", "queued"] as const)("is only in the queue, and gone with its own line (%s)", async (how) => {
+      await queueIt();
+      await act(async () => chooseManager("other"));
+      receipt = RECEIPTS["not sure"];
+      await answer(how);
+      await settled(20_000);
+      expect(shown()).toEqual([]);
+      await words({ client_msg_id: sentId() });
+      await leaves();
+      expect(shown()).toEqual([]);
+    });
+
+    it.each((["unsure", "queued"] as const).flatMap((how) => ([["went in", WAITS], ["not sure", WAITS], ["no such send", LOST]] as const).flatMap(([said, want]) =>
+      (["before", "after"] as const).map((when) => [how, said, when, want] as const))))("ends as its receipt says once it left without a line (%s, %s, left %s the answer)", async (how, said, when, want) => {
+      await queueIt();
+      await act(async () => chooseManager("other"));
+      receipt = RECEIPTS[said];
+      if (when === "before") await leaves();
+      await answer(how);
+      if (when === "after") await leaves();
+      await settled(420_000);
+      expect(shown()).toEqual([want]);
+    });
+
+    it("goes when another account signs in", async () => {
+      await queueIt();
+      await act(async () => setToken("another"));
+      await settled();
+      await answer("unsure");
+      await leaves();
+      await settled(20_000);
+      expect(shown()).toEqual([]);
+      expect(store.getState().outbox[`${MID}/${SID}`] ?? []).toEqual([]);
+    });
   });
 
   it("one of the account that was signed in before goes from the chat, and is not kept as the new one's", async () => {
