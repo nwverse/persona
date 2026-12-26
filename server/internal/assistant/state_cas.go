@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/deployverify/deploymentwake"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile/relayrows"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
@@ -14,10 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/writerlease"
 )
 
-const (
-	maxSettingCASAttempts = 16
-	deploymentWakeKeep    = 24 * time.Hour // how long a deployment failure's fingerprint refuses another wake
-)
+const maxSettingCASAttempts = 16
 
 func marshalCanonicalJSON(v any) []byte { return reconcile.MarshalCanonicalJSON(v) }
 func settingJSONEqual(a, b any) bool    { return reconcile.SettingJSONEqual(a, b) }
@@ -234,29 +232,23 @@ func (s *Service) admitRelayLocked(to, from, tool string, durable bool, now time
 	return max(staged, len(b.st.Queue[to])), nil
 }
 
-// admitDeploymentWake queues msg, a deployment failure notice, for conversation to, unless key was admitted within
-// deploymentWakeKeep (false). The fingerprint and the message are saved in one write. When it fails, both are as
-// before, so the report can be retried; the relay's other upkeep in that write is not undone.
-func (s *Service) admitDeploymentWake(ctx context.Context, cfg Settings, to, key string, msg relayMsg, now time.Time) (bool, error) {
+// admitDeploymentWake queues msg for conversation to if deploymentwake.Admit lets failure key through. The failure table and
+// the queue are saved in one write; when it fails both are as before (the relay's other upkeep in that write is not undone).
+func (s *Service) admitDeploymentWake(ctx context.Context, cfg Settings, to, key string, msg relayMsg) (bool, error) {
 	b := &s.relays
 	b.mu.Lock()
 	if !s.relayLocked(ctx) {
 		b.mu.Unlock()
 		return false, errors.New("the relay queue cannot be read")
 	}
-	if at, seen := b.st.DeploymentFailures[key]; seen && now.Sub(at) < deploymentWakeKeep {
+	prevSeen, prevQueue := b.st.DeploymentFailures, b.st.Queue
+	seen, onceID, admitted := deploymentwake.Admit(prevSeen, key, msg.At)
+	if !admitted {
 		b.mu.Unlock()
 		return false, nil
 	}
-	prevSeen, prevQueue := b.st.DeploymentFailures, b.st.Queue
-	b.st.DeploymentFailures = maps.Clone(prevSeen)
-	writerlease.EnsureMap(&b.st.DeploymentFailures)
-	maps.DeleteFunc(b.st.DeploymentFailures, func(_ string, at time.Time) bool { return now.Sub(at) >= deploymentWakeKeep })
-	b.st.DeploymentFailures[key] = now
-	// The same failure admitted again after deploymentWakeKeep is a delivery of its own.
-	msg.OnceID = "deployment-" + key + "-" + now.Format("20060102T150405.000000000")
-	msg.QueuedAt, msg.Depth = now, len(prevQueue[to])+1
-	b.st.Queue = maps.Clone(prevQueue)
+	msg.OnceID, msg.QueuedAt, msg.Depth = onceID, msg.At, len(prevQueue[to])+1
+	b.st.DeploymentFailures, b.st.Queue = seen, maps.Clone(prevQueue)
 	b.st.Queue[to] = append(slices.Clone(prevQueue[to]), msg)
 	if err := s.saveRelayLocked(); err != nil {
 		b.st.DeploymentFailures, b.st.Queue = prevSeen, prevQueue

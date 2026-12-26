@@ -2,9 +2,6 @@ package assistant
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"slices"
 	"time"
 
@@ -53,11 +50,9 @@ func (s *Service) reportDeploymentFailure(ctx context.Context, machine string, f
 		from, fromTitle, route = task.ID, task.Title, task.ID
 		text = prompts.RenderDeploymentFailure(prompts.DeploymentFailure{Language: answerLanguage(string(s.botLang(ctx))), TodoID: task.ID, Batch: f.Batch, Stage: f.Stage, Log: f.Log, PRs: f.PRs, Summary: f.Summary})
 	}
-	identity, _ := json.Marshal(deploymentwake.IdentityParts(machine, route, f.Fingerprint))
-	sum := sha256.Sum256(identity)
-	key := hex.EncodeToString(sum[:])
+	key := deploymentwake.Key(machine, route, f.Fingerprint)
 	msg := relayMsg{From: from, FromTitle: fromTitle, Tool: "deployment_failure", Text: text, At: now}
-	admitted, err := s.admitDeploymentWake(ctx, cfg, to, key, msg, now)
+	admitted, err := s.admitDeploymentWake(ctx, cfg, to, key, msg)
 	if err != nil {
 		return "", err
 	}
