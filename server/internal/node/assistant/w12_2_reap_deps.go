@@ -15,35 +15,32 @@ type SessionState struct {
 	isMain              bool
 	isLeader            bool
 	taskID              string
-	profileKnown        bool
-	discussion          bool
-	compactInstructions string
-	raw                 any
+	profileKnown   bool
+	discussion     bool
+	raw            any
 }
 
 // NewSessionState builds a session-state projection.
-func NewSessionState(found, segmentRetired, isMain, isLeader bool, taskID string, profileKnown, discussion bool, compactInstructions string, raw any) SessionState {
+func NewSessionState(found, segmentRetired, isMain, isLeader bool, taskID string, profileKnown, discussion bool, raw any) SessionState {
 	return SessionState{
-		found:               found,
-		segmentRetired:      segmentRetired,
-		isMain:              isMain,
-		isLeader:            isLeader,
-		taskID:              taskID,
-		profileKnown:        profileKnown,
-		discussion:          discussion,
-		compactInstructions: compactInstructions,
-		raw:                 raw,
+		found:          found,
+		segmentRetired: segmentRetired,
+		isMain:         isMain,
+		isLeader:       isLeader,
+		taskID:         taskID,
+		profileKnown:   profileKnown,
+		discussion:     discussion,
+		raw:            raw,
 	}
 }
 
-func (s SessionState) Found() bool                 { return s.found }
-func (s SessionState) SegmentRetired() bool        { return s.segmentRetired }
-func (s SessionState) IsMain() bool                { return s.isMain }
-func (s SessionState) IsLeader() bool              { return s.isLeader }
-func (s SessionState) TaskID() string              { return s.taskID }
-func (s SessionState) ProfileKnown() bool          { return s.profileKnown }
-func (s SessionState) Discussion() bool            { return s.discussion }
-func (s SessionState) CompactInstructions() string { return s.compactInstructions }
+func (s SessionState) Found() bool          { return s.found }
+func (s SessionState) SegmentRetired() bool { return s.segmentRetired }
+func (s SessionState) IsMain() bool         { return s.isMain }
+func (s SessionState) IsLeader() bool       { return s.isLeader }
+func (s SessionState) TaskID() string       { return s.taskID }
+func (s SessionState) ProfileKnown() bool   { return s.profileKnown }
+func (s SessionState) Discussion() bool     { return s.discussion }
 
 // Raw returns the original root sessionState value (nil when absent).
 func (s SessionState) Raw() any { return s.raw }

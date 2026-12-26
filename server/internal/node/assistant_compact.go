@@ -560,7 +560,7 @@ func (n *Node) assistantCompactCommand(id string) string {
 }
 func (n *Node) assistantCompactInstructions(id string) string {
 	if n.peer != nil {
-		if p := n.assistantContext(id).CompactInstructions; p != nil && *p != "" {
+		if p := n.assistantContext(id).CompactInstructions; p != nil {
 			return *p
 		}
 	}
