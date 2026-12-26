@@ -74,6 +74,7 @@ enum CalendarTool {
                 ),
                 source: .calendar,
                 confirmation: { args in changeConfirmation(args) },
+                refusal: { args in spanRefusal(args) },
                 run: { args in try await update(args) }
             ),
             PhoneTool(
@@ -92,6 +93,7 @@ enum CalendarTool {
                 ),
                 source: .calendar,
                 confirmation: { args in deleteConfirmation(args) },
+                refusal: { args in spanRefusal(args) },
                 run: { args in try await delete(args) }
             ),
         ]
@@ -114,8 +116,7 @@ enum CalendarTool {
 
         let store = EKEventStore()
         let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
-        var events = store.events(matching: predicate).filter { !$0.isDetached }
-        events.sort { $0.startDate < $1.startDate }
+        let events = listed(store.events(matching: predicate))
 
         let (picked, truncated) = Self.firstMatches(events, limit: limit) { event in
             query.map { Self.matches(event, query: $0) } ?? true
@@ -129,6 +130,13 @@ enum CalendarTool {
             "truncated": .bool(truncated),
             "events": .array(rows),
         ]))
+    }
+
+    /// What EventKit found in the window, earliest first, all of it. An occurrence changed on its own (`isDetached`)
+    /// stands in for the one it replaced: EventKit gives the series without that one, so keeping it repeats nothing and
+    /// leaving it out drops a real event. Its id is its own and names it without `occurrence_start`.
+    static func listed(_ found: [EKEvent]) -> [EKEvent] {
+        found.sorted { $0.startDate < $1.startDate }
     }
 
     /// The first `limit` items that pass `include`. `truncated` is true only when
@@ -256,7 +264,7 @@ enum CalendarTool {
     }
 
     static func create(_ args: JSONValue) async throws -> [ToolContent] {
-        try CalendarAccess.requireEvents()
+        try CalendarAccess.requireEvents(to: .add)
         guard let title = ToolArgs.string(args, "title") else {
             throw ToolFailure(.invalidArgument, "title is required")
         }
@@ -337,6 +345,23 @@ enum CalendarTool {
         }
     }
 
+    /// Why "this and all later ones" can't be asked of `target`; nil when it can. Taken from an occurrence that was
+    /// changed on its own, EventKit applies it to the later ones of the series too: they take its time, and one that
+    /// was moved to another day shifts them by days. Such an occurrence no longer says it repeats, so neither did the card.
+    static func spanRefusal(_ target: EventTarget, future: Bool) -> ToolFailure? {
+        guard target.detached, future else { return nil }
+        return ToolFailure(.invalidArgument, "\"\(target.title)\" is one occurrence of a repeating event that was changed on "
+            + "its own, so later ones can't be changed or deleted from it. Nothing was changed. Use span \"this\" for only this "
+            + "one, or pass an ordinary occurrence of the series (recurring: true in phone_calendar_events) with span \"future\"")
+    }
+
+    /// The same before the card (`PhoneTool.refusal`). Anything else that is wrong is left to the card and the write.
+    static func spanRefusal(_ args: JSONValue) -> ToolFailure? {
+        guard (try? parseSpan(args)) == .futureEvents, CalendarAccess.status().isUsable,
+              let event = try? target(args, in: EKEventStore()) else { return nil }
+        return spanRefusal(eventTarget(event), future: true)
+    }
+
     /// What a change does to an event, worked out before anything is written: the card shows it and `update` writes it.
     nonisolated struct EventChange: Equatable, Sendable {
         var title: String?
@@ -378,11 +403,14 @@ enum CalendarTool {
         var calendar: String?
         var location: String?
         var recurring: Bool
+        /// One occurrence of a repeating event that was changed on its own: EventKit says it does not repeat.
+        var detached = false
     }
 
     static func eventTarget(_ event: EKEvent) -> EventTarget {
         EventTarget(title: event.title ?? "", start: event.startDate, end: event.endDate, allDay: event.isAllDay,
-                    calendar: event.calendar?.title, location: event.location, recurring: event.hasRecurrenceRules)
+                    calendar: event.calendar?.title, location: event.location, recurring: event.hasRecurrenceRules,
+                    detached: event.isDetached)
     }
 
     static func update(_ args: JSONValue) async throws -> [ToolContent] {
@@ -390,6 +418,7 @@ enum CalendarTool {
         let store = EKEventStore()
         let event = try target(args, in: store)
         let span = try parseSpan(args)
+        if let refusal = spanRefusal(eventTarget(event), future: span == .futureEvents) { throw refusal }
         let change = try EventChange.parse(args, currentStart: event.startDate, currentEnd: event.endDate)
         if let title = change.title { event.title = title }
         if let location = change.location { event.location = location.isEmpty ? nil : location }
@@ -413,6 +442,7 @@ enum CalendarTool {
         let store = EKEventStore()
         let event = try target(args, in: store)
         let span = try parseSpan(args)
+        if let refusal = spanRefusal(eventTarget(event), future: span == .futureEvents) { throw refusal }
         let id = event.eventIdentifier ?? ""
         let title = event.title ?? ""
         let start = event.startDate ?? Date()
@@ -457,6 +487,9 @@ enum CalendarTool {
             lines.append(String(localized: "Invalid parameters; nothing will be changed."))
             return lines.joined(separator: "\n")
         }
+        if spanRefusal(target, future: future) != nil {
+            return (lines + scopeLines(target, future: future, deleting: false)).joined(separator: "\n")
+        }
         let allDay = change.allDay ?? target.allDay
         if let start = change.start, let end = change.end {
             let before = CardTime.range(target.start, target.end, allDay: target.allDay)
@@ -473,9 +506,7 @@ enum CalendarTool {
             let shown = String(notes.prefix(200))
             lines.append(notes.isEmpty ? String(localized: "Notes removed") : String(localized: "Notes replaced with: \(shown)"))
         }
-        if target.recurring {
-            lines.append(future ? String(localized: "This and all future occurrences") : String(localized: "Only this occurrence"))
-        }
+        lines += scopeLines(target, future: future, deleting: false)
         return lines.joined(separator: "\n")
     }
 
@@ -485,9 +516,20 @@ enum CalendarTool {
         var lines = [String(localized: "Delete event “\(title)”"),
                      CardTime.range(target.start, target.end, allDay: target.allDay)]
         if let calendar = target.calendar { lines.append(String(localized: "Calendar: \(calendar)")) }
-        if target.recurring {
-            lines.append(future ? String(localized: "This and all future occurrences") : String(localized: "Only this occurrence"))
-        }
+        lines += scopeLines(target, future: future, deleting: true)
         return lines.joined(separator: "\n")
+    }
+
+    /// Which occurrences the write reaches, as EventKit does it (docs/apple/phone-tools.md "Repeating events"): nothing
+    /// for an event that never repeated.
+    private static func scopeLines(_ target: EventTarget, future: Bool, deleting: Bool) -> [String] {
+        if spanRefusal(target, future: future) != nil {
+            return [String(localized: "This occurrence was changed on its own, so later ones can't be changed or deleted from it. Nothing will be changed.")]
+        }
+        guard target.recurring || target.detached else { return [] }
+        guard future else { return [String(localized: "Only this occurrence")] }
+        return [String(localized: "This and all future occurrences"),
+                deleting ? String(localized: "Later occurrences moved to another time are deleted too")
+                    : String(localized: "Later occurrences changed on their own keep those changes")]
     }
 }

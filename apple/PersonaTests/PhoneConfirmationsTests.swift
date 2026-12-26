@@ -5,6 +5,39 @@ import Testing
 /// The phone's writes ask one at a time and each answer counts once, for the one it names (#4456).
 @MainActor
 struct PhoneConfirmationsTests {
+    #if os(iOS)
+    /// The call screen covers the app's window, so the call's own window asks then; otherwise the app's does.
+    @Test func theCallScreensWindowAsksWhileItCoversTheApp() {
+        #expect(PhoneConfirmationHost.make(.screen) == .call)
+        for mode in [CallWindowMode.none, .bar, .refusal] {
+            #expect(PhoneConfirmationHost.make(mode) == .app, "\(mode)")
+        }
+    }
+    #endif
+
+    /// The call screen coming and going quickly: nobody asks until the last change is over, so the closing alert's late
+    /// dismissal finds no window it could deny for.
+    @Test func nobodyAsksWhileTheWindowsAreChanging() async {
+        let place = PhoneConfirmationPlace(handoff: .milliseconds(300))
+        #expect(place.host == .app)
+        place.move(to: .app)
+        #expect(place.host == .app, "no change, no wait")
+        for window in [PhoneConfirmationHost.call, .app, .call, .app] {
+            place.move(to: window)
+            #expect(place.host == nil)
+        }
+        await settled(place)
+        #expect(place.host == .app)
+        place.move(to: .call)
+        #expect(place.host == nil)
+        await settled(place)
+        #expect(place.host == .call)
+    }
+
+    private func settled(_ place: PhoneConfirmationPlace) async {
+        for _ in 0..<500 where place.host == nil { try? await Task.sleep(for: .milliseconds(10)) }
+    }
+
     /// Starts `ask` and waits until it is on screen or queued.
     private func asking(_ q: PhoneConfirmations, _ summary: String, answers: AnswerBox) {
         Task { @MainActor in answers.got[summary] = await q.ask(summary) }

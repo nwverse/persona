@@ -48,3 +48,31 @@ struct PhoneConfirmation: Identifiable, Equatable {
     /// How many are waiting behind the one on screen.
     var queued: Int { waiting.count }
 }
+
+/// The window that asks now. Nobody asks for a moment after it changes: SwiftUI says an alert was dismissed only once it
+/// is off the screen, and by then a call screen that came and went again had the same window asking, so the late word
+/// read as the user's Deny. An alert put up while the other one closes can also stay on the screen for good.
+@MainActor @Observable final class PhoneConfirmationPlace {
+    static let shared = PhoneConfirmationPlace()
+
+    /// nil: just changed, the last alert may still be closing.
+    private(set) var host: PhoneConfirmationHost? = .app
+    @ObservationIgnored private var next: PhoneConfirmationHost = .app
+    @ObservationIgnored private var settling: Task<Void, Never>?
+    @ObservationIgnored private let handoff: Duration
+
+    init(handoff: Duration = Theme.Motion.alertHandoff) { self.handoff = handoff }
+
+    /// `window` is the one in view from now on; it asks once the last change is `handoff` old.
+    func move(to window: PhoneConfirmationHost) {
+        guard window != next else { return }
+        next = window
+        host = nil
+        settling?.cancel()
+        settling = Task { [weak self, handoff] in
+            try? await Task.sleep(for: handoff)
+            guard !Task.isCancelled, let self else { return }
+            self.host = self.next
+        }
+    }
+}

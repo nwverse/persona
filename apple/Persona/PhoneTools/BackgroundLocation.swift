@@ -6,7 +6,7 @@ import UIKit
 
 // Location while Persona isn't open (#13200, docs/apple/phone-tools.md "Location when Persona isn't open"). With While
 // Using, iOS gives an app its location only while it is in use: in front, and a few seconds after it leaves. A silent
-// push that wakes Persona for `phone_location_current` later gets nothing. With Always, and while Persona holds a
+// push that wakes Persona for a location read later gets nothing. With Always, and while Persona holds a
 // `CLServiceSession(authorization: .always)` (WWDC24 10212: from iOS 18 Always is effective only while one is held), the
 // push-woken read takes its one fix as in front. The significant-change service lets iOS launch Persona again after the
 // phone moves about 500 m, when the app was ended; nothing it reports is kept or sent. No continuous updates and no
@@ -203,7 +203,8 @@ protocol BackgroundLocationSystem: AnyObject {
     /// Persona came to the front.
     func cameToFront() { considerOffer() }
 
-    /// A `phone_location_current` read failed while Persona was not in front with only While Using allowed.
+    /// A location read for a tool (`LocationTool.fix`: `phone_location_current`, or `phone_maps_search_nearby` around the
+    /// phone) failed while Persona was not in front with only While Using allowed.
     func noteRefusedInBackground() {
         guard !state.pending else { return }
         save { $0.pending = true }

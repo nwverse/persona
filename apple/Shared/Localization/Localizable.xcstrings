@@ -124553,6 +124553,52 @@
         }
       }
     },
+    "Later occurrences moved to another time are deleted too": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Later occurrences moved to another time are deleted too"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以后单独改过时间的也会一起删除"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "個別に時刻を変更した以降の回も削除されます"
+          }
+        }
+      }
+    },
+    "Later occurrences changed on their own keep those changes": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Later occurrences changed on their own keep those changes"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以后单独改过的日程保留各自的改动"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "個別に変更した以降の回は、その変更が残ります"
+          }
+        }
+      }
+    },
     "Later today [To-dos Answers]": {
       "extractionState": "manual",
       "localizations": {
@@ -260615,6 +260661,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "该模块在 Persona 服务器上处于关闭状态。"
+          }
+        }
+      }
+    },
+    "This occurrence was changed on its own, so later ones can't be changed or deleted from it. Nothing will be changed.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This occurrence was changed on its own, so later ones can't be changed or deleted from it. Nothing will be changed."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这一次单独改过，不能从它改动或删除以后的日程。不会做任何改动。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この回は個別に変更されているため、ここから以降の回を変更・削除することはできません。何も変更されません。"
           }
         }
       }

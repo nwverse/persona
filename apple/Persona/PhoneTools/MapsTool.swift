@@ -146,7 +146,7 @@ enum MapsTool {
             case .notDetermined: throw ToolFailure(.denied, "Location access has not been requested yet")
             case .unavailable: throw ToolFailure(.unavailable, "Location is not available on this device")
             }
-            center = try await OneShotLocation.fetch(timeout: 15)
+            center = try await LocationTool.fix()
             centerSource = "current_location"
         }
 
@@ -158,7 +158,7 @@ enum MapsTool {
         do {
             items = try await MKLocalSearch(request: request).start().mapItems
         } catch {
-            throw ToolFailure(.unavailable, "Apple Maps found nothing for \"\(query)\": \(error.localizedDescription)")
+            throw MapSearchFailure(error).toolFailure(query: query)
         }
         let rows = items.map { item -> (Double, JSONValue) in
             let place = item.placemark
@@ -265,6 +265,56 @@ enum MapsTool {
         return Output.json(Output.object(pairs))
     }
     #endif
+}
+
+/// Why an Apple Maps search gave no places (`phone_maps_search_nearby`, `phone_location_search`): only MapKit's own "no
+/// such place" means nothing is there. Anything else is a search that did not run, and the model must not tell the user
+/// that the place doesn't exist.
+nonisolated enum MapSearchFailure: Equatable, Sendable {
+    case nothing
+    case network
+    case throttled
+    case other(String)
+
+    init(_ error: any Error) {
+        if Self.isNetwork(error) {
+            self = .network
+            return
+        }
+        switch (error as? MKError)?.code {
+        case .placemarkNotFound: self = .nothing
+        case .serverFailure: self = .network
+        case .loadingThrottled: self = .throttled
+        default: self = .other(error.localizedDescription)
+        }
+    }
+
+    /// A URL loading failure, itself or under MapKit's error.
+    private static func isNetwork(_ error: any Error) -> Bool {
+        var next: NSError? = error as NSError
+        while let current = next {
+            if current.domain == NSURLErrorDomain { return true }
+            next = current.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return false
+    }
+
+    func toolFailure(query: String) -> ToolFailure {
+        switch self {
+        case .nothing:
+            ToolFailure(.unavailable, "Apple Maps found nothing for \"\(query)\".")
+        case .network:
+            ToolFailure(.unavailable, "The search for \"\(query)\" did not run: the phone could not reach Apple Maps "
+                + "(a network or server problem). This does not mean the place doesn't exist. Try again, or ask the "
+                + "user to check the phone's connection.")
+        case .throttled:
+            ToolFailure(.unavailable, "The search for \"\(query)\" did not run: Apple Maps is limiting this phone's "
+                + "searches for now. This does not mean the place doesn't exist. Try again in a minute.")
+        case .other(let reason):
+            ToolFailure(.unavailable, "The search for \"\(query)\" failed: \(reason) This does not mean the place "
+                + "doesn't exist.")
+        }
+    }
 }
 
 /// A route's line made short enough for the model to read and the chat to draw (`phone_maps_route`, #5544).

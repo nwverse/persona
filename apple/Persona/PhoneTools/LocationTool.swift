@@ -52,18 +52,7 @@ enum LocationTool {
         case .unavailable: throw ToolFailure(.unavailable, "此设备不支持定位 / Location is not available on this device") // i18n-ignore
         }
 
-        let location: CLLocation
-        do {
-            location = try await OneShotLocation.fetch(timeout: 15)
-        } catch {
-            #if os(iOS)
-            throw whileUsingRefusal(error, level: LocationAccess.level(), inFront: PhoneToolRegistry.inFront()) {
-                BackgroundLocation.shared.noteRefusedInBackground()
-            }
-            #else
-            throw error
-            #endif
-        }
+        let location = try await fix()
         let address = await reverseGeocode(location)
 
         var pairs: [(String, JSONValue?)] = [
@@ -76,6 +65,22 @@ enum LocationTool {
         ]
         if let address { pairs.append(("address", address)) }
         return Output.json(Output.object(pairs))
+    }
+
+    /// The phone's location for a tool. A read while Persona isn't open fails as if there were no signal or no
+    /// permission, so a failure goes through `whileUsingRefusal` before the model hears about it.
+    static func fix() async throws -> CLLocation {
+        do {
+            return try await OneShotLocation.fetch(timeout: 15)
+        } catch {
+            #if os(iOS)
+            throw whileUsingRefusal(error, level: LocationAccess.level(), inFront: PhoneToolRegistry.inFront()) {
+                BackgroundLocation.shared.noteRefusedInBackground()
+            }
+            #else
+            throw error
+            #endif
+        }
     }
 
     #if os(iOS)
@@ -101,7 +106,7 @@ enum LocationTool {
         do {
             found = try await find(query, limit: limit)
         } catch {
-            throw ToolFailure(.invalidArgument, "no place found for \"\(query)\": \(error.localizedDescription)")
+            throw MapSearchFailure(error).toolFailure(query: query)
         }
         let places = found.map { f -> JSONValue in
             Output.object([

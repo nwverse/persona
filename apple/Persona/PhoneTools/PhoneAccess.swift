@@ -79,13 +79,24 @@ enum CalendarAccess {
         return reminderStatus()
     }
 
-    static func requireEvents() throws {
-        switch status() {
-        case .granted, .limited: return
-        case .denied: throw ToolFailure(.denied, "日历 / Calendar") // i18n-ignore
-        case .notDetermined: throw ToolFailure(.denied, "日历尚未授权 / Calendar access has not been requested yet") // i18n-ignore
-        case .notNeeded: return
-        case .unavailable: throw ToolFailure(.unavailable, "此设备不支持日历 / Calendar is not available on this device") // i18n-ignore
+    /// What a calendar tool needs. iOS's Add Events Only (`.limited`) lets an app save a new event, but answers every
+    /// read with nothing and no error, so a read has to be refused here or the user looks free.
+    nonisolated enum EventUse: Sendable { case read, add }
+
+    static func requireEvents(to use: EventUse = .read) throws {
+        if let refusal = eventsRefusal(status(), to: use) { throw refusal }
+    }
+
+    /// Why `status` does not allow `use`; nil when it does.
+    static func eventsRefusal(_ status: PhoneAuthStatus, to use: EventUse) -> ToolFailure? {
+        switch status {
+        case .granted, .notNeeded: nil
+        case .limited:
+            use == .add ? nil : ToolFailure(.denied, "Calendar is set to Add Events Only, so Persona can add events but "
+                + "cannot read, change or delete them; it needs Full Access")
+        case .denied: ToolFailure(.denied, "日历 / Calendar") // i18n-ignore
+        case .notDetermined: ToolFailure(.denied, "日历尚未授权 / Calendar access has not been requested yet") // i18n-ignore
+        case .unavailable: ToolFailure(.unavailable, "此设备不支持日历 / Calendar is not available on this device") // i18n-ignore
         }
     }
 

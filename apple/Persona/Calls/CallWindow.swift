@@ -32,7 +32,9 @@ nonisolated enum CallWindowMode: Equatable, Sendable {
 
 /// What the window's SwiftUI root reads.
 @MainActor @Observable final class CallWindowState {
-    var mode: CallWindowMode = .none
+    var mode: CallWindowMode = .none {
+        didSet { PhoneConfirmationPlace.shared.move(to: .make(mode)) }
+    }
     /// The bar as drawn, in the window (for its touches and the room the pages under it get).
     @ObservationIgnored var barFrame: CGRect = .null {
         didSet { if barFrame != oldValue { changed?() } }
@@ -370,6 +372,8 @@ struct CallWindowRoot: View {
         .animation(reduceMotion ? Theme.Motion.state : Theme.Motion.callScreen, value: mode)
         .voiceUnavailableAlert(Binding(get: { mode == .refusal ? calls.refusal : nil }, set: { if $0 == nil { calls.refusal = nil } }),
                                model: model)
+        // A phone write asked for during the call (docs/apple/phone-tools.md "Confirmation flow").
+        .phoneConfirmationAlert(model.phoneConfirmations, in: .call)
         .modifier(CoverLook(model: model))
         .environment(model)
     }
