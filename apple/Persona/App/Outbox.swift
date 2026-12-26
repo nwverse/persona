@@ -415,8 +415,9 @@ extension AppModel {
     }
 
     /// A message the person just sent is written at once, not with the burst's one save 0.3 s later (`outboxWriter`): the app
-    /// killed in between came back without it, gone from the chat with nothing to send again. The main actor only lists what
-    /// waits; the encoding and the file are the cache queue's (`CacheWrites`).
+    /// killed in between came back without it, gone from the chat with nothing to send again. One that goes out right away is
+    /// written before its request anyway (`pendingDelivery`); one that waits for the connection was not. The main actor only
+    /// lists what waits; the encoding and the file are the cache queue's (`CacheWrites`).
     func saveSent() {
         saveOutbox()
         outboxWriter.flush()

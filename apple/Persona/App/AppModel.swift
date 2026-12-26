@@ -7602,7 +7602,7 @@ final class AppModel {
         let store = chat(key)
         store.pending.append(msg)
         store.beginSendFeedback(msg)
-        saveSent()
+        saveOutbox()
         let outcome = await sendPending(key, msg, clearDraft: clearDraft)
         let settled = settleSend(key, msg.id, outcome) ?? outcome
         if settled == .sent {
