@@ -133,7 +133,8 @@ final class HubLink: Identifiable {
         // Bind edits to the authenticated route that supplied the owner and revision.
         let client = placementAPI
         let placements = UIPlacementHello(features: hello.features, owner: hello.readOnly ? nil : hello.uiPlacementsOwner)
-        uiPlacements.hello(placements, write: { try await client.requestUIPlacements($0, hello: placements) }) {
+        uiPlacements.hello(placements, write: { try await client.requestUIPlacements($0, hello: placements) },
+                           readPlan: { try await client.requestUIPlacementPlan(scope: $0, source: $1, hello: placements) }) {
             try await client.requestUIPlacements(hello: placements)
         }
     }
@@ -426,6 +427,17 @@ extension APIClient {
             let view = privateManager == nil ? hello?.publicView : nil
             return try await request(patch == nil ? "GET" : "PATCH", path, query: view.map { ["view": $0] } ?? [:],
                                      body: patch, followRedirects: false)
+        } catch let error as APIError {
+            throw UIPlacementReader.HTTPFailure(status: error.status, code: error.code)
+        }
+    }
+
+    func requestUIPlacementPlan(scope: AppleUIPlacementScope, source: UIPlacementPlanSource,
+                                hello: UIPlacementHello?) async throws -> Data {
+        do {
+            return try await request("GET", UIPlacementHello.planPath,
+                                     query: UIPlacementHello.planQuery(scope: scope, source: source, hello: hello),
+                                     followRedirects: false)
         } catch let error as APIError {
             throw UIPlacementReader.HTTPFailure(status: error.status, code: error.code)
         }

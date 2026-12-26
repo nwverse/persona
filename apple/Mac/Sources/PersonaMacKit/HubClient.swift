@@ -236,6 +236,21 @@ public final class HubClient {
         }
     }
 
+    public func placementPlan(scope: AppleUIPlacementScope, source: UIPlacementPlanSource,
+                              hello: UIPlacementHello?) async throws -> Data {
+        do {
+            var comps = URLComponents()
+            comps.path = UIPlacementHello.planPath
+            comps.queryItems = UIPlacementHello.planQuery(scope: scope, source: source, hello: hello)
+                .sorted { $0.key < $1.key }
+                .map { URLQueryItem(name: $0.key, value: $0.value) }
+            guard let path = comps.string else { throw CocoaError(.coderInvalidValue) }
+            return try await call(.get, path)
+        } catch let HubError.http(status, code, _) {
+            throw UIPlacementReader.HTTPFailure(status: status, code: code)
+        }
+    }
+
     public func savedPrompts(for manager: UIPlacementManagerID) async throws -> [SavedPrompt] {
         var request = try request(.get, SavedPromptPlacement.libraryPath)
         request.setValue(manager.rawValue, forHTTPHeaderField: "X-Persona-Manager")

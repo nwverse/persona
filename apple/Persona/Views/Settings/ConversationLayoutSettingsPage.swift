@@ -16,18 +16,16 @@ struct ConversationLayoutSettingsPage: View {
         let editor = reader?.editor(in: ConversationHeaderPlacement.region.id)
         SettingsForm {
             Section {
-                if let reader, let editor {
-                    let plan = reader.recommendationUpdatePlan
-                    if editor.status == .ready, plan.available, !plan.changes.isEmpty,
-                       ignoredDigest(scope: scope) != plan.recommendationDigest {
-                        recommendationUpdateRow(plan: plan)
-                        Button {
-                            dismiss(plan.recommendationDigest, scope: scope)
-                        } label: {
-                            Text("Ignore This Version").lineLimit(1)
-                        }
-                        .accessibilityIdentifier("layout-recommendation-ignore")
+                if let reader, let editor, reader.planSupported, let plan = reader.recommendationPlan,
+                   editor.status == .ready, !plan.changes.isEmpty,
+                   ignoredDigest(scope: scope) != plan.planDigest {
+                    recommendationUpdateRow(plan: plan)
+                    Button {
+                        dismiss(plan.planDigest, scope: scope)
+                    } label: {
+                        Text("Ignore This Version").lineLimit(1)
                     }
+                    .accessibilityIdentifier("layout-recommendation-ignore")
                 }
                 if let reader, let editor, let undo = reader.protectedUndo {
                     protectedUndoRow(reader: reader, undo: undo, editor: editor)
@@ -136,7 +134,7 @@ struct ConversationLayoutSettingsPage: View {
         showRecommendationSheet = true
     }
 
-    private func recommendationUpdateRow(plan: UIPlacementRecommendationPlan) -> some View {
+    private func recommendationUpdateRow(plan: UIPlacementPlan) -> some View {
         let summary = summaryText(plan)
         return Button {
             expand()
@@ -169,11 +167,12 @@ struct ConversationLayoutSettingsPage: View {
         .accessibilityIdentifier("layout-recommendation-update")
     }
 
-    private func summaryText(_ plan: UIPlacementRecommendationPlan) -> String {
+    private func summaryText(_ plan: UIPlacementPlan) -> String {
         var parts = [String(localized: "\(plan.changes.count) changes"),
                      String(localized: "Ready to apply: \(plan.safeCount)")]
-        if plan.overrideCount > 0 {
-            parts.append(String(localized: "Custom settings kept: \(plan.overrideCount)"))
+        let customCount = plan.overrideCount + plan.dormantCount
+        if customCount > 0 {
+            parts.append(String(localized: "Custom settings kept: \(customCount)"))
         }
         return parts.joined(separator: " · ")
     }
