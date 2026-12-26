@@ -52,6 +52,23 @@ export interface WorkbenchLimitConfig {
   options: readonly number[];
   /** Effective count before any saved limit. `undefined` means every pinned item stays exposed. */
   defaultLimit?: number;
+  /**
+   * Client platforms that support this limit setting when narrower than `region.clients`.
+   * Omit when every platform in `region.clients` supports the limit setting.
+   */
+  clients?: readonly WorkbenchPlatform[];
+}
+
+export function limitConfigForScope(
+  region: WorkbenchRegionDef,
+  scope: string,
+): WorkbenchLimitConfig | undefined {
+  const cfg = region.limitConfig;
+  if (!cfg) return undefined;
+  if (!cfg.clients) return cfg;
+  const sep = scope.indexOf(":");
+  if (sep < 0) return cfg;
+  return cfg.clients.includes(scope.slice(0, sep) as WorkbenchPlatform) ? cfg : undefined;
 }
 
 /** Counts from zero (no exposed actions) through every registered action in the region. */
@@ -1106,10 +1123,6 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
     variants: [
       { id: "default", titleKey: "settings-ui-layout.variant_task_tray_default", descKey: "settings-ui-layout.variant_task_tray_default_desc", thumb: "standard" },
     ],
-    limitConfig: {
-      labelKey: "settings-ui-layout.adopt_field_limit",
-      options: actionLimitOptions(8),
-    },
     items: [
       { id: "core/conversation.task-tray-bar", titleKey: "settings-ui-layout.item_tray_bar", descKey: "settings-ui-layout.item_tray_bar_desc", icon: "layers", defaultVisibility: "pinned" },
       { id: "core/conversation.task-tray-needs", titleKey: "lib-state-labels.needs_you", descKey: "settings-ui-layout.item_tray_needs_desc", icon: "flag", defaultVisibility: "pinned" },
@@ -1879,6 +1892,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
     limitConfig: {
       labelKey: "settings-ui-layout.adopt_field_limit",
       options: actionLimitOptions(7),
+      clients: ["ios", "android", "harmony"],
     },
     items: [
       { id: "core/inbox.filters", titleKey: "settings-ui-layout.item_inbox_filters", descKey: "settings-ui-layout.item_inbox_filters_desc", icon: "filter", defaultVisibility: "pinned" },
@@ -1948,10 +1962,6 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
     variants: [
       { id: "default", titleKey: "settings-ui-layout.variant_overview_default", descKey: "settings-ui-layout.variant_overview_default_desc", thumb: "standard" },
     ],
-    limitConfig: {
-      labelKey: "settings-ui-layout.adopt_field_limit",
-      options: actionLimitOptions(1),
-    },
     items: [
       { id: "core/overview.follow-all", titleKey: "settings-ui-layout.item_overview_follow_all", descKey: "settings-ui-layout.item_overview_follow_all_desc", icon: "eye", defaultVisibility: "pinned" },
       {
@@ -1981,6 +1991,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
     limitConfig: {
       labelKey: "settings-ui-layout.adopt_field_limit",
       options: actionLimitOptions(2),
+      clients: ["ios", "android", "harmony"],
     },
     items: [
       { id: "core/tasks.board-find", titleKey: "settings-ui-layout.item_tasks_board_find", descKey: "settings-ui-layout.item_tasks_board_find_desc", icon: "search", defaultVisibility: "pinned" },

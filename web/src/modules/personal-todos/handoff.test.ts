@@ -4,7 +4,7 @@ import { addCatalogs, initI18n } from "../../i18n";
 import { ApiError } from "../../lib/api";
 import { startConversation } from "../../lib/assistant-start";
 import { machineID, sessionID } from "../../lib/ids-wire";
-import { adoptConversation, outboxEntry, queueToSession, retryOutboxEntry, type OutboxEntry } from "../../lib/outbox";
+import { adoptConversation, outboxEntry, outboxWentIn, queueToSession, retryOutboxEntry, type OutboxEntry } from "../../lib/outbox";
 import { refreshAssistant } from "../../lib/store";
 import {
   handoffPersonalTodoToMain,
@@ -27,6 +27,7 @@ vi.mock("../../lib/outbox", async (original) => ({
   adoptConversation: vi.fn(),
   noteSent: vi.fn(),
   outboxEntry: vi.fn(),
+  outboxWentIn: vi.fn(() => false),
   queueToSession: vi.fn(),
   retryOutboxEntry: vi.fn(),
 }));
@@ -223,6 +224,24 @@ describe("personal-todos handoff queue reliability", () => {
 
     expect(queueToSession).toHaveBeenCalledTimes(1);
     expect(retryOutboxEntry).toHaveBeenCalledWith("m1", "conv-1", "ob-3");
+  });
+
+  it("sends nothing again on retry when the outbox entry is gone because the message went in", async () => {
+    vi.mocked(queueToSession).mockReturnValueOnce({ id: "ob-in", sent: Promise.resolve(false) });
+    vi.mocked(outboxEntry).mockReturnValue(undefined);
+    vi.mocked(retryOutboxEntry).mockReturnValueOnce({ id: "ob-in", sent: Promise.resolve(true) });
+    const id = queuePersonalTodoHandOff(
+      { item: makeTodo({ id: "pt-went-in" }), manager: "assistant" },
+      { kind: "agent", machine_id: machineID("m1"), session_id: sessionID("agent-1"), title: "", machine: "Mac" },
+      { text: "Follow up" },
+      true,
+    );
+    await vi.waitFor(() => expect(personalTodoHandOffs.snapshot()[0]?.phase).toBe("failed"));
+    vi.mocked(outboxWentIn).mockReturnValueOnce(true); // its receipt was read meanwhile
+    personalTodoHandOffs.retry(id);
+    await vi.waitFor(() => expect(personalTodoHandOffs.snapshot()[0]?.phase).toBe("sent"));
+    expect(retryOutboxEntry).toHaveBeenCalledWith("m1", "agent-1", "ob-in");
+    expect(queueToSession).toHaveBeenCalledTimes(1);
   });
 
   it("prunes attempts, outboxIds, and places when settled jobs are dismissed", async () => {

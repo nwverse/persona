@@ -8576,7 +8576,12 @@
             },
             "ios:compact": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
@@ -8584,7 +8589,12 @@
             },
             "ios:regular": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
@@ -11549,7 +11559,12 @@
             },
             "ios:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "pinned",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "pinned"
@@ -11791,8 +11806,8 @@
           "released": {
             "count_rule": "overflow",
             "order": [
-              "core/agents.directory-search",
-              "core/agents.directory-filters"
+              "core/agents.directory-filters",
+              "core/agents.directory-search"
             ]
           },
           "recommended": {
@@ -12914,7 +12929,12 @@
             },
             "ios:compact": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
@@ -12922,7 +12942,12 @@
             },
             "ios:regular": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
@@ -13099,7 +13124,12 @@
             },
             "ios:compact": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
@@ -13107,7 +13137,12 @@
             },
             "ios:regular": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
@@ -13189,7 +13224,12 @@
             },
             "ios:compact": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
@@ -13197,7 +13237,12 @@
             },
             "ios:regular": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
@@ -13666,7 +13711,12 @@
             },
             "ios:compact": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
@@ -13674,7 +13724,12 @@
             },
             "ios:regular": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
