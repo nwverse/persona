@@ -168,7 +168,7 @@ func Build(in assistantwire.OverviewDigestInput) assistantwire.OverviewDigest {
 		if !it.Open || superseded[it.ID] {
 			continue
 		}
-		key, _ := clusterKey(it, axis)
+		key := clusterKey(&it, axis)
 		pri, score := scoreItem(it, now, childCounts[string(it.ID)])
 		if score <= 0 {
 			continue
@@ -208,6 +208,7 @@ func Build(in assistantwire.OverviewDigestInput) assistantwire.OverviewDigest {
 	d.TopN = topN
 
 	d.Clusters = buildClusters(in.Items, axis, now, in.CategoryNames, in.DirectionNames, clusterScore, allCandidates)
+	d.HasNamedClusters = new(hasNamedClusters(in.Items))
 
 	d.Totals = &assistantwire.OverviewDigestTotals{
 		Items:             len(in.Items),
@@ -497,23 +498,36 @@ func reason(code string, params *assistantwire.OverviewReasonParams) assistantwi
 	return assistantwire.OverviewReason{Code: code, Params: params}
 }
 
+// An ungrouped category can still have a project or direction. Check the same rows as buildClusters
+// so clients can keep the switch available without requesting a digest for each axis.
+func hasNamedClusters(items []assistantwire.OverviewDigestItem) bool {
+	for i := range items {
+		for _, axis := range [...]string{AxisCategory, AxisDirection, AxisProject} {
+			if clusterKey(&items[i], axis) != ClusterUngrouped {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // clusterKey resolves an item's group key on the axis. The label is resolved separately with the name maps.
-func clusterKey(it assistantwire.OverviewDigestItem, axis string) (string, string) {
+func clusterKey(it *assistantwire.OverviewDigestItem, axis string) string {
 	switch axis {
 	case AxisDirection:
 		if d := strings.TrimSpace(string(it.DirectionID)); d != "" {
-			return d, ""
+			return d
 		}
 	case AxisProject:
 		if p := strings.TrimSpace(it.Project); p != "" {
-			return p, p
+			return p
 		}
 	default:
 		if c := strings.TrimSpace(string(it.CategoryID)); c != "" {
-			return c, ""
+			return c
 		}
 	}
-	return ClusterUngrouped, ""
+	return ClusterUngrouped
 }
 
 func clusterLabel(key, axis string, categoryNames, directionNames map[string]string) string {
@@ -563,8 +577,8 @@ func buildClusters(items []assistantwire.OverviewDigestItem, axis string, now ti
 		return g
 	}
 	for i := range items {
-		it := items[i]
-		key, _ := clusterKey(it, axis)
+		it := &items[i]
+		key := clusterKey(it, axis)
 		g := ensure(key)
 		g.cluster.Total++
 		if it.BoardBucket == string(assistantwire.TodoBoardSectionKeyNeedsYou) {

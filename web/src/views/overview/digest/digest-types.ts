@@ -72,6 +72,8 @@ export interface OverviewDigest {
   axis?: string;
   top_n?: DigestPriorityItem[];
   clusters?: DigestCluster[];
+  /** Any grouping has a named cluster, including project history. Older managers omit this. */
+  has_named_clusters?: boolean;
   totals?: DigestTotals;
 }
 

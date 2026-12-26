@@ -66,6 +66,9 @@ type OverviewDigest struct {
 	TopN []OverviewPriorityItem `json:"top_n,omitempty"`
 	// Clusters are the theme groups on Axis, ordered by urgency then key.
 	Clusters []OverviewCluster `json:"clusters,omitempty"`
+	// HasNamedClusters reports whether any axis has a group other than Ungrouped, including closed items.
+	// Older managers only report the requested axis.
+	HasNamedClusters *bool `json:"has_named_clusters,omitempty"`
 	// Totals are the population counts behind the digest.
 	Totals *OverviewDigestTotals `json:"totals,omitempty"`
 }

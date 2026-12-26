@@ -123,10 +123,13 @@ export function OverviewDigest() {
   }, []);
 
   const topN = topNOf(digest);
-  const allClusters = clustersOf(digest);
+  const axisClusters = clustersOf(digest);
+  const hasGroups = axisClusters.some((c) => c.key !== CLUSTER_UNGROUPED);
+  // Older managers only return the selected axis. Keep a way back after leaving Category.
+  const showClusterSection = axisClusters.length > 0 && (digest?.has_named_clusters ?? (hasGroups || axis !== "category"));
+  const allClusters = hasGroups ? axisClusters : [];
   const historical = axis === "project" ? allClusters.filter((cluster) => (cluster.open ?? cluster.total) === 0) : [];
   const clusters = axis === "project" && !showHistory ? allClusters.filter((cluster) => (cluster.open ?? cluster.total) > 0) : allClusters;
-  const chartsSuppressed = axis !== "project" && clusters.length === 1 && clusters[0]?.key === CLUSTER_UNGROUPED;
   const selected = useMemo(
     () => clusters.find((c) => c.key === selectedKey) ?? clusters[0] ?? null,
     [clusters, selectedKey],
@@ -218,7 +221,7 @@ export function OverviewDigest() {
             </ol>
           )}
 
-          {allClusters.length > 0 && (
+          {showClusterSection && (
             <div className="mt-8">
               <div className="mb-3 flex flex-wrap items-center gap-3">
                 <h3 className="text-meta font-semibold text-ink-2">{t("overview-digest.clusters_title")}</h3>
@@ -274,7 +277,7 @@ export function OverviewDigest() {
                   );
                 })}
               </div>
-              {selected && !chartsSuppressed && <div className="mt-4"><DigestClusterCharts cluster={selected} labels={chartLabels} /></div>}
+              {selected && <div className="mt-4"><DigestClusterCharts cluster={selected} labels={chartLabels} /></div>}
             </div>
           )}
         </>
