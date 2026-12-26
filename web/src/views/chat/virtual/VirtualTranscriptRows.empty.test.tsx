@@ -123,6 +123,21 @@ describe("a row that draws nothing", () => {
     expect(between()).toBe(TRANSCRIPT_ROW_GAP);
   });
 
+  it("stays empty at a width it had a card at before", () => {
+    size.b = TALL;
+    draw();
+    bucket = 9;
+    draw();
+    draw(null);
+    resize(0);
+    wait(400);
+    act(() => root.unmount());
+    root = createRoot(scroller.firstElementChild!);
+    bucket = 12;
+    draw(null);
+    expect(between()).toBe(TRANSCRIPT_ROW_GAP);
+  });
+
   it("is the row it was when rows came before it meanwhile", () => {
     size.b = 0;
     draw(null);

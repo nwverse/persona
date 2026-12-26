@@ -104,6 +104,7 @@ test("a card whose code is still loading keeps its place", async ({ page }) => {
   });
   const kept = await room();
   expect(kept).toBeGreaterThan(40);
+  expect(await card.evaluate((el) => el.getBoundingClientRect().height), "its code is held back").toBe(0);
   for (let i = 0; i < 25; i++) { // past the second after which an empty row closes
     expect(await room()).toBe(kept);
     await page.waitForTimeout(80);

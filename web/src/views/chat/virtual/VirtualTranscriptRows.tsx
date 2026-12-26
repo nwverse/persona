@@ -270,9 +270,9 @@ export function VirtualTranscriptRows({
   const estimateSize = useCallback((index: number) => {
     const row = rowsRef.current[index];
     if (!row) return 0;
+    if (getMeasuredHeight(emptyRowKey(row, measurementRef.current)) === 0) return slotOf(0); // before what it measured at another width
     const cached = preview.get(row.key) ?? getMeasuredHeight(keysRef.current[index]!);
     if (cached !== undefined) return slotOf(cached);
-    if (getMeasuredHeight(emptyRowKey(row, measurementRef.current)) === 0) return slotOf(0);
     if (row.segment) {
       // Short chats and measured rows never need to rebuild a segment's work groups for an estimate.
       return Math.max(1, row.estimate ?? estimateSegmentHeight(row.segment.seg, row.segment.collaborationRoles));
