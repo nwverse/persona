@@ -55,6 +55,17 @@ func (r *OpeningRecord) WithSkillList(list string) *OpeningRecord {
 	return next
 }
 
+// LacksTools reports whether r is frozen and still waits for its conversation's first tool list.
+func (r *OpeningRecord) LacksTools() bool { return r.Frozen() && r.toolList == "" }
+
+// RecordTools returns r holding list when r lacks one and is still the revision the list was offered against.
+func (r *OpeningRecord) RecordTools(offered *OpeningRecord, list, digest string) (next *OpeningRecord, changed bool) {
+	if !r.LacksTools() || r.Revision() != offered.Revision() {
+		return r, false
+	}
+	return r.WithToolList(list, digest), true
+}
+
 // Refreshes reports whether next replaces stored after a compaction (a later revision of an existing record).
 func (r *OpeningRecord) Refreshes(stored *OpeningRecord) bool {
 	return stored != nil && r.Revision() > stored.Revision()
@@ -75,13 +86,17 @@ type listedTools struct {
 // Offer answers a tools/list with the document to advertise. stored is the conversation's persisted record and starting
 // the one its process was started on, when that is newer or not persisted yet. A conversation with a record gets the
 // list captured first, whatever offered holds now; pinned is false without one (a conversation from before the record,
-// one that had no message yet, a warm spare), whose list keeps following the catalog. An empty offered only asks what
+// a warm spare) and while awaiting its first message, since nothing reached the model yet; such a list keeps following
+// the catalog. An empty offered only asks what
 // is pinned already.
-func (l *ListedTools) Offer(id string, stored, starting *OpeningRecord, offered string) (list string, pinned bool) {
+func (l *ListedTools) Offer(id string, stored, starting *OpeningRecord, awaiting bool, offered string) (list string, pinned bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if kept := l.lists[id]; kept.pinned {
 		return kept.list, true
+	}
+	if awaiting {
+		stored, starting = nil, nil
 	}
 	record := stored
 	if starting.Revision() > stored.Revision() {
@@ -115,24 +130,25 @@ func (l *ListedTools) Drop(id string) {
 	delete(l.lists, id)
 }
 
-// RuntimeOpening is what a runtime with caps.opening_record is told of a conversation's opening record beside
+// runtimeOpening is what a runtime with caps.opening_record is told of a conversation's opening record beside
 // supervision_instructions: a new revision makes it load the session again, so its MCP servers list the current tools,
 // and HideSkills are the skill directories the record already lists, which it keeps out of its own listing.
-type RuntimeOpening struct {
+type runtimeOpening struct {
 	Revision   int64    `json:"revision"`
 	HideSkills []string `json:"hide_skills,omitempty"`
 }
 
-// OpeningForRuntime is the RuntimeOpening of record r for a conversation in cwd, nil without a record.
-func OpeningForRuntime(r *OpeningRecord, cwd string) *RuntimeOpening {
-	if r == nil {
-		return nil
+// ApplyRuntimeOpening tells a runtime that takes it (told) of record r in turn, for a conversation in cwd. Without a
+// record it is told nothing.
+func ApplyRuntimeOpening(told bool, turn map[string]any, r *OpeningRecord, cwd string) {
+	if !told || r == nil {
+		return
 	}
-	opening := &RuntimeOpening{Revision: r.Revision()}
+	opening := runtimeOpening{Revision: r.Revision()}
 	if r.SkillList() != "" {
 		opening.HideSkills = sharedSkillDirs(cwd)
 	}
-	return opening
+	turn["opening"] = opening
 }
 
 // WithRuntimeSkills returns r holding the skills cwd offers now. Without them (none there, or an unreadable directory,

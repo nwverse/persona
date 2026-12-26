@@ -84,9 +84,9 @@ func TestMCPSchemaStaleResumesOnlyWhenIdle(t *testing.T) {
 	id := send("")
 	p := f.proc(id)
 	writeFakeClaudeTranscript(t, f.n, id)
-	send(id)
 	checkKept := func() {
 		t.Helper()
+		send(id)
 		if f.proc(id) != p || !p.alive() || p.startupCatalog() != "first" {
 			t.Fatal("active process replaced or marked current")
 		}
@@ -94,22 +94,18 @@ func TestMCPSchemaStaleResumesOnlyWhenIdle(t *testing.T) {
 	checkKept()
 	manual := func(on bool) { p.mu.Lock(); p.manual = on; p.mu.Unlock() }
 	f.fh.setCatalog("second", nil)
-	send(id)
 	checkKept()
 	f.n.contextCompacted(id)
 	manual(true)
-	send(id)
 	checkKept()
 	manual(false)
 	// Work begins during the RPC, after the initial idle check.
 	f.fh.setCatalog("second", func() { manual(true) })
-	send(id)
 	checkKept()
 	manual(false)
 	// A live hook is only visible to stopSettled's final check.
 	leave := make(chan func(), 1)
 	f.fh.setCatalog("second", func() { leave <- f.n.hookFlights.enter(id) })
-	send(id)
 	checkKept()
 	select {
 	case release := <-leave:

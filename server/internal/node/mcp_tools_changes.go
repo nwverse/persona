@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"net"
@@ -40,10 +41,11 @@ func (n *Node) launchCatalog(ctx context.Context, id, cwd, set string, guest, cl
 func (n *Node) localAssistantProc(id string) *assistantProc {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if p := n.processes.Session(id); p != nil {
-		return p
-	}
-	if p := n.processes.Provisional(id); p != nil {
+	return n.localAssistantProcLocked(id)
+}
+
+func (n *Node) localAssistantProcLocked(id string) *assistantProc {
+	if p := cmp.Or(n.processes.Session(id), n.processes.Provisional(id)); p != nil {
 		return p
 	}
 	if p := n.spare; p != nil && p.id == id {
@@ -60,29 +62,20 @@ func (n *Node) openingTools(id string, rt *runtimeConn, offered string) (list st
 	if st.Guest != nil || st.Visitor {
 		return "", false
 	}
-	if st.AwaitingFirstMessage {
-		st.Opening = nil // nothing was sent to the model yet: the first message records the list it goes out with
-	}
 	digest := ""
 	if rt != nil {
-		list, pinned = rt.toolLists.Offer(id, st.Opening, nil, offered)
+		list, pinned = rt.toolLists.Offer(id, st.Opening, nil, st.AwaitingFirstMessage, offered)
 	} else if p := n.localAssistantProc(id); p != nil {
 		p.mu.Lock()
 		starting := p.model.opening
 		digest = p.catalogDigest
 		p.mu.Unlock()
-		if st.AwaitingFirstMessage {
-			starting = nil
-		}
-		list, pinned = p.toolLists.Offer("", st.Opening, starting, offered)
+		list, pinned = p.toolLists.Offer("", st.Opening, starting, st.AwaitingFirstMessage, offered)
 	}
-	if pinned && st.Opening.Frozen() && st.Opening.ToolList() == "" {
-		n.state.update(id, func(cur *sessionState) bool {
-			if cur.Opening.Revision() != st.Opening.Revision() || !cur.Opening.Frozen() || cur.Opening.ToolList() != "" {
-				return false
-			}
-			cur.Opening = cur.Opening.WithToolList(list, digest)
-			return true
+	if pinned && !st.AwaitingFirstMessage && st.Opening.LacksTools() {
+		n.state.update(id, func(cur *sessionState) (changed bool) {
+			cur.Opening, changed = cur.Opening.RecordTools(st.Opening, list, digest)
+			return changed
 		})
 	}
 	return list, pinned
@@ -91,21 +84,21 @@ func (n *Node) openingTools(id string, rt *runtimeConn, offered string) (list st
 // offerOpeningTools answers mcp.opening_list: a conversation's MCP server sends the list it is about to advertise and
 // advertises the one it gets back. Only the owner's own conversations have one, decided by the calling process as for
 // mcp.tools; for anyone else, and on an older node, the server keeps the list it worked out.
-func (n *Node) offerOpeningTools(ctx context.Context, c net.Conn, req sockRequest) assistantwire.MCPOpeningList {
+func (n *Node) offerOpeningTools(ctx context.Context, c net.Conn, req sockRequest) (reply assistantwire.MCPOpeningList) {
 	if n.awaitStateLoaded(ctx) != nil || n.closedRuntimeWorkerCaller(c) || req.Guest || n.guestCaller(c) {
-		return assistantwire.MCPOpeningList{}
+		return reply
 	}
 	id, assistant, rt := n.mcpSession(c, req)
 	id = n.canonicalAssistantSession(id)
-	if guest, _, _, _, _ := n.guestSessionInfo(id, ""); guest || !assistant || rt != nil && (n.runtimeCallerImpersonates(c, rt, id) || n.runtimeCallerImpersonates(c, rt, req.SessionID)) {
-		return assistantwire.MCPOpeningList{}
+	guest, _, _, _, _ := n.guestSessionInfo(id, "")
+	if guest || !assistant || rt != nil && (n.runtimeCallerImpersonates(c, rt, id) || n.runtimeCallerImpersonates(c, rt, req.SessionID)) {
+		return reply
 	}
 	var in assistantwire.MCPOpeningList
-	if json.Unmarshal(req.Input, &in) != nil || in.List == "" {
-		return assistantwire.MCPOpeningList{}
+	if json.Unmarshal(req.Input, &in) == nil && in.List != "" {
+		reply.List, reply.Pinned = n.openingTools(id, rt, in.List)
 	}
-	list, pinned := n.openingTools(id, rt, in.List)
-	return assistantwire.MCPOpeningList{List: list, Pinned: pinned}
+	return reply
 }
 
 // withListedTools puts the list the conversation's process runs with into a record about to be persisted without one.

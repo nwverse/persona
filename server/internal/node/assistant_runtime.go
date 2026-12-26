@@ -431,10 +431,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	// Fold the effective opening (deferred revisions included) into the execution the warm circuit binds.
 	execMeta.Execution = nodeassistant.EffectiveCacheWarmExecution(execMeta.Execution, policy, style, customPrompt)
 	execMeta.Execution.FixedInstructions = effFixed
-	opening := nextOpening
-	if opening == nil {
-		opening = st.Opening // no record, or a refresh put off until the runtime is idle
-	}
+	opening := cmp.Or(nextOpening, st.Opening) // the stored one: no record, or a refresh put off until the runtime is idle
 	system := nodeassistant.JoinOpeningSystemLayer(effFixed, policy, style, customPrompt, opening.SkillList())
 	rotates := runtimePolicyRotates(h.supervisionPolicyRotates(), supportsPolicy && !noOwnerData && id != "" && known, system,
 		nodeassistant.JoinOpeningSystemLayer(prevFixed, prevPolicy, st.StyleInstructions, st.SystemPrompt, st.Opening.SkillList()))
@@ -536,12 +533,8 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		writeboundary.ApplyRuntimeProfile(turn, writeProfile, h.supportsWriteProfiles())
 	}
 	standing := !noOwnerData && origin != originInbox && h.standingMemory()
-	runtimeOpening := func(turn map[string]any, r *nodeassistant.OpeningRecord) {
-		if told := nodeassistant.OpeningForRuntime(r, cwd); told != nil && h.openingRecord() && !noOwnerData && origin != originInbox {
-			turn["opening"] = told
-		}
-	}
-	runtimeOpening(turn, opening)
+	tellOpening := !noOwnerData && origin != originInbox && h.openingRecord()
+	nodeassistant.ApplyRuntimeOpening(tellOpening, turn, opening, cwd)
 	firstMemory := runtimeextras.ApplyRuntimeMemory(turn, memDir, standing)
 	if environment != nil {
 		turn["env"] = environment
@@ -572,7 +565,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			startParams["session_id"] = newIDFrom(ctx)
 		}
 		runtimeextras.CopyStartMemory(startParams, turn)
-		runtimeOpening(startParams, opening)
+		nodeassistant.ApplyRuntimeOpening(tellOpening, startParams, opening, cwd)
 		if main && isAgy {
 			writeboundary.ApplyRuntimeProfile(startParams, writeProfile, h.supportsWriteProfiles())
 		}
@@ -1054,7 +1047,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		h.writeSandboxed.Delete(id)
 	}
 	if refreshed && nextOpening != nil {
-		h.toolLists.Drop(id) // the runtime loads the session again (RuntimeOpening): its MCP servers list the current tools
+		h.toolLists.Drop(id) // the runtime loads the session again (runtimeOpening): its MCP servers list the current tools
 	}
 	finishAgy := n.runtimes.agyWorkBegin(h, "session.send", id)
 	err := telemetry.NodeSendOf(ctx).Runtime(&said, func() error { return h.peer.Call(cctx, "session.send", params, &said) })
@@ -1062,7 +1055,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		// The runtime still works although its row did not say so: send on the running policy without advancing opening.
 		policy, style, customPrompt, revisionDeferred, nextOpening = prevPolicy, st.StyleInstructions, st.SystemPrompt, true, nil
 		params["supervision_instructions"] = nodeassistant.JoinOpeningSystemLayer(prevFixed, policy, style, customPrompt, st.Opening.SkillList())
-		runtimeOpening(params, st.Opening)
+		nodeassistant.ApplyRuntimeOpening(tellOpening, params, st.Opening, cwd)
 		n.logf("assistant %s: the runtime refused a revised supervision policy text for the same role (%s) while it works: sent again on the current text", short(id), role)
 		if cerr := checkAssistantSendRO(requestedSendMode); cerr != nil {
 			finishAgy(cerr, false)

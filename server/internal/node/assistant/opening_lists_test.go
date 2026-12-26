@@ -45,7 +45,7 @@ func TestOpeningListsRapidInvariants(t *testing.T) {
 		_, stored := CaptureOpening(false, NewOpeningInputs("fixed", "", "", "", ""))
 		stored = stored.WithSkillList("skills 1")
 		process := &ListedTools{}
-		first, pinned := process.Offer("", nil, stored, catalog(version))
+		first, pinned := process.Offer("", nil, stored, false, catalog(version))
 		if !pinned {
 			t.Fatalf("a new conversation's first list is not kept")
 		}
@@ -60,7 +60,7 @@ func TestOpeningListsRapidInvariants(t *testing.T) {
 				if stored.NeedsRefresh() && process.List("") == "" {
 					continue // no process between a restart and the send that refreshes the record
 				}
-				if got, _ := process.Offer("", stored, nil, catalog(version)); got != first {
+				if got, _ := process.Offer("", stored, nil, false, catalog(version)); got != first {
 					t.Fatalf("reconnect advertises %q, want %q", got, first)
 				}
 			case "restart":
@@ -68,10 +68,10 @@ func TestOpeningListsRapidInvariants(t *testing.T) {
 				if stored.NeedsRefresh() {
 					continue // the next send starts its process
 				}
-				if got, _ := process.Offer("", stored, nil, ""); got != first {
+				if got, _ := process.Offer("", stored, nil, false, ""); got != first {
 					t.Fatalf("restart knows %q, want %q", got, first)
 				}
-				if got, _ := process.Offer("", stored, nil, catalog(version)); got != first {
+				if got, _ := process.Offer("", stored, nil, false, catalog(version)); got != first {
 					t.Fatalf("restart advertises %q, want %q", got, first)
 				}
 			case "older node":
@@ -85,7 +85,7 @@ func TestOpeningListsRapidInvariants(t *testing.T) {
 				}
 				if next.Refreshes(stored) {
 					next, process = next.WithSkillList(fmt.Sprintf("skills %d", version)), &ListedTools{}
-					first, _ = process.Offer("", stored, next, catalog(version))
+					first, _ = process.Offer("", stored, next, false, catalog(version))
 					if first != catalog(version) {
 						t.Fatalf("after a compaction %q is advertised, want the current %q", first, catalog(version))
 					}
@@ -107,16 +107,19 @@ func TestOpeningListsRapidInvariants(t *testing.T) {
 func TestListsWithoutARecordFollowTheCatalog(t *testing.T) {
 	var process ListedTools
 	for _, offered := range []string{"one", "two"} {
-		if list, pinned := process.Offer("", nil, nil, offered); list != offered || pinned {
+		if list, pinned := process.Offer("", nil, nil, false, offered); list != offered || pinned {
 			t.Fatalf("offered %q: %q, pinned %t", offered, list, pinned)
 		}
 	}
 	_, record := CaptureOpening(false, OpeningInputs{})
-	if list, _ := process.Offer("", record, nil, ""); list != "" {
+	if list, _ := process.Offer("", record, nil, false, ""); list != "" {
 		t.Fatalf("a record without a list answers %q", list)
 	}
 	if got := record.WithToolList(process.List(""), "").ToolList(); got != "two" {
 		t.Fatalf("recorded %q, want the list last advertised", got)
+	}
+	if list, pinned := process.Offer("", record, record, true, "before any message"); list != "before any message" || pinned {
+		t.Fatalf("a list no model saw is kept: %q, %t", list, pinned)
 	}
 	if isolated := PersistOpening(record, record.WithToolList("owner's", ""), true); isolated != nil {
 		t.Fatalf("a guest or visitor keeps a record: %+v", isolated)
@@ -175,17 +178,22 @@ func TestRuntimeSkillListIsFrozenAndHidesTheSharedOnes(t *testing.T) {
 	if got := WithRuntimeSkills(storeAsJSONB(t, record), cwd, t.Logf).SkillList(); got != first {
 		t.Fatalf("the list changed under an open conversation:\n%s", got)
 	}
-	hidden := OpeningForRuntime(record, cwd).HideSkills
+	told := func(r *OpeningRecord) any {
+		turn := map[string]any{}
+		ApplyRuntimeOpening(true, turn, r, cwd)
+		return turn["opening"]
+	}
+	hidden := told(record).(runtimeOpening).HideSkills
 	for _, name := range []string{"alpha", "gamma", "manual"} {
 		if !slices.Contains(hidden, filepath.Join(root, name)) {
 			t.Fatalf("%s is not hidden: %v", name, hidden)
 		}
 	}
 	_, plain := CaptureOpening(false, OpeningInputs{})
-	if told := OpeningForRuntime(plain, cwd); told == nil || told.HideSkills != nil {
-		t.Fatalf("a record without a skill list hides skills: %+v", told)
+	if got, ok := told(plain).(runtimeOpening); !ok || got.HideSkills != nil {
+		t.Fatalf("a record without a skill list hides skills: %+v", got)
 	}
-	if OpeningForRuntime(nil, cwd) != nil {
+	if told(nil) != nil {
 		t.Fatal("a conversation without a record is told of one")
 	}
 }

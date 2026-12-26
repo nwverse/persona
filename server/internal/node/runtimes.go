@@ -120,7 +120,7 @@ type runtimeHello struct {
 		// SupervisionPolicyRotates: a changed policy moves to a new native session with no model-side context (OpenCode
 		// 2.x keeps only creation-time instructions); node resends full context plus compaction recovery.
 		SupervisionPolicyRotates bool `json:"supervision_policy_rotates,omitempty"`
-		// OpeningRecord: takes the opening parameter beside supervision_instructions (nodeassistant.RuntimeOpening).
+		// OpeningRecord: takes the opening parameter beside supervision_instructions (nodeassistant.ApplyRuntimeOpening).
 		OpeningRecord bool `json:"opening_record,omitempty"`
 		// InboxPolicy: the built-in companion enforces Persona Inbox origin attestation/isolation before tools/turns on origin:inbox.
 		InboxPolicy bool `json:"inbox_policy,omitempty"`
