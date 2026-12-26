@@ -101,4 +101,3 @@ func TestAssistantStderrLongLineDoesNotBlockWait(t *testing.T) {
 		t.Fatal("stderr reader did not drain the long line")
 	}
 }
-
