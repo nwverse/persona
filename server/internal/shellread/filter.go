@@ -9,6 +9,57 @@ import (
 
 const maxAwkProgramBytes = 4096
 
+// scanAwkBracketClass scans a POSIX ERE bracket expression `[...]` inside an awk `/regex/` literal,
+// handling optional `^`, a literal leading `]`, escapes, and nested POSIX classes (`[:class:]`,
+// `[.col.]`, `[=eq=]`). Returns the index immediately after the closing `]`.
+func scanAwkBracketClass(prog string, start int) (int, bool) {
+	j := start + 1
+	if j < len(prog) && prog[j] == '^' {
+		j++
+	}
+	if j < len(prog) && prog[j] == ']' {
+		j++
+	}
+	for j < len(prog) {
+		switch prog[j] {
+		case '\n':
+			return len(prog), false
+		case '\\':
+			if j+1 >= len(prog) || prog[j+1] == '\n' {
+				return len(prog), false
+			}
+			j += 2
+		case '[':
+			if j+1 < len(prog) && (prog[j+1] == ':' || prog[j+1] == '.' || prog[j+1] == '=') {
+				delim := prog[j+1]
+				j += 2
+				closed := false
+				for j+1 < len(prog) {
+					if prog[j] == '\n' {
+						return len(prog), false
+					}
+					if prog[j] == delim && prog[j+1] == ']' {
+						j += 2
+						closed = true
+						break
+					}
+					j++
+				}
+				if !closed {
+					return len(prog), false
+				}
+				continue
+			}
+			j++
+		case ']':
+			return j + 1, true
+		default:
+			j++
+		}
+	}
+	return len(prog), false
+}
+
 // isSafeAwkProgram validates a read-only awk program: it allows everyday
 // inspection patterns (/regex/, BEGIN/END, printf/print, variables, arrays,
 // accumulation, arithmetic, comparisons, and control flow) while blocking
@@ -81,7 +132,6 @@ func isSafeAwkProgram(prog string) bool {
 		case b == '/' && regexAllowed:
 			i++
 			closed := false
-			inClass := false
 			for i < len(prog) {
 				c := prog[i]
 				if c == '\\' {
@@ -91,17 +141,15 @@ func isSafeAwkProgram(prog string) bool {
 					i += 2
 					continue
 				}
-				if c == '[' && !inClass {
-					inClass = true
-					i++
+				if c == '[' {
+					next, ok := scanAwkBracketClass(prog, i)
+					if !ok {
+						return false
+					}
+					i = next
 					continue
 				}
-				if c == ']' && inClass {
-					inClass = false
-					i++
-					continue
-				}
-				if c == '/' && !inClass {
+				if c == '/' {
 					i++
 					closed = true
 					break
