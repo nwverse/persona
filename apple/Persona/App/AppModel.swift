@@ -1259,6 +1259,7 @@ final class AppModel {
                     let boundary: StaticString = name == UIApplication.didEnterBackgroundNotification ? "Background flush" : "Termination flush"
                     let flush = ChatBaseline.begin(boundary)
                     #endif
+                    self.outboxWriter.flush() // a message deleted just now would come back at the next launch
                     self.flushSnapshot()
                     self.flushDraftCaches()
                     self.flushChatCaches()
@@ -1499,6 +1500,7 @@ final class AppModel {
             #endif
         }
         link.live.onAttempt = { [weak self] config, outcome, since in self?.socketTried(group, config, outcome, since: since) }
+        link.live.onRetry = { [weak link] in link?.routeBackoff.clear() } // the person's Retry: no address waits (#41143)
         link.live.credential = { [weak self] config in DeviceCredentialTrade.current(config, traded: self?.tradedTokens ?? [:]) }
         #if DEBUG
         if let hooks = linkHooksForTests {
@@ -2312,9 +2314,32 @@ final class AppModel {
     /// The health space's open conversations the hub has pushed, newest first (Health; `HealthModel` adds the hub's list).
     var healthConversations: [Session] { assistantLists(for: hub?.group ?? "").health }
 
-    /// Reuse the same destination for history. Existing conversations never grant access to the composer.
+    /// Reuse the same destination for extension home or history. Existing conversations never grant access to the composer.
     var showsHealthDestination: Bool {
-        Modules.registry.shellPage(id: SidebarRoute.healthPage) != nil || !healthConversations.isEmpty
+        showsHealthDestination(probe: .shared, slots: .shared)
+    }
+
+    func showsHealthDestination(probe: HealthExtensionHomeProbe, slots: ExtensionSlots) -> Bool {
+        Modules.registry.shellPage(id: SidebarRoute.healthPage) != nil
+            || !healthConversations.isEmpty
+            || hasDefaultHealthExtensionHome(probe: probe, slots: slots)
+    }
+
+    /// Whether the Hub's default Manager currently advertises `health/home`, independent of whichever secondary Manager
+    /// is selected in the sidebar.
+    func hasDefaultHealthExtensionHome(probe: HealthExtensionHomeProbe = .shared, slots: ExtensionSlots = .shared) -> Bool {
+        let scope = HealthExtensionHomeProbe.scope(for: self)
+        guard !scope.isDemo, scope.connected, scope.slotsSupported else { return false }
+        if probe.matches(scope) {
+            return probe.hasExtensionHome
+        }
+        if probe.hasPendingDefaultManagerSwitch(for: scope) {
+            return false
+        }
+        return (scope.hubURL.isEmpty || slots.scope?.hub == scope.hubURL)
+            && slots.scope?.group == scope.hubGroup
+            && slots.scope?.manager == nil
+            && HealthPlaceRouteResolver.hasHealthExtensionHomeSlot(in: slots.pages)
     }
 
     /// The domain spaces' open conversations the hub has pushed, newest first (`SpaceHomeModel` adds each space's list).
@@ -3140,6 +3165,7 @@ final class AppModel {
 
     /// Keep an unqualified external open provisional until a hub supplies its row (#9167).
     func openExternal(machineID: String, sessionID: String, group: String?, latestAnswer: Bool = false) {
+        TodoStore.shared.openedFromOutside() // a notification (the system's or the in-app banner) or a link (#41256)
         let key = resolve(machineID: machineID, sessionID: sessionID, group: group)
         open(key, latestAnswer: latestAnswer)
         if group.flatMap(link) == nil, latest(key) == nil, openChat == key {
@@ -4976,6 +5002,7 @@ final class AppModel {
                         }
                         if sourceObservedAt >= (interactionSourceObservedAt[ix.uid] ?? .distantPast) {
                             updated.terminalOnly = ix.terminalOnly
+                            updated.answerIn = ix.answerIn
                             updated.questionSourceUnavailable = ix.questionSourceUnavailable
                             interactionSourceObservedAt[ix.uid] = sourceObservedAt
                         }
@@ -6088,6 +6115,45 @@ final class AppModel {
     /// session's source allows. Every place that answers or greys a card asks this.
     func canAnswer(_ ix: Interaction) -> Bool { ix.canAnswer(session: session(ix.sessionKey)) }
 
+    /// Whether the app may act on a pending card (`resolve`, web publish/decline, screen stepping, rule suggestions):
+    /// checks the latest copy in `interactions` so a card that became supervisor-held, delivery-locked, or unanswerable
+    /// is refused even when the caller holds an earlier value (#42000).
+    func canActOnCard(_ ix: Interaction) -> Bool {
+        let current = interactions[ix.uid] ?? ix
+        return current.answerableHere && !current.answerLocked && canAnswer(current)
+    }
+
+    /// Publishes a `web_publish` card's draft only when the app may answer that card (`canActOnCard`, #42000).
+    /// Returns nil without contacting the hub when the card is locked, supervisor-held, or disconnected.
+    func publishArtifactDraft(
+        for ix: Interaction,
+        id: WebPublishing.DraftID,
+        expectedRevision: Int64,
+        contentSHA256: String,
+        lifetime: WebPublishing.Lifetime? = nil,
+        autoUpdate: Bool
+    ) async throws -> WebPublishing.Artifact? {
+        guard canActOnCard(ix), let client = api(ix.group) else { return nil }
+        return try await client.publishArtifactDraft(
+            id: id,
+            expectedRevision: expectedRevision,
+            contentSHA256: contentSHA256,
+            lifetime: lifetime,
+            autoUpdate: autoUpdate
+        )
+    }
+
+    /// Declines a `web_publish` card's draft only when the app may answer that card (`canActOnCard`, #42000).
+    /// Returns nil without contacting the hub when the card is locked, supervisor-held, or disconnected.
+    func declineArtifactDraft(
+        for ix: Interaction,
+        id: WebPublishing.DraftID,
+        expectedRevision: Int64
+    ) async throws -> WebPublishing.Draft? {
+        guard canActOnCard(ix), let client = api(ix.group) else { return nil }
+        return try await client.declineArtifactDraft(id: id, expectedRevision: expectedRevision)
+    }
+
     /// Why the app can't answer the card, said under it (#6868); nil where it can.
     func answerBlock(_ ix: Interaction) -> AnswerBlock? { ix.answerBlock(session: session(ix.sessionKey)) }
 
@@ -6115,7 +6181,8 @@ final class AppModel {
         // To the hub of the interaction's own group (docs/protocol/multi-hub.md「Connections and routing」).
         // A stopped Agent's work card still takes the answers that send it nothing: put off, or dismissed (#6839).
         let current = interactions[ix.uid] ?? ix
-        guard !current.answerLocked, canAnswer(current) || current.isLocalResolution(r),
+        guard current.answerableHere, !current.answerLocked,
+              canAnswer(current) || (current.codexSourceBlock == nil && current.isLocalResolution(r)),
               let api = api(ix.group) else { return }
         if let phrase = r.ownerApprovalPhrase {
             guard ix.ownerApprovalPhrase == phrase else { return }
@@ -7427,6 +7494,39 @@ final class AppModel {
             toast = Toast(Rewind.failure(error), style: .error)
             Haptics.error()
             return false
+        }
+    }
+
+    /// Rewinds to any point (`RewindPointSheet`): what the confirmation showed, so what goes is what it said. The answer's
+    /// `prompt` is there only when the message was the owner's own. Throws the hub's refusal; nothing changed then.
+    func rewind(_ key: SessionKey, to point: APIClient.RewindPointBody) async throws -> Rewind.Result {
+        guard latest(key)?.unlisted != true else {
+            throw APIError(status: 403, message: String(localized: "This session is view-only"))
+        }
+        guard let api = api(key.group) else {
+            throw APIError(status: 503, message: String(localized: "Can't reach the hub"))
+        }
+        guard rewinding.insert(key).inserted else {
+            throw APIError(status: 409, message: String(localized: "Rewinding…"))
+        }
+        defer { rewinding.remove(key) }
+        let data = try await api.rewind(key, to: point)
+        let result = (try? JSON.decoder.decode(Rewind.Result.self, from: data)) ?? Rewind.Result()
+        toast = Toast(String(localized: "Chat rewound"), style: .success)
+        Haptics.success()
+        Task { await refreshBranchOverlay(key) }
+        return result
+    }
+
+    /// Puts a message back into `key`'s composer in place of its draft. One that led with comments puts them back over the
+    /// box as cards, the words in it (iOS; the web does the same).
+    func putIntoComposer(_ key: SessionKey, _ text: String) {
+        if let split = MessageComments.inBubble(text) {
+            composerComments[key] = split.comments
+            drafts[key] = [split.quote.map { $0.components(separatedBy: "\n").map { "> " + $0 }.joined(separator: "\n") }, split.rest]
+                .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+        } else {
+            drafts[key] = text
         }
     }
 

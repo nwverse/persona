@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -19,7 +20,7 @@ func (n *Node) typeCodexFirst(ctx context.Context, pane, prompt string) error {
 		ReadVisible: func(ctx context.Context, pane string) (string, error) {
 			return n.readPane(ctx, pane, "visible", screen.DialogLines)
 		},
-		SkipUpdateKeys: codexSkipUpdateKeys,
+		SkipUpdateKeys: codexask.SkipUpdateKeys,
 		SendKeys:       n.sendKeys,
 		SendText:       n.sendText,
 		Paste:          func(prompt string) string { return pasteStart + prompt + pasteEnd },

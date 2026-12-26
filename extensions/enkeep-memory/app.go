@@ -232,7 +232,8 @@ type app struct {
 	tensionBrief tensionBriefState
 	// recallIndex is the bounded value-free hot projection backing memory.recall.
 	// It is rebuilt after Publish and swapped atomically; nil before the first build.
-	recallIndex atomic.Pointer[memsrc.RecallIndex]
+	recallIndex   atomic.Pointer[memsrc.RecallIndex]
+	recallDerived atomic.Pointer[recallSnapshotDerived]
 	// recallSessMu guards recallSess (per-session anti-repeat / tool-error budget).
 	recallSessMu sync.Mutex
 	recallSess   map[string]*recallSessionState
@@ -2889,6 +2890,7 @@ func (a *app) event(ctx context.Context, method string, params json.RawMessage) 
 		}
 		if len(params) > 0 && json.Unmarshal(params, &ev) == nil {
 			rb := strings.TrimSpace(ev.Rulebook)
+			a.logLedgerChangedEvent(ledgerStatusClass(ev.Status), rb == "")
 			if rb != "" {
 				a.invalidateRulebookCache(rb)
 			} else {
@@ -2900,6 +2902,11 @@ func (a *app) event(ctx context.Context, method string, params json.RawMessage) 
 				a.handleHubMarkWrong(ctx, ev.ID, ev.RecordID, ev.Text, ev.Reason)
 			}
 		} else {
+			statusClass := "malformed"
+			if len(params) == 0 {
+				statusClass = "empty"
+			}
+			a.logLedgerChangedEvent(statusClass, true)
 			a.invalidateRulebookCache("")
 		}
 	}

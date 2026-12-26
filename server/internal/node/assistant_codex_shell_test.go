@@ -136,7 +136,7 @@ func TestCodexAssistantCommandResolvedExecutable(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			exe := writeExecutable(t, filepath.Join(dir, name), "#!/bin/sh\n[ \"${PATH%%:*}\" = \"$PERSONA_ASSISTANT_BIN\" ] || exit 1\nprintf '%s\\0' persona-args \"$@\"\n")
 			withCodexLaunchers(t, map[string][]string{name: {exe}})
-			cmd := (&Node{}).codexAssistantCommand(shell, name, args)
+			cmd := (&Node{}).codexAssistantCommand(shell, name, args, false)
 			out, err := cmd.Output()
 			if err != nil {
 				t.Fatal(err)
@@ -162,7 +162,7 @@ func TestManagedCodexAssistantCommandUsesAppServer(t *testing.T) {
 	}}
 	n.managed.mu.Unlock()
 	assistantArgs := n.codexAssistantArgs("proc-test", false)
-	cmd := n.codexAssistantCommand("/bin/bash", "provider", assistantArgs)
+	cmd := n.codexAssistantCommand("/bin/bash", "provider", assistantArgs, false)
 	args := strings.Join(cmd.Args, " ")
 	if !strings.Contains(args, "PERSONA_ASSISTANT_BIN") || strings.Contains(args, " launch ") || !strings.Contains(args, "app-server") || strings.Contains(args, "mcp_servers.persona") || !strings.Contains(args, "model_providers") {
 		t.Fatalf("wrong assistant process: %v", cmd.Args)

@@ -196,6 +196,28 @@ class OverviewScreenTest {
         rule.onNodeWithText("Audit PR").assertExists()
     }
 
+    @Test fun finishedReceiptIsForTheTappedRowOnlyAndStillOpensItsDetail() {
+        val first = OverviewUnreadItem.TodoFinished(Todo(id = "first", title = "Report"), 10L)
+        val second = OverviewUnreadItem.TodoFinished(Todo(id = "second", title = "Notes"), 20L)
+        val visits = mutableListOf<OverviewUnreadItem.TodoFinished>()
+        val opened = mutableListOf<String>()
+        rule.setContent {
+            PersonaTheme(reduceMotion = true) {
+                OverviewScreen(
+                    snapshot = OverviewSnapshot(unread = listOf(first, second)),
+                    needsYouLines = emptyList(),
+                    extensionCards = emptyList(),
+                    extensionUi = null,
+                    actions = OverviewActions(onOpenTodo = { opened += it }, onViewFinished = { visits += it }),
+                    foldStore = MemoryOverviewFoldStore(),
+                )
+            }
+        }
+        rule.onNodeWithTag("overview-unread-todo-second").performClick()
+        assertEquals(listOf(second), visits)
+        assertEquals(listOf("second"), opened)
+    }
+
     @Test fun arrangeModeReordersHidesResetsAndUndoesViaSyncedStore() {
         val navStore = FakeNavStore()
         val extCard = ExtensionUiPlace(extension = "colab-pool", id = "status", title = "Colab Pool", placement = "overview_card")

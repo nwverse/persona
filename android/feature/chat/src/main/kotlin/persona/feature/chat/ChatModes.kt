@@ -126,6 +126,7 @@ object SessionModes {
      */
     fun bypassRestarts(session: Session): Boolean = !session.assistant && !session.stoppedClaudeModes &&
         !isCompanionDriver(session) && session.canChangeModes &&
+        (session.capabilities?.permissionModes?.takeIf { it.isNotEmpty() }?.let { BYPASS in it } != false) &&
         session.isClaude && !session.hasSource && !session.paneId.isNullOrBlank() && session.canSend && session.canTerminal &&
         !session.bypassAvailable && session.permissionMode != BYPASS
 
@@ -212,7 +213,7 @@ object SessionModes {
         if (session.listedModes != null) return false
         val allowed = session.capabilities?.permissionModes?.takeIf { it.isNotEmpty() } ?: return false
         if ("auto" in allowed) return false
-        return session.capabilities?.modes == true || session.assistant || isCompanionDriver(session)
+        return session.autoDegraded || isCompanionDriver(session)
     }
 
     /** Localized notice for mode menus when `Auto` was degraded or omitted by the runtime/server (#17279). */
@@ -241,7 +242,9 @@ object SessionModes {
     /** Allow Everything shown but not offered, saying why, where the agent cannot take it while it runs (iOS `bypassUnavailable`). */
     fun bypassUnavailable(session: Session): Option? =
         permissionModes.first { it.id == BYPASS }.takeIf {
-            !session.assistant && !isCompanionDriver(session) && session.canChangeModes && !session.bypassAvailable && session.permissionMode != BYPASS &&
+            val allowed = session.capabilities?.permissionModes?.takeIf { list -> list.isNotEmpty() }
+            (allowed == null || BYPASS in allowed) &&
+                !session.assistant && !isCompanionDriver(session) && session.canChangeModes && !session.bypassAvailable && session.permissionMode != BYPASS &&
                 !bypassRestarts(session)
         }
 

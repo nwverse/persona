@@ -39,6 +39,28 @@ type feedPorts struct {
 
 // NewFeed constructs the conversation feed component on the root's narrow ports.
 func NewFeed(base platform.Base, p FeedPorts) *feed.Component {
+	requirePorts("NewFeed",
+		portCheck{"Base", base != nil},
+		portCheck{"ConversationMachine", p.ConversationMachine != nil},
+		portCheck{"ConversationSpace", p.ConversationSpace != nil},
+		portCheck{"EnsureTodosLoaded", p.EnsureTodosLoaded != nil},
+		portCheck{"ExtensionHides", p.ExtensionHides != nil},
+		portCheck{"ExtensionHidesConversation", p.ExtensionHidesConversation != nil},
+		portCheck{"InteractionStore", p.InteractionStore != nil},
+		portCheck{"IsAssistantRow", p.IsAssistantRow != nil},
+		portCheck{"IsLogicalOfflineRow", p.IsLogicalOfflineRow != nil},
+		portCheck{"KeptFeed", p.KeptFeed != nil},
+		portCheck{"LaterTodos", p.LaterTodos != nil},
+		portCheck{"LogicalRowSpace", p.LogicalRowSpace != nil},
+		portCheck{"MachineAllowed", p.MachineAllowed != nil},
+		portCheck{"NotedSpaces", p.NotedSpaces != nil},
+		portCheck{"PendingInteractions", p.PendingInteractions != nil},
+		portCheck{"RoutineSessions", p.RoutineSessions != nil},
+		portCheck{"SessionTodos", p.SessionTodos != nil},
+		portCheck{"Shown", p.Shown != nil},
+		portCheck{"Todo", p.Todo != nil},
+		portCheck{"TodosHidden", p.TodosHidden != nil},
+	)
 	return feed.New(feedHost{Base: base, feedPorts: p})
 }
 

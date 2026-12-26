@@ -32,11 +32,9 @@ import (
 func historyHub(id string, store Store) *Hub {
 	h := newPeerLinkTestHub("other", "current")
 	h.public.id, h.store = id, store
-	h.mesh.group = meshGroup{Center: id}
-	h.mesh.started = time.Now()
-	h.mesh.records = make(map[string]*hubRecord)
-	h.mesh.seenAt = make(map[string]time.Time)
-	h.mesh.dialers = make(map[string]*peerDialer)
+	h.peerComponent().SetGroupState(meshGroup{Center: id})
+	h.peerComponent().SetStarted(time.Now())
+	h.peerComponent().SetRecord("hub-other", nil, time.Time{})
 	return h
 }
 
@@ -87,9 +85,8 @@ func TestMeshHistory(t *testing.T) {
 			for _, n := range rng.Perm(4) {
 				owner := "member-" + strconv.Itoa(n)
 				name := owner + "-display"
-				h.mesh.peers[owner] = db.Peer{HubID: owner}
-				h.mesh.records[owner] = &hubRecord{HubID: owner, Center: h.hubID(), Machines: []recMachine{{ID: local, Cfg: MachineConfig{ID: local, Name: name}}}}
-				h.mesh.seenAt[owner] = time.Now()
+				h.peerComponent().SetPeer(db.Peer{HubID: owner})
+				h.peerComponent().SetRecord(owner, &hubRecord{HubID: owner, Center: h.hubID(), Machines: []recMachine{{ID: local, Cfg: MachineConfig{ID: local, Name: name}}}}, time.Now())
 				want[[2]string{owner, local}] = name
 			}
 			wire, err := json.Marshal(h.devicesMesh())
@@ -202,16 +199,17 @@ func TestMeshHistory(t *testing.T) {
 						t.Fatal("lost preferred link")
 					}
 				}
-				h.mesh.ctx = t.Context()
-				h.startPairedDialer(h.mesh.peers["other"])
-				d := h.mesh.dialers["other"]
+				h.peerComponent().SetContext(t.Context())
+				otherPeer, _ := h.pairedWith("other")
+				h.startPairedDialer(otherPeer)
+				d := h.peerComponent().Dialer("other")
 				synctest.Wait()
-				if len(h.mesh.dialErr) != 0 {
+				if h.peerComponent().DialErrCount() != 0 {
 					t.Fatal("dialed while the winning link was active")
 				}
 				h.stopDialer("other")
 				<-d.Done
-				h.mesh.ctx = nil
+				h.peerComponent().SetContext(nil)
 				h.unregisterLink(first)
 				if err := h.registerLink(loser); err != nil {
 					t.Fatal(err)
@@ -307,8 +305,8 @@ func TestMeshHistory(t *testing.T) {
 	t.Run("HUB-MESH-REVOCATION", func(t *testing.T) { // #1160 5af09ffd
 		rng := rand.New(rand.NewPCG(0x5b99ef0006734eb1, 1))
 		nodes := []*Hub{historyHub("a", newMeshStore()), historyHub("b", newMeshStore()), historyHub("c", newMeshStore())}
-		current := &meshView{self: "a", hubs: map[string]*viewHub{"a": {reachable: true}, "b": {reachable: true}}}
-		rejoined := &meshView{self: "a", hubs: map[string]*viewHub{"a": {reachable: true}, "b": {reachable: true}, "c": {reachable: true}}}
+		current := newTopologyView("a", map[string]*topologyViewHub{"a": {Reachable: true}, "b": {Reachable: true}})
+		rejoined := newTopologyView("a", map[string]*topologyViewHub{"a": {Reachable: true}, "b": {Reachable: true}, "c": {Reachable: true}})
 		if got := newlyReachable(current, rejoined); !reflect.DeepEqual(got, []string{"c"}) {
 			t.Fatalf("revocation catch-up targets %v", got)
 		}
@@ -321,8 +319,8 @@ func TestMeshHistory(t *testing.T) {
 			}{[]db.ExportedToken{retired, unrelated}})
 			for _, n := range rng.Perm(3) {
 				h := nodes[n]
-				h.mesh.group.Center = h.hubID()
-				h.mesh.records["member"] = &hubRecord{HubID: "member", Center: h.hubID()}
+				h.peerComponent().SetGroupState(meshGroup{Center: h.hubID()})
+				h.peerComponent().SetRecord("member", &hubRecord{HubID: "member", Center: h.hubID()}, time.Time{})
 				// Some members see the retirement before the corresponding import.
 				for _, method := range [][]string{{"creds.import", "creds.revoked"}, {"creds.revoked", "creds.import"}}[(i+n)%2] {
 					if _, err := h.meshLocalCall(t.Context(), "member", method, payload); err != nil {
@@ -344,13 +342,13 @@ func TestMeshHistory(t *testing.T) {
 			h := historyHub("former", newMeshStore())
 			start := time.Now()
 			for _, elapsed := range []time.Duration{0, meshSettle - 1, meshSettle, meshSettle + 1} {
-				h.mesh.started = start.Add(-elapsed)
+				h.peerComponent().SetStarted(start.Add(-elapsed))
 				projection := h.devicesMesh()
 				if projection.Member || projection.SettleUntil.After(start) != (elapsed < meshSettle) {
 					t.Fatalf("settle boundary %v: %+v", elapsed, projection)
 				}
 			}
-			h.mesh.started = start
+			h.peerComponent().SetStarted(start)
 			h.adoptGroup("current", 2, "peer returned")
 			if !h.devicesMesh().Member {
 				t.Fatal("returning primary kept driving machines")
@@ -449,7 +447,7 @@ func TestPostgresMeshElectionSurvivesStaleWriter(t *testing.T) {
 		t.Fatalf("promotion: %+v %v", g, err)
 	}
 	peer := db.Peer{HubID: "test-" + randomHex(8), CredentialID: "first", Token: "first"}
-	stale.mesh.seenWake = make(chan struct{}, 1)
+	stale.peerComponent().EnableSeenWake()
 	defer store.DeletePeer(ctx, peer.HubID)
 	requireNoError(t, stale.savePeer(ctx, peer, meshGroup{Center: peer.HubID}))
 	restart := historyHub(id, store)

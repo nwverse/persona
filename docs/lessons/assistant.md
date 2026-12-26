@@ -961,8 +961,6 @@ tree shows pieces no Agent has worked on as `planned`. Two traps found on the wa
 To-dos SOP shelves it after 48 h untouched like any agent-made to-do (it leaves the tree; the leader touching it keeps it),
 and the stuck rule must not count a piece that never started, or every planned piece older than a day reported stuck.
 
-- Match Inbox PR/issue comments by full task URLs before the AI twin gate (#5578). A to-do may record its link only in `pr_url`, its title or its notes. Keep host, repository and PR/issue kind in the identity, leave ambiguous matches to the judge, and use a separate per-message signal cursor: the twin's `Of` cursor tracks handling, which does not run while it is off. Persist associations before forwarding them, and retain the existing supervision opt-in and exclusions.
-
 ## Size a tool's text in tokens, not characters (#7316)
 
 For `agent_read` and `conversation_read` (#24564), a host can cut tool text at about 10 KB. Set the byte budget on
@@ -1483,6 +1481,17 @@ fake store raised its own counter and left the number inside the record alone.
 `connect: connection refused`: three rounds of that, and the meeting's minutes were `failed` for good. Text from another
 layer means what that layer meant. Pass a typed code across the boundary, and let anything without one mean "could not
 be reached", which never counts against the thing being worked on.
+
+Look at every kind of result when you make one safe against a failure (#41012). Minutes that could not be saved were
+kept; the recap of an all-day recording, up to 60 model calls, went the old way and would have been made anew every two
+minutes on a full disk. List what is paid for and thrown away, not only the case that was reported.
+
+A second writer of the same thing needs a test that runs both (#41012). The recording extension took over the functions
+of the all-day recap from the module before it, with their unit tests, and not the rules for when to call them: it read
+the whole day again at every upload. Read side by side the two looked alike. The same random day given to both, with the
+questions to the model, the files and the notices compared after every step, found the rest in an afternoon: a list
+decoded into the wrong field, a notice before its recap, text the owner had erased and the recap kept. To find what was
+moved and never wired, list the functions no production code calls.
 
 A client's default time limit is part of the same boundary: 15 seconds suit a settings read, and cut off every model
 call for a long meeting. Give a call that has its own limit a client without one (`sessionport.Client.AssignedModel`).

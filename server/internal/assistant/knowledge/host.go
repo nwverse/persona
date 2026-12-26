@@ -108,6 +108,11 @@ type Options struct {
 	KeyDir string
 	// ResidentSpace answers for track-owned recordings in the resident phone-sync routes; nil when unavailable.
 	ResidentSpace ResidentSpaceHost
+	// RecordingNowConnections lists recording ids with an active audio socket for ?now=1 when no legacy writer handler
+	// is registered; nil reports recording_active_unavailable.
+	RecordingNowConnections func(context.Context) (map[string]bool, error)
+	// BroadcastEvent publishes a settings-change notification to connected clients; nil skips the notification.
+	BroadcastEvent func(context.Context, any)
 }
 
 // Component is the assistant's knowledge base: its engine, loop, routes and bus methods, with the state that was the
@@ -135,10 +140,12 @@ type Component struct {
 	historyBound bool
 	// recordingResidentMu guards the old writer's ?now=1 handler and per-id first-upload gates used by the resident
 	// phone-sync endpoints (recording_routes_c5c2.go).
-	recordingResidentMu  sync.RWMutex
-	recordingLegacy      map[string]http.HandlerFunc
-	recordingUploadGates map[string]*recordingUploadGate
-	residentSpace        ResidentSpaceHost
+	recordingResidentMu     sync.RWMutex
+	recordingLegacy         map[string]http.HandlerFunc
+	recordingUploadGates    map[string]*recordingUploadGate
+	residentSpace           ResidentSpaceHost
+	recordingNowConnections func(context.Context) (map[string]bool, error)
+	broadcastEvent          func(context.Context, any)
 	// heavyDisk is the data directory's heavy-disk lock shared with host tools (kb_heavy_disk.go).
 	heavyDisk kbHeavyDisk
 }
@@ -161,5 +168,7 @@ func New(h Host, o Options) *Component {
 	c.kbHistoryInit()
 	c.kb.dir, c.kb.keyDir = o.Dir, o.KeyDir
 	c.residentSpace = o.ResidentSpace
+	c.recordingNowConnections = o.RecordingNowConnections
+	c.broadcastEvent = o.BroadcastEvent
 	return c
 }

@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http/httptest"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/taskcaps/moduleholdtest"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -63,23 +66,27 @@ func volcReport(on bool) extwire.Report {
 // wantFeatures fails unless the hub's features carry each of has and none of hasNot.
 func wantFeatures(t *testing.T, step string, got []string, has, hasNot []string) {
 	t.Helper()
-	for _, f := range has {
-		if !slices.Contains(got, f) {
-			t.Errorf("%s: %q missing from %v", step, f, got)
-		}
-	}
-	for _, f := range hasNot {
-		if slices.Contains(got, f) {
-			t.Errorf("%s: %q in %v", step, f, got)
-		}
-	}
-	seen := map[string]bool{}
-	for _, f := range got {
-		if seen[f] {
-			t.Errorf("%s: %q listed twice", step, f)
-		}
-		seen[f] = true
-	}
+	moduleholdtest.WantFeatures(t, step, got, has, hasNot)
+}
+
+func TestManagerOfflineModuleHelloHold(t *testing.T) {
+	h := newTestHub(t)
+	h.bus.idents = newMemManagerStore()
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	h.bus.moduleHold.SetClock(func() time.Time { clockMu.Lock(); defer clockMu.Unlock(); return now })
+	srv := httptest.NewServer(h.routes())
+	t.Cleanup(func() { srv.Close(); waitHubWorkers(t, h) })
+	moduleholdtest.RunHubScenarios(t, moduleholdtest.HubHarness{
+		BaseURL: srv.URL, Client: srv.Client(), Token: h.cfg.Token,
+		BusTokens: map[string]string{assistantwire.AssistantID: busToken(t, h, assistantwire.AssistantID, "Primary"), "m-other": busToken(t, h, "m-other", "Other")},
+		WaitOffline: func(t *testing.T, id string) {
+			eventually(t, 5*time.Second, "offline", func() bool { h.bus.mu.Lock(); defer h.bus.mu.Unlock(); return h.bus.current[id] == nil })
+		},
+		AdvanceClock:         func(d time.Duration) { clockMu.Lock(); now = now.Add(d); clockMu.Unlock() },
+		SeedUntrustedReport:  func(id string, feats []string) { h.keepExtReport(id, &extwire.Report{Features: feats}) },
+		HealthModuleDisabled: h.healthModuleDisabled, RevokeManager: h.revokeBusToken, ForgetManager: h.forgetManagerState,
+	})
 }
 
 // Without the modules marker in the default manager's hello (an older manager) the report's modules are ignored, as
@@ -209,23 +216,10 @@ func checkReportedModule(t *testing.T, id extwire.ModuleID) {
 	t.Helper()
 	h := newTestHub(t)
 	t.Cleanup(func() { waitHubWorkers(t, h) })
-	flag := "module." + string(id)
-	report := func(on bool) extwire.Report {
-		return extwire.Report{Modules: []extwire.ModuleProvider{{ID: id, On: on}}}
-	}
-	a := helloManager(t, h, assistantwire.AssistantID, "modules", flag, "module.volc")
-	reportFrom(t, h, a, report(false))
-	wantFeatures(t, "installed off", h.features(), []string{"modules", "module.volc"}, []string{flag})
-	reportFrom(t, h, a, report(true))
-	wantFeatures(t, "installed on", h.features(), []string{flag, "module.volc"}, nil)
-	reportFrom(t, h, a, extwire.Report{})
-	wantFeatures(t, "uninstalled", h.features(), []string{flag, "module.volc"}, nil)
+	var a *busConn
 
-	a = helloManager(t, h, assistantwire.AssistantID, "modules")
-	reportFrom(t, h, a, report(true))
-	wantFeatures(t, "without the built-in", h.features(), []string{"modules", flag}, []string{"module.volc"})
-	reportFrom(t, h, a, report(false))
-	wantFeatures(t, "without the built-in, off", h.features(), []string{"modules"}, []string{flag})
-	reportFrom(t, h, a, extwire.Report{})
-	wantFeatures(t, "without the built-in, uninstalled", h.features(), []string{"modules"}, []string{flag})
+	moduleholdtest.CheckReportedModule(t, id,
+		func(features ...string) { a = helloManager(t, h, assistantwire.AssistantID, features...) },
+		func(r extwire.Report) { reportFrom(t, h, a, r) },
+		h.features)
 }

@@ -446,7 +446,7 @@ export function DraftPreview({ placements, preview, input, ime, showExpand, draf
     } else if (enterSends(e, false)) {
       // Plain Enter still activates a focused link. Only the explicit send chord belongs to the draft.
       onSend(e);
-    } else if (isComposerTypingKey(e.nativeEvent)) {
+    } else if (isComposerTypingKey(e.nativeEvent, e.currentTarget)) {
       // Reopen this editor before the browser inserts the character. Window shortcuts must not reuse the key.
       e.stopPropagation();
       focusComposerInput(e.currentTarget);

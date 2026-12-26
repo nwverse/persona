@@ -96,9 +96,7 @@ func TestSharingDefaultOriginAndPublicViewerThroughEntryHub(t *testing.T) {
 		nodeCtx, nodeCancel := context.WithCancel(context.Background())
 		h.linkPing = [2]time.Duration{300 * time.Millisecond, 2 * time.Second}
 		h.initMesh(nodeCtx)
-		h.mesh.mu.Lock()
-		h.mesh.ping = [2]time.Duration{300 * time.Millisecond, 2 * time.Second}
-		h.mesh.mu.Unlock()
+		h.peerComponent().SetPing(300*time.Millisecond, 2*time.Second)
 		h.startMesh(nodeCtx)
 
 		n := &artifactMeshNode{h: h, srv: srv, cancel: nodeCancel}

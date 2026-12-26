@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"slices"
 	"strings"
 
@@ -640,4 +641,195 @@ func (t *branchTree) wentOnFrom(from, last string) bool {
 		in[r.uuid] = true
 	}
 	return false
+}
+
+// WasSent says whether the transcript at path has the message that was sent with this id: one that started a turn, or one that was
+// taken into a running one.
+func WasSent(path, id string) bool {
+	if path == "" || id == "" {
+		return false
+	}
+	fh, err := openTranscript(path)
+	if err != nil {
+		return false
+	}
+	defer fh.Close()
+	r := bufio.NewReaderSize(fh, 64<<10)
+	for {
+		line, err := r.ReadBytes('\n')
+		if bytes.Contains(line, []byte(id)) {
+			var e struct {
+				Type       string `json:"type"`
+				UUID       string `json:"uuid"`
+				Attachment struct {
+					Source string `json:"source_uuid"`
+				} `json:"attachment"`
+			}
+			if json.Unmarshal(line, &e) == nil && (e.Type == "user" && e.UUID == id || e.Attachment.Source == id) {
+				return true
+			}
+		}
+		if err != nil {
+			return false
+		}
+	}
+}
+
+// Shown is the items the conversation shows, as far as f has read them (a rewind plan reads all).
+func (f *File) Shown() []proto.Item {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.items)
+}
+
+// CutItems is what a rewind really left out: its items, in order, and the item the conversation goes on after ("" for none). The zero
+// CutItems is no record.
+type CutItems struct {
+	items []proto.Item
+	after string
+}
+
+// CutOf compares what was shown before a rewind with what is after it.
+func CutOf(before, now []proto.Item) (out CutItems) {
+	left := make(map[string]bool, len(now))
+	for _, it := range now {
+		left[it.ID] = true
+	}
+	for _, it := range before {
+		switch {
+		case it.ID == "":
+		case !left[it.ID]:
+			out.items = append(out.items, it)
+		case len(out.items) == 0:
+			out.after = it.ID
+		}
+	}
+	return out
+}
+
+// maxReport bounds the items of an answer, in bytes: a computer's answer that is too large (60 MiB) is not passed on at all.
+const maxReport = 32 << 20
+
+// Report puts c into the answer to a rewind that asked for it. Like any page it has no picture data. It has at most MaxBranchItems and
+// maxReport whole, the first and the last ones. finish adds to them what the transcript does not have (nil: nothing).
+func (c CutItems) Report(asked bool, finish func([]proto.Item), answer map[string]any) map[string]any {
+	if !asked || len(c.items) == 0 {
+		return answer
+	}
+	if finish != nil {
+		finish(c.items)
+	}
+	items := proto.WithoutImageData(c.items)
+	head, tail := 0, len(items) // one from each end in turn
+	for room := maxReport; head < tail && head+len(items)-tail < MaxBranchItems; {
+		at := head
+		if head > len(items)-tail {
+			at = tail - 1
+		}
+		raw, _ := json.Marshal(items[at])
+		if room -= len(raw); room < 0 && head > 0 {
+			break
+		}
+		if at == head {
+			head++
+		} else {
+			tail--
+		}
+	}
+	out := assistantwire.RewindReport{Items: slices.Concat(items[:head], items[tail:]), After: proto.ItemID(c.after)}
+	for _, it := range items[head:tail] {
+		out.Omitted = append(out.Omitted, proto.ItemID(it.ID))
+	}
+	answer["cut"] = out
+	return answer
+}
+
+// ResetPath is where the transcript at path is kept once a rewind to its first message has a new one started in its place.
+func ResetPath(path string) string { return path + ".rewound.bak" }
+
+// wasReset says whether f was started in place of another. That is settled before its first line is written. Callers hold f.mu.
+func (f *File) wasReset() bool {
+	if f.reset == nil {
+		_, err := os.Stat(ResetPath(f.Path))
+		f.reset = new(bool)
+		*f.reset = err == nil
+	}
+	return *f.reset
+}
+
+// beforeReset is the transcript f was started in place of, with all of it left out as one branch from the line root on, or nil. It is
+// read once, when the branches are asked for.
+func (f *File) beforeReset() (old *File, root string) {
+	f.mu.Lock()
+	reset, path := f.wasReset(), ResetPath(f.Path)
+	old, root = f.old, f.oldRoot
+	f.mu.Unlock()
+	if !reset || old != nil {
+		return old, root
+	}
+	old = NewFile(path)
+	if _, _, err := old.RefreshSpan(); err != nil {
+		return nil, ""
+	}
+	old.mu.Lock()
+	for old.base > 0 && old.loadOlder() > 0 {
+	}
+	last := ""
+	if old.tree != nil {
+		for i, s := 0, old.rewindStepsLocked(nil); i < len(old.tree.recs) && root == ""; i++ { // the first message, as anchorBefore goes by
+			if r := old.tree.recs[i]; s.visible(i) && len(s.items[r.uuid]) > 0 && (r.user || r.reply || s.startsTurn(i)) {
+				root, last = r.uuid, old.tree.recs[len(old.tree.recs)-1].uuid
+			}
+		}
+	}
+	old.mu.Unlock()
+	if _, ok := old.RewoundFrom(root, last); !ok {
+		return nil, ""
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.old, f.oldRoot = old, root
+	return old, root
+}
+
+// Branches is BranchPoints with the branch a rewind to the first message left in a transcript of its own.
+func (f *File) Branches() []proto.BranchPoint {
+	out := f.BranchPoints()
+	old, root := f.beforeReset()
+	if old == nil {
+		return out
+	}
+	for _, p := range old.BranchPoints() {
+		if string(p.RootUUID) == root {
+			p.SupersededUUID = f.firstPrompt()
+			return append([]proto.BranchPoint{p}, out...)
+		}
+	}
+	return out
+}
+
+// firstPrompt is the message the conversation begins with, "" before there is one and while f has not been read back to it: then no
+// page has it either.
+func (f *File) firstPrompt() proto.LineUUID {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.tree != nil && f.base == 0 {
+		for _, r := range f.tree.recs {
+			if r.prompt && !f.tree.hidden[r.uuid] {
+				return proto.LineUUID(r.uuid)
+			}
+		}
+	}
+	return ""
+}
+
+// Branch is BranchSubtree for any of Branches.
+func (f *File) Branch(rootUUID string, foldWork bool) (items []proto.Item, partial bool, err error) {
+	if items, partial, err = f.BranchSubtree(rootUUID, foldWork); err == nil {
+		return items, partial, nil
+	}
+	if old, root := f.beforeReset(); old != nil && root == rootUUID {
+		return old.BranchSubtree(rootUUID, foldWork)
+	}
+	return nil, false, err
 }

@@ -22,6 +22,10 @@ import (
 // items. A row always gives the same items the same numbers (a call is n, its result n+1), so what a client merges by
 // id is one call and its one result, however often the row was written again in between.
 
+// itemsVersion is raised when rows an app may hold become other items, so that it reads its pages again: they had what
+// Orca writes around a message as the owner's words, and NO_REPLY as an answer.
+const itemsVersion = ".items2"
+
 // rowItemsMost keeps the numbers of rows written together (one sequence) apart: more than any row gives.
 const rowItemsMost = 10_000
 
@@ -34,13 +38,15 @@ type itemOptions struct {
 	from int64
 	// whole: long texts are not cut as a page cuts them.
 	whole bool
+	// again: for a reader who may have the rows as they were before: an item a row does not have any more is taken back.
+	again bool
 }
 
 // chatItems are the items of a stretch of a chat's journal, oldest first.
 func chatItems(rows []orcart.JournalItem, opts itemOptions) []proto.Item {
 	rows = ownRows(rows)
 	of, taken := callChanges(rows)
-	w := itemWriter{items: []proto.Item{}, whole: opts.whole}
+	w := itemWriter{items: []proto.Item{}, whole: opts.whole, again: opts.again}
 	shown := func(i int) bool { return opts.shown == nil || opts.shown(rows[i]) }
 	for i, row := range rows {
 		w.row, w.n = row, 0
@@ -81,6 +87,7 @@ type itemWriter struct {
 	n     int  // the row's items so far
 	muted bool // the row is only there to pair others
 	whole bool
+	again bool
 	open  []string // calls in their block form not answered yet, oldest first
 }
 
@@ -109,8 +116,15 @@ func (w *itemWriter) notice(text string) {
 	w.add(proto.Item{Role: "system", Kind: proto.KindNotice, Text: text})
 }
 
-// message writes a message's words, and the tool calls and results older rows hold as its blocks.
+// message writes a message's words, and the tool calls and results older rows hold as its blocks. A reply that only says
+// there is nothing to say is the quiet end it is in a transcript (docs/integrations/orca.md "A quiet end").
 func (w *itemWriter) message(body orcart.JournalBody) {
+	if body.Role == journalwire.RoleAssistant {
+		if _, quiet := replyWords(body); quiet {
+			w.add(transcript.OrcaQuietReply(proto.Item{Role: "assistant", Kind: proto.KindText}))
+			return
+		}
+	}
 	for i, block := range body.Blocks {
 		switch block.Type {
 		case journalwire.BlockText:
@@ -152,14 +166,20 @@ func (w *itemWriter) words(body orcart.JournalBody, block orcart.JournalBlock) {
 	}
 }
 
-// reply is what the agent said, and after its words the pages it shows in them (visual.go). A page has the number after the
-// one before it and the words the first, also while a reply that begins with a page has none yet.
+// reply is what the agent said, without Orca's quiet marker, and after its words the pages it shows in them (visual.go). A
+// page has the number after the one before it and the words the first, also while a reply that begins with a page has none
+// yet. While it was written, the line that asks for its first page was words as far as it went, and so was the marker:
+// whoever has those has them taken back.
 func (w *itemWriter) reply(text string) {
 	words, pages := transcript.OrcaVisuals(text)
-	if words == "" {
-		w.n++
-	} else {
+	words, _ = transcript.ReadOrcaReply(words)
+	switch {
+	case words != "":
 		w.add(proto.Item{Role: "assistant", Kind: proto.KindText, Text: words})
+	case w.again && w.row.Revision > 1:
+		w.add(proto.Item{Role: "assistant", Kind: proto.KindText, Withdrawn: true})
+	default:
+		w.n++
 	}
 	for _, page := range pages {
 		w.add(proto.Item{Role: "assistant", Kind: proto.KindVisualization, Visualization: &proto.Visualization{Path: page.Path, Title: page.Title}})

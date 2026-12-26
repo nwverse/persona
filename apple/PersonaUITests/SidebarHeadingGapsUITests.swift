@@ -2,7 +2,7 @@ import XCTest
 
 /// The Sidebar layout's three section headings (#10551): Pages, Persona Chats and Agents are as tall and as far apart as
 /// each other, folded and unfolded, in the iPad's and the open iPhone Duo's column and the phone's drawer. The Agents
-/// heading carries its ⋯, Personal Agents and + and sits in the Agents list's own section; it once stood further down
+/// heading carries its ⋯, Bots and + and sits in the Agents list's own section; it once stood further down
 /// than the other two (the sections' gap, and its words placed in a row of another height).
 /// Each heading is one row of the sidebar's list: the rows' frames give the heights and gaps, and each heading's
 /// words (the fold button's box, the Agents name) must be centred as far down their row. Against scripts/mock/mock_hub.py

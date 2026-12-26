@@ -203,6 +203,9 @@ type Settings struct {
 	HerdrTerminalReclaim      *bool  `json:"herdr_terminal_reclaim,omitempty"`
 	HerdrTerminalGraceMinutes *int   `json:"herdr_terminal_grace_minutes,omitempty"`
 	TaskWorkspacePreference   string `json:"task_workspace_preference,omitempty"`
+	// AgentReplyWakeDefault is the supervisor reply-wake policy used when an agent_send omits reply_wake on a
+	// supervised task: immediate (default), deferred or none. Empty reads as immediate.
+	AgentReplyWakeDefault string `json:"agent_reply_wake_default,omitempty"`
 	// ReadonlyMode leaves runtime protection unchanged unless the owner opts into prompt-only task constraints.
 	ReadonlyMode string `json:"readonly_mode,omitempty"`
 	// ExtensionInstructionsMode controls how extension instructions are injected ("inline" default, "indexed" opt-in).
@@ -611,6 +614,7 @@ type Settings struct {
 	// RelayQueueAlertMinutes reminds a wake-intended conversation_send sender once after its queued message waits at
 	// least this many minutes without delivery. nil or 0 is off (the default).
 	RelayQueueAlertMinutes *int `json:"relay_queue_alert_minutes,omitempty"`
+	RelayMaxHops           int  `json:"relay_max_hops,omitempty"`
 	// ChatReplyRelay: after a conversation wrote into a Lark chat as the user, other people's new messages there are
 	// told to it (chat_reply.go). nil is off (the default); on while true, and turning it off drops those still queued.
 	ChatReplyRelay *bool `json:"chat_reply_relay,omitempty"`
@@ -1414,6 +1418,7 @@ type assistantView struct {
 	HerdrTerminalReclaim            bool     `json:"herdr_terminal_reclaim"`
 	HerdrTerminalGraceMinutes       int      `json:"herdr_terminal_grace_minutes"`
 	TaskWorkspacePreference         string   `json:"task_workspace_preference"`
+	AgentReplyWakeDefault           string   `json:"agent_reply_wake_default"`
 	ReadonlyMode                    string   `json:"readonly_mode"`
 	ExtensionInstructionsMode       string   `json:"extension_instructions_mode"`
 	PermissionTier                  string   `json:"permission_tier"`
@@ -1577,6 +1582,7 @@ type assistantView struct {
 	watchstall.View           // effective values flattened into the view JSON
 	// UrgentRelay and RelayQueueAlertMinutes are in effect (false / 0 when off).
 	UrgentRelay               bool `json:"urgent_relay"`
+	RelayMaxHops              int  `json:"relay_max_hops"`
 	RelayQueueAlertMinutes    int  `json:"relay_queue_alert_minutes"`
 	RelayNoInterruptOwnerTurn bool `json:"relay_no_interrupt_owner_turn"`
 	// AutoSupervisionMessages is in effect (true unless the mode is off), for clients that know only the switch.
@@ -1621,9 +1627,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	// The retired v2 boolean shells stay in storage for binary rollback, but the
 	// protocol-2 wire projection must never emit them. Clear the promoted copies
 	// so the embedded Settings cannot serialize the rollback values.
-	v.TodosV2 = nil
-	v.IntegrationsV2 = nil
-	v.SettingsV2 = labsPreference{}
+	v.TodosV2, v.IntegrationsV2, v.SettingsV2 = nil, nil, labsPreference{}
 	if sp == "" {
 		v.MainMachineID = s.confirmedMainMachine(ctx, v)
 	} else {
@@ -1666,6 +1670,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		MeetingCompanionView:       settings.MeetingCompanionProjection(v.MeetingCompanionSettings),
 		DictationTranscriptionMode: dictationModeOf(v), DictationTranscriptionExtension: dictationExtensionOf(v), DictationTranscriptionReady: dictationReady,
 		TaskWorkspacePreference:         s.taskWorkspacePreference(ctx),
+		AgentReplyWakeDefault:           settings.FormatAgentReplyWakeDefault(v.AgentReplyWakeDefault),
 		WorkspaceCleanupRetention:       s.managedWorkspace().Retention(ctx),
 		ReadonlyMode:                    readonlyModeOf(v),
 		ExtensionInstructionsMode:       instprep.NormalizeExtensionInstructionsMode(v.ExtensionInstructionsMode),
@@ -1769,6 +1774,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		ParkWatchAutoApprove:           parkWatchAutoApproveOn(v),
 		View:                           watchstall.Projection(v.Settings),
 		UrgentRelay:                    v.UrgentRelay,
+		RelayMaxHops:                   v.relayHopLimit(),
 		RelayQueueAlertMinutes:         relaypriority.AlertMinutesOf(v.RelayQueueAlertMinutes),
 		RelayNoInterruptOwnerTurn:      relaypriority.BoolPtrOn(v.RelayNoInterruptOwnerTurn),
 		AutoSupervisionMessages:        autoSupervisionOf(v),

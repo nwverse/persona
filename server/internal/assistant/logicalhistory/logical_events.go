@@ -66,6 +66,7 @@ func (s *Component) NodeEvent(machine, event string, raw json.RawMessage) bool {
 			return s.w.NodeEvent(machine, event, raw)
 		}
 		s.logical.index.InvalidateCoalesced()
+		s.logical.projCache.Invalidate()
 		rows, index, err := s.ReadLogicalIndex(false, true)
 		if err != nil {
 			return false
@@ -91,11 +92,18 @@ func (s *Component) NodeEvent(machine, event string, raw json.RawMessage) bool {
 			}
 		}
 		delivered := false
+		type nodeSessionsSetter interface {
+			SetSessionsFromNode(machine string, list []proto.Session)
+		}
 		for root := range roots {
 			if list, known := sessions(root); known {
 				delivered = true
 				s.settleReplyMarks(root, list)
-				s.w.SetSessions(root, list)
+				if setter, ok := s.w.(nodeSessionsSetter); ok && len(roots) == 1 && s.w.PhysicalSameMachine(root, machine) {
+					setter.SetSessionsFromNode(root, list)
+				} else {
+					s.w.SetSessions(root, list)
+				}
 			}
 		}
 		if hasPendingLogical || !delivered {

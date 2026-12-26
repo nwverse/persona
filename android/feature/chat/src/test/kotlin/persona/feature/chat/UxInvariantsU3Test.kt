@@ -11,6 +11,7 @@ import org.junit.Test
 import persona.core.contracts.Injected
 import persona.core.contracts.Item
 import persona.core.contracts.ModelRefusal
+import persona.core.contracts.ProtocolCompatibility
 import persona.core.domain.injectedOf
 import persona.core.domain.isOwnMessage
 import persona.core.domain.lines.ChatLine
@@ -30,11 +31,8 @@ import persona.core.domain.tasks.parseSupervisionPrompt
  * - a model refusal stays a system line and is never treated as an owner bubble;
  * - cross-locale Interrupted notices (en, zh-Hans, ja) map a supervision round to Stopped (`failed == true`), never
  *   Handled;
- * - PINNED PRE-EXISTING ANDROID DEFECT (U3, P2): when parseSupervisionPrompt refuses an older/malformed supervision
- *   frame, SupervisionActivityDetails (SupervisionActivity.kt:103-105) falls back to `messageModel(raw).plain`
- *   (ContentPresentation.kt:69-75), which keeps the literal `<persona-supervision ... />` marker line. Web
- *   `supervisionFallbackText` and Apple `SupervisionActivity.words` strip that marker; Android currently does not.
- *   Flip this pin when the follow-up production fix lands.
+ * - the older/malformed supervision fallback strips self-closing and paired internal supervision markers before fallback
+ *   display while keeping the owner-visible surrounding words.
  */
 class UxInvariantsU3Test {
     private fun lineItem(
@@ -159,7 +157,7 @@ class UxInvariantsU3Test {
         assertTrue("the refusal row is not an owner input", row.row.item?.item?.role == "system")
     }
 
-    @Test fun supervisionFallbackBodyKeepsRawMarkerPin() {
+    @Test fun supervisionFallbackBodyStripsRawSelfClosingAndPairedMarkersAndKeepsOwnerWords() {
         val raw = "Supervision from an older hub\n<persona-supervision level=\"triage\" />\nCheck the fictional task."
         assertNull("an older frame is not parsed as the structured supervision prompt", parseSupervisionPrompt(raw))
         val item = Item(
@@ -168,11 +166,118 @@ class UxInvariantsU3Test {
         )
         val injected = injectedOf(item)
         assertTrue("the older frame is still recognized as supervision", injected?.kind == "system" && injected.state == "supervise")
-        // PIN: SupervisionActivityDetails renders messageModel(raw).plain as the fallback body; it keeps the marker.
-        // SupervisionActivity.kt:103-105 builds the fallback from message.plain (ContentPresentation.kt:69-75).
+        // SupervisionActivityDetails renders messageModel(raw).plain as the fallback body after stripping markers.
         val fallback = messageModel(raw).plain
-        assertTrue("PIN: raw supervision marker currently leaks into the fallback body: $fallback", "<persona-supervision" in fallback)
-        assertTrue("PIN: the fallback body still shows the owner-relevant words", "Check the fictional task." in fallback)
+        assertFalse("raw supervision marker is stripped from the fallback body: $fallback", "persona-supervision" in fallback)
+        assertTrue("the fallback body keeps the text before the marker: $fallback", "Supervision from an older hub" in fallback)
+        assertTrue("the fallback body keeps the owner-relevant words: $fallback", "Check the fictional task." in fallback)
+
+        val selfClosingRound = "Round words\n<persona-supervision-round />\nMore owner words"
+        val cleanedRound = stripSupervisionMarkers(messageModel(selfClosingRound).plain)
+        assertFalse("round marker is stripped", "persona-supervision" in cleanedRound)
+        assertTrue("words before the round marker stay", "Round words" in cleanedRound)
+        assertTrue("words after the round marker stay", "More owner words" in cleanedRound)
+
+        val paired = "Before paired\n<persona-supervision level=\"triage\">internal frame body</persona-supervision>\nAfter paired"
+        val cleanedPaired = stripSupervisionMarkers(paired)
+        assertFalse("paired supervision block is stripped", "persona-supervision" in cleanedPaired)
+        assertFalse("paired internal body does not leak", "internal frame body" in cleanedPaired)
+        assertTrue("words before the paired block stay", "Before paired" in cleanedPaired)
+        assertTrue("words after the paired block stay", "After paired" in cleanedPaired)
+
+        val inline = "Start <persona-supervision level=\"info\" /> end"
+        val cleanedInline = stripSupervisionMarkers(inline)
+        assertFalse("inline self-closing marker is stripped", "persona-supervision" in cleanedInline)
+        assertTrue("inline surrounding words stay", "Start" in cleanedInline && "end" in cleanedInline)
+
+        val quoted = "A <persona-supervision note=\"a > b\" /> B"
+        val cleanedQuoted = stripSupervisionMarkers(quoted)
+        assertFalse("quoted attribute does not leak its suffix", "b\" />" in cleanedQuoted)
+        assertFalse("quoted attribute marker is stripped", "persona-supervision" in cleanedQuoted)
+        assertTrue("words around the quoted marker stay", "A" in cleanedQuoted && "B" in cleanedQuoted)
+        val plainQuoted = messageModel(quoted).plain
+        assertFalse("quoted marker does not leak through plain fallback text", "b\" />" in plainQuoted)
+        assertFalse("quoted marker is stripped from plain fallback text", "persona-supervision" in plainQuoted)
+        val directSingle = ProtocolCompatibility.stripInternalTags(quoted, "")
+        assertFalse("internalTagSingle matches quoted attributes", "persona-supervision" in directSingle)
+        assertFalse("internalTagSingle leaves no quoted suffix", "b\" />" in directSingle)
+        val singleQuoted = "A <persona-action note='a > b' /> B"
+        val directSingleQuote = ProtocolCompatibility.stripInternalTags(singleQuoted, "")
+        assertFalse("internalTagSingle matches single-quoted attributes", "persona-action" in directSingleQuote)
+        assertFalse("internalTagSingle leaves no single-quoted suffix", "b' />" in directSingleQuote)
+        val quotedBlock = "A <persona-supervision note=\"a > b\">body</persona-supervision> B"
+        val directBlock = ProtocolCompatibility.stripInternalTags(quotedBlock, "")
+        assertFalse("internalTagBlock matches quoted attributes", "persona-supervision" in directBlock)
+        assertFalse("internalTagBlock removes the paired body", "body" in directBlock)
+
+        assertEquals("plain text without markers is unchanged", "No markers\n\nkept as written", stripSupervisionMarkers("No markers\n\nkept as written"))
+    }
+
+    @Test(timeout = 2_000) fun supervisionMarkersHandleLargeQuotedInputsWithoutStackOverflow() {
+        val longUnclosed = "<persona-supervision " + "\"a\" ".repeat(7000) + "note=\"unclosed /> owner prose"
+        assertTrue("unclosed fixture is at least 24 KiB", longUnclosed.length >= 24 * 1024)
+        assertEquals("long unclosed quote text is returned unchanged", longUnclosed, stripSupervisionMarkers(longUnclosed))
+        assertEquals(longUnclosed, ProtocolCompatibility.stripInternalTags(longUnclosed, ""))
+        assertEquals(longUnclosed, ProtocolCompatibility.stripSupervisionTags(longUnclosed, ""))
+        val longClosed = "A <persona-supervision " + "k=\"v\" ".repeat(4500) + "/> B"
+        assertTrue("closed fixture is at least 24 KiB", longClosed.length >= 24 * 1024)
+        val cleaned = stripSupervisionMarkers(longClosed)
+        assertEquals("A  B", cleaned)
+        assertFalse(cleaned.contains("persona-supervision"))
+        assertEquals("A  B", ProtocolCompatibility.stripInternalTags(longClosed, ""))
+        assertEquals("A  B", ProtocolCompatibility.stripSupervisionTags(longClosed, ""))
+        assertEquals("A  B", stripSupervisionMarkers("A <persona-supervision level=\"triage\" /> B"))
+        assertEquals("A  B", stripSupervisionMarkers("A <persona-supervision/> B"))
+        assertEquals("A  B", stripSupervisionMarkers("A <persona-supervision note='a > b' /> B"))
+        assertEquals("A  B", stripSupervisionMarkers("A <persona-supervision note=\"it's > fine\" /> B"))
+        assertEquals("A  B", stripSupervisionMarkers("A <persona-supervision note=\"a > b\">body</persona-supervision> B"))
+    }
+
+    @Test(timeout = 2_000) fun repeatedSupervisionTagsAndUnclosedQuotesUpTo128KiBFinishLinearly() {
+        val unit = "<persona-supervision>"
+        val repeatedOpen = unit.repeat((128 * 1024) / unit.length)
+        assertEquals("", stripSupervisionMarkers(repeatedOpen))
+        assertEquals("", ProtocolCompatibility.stripSupervisionTags(repeatedOpen, ""))
+        val unclosedUnit = "<persona-supervision a=\""
+        val repeatedUnclosed = unclosedUnit.repeat((128 * 1024) / unclosedUnit.length)
+        assertEquals(repeatedUnclosed, stripSupervisionMarkers(repeatedUnclosed))
+        assertEquals(repeatedUnclosed, ProtocolCompatibility.stripSupervisionTags(repeatedUnclosed, ""))
+        val oddQuotes = "<persona-supervision a=\"" + unclosedUnit.repeat(((128 * 1024) / unclosedUnit.length) - 1) + ">"
+        assertTrue(stripSupervisionMarkers(oddQuotes).length <= oddQuotes.length)
+    }
+
+    @Test(timeout = 3_000) fun supervisionMarkerStrippingScalesLinearlyFrom64To256KiB() {
+        val unit = "<persona-supervision>"
+        for (kb in listOf(64, 128, 256)) {
+            val text = unit.repeat((kb * 1024) / unit.length)
+            val started = System.nanoTime()
+            val cleaned = stripSupervisionMarkers(text)
+            val elapsedMs = (System.nanoTime() - started) / 1_000_000
+            assertEquals("", cleaned)
+            println("supervision marker scan ${kb}KiB: ${elapsedMs}ms")
+            assertTrue("${kb}KiB scan took ${elapsedMs}ms", elapsedMs < 1_500)
+        }
+    }
+
+    @Test fun selfClosingSupervisionTagKeepsOwnerProseAndOrphanClosingTagIsStripped() {
+        val text = "A <persona-supervision /> OWNER PROSE <persona-supervision>BLOCK_BODY</persona-supervision> B"
+        val cleaned = stripSupervisionMarkers(text)
+        assertTrue("OWNER PROSE stays", "OWNER PROSE" in cleaned)
+        assertFalse("paired block body is removed", "BLOCK_BODY" in cleaned)
+        assertFalse("no supervision marker remains", "persona-supervision" in cleaned)
+        val orphan = "A <persona-supervision /> B </persona-supervision> C"
+        val cleanedOrphan = stripSupervisionMarkers(orphan)
+        assertFalse("self-closing and orphan closing tags are stripped", "persona-supervision" in cleanedOrphan)
+        assertTrue("A", "A" in cleanedOrphan)
+        assertTrue("B", "B" in cleanedOrphan)
+        assertTrue("C", "C" in cleanedOrphan)
+    }
+
+    @Test fun supervisionWordMentionWithoutTagsIsReturnedVerbatim() {
+        val raw = "  leading spaces\n\n\nA prose sentence mentions persona-supervision and Persona-Supervision only.\n\n  trailing spaces  "
+        assertEquals("untagged text with the word is returned exactly", raw, stripSupervisionMarkers(raw))
+        val actionOnly = "A <persona-action view=\"v\" action=\"a\">{\"values\":{}}</persona-action> B"
+        assertEquals("other internal tags are not supervision markers", actionOnly, stripSupervisionMarkers(actionOnly))
     }
 
     @Test fun structuredSupervisionPromptStillStripsRoundMarkersFromSections() {

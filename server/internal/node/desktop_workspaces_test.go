@@ -154,7 +154,7 @@ func TestClaudeDesktopCatalogAndRowsShareOriginalProject(t *testing.T) {
 		`{"type":"custom-title","customTitle":"Transcript title"}`,
 		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Ready"}]}}`)
 
-	index := readClaudeDesktopIndex(home)
+	index := claudedesktop.ReadIndex(home)
 	projects, sources, errs := n.desktopWorkspaces()
 	if sources != 1 || len(projects) != 1 || len(errs) != 0 {
 		t.Fatalf("Claude catalog = %+v, %d, %+v", projects, sources, errs)
@@ -200,7 +200,7 @@ func TestClaudeDesktopProjectRootUsesGitSharedDirectory(t *testing.T) {
 	run("init")
 	run("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "Initial")
 	run("worktree", "add", "--detach", linked)
-	index := claudeDesktopIndex{About: map[string]claudedesktop.ClaudeDesktopAbout{sidA: {Cwd: linked}}}
+	index := claudedesktop.ClaudeDesktopIndex{About: map[string]claudedesktop.ClaudeDesktopAbout{sidA: {Cwd: linked}}}
 	n := &Node{home: home}
 	s := proto.Session{SessionID: sidA, Agent: "claude", Cwd: linked}
 	n.decorateClaudeDesktop(&s, index, map[string]string{})
@@ -216,7 +216,7 @@ func TestClaudeDesktopDirectoryProjectsExcludeHomeAndAncestors(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, desktop := useDesktopDirs(t)
-	index := claudeDesktopIndex{About: map[string]claudedesktop.ClaudeDesktopAbout{}}
+	index := claudedesktop.ClaudeDesktopIndex{About: map[string]claudedesktop.ClaudeDesktopAbout{}}
 	n := &Node{home: home}
 	for _, cwd := range []string{home, filepath.Dir(home), root} {
 		id := newUUID()
@@ -241,8 +241,8 @@ func TestClaudeDesktopDirectoryProjectsExcludeHomeAndAncestors(t *testing.T) {
 
 func TestClaudeDesktopDecorationPreservesOwnedSpaces(t *testing.T) {
 	home := physicalTempDir(t)
-	environment := claudeDesktopEnvironmentID("profile", "account", "saved")
-	index := claudeDesktopIndex{
+	environment := claudedesktop.EnvironmentID("profile", "account", "saved")
+	index := claudedesktop.ClaudeDesktopIndex{
 		About:        map[string]claudedesktop.ClaudeDesktopAbout{sidA: {Cwd: home, Environment: environment}},
 		Environments: map[string]claudedesktop.ClaudeDesktopEnvironment{environment: {Name: "Saved environment", Cwd: home}},
 	}

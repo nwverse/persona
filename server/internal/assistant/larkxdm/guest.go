@@ -21,15 +21,9 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// fullSessionThreadBinder is the optional root-side route binding. The core Host surface stays narrow; the
-// assistant root adapter implements it to attach the full-session conversation to the owner channel thread.
-type fullSessionThreadBinder interface {
-	BindFullSessionThread(ctx context.Context, chatID, rootID, machine, session string) bool
-}
-
-func bindFullSessionThread(ctx context.Context, h Host, chatID, rootID, machine, session string) {
-	if b, ok := h.(fullSessionThreadBinder); ok {
-		b.BindFullSessionThread(ctx, chatID, rootID, machine, session)
+func (s *Service) bindFullSessionThread(ctx context.Context, chatID, rootID, machine, session string) {
+	if s.threadBinder != nil {
+		s.threadBinder.BindFullSessionThread(ctx, chatID, rootID, machine, session)
 	}
 }
 
@@ -169,6 +163,10 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		tuple, _ := json.Marshal([]string{senderID, chatID, threadRoot})
 		k = "group:" + hash(string(tuple))
 	}
+	// Explicit workspace research grants keep their isolated research guest path even when FullSession is on. The
+	// owner's switch is read before the book's lock: the read may wait on the settings store.
+	fullSession := turn.FullSession && turn.WorkspaceRevision == ""
+	unrestricted := fullSession && s.UnrestrictedEnabled(ctx)
 	b := s.larkxDMBook()
 	b.mu.Lock()
 	if err := b.load(ctx, h); err != nil {
@@ -182,7 +180,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		// A repeated hand-over after an earlier binding write failed retries the topic binding; the turn itself is
 		// already running and must not start twice.
 		if full && sessionID != "" {
-			bindFullSessionThread(ctx, h, chatID, threadRoot, machineID, sessionID)
+			s.bindFullSessionThread(ctx, chatID, threadRoot, machineID, sessionID)
 		}
 		return nil
 	}
@@ -191,9 +189,6 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	if idleHours <= 0 {
 		idleHours = 24
 	}
-	// Explicit workspace research grants keep their isolated research guest path even when FullSession is on.
-	fullSession := turn.FullSession && turn.WorkspaceRevision == ""
-	unrestricted := fullSession && s.unrestrictedEnabled(ctx)
 	checkSession := ""
 	if rec != nil && rec.SessionID != "" && rec.MachineID != "" {
 		busy := rec.State == stateAsked && requestID != rec.RequestID && time.Since(rec.At) < 10*time.Minute
@@ -380,7 +375,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	}
 	b.mu.Unlock()
 	if changed && err != nil {
-		if wh, ok := h.(WorkspaceHost); !ok || !wh.StopGuestSession(context.WithoutCancel(ctx), machine, actualSession) {
+		if wh, ok := s.workspaceHost(); !ok || !wh.StopGuestSession(context.WithoutCancel(ctx), machine, actualSession) {
 			h.Logf("larkx dm: could not stop an unbound visitor thread: %v", err)
 		}
 		return tellRefusal(ctx, h, turn, session, err)
@@ -391,7 +386,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		// when the visitor asked inside one, otherwise the request id that roots the answer topic. The host re-checks
 		// that the session is a real full Persona session before writing the owner channel route; a failure here
 		// never blocks the visitor turn, and the next request retries the binding.
-		bindFullSessionThread(ctx, h, chatID, threadRoot, machine, session)
+		s.bindFullSessionThread(ctx, chatID, threadRoot, machine, session)
 	}
 	h.Audit(ctx, "triggered", "", turn, session)
 	return nil
@@ -447,14 +442,20 @@ func (s *Service) UnrestrictedSession(ctx context.Context, session string) bool 
 		return false
 	}
 	for _, rec := range b.records {
-		if rec != nil && rec.FullSession && rec.Unrestricted && rec.SessionID == session {
+		if rec.unrestricted(session) {
 			return true
 		}
 	}
 	return false
 }
 
-func (s *Service) unrestrictedEnabled(ctx context.Context) bool {
+func (r *record) unrestricted(id string) bool {
+	return r.fullSession(id) && r.Unrestricted
+}
+
+// UnrestrictedEnabled reports the owner's switch for full DM sessions through the installed policy, under ctx; no
+// policy means off.
+func (s *Service) UnrestrictedEnabled(ctx context.Context) bool {
 	s.policyMu.RLock()
 	policy := s.unrestricted
 	s.policyMu.RUnlock()

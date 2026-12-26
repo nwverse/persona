@@ -565,9 +565,10 @@ test('the compact system-area backgrounds follow the visible page and drawer', (
     phoneTop:'resources',phoneParam:'knowledge',drawerFraction:0,chatSearchShown:false,startSearchInAgents:false,
     projectPlace:()=>false,projectSearching:false,settingsKind:value=>value});
   for (const [page,param,expected] of [
-    ['resources','knowledge','grouped'],['resources','todo','grouped'],['resources','inbox','clear'],
+    ['resources','knowledge','grouped'],['resources','todo','grouped'],['resources','inbox','grouped'],
+    ['overview','','grouped'],['resources_hub','','grouped'],
     ['recordings','','grouped'],['knowledge_meetings','','grouped'],['knowledge','','grouped'],['resources','health','grouped'],
-    ['project_tree','branch','grouped'],['settings','machines','grouped'],['settings','about','clear'],
+    ['project_tree','branch','grouped'],['settings','machines','grouped'],['settings','schedules','grouped'],['settings','about','clear'],
     ['session','conversation','clear'],['','','grouped']]) {
     shell.phoneTop=page; shell.phoneParam=param;
     assert.equal(shell.compactInsetSurface(),expected);
@@ -585,6 +586,7 @@ test('the compact system-area backgrounds follow the visible page and drawer', (
   assert.equal(shell.compactInsetSurface(),'grouped');
   shell.drawerFraction=1;
   assert.equal(shell.compactInsetSurface(),'drawer');
+  assert.deepEqual(shell.compactInsetEdges(),['top','bottom']);
   shell.model.profile.id='';
   assert.equal(shell.compactInsetSurface(),'clear');
   shell.model.profile.id='phone';shell.fullHeightPhone=()=>false;

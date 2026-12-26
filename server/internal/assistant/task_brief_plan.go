@@ -57,7 +57,7 @@ func (s *Service) openSuccessor(id string) (Todo, bool) {
 		s.tbriefs.init()
 		var out []string
 		for todo, l := range s.tbriefs.links {
-			if l.Continues == cur {
+			if l.Continues != "" && l.Continues == cur {
 				out = append(out, todo)
 			}
 		}

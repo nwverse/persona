@@ -34,14 +34,14 @@ enum AssistantSwitcherText {
     }
 
     /// Which of an avatar's colors a manager gets, the same on every client: the default's is the assistant's own
-    /// (nil), any other's the sum of its id's UTF-8 bytes modulo the five hues (blue, green, orange, pink, indigo).
+    /// (nil), any other's one of the five hues by its id (`Theme.Hue.avatarIndex`).
     static func hue(_ m: HubManager, defaultID: String) -> Int? {
-        m.id == defaultID ? nil : m.id.utf8.reduce(0) { $0 + Int($1) } % 5
+        m.id == defaultID ? nil : Theme.Hue.avatarIndex(m.id)
     }
 
     static func color(_ m: HubManager, defaultID: String) -> Color {
         guard let hue = hue(m, defaultID: defaultID) else { return Theme.ai }
-        return [Theme.Hue.blue, Theme.Hue.green, Theme.Hue.orange, Theme.Hue.pink, Theme.Hue.indigo][hue]
+        return Theme.Hue.avatars[hue]
     }
 
     /// What VoiceOver says for a row: the name, its line, what marks it, and how much waits there (`waiting`; the

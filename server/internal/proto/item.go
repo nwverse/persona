@@ -363,8 +363,9 @@ type Item struct {
 	// and Claude put its words back into its input box. Set by the node on every item of the message (its words, its
 	// pictures), from the transcript and the terminal seen together, or from the file alone once a later message hangs
 	// beside it (transcript/withdrawn.go). The items stay for history and search; the apps do not draw them as a sent
-	// message, and the device that sent it gets the words back in its composer. Absent on anything else and from older
-	// nodes. docs/protocol/protocol.md "Withdrawn messages".
+	// message, and the device that sent it gets the words back in its composer. An item of the agent's that its row does
+	// not have any more is taken back the same way, without a text (an Orca chat's half-written page, #41424). Absent on
+	// anything else and from older nodes. docs/protocol/protocol.md "Withdrawn messages".
 	Withdrawn bool `json:"withdrawn,omitempty"`
 	// FullSize: Text was cut for pages and pushes (it ends in a "truncated, open for the full text" line, in Chinese); the whole of it, this many
 	// bytes, comes from GET /api/v1/sessions/{mid}/{sid}/items/{item id}/full.
@@ -415,6 +416,10 @@ type Item struct {
 	// (never its "<synthetic>" placeholder), a Codex turn's turn_context model. Absent when the transcript does not
 	// say, on other roles, and from older nodes. Clients draw a divider where the model of the replies changes.
 	Model string `json:"model,omitempty"`
+	// RuntimePlaceholder marks an assistant item Claude Code itself wrote without a model (message.model
+	// "<synthetic>"), such as the whole-reply "No response requested." sentinel. It is provenance, not a display
+	// instruction; older nodes omit it and older clients ignore it.
+	RuntimePlaceholder bool `json:"runtime_placeholder,omitempty"`
 	// TurnModel is the request for this reply alone, when it overrides the conversation choice.
 	TurnModel string `json:"turn_model,omitempty"`
 	// ModelSwitch is the model a switch of the model went to, on the notice Claude Code writes when it confirms one
@@ -659,6 +664,9 @@ const (
 // TaskResultTurnID is the receipt identity of a specific task's completed Agent turn.
 type TaskResultTurnID string
 
+// ReactionID identifies a single manager-issued reaction wake.
+type ReactionID string
+
 // MessageSource preserves an input's provenance without changing the model's role.
 // ConversationID is a stable session id, never a peer's display name (Item.From).
 type MessageSource struct {
@@ -672,6 +680,8 @@ type MessageSource struct {
 	Push string `json:"push,omitempty"`
 	// ScheduleRunID correlates a reference-only prompt with the run that sent it.
 	ScheduleRunID string `json:"schedule_run_id,omitempty"`
+	// ReactionID binds an idle reaction wake to the manager's durable delivery.
+	ReactionID ReactionID `json:"reaction_id,omitempty"`
 	// TaskResultTurnID is present on a dedicated result wake in its originating conversation.
 	TaskResultTurnID TaskResultTurnID `json:"task_result_turn_id,omitempty"`
 	// OwnerSubscribed marks a source the owner asked to hear from (a routine, follow-up or watch), or a notice that
@@ -692,6 +702,7 @@ const (
 	SourceFollowup      = "followup"
 	SourceAutoContinue  = "auto-continue" // an automatic continuation of existing work, including after a non-owner refusal
 	SourceSupervision   = "supervision"
+	SourceReaction      = "reaction"
 	SourceNotice        = "notice"         // a notice relayed by Persona
 	SourceScheduledTask = "scheduled_task" // a scheduler outside Persona, e.g. a Codex heartbeat, a run Orca started
 	// SourceMeeting is a batch of a recorded meeting the session attends (docs/assistant/meeting-minutes.md "Feeding

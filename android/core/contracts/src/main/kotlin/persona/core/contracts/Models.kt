@@ -1589,6 +1589,7 @@ data class MessageSource(
     val title: String? = null,
     @SerialName("owner_subscribed") val ownerSubscribed: Boolean = false,
     @SerialName("owner_quoted") val ownerQuoted: Boolean = false,
+    @SerialName("reaction_id") val reactionId: String? = null,
 ) {
     val ownerVisible: Boolean get() = ownerSubscribed || ownerQuoted
 }
@@ -1838,6 +1839,10 @@ data class Interaction(
     @SerialName("delegate") val delegate: Delegate? = null,
     /** True when the card has no interactive computer terminal or UI to hand back to; absent/false keeps "Leave to computer". */
     @SerialName("no_hand_back") val noHandBack: Boolean = false,
+    /** Card to read: only the place that asked takes its answer; hub refuses /resolve (#41220). */
+    @SerialName("terminal_only") val terminalOnly: Boolean? = null,
+    /** Optional app id with [terminalOnly] (e.g. `"orca"`), omitted when the agent's own terminal takes the answer (#41220). */
+    @SerialName("answer_in") val answerIn: String? = null,
     /** The authoritative interaction whose display-only copy this is; absent on the authoritative card. */
     @SerialName("mirror_of") val mirrorOf: String? = null,
     /** The hub sets this for terminal Codex questions whose answers can be queued. */
@@ -1892,6 +1897,10 @@ data class Interaction(
     val isDelegating: Boolean get() = kind == "question" && delegating
     /** A non-question card held by a task's supervisor (`delegating: true`): not the owner's until escalated (#17453). */
     val isSupervisorHeld: Boolean get() = delegating && kind != "question"
+    /** True when only the terminal or another app takes the answer (#41220). */
+    val isTerminalOnly: Boolean get() = terminalOnly == true
+    /** Normalized lowercase app id when [isTerminalOnly] names a specific app (e.g. `"orca"`), null otherwise (#41220). */
+    val answerInApp: String? get() = if (isTerminalOnly) answerIn?.trim()?.lowercase()?.takeIf(String::isNotEmpty) else null
     /** A supported following mode; absent, plan and unknown values keep the legacy approval choices (#3784). */
     val recordedPlanThen: String?
         get() = when (planThen) {

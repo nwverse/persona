@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -154,7 +155,7 @@ func (c *Component) MainChatFitState(ctx context.Context, machine, name string, 
 	if refresh {
 		cctx = WithLauncherRefresh(cctx)
 	}
-	picker, err := c.PickerLaunchers(cctx, machine)
+	picker, known, err := c.PickerLaunchersKnown(cctx, machine, "")
 	if err != nil {
 		if refresh {
 			return MainChatFitResult{Fit: MainChatGone, Transient: true, DiscoveryErr: err} // a failed retry is not recovery
@@ -170,7 +171,7 @@ func (c *Component) MainChatFitState(ctx context.Context, machine, name string, 
 	} else {
 		fits, fitErr = c.AssistantLaunchersOf(cctx, machine, picker)
 	}
-	hasOwnCatalog := slices.ContainsFunc(picker, func(l assistantwire.ConfiguredLauncher) bool {
+	hasOwnCatalog := known && slices.ContainsFunc(picker, func(l assistantwire.ConfiguredLauncher) bool {
 		source := compat.Source(l.Source)
 		return l.Source != "" && source != "persona" && source != "builtin"
 	})
@@ -230,6 +231,19 @@ func (c *Component) MainChatFitState(ctx context.Context, machine, name string, 
 			configRefusal: c.mainChatConfigRefusal(ctx, machine, label, launcherLabel(instead)),
 			Launchers:     fits,
 		}
+	}
+	if _, storedKnown := c.StoredLaunchersKnown(ctx); !storedKnown {
+		if refresh {
+			return MainChatFitResult{Fit: MainChatGone, Transient: true, Launchers: fits}
+		}
+		return MainChatFitResult{Fit: MainChatFits}
+	}
+	if d, hasDev := c.host.Device(ctx, machine); hasDev && !d.Online {
+		reconnErr := ReconnectingLauncherErrorOn(textfmt.FirstNonEmpty(d.Name, machine), apierr.ErrReconnecting)
+		if refresh {
+			return MainChatFitResult{Fit: MainChatGone, Transient: true, Launchers: fits, DiscoveryErr: reconnErr}
+		}
+		return MainChatFitResult{Fit: MainChatFits, DiscoveryErr: reconnErr}
 	}
 	return MainChatFitResult{Fit: MainChatGone, Transient: true, Launchers: fits}
 }
@@ -387,6 +401,10 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 		return "", nil
 	}
 	if r.DiscoveryErr != nil {
+		if IsLauncherQueryReconnecting(r.DiscoveryErr) {
+			d, _ := c.host.Device(ctx, machine)
+			return "", ReconnectingLauncherErrorOn(textfmt.FirstNonEmpty(d.Name, machine), r.DiscoveryErr)
+		}
 		return "", r.DiscoveryErr
 	}
 	if LocalNodeRefused(r.refusal) {

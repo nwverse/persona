@@ -38,7 +38,9 @@ func drawBot(t *rapid.T) proto.OrcaBot {
 		LastActiveMs:  rapid.Int64Range(0, 9).Draw(t, "last active"),
 		Folder:        rapid.SampledFrom([]string{"", "/home/example/.orca/bots/helper"}).Draw(t, "folder"),
 		NeedsYou:      waiting, Open: waiting + rapid.IntRange(0, 3).Draw(t, "open besides"),
-		State:    rapid.SampledFrom([]string{"", proto.StatusIdle, proto.StatusWorking, proto.StatusBlocked}).Draw(t, "state"),
+		State: rapid.SampledFrom([]proto.OrcaBotState{
+			proto.OrcaBotStateUnknown, proto.OrcaBotStateIdle, proto.OrcaBotStateWorking, proto.OrcaBotStateBlocked, proto.OrcaBotState("future"),
+		}).Draw(t, "state"),
 		LastSaid: words.Draw(t, "said"), Ask: words.Draw(t, "ask")}
 }
 
@@ -79,8 +81,8 @@ func TestRapidBotRow(t *testing.T) {
 		status, _ := inner["status"].(string)
 
 		away := !there || b.HomeSessionID == ""
-		waits := b.NeedsYou > 0 || b.State == proto.StatusBlocked
-		works := b.State == proto.StatusWorking
+		waits := b.NeedsYou > 0 || b.State == proto.OrcaBotStateBlocked
+		works := b.State == proto.OrcaBotStateWorking
 		holds := map[proto.BotStatus]bool{
 			proto.BotUnavailable: away,
 			proto.BotNeedsYou:    !away && waits,

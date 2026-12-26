@@ -124,8 +124,8 @@ func (n *Node) resolveSessionAlias(method, id string) string {
 	if _, live := n.agents[id]; live {
 		return id
 	}
-	if shown, ok := n.agyShown[id]; ok && shown.conversation != "" {
-		return agyAgent + "-" + shown.conversation
+	if shown, ok := n.agyShown[id]; ok && shown.Conversation() != "" {
+		return agyAgent + "-" + shown.Conversation()
 	}
 	return id
 }

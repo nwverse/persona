@@ -1,7 +1,8 @@
 # Working with other people and Agents: claim the issue before you start
 
-Several people work in this repository, each alongside their own Agents. Two people have fixed the same bug, and someone has found halfway through a fix that it was already fixed. So:
-**claim the issue before you start, and every PR must link an issue**. The overall flow (branching, English PRs, merging after local verification passes) is in `docs/operations/development-workflow.md` ("Development workflow"); this page has the claiming details, comment templates and commands you can copy.
+**Claim the issue before starting and link it from the PR.** A visible claim keeps contributors and their Agents from duplicating work.
+Follow the [development workflow](development-workflow.md#development-workflow) for branching, English PRs, local verification,
+managed review and merge. This page covers claims, comment templates and commands.
 
 ## Rules
 
@@ -14,7 +15,11 @@ Several people work in this repository, each alongside their own Agents. Two peo
 6. **A PR with no substantive progress for more than seven days is marked and closed**: the watcher adds `stale`, leaves an English comment explaining the inactivity, then closes it without merging. A new commit, review, contributor comment, newly published failure or automatic repair counts as progress; polling and retrying the same failure do not. Drafts and PRs with a published continuation are not closed. The label and notice must succeed before closing. Work may continue by reopening the PR with an update; this never reuses an old semantic or verification approval. The separate 24-hour issue-claim rule below still applies to ownership, not to closing PRs.
 7. **Old issue numbers**: `#N` in lines written up to 2026-11-07 (check `git blame`) refers to the previous tracker. Here the same numbers belong to unrelated issues, and issues carried over from it have new numbers. Leave those references as they are; new text cites current numbers.
 
-8. **A PR that changes Persona Core says why**: it carries the label `core-change` and a `## Why this must change the core` section in its description; `scripts/hooks/merge-pr.sh` refuses it otherwise. The list of core paths, what is exempt (tests-only changes) and the owners' review: `CONTRIBUTING.md`, "Changing Persona Core".
+8. **Explain every non-test Core change.** For the `core` tier in `schema/core-paths.txt`, add the `core-change` label and give
+   falsifiable answers to Q1–Q3 under `## Why this must change the core`. PR Fast Guards and the local
+   `scripts/hooks/core-change-check.py` report whether the label and rationale are present. This check is advisory.
+   Managed `ma-review` / `ma-merge` enforce admission.
+   See `CONTRIBUTING.md`, "Changing Persona Core", for the extension-first order, test-only exceptions and owners' review.
 
 Don't use GitHub's assign (many people don't have triage permission, and it isn't needed), don't use commands like `/claim`, and expiry isn't handled automatically: the comments in the issue are the only source of truth.
 
@@ -176,7 +181,11 @@ EOF
   conflicts are resolved once instead of once per commit, and the push is a plain push with no force while other Agents work in the repository (#5988).
   In a merge "ours" is your branch and "theirs" is `main`, the reverse of a rebase: mind it with `git checkout --ours/--theirs` and `scripts/i18n/apple_l10n.py merge`.
   A rebase is still allowed, for example for a single-commit branch.
-- Merging: once the PR's relevant local verification passes, `scripts/hooks/merge-pr.sh <number>`, not `gh pr merge` directly; the checks it runs before it squash-merges are listed at its top. PRs do not automatically start hosted CI.
+- PRs run targeted checks including PR Fast Guards, Core UI Governance and, for affected changes, the Android release Kotlin compile.
+  These checks do not replace [local verification](development-workflow.md#build-and-verify).
+- After local verification passes, leave the Ready PR for `ma-review` / `ma-merge`. Never use `gh pr merge` directly.
+  Only designated maintainers with explicit emergency authorization may invoke `scripts/hooks/merge-pr.sh <number>` directly.
+  The script still checks privacy and baselines and squash-merges the verified head.
 - `Fixes #N` / `Closes #N`: GitHub closes the issue automatically after merging. `Refs #N`: links without closing (an issue split into several PRs, or only partly fixed).
 - PR titles and bodies are English (`merge-pr.sh` checks; quote data in code or quotes); so are issues and comments.
 

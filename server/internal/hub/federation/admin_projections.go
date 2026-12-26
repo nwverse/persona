@@ -13,38 +13,37 @@ func (p *peer) PeerItems() []peerItem {
 	v := p.Host.View()
 	idx := peercount.NewIndex()
 	p.Host.IndexPeerMachines(idx)
-	ms := p.Mesh
-	ms.Mu.Lock()
-	out := make([]peerItem, 0, len(*ms.Peers))
-	for id, pr := range *ms.Peers {
+	p.mu.Lock()
+	out := make([]peerItem, 0, len(p.peers))
+	for id, pr := range p.peers {
 		it := peerItem{HubID: id, Name: pr.Name, State: "connecting", Role: "member"}
 		if v != nil && v.Available() {
 			if name := v.Name(id); name != "" {
 				it.Name = name
 			}
 		}
-		if l := (*ms.Links)[id]; l != nil && l.Ctx.Err() == nil {
+		if l := p.links[id]; l != nil && l.Ctx.Err() == nil {
 			since := l.Since
 			it.State, it.Address, it.Since = "connected", l.Address, &since
 			if rtt := l.RTTMS(); rtt > 0 {
 				it.RTTMS = &rtt
 			}
-		} else if st, ok := (*ms.DialErr)[id]; ok && st.Error != "" {
+		} else if st, ok := p.dialErr[id]; ok && st.Error != "" {
 			it.State, it.Error = "offline", st.Error
 			if st.Refused {
 				it.State = "refused"
 			}
 		}
-		if id == (*ms.Group).Center {
+		if id == p.group.Center {
 			it.Role = "center"
 		}
-		if r := (*ms.Records)[id]; r != nil {
+		if r := p.records[id]; r != nil {
 			it.Machines = len(r.Machines)
 			it.MachinesRelayed, it.MachinesDirect = idx.Count(id, len(r.Machines), func(i int) string { return r.Machines[i].ID })
 		}
 		out = append(out, it)
 	}
-	ms.Mu.Unlock()
+	p.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Name < out[j].Name || out[i].Name == out[j].Name && out[i].HubID < out[j].HubID
 	})
@@ -86,7 +85,7 @@ func (p *peer) MeshRoutes() meshRoutes {
 	if v == nil || !v.Available() {
 		return out
 	}
-	center := p.Host.CenterID()
+	center := p.centerID()
 	var hubs []meshHubRoute
 	for _, vh := range v.RouteHubs() {
 		hr := meshHubRoute{HubID: vh.HubID, Name: vh.Name, Reachable: vh.Reachable, Hops: vh.Hops, Next: vh.Next,

@@ -316,18 +316,24 @@ type dailyCheckpoint struct {
 	now  func() time.Time
 	logf func(string, ...any)
 
-	mu        sync.Mutex
-	meta      DailyCheckpointMeta
-	stage     string
-	replies   map[string]dailyReply
-	occ       map[string]int
-	seq       int64
-	s1        dailyStage1
-	s1Pending []dailyCkptRecord
-	lastMeta  time.Time
-	resumed   bool
-	failed    error // the first write error; the pass goes on without the checkpoint
-	closed    bool  // finished or discarded: nothing is written any more
+	mu               sync.Mutex
+	meta             DailyCheckpointMeta
+	stage            string
+	replies          map[string]dailyReply
+	occ              map[string]int
+	seq              int64
+	s1               dailyStage1
+	s1Pending        []dailyCkptRecord
+	lastMeta         time.Time
+	metaDirty        bool
+	resumed          bool
+	prog             *passProgress
+	priorStepReplies map[string]int
+	priorStepMatched map[string]int
+	priorCompleted   map[string]bool
+	replayMisses     int
+	failed           error // the first write error; the pass goes on without the checkpoint
+	closed           bool  // finished or discarded: nothing is written any more
 }
 
 // DailyCheckpointDir is the directory of day's checkpoint under dataDir.
@@ -369,7 +375,8 @@ func openDailyCheckpoint(dataDir, day string, forced bool, now func() time.Time,
 		logf = func(string, ...any) {}
 	}
 	cp := &dailyCheckpoint{dir: DailyCheckpointDir(dataDir, day), day: day, now: now, logf: logf,
-		replies: map[string]dailyReply{}, occ: map[string]int{}}
+		replies: map[string]dailyReply{}, occ: map[string]int{},
+		priorStepReplies: map[string]int{}, priorStepMatched: map[string]int{}, priorCompleted: map[string]bool{}}
 	meta, err := readDailyMeta(cp.dir)
 	switch {
 	case err == nil && meta.Version == DailyCheckpointVersion && meta.Day == day && meta.PromptVer == schema.DailyPrompt &&
@@ -378,6 +385,9 @@ func openDailyCheckpoint(dataDir, day string, forced bool, now func() time.Time,
 		// the forced day off the list.
 		cp.meta = *meta
 		cp.resumed = true
+		for _, st := range meta.CompletedStages {
+			cp.priorCompleted[st] = true
+		}
 		if err := cp.load(); err != nil {
 			logf("daily %s checkpoint unreadable, starting over: %v", day, err)
 			if rerr := os.RemoveAll(cp.dir); rerr != nil {
@@ -427,6 +437,11 @@ func (cp *dailyCheckpoint) reset(forced bool) {
 		Ruleset: schema.Ruleset, Forced: forced, Started: cp.now().UTC().Format(time.RFC3339)}
 	cp.resumed = false
 	cp.replies = map[string]dailyReply{}
+	cp.priorStepReplies = map[string]int{}
+	cp.priorStepMatched = map[string]int{}
+	cp.priorCompleted = map[string]bool{}
+	cp.replayMisses = 0
+	cp.metaDirty = false
 	cp.s1 = dailyStage1{}
 	cp.s1Pending = nil
 	cp.seq = 0
@@ -472,6 +487,9 @@ func (cp *dailyCheckpoint) load() error {
 
 func (cp *dailyCheckpoint) addReplyLocked(r dailyCkptRecord) {
 	if r.Kind == "reply" && r.Key != "" {
+		if _, exists := cp.replies[r.Key]; !exists && r.Step != "" {
+			cp.priorStepReplies[r.Step]++
+		}
 		cp.replies[r.Key] = dailyReply{text: r.Text, model: r.Model}
 	}
 }
@@ -600,12 +618,85 @@ func (cp *dailyCheckpoint) replyKey(r model.Request) string {
 	return h + "#" + strconv.Itoa(n)
 }
 
-func (cp *dailyCheckpoint) lookup(key string) (dailyReply, bool) {
+func (cp *dailyCheckpoint) setProgress(p *passProgress) {
+	if cp == nil {
+		return
+	}
+	cp.mu.Lock()
+	cp.prog = p
+	cp.mu.Unlock()
+}
+
+func (cp *dailyCheckpoint) priorRepliesForStep(step string) int {
+	if cp == nil {
+		return 0
+	}
 	cp.mu.Lock()
 	defer cp.mu.Unlock()
+	return cp.priorStepReplies[step]
+}
+
+func (cp *dailyCheckpoint) replayStats() (replayed, recorded, misses int) {
+	if cp == nil {
+		return 0, 0, 0
+	}
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	return cp.meta.Replayed, cp.meta.Recorded, cp.replayMisses
+}
+
+// flushMetaIfDirty writes meta.json only when checkpoint-persisted counters
+// genuinely changed since the last write.
+func (cp *dailyCheckpoint) flushMetaIfDirty() {
+	if cp == nil {
+		return
+	}
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	if !cp.metaDirty || cp.closed {
+		return
+	}
+	cp.saveMetaLocked()
+}
+
+func (cp *dailyCheckpoint) lookup(key string) (dailyReply, bool) {
+	return cp.lookupForStep(key, "")
+}
+
+func (cp *dailyCheckpoint) lookupForStep(key, step string) (dailyReply, bool) {
+	cp.mu.Lock()
 	r, ok := cp.replies[key]
+	prog := cp.prog
+	var missed bool
+	var missCount int
+	var stage string
 	if ok {
 		cp.meta.Replayed++
+		cp.metaDirty = true
+		if step != "" {
+			cp.priorStepMatched[step]++
+		}
+		if time.Since(cp.lastMeta) >= dailyMetaThrottle {
+			cp.saveMetaLocked()
+		}
+	} else if cp.resumed && step != "" && cp.priorStepReplies[step] > 0 &&
+		(cp.priorCompleted[cp.stage] || cp.priorStepMatched[step] < cp.priorStepReplies[step]) {
+		cp.replayMisses++
+		missed = true
+		missCount = cp.replayMisses
+		stage = cp.stage
+	}
+	cp.mu.Unlock()
+
+	if ok {
+		if prog != nil {
+			prog.NoteReplayed(1)
+		}
+	} else if missed {
+		cp.logf("daily %s replay key miss: stage=%s step=%s misses=%d", cp.day, stage, step, missCount)
+		if prog != nil {
+			prog.NoteReplayMiss()
+		}
 	}
 	return r, ok
 }
@@ -613,15 +704,23 @@ func (cp *dailyCheckpoint) lookup(key string) (dailyReply, bool) {
 // recordReply keeps a reply before the pass uses it: in the running stage's file, or with Stage 1's replies.
 func (cp *dailyCheckpoint) recordReply(key, step string, resp model.Response) {
 	cp.mu.Lock()
-	defer cp.mu.Unlock()
 	rec := dailyCkptRecord{Kind: "reply", Key: key, Step: step, Text: resp.Text, Model: resp.Model, At: cp.now().UTC().Format(time.RFC3339)}
 	cp.replies[key] = dailyReply{text: resp.Text, model: resp.Model}
 	cp.meta.Recorded++
+	cp.metaDirty = true
+	prog := cp.prog
 	if cp.stage == "" || cp.stage == DailyStageS1 {
 		cp.s1Pending = append(cp.s1Pending, rec)
-		return
+	} else {
+		cp.appendLocked(cp.stage, rec)
 	}
-	cp.appendLocked(cp.stage, rec)
+	if time.Since(cp.lastMeta) >= dailyMetaThrottle {
+		cp.saveMetaLocked()
+	}
+	cp.mu.Unlock()
+	if prog != nil {
+		prog.NoteRecorded(1)
+	}
 }
 
 // appendLocked appends one record to stage's file and syncs it.
@@ -666,7 +765,11 @@ func appendSync(path string, b []byte) error {
 func (cp *dailyCheckpoint) writeMetaLocked() error {
 	cp.meta.UpdatedAt = cp.now().UTC().Format(time.RFC3339Nano)
 	cp.lastMeta = time.Now()
-	return store.WriteJSONAtomic(filepath.Join(cp.dir, dailyMetaFile), &cp.meta)
+	err := store.WriteJSONAtomic(filepath.Join(cp.dir, dailyMetaFile), &cp.meta)
+	if err == nil {
+		cp.metaDirty = false
+	}
+	return err
 }
 
 func (cp *dailyCheckpoint) saveMetaLocked() {
@@ -684,13 +787,17 @@ func (cp *dailyCheckpoint) begin(stage string) {
 		return
 	}
 	cp.mu.Lock()
-	defer cp.mu.Unlock()
 	cp.stage = stage
 	cp.meta.Stage = stage
 	if stage == DailyStageS2 || stage == DailyStageS2Replay {
 		cp.meta.ReplayedUnits = 0
 	}
 	cp.saveMetaLocked()
+	prog := cp.prog
+	cp.mu.Unlock()
+	if prog != nil {
+		prog.EnterStage(stage)
+	}
 }
 
 // complete records stage as done.
@@ -756,10 +863,13 @@ func (cp *dailyCheckpoint) progress(done, total int) {
 	if total < prevTotal {
 		total = prevTotal
 	}
-	cp.meta.Done, cp.meta.Total = done, total
-	cp.meta.StageDone, cp.meta.StageTotal = done, total
+	if done != prevDone || total != prevTotal {
+		cp.meta.Done, cp.meta.Total = done, total
+		cp.meta.StageDone, cp.meta.StageTotal = done, total
+		cp.metaDirty = true
+	}
 	firstAtEnd := done == total && (done != prevDone || total != prevTotal)
-	if time.Since(cp.lastMeta) >= dailyMetaThrottle || firstAtEnd {
+	if cp.metaDirty && (time.Since(cp.lastMeta) >= dailyMetaThrottle || firstAtEnd) {
 		cp.saveMetaLocked()
 	}
 }
@@ -783,6 +893,7 @@ func (cp *dailyCheckpoint) noteReplayedUnits(n int) {
 	cp.mu.Lock()
 	if n > cp.meta.ReplayedUnits {
 		cp.meta.ReplayedUnits = n
+		cp.metaDirty = true
 	}
 	cp.mu.Unlock()
 }
@@ -798,7 +909,11 @@ func (cp *dailyCheckpoint) beginS2Replay() {
 	cp.meta.Stage = DailyStageS2Replay
 	cp.meta.ReplayedUnits = 0
 	cp.saveMetaLocked()
+	prog := cp.prog
 	cp.mu.Unlock()
+	if prog != nil {
+		prog.EnterStage(DailyStageS2Replay)
+	}
 }
 
 // unitDone appends Stage 2's record of a finished unit.
@@ -1316,7 +1431,7 @@ func (m *ckptModel) Complete(ctx context.Context, r model.Request) (model.Respon
 		return model.Response{}, err
 	}
 	key := m.cp.replyKey(r)
-	if rep, ok := m.cp.lookup(key); ok {
+	if rep, ok := m.cp.lookupForStep(key, r.Step); ok {
 		return model.Response{Text: rep.text, Model: rep.model}, nil
 	}
 	resp, err := m.inner.Complete(ctx, r)

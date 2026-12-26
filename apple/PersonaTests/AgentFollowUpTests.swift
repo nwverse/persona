@@ -10,7 +10,7 @@ struct AgentFollowUpTests {
     private static let state = #"""
     {"machine_id":"box","launcher":"claude","cwd":"/a","conversations":[],"manager":"assistant",
      "default_permission_mode":"default",
-     "start_requested_tasks":true,"task_workspace_preference":"prefer-existing","orchestration_policy":"guided","main_supervises_own_tasks":false,
+     "start_requested_tasks":true,"task_workspace_preference":"prefer-existing","agent_reply_wake_default":"deferred","orchestration_policy":"guided","main_supervises_own_tasks":false,
      "agent_tasks":false,"close_ended_terminals":false,"herdr_terminal_reclaim":true,"idle_close_hours":12,"archive_closed_days":3,
      "agent_auto_naming":true,"agent_auto_naming_max":1,"agent_auto_naming_interval_hours":0}
     """#
@@ -47,7 +47,7 @@ struct AgentFollowUpTests {
         let page = page(hub)
         await page.load()
         let s = try #require(page.state)
-        #expect(s.startRequestedTasks == true && s.taskWorkspacePreference == "prefer-existing" && s.agentTasks == false)
+        #expect(s.startRequestedTasks == true && s.taskWorkspacePreference == "prefer-existing" && s.agentReplyWakeDefault == "deferred" && s.agentTasks == false)
         #expect(s.closeEndedTerminals == false, "close-on-end is off by default (#10355)")
         #expect(s.herdrTerminalReclaim == true)
         #expect(s.idleCloseHours == 12 && s.archiveClosedDays == 3 && s.agentAutoNaming == true && s.agentAutoNamingMax == 1)
@@ -74,6 +74,7 @@ struct AgentFollowUpTests {
         let cases: [(AgentFollowUpModel.Change, String, Any)] = [
             (.startRequested(false), "start_requested_tasks", false), (.defaultPermission("bypassPermissions"), "default_permission_mode", "bypassPermissions"),
             (.workspace("prefer-new"), "task_workspace_preference", "prefer-new"),
+            (.replyWakeDefault("none"), "agent_reply_wake_default", "none"),
             (.orchestrationPolicy("guided"), "orchestration_policy", "guided"),
             (.promptSlim(.runtime, true), "prompt_runtime_slim", true),
             (.promptSlim(.contextDedup, true), "prompt_context_dedup", true),

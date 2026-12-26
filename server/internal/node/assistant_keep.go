@@ -274,6 +274,7 @@ func (k *assistantKeeper) adopt(n *Node) []*assistantProc {
 		if assistantAdoptBeforeInstallGate != nil {
 			assistantAdoptBeforeInstallGate(p)
 		}
+		p.runnerAdopted.Store(true) // hot takeover from the previous Node generation (#41396)
 		installed := n.installAdoptedLocked(id, p)
 		if !installed {
 			k.rememberPendingTaskStopLocked(p)

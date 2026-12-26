@@ -5,16 +5,16 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/recordinghost"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 type freshRoomFake struct {
 	*c5c2ReviewFake
-	origins   map[string]recordinghost.Origin
+	origins   map[string]recordingwire.ConversationOrigin
 	originsOK bool
 }
 
-func (f *freshRoomFake) ConversationOrigins() (map[string]recordinghost.Origin, bool) {
+func (f *freshRoomFake) ConversationOrigins() (map[string]recordingwire.ConversationOrigin, bool) {
 	return f.origins, f.originsOK
 }
 
@@ -22,7 +22,7 @@ func (f *freshRoomFake) LastSeq(context.Context, string, string) int { return 0 
 
 func TestRecordingC5dFreshRoom(t *testing.T) {
 	base := &c5c2ReviewFake{machine: "m1"}
-	f := &freshRoomFake{c5c2ReviewFake: base, origins: map[string]recordinghost.Origin{}, originsOK: true}
+	f := &freshRoomFake{c5c2ReviewFake: base, origins: map[string]recordingwire.ConversationOrigin{}, originsOK: true}
 	ensured := []string{}
 	backend := &c5c2Backend{ports: (&Ports{}).WithC5c2Assistant(NewC5c2Assistant(f, C5c2Deps{
 		JustMeMarkE: func(string, string) (func(), error) { return func() {}, nil },
@@ -47,7 +47,7 @@ func TestRecordingC5dFreshRoom(t *testing.T) {
 	}
 
 	// Once the origin binding exists, a retry must reuse it and never create a second room.
-	f.origins["room-1"] = recordinghost.Origin{Machine: "m1", Origin: c5c2OriginMeeting, Ref: "rec-fresh"}
+	f.origins["room-1"] = recordingwire.ConversationOrigin{Machine: "m1", Origin: c5c2OriginMeeting, Ref: "rec-fresh"}
 	retry := req
 	retry.ClientMessageID = "msg-room-2"
 	if _, err := backend.StartBound(context.Background(), retry); err != nil {

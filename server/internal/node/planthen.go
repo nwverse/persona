@@ -11,9 +11,11 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func planThenOf(mode, then string) string { return secgate.PlanThenOf(mode, then, permissionModes) }
+func planThenOf(mode, then string) string {
+	return secgate.PlanThenOf(mode, then, proto.PermissionModes)
+}
 func planThenFlags(mode, then string) string {
-	return secgate.PlanThenFlags(mode, then, permissionModes)
+	return secgate.PlanThenFlags(mode, then, proto.PermissionModes)
 }
 func (n *Node) isDispatchReadonly(id string) bool {
 	if n.state == nil {

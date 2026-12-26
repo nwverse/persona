@@ -27,8 +27,6 @@ func (n *Node) launchCatalog(ctx context.Context, id, cwd, set string, guest, cl
 	})
 }
 
-func (n *Node) keepUnpersistedTraexCatalog(ctx context.Context, p *assistantProc, id string) bool {
-	return p != nil && localext.PreserveUnpersistedTraex(p.agent, p.alive(), n.traexPath(id) != "",
-		func() string { return n.launchCatalog(ctx, p.id, p.cwd, p.toolSet, p.guest, false) },
-		func(d string) { p.mu.Lock(); p.catalogDigest = d; p.mu.Unlock() })
+func (n *Node) keepUnpersistedTraexCatalog(p *assistantProc, id string) bool {
+	return p != nil && localext.PreserveUnpersistedTraex(p.agent, p.alive(), n.traexPath(id) != "")
 }

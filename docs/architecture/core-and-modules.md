@@ -275,7 +275,7 @@ What switched off means, by seam (each port follows `Set.On`; a build without th
 | `server/internal/larkhost` | `lark` | The outbound channel port is `larkhost.None`, as without the module; the core's pushes to the chat return `nil` without a log or a retry, and `notify_user`'s copy report records the Feishu copy as `skipped` (told nowhere in its answer) |
 | `server/internal/knowledgeuihost` | `knowledge-history` | No layer: no `kb_history_*` tool or import, the selection page's chat list answers as a source without history; the core-owned `kb.import_checkpoint` still reads host-held consent state, while `kb.sent_markers` is refused without the importer seam; days keep their sent marks (the core's) |
 | `server/internal/healthhost` | `health` | No layer: the intake and items routes answer 404, no `health_intake` tool, no `health_intake` or `health_items` capability, no water reminders |
-| `server/internal/recordinghost` | `recording` | No layer: the recording routes answer 404, no audio socket, room tools, final passes or meeting capabilities |
+| `server/internal/assistant/meetingbook` (`RecordingInBuild`) | `recording` | Recording extension absent: no recording business routes, audio socket, room tools, final passes or meeting capabilities; Core KB history reads stay intact |
 | `server/internal/captureshost` | `captures` | No layer: `POST /api/v1/assistant/captures` is unbound and answers 405 and the sort/file loop does not start; the Core read plane (`GET /api/v1/assistant/captures`, `BriefLines`, sensitivity redaction) keeps serving existing rows |
 | `server/internal/execpoolhost` | `execution-pools` | Off by default (opt-in). No layer: the pool and topology routes answer 404, the pool bus methods and a task's `pool` are refused, no pool caps admission and the hello leaves out `execution_pools` and `execution_pool_reserve`; the saved pools stay stored |
 | `server/internal/node/engineport` | `engines-extra` | `node.info` reports Tern and Rex with `available: false` without invoking external binaries; selecting Tern/Rex returns an error; codex takeover falls back cleanly; core engines keep working |
@@ -703,24 +703,18 @@ never a package installed fresh. Its keys stay when its addresses change, as the
 
 ### Recording
 
-`recording` (`server/internal/modules/recording`, #13407) is meeting recording on the manager: the `/api/v1/recordings`
+`recording` (`extensions/recording` / `server/extensions/recording`, #13407, #36339) is meeting recording on the manager: the `/api/v1/recordings`
 routes and the phone's audio socket, meetings attended and transcribed on the hub (live jobs, final passes, the
 fallback), the meeting asks, photos, live view, rooms, Just me and follow-ups, and the push of minutes and day recaps
 with the to-dos made of their action items (docs/assistant/meeting-minutes.md, docs/assistant/day-recap.md). Its
-manifest declares `feature: module.recording`, which the kernel announces while it is loaded.
+composition-root metadata and `modapi.ExtensionModules()` entry preserve `feature: module.recording`.
 
-- **The seam**: the core reaches it through `server/internal/recordinghost`, in the core's own terms (`Layer`: what
-  the core asks of it; `Host`: what it asks of the core). `server/internal/modules/all/recording.go` provides it under
-  `!persona_without_recording && !persona_core_only`; the assistant makes a legacy layer per manager before it registers
-  the knowledge base's routes (`internal/assistant/recording.go`, `loadRecording`) only when the explicit
-  `assistant.recording_writer` selection is `legacy`, and never in the default `candidate` mode. The routes, room
-  tools and loops stay on this seam rather than the kernel's `hub_routes`, `mcp_tools` and
-  `background_jobs` slots: the routes are registered with the knowledge base's route guard, the room tools are guest
-  tools (not assistant tools) and the loops run on the knowledge base's own schedule, so each moves when the kernel
-  can carry those.
-- **The host is the surface to shrink**: about 75 methods (`recordinghost.Host`: settings rows, conversations and
-  their origins, guests, the computers, pushes and channels, to-dos, models, the transcription choice, tracks). Each
-  group becomes a narrower port as the core serves one.
+- **The seam (Wave C6/C7 retired the legacy host)**: the legacy in-process recording module and recordinghost seam are retired. `server/internal/modules/all/recording.go` registers the standard extension
+  under `!persona_without_recording && !persona_core_only` with `AutoHandoff: true` for the official standalone package
+  under `extensions/recording/`. Core reaches the running extension through `server/internal/assistant/meetingbook` and
+  the per-run UDS host bridges in `server/internal/extmgr/`.
+- **The host is a narrow boundary**: `meetingbook.Ports` exposes only the domain-neutral `kbdoc` store, resident
+  `meetingsession` port, audio range bridge, transcription stream bridge, and bounded room/policy ports.
 - **Shared with the core**: the knowledge base (through `recordingwire` interfaces), the transcription job's socket
   (`server/internal/transcribejob`, a leaf library the core's transcription for extensions uses too) and the meeting
   transcription choice, which stays in the core (`meeting_transcription_settings.go`, the extension host's
@@ -779,36 +773,14 @@ manifest declares `feature: module.recording`, which the kernel announces while 
   writers is left there but one: `recordings_summary.go`, the summary round, which is the knowledge base's own
   summarise, tag and link-to-projects of an entry applied to a recording and still runs only with the module (below).
   Reads, delete, retention and recovery call no writer.
-- **Every recording writer but the summary round is in the module** (PRs 3, 4 and 5):
-  `server/internal/modules/recording/writers` holds `minutes.go`, `minutes_overview.go`, `minutes_timeout.go`,
-  `day_recap.go` and `day_recap_write.go` (PR 3), `recording_title.go`, `recording_photos.go`,
-  `recording_audio.go`, `transcription.go` and `hub_segments.go` (PR 4), and `recordings.go` (the upload),
-  `recording_day.go` (a day's appends), `live.go` (the live log), `meeting.go` and `meeting_material.go`
-  (meeting.json and the material of an answer), `recording_upload_rest.go` and `echo.go` (PR 5), moved from
-  `internal/kb` with their bodies unchanged. They reach the store through the **storage port**, `recordingwire.Core`,
-  which the knowledge base implements (`kb.RecordingCore`, `server/internal/kb/recording_core.go`) and hands to the
-  module in its hook (`recordinghost.Layer.Hook`). The port has two groups, `Reader` and `Writer`. `Reader` is the
-  knowledge base's own read path, the functions every other reader calls, with the photo book as stored, the hub's
-  transcript, the tombstones, one committed file of a recording, and the three settings the upload reads (the
-  retention days, whether the hub can transcribe, whether an answer may hold earlier meetings). `Writer` is the
-  write primitives (`CommitRecording`, the upload's commit under the undo journal; `PutMeta`, `PutSummary`,
-  `WriteFile`, `WriteDurable`,
-  `RecoverRecording`, `PutPhotoBook`, `PutArtifactBook`, `UpdateMeetingLocked`), the change feed, the
-  index and its purge, the engine's clock, log, models and output language, and `Locks`: the store's locks the
-  writers take themselves (recordings, then meeting, then files, then meta, and the files lock's read side for an
-  audio append; the order is the store's and did not change). **The live log's lock and the audio writers' state
-  are the module's**: `liveMu` and the per-recording audio mutex with the map of them (`storeState` in `shim.go`)
-  left `kb.Store` with their writers; nothing in Core took either. The six locks in their order, which did not
-  change: `recMu` (Core: delete, retention and a hand edit take it too), `meetMu` (Core: the trim takes it),
-  `liveMu` (the module), the audio mutex (the module), `recFilesMu` and `metaMu` (Core: readers, the commit, the
-  recovery, every entry's meta.json). The state is
-  one per store: a second engine over the same store gets writers that share the first ones' state
-  (`Writer.Provider`), so a delete, the trim and retention reach the audio an open socket writes through
-  (`AudioDropped`, `AudioClosed`), and with no module there is no state and both are no-ops. An audio append is a
-  plain call: no goroutine, and the files lock's read side through one interface call. The echo rule
-  (`server/internal/modules/recording/writers/echo.go`) moved with the upload's cleaner: Core's track recordings,
-  which run that cleaner on an upload the module's route hands them, take it from the route as a
-  `recordingwire.UploadCleaner` (`recordinghost.Host.PutSpaceRecordingRoute`) instead of calling it in `internal/kb`.
+- **Every recording writer lives in the recording extension** (`extensions/recording/` and bundled predecessor
+  `server/extensions/recording/`): `summarywriter` (`minutes.go`, `day_recap.go`, `title.go`), `docwriter`
+  (`recording.go`, `live.go`, `meeting.go`), `capturelive`, and pure algorithm packages (`echo`, `livealgo`,
+  `materialalgo`, `minutesalgo`, `recapalgo`). They reach Core storage through `kbport.Store` and the local UDS
+  bridges in `server/internal/extmgr/`, while Core's `server/internal/kb/` keeps the read-only history paths
+  (`recording_room_material_read.go`, `recording_artifacts_read.go`, `meeting_read.go`, `minutes_read.go`,
+  `day_recap_read.go`, delete, retention trim, and crash recovery). The echo rule lives in
+  `server/extensions/recording/echo` (and `extensions/recording/internal/recording/echo`).
   The port is wider than the plan's first
   sketch because the writers read and write the store in many places; the alternative was to leave them in Core. The
   package has its own `engine` and `store` over the port (`shim.go`), so that a writer's body reads as it did. The

@@ -169,3 +169,14 @@ func (h *Hub) recordEntries() []recMachine {
 func (h *Hub) machineRoutes(api *http.ServeMux) {
 	httpauth.RegisterMachineListRoute(api, h.machineOpsDeps())
 }
+
+// assistantMachineForSession finds the machine whose listed session is an Assistant conversation. The manager's
+// snapshot owns the durable conversation; this only locates the node that can provide a live projection.
+func (h *Hub) assistantMachineForSession(sid string) (*Machine, bool) {
+	for _, m := range h.machinesNow() {
+		if row, ok := m.session(sid); ok && m.isAssistant(row) {
+			return m, true
+		}
+	}
+	return nil, false
+}

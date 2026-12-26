@@ -45,6 +45,7 @@
   "err_beta_channel": "Beta updates need the official GitHub release source and a valid beta manifest; the current source stays unchanged",
   "err_not_release": "This Persona server can’t update itself",
   "err_busy": "The assistant and agents stayed busy, so it didn’t update. Try again later",
+  "err_waited_computer": "It was still waiting for {computer}, so it didn’t update ({reason}). Try again later",
   "err_auto_off": "Automatic updates are off",
   "reason_went_back": "Went back to the old version",
   "reason_no_start_one": "The new version failed to start {count} time",
