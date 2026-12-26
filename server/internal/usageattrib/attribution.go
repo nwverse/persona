@@ -4,7 +4,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/usageattribwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Deduplicate collapses the source universe to one fact per stable identity.
@@ -51,9 +51,7 @@ func Deduplicate(records []Record) ([]Record, DedupStats) {
 	// First pass: index canonical keys that have a non-mirror observation.
 	canonical := make(map[string]bool)
 	for _, r := range records {
-		if r.MirrorOf != "" {
-			canonical[r.MirrorOf] = true
-		} else if r.DedupKey != "" {
+		if r.MirrorOf == "" && r.DedupKey != "" {
 			canonical[r.DedupKey] = true
 		}
 	}
@@ -72,14 +70,14 @@ func Deduplicate(records []Record) ([]Record, DedupStats) {
 			if key == "" {
 				key = "mirror:" + r.Source + ":" + string(r.RequestID)
 			}
-			merge(key, r, &kept, byKey)
+			merge(key, r, &kept, byKey, drop)
 			continue
 		}
 		if r.DedupKey == "" {
 			kept = append(kept, r)
 			continue
 		}
-		merge(r.DedupKey, r, &kept, byKey)
+		merge(r.DedupKey, r, &kept, byKey, drop)
 	}
 
 	stats.Removed = stats.Input - len(kept)
@@ -87,11 +85,14 @@ func Deduplicate(records []Record) ([]Record, DedupStats) {
 }
 
 // merge folds r into the slot for key, keeping the strongest observation.
-func merge(key string, r Record, kept *[]Record, index map[string]int) {
+func merge(key string, r Record, kept *[]Record, index map[string]int, drop func(Record)) {
 	if i, ok := index[key]; ok {
 		cur := (*kept)[i]
 		if stronger(r, cur) {
+			drop(cur)
 			(*kept)[i] = r
+		} else {
+			drop(r)
 		}
 		return
 	}
@@ -138,14 +139,14 @@ func evidenceRank(e Evidence) int {
 // a per-machine sweep-line interval index that answers 0 / 1 / >=2 distinct
 // todo membership in O(log B) time with zero per-record heap allocations.
 type sessionKey struct {
-	machine usageattribwire.MachineID
-	session usageattribwire.SessionID
+	machine wireids.MachineID
+	session wireids.SessionID
 }
 
 type intervalSeg struct {
 	start      time.Time
 	matched    bool
-	candidates []usageattribwire.TodoID // immutable slice of len 0, 1, or 2 (sorted distinct)
+	candidates []wireids.TodoID // immutable slice of len 0, 1, or 2 (sorted distinct)
 }
 
 type intervalIndex struct {
@@ -160,13 +161,13 @@ type machineIndex struct {
 
 type bindingIndex struct {
 	bySession map[sessionKey][]Binding
-	byMachine map[usageattribwire.MachineID]*machineIndex
+	byMachine map[wireids.MachineID]*machineIndex
 }
 
 func newBindingIndex(bindings []Binding) bindingIndex {
 	idx := bindingIndex{
 		bySession: make(map[sessionKey][]Binding, len(bindings)),
-		byMachine: make(map[usageattribwire.MachineID]*machineIndex),
+		byMachine: make(map[wireids.MachineID]*machineIndex),
 	}
 	for _, b := range bindings {
 		m := idx.byMachine[b.MachineID]
@@ -183,11 +184,11 @@ func newBindingIndex(bindings []Binding) bindingIndex {
 	return idx
 }
 
-func (idx *bindingIndex) sessionBindings(machine usageattribwire.MachineID, session usageattribwire.SessionID) []Binding {
+func (idx *bindingIndex) sessionBindings(machine wireids.MachineID, session wireids.SessionID) []Binding {
 	return idx.bySession[sessionKey{machine: machine, session: session}]
 }
 
-func (idx *bindingIndex) machineContains(machine usageattribwire.MachineID, t time.Time) (bool, []usageattribwire.TodoID) {
+func (idx *bindingIndex) machineContains(machine wireids.MachineID, t time.Time) (bool, []wireids.TodoID) {
 	m := idx.byMachine[machine]
 	if m == nil {
 		return false, nil
@@ -201,7 +202,7 @@ func (idx *bindingIndex) machineContains(machine usageattribwire.MachineID, t ti
 type sweepEvent struct {
 	at    time.Time
 	delta int8 // +1 start, -1 end
-	todo  usageattribwire.TodoID
+	todo  wireids.TodoID
 }
 
 // buildIntervalIndex compresses a machine's bindings into disjoint elementary
@@ -239,9 +240,9 @@ func buildIntervalIndex(bindings []Binding) intervalIndex {
 	})
 
 	activeTotal := 0
-	activeCounts := make(map[usageattribwire.TodoID]int)
-	activePos := make(map[usageattribwire.TodoID]int)
-	activeList := make([]usageattribwire.TodoID, 0, 16)
+	activeCounts := make(map[wireids.TodoID]int)
+	activePos := make(map[wireids.TodoID]int)
+	activeList := make([]wireids.TodoID, 0, 16)
 	segs := make([]intervalSeg, 0, 16)
 
 	for i := 0; i < len(events); {
@@ -275,7 +276,7 @@ func buildIntervalIndex(bindings []Binding) intervalIndex {
 
 		matched := activeTotal > 0
 		var nCands int
-		var c0, c1 usageattribwire.TodoID
+		var c0, c1 wireids.TodoID
 		switch {
 		case len(activeList) == 1:
 			nCands = 1
@@ -299,18 +300,18 @@ func buildIntervalIndex(bindings []Binding) intervalIndex {
 			}
 		}
 
-		var cands []usageattribwire.TodoID
+		var cands []wireids.TodoID
 		if nCands == 1 {
-			cands = []usageattribwire.TodoID{c0}
+			cands = []wireids.TodoID{c0}
 		} else if nCands == 2 {
-			cands = []usageattribwire.TodoID{c0, c1}
+			cands = []wireids.TodoID{c0, c1}
 		}
 		segs = append(segs, intervalSeg{start: curAt, matched: matched, candidates: cands})
 	}
 	return intervalIndex{built: true, segs: segs}
 }
 
-func sameTwoCands(prev []usageattribwire.TodoID, c0, c1 usageattribwire.TodoID, n int) bool {
+func sameTwoCands(prev []wireids.TodoID, c0, c1 wireids.TodoID, n int) bool {
 	if len(prev) != n {
 		return false
 	}
@@ -323,7 +324,7 @@ func sameTwoCands(prev []usageattribwire.TodoID, c0, c1 usageattribwire.TodoID, 
 	return n == 1 || prev[1] == c1
 }
 
-func (ix *intervalIndex) lookup(t time.Time) (bool, []usageattribwire.TodoID) {
+func (ix *intervalIndex) lookup(t time.Time) (bool, []wireids.TodoID) {
 	if len(ix.segs) == 0 {
 		return false, nil
 	}
@@ -376,7 +377,7 @@ func attributeOne(r Record, idx *bindingIndex) Result {
 		sessionBindings := idx.sessionBindings(r.MachineID, r.SessionID)
 		var matched bool
 		var firstMatch Binding
-		var firstTodo, secondTodo usageattribwire.TodoID
+		var firstTodo, secondTodo wireids.TodoID
 		for _, b := range sessionBindings {
 			if r.WholeMinute {
 				if !b.CoversMinute(r.Start) {
@@ -405,7 +406,7 @@ func attributeOne(r Record, idx *bindingIndex) Result {
 					a, b = b, a
 				}
 				res.Reason = ReasonMultiBinding
-				res.Candidates = []usageattribwire.TodoID{a, b}
+				res.Candidates = []wireids.TodoID{a, b}
 				return res
 			}
 			res.Reason = ReasonAttributed
@@ -425,7 +426,7 @@ func attributeOne(r Record, idx *bindingIndex) Result {
 		//   - >=2 distinct overlapping todos on this session -> multi_binding
 		if r.WholeMinute {
 			var overlapMatched bool
-			var ovFirst, ovSecond usageattribwire.TodoID
+			var ovFirst, ovSecond wireids.TodoID
 			for _, b := range sessionBindings {
 				if !overlapsMinute(b, r.Start) {
 					continue
@@ -450,12 +451,12 @@ func attributeOne(r Record, idx *bindingIndex) Result {
 					a, b = b, a
 				}
 				res.Reason = ReasonMultiBinding
-				res.Candidates = []usageattribwire.TodoID{a, b}
+				res.Candidates = []wireids.TodoID{a, b}
 				return res
 			}
 			res.Reason = ReasonMissingEvidence
 			if ovFirst != "" {
-				res.Candidates = []usageattribwire.TodoID{ovFirst}
+				res.Candidates = []wireids.TodoID{ovFirst}
 			}
 			return res
 		}

@@ -1897,6 +1897,21 @@ test('supervision_policy and assistant_environment are explicit assistant-only c
   assert.equal(noSend.hello.caps.assistant_environment, undefined)
 })
 
+test('opening_record is advertised only beside supervision_policy', async (t) => {
+  const hello = async (options) => {
+    const node = await startFakeNode(t)
+    const rt = createRuntime(minimal({ start: async () => ({ session: { session_id: 's1', status: 'idle' } }), send: async () => {} }),
+      { runtime: 'opening', socketPath: node.path, retryMs: 20, ...options })
+    t.after(() => rt.stop())
+    rt.start()
+    await node.ready
+    return node.hello.caps
+  }
+  assert.equal((await hello({ assistant: true, supervisionPolicy: true, openingRecord: true })).opening_record, true)
+  assert.equal((await hello({ assistant: true, supervisionPolicy: true })).opening_record, undefined, 'absent unless opted in')
+  assert.equal((await hello({ assistant: true, openingRecord: true })).opening_record, undefined, 'never without a policy channel')
+})
+
 test('session.send passes on context_reset, queued and the timing marks, and nothing else the driver returns', async (t) => {
   const node = await startFakeNode(t)
   const answers = [{ context_reset: true, queued_durable: true }, { queued: true, context_reset: true, queued_durable: 'yes' }, { context_reset: 'yes', secret: 1 }, undefined,

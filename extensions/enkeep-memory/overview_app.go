@@ -174,9 +174,44 @@ func (a *app) kickPublishWorker() {
 	go a.runPublishWorker()
 }
 
+// kickStartupPublishWorker flushes the startup publish debounce immediately on
+// the standard publish-worker path so warmMemoryPoolForSnapshot completes
+// before the recall index build starts. If nothing is pending to publish, it
+// triggers one recall index build directly.
+func (a *app) kickStartupPublishWorker() {
+	if a == nil {
+		return
+	}
+	a.pubMu.Lock()
+	if a.pubClosed || a.isDraining() {
+		a.pubMu.Unlock()
+		return
+	}
+	if a.pubTimer != nil {
+		a.pubTimer.Stop()
+		a.pubTimer = nil
+	}
+	if a.pubRunning || !a.pubDirty {
+		running := a.pubRunning
+		a.pubMu.Unlock()
+		if !running {
+			a.scheduleRecallIndexBuild()
+		}
+		return
+	}
+	a.pubRunning = true
+	a.pubWG.Add(1)
+	a.drain.activePub.Add(1)
+	a.pubMu.Unlock()
+	go a.runPublishWorker()
+}
+
 func (a *app) runPublishWorker() {
 	defer a.drain.activePub.Add(-1)
 	defer a.pubWG.Done()
+	if hook := a.onPublishWorkerStart; hook != nil {
+		hook()
+	}
 	for {
 		a.pubMu.Lock()
 		if a.pubClosed || !a.pubDirty || a.isDraining() {
@@ -269,13 +304,13 @@ func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, st
 	if a.isClosed() {
 		return
 	}
-	// Trigger a non-blocking single-flight background rebuild of the unified
-	// recall hot projection so the publish worker never blocks on slow builds
-	// or holds drain.activePub while rebuilding; readers continue serving from
-	// the previous index with live withdrawal/quarantine validation until the
-	// new index swaps in.
-	_ = a.triggerRecallIndexBuild(st)
+	// Warm the memory pool FIRST so its transient working set is released before
+	// launching the non-blocking single-flight background recall index builder.
+	// Readers continue serving from the previous index with live withdrawal and
+	// quarantine validation while the background worker runs, and DrainPublish
+	// never blocks waiting for the recall index build.
 	a.warmMemoryPoolForSnapshot(st)
+	_ = a.triggerRecallIndexBuild(st)
 }
 
 func (a *app) reloadOverviewChanged() bool {

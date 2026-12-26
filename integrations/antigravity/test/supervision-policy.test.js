@@ -767,6 +767,67 @@ test('policy metadata tracks version/hash, refreshes stale templates on !hasPoli
   assert.equal(existsSync(policyDirOf(env2.policyRoot, liveId)), true, 'startup sweep keeps live session policy dir')
 })
 
+test('a frozen skill list hides the shared skills per conversation, and a new revision loads the session again', async (t) => {
+  const env = setupAgy(t)
+  const { n } = await startRuntime(t, env)
+  assert.equal(n.hello.caps.opening_record, true)
+  const params = { assistant: true, supervision_instructions: 'policy with skills' }
+  const hidden = ['/shared/.agents/skills/alpha', '/shared/.agents/skills/beta']
+  const start = async (opening) => {
+    const { session } = await n.peer.call('session.start', { ...params, cwd: env.assistantDir, permission_mode: 'default', ...(opening ? { opening } : {}) })
+    return session.session_id
+  }
+  const id = await start({ revision: 1, hide_skills: hidden })
+  const raw = toAgyId(id)
+  const dir = join(policyDirOf(env.policyRoot, raw), 'skills')
+  const config = () => JSON.parse(readFileSync(join(dir, '.agents', 'skills.json'), 'utf8'))
+  const loads = () => received(env.record).filter(m => m.method === 'session/resume' && m.params.sessionId === raw)
+  let turns = 0
+  const send = async (text, opening) => {
+    await n.peer.call('session.send', { ...params, session_id: id, text, client_msg_id: text, ...(opening ? { opening } : {}) })
+    turns++
+    await until('prompt ended', () => received(env.record).filter(m => m.ended === raw).length === turns, SLOW)
+  }
+  await send('one', { revision: 1, hide_skills: hidden })
+  assert.deepEqual(config(), { exclude: hidden })
+  assert.ok(loads().at(-1).params.additionalDirectories.includes(dir))
+  const before = loads().length
+  await send('two', { revision: 1, hide_skills: [...hidden, '/shared/.agents/skills/gamma'] })
+  assert.equal(config().exclude.length, 3, 'a skill added later is hidden too')
+  await send('three')
+  assert.equal(config().exclude.length, 3, 'a send from an older node keeps the exclusion')
+  assert.equal(loads().length, before, 'the same revision never loads the session again')
+  await send('four', { revision: 2 })
+  assert.ok(loads().length > before)
+  assert.equal(existsSync(dir), false, 'without a frozen list agy lists the skills itself')
+
+  const plain = await start()
+  await n.peer.call('session.send', { ...params, session_id: plain, text: 'plain' })
+  await until('plain prompt ended', () => received(env.record).some(m => m.ended === toAgyId(plain)), SLOW)
+  assert.equal(existsSync(join(policyDirOf(env.policyRoot, toAgyId(plain)), 'skills')), false, 'an older node changes nothing')
+})
+
+test('without a policy a new revision still loads the session again, and agy keeps listing the skills', async (t) => {
+  const env = setupAgy(t)
+  const { n } = await startRuntime(t, env)
+  const { session } = await n.peer.call('session.start', { assistant: true, cwd: env.assistantDir, permission_mode: 'default', opening: { revision: 1 } })
+  const raw = toAgyId(session.session_id)
+  const loads = () => received(env.record).filter(m => m.method === 'session/resume' && m.params.sessionId === raw).length
+  let turns = 0
+  const send = async (text, opening) => {
+    await n.peer.call('session.send', { assistant: true, session_id: session.session_id, text, client_msg_id: text, opening })
+    turns++
+    await until('prompt ended', () => received(env.record).filter(m => m.ended === raw).length === turns, SLOW)
+  }
+  await send('one', { revision: 1 })
+  const before = loads()
+  await send('two', { revision: 1 })
+  assert.equal(loads(), before, 'the same revision never loads the session again')
+  await send('three', { revision: 2, hide_skills: ['/shared/.agents/skills/alpha'] })
+  assert.ok(loads() > before, 'a new revision takes the current tools')
+  assert.equal(existsSync(policyDirOf(env.policyRoot, raw)), false, 'no list reached the model, so nothing is hidden')
+})
+
 test('Assistant memory stays in a private rule through /compact and grants only direct notes', async (t) => {
   const env = setupAgy(t)
   const { n, rt } = await startRuntime(t, env)

@@ -409,7 +409,7 @@ func SyncTaskReviewWithRequest(p *assistantwire.RolePipeline, verdict, note stri
 	}
 	switch verdict {
 	case "accepted":
-		p.HandedOffToSupervisor, p.HandoffPriorState, p.HandoffNote, p.Supervisor, p.HandoffNotifiedAt = false, "", "", "", time.Time{}
+		endHandoff(p)
 		p.ReceiptNudge = nil
 		if p.State == assistantwire.RolePipelinePendingReview && FinalPassed(p) {
 			p.PersonalTurn = nil
@@ -437,7 +437,7 @@ func SyncTaskReviewWithRequest(p *assistantwire.RolePipeline, verdict, note stri
 		}
 		changed := p.Delivery != nil || p.PersonalTurn != nil || p.ReceiptNudge != nil || p.HandedOffToSupervisor || !p.HandoffNotifiedAt.IsZero()
 		p.Delivery, p.PersonalTurn, p.ReceiptNudge = nil, nil, nil
-		p.HandedOffToSupervisor, p.HandoffPriorState, p.HandoffNote, p.Supervisor, p.HandoffNotifiedAt = false, "", "", "", time.Time{}
+		endHandoff(p)
 		if p.State == assistantwire.RolePipelineNeedsUser || p.State == assistantwire.RolePipelineReady {
 			p.State = stageActiveState(p)
 			changed = true
@@ -451,7 +451,7 @@ func SyncTaskReviewWithRequest(p *assistantwire.RolePipeline, verdict, note stri
 			return TaskReviewSync{}
 		}
 		p.ReceiptNudge = nil
-		p.HandedOffToSupervisor, p.HandoffPriorState, p.HandoffNote, p.Supervisor, p.HandoffNotifiedAt = false, "", "", "", time.Time{}
+		endHandoff(p)
 		if p.CancelKey != "" {
 			if p.CancelReceipts == nil {
 				p.CancelReceipts = make(map[string]bool)

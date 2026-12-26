@@ -31,7 +31,7 @@ import { safeWebURL, sessionCan } from "../../lib/format";
 import { modeTitle, PERMISSION_MODE_IDS } from "../../lib/session-actions";
 import { interactionAskLine } from "../../lib/inbox";
 import { plainMarkdown } from "../../lib/plain-markdown";
-import { cardToolName } from "../../lib/turns";
+import { cardToolName } from "../../lib/turn-words";
 import { isCommandInput, isSecretHandoff, isSecretRun, optionDisplay } from "../../lib/tool-detail";
 import { RecommendedTag } from "../../ui/RecommendedTag";
 import { dropAnswered, getSession, useStore, type AnsweredCard as Answered } from "../../lib/store";
@@ -52,7 +52,8 @@ import { answeredShown, answeredTally, keptAnswers, latestAnswer, nextRun, runPo
 import { CardDetails, CardText, WholeText } from "./CardDetails";
 import { agentName, sessionAgent } from "../../lib/agent-kind";
 import { conversationRoute } from "../../lib/conversation-page";
-import { cardState, requestRoute } from "../../lib/card-focus";
+import { cardState } from "../../lib/card-focus";
+import { requestRoute } from "../../lib/request-route";
 import { useDirectionName } from "../../lib/direction-names";
 import { displayInteractionTitle, resolveInteractionFallbackTitle } from "../../lib/interaction-title";
 import { sameManager } from "../../lib/manager-choice";

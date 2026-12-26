@@ -34,6 +34,26 @@
       "client": "harmony",
       "path": "harmony/entry/src/main/ets/components/ProjectsPage.ets",
       "rationale": "Standalone projects page; a leaf business screen that only uses design primitives and core data helpers."
+    },
+    {
+      "client": "apple",
+      "path": "apple/Persona/Views/Settings/AgentPermissionsSettings.swift",
+      "rationale": "Standalone secondary Settings › Permissions page body (permission level selector, approval routing, and plain-language explanation switch). Not a registered slot host, carries no protected shell or conversation symbol, and is opened only from governed Settings and direction menu entry points."
+    },
+    {
+      "client": "apple",
+      "path": "apple/Persona/Views/Settings/ModelLaunchersView.swift",
+      "rationale": "Standalone secondary Settings › Model Providers / Launcher detail page body. Not a registered slot host, carries no protected shell or conversation symbol, and is opened only from governed Settings routes."
+    },
+    {
+      "client": "apple",
+      "path": "apple/Persona/Views/Assistant/AgentFollowUp.swift",
+      "rationale": "Standalone secondary Assistant › Agent Follow-Up settings page body (task startup, orchestration status link, follow-up, digest, and session-naming form rows). Not a registered slot host, carries no protected shell or conversation symbol, and is opened only from governed Settings and Assistant Profile routes."
+    },
+    {
+      "client": "apple",
+      "path": "apple/Persona/Views/Assistant/ParkWatchAutoApprove.swift",
+      "rationale": "Standalone secondary Command Watches approval settings section mounted inside AgentFollowUp. Not a registered slot host and carries no protected shell or conversation symbol."
     }
   ],
   "page_roots": [
@@ -352,6 +372,11 @@
       "client": "apple",
       "root": "apple/Persona/Views/Rewind/",
       "rationale": "Body of the iPhone rewind sheet (the confirmation of what a rewind removes and the list of turns to choose from), matching the Web's web/src/pages/rewind/ under the web/src/pages/ root. The directory holds only that sheet: the message menu and the stuck-turn action that open it stay in the governed apple/Persona/Views/Chat/ files, no file under it carries a protected shell or conversation symbol, and slots.json registers no host under it."
+    },
+    {
+      "client": "apple",
+      "root": "apple/Persona/Views/Photos/",
+      "rationale": "Body of the iOS photo cleanup review sheet (grouped thumbnail grid, full-resolution preview with keep/select toggle, and bottom delete/archive action bar), matching apple/Persona/Views/Rewind/ and apple/Persona/Views/Mail/. The directory holds only the standalone review sheet and its local PhotoKit helpers: deep-link routing (HubPageRouting.swift) and sheet presentation (HubLinkSheet.swift) stay outside it, no file under it carries a protected shell or conversation symbol, and slots.json registers no host under it."
     },
     {
       "client": "web",

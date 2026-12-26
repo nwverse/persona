@@ -25,6 +25,9 @@ const KindNoContextExecCommand FindingKind = "os_exec_command_without_context"
 // ExecBaselineFilename is the shrink-only baseline for context-less exec calls.
 const ExecBaselineFilename = "noctx_exec_baseline.json"
 
+// ExecBaselinePath is the repository-relative baseline path read at a base ref.
+const ExecBaselinePath = "tools/httpguard/" + ExecBaselineFilename
+
 const execBaselineDescription = "Shrink-only baseline of os/exec.Command calls without a context in extensions/ non-test Go code. Counts may stay the same or decrease, never increase; files not listed allow 0. Use exec.CommandContext(ctx, ...) instead."
 
 // execAnalyzer collects os/exec.Command calls while keeping block and function
@@ -107,11 +110,12 @@ func ScanExecExtensionsDir(repoRoot string) ([]Finding, int, error) {
 	return findings, checked, nil
 }
 
-// EvaluateExecBaseline compares scanned findings against the baseline. Every
-// over-baseline file is a blocking problem; a file that improved below its
-// baseline is also blocking until the baseline is tightened so the allowance
-// cannot silently become slack.
-func EvaluateExecBaseline(findings []Finding, baseline map[string]int) []string {
+// EvaluateExecBaseline compares scanned findings against the baseline. Only a
+// count above its baseline is a blocking problem: cleaning calls up never
+// fails the gate, matching the repository's "only a rise fails" ratchet rule.
+// A file below its baseline produces a non-blocking notice that the baseline
+// can be tightened with UPDATE_EXECGUARD_BASELINE=1.
+func EvaluateExecBaseline(findings []Finding, baseline map[string]int) (problems []string, notices []string) {
 	actual := CountByFile(findings)
 	byFile := make(map[string][]Finding)
 	for _, f := range findings {
@@ -131,7 +135,6 @@ func EvaluateExecBaseline(findings []Finding, baseline map[string]int) []string 
 	}
 	slices.Sort(files)
 
-	var problems []string
 	for _, file := range files {
 		got := actual[file]
 		limit := baseline[file]
@@ -146,13 +149,13 @@ func EvaluateExecBaseline(findings []Finding, baseline map[string]int) []string 
 				file, got, limit, strings.Join(details, "; "),
 			))
 		case got < limit:
-			problems = append(problems, fmt.Sprintf(
+			notices = append(notices, fmt.Sprintf(
 				"%s: improved below baseline (%d -> %d); tighten %s with UPDATE_EXECGUARD_BASELINE=1 go -C tools test ./httpguard",
 				file, limit, got, ExecBaselineFilename,
 			))
 		}
 	}
-	return problems
+	return problems, notices
 }
 
 func scanExecAST(fset *token.FileSet, relPath string, file *ast.File) []Finding {
@@ -164,14 +167,17 @@ func scanExecAST(fset *token.FileSet, relPath string, file *ast.File) []Finding 
 	}
 	a.collectImports(file)
 
-	// Package-level declarations live in the outermost scope. Registering them
-	// also covers a package-level name that shadows an imported alias; the
-	// parser objects below are the primary signal for this and cross-file
-	// resolution is intentionally not required for valid code.
+	// Package-level declarations live in the outermost scope. Only top-level
+	// functions are registered here: a method's receiver name belongs to the
+	// method's own scope, so registering it at package scope would wrongly
+	// shadow the os/exec alias for every unrelated function in the file.
+	// Package-level values can likewise shadow an imported alias.
 	for _, decl := range file.Decls {
 		switch d := decl.(type) {
 		case *ast.FuncDecl:
-			a.declare(d.Name.Name)
+			if d.Recv == nil {
+				a.declare(d.Name.Name)
+			}
 		case *ast.GenDecl:
 			for _, spec := range d.Specs {
 				vs, ok := spec.(*ast.ValueSpec)
@@ -427,12 +433,12 @@ func (a *execAnalyzer) checkCall(call *ast.CallExpr) {
 			return
 		}
 		pkg, ok := fun.X.(*ast.Ident)
-		if !ok || pkg.Obj != nil || a.shadowed(pkg.Name) || !a.aliases[pkg.Name] {
+		if !ok || a.shadowed(pkg.Name) || !a.aliases[pkg.Name] {
 			return
 		}
 		a.addFinding(call, "os/exec.Command runs a subprocess without a context; use exec.CommandContext(ctx, ...) so cancellation stops the process")
 	case *ast.Ident:
-		if !a.dot || fun.Name != "Command" || fun.Obj != nil || a.shadowed("Command") {
+		if !a.dot || fun.Name != "Command" || a.shadowed("Command") {
 			return
 		}
 		a.addFinding(call, "os/exec.Command (dot import) runs a subprocess without a context; use CommandContext(ctx, ...)")

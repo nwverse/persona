@@ -2,6 +2,7 @@ package httpguard
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -59,31 +60,65 @@ func TestExtensionsNoNewNoCtxExec(t *testing.T) {
 		}
 	}
 
-	for _, problem := range EvaluateExecBaseline(findings, baseline.Files) {
+	problems, notices := EvaluateExecBaseline(findings, baseline.Files)
+	for _, notice := range notices {
+		t.Logf("notice: %s", notice)
+	}
+	for _, problem := range problems {
 		t.Error(problem)
 	}
 }
 
-func loadExecBaselineAtBase(t *testing.T, repoRoot string) (Baseline, bool) {
-	t.Helper()
-	baseRef := strings.TrimSpace(os.Getenv("CI_BASE_SHA"))
+// readExecBaselineAtBase reads the baseline from the full repository path at
+// baseRef. A missing base commit, a git failure, a present-but-unreadable file
+// or invalid JSON all return an error so the caller fails closed; only a base
+// tree confirmed not to contain the file yields ok=false (the PR introducing
+// the ratchet).
+func readExecBaselineAtBase(repoRoot, baseRef string) (Baseline, bool, error) {
+	baseRef = strings.TrimSpace(baseRef)
 	if baseRef == "" {
-		return Baseline{}, false
+		return Baseline{}, false, nil
 	}
-	cmd := exec.Command("git", "-C", repoRoot, "show", baseRef+":"+ExecBaselineFilename)
-	out, err := cmd.Output()
+
+	// The base commit must resolve; an unknown ref must not be mistaken for an
+	// absent baseline.
+	if err := exec.Command("git", "-C", repoRoot, "cat-file", "-e", baseRef+"^{commit}").Run(); err != nil {
+		return Baseline{}, false, fmt.Errorf("base ref %q does not resolve to a commit: %w", baseRef, err)
+	}
+
+	// Decide presence from the tree so a partial clone (blob:none) does not
+	// need to fetch the blob just to answer "does the path exist".
+	tree := exec.Command("git", "-C", repoRoot, "ls-tree", baseRef, "--", ExecBaselinePath)
+	listing, err := tree.Output()
 	if err != nil {
-		// Baseline did not exist at baseRef (the PR introducing the ratchet).
-		return Baseline{}, false
+		return Baseline{}, false, fmt.Errorf("git ls-tree %s -- %s failed: %w", baseRef, ExecBaselinePath, err)
+	}
+	if len(strings.TrimSpace(string(listing))) == 0 {
+		// Confirmed absent from the base tree (e.g. the PR introducing the ratchet).
+		return Baseline{}, false, nil
+	}
+
+	raw, err := exec.Command("git", "-C", repoRoot, "show", baseRef+":"+ExecBaselinePath).Output()
+	if err != nil {
+		return Baseline{}, false, fmt.Errorf("baseline exists at %s:%s but cannot be read: %w", baseRef, ExecBaselinePath, err)
 	}
 	var b Baseline
-	if err := json.Unmarshal(out, &b); err != nil {
-		t.Fatalf("parse base baseline at %s: %v", baseRef, err)
+	if err := json.Unmarshal(raw, &b); err != nil {
+		return Baseline{}, false, fmt.Errorf("parse baseline at %s:%s: %w", baseRef, ExecBaselinePath, err)
 	}
 	if b.Files == nil {
 		b.Files = map[string]int{}
 	}
-	return b, true
+	return b, true, nil
+}
+
+func loadExecBaselineAtBase(t *testing.T, repoRoot string) (Baseline, bool) {
+	t.Helper()
+	b, ok, err := readExecBaselineAtBase(repoRoot, os.Getenv("CI_BASE_SHA"))
+	if err != nil {
+		t.Fatalf("read base baseline: %v", err)
+	}
+	return b, ok
 }
 
 func TestPlantedNoContextExecCommand(t *testing.T) {
@@ -304,17 +339,15 @@ func f(exec runner) {
 `,
 		},
 		{
-			name: "receiver named exec",
+			name: "receiver named exec shadows package inside its method",
 			src: `package p
 
 import "os/exec"
 
 type runner struct{}
 
-func (exec runner) Command(string) int { return 0 }
-
-func f(r runner) {
-	_ = r.Command("/bin/sh")
+func (exec runner) Command(string) int {
+	return exec.Command("/bin/sh")
 }
 `,
 		},
@@ -439,6 +472,95 @@ func capturesOuter() {
 	}
 }
 
+func TestExecMethodReceiverShadow(t *testing.T) {
+	// The receiver itself is named exec, so the call inside its method resolves
+	// to the receiver and must not be reported. The call is really present in
+	// the method body, which keeps this case non-hollow.
+	shadowed := `package p
+
+import "os/exec"
+
+type runner struct{}
+
+func (exec runner) Command(string) int {
+	return exec.Command("/bin/sh")
+}
+`
+	findings, err := ScanExecFile("extensions/planted/recv.go", []byte(shadowed))
+	if err != nil {
+		t.Fatalf("ScanExecFile: %v", err)
+	}
+	if len(findings) != 0 {
+		t.Fatalf("receiver named exec must shadow the package inside its method, got %v", findings)
+	}
+
+	// A receiver with any other name does not mask the imported package, and
+	// method bodies are still scanned.
+	imported := `package p
+
+import "os/exec"
+
+type runner struct{}
+
+func (r runner) Run() {
+	_ = exec.Command("/bin/sh")
+}
+`
+	findings, err = ScanExecFile("extensions/planted/recv.go", []byte(imported))
+	if err != nil {
+		t.Fatalf("ScanExecFile: %v", err)
+	}
+	if len(findings) != 1 {
+		t.Fatalf("expected one finding for exec.Command in a differently named receiver method, got %v", findings)
+	}
+}
+
+func TestExecMethodsDoNotRegisterPackageScope(t *testing.T) {
+	// A method named exec must not shadow the os/exec alias for unrelated
+	// top-level functions.
+	defaultImport := `package p
+
+import "os/exec"
+
+type T struct{}
+
+func (t T) exec() {}
+
+func f() {
+	_ = exec.Command("x")
+}
+`
+	findings, err := ScanExecFile("extensions/planted/methods.go", []byte(defaultImport))
+	if err != nil {
+		t.Fatalf("ScanExecFile: %v", err)
+	}
+	if len(findings) != 1 {
+		t.Fatalf("method exec leaked into package scope: got %v", findings)
+	}
+
+	// Likewise, a method named Command must not shadow a dot-imported Command
+	// for free functions (methods are reached through a receiver selector).
+	dotImport := `package p
+
+import . "os/exec"
+
+type T struct{}
+
+func (t T) Command() {}
+
+func g() {
+	Command("x")
+}
+`
+	findings, err = ScanExecFile("extensions/planted/methods.go", []byte(dotImport))
+	if err != nil {
+		t.Fatalf("ScanExecFile: %v", err)
+	}
+	if len(findings) != 1 {
+		t.Fatalf("method Command leaked into dot-import scope: got %v", findings)
+	}
+}
+
 func TestExecExtensionsDirSkipsTestFilesAndVendoredDirs(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "extensions", "sample")
@@ -507,53 +629,58 @@ func TestExecBaselineRatchet(t *testing.T) {
 		{File: "extensions/enkeep-memory/x.go", Line: 10, Kind: KindNoContextExecCommand, Detail: "a"},
 		{File: "extensions/enkeep-memory/x.go", Line: 20, Kind: KindNoContextExecCommand, Detail: "b"},
 	}
-	if problems := EvaluateExecBaseline(exact, baseline); len(problems) != 0 {
-		t.Fatalf("exact baseline match failed: %v", problems)
+	problems, notices := EvaluateExecBaseline(exact, baseline)
+	if len(problems) != 0 || len(notices) != 0 {
+		t.Fatalf("exact baseline match failed: problems=%v notices=%v", problems, notices)
 	}
 
 	unlisted := append(append([]Finding(nil), exact...), Finding{
 		File: "extensions/new/tool.go", Line: 12, Kind: KindNoContextExecCommand, Detail: "sh",
 	})
-	problems := EvaluateExecBaseline(unlisted, baseline)
-	if len(problems) != 1 ||
+	problems, notices = EvaluateExecBaseline(unlisted, baseline)
+	if len(problems) != 1 || len(notices) != 0 ||
 		!strings.Contains(problems[0], "extensions/new/tool.go") ||
 		!strings.Contains(problems[0], "baseline allows 0") ||
 		!strings.Contains(problems[0], "CommandContext") {
-		t.Fatalf("unlisted file regression not caught: %v", problems)
+		t.Fatalf("unlisted file regression not caught: problems=%v notices=%v", problems, notices)
 	}
 
 	grown := append(append([]Finding(nil), exact...), Finding{
 		File: "extensions/enkeep-memory/x.go", Line: 40, Kind: KindNoContextExecCommand, Detail: "c",
 	})
-	problems = EvaluateExecBaseline(grown, baseline)
-	if len(problems) != 1 ||
+	problems, notices = EvaluateExecBaseline(grown, baseline)
+	if len(problems) != 1 || len(notices) != 0 ||
 		!strings.Contains(problems[0], "extensions/enkeep-memory/x.go") ||
 		!strings.Contains(problems[0], "found 3") {
-		t.Fatalf("baseline growth not caught: %v", problems)
+		t.Fatalf("baseline growth not caught: problems=%v notices=%v", problems, notices)
 	}
 
+	// Cleaning calls up (got < limit) must pass: only a rise is blocking.
 	shrunk := exact[2:]
-	problems = EvaluateExecBaseline(shrunk, baseline)
-	if len(problems) != 2 {
-		t.Fatalf("expected tighten problems for both shrunk files, got %v", problems)
+	problems, notices = EvaluateExecBaseline(shrunk, baseline)
+	if len(problems) != 0 {
+		t.Fatalf("improvement below baseline must not fail: %v", problems)
+	}
+	if len(notices) != 2 {
+		t.Fatalf("expected two non-blocking tighten notices, got %v", notices)
 	}
 	var sawA, sawB bool
-	for _, p := range problems {
+	for _, n := range notices {
 		switch {
-		case strings.Contains(p, "extensions/ats/node.go") && strings.Contains(p, "1 -> 0"):
+		case strings.Contains(n, "extensions/ats/node.go") && strings.Contains(n, "1 -> 0"):
 			sawA = true
-		case strings.Contains(p, "extensions/enkeep-memory/x.go") && strings.Contains(p, "2 -> 1"):
+		case strings.Contains(n, "extensions/enkeep-memory/x.go") && strings.Contains(n, "2 -> 1"):
 			sawB = true
 		}
-		if !strings.Contains(p, ExecBaselineFilename) {
-			t.Errorf("tighten message must name the baseline file: %s", p)
+		if !strings.Contains(n, ExecBaselineFilename) {
+			t.Errorf("tighten notice must name the baseline file: %s", n)
 		}
-		if !strings.Contains(p, "UPDATE_EXECGUARD_BASELINE=1") {
-			t.Errorf("tighten message must name the update command: %s", p)
+		if !strings.Contains(n, "UPDATE_EXECGUARD_BASELINE=1") {
+			t.Errorf("tighten notice must name the update command: %s", n)
 		}
 	}
 	if !sawA || !sawB {
-		t.Fatalf("missing shrink guidance: ats=%v enkeep=%v in %v", sawA, sawB, problems)
+		t.Fatalf("missing shrink guidance: ats=%v enkeep=%v in %v", sawA, sawB, notices)
 	}
 
 	if delta := EvaluateBaselineDelta(baseline, map[string]int{
@@ -568,5 +695,133 @@ func TestExecBaselineRatchet(t *testing.T) {
 	})
 	if len(delta) != 2 {
 		t.Fatalf("baseline rise/new entry not caught: %v", delta)
+	}
+}
+
+// initExecBaseRepo builds a throwaway git repository with one commit containing
+// the given files and disables hooks so the test is hermetic.
+func initExecBaseRepo(t *testing.T, files map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	run("init", "-q")
+	run("config", "user.name", "test")
+	run("config", "user.email", "test@example.com")
+	run("config", "core.hooksPath", "/dev/null")
+	for path, content := range files {
+		full := filepath.Join(dir, path)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		run("add", "--", path)
+	}
+	run("commit", "-q", "-m", "base")
+	return dir
+}
+
+func TestReadExecBaselineAtBase(t *testing.T) {
+	validBaseline := `{"description":"d","files":{"extensions/a.go":1}}`
+	dir := initExecBaseRepo(t, map[string]string{
+		ExecBaselinePath: validBaseline,
+		"README.md":      "readme",
+	})
+
+	// The full repository path must resolve the baseline (the old bug looked at
+	// <base>:noctx_exec_baseline.json and never found it).
+	b, ok, err := readExecBaselineAtBase(dir, "HEAD")
+	if err != nil || !ok {
+		t.Fatalf("valid base read: ok=%v err=%v", ok, err)
+	}
+	if got := b.Files["extensions/a.go"]; got != 1 {
+		t.Fatalf("parsed count = %d, want 1", got)
+	}
+
+	// A base tree confirmed not to contain the file is a benign introduction.
+	absent := initExecBaseRepo(t, map[string]string{"README.md": "readme"})
+	if _, ok, err := readExecBaselineAtBase(absent, "HEAD"); err != nil || ok {
+		t.Fatalf("absent baseline: ok=%v err=%v, want ok=false err=nil", ok, err)
+	}
+
+	// A base ref that does not resolve must fail closed.
+	if _, _, err := readExecBaselineAtBase(dir, "no-such-ref"); err == nil {
+		t.Fatal("unknown base ref must fail closed")
+	}
+
+	// Invalid JSON in a present baseline must fail closed.
+	invalid := initExecBaseRepo(t, map[string]string{
+		ExecBaselinePath: "{not valid json",
+	})
+	if _, _, err := readExecBaselineAtBase(invalid, "HEAD"); err == nil ||
+		!strings.Contains(err.Error(), "parse baseline") {
+		t.Fatalf("invalid baseline JSON must fail closed, got %v", err)
+	}
+
+	// A non-git directory is a git error and must fail closed.
+	if _, _, err := readExecBaselineAtBase(t.TempDir(), "HEAD"); err == nil {
+		t.Fatal("non-git directory must fail closed")
+	}
+
+	// An empty ref means "no base requested" and is skipped quietly.
+	if _, ok, err := readExecBaselineAtBase(dir, "  "); err != nil || ok {
+		t.Fatalf("empty ref: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestLoadExecBaselineAtBaseWrapper(t *testing.T) {
+	dir := initExecBaseRepo(t, map[string]string{
+		ExecBaselinePath: `{"files":{"extensions/a.go":2}}`,
+	})
+	t.Setenv("CI_BASE_SHA", "HEAD")
+	b, ok := loadExecBaselineAtBase(t, dir)
+	if !ok || b.Files["extensions/a.go"] != 2 {
+		t.Fatalf("wrapper valid read: ok=%v files=%v", ok, b.Files)
+	}
+
+	absent := initExecBaseRepo(t, map[string]string{"README.md": "x"})
+	t.Setenv("CI_BASE_SHA", "HEAD")
+	if _, ok := loadExecBaselineAtBase(t, absent); ok {
+		t.Fatal("wrapper must report absent baseline without failing")
+	}
+}
+
+// TestLoadExecBaselineAtBaseFailClosed runs the wrapper in a subprocess against
+// a malformed base baseline, because t.Fatalf cannot be caught in-process.
+func TestLoadExecBaselineAtBaseFailClosed(t *testing.T) {
+	if os.Getenv("EXECGUARD_BASE_HELPER") == "1" {
+		dir := os.Getenv("EXECGUARD_BASE_REPO")
+		loadExecBaselineAtBase(t, dir)
+		return
+	}
+
+	dir := initExecBaseRepo(t, map[string]string{
+		ExecBaselinePath: "{broken",
+	})
+	cmd := exec.Command(os.Args[0], "-test.run=^TestLoadExecBaselineAtBaseFailClosed$")
+	cmd.Env = append(os.Environ(),
+		"EXECGUARD_BASE_HELPER=1",
+		"EXECGUARD_BASE_REPO="+dir,
+		"CI_BASE_SHA=HEAD",
+	)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected wrapper to fail closed on invalid JSON; output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "parse baseline") {
+		t.Fatalf("expected parse-baseline failure, got:\n%s", out)
 	}
 }

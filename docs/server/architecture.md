@@ -1453,6 +1453,11 @@ shrink — `internal/assistant` as the Manager control-plane business tree, the 
 freezes and the rolling-upgrade gates — is recorded in
 [Control-plane evolution](../architecture/control-plane-evolution.md) (#34788).
 
+**The root implementing a component's `Host` is a transitional pattern** (#42495). The entries below describe it because
+that is how packages left the root, but it is not the target: a `Host` method through which a component asks the root for
+a business decision moves to the owner of that decision, and the root is left with construction, registration, start and
+stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Domain-convergence guardrails").
+
 - **The platform base** (`server/internal/assistant/platform`, #22547) is what every component reaches the assistant
   through: `platform.Base`, sixteen methods a component needs of the assistant as a whole (the store, the request's
   language and the user's time zone, the hub's hello, a device or app call, the sessions and devices, publishing an
@@ -2970,10 +2975,13 @@ freezes and the rolling-upgrade gates — is recorded in
   make it stricter (`Tables.Usage`). `usage.go` moved with the codemod (`server/scripts/assistant_extract/sceneuse.map`
   has the replay command and the hand edits). A track's rules name their scenes and rules by wire names that stay in
   the root's `track_kinds.go`, which checks each rule against them when a kind or a track is saved: the library reads
-  them from the `Tables` the root builds from those maps (`usageTables`), never from a copy. An extension's grant
-  stays the root's `extensionGrant` in `extension_trust.go` (its `Hides` is the knowledge base's `DocGrant` and reads
-  the root's categories), which the library takes as a `Grant`; `policyOf`, which returns the root's `TrackPolicy`,
-  stays beside that type in `track_registry.go`. The root's aliases for the library's types and constants, `scenes`,
+  them from the `Tables` the root builds from those maps (`usageTables`), never from a copy. What an
+  extension may read is the library's value `Grant` (`grant.go`: `OwnerGrant`, `CategoryGrant`, the zero value for
+  none), which decides by itself what it covers (#42495). The root's `extensionGrant` in `extension_trust.go` only
+  carries one, built from the stored trust; its `Hides` is the knowledge base's `DocGrant`, which reads the root's
+  categories. A space's policy (`TrackPolicy`, `policy.go`) is the library's too: only `Tables.PolicyOf` and
+  `StrictPolicy` make one, its switches are read through predicates, and the root (`track_registry.go`, `health.go`)
+  reads the space's data and passes it in. The root's aliases for the library's types and constants, `scenes`,
   `usageTables` and the forwarders `usage` and `baseUsage` live in `track_kinds.go`, so the files that use them (among
   them `track_registry.go` and `track_settings_test.go`) keep their names. The root's usage tests stay in the root
   (they read its categories,
@@ -3069,6 +3077,34 @@ freezes and the rolling-upgrade gates — is recorded in
 - **Landing it**: `python3 scripts/test/assistant_root_pending.py pending --write` writes the rows and the baseline;
   it refuses unless the checkout's root package is `main`'s. A root file or field that lands on `main` between that
   run and the ratchet's merge is in neither, and fails `main`: run it again on the rebased branch right before merging.
+
+## The node root package
+
+Package `node`, `server/internal/node` without its subpackages, keeps the connection and the coordination between
+domains (#33387). Each domain owns its state in a package of its own. Moving a file out while its state stays behind
+does not count, so the ratchets measure state, not only files:
+
+- **State fields**: `TestNodeGlobalsOnlyShrinks` (`server/internal/archguard/node_globals_ratchet_test.go`) counts the
+  maps, slices and locks in every struct the root declares, so wrapping a `Node` field in another root struct changes
+  nothing. The same baseline, `server/internal/archguard/testdata/node_globals.txt`, holds the root's mutable package
+  variables.
+- **Interfaces back to the root**: `TestNodeInterfaceWidthOnlyShrinks` (`server/internal/archguard/node_interface_test.go`)
+  holds each interface that a package under `server/internal/node` declares and another package could implement to its
+  line in `node_interface_width.txt`. The number is the whole method set, embedded interfaces included. An interface no
+  line knows takes at most 10 methods. Which ones the root implements is not decided from the syntax, so a package's own
+  ports are held too.
+- **Borrowed locks and untyped state**: `TestNodeInterfaceEscapesOnlyShrink` refuses a method in those interfaces that
+  takes or releases a lock, has a `sync` lock in its signature or returns `any`, except the ones listed in
+  `node_interface_escapes.txt`. The list only loses lines.
+- **Catch-all packages**: `nodekit` and `runtimeextras` hold no domain. Their non-test files are counted in
+  `node_globals.txt` and only fall.
+
+With `CI_BASE_SHA` every count is also held to the merge base. `python3 scripts/ci/lower_baselines.py --only
+node-root,node-globals,node-interface-width,node-interface-escapes` lowers the baselines; nothing raises them.
+
+**New code goes into the domain package that owns its state**, such as `secgate` for permission gates,
+`agentexec/<runtime>` for one runtime, `sessionexec` for sessions or `machineops` for machine operations. When no package
+owns it yet, name the owner in the issue first. Never the root, `nodekit` or `runtimeextras`.
 
 ## Key flows
 

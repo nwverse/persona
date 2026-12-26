@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/routes"
 	"github.com/nwverse/persona/server/internal/assistant/todo/timeline/timelinewire"
@@ -133,7 +134,7 @@ func (s *Service) todoVerdicts(ctx context.Context, ids []string, gone map[strin
 // history (todoFeedConversations): a store-wide failure, which leaves every to-do it would have read on todoUntold
 // rather than one to-do's (#12216).
 func (s *Service) todoVerdictsRead(ctx context.Context, ids []string, gone map[string]Todo, read map[[2]string]proto.Session) (map[string]todoVerdict, error) {
-	v, err := s.todoVerdictsReadFor(ctx, ids, gone, read, func(p TrackPolicy) bool { return p.HideFromExtensions })
+	v, err := s.todoVerdictsReadFor(ctx, ids, gone, read, func(p sceneuse.TrackPolicy) bool { return p.HidesFromExtensions() })
 	judge(ctx, ids, v)
 	return v, err
 }
@@ -149,18 +150,18 @@ func judge(ctx context.Context, ids []string, verdicts map[string]todoVerdict) {
 
 // todoVerdictsFor is todoVerdicts parameterized by the track-policy predicate blocked (HideFromExtensions for extension
 // visibility; HideFromExtensions || NoKBWrite for shared knowledge-base writes).
-func (s *Service) todoVerdictsFor(ctx context.Context, ids []string, gone map[string]Todo, read map[[2]string]proto.Session, blocked func(TrackPolicy) bool) map[string]todoVerdict {
+func (s *Service) todoVerdictsFor(ctx context.Context, ids []string, gone map[string]Todo, read map[[2]string]proto.Session, blocked func(sceneuse.TrackPolicy) bool) map[string]todoVerdict {
 	v, _ := s.todoVerdictsReadFor(ctx, ids, gone, read, blocked)
 	return v
 }
 
 // todoVerdictsReadFor is todoVerdictsFor, and the error when the store could not tell the conversations of the
 // to-dos' history (todoVerdictsRead).
-func (s *Service) todoVerdictsReadFor(ctx context.Context, ids []string, gone map[string]Todo, read map[[2]string]proto.Session, blocked func(TrackPolicy) bool) (map[string]todoVerdict, error) {
+func (s *Service) todoVerdictsReadFor(ctx context.Context, ids []string, gone map[string]Todo, read map[[2]string]proto.Session, blocked func(sceneuse.TrackPolicy) bool) (map[string]todoVerdict, error) {
 	return s.todoVerdictsWithCopies(ctx, ids, gone, nil, read, blocked)
 }
 
-func (s *Service) todoVerdictsWithCopies(ctx context.Context, ids []string, gone, copied map[string]Todo, read map[[2]string]proto.Session, blocked func(TrackPolicy) bool) (map[string]todoVerdict, error) {
+func (s *Service) todoVerdictsWithCopies(ctx context.Context, ids []string, gone, copied map[string]Todo, read map[[2]string]proto.Session, blocked func(sceneuse.TrackPolicy) bool) (map[string]todoVerdict, error) {
 	asked := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		asked[id] = true
@@ -349,7 +350,7 @@ func (h toldHost) Judge(ctx context.Context, ids []string) map[string]bool {
 }
 
 func (h toldHost) ShownSpaces(ctx context.Context) (map[string]bool, bool) {
-	shown := fleetinventory.ShownSpaces(h.s.tracks(ctx), func(e trackEntry) (string, bool) { return e.Slug, !e.policy().HideFromExtensions })
+	shown := fleetinventory.ShownSpaces(h.s.tracks(ctx), func(e trackEntry) (string, bool) { return e.Slug, !e.policy().HidesFromExtensions() })
 	r := &h.s.trackReg
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -382,10 +383,10 @@ func (h toldHost) Later(d time.Duration, f func()) { h.s.tevents.later(d, f) }
 // that are of a space hidden from extensions (true) or whose space cannot be told (false), as conversationSpaces tells
 // them all at once; those of the assistant's own space are left out.
 func (s *Service) unshownConversations(ctx context.Context, conversations []string) map[string]bool {
-	return s.unshownConversationsFor(ctx, conversations, func(p TrackPolicy) bool { return p.HideFromExtensions })
+	return s.unshownConversationsFor(ctx, conversations, func(p sceneuse.TrackPolicy) bool { return p.HidesFromExtensions() })
 }
 
-func (s *Service) unshownConversationsFor(ctx context.Context, conversations []string, blocked func(TrackPolicy) bool) map[string]bool {
+func (s *Service) unshownConversationsFor(ctx context.Context, conversations []string, blocked func(sceneuse.TrackPolicy) bool) map[string]bool {
 	out := map[string]bool{}
 	for c, t := range s.conversationSpaces(ctx, conversations) {
 		spaces := t.spaces
@@ -517,7 +518,7 @@ func (s *Service) extensionTodoVerdict(ctx context.Context, id string, copied *T
 	if copied != nil {
 		copies = map[string]Todo{id: *copied}
 	}
-	verdicts, storeErr := s.todoVerdictsWithCopies(ctx, []string{id}, nil, copies, read, func(p TrackPolicy) bool { return p.HideFromExtensions })
+	verdicts, storeErr := s.todoVerdictsWithCopies(ctx, []string{id}, nil, copies, read, func(p sceneuse.TrackPolicy) bool { return p.HidesFromExtensions() })
 	judge(ctx, []string{id}, verdicts)
 	v, decided := verdicts[id]
 	return v, decided, storeErr
@@ -623,7 +624,7 @@ func (s *Service) leaderReportVerdict(r assistantwire.LeaderReportEvent) todoVer
 					for _, c := range list {
 						if c.SessionID == d.Outside.SessionID {
 							found = true
-							if s.trackPolicy(ctx, runSpace(c)).HideFromExtensions {
+							if s.trackPolicy(ctx, runSpace(c)).HidesFromExtensions() {
 								return todoHidden
 							}
 							break
@@ -653,7 +654,7 @@ func (s *Service) leaderReportVerdict(r assistantwire.LeaderReportEvent) todoVer
 // 404 for a chat of the space, and one ever linked (active, released, or dismissed) to a to-do it is not shown, so
 // taking a run off a hidden to-do cannot expose that run to an extension (#12216).
 func (s *Service) todoTakeRefused(ctx context.Context, mid string, c proto.Session) bool {
-	if s.trackPolicy(ctx, runSpace(c)).HideFromExtensions {
+	if s.trackPolicy(ctx, runSpace(c)).HidesFromExtensions() {
 		return true
 	}
 	var holders []string

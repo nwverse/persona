@@ -307,7 +307,7 @@ func (s *Service) activeConversationLineIDs(ctx context.Context, cfg Settings, b
 		if s.isArchived(id) {
 			return false
 		}
-		if sp, known := s.conversationSpace(ctx, id); !known || s.privateSupervisor(ctx, sp) || s.trackPolicy(ctx, sp).DenyMainRead {
+		if sp, known := s.conversationSpace(ctx, id); !known || s.privateSupervisor(ctx, sp) || s.trackPolicy(ctx, sp).DeniesMainRead() {
 			return false
 		}
 		return true

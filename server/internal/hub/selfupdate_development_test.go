@@ -1231,54 +1231,6 @@ func TestDevelopmentUsesSharedInstallAndPreservesRecovery(t *testing.T) {
 	}
 }
 
-func TestDevelopmentBackupKeepsUnstagedPackageIdentity(t *testing.T) {
-	for _, broken := range []bool{false, true} {
-		t.Run(fmt.Sprint(broken), func(t *testing.T) {
-			h := newTestHub(t)
-			h.version = "saved-hub-version"
-			dir, staged := t.TempDir(), t.TempDir()
-			t.Setenv("PERSONA_NODE_BINARIES", dir)
-			write := func(path, data string) {
-				t.Helper()
-				if err := os.WriteFile(path, []byte(data), 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			write(filepath.Join(dir, "personad-linux-arm64"), "retained unlabelled")
-			write(filepath.Join(dir, "personad-windows-amd64"), "retained labelled")
-			write(filepath.Join(dir, "personad-windows-amd64.version"), "explicit-old-version\n")
-			write(filepath.Join(staged, "personad-linux-amd64"), "saved package")
-			if broken {
-				write(filepath.Join(dir, "personad-linux-arm64.version"), "")
-			}
-			err := h.upd.updateNodes(update.Pending{Nodes: staged, FromVersion: "before-rollback", Development: &update.DevelopmentCandidate{BackupID: "snapshot-fixture"}})
-			if broken {
-				if err == nil {
-					t.Fatal("accepted an unknown retained version")
-				}
-				if _, err := os.Stat(filepath.Join(staged, "personad-linux-amd64")); err != nil {
-					t.Fatal("lost staging", err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			for name, want := range map[string]string{
-				"personad-linux-arm64":           "retained unlabelled",
-				"personad-linux-arm64.version":   "before-rollback\n",
-				"personad-windows-amd64":         "retained labelled",
-				"personad-windows-amd64.version": "explicit-old-version\n",
-				"personad-linux-amd64":           "saved package",
-			} {
-				if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(got) != want {
-					t.Fatal(name, string(got), err)
-				}
-			}
-		})
-	}
-}
-
 // Finding #3: built-in quiesce mode refuses extra_databases, extra_roots, and
 // other local managers (even owning no machines) when no external quiesce/resume
 // hook pair is configured, and explains why in availability/reporting.

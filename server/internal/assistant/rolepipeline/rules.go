@@ -405,8 +405,7 @@ func PrepareHotSwap(p *assistantwire.RolePipeline, in assistantwire.RolePipeline
 			p.State = stageActiveState(p)
 		}
 		p.ReceiptNudge = nil
-		p.HandedOffToSupervisor, p.HandoffPriorState, p.HandoffNote = false, "", ""
-		p.Supervisor, p.HandoffNotifiedAt = "", time.Time{}
+		endHandoff(p)
 		p.UpdatedAt = now
 	}
 	return idx, from, true, nil

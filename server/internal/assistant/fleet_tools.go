@@ -108,12 +108,12 @@ func readAccess(s *Service) toolscope.Access {
 		policy := s.trackPolicy(ctx, space)
 		_, guest, err := s.guestOf(ctx, machine, session)
 		return func(source string) bool {
-			return err == nil && !guest && toolscope.InSpace(source, space, policy.HideFromExtensions, policy.DenyMainRead)
+			return err == nil && !guest && toolscope.InSpace(source, space, policy.HidesFromExtensions(), policy.DeniesMainRead())
 		}
 	}, func(ctx context.Context, machine, session, id string) bool {
 		task, ok := s.taskOf(ctx, machine, session)
 		policy := s.todoPolicy(ctx, task)
-		return ok && task.ID == id && !policy.DenyMainRead && !policy.HideFromExtensions
+		return ok && task.ID == id && !policy.DeniesMainRead() && !policy.HidesFromExtensions()
 	})
 }
 
@@ -587,7 +587,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 			}
 			space, _ := s.selfSpace(ctx, session)
 			redacted := false
-			if s.exitPolicy(ctx, title+"\n"+body, session, space).Redact && a != nil {
+			if s.exitPolicy(ctx, title+"\n"+body, session, space).Redacts() && a != nil {
 				title, body = s.redactedNotice(ctx, s.lang(ctx), space)
 				a["title"], a["body"], redacted = title, body, true
 			}

@@ -203,6 +203,8 @@ var movedClusters = []struct {
 	// Goal-pause coordination (#33849/#33940) extracted from the retained codex_goal_sync.go. W8-2c (#33387) folded
 	// node/goalpause into sessionexec/goalpause; W10-2g moved it to node/sessionexec/goalpause.
 	{"node", "node/sessionexec/goalpause", nil, nil},
+	// The pane bindings (#33387) were a map field of the root's Node; the root keeps the calls, made under its lock.
+	{"node", "node/sessionexec/panes", nil, nil},
 	// Hub watch stdio-silence / transcript rendering (#30709); stdio_stop.go and node.go stay root.
 	{"node", "node/hubwatch", nil, nil},
 	// Checkpoint rewind (#32176) extracted from the retained checkpoint.go and its platform process files.
@@ -1106,12 +1108,12 @@ var movedClusters = []struct {
 	// The information-use rules (#7891, docs/assistant/health.md "Using information by scene"): the scenes, the
 	// rules, what the rules know of a piece of information and the assistant's own rule for each scene, with a
 	// track's rules on top, a library with no Host. usage.go moved whole and the root keeps no file of that name (its
-	// aliases and usage wiring live in track_kinds.go, extensionGrant in extension_trust.go and policyOf in
-	// track_registry.go), so the prefix is the file's full name; the root's usage_test.go keeps its name (the
-	// check does not read tests). The row lists the root's top-level name that left, tightened: the root keeps the
+	// aliases and usage wiring live in track_kinds.go and extensionGrant in extension_trust.go), so the prefix is the
+	// file's full name; the root's usage_test.go keeps its name (the check does not read tests). The row lists the root's top-level name that left, tightened: the root keeps the
 	// others under their names, as aliases (scene, usageRule, infoUse, the scenes and the rules), the list scenes and
-	// the forwarders usage and baseUsage, and extensionGrant and policyOf stay.
-	{"assistant", "assistant/sceneuse", []string{"usage.go"}, []string{"tightened"}},
+	// the forwarders usage and baseUsage, and extensionGrant, which only carries a sceneuse.Grant. The space policy
+	// followed (#42495): its type, the strictest one and the function that sums it up have no other form in the root.
+	{"assistant", "assistant/sceneuse", []string{"usage.go"}, []string{"tightened", "TrackPolicy", "strictPolicy", "policyOf"}},
 	// The approval terminal wording and restart-invalidation rules (#34788, Lane A): the result/question/continuation
 	// sentence builders, the recovered terminal-status mapping, the restart-notification predicate, the secret-safe
 	// interaction summary, clarification question validation and the drafted-age notice moved to cardpolicy's

@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -1299,7 +1300,7 @@ func (n *Node) syncAssistantSkills(cwd string) error {
 			syncErr = errors.Join(syncErr, err)
 		}
 	}
-	n.writeCLIs(cwd, n.connectorCLIs(cwd))
+	nodeassistant.WriteCLIs(n.assistantBin(cwd), n.bin, n.connectorCLIs(cwd))
 	return syncErr
 }
 
@@ -1319,40 +1320,4 @@ func (n *Node) assistantBin(cwd string) string {
 		return filepath.Join(n.dir, "assistant-bin")
 	}
 	return filepath.Join(n.dir, "assistant-bins", fmt.Sprintf("%x", sha256.Sum256([]byte(key))))
-}
-
-// cliMark is in every command line the node writes on the assistant's PATH: one it wrote and no longer has a
-// connector for goes, other files there (a plugin's gate commands) stay.
-const cliMark = "# a connector's command line, on the assistant's PATH while it is signed in (node/clicall.go)"
-
-// writeCLIs puts the signed-in connectors' command lines on the assistant's PATH (personad tool --cli <id>) and takes
-// away those whose connector is not, and the built-in Telegram's tg (personad tg) it wrote before Telegram became an
-// extension (#1704).
-func (n *Node) writeCLIs(cwd string, clis map[string]string) {
-	bin := n.assistantBin(cwd)
-	want := map[string]string{}
-	for name, id := range clis {
-		want[name] = "#!/bin/sh\n" + cliMark + "\nexec " + shellQuote(n.bin) + " tool --cli " + shellQuote(id) + " \"$@\"\n"
-	}
-	entries, _ := os.ReadDir(bin)
-	for _, e := range entries {
-		if _, keep := want[e.Name()]; keep {
-			continue
-		}
-		p := filepath.Join(bin, e.Name())
-		if b, err := os.ReadFile(p); err == nil && (strings.Contains(string(b), cliMark) || strings.Contains(string(b), "Telegram through the hub")) {
-			_ = os.Remove(p)
-		}
-	}
-	if len(want) == 0 {
-		return
-	}
-	_ = os.MkdirAll(bin, 0o755)
-	for name, wrapper := range want {
-		p := filepath.Join(bin, name)
-		if cur, err := os.ReadFile(p); err == nil && string(cur) == wrapper {
-			continue
-		}
-		_ = os.WriteFile(p, []byte(wrapper), 0o755)
-	}
 }

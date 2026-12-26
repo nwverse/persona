@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -113,7 +114,7 @@ func (s *Service) checkPiecesForExtension(ctx context.Context, w http.ResponseWr
 	var verdicts map[string]todoVerdict
 	var storeErr error
 	if len(refs) > 0 {
-		verdicts, storeErr = s.todoVerdictsReadFor(ctx, refs, nil, nil, func(tp TrackPolicy) bool { return tp.HideFromExtensions })
+		verdicts, storeErr = s.todoVerdictsReadFor(ctx, refs, nil, nil, func(tp sceneuse.TrackPolicy) bool { return tp.HidesFromExtensions() })
 	}
 	out, err := s.checkPiecesNow(id, p, verdicts)
 	if errors.Is(err, errPieceTargetUntold) {
