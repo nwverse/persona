@@ -24,6 +24,9 @@ import persona.core.contracts.generated.UIPlacementLeaf
 import persona.core.contracts.generated.UIPlacementMoveBefore
 import persona.core.contracts.generated.UIPlacementRecommendation
 import persona.core.contracts.generated.UIPlacementRegionID
+import persona.core.contracts.generated.UIPlacementResolvedBucket
+import persona.core.contracts.generated.UIPlacementResolvedEntry
+import persona.core.contracts.generated.UIPlacementResolvedSource
 import persona.core.contracts.generated.UIPlacementRevision
 import persona.core.contracts.generated.UIPlacementScope
 import persona.core.contracts.generated.UIPlacementSetEntryVariant
@@ -460,6 +463,89 @@ class UIPlacementProjectionTest {
         assertEquals(listOf("a", "b", "c", "d"), projection(persona.core.contracts.generated.UIPlacementCountRule.Content, 1).applyLimit(items, room = 4))
         assertEquals(listOf("a", "b", "c", "d"), projection(persona.core.contracts.generated.UIPlacementCountRule.ProtectedTotal, 0).applyLimit(items, room = 4))
         assertEquals(listOf("a", "b", "c"), projection(persona.core.contracts.generated.UIPlacementCountRule.ProtectedTotal, 3).applyLimit(items, room = 4))
+    }
+
+    @Test fun resolvedAllReleasedLeavesExplicitOrdersEmptyAndIgnoresDormantOrders() {
+        val form = UIPlacementFormFactor.Compact
+        val resolvedBucket = UIPlacementResolvedBucket(
+            scope = form.clientScope,
+            regionId = region.id,
+            countRule = persona.core.contracts.generated.UIPlacementCountRule.Overflow,
+            entries = listOf(
+                UIPlacementResolvedEntry(voice, UIPlacementVisibility.More, source = UIPlacementResolvedSource.Released),
+                UIPlacementResolvedEntry(links, UIPlacementVisibility.More, source = UIPlacementResolvedSource.Released),
+                UIPlacementResolvedEntry(find, UIPlacementVisibility.Pinned, source = UIPlacementResolvedSource.Released),
+            ),
+        )
+        // Even if a dormant override carries an order for unbound (released) entries, it must not activate.
+        val snapshot = UIPlacementSnapshot(
+            layout = UIPlacementLayout(
+                revision = UIPlacementRevision("r1"),
+                overrides = listOf(UIPlacementBucket(form.clientScope, region.id, order = listOf(voice, find))),
+            ),
+            recommendation = UIPlacementRecommendation(digest = "d1"),
+            resolved = listOf(resolvedBucket),
+            resolvedSupported = true,
+        )
+        val projection = snapshot.project(region, form)
+        assertFalse(projection.orders(find))
+        assertFalse(projection.orders(links))
+        assertFalse(projection.orders(voice))
+        assertEquals(listOf(find, links, voice), projection.order(listOf(find, links, voice)) { it })
+        assertEquals(listOf(voice, links, find), projection.order(listOf(voice, links, find)) { it })
+    }
+
+    @Test fun resolvedExplicitOrdersFollowServerOrderForOverlappingLayersAndKeepDisjointLayersAnchored() {
+        val form = UIPlacementFormFactor.Compact
+        val fourth = UIPlacementID("core/conversation.new-action")
+        val resolvedBucket = UIPlacementResolvedBucket(
+            scope = form.clientScope,
+            regionId = region.id,
+            countRule = persona.core.contracts.generated.UIPlacementCountRule.Overflow,
+            entries = listOf(
+                UIPlacementResolvedEntry(links, UIPlacementVisibility.Pinned, source = UIPlacementResolvedSource.Override),
+                UIPlacementResolvedEntry(find, UIPlacementVisibility.Pinned, source = UIPlacementResolvedSource.Adopted),
+                UIPlacementResolvedEntry(fourth, UIPlacementVisibility.More, source = UIPlacementResolvedSource.Override),
+                UIPlacementResolvedEntry(voice, UIPlacementVisibility.More, source = UIPlacementResolvedSource.Adopted),
+            ),
+        )
+        val disjoint = UIPlacementSnapshot(
+            layout = UIPlacementLayout(
+                revision = UIPlacementRevision("r2"),
+                baseline = listOf(UIPlacementBucket(UIPlacementScope("global"), region.id, order = listOf(links, find))),
+                overrides = listOf(UIPlacementBucket(form.clientScope, region.id, order = listOf(fourth, voice))),
+            ),
+            recommendation = UIPlacementRecommendation(digest = "d2"),
+            resolved = listOf(resolvedBucket),
+            resolvedSupported = true,
+        )
+        val disjointProjection = disjoint.project(region, form)
+        assertTrue(disjointProjection.orders(find))
+        assertTrue(disjointProjection.orders(links))
+        assertTrue(disjointProjection.orders(voice))
+        assertTrue(disjointProjection.orders(fourth))
+        // Each disjoint pair permutes only within its own slots; an unranked middle item stays put.
+        val unranked = UIPlacementID("core/conversation.unranked")
+        assertEquals(
+            listOf(links, find, unranked, fourth, voice),
+            disjointProjection.order(listOf(find, links, unranked, voice, fourth)) { it },
+        )
+
+        // Overlapping layers (global [find, links] + client [fourth, find]) unify into one group ordered by resolved.
+        val overlapping = disjoint.copy(
+            layout = disjoint.layout.copy(
+                overrides = listOf(UIPlacementBucket(form.clientScope, region.id, order = listOf(fourth, find))),
+            ),
+        )
+        val overlapProjection = overlapping.project(region, form)
+        assertTrue(overlapProjection.orders(find))
+        assertTrue(overlapProjection.orders(links))
+        assertTrue(overlapProjection.orders(fourth))
+        assertFalse(overlapProjection.orders(voice))
+        assertEquals(
+            listOf(links, find, voice, fourth),
+            overlapProjection.order(listOf(fourth, find, voice, links)) { it },
+        )
     }
 
 }

@@ -22,6 +22,7 @@ import persona.core.contracts.generated.UIPlacementMountID
 import persona.core.contracts.generated.UIPlacementMoveBefore
 import persona.core.contracts.generated.UIPlacementRegionID
 import persona.core.contracts.generated.UIPlacementResolvedBucket
+import persona.core.contracts.generated.UIPlacementResolvedSource
 import persona.core.contracts.generated.UIPlacementScope
 import persona.core.contracts.generated.UIPlacementSetEntryVariant
 import persona.core.contracts.generated.UIPlacementSetVisibility
@@ -56,7 +57,10 @@ data class UIPlacementProjection(
     val entryChoices: Map<UIPlacementID, UIPlacementEntryChoices>,
     val countRule: UIPlacementCountRule = UIPlacementCountRule.Overflow,
     val indent: UIPlacementIndent? = null,
+    private val entrySources: Map<UIPlacementID, UIPlacementResolvedSource> = emptyMap(),
 ) {
+    fun sourceOf(id: UIPlacementID): UIPlacementResolvedSource? = entrySources[id]
+
     fun orders(id: UIPlacementID): Boolean = orders.any { id in it }
 
     /** Reorder ranked actions in their native slots. Unranked actions keep their positions. */
@@ -109,8 +113,10 @@ private fun UIPlacementSnapshot.projectFromResolved(
     region: UIPlacementRegion,
     form: UIPlacementFormFactor,
 ): UIPlacementProjection {
+    val entrySources = linkedMapOf<UIPlacementID, UIPlacementResolvedSource>()
     val entries = bucket.entries.mapNotNull { entry ->
         if (entry.id !in region.entries || entry.visibility !in UIPlacementVisibility.ALL) return@mapNotNull null
+        entrySources[entry.id] = entry.source
         UIPlacementEntry(
             id = entry.id,
             visibility = entry.visibility,
@@ -118,16 +124,72 @@ private fun UIPlacementSnapshot.projectFromResolved(
             variant = entry.variant,
         )
     }
-    val resolvedOrder = entries.map { it.id }.takeIf { it.size > 1 }
+    val explicitOrderIds = entrySources.filterValues { it != UIPlacementResolvedSource.Released }.keys
+    val orders = projectExplicitOrders(
+        rawOrders = explicitOrderLayers(region, form, explicitOrderIds),
+        displayOrder = entries.map { it.id },
+    )
     return UIPlacementProjection(
         entries = entries,
         limit = bucket.limit,
         variant = bucket.variant?.takeIf(region.variants::contains),
-        orders = listOfNotNull(resolvedOrder),
+        orders = orders,
         entryChoices = entryChoices(region, form),
         countRule = bucket.countRule,
         indent = bucket.indent,
+        entrySources = entrySources,
     )
+}
+
+private fun UIPlacementSnapshot.explicitOrderLayers(
+    region: UIPlacementRegion,
+    form: UIPlacementFormFactor,
+    supported: Set<UIPlacementID>,
+): List<List<UIPlacementID>> {
+    if (supported.size < 2) return emptyList()
+    val layoutLayers = layout.baseline.layers(region, form) + layout.overrides.layers(region, form)
+    val layoutOrders = layoutLayers.mapNotNull { bucket ->
+        bucket.order?.distinct()?.filter(supported::contains)?.takeIf { it.size > 1 }
+    }
+    if (layoutOrders.isNotEmpty()) return layoutOrders
+    return effective?.firstOrNull { it.scope == form.clientScope && it.regionId == region.id }
+        ?.order?.distinct()?.filter(supported::contains)?.takeIf { it.size > 1 }
+        ?.let(::listOf)
+        .orEmpty()
+}
+
+private fun projectExplicitOrders(
+    rawOrders: List<List<UIPlacementID>>,
+    displayOrder: List<UIPlacementID>,
+): List<List<UIPlacementID>> {
+    if (rawOrders.isEmpty()) return emptyList()
+    data class Group(val members: MutableSet<UIPlacementID>, val layers: MutableList<List<UIPlacementID>>)
+    val groups = mutableListOf<Group>()
+    for (order in rawOrders) {
+        if (order.size < 2) continue
+        val mergedMembers = order.toMutableSet()
+        val priorLayers = mutableListOf<List<UIPlacementID>>()
+        val remaining = mutableListOf<Group>()
+        for (group in groups) {
+            if (order.any { it in group.members }) {
+                mergedMembers.addAll(group.members)
+                priorLayers.addAll(group.layers)
+            } else {
+                remaining.add(group)
+            }
+        }
+        priorLayers.add(order)
+        remaining.add(Group(mergedMembers, priorLayers))
+        groups.clear()
+        groups.addAll(remaining)
+    }
+    return buildList {
+        for (group in groups) {
+            val projected = displayOrder.filter { it in group.members }
+            if (projected.size > 1) add(projected)
+            else addAll(group.layers)
+        }
+    }
 }
 
 /**
@@ -168,8 +230,15 @@ internal fun UIPlacementSnapshot.mergeReleasedWithEffective(
             (effectiveBucket != null || AndroidHost in available[it.id]?.hosts.orEmpty())
     }
     val adoptedById = adoptedVisible.associateBy { it.id }
+    val overrideIds = layout.overrides.layers(region, form)
+        .flatMap { it.entries.orEmpty() }
+        .filter { it.visibility in UIPlacementVisibility.ALL || it.slot != null || it.variant != null }
+        .mapTo(mutableSetOf()) { it.id }
+    val entrySources = linkedMapOf<UIPlacementID, UIPlacementResolvedSource>()
     val merged = if (region.nativeVisibility.isEmpty()) {
-        adoptedVisible
+        adoptedVisible.onEach { entry ->
+            entrySources[entry.id] = if (entry.id in overrideIds) UIPlacementResolvedSource.Override else UIPlacementResolvedSource.Adopted
+        }
     } else {
         // Released order is the base: adopted entries permute only within their own positions while unadopted
         // shipped controls retain their released visibility and position.
@@ -183,17 +252,20 @@ internal fun UIPlacementSnapshot.mergeReleasedWithEffective(
         }.iterator()
         val releasedBase = region.entries.mapNotNull { id ->
             when {
-                id in adoptedById -> orderedAdopted.next()
-                id in region.nativeVisibility -> UIPlacementEntry(id = id, visibility = region.nativeVisibility.getValue(id))
+                id in adoptedById -> orderedAdopted.next().also { entry ->
+                    entrySources[entry.id] = if (entry.id in overrideIds) UIPlacementResolvedSource.Override else UIPlacementResolvedSource.Adopted
+                }
+                id in region.nativeVisibility -> {
+                    entrySources[id] = UIPlacementResolvedSource.Released
+                    UIPlacementEntry(id = id, visibility = region.nativeVisibility.getValue(id))
+                }
                 else -> null
             }
         }
         releasedBase
     }
     val supported = adoptedById.keys
-    val orders = accepted.mapNotNull { bucket ->
-        bucket.order?.distinct()?.filter(supported::contains)?.takeIf { it.size > 1 }
-    }
+    val orders = explicitOrderLayers(region, form, supported)
     val narrowest = accepted.asReversed()
     val projection = UIPlacementProjection(
         entries = merged,
@@ -201,6 +273,7 @@ internal fun UIPlacementSnapshot.mergeReleasedWithEffective(
         variant = narrowest.firstNotNullOfOrNull { it.variant?.takeIf(region.variants::contains) },
         orders = orders,
         entryChoices = entryChoices(region, form),
+        entrySources = entrySources,
     )
     return if (region.nativeVisibility.isEmpty()) projection.copy(entries = projection.order(merged) { it.id }) else projection
 }
