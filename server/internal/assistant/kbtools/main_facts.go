@@ -78,7 +78,7 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 	ctx, cancel := context.WithTimeout(ctx, mainFactTimeout)
 	defer cancel()
 	lookup := query
-	if factReference.MatchString(query) {
+	if factReference.MatchString(query) && !explicitFactTopic.MatchString(query) {
 		if len(recent) != 1 || recent[0] == nil {
 			return nil
 		}
@@ -105,14 +105,60 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 	}
 	// Conversation context stays on the hub. Never forward earlier turns.
 	version := e.Store.MutationVersion()
-	archiveCtx, stopArchive := context.WithTimeout(ctx, 850*time.Millisecond)
+	deadline, _ := ctx.Deadline()
+	// Leave room for final authorization and fusion even if a reader ignores cancellation.
+	deadline = deadline.Add(-50 * time.Millisecond)
+	semanticCtx, stop := context.WithDeadline(ctx, deadline)
+	defer stop()
+	archiveCtx, stopArchive := context.WithTimeout(semanticCtx, 525*time.Millisecond)
 	defer stopArchive()
-	var lexical <-chan []memoryapp.Entry
-	if personal, _ := ctx.Value(memoryPersonalKey{}).(bool); personal {
-		results := make(chan []memoryapp.Entry, 1)
-		lexical = results
-		go func() { results <- search(archiveCtx, e, lookup) }()
+	var archive <-chan []memoryapp.Entry
+	personal, _ := ctx.Value(memoryPersonalKey{}).(bool)
+	if personal {
+		archive = readMainBranch(archiveCtx, func() []memoryapp.Entry { return search(archiveCtx, e, lookup) })
 	}
+	semantic := readMainBranch(semanticCtx, func() []memoryapp.Entry { return semanticMainFacts(semanticCtx, e, reader, query, lookup) })
+	var rows, out []memoryapp.Entry
+	for archive != nil || semantic != nil {
+		select {
+		case rows = <-archive:
+			archive = nil
+		case out = <-semantic:
+			semantic = nil
+		case <-ctx.Done():
+			return nil
+		}
+	}
+	if personal {
+		out = memoryapp.FuseMainFacts(lookup, rows, out)
+	}
+	if ctx.Err() != nil || version != e.Store.MutationVersion() {
+		return nil
+	}
+	return out
+}
+
+// Publish either a fully checked batch or a timeout, exactly once. A completed
+// batch stays available even after its own deadline while the other read runs.
+func readMainBranch(ctx context.Context, read func() []memoryapp.Entry) <-chan []memoryapp.Entry {
+	results := make(chan []memoryapp.Entry, 1)
+	timeout := context.AfterFunc(ctx, func() { results <- nil })
+	go func() {
+		if ctx.Err() != nil {
+			return
+		}
+		rows := read()
+		if timeout() {
+			if ctx.Err() != nil {
+				rows = nil
+			}
+			results <- rows
+		}
+	}()
+	return results
+}
+
+func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchReader, query, lookup string) []memoryapp.Entry {
 	params := wire.MemoryEntriesParams{Query: query, Layers: []string{"fact"}}
 	merged, ok := recallPrimary(ctx, reader, params, true, true)
 	if !ok {
@@ -148,27 +194,16 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 	if ctx.Err() != nil {
 		return nil
 	}
-	out = memoryapp.MainFactCandidates(lookup, out)
-	if lexical == nil {
-		return out
-	}
-	var rows []memoryapp.Entry
-	select {
-	case rows = <-lexical:
-	case <-archiveCtx.Done():
-	}
-	if ctx.Err() != nil || version != e.Store.MutationVersion() {
-		return nil
-	}
-	if archiveCtx.Err() != nil {
-		rows = nil
-	}
-	return memoryapp.FuseMainFacts(lookup, rows, out)
+	return memoryapp.MainFactCandidates(lookup, out)
 }
 
 // Match demonstrative follow-ups, never infer a topic from another session.
 // i18n-ignore: recognizes references in the original user query.
-var factReference = lazyre.New(`(?i)^(?:(?:上次|之前|刚才|前面)?[那这](?:个|件|块|条|两|些|套|边|次|事|份)|(?:what|how|where|when|why|did|does|do|is|was|were|can|could|should)\b.*\b(?:that one|this one|it|those)\b)`)
+var factReference = lazyre.New(`(?i)(?:[那这](?:个|件|块|条|串|组|段|两|些|套|边|次|事|份)|^(?:what|how|where|when|why|did|does|do|is|was|were|can|could|should)\b.*\b(?:that one|this one|it|those)\b)`)
+
+// A named object before the question is sufficient without borrowing history.
+// i18n-ignore: demonstrative noun phrases in the original input.
+var explicitFactTopic = lazyre.New(`^[那这](?:个|套|件|块|条|份)[ ]*(?:[[:alpha:]][[:alnum:]_-]{2,}|[\p{Han}]{2,}[ ]+[[:alpha:]][[:alnum:]_-]{2,}|[\p{Han}]{4,}(?:上次|怎么|如何|为什么|能否|是否))`)
 
 // RecentMainTurns binds the history read to this authenticated foreground turn.
 func RecentMainTurns(read func(context.Context, string, string) ([]string, string), machine, session string) func(context.Context) []string {
@@ -185,15 +220,20 @@ func recentFactSubject(asks []string, query string) string {
 	if len(asks) > 0 && strings.TrimSpace(asks[len(asks)-1]) == query {
 		asks = asks[:len(asks)-1]
 	}
-	var subjects []string
-	for _, ask := range asks[max(0, len(asks)-2):] {
-		ask = strings.TrimSpace(ask)
-		if len(ask) > 360 || !memoryQueryAllowed(ask) || kb.AutomatedStatus(ask) || skipFactTurn(ask) || factReference.MatchString(ask) || !memoryapp.HasFactSubject(ask) {
+	for i := len(asks) - 1; i >= max(0, len(asks)-2); i-- {
+		ask := strings.TrimSpace(asks[i])
+		if len(ask) > 360 || !memoryQueryAllowed(ask) || kb.AutomatedStatus(ask) {
+			return ""
+		}
+		if skipFactTurn(ask) {
 			continue
 		}
-		subjects = append(subjects, ask)
+		if factReference.MatchString(ask) || !memoryapp.HasFactSubject(ask) {
+			return ""
+		}
+		return ask
 	}
-	return strings.Join(subjects, " ")
+	return ""
 }
 
 func localMainFacts(ctx context.Context, e *kb.Engine, query string) []memoryapp.Entry {

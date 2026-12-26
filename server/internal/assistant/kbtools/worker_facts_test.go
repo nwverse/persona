@@ -721,3 +721,22 @@ func TestBoundWorkerFiltersUnrelatedGlobalFacts(t *testing.T) {
 		t.Error("handoff did not apply the same relevance check")
 	}
 }
+
+func TestWorkerGlobalRuleNeedsTaskEvidence(t *testing.T) {
+	h := newHost(t)
+	platformtest.ArchiveWriter(h.e.Store.Dir)(t, "projects/example/meta.json", `{"slug":"example"}`)
+	reader := semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
+			{ID: "general", Layer: "fact", Status: "active", SourceRef: "external:guide.md", Text: "Review the project and verify acceptance before release."},
+			{ID: "specific", Layer: "fact", Status: "active", SourceRef: "external:guide.md", Text: "Irrigation valves require pressure gauges."},
+		}}}
+	})
+	c := NewWithSync(h, reader)
+	for _, project := range []string{"example", ""} {
+		search := c.WorkerSearch(&platformtest.MemStore{}, func(context.Context) (string, string) { return "task", project }, t.Logf)
+		rows, _, _ := search(t.Context(), "Review the project and verify orchard irrigation valves")
+		if len(rows) != 1 || !strings.Contains(rows[0].Text, "gauges") {
+			t.Errorf("generic rule passed for %q: %d", project, len(rows))
+		}
+	}
+}

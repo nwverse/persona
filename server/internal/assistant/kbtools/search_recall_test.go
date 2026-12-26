@@ -1014,3 +1014,70 @@ func TestMainFactsSlowArchivePreservesSemantic(t *testing.T) {
 		t.Error("returned evidence after cancellation")
 	}
 }
+
+func TestMainFactsArchiveDeadline(t *testing.T) {
+	h := newHost(t)
+	ctx := WithMemoryPersonal(t.Context(), true)
+	c := NewWithSync(h, delayedFacts{delay: time.Millisecond})
+	budget := make(chan time.Duration, 1)
+	got := c.mainFacts(ctx, "warehouse delivery", nil, func(ctx context.Context, _ *kb.Engine, _ string) []memoryapp.Entry {
+		d, _ := ctx.Deadline()
+		budget <- time.Until(d)
+		<-ctx.Done()
+		return nil
+	})
+	if len(got) != 1 || <-budget > 550*time.Millisecond {
+		t.Error("archive consumed the semantic budget")
+	}
+}
+
+func TestMainFactsUnavailableProviderPreservesArchive(t *testing.T) {
+	h := newHost(t)
+	const query = "orchard irrigation schedule"
+	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: "Orchard irrigation schedule starts Thursday."}}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithMemoryPersonal(t.Context(), true)
+	for _, r := range []memorySearchReader{delayedFacts{delay: 3 * time.Second}, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult { return nil })} {
+		c := NewWithSync(h, r)
+		got := c.MainFacts(ctx, query, nil)
+		if len(got) != 1 || !strings.Contains(got[0].Assistant("").Text, "Thursday") {
+			t.Errorf("archive lost with %T", r)
+		}
+	}
+}
+
+func TestMainFactsSensitiveContinuation(t *testing.T) {
+	calls, reads := 0, 0
+	c := NewWithSync(newHost(t), semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult { calls++; return nil }))
+	history := func(context.Context) []string {
+		reads++
+		return []string{"orchard irrigation schedule", "private key for testing"}
+	}
+	for _, q := range []string{"那个值还记得吗", "请把刚才那串重复一次", "能再看上面那条吗"} { // i18n-ignore: reference fixtures
+		if got := c.MainFacts(t.Context(), q, nil, history); len(got) != 0 {
+			t.Error("sensitive continuation")
+		}
+	}
+	if calls != 0 || reads != 3 {
+		t.Errorf("calls=%d reads=%d", calls, reads)
+	}
+}
+
+func TestMainFactsExplicitTopicSwitch(t *testing.T) {
+	c := NewWithSync(newHost(t), semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+		return []wire.MemoryEntriesResult{{Tagged: true}}
+	}))
+	for _, q := range []string{"那个北区 Atlas 仓库怎么核对库存", "那套沿海风力发电装置怎么维修"} { // i18n-ignore: topic fixtures
+		lookup := make(chan string, 1)
+		c.mainFacts(WithMemoryPersonal(t.Context(), true), q, nil, func(_ context.Context, _ *kb.Engine, s string) []memoryapp.Entry { lookup <- s; return nil }, func(context.Context) []string { return []string{"orchard irrigation schedule"} })
+		select {
+		case s := <-lookup:
+			if s != q {
+				t.Error("mixed previous subject into a new topic")
+			}
+		default:
+			t.Error("missing current topic")
+		}
+	}
+}

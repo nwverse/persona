@@ -119,18 +119,24 @@ func (e Entry) matchesRecallSubject(lower string) bool {
 	return false
 }
 
-// ProjectWorkerCandidates keeps scoped facts and terse semantic lookups.
-// For a descriptive task, global material needs independent topic evidence.
-// Call only after project and source authorization.
+// Operational verbs and scope labels describe many unrelated assignments.
+// i18n-ignore: query vocabulary, not UI copy.
+var taskFiller = lazyre.New(`(?i)工作|项目|验收|核对|检查|共享|决定|其他|上次|任务|确认|发布|\b(?:review|verify|project|acceptance|release|task|check)\b`)
+
+// ProjectWorkerCandidates keeps scoped evidence and short semantic searches.
+// Match global rules against the object of a descriptive task after authorization.
 func ProjectWorkerCandidates(query string, entries []Entry) []Entry {
-	terms := sceneTerms(query)
-	if len(terms) <= relevantTerms {
+	if len(sceneTerms(query)) <= relevantTerms {
 		return entries
 	}
-	lower := strings.ToLower(query)
+	topic := taskFiller.ReplaceAllString(query, " ")
+	terms := sceneTerms(topic)
 	return slices.DeleteFunc(entries, func(e Entry) bool {
+		if e.where != nil || e.matchesRecallSubject(strings.ToLower(topic)) {
+			return false
+		}
 		match := termMatch{terms: terms, scene: true}
-		return e.where == nil && !e.matchesRecallSubject(lower) && !scanTerms(sceneFiller.Replace(e.evidenceText()), true, match.hit)
+		return !scanTerms(sceneFiller.Replace(e.evidenceText()), true, match.hit)
 	})
 }
 
