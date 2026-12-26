@@ -1031,7 +1031,9 @@ func (s *Service) uiPlacementsStore() uiplacementshttp.Store {
 	st, _ := s.store().(uiplacementshttp.Store)
 	return st
 }
-func uiPlacementsReleased() uiplacementscatalog.ReleasedSource { return uiplacementscatalog.DefaultReleasedSource() }
+func uiPlacementsReleased() uiplacementscatalog.ReleasedSource {
+	return uiplacementscatalog.DefaultReleasedSource()
+}
 
 // storeInstalled: a store accessor is installed (New installs one; a bare Service has none).
 func (s *Service) storeInstalled() bool { return s.storeFn.Load() != nil }
