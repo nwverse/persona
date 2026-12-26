@@ -476,18 +476,16 @@ func TestATaskInPlaceKeepsItsRepository(t *testing.T) {
 	if started := start(t.Context(), svc, id, review); started.code != http.StatusOK || started.took > checkTime+aBitMore {
 		t.Fatalf("Start after %s: %d; asked %s", started.took, started.code, h.timeline())
 	}
-	var plan struct {
-		Tasks []struct {
-			Repo string `json:"repo"`
-		} `json:"tasks"`
+	var stored struct{ Plan assistant.TaskPlan }
+	if err := json.Unmarshal(permHTTP(t, svc, http.MethodGet, "/api/v1/task-plans/"+id, nil, "", http.StatusOK), &stored); err != nil {
+		t.Fatal(err)
 	}
-	_ = json.Unmarshal(permHTTP(t, svc, http.MethodGet, "/api/v1/task-plans/"+id, nil, "", http.StatusOK), &plan)
-	for i, task := range plan.Tasks {
+	for i, task := range stored.Plan.Tasks {
 		if task.Repo != "/code/app" {
 			t.Errorf("task %d runs in repository %q; asked %s", i, task.Repo, h.timeline())
 		}
 	}
-	if len(plan.Tasks) != 2 {
-		t.Errorf("%d tasks", len(plan.Tasks))
+	if len(stored.Plan.Tasks) != 2 {
+		t.Errorf("%d tasks", len(stored.Plan.Tasks))
 	}
 }
