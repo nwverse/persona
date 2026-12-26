@@ -373,6 +373,9 @@ func evaluatePersonaSettingsCard(ix proto.Interaction, tainted bool) GateDecisio
 		if strings.EqualFold(key, settings.CrossSpaceBorrowKey) {
 			return "", "cross_space_borrow_owner_approval_required"
 		}
+		if proto.IsExtensionSkipWriteApprovalKey(key) {
+			return "", "extension_skip_write_approval_owner_approval_required"
+		}
 		action := strings.ToLower(strings.TrimSpace(it.Action))
 		if action != "get" && action != "list" {
 			if tainted {

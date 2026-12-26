@@ -81,6 +81,9 @@ func (s *Service) healthBridge() *healthtell.Bridge {
 	})
 }
 
+// HealthBridgeForTest exposes the CLAIMED plugin host-action bridge to external integration tests.
+func (s *Service) HealthBridgeForTest() *healthtell.Bridge { return s.healthBridge() }
+
 func (s *Service) healthTrainingChatOpen(ctx context.Context, machine, session string, ongoing bool) bool {
 	if s.conversationAvailable(ctx, machine, session) != nil {
 		return false
@@ -133,14 +136,6 @@ func (s *Service) spaceCwd(ctx context.Context, d Device, space string) string {
 func (s *Service) healthPrompt(ctx context.Context, here string) prompts.AssistantHealthClaudeMD {
 	hello := s.hello(ctx)
 	d := prompts.AssistantHealthClaudeMD{AutoCompact: s.automaticCompactPolicy(ctx), Owner: strings.TrimSpace(hello.Owner), Assistant: hello.AssistantName, Notes: s.notes(ctx), Language: answerLanguage(hello.Locale)}
-	if items, present, err := s.healthItems(ctx); err != nil {
-		s.logf("health prompt: items unavailable: %v", err)
-	} else if present {
-		d.ItemsAvailable = true
-		d.Water = slices.Contains(items, "water")
-		d.Protein = slices.Contains(items, "protein")
-		d.Strength = slices.Contains(items, "strength")
-	}
 	if name := identity.HealthDirName(s.id); name != identity.SpaceHealth {
 		d.HealthDir = name // another manager's own space (the built-in's is the template's default)
 	}
@@ -614,15 +609,5 @@ func (s *Service) ClaimConversationEvent(ctx context.Context, c string, ev assis
 	s.conversationEvent(ctx, c, ev)
 }
 func (s *Service) ClaimCardShown(ctx context.Context, card assistantwire.StrengthCard) {
-	healthHost{s: s}.CardShown(ctx, card)
-}
-func (s *Service) LegacyHealthOn(ctx context.Context) bool { return s.legacyHealthOn() }
-func (s *Service) LegacyTool(ctx context.Context, call healthhost.ToolCall) (string, error) {
-	return s.healthMod.Tool(ctx, call)
-}
-func (s *Service) LegacyWorkoutReport(ctx context.Context, id, language string) (assistantwire.StrengthReportPrompt, bool, error) {
-	return s.healthMod.WorkoutReport(ctx, id, language)
-}
-func (s *Service) LegacyCardAction(ctx context.Context, in healthhost.CardAction) (healthhost.CardResult, error) {
-	return s.healthMod.CardAction(ctx, in)
+	s.healthCardShown(ctx, card)
 }

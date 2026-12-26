@@ -13,11 +13,11 @@ const Page=new Function('Wire','ResourceRow','return '+stripTypeScriptTypes('cla
 function deferred(){let resolve;return{promise:new Promise(r=>resolve=r),resolve:value=>resolve(value)};}
 function fixture(){const page=new Page(),calls=[];let generation=1;
  const machine=(group)=>{const row=ResourceRow.from({id:'same-mac',manager:'work',online:true,trust:'confirmed',os:'mac'},'machine');row.group=group;return row;};
- const a=machine('hub-a'),b=machine('hub-b');const owner=row=>({connected:true,demo:false,machines:[row]});const owners={a:owner(a),b:owner(b)};
+ const a=machine('hub-a'),b=machine('hub-b');const owner=row=>({connected:true,demo:false,machines:[row],screenShare:true,screenShareModuleAllowed(){return this.screenShare;}});const owners={a:owner(a),b:owner(b)};
  page.model={demo:false,connectionGeneration:()=>generation,scope:()=> 'root',owns:(g,s)=>g===generation&&s==='root',viewFor:async row=>row.group==='hub-b'?owners.b:owners.a};
  page.management={loading:false,rows:[],setAdmission(admit){this.admit=admit;},async load(_page,owner){calls.push(owner);this.rows=owner.machines.map(row=>({id:row.id,raw:row.data()}));}};page.mounted=true;page.active=true;page.machineRevision=0;
  return{page,calls,a,b,owners,bump:()=>generation++};}
-test('machine details and screen eligibility use the selected Hub despite duplicate machine ids',async()=>{const f=fixture();await f.page.chooseMachine(f.b);assert.equal(f.page.machineOwner,f.owners.b);assert.equal(f.calls[0],f.owners.b);assert.equal(f.page.screenMachine().group,'hub-b');assert.equal(f.page.canOpenScreen(),true);f.owners.b.connected=false;assert.equal(f.page.canOpenScreen(),false);});
+test('machine details and screen eligibility use the selected Hub despite duplicate machine ids',async()=>{const f=fixture();await f.page.chooseMachine(f.b);assert.equal(f.page.machineOwner,f.owners.b);assert.equal(f.calls[0],f.owners.b);assert.equal(f.page.screenMachine().group,'hub-b');assert.equal(f.page.canOpenScreen(),true);f.owners.b.screenShare=false;assert.equal(f.page.canOpenScreen(),false);f.owners.b.screenShare=true;f.owners.b.connected=false;assert.equal(f.page.canOpenScreen(),false);});
 test('a late owner lookup cannot replace the current machine or revive a hidden page',async()=>{const f=fixture(),gate=deferred();f.page.model.viewFor=row=>row.group==='hub-a'?gate.promise:Promise.resolve(f.owners.b);const old=f.page.chooseMachine(f.a);await f.page.chooseMachine(f.b);gate.resolve(f.owners.a);await old;assert.equal(f.page.machineOwner,f.owners.b);assert.deepEqual(f.calls,[f.owners.b]);const hidden=deferred();f.page.model.viewFor=()=>hidden.promise;const next=f.page.chooseMachine(f.a);f.page.active=false;hidden.resolve(f.owners.a);await next;assert.deepEqual(f.calls,[f.owners.b]);});
 
 test('choosing an unavailable Hub clears the former machine and its pair code before lookup',async()=>{const f=fixture();await f.page.chooseMachine(f.a);f.page.management.pairing={pair_url:'synthetic-owner-a-code',machine:f.a.id};f.page.pairingOwnerScope='hub-a';f.page.computerName='Old draft';f.page.model.viewFor=async()=>{throw Error('offline');};await f.page.chooseMachine(f.b);assert.equal(f.page.machineOwner,undefined);assert.equal(f.page.screenMachine(),undefined);assert.equal(f.page.canOpenScreen(),false);assert.equal(f.page.management.selectedId,'');assert.deepEqual(f.page.management.pairing,{});assert.equal(f.page.computerName,'');assert.equal(f.page.pairingOwnerScope,'');});
@@ -119,13 +119,36 @@ test('a scoped online Mac exposes View Screen directly from its own machine deta
   const page = new Detail();
   const row = ResourceRow.from({ id: 'test-machine', os: 'macOS', online: true, trust: 'confirmed' }, 'machine');
   row.group = 'sample-hub'; row.manager = 'sample-manager';
-  const owner = { connected: true, demo: false };
+  const owner = { connected: true, demo: false, screenShare: true, screenShareModuleAllowed() { return this.screenShare; } };
   Object.assign(page, { active: true, selected: row, model: { directoryOwnerFor: () => owner } });
   assert.equal(page.canViewScreen(row), true);
   const foreign = ResourceRow.from(row.data(), 'machine'); foreign.group = 'other-hub';
   assert.equal(page.canViewScreen(foreign), false);
+  owner.screenShare = false; assert.equal(page.canViewScreen(row), false); owner.screenShare = true;
   owner.connected = false; assert.equal(page.canViewScreen(row), false);
   owner.connected = true; owner.demo = true; assert.equal(page.canViewScreen(row), false);
   owner.demo = false; page.active = false; assert.equal(page.canViewScreen(row), false);
   assert.match(ui, /Button\(tr\('computer_screen_open'\)\)[\s\S]*?this\.onComputer\(row\)[\s\S]*?id\('machines\.screen'\)/);
+});
+
+test('the other live screen entries follow the screen-share module of the computer\'s own hub', () => {
+  const read = path => readFileSync(new URL('../entry/src/main/ets/' + path, import.meta.url), 'utf8');
+  const sections = read('components/MachineOpsSections.ets');
+  assert.match(sections, /desktopEntryKind\(this\.shown\(\), this\.online, this\.model\.screenShareAllowedFor\(this\.row\)\)/);
+  const visibility = sections.match(/  private screenVisibility\(\): Visibility \{[\s\S]*?\n  \}/);
+  assert.ok(visibility);
+  const Section = new Function('Visibility', 'return ' + stripTypeScriptTypes('class Section {' + visibility[0] + '}'))({ Visible: 0, None: 2 });
+  const section = new Section();
+  section.model = { screenShareAllowedFor: () => true };
+  assert.equal(section.screenVisibility(), 0);
+  section.model.screenShareAllowedFor = () => false;
+  assert.equal(section.screenVisibility(), 2);
+  for (const id of ['unlock', 'open_screen']) {
+    assert.match(sections, new RegExp("\\.visibility\\(this\\.screenVisibility\\(\\)\\)\\s*\\.id\\('machines\\.computer\\." + id + "'\\)"), id);
+  }
+  assert.match(read('components/FoldInspectorPanel.ets'), /this\.onPopOutScreenWindow\(machine\)[\s\S]{0,60}?\.visibility\(this\.model\.screenShareAllowedFor\(machine\)[\s\S]{0,260}?fold\.workbench\.machine\.popout/);
+  assert.match(read('pages/Index.ets'), /canPopOut: this\.workstation\.canPopOutWindowNow\(\) && this\.detailModel\.screenShareAllowedFor\(this\.inChatScreenRow\)/);
+  for (const path of ['components/SettingsV2View.ets', 'components/SettingsDirectory.ets']) {
+    assert.match(read(path), /odel\.screenShareModuleAllowed\(\) && (?:this\.)?model\.machines\.some/, path);
+  }
 });

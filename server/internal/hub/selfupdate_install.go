@@ -922,13 +922,6 @@ func (u *updater) stageNodesFrom(ctx context.Context, m *update.Manifest, staged
 	return nodes, nil
 }
 
-type (
-	developmentBackupBrowseEntry = updateprogram.BackupBrowseEntry
-	developmentBackupTree        = updateprogram.BackupTree
-	developmentBackupScope       = updateprogram.BackupScope
-	developmentBackupEntries     = updateprogram.BackupEntries
-)
-
 func (u *updater) developmentBackupReadErr() error {
 	if !u.selectedDevelopment() {
 		return i18n.Err("hub-selfupdate.err_development_config")

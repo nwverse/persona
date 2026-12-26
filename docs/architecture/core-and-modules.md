@@ -268,7 +268,7 @@ What switched off means, by seam (each port follows `Set.On`; a build without th
 | Kernel slots (`settings`, `feature`, `hub_routes`, `mcp_tools`, `background_jobs`, `record_collections`, module schedules) | every module | Not loaded: no setting, route, tool, job, schedule registration or record access, and its `module.<id>` flag is gone from the hello |
 | `server/internal/builtinext` (`RegisterStandard`, `ProvideVoice`) | `volc`, `voice` | The built-in extension is not registered or started; no meeting transcribes with it |
 | `server/internal/builtinext` (`AddProgram`) | `volc`, `voice` | The extension host starts no `personad volc` / `personad voice`, a `hub.json` entry's included (`ProgramOff`: it fails as the unknown subcommand would). The subcommand stays in the binary |
-| `server/internal/builtinext` (`RegisterBuiltinProgramModulePresent`) | `computer-use` | The extension manager withdraws the programs the module owns (`ego`, `cua`): their tools and surfaces go, as in a build without the module, where the tag-free ownership finds no provider present |
+| `server/internal/builtinext` (`RegisterBuiltinProgramModulePresent`) | `computer-use`, `phone-extra` | The extension manager withdraws the programs the module owns (`ego` and `cua`; `iphone`, whose stored consents can still be withdrawn): their tools and surfaces go, as in a build without the module, where the tag-free ownership finds no provider present |
 | `server/internal/botport` | `lark` | No bot client is made: the bot cannot be bound, registered or started |
 | `server/internal/botport` (`MeetingService.MeetingProvider`, the core's `meetingwire.Provider` seam) | `lark` | No meeting provider: the meetings routes (`/api/v1/meetings/`) answer `meetings_off`, `meetings_join` is gone from the hello, and the kept bookings stay untouched until the module returns |
 | `server/internal/cliport` | `lark` | `lark.cli` is not read (logged at start), the extension host's lark-cli integration is off and the knowledge base's Lark import (`kb.lark_minutes`) logs that and skips its runs |
@@ -817,63 +817,35 @@ composition-root metadata and `modapi.ExtensionModules()` entry preserve `featur
 
 ### Health
 
-`health` (`server/internal/modules/health`, #14406) is the manager's Health intake (docs/assistant/health.md "Water
-and protein"): the `/api/v1/assistant/health/intake…`, `…/items` and `…/water/reminder` routes, the water reminders, the intake
-page, the legacy water extension's import and the `health_intake` tool. Its manifest declares `feature: module.health`,
-which the kernel announces while it is loaded (it left `modapi.ClientModules` with this move).
+The legacy in-process Health server module has been retired in favor of the standalone official extension under
+`extensions/health/` (#38974, #38391). Live Health business logic, UI pages, intake/items/strength/archive writes,
+reminders, and offline legacy data conversion all run in the isolated `extensions/health/` package once installed
+and explicitly claimed by the owner (X5-A).
 
-- **The seam**: `server/internal/healthhost`, in recording's shape: `Layer` (core -> module: `Routes`, `Tool`,
-  `ReminderLoop`, `Items`, `CardAction`, `WorkoutReceived`, `WorkoutReport`) and `Host` (module -> core: the settings rows, the intake store, the water extension's migration, the
-  apps' events, the language and time zone, standby and quiet push, the push with its card, and the extension page's
-  fitting). The module declares its own `Host` with the same methods and types (`server/internal/modules/health/host.go`),
-  so it imports no core service; `server/internal/modules/all/health.go` provides its layer under
-  `!persona_without_health && !persona_core_only`; its port is a `moduleswitch.Port`, so the `modules` row switches it
-  off as the other seams. The assistant makes the layer where it registered the routes before
-  (`server/internal/assistant/health_layer.go`), so routes, the tool's place in the list and the hello stay as they were.
-- **Shared with the core**: the entry's type is a contract (`assistantwire.HealthIntakeRow`, which `db.HealthIntakeRow`
-  aliases); the `health_intake` table and its SQL stay in `internal/db`; the tool's description stays in
-  `server/internal/prompts/mcp/health`. The Health *space* (its conversations' directory, policies and outbound
-  confirmation, `server/internal/assistant/health.go`) is core: every core tool's space check reads it.
-  Tell Health (#14714, `server/internal/assistant/healthtell`) and workout uploads also keep their implementation in
-  the core, but `service.go` mounts their routes and announces `health_tell` only while the Health layer is present
-  and enabled. With the module absent or switched off, those routes answer 404 and no new Tell Health delivery or
-  workout upload is accepted; their stored receipts and conversations remain readable.
-- **Tests**: the module's tests run on a fake core (`fakecore_test.go`). The composition root in
-  `server/internal/modules/all` tests the registered Health layer against PostgreSQL for archive uploads, strength
-  training, item settings and water imports. Both suites run the same water import and unknown item checks from
-  `server/internal/modules/health/intaketest`. The core's tests of how the module meets the rest of
-  the manager (the tool's space guard, the intake page fitted for older apps, the push outbox, the module's absence)
-  stay in `server/internal/assistant/health_module_test.go` and skip without the module (`needsHealthModule`).
-- **With the module absent** (`persona_without_health`, `persona_core_only`, or switched off in the `modules` row) the
-  module-owned intake, items, archive and strength routes answer 404, the hello names neither `health_items` nor
-  `health_intake` (so the hub announces neither feature), the `health_intake` tool is not listed and refuses, and no
-  water reminder runs (`TestHealthFollowsItsModule`). The entries already stored stay in the database and the
-  host-owned history entry below remains available. The Web keeps
-  the core Health space's stored conversations, reports and memory on its existing `/health…` and
-  `/tracks/health…` addresses through a read-only default-panel archive; it does not call the absent intake routes.
-  Health chat retains phone-data guidance but omits intake-item instructions. The `Items` seam reads the ordered
-  `health.items` setting (or computed defaults); item saves, tool logging and reminder planning share the module lock.
-  Strength training (#14713) adds `StrengthStore`, `CardShown`, `CardChanged` and `PageLink` to Host. Its contract types
-  live in `assistantwire`; the four strength tables and atomic draft/card changes remain in `internal/db`. The module
-  owns `health_strength`, its managed `health-strength-` cards and `strength.*` states under `-health-intake`.
-  The core dispatches reserved card actions before its generic outbox, persists strength workout windows through
-  `WorkoutReceived` before upload acknowledgment, and asks `WorkoutReport` for current inputs inside `runTask`.
-  `WorkoutReport` returns `assistantwire.StrengthReportPrompt` (the prompt and workout start time) so a successful
-  strength report can continue the training chat for the workout's local start day. Without the module the workout
-  upload route is not mounted, so no new report reaches `WorkoutReceived` or `WorkoutReport`; stored reports do not
-  select training chats and instructions omit strength guidance. No module, no added strength item, an unknown
-  window or assembly errors keep the stored task prompt; other workouts remain byte-identical. Module absence also
-  removes `health_strength` from hello and refuses its card buttons, while retaining all stored strength data. No
-  additional page route or hub business logic is introduced.
+- **Core host seam**: `server/internal/healthhost` holds Core's Health ownership authority (`authority.go`), provider
+  projection (`provider.go`, `provider_contract.go`), X5-A legacy-to-extension migration orchestration
+  (`migration.go`), CLAIMED HTTP/tool/card/workout/water compatibility translation (`compat_*.go`), space authorization
+  (`space.go`), and permanent read-only history (`server/internal/healthhost/history`). The legacy compile-time
+  `healthhost.Provide`/`Layer`/`Host` seam has been removed. `server/internal/modules/all/health.go` retains only thin
+  opt-in catalog metadata under `!persona_without_health && !persona_core_only`.
+- **Shared with the core**: the legacy tables and read-only/migration adapters stay in `server/internal/db`; the tool
+  descriptions stay in `server/internal/prompts/mcp/health`. The Health *space* (its conversations' directory, policies
+  and outbound confirmation, `server/internal/assistant/health.go`), Tell Health host bridge
+  (`server/internal/assistant/healthtell`), and workout upload validation/task scheduling
+  (`server/internal/assistant/workouts`) stay in Core and activate only for a verified CLAIMED `extensions/health/`
+  provider (`server/internal/assistant/health_layer.go`).
+- **Unclaimed / disabled / core-only**: when no claimed `extensions/health/` provider is active (or in
+  `persona_without_health` / `persona_core_only` builds), all legacy writable Health routes return 404, `module.health`
+  and Health capabilities are not announced, Health tools are absent, and no Health reminders run
+  (`server/internal/assistant/health_module_test.go`). Existing data stays untouched in PostgreSQL and remains
+  permanently readable and exportable through the host-owned history routes below; owners can install
+  `extensions/health/` and run the X5-A explicit claim migration at any time.
 - **History stays host-owned** (#38977). The assistant mounts `/api/v1/assistant/health/history/{intake,strength,samples}`
-  and each dataset's `/export` independently of the layer. The pages use the existing change-sequence cursor and
-  include undo tombstones; export streams the same records as NDJSON. Intake and strength require a full credential.
-  Only the two sample routes are in `health.archive.read`'s scope map, so that scope cannot read intake or strength.
-  `server/internal/db/health_history.go` is the narrow read-only adapter for the unclaimed legacy tables: it does not
-  consult plugin ownership, start a process, change the schema or write a row. Disabling, omitting, uninstalling or
-  retaining an installation therefore does not hide those rows. A later migration that transfers ownership can
-  replace the source behind this same manager entry; it must not make the host read both the old table and the new
-  target as two authorities.
+  and each dataset's `/export` unconditionally (`server/internal/healthhost/history`). The pages use the existing
+  change-sequence cursor and include undo tombstones; export streams the same records as NDJSON. Intake and strength
+  require a full credential; only the two sample routes are in `health.archive.read`'s scope map.
+  `server/internal/db/health_record_history.go` routes reads by persisted `health_authority` (`LEGACY`/`FROZEN` from
+  legacy tables, `CLAIMED` directly from the claimed RecordStore space) without starting an extension runtime.
 
 ### Knowledge history import
 

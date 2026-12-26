@@ -2,12 +2,10 @@ package healthhost
 
 import (
 	"context"
-	"net/http"
 	"slices"
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
@@ -56,31 +54,6 @@ func ProjectModuleFeatures(features []string, projection Projection) []string {
 // LegacyToolAvailable denies only the compiled Health tools while ownership is not LEGACY.
 func LegacyToolAvailable(name string, legacy bool) bool {
 	return name != Tool && name != StrengthTool || legacy
-}
-
-// GateLegacyRoutes wraps every route registered by the compiled module. The read-only history routes are registered
-// separately and deliberately stay available. LEGACY takes the original path unchanged.
-func GateLegacyRoutes(handle func(string, http.HandlerFunc), allowed func() bool) func(string, http.HandlerFunc) {
-	return GateHealthRoutes(handle, allowed, nil)
-}
-
-// GateHealthRoutes additionally keeps the legacy catalog-media handler available in CLAIMED. That handler only
-// validates an existing signed token and reads a local catalog image; it performs no Health business write and the
-// plugin cannot decrypt tokens issued before the claim.
-func GateHealthRoutes(handle func(string, http.HandlerFunc), legacyAllowed, claimedMediaAllowed func() bool) func(string, http.HandlerFunc) {
-	return func(pattern string, fn http.HandlerFunc) {
-		handle(pattern, func(w http.ResponseWriter, r *http.Request) {
-			if legacyAllowed() {
-				fn(w, r)
-				return
-			}
-			if pattern == assistantwire.RouteHealthCatalogMedia && claimedMediaAllowed != nil && claimedMediaAllowed() {
-				fn(w, r)
-				return
-			}
-			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
-		})
-	}
 }
 
 // Projector caches the authority read only briefly so per-request Health gates do not query PostgreSQL each time.
