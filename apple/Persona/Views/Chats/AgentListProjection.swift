@@ -171,7 +171,7 @@ extension Session {
         let fields: [String]
         switch scope {
         case .title:
-            fields = [title, spaceName ?? "", slotName ?? ""]
+            fields = [title, spaceName ?? "", slotName ?? "", bot?.name ?? ""]
         case .conversation:
             fields = [title, asks ?? "", goal?.objective ?? "", proseOnlyLastText, work?.line ?? ""]
         case .user:
@@ -182,7 +182,7 @@ extension Session {
             fields = [startError ?? "", turnError ?? "", failureReason ?? "", attentionReason ?? "", work?.line ?? "", title]
         case .all:
             // The branch too, as the web, Android and the hub's paged list search it (#4770).
-            fields = [title, cwd, repoRoot ?? "", branch ?? "", lastText ?? "", asks ?? "", spaceName ?? "", slotName ?? "", agentLabel, model ?? "", launcher ?? "", startError ?? "", turnError ?? ""]
+            fields = [title, cwd, repoRoot ?? "", branch ?? "", lastText ?? "", asks ?? "", spaceName ?? "", slotName ?? "", agentLabel, model ?? "", launcher ?? "", startError ?? "", turnError ?? "", bot?.name ?? ""]
         }
         return terms.allSatisfy { term in
             fields.contains { $0.localizedCaseInsensitiveContains(term) }
@@ -258,6 +258,10 @@ nonisolated struct AgentListProjection: Sendable {
         var spaceOrders: [String: SpaceOrder] = [:]
         var hideAgentIntroducedUnreadGroups: Set<String> = []
         var revealAgentIntroducedUnread = false
+        /// Whether the Bots page/section is shown on this surface (#42034).
+        var botsShown = false
+        /// Open Home Chats of bots that currently have a visible row in Bots (#42034).
+        var listedBotChats = Set<SessionKey>()
         func hidesAgentIntroducedUnread(_ session: Session) -> Bool { !revealAgentIntroducedUnread && hideAgentIntroducedUnreadGroups.contains(session.group) }
         func pinned(_ key: SessionKey) -> Bool {
             preferences[key.group]?.pins.sessions.contains("\(key.machineID)/\(key.sessionID)") == true
@@ -353,6 +357,8 @@ nonisolated struct AgentListProjection: Sendable {
     var apps: [AppGroup] = []
     var menuSections: [String] = []
     var searchPlan = AgentSearchPlan(code: "session.where(s => true)", parsed: .init())
+    /// Bot Home Chats omitted from this projection because Bots is shown and lists them (#42034).
+    var omittedBotHomeKeys = Set<SessionKey>()
     /// Searching can match an Agent-free worktree even when no session matches the query.
     var hasSearchResults: Bool { !base.isEmpty || !tree.isEmpty }
 
@@ -363,12 +369,16 @@ nonisolated struct AgentListProjection: Sendable {
 
     static func preparedSessions(_ input: Input) -> [Session] {
         let online = Set(input.machines.filter(\.online).map(\.ref))
+        let searching = input.settings.searchScope.isSearch(query: input.settings.query)
         let visible = input.sessions.filter { session in
             guard input.settings.listQuery.includeHidden || session.hiddenByDirectory != true else { return false }
+            guard session.hiddenInAgents != true else { return false }
+            guard !BotHomeChats.omits(session, botsShown: input.settings.botsShown,
+                                      listedChats: input.settings.listedBotChats, searching: searching) else { return false }
             guard input.settings.runningTerminalOnly else { return true }
             return session.source == .terminal && session.state != .offline && session.state != .unknown &&
                 session.status != .offline && online.contains(session.machineRef)
-        }.filter { $0.hiddenInAgents != true }
+        }
         return ChildSessions.fold(SideFold.fold(visible, groups: input.settings.sideFold).listed, asks: input.asks)
     }
 
@@ -391,6 +401,10 @@ nonisolated struct AgentListProjection: Sendable {
         var result = Self()
         let plan = AgentSearchPlan.compile(query: settings.query, settings: settings)
         result.searchPlan = plan
+        let searching = settings.searchScope.isSearch(query: settings.query)
+        let omittedBotHomes = BotHomeChats.omittedKeys(in: input.sessions, botsShown: settings.botsShown,
+                                                       listedChats: settings.listedBotChats, searching: searching)
+        result.omittedBotHomeKeys = omittedBotHomes
         let parsed = plan.parsed
         let nativePins = Set(input.workspaces.filter { ($0.source == "paseo" || $0.source == "herdr") && $0.pinnedAt != nil }.map(\.key))
         let inPinnedWorkspace: (Session) -> Bool = { session in
@@ -523,8 +537,15 @@ nonisolated struct AgentListProjection: Sendable {
             for group in groups { result.rows[group.id] = partition(group.sessions, settings: settings) }
             result.menuSections = result.active.map(\.id)
         } else if settings.grouping == "repo" {
+            let rendered = result.unpinned.filter { $0.archived != true && ($0.state.isLive || inPinnedWorkspace($0)) }
+            let navigation = result.pinnedAgents.filter { $0.archived != true }
+            let omittedWorkspaces = BotHomeChats.omittedWorkspaceKeys(
+                omitted: input.sessions.filter { omittedBotHomes.contains($0.key) },
+                kept: rendered + navigation
+            )
             let catalog = input.workspaces.compactMap { workspace -> HostWorkspace? in
-                guard let machine = result.machinesByRef[workspace.machineRef],
+                guard !omittedWorkspaces.contains(workspace.key),
+                      let machine = result.machinesByRef[workspace.machineRef],
                       settings.machine.isEmpty || workspace.machineRef.path == settings.machine,
                       !settings.multiHub || HubFilter.matches(settings.hub, workspace.group) else { return nil }
                 var workspace = workspace
@@ -536,10 +557,10 @@ nonisolated struct AgentListProjection: Sendable {
             let scoped = settings.searchScope != .all && (!settings.query.isEmpty || settings.searchScope == .errors)
             let known = forest.roots.filter { !$0.assistant && $0.archived != true &&
                 ($0.hiddenByDirectory != true || settings.listQuery.includeHidden) }.filter { $0.hiddenInAgents != true }
-            result.tree = RepoTree.build(result.unpinned.filter { $0.archived != true && ($0.state.isLive || inPinnedWorkspace($0)) }, machines: input.machines.map(\.ref),
+            result.tree = RepoTree.build(rendered, machines: input.machines.map(\.ref),
                                          workspaces: catalog, includeEmpty: settings.filter == .all && !scoped,
                                          showEmptyWorkspaces: settings.showEmptyWorkspaces, search: scoped ? "" : settings.query,
-                                         navigationSessions: result.pinnedAgents.filter { $0.archived != true },
+                                         navigationSessions: navigation,
                                          homes: result.machinesByRef.compactMapValues(\.home), knownSessions: known)
             result.byHost = settings.machine.isEmpty && result.tree.count > 1
             for host in result.tree {

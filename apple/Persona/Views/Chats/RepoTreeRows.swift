@@ -320,6 +320,7 @@ struct WorkspaceAgentRow: View {
         Text(pendingTitle ?? session.displayTitle(preferTab: preferHerdrTabName)).font(session.state == .unread ? Theme.Font.labelStrong : Theme.WorkspaceSidebar.agent)
             .foregroundStyle(session.state == .unread ? Theme.WorkspaceSidebar.foreground : Theme.WorkspaceSidebar.muted)
             .lineLimit(1).layoutPriority(1)
+        if session.isBot { SessionBotBadge() }
         if let detail = session.displayTitleDetail(preferTab: preferHerdrTabName) {
             Text(detail).font(Theme.WorkspaceSidebar.meta).foregroundStyle(Theme.WorkspaceSidebar.muted).lineLimit(1)
         }
