@@ -10,16 +10,17 @@ import (
 	"testing"
 	"time"
 
+	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestDesktopStartsRefuseScopedNode(t *testing.T) {
 	n := &Node{sessionScope: &nodeSessionScope{codex: t.TempDir()}}
-	oldDirs, oldCLI := claudeDesktopDirs, codexAppCLI
-	claudeDesktopDirs = func(string) []string { t.Fatal("scoped node read desktop data"); return nil }
+	t.Cleanup(claudedesktop.OverrideDirsForTest(func(string) []string { t.Fatal("scoped node read desktop data"); return nil }))
+	oldCLI := codexAppCLI
 	codexAppCLI = func() (string, error) { t.Fatal("scoped node discovered a global CLI"); return "", nil }
-	t.Cleanup(func() { claudeDesktopDirs, codexAppCLI = oldDirs, oldCLI })
+	t.Cleanup(func() { codexAppCLI = oldCLI })
 	list := []proto.Launcher{{Name: "claude"}}
 	if got, added := n.withDesktopLauncher(list); added || len(got) != 1 {
 		t.Fatal("scoped node offered Claude desktop")
@@ -116,13 +117,18 @@ func TestDesktopFirstMessageFailurePreservesCreatedSession(t *testing.T) {
 	app := newFakeDesktopApp(t, home)
 	fakeClaudeOnPath(t)
 	shellLaunchers(t)
-	open := openDesktopLink
-	openDesktopLink = func(ctx context.Context, link string) error {
+	var restore func()
+	var wrap func(context.Context, string) error
+	wrap = func(ctx context.Context, link string) error {
 		if strings.Contains(link, "/epitaxy/") {
 			return errors.New("the desktop app could not open its inbox")
 		}
-		return open(ctx, link)
+		restore()
+		defer func() { restore = claudedesktop.OverrideOpenLinkForTest(wrap) }()
+		return claudedesktop.OpenLink(ctx, link)
 	}
+	restore = claudedesktop.OverrideOpenLinkForTest(wrap)
+	t.Cleanup(func() { restore() })
 	_, err := startDesktop(t, n, map[string]any{"cwd": t.TempDir(), "launcher": claudeDesktopLauncher, "prompt": "hello"})
 	seeds := app.seeded()
 	if len(seeds) != 1 {
@@ -214,7 +220,7 @@ func TestBlankDesktopCreationRetriesImportWithoutCreatingAnotherSession(t *testi
 	app.noImport = false
 	app.mu.Unlock()
 	s, err := startDesktop(t, n, map[string]any{"cwd": dir, "launcher": claudeDesktopLauncher, "resume_session_id": id})
-	if err != nil || s.SessionID != id || len(app.seeded()) != 1 || readClaudeDesktopIndex(home).About[id].Local == "" {
+	if err != nil || s.SessionID != id || len(app.seeded()) != 1 || claudedesktop.ReadIndex(home).About[id].Local == "" {
 		t.Fatalf("same-session import recovery failed: %+v, %v, seeds=%v", s, err, app.seeded())
 	}
 	if len(app.opened()) != 2 || app.inbox(id) != nil {

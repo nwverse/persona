@@ -384,3 +384,21 @@ describe("strictClosedManagerIds", () => {
     expect(strictClosedManagerIds(undefined, [], "assistant")).toEqual(["assistant"]);
   });
 });
+
+describe("task freshness wire", () => {
+  it("keeps the server freshness group through the summary and detail adapters", () => {
+    const row = taskSummaryToTodo(summary({ phase: "needs_you", freshness: "recheck", freshness_reason: "needs_recheck_age" }));
+    expect(row.freshness).toBe("recheck");
+    expect(row.freshness_reason).toBe("needs_recheck_age");
+    const detail = taskDetailToTodoRow({
+      ...summary({ phase: "needs_you", freshness: "recheck", freshness_reason: "needs_recheck_age" }),
+      notes: "",
+      created_at: "2026-12-01T00:00:00Z",
+      done_at: null,
+      quiet: false,
+      agents: [],
+    } as unknown as TaskDetailRow);
+    expect(detail?.freshness).toBe("recheck");
+    expect(detail?.freshness_reason).toBe("needs_recheck_age");
+  });
+});

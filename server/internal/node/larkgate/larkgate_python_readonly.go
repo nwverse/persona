@@ -430,7 +430,7 @@ func parsePythonReadOnlyLarkList(listText string, risk LarkRisk, opts LarkDownlo
 		args = append(args, "__py_value__")
 		prevFlag = ""
 	}
-	c, deny, ok := ParseLarkCLIArgsWithOpts(args, risk, opts, true)
+	c, deny, ok := parseLarkCLIArgsWithOpts(args, risk, opts, true)
 	if !ok || deny != "" || !c.CliRead() || c.Unverified || c.IsCLIResourceDownload() || LarkCallOutboundMessage(c) {
 		return LarkCall{}, false
 	}

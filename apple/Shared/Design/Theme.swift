@@ -502,6 +502,8 @@ nonisolated enum Theme {
         static let listRowSpacing: CGFloat = 5
         /// Inside a card, around its lines.
         static let cardPadding = EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12)
+        /// Inside the recommendation pill beside a watch question choice (`WatchRecommendedTag`).
+        static let recommendedTagPadding = EdgeInsets(top: 1, leading: 5, bottom: 1, trailing: 5)
         /// Between a row's lines (kind, title, place).
         static let lineSpacing: CGFloat = 4
         static let minRowHeight: CGFloat = 44

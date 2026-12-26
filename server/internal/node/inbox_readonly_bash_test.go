@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -504,7 +505,7 @@ func TestInboxReadOnlyEnvAssignPolicy(t *testing.T) {
 	}
 	for cmd, want := range cases {
 		larkCfg := f.n.assistantLark(context.Background())
-		v := classifyLark(cmd, larkCfg.Gates, f.repo, nil)
+		v := larkgate.ClassifyLark(cmd, larkCfg.Gates, f.repo, nil)
 		if got := f.n.inboxLocalReadOnlyBash(cmd, f.repo, f.repo, larkCfg, v); got != want {
 			t.Errorf("%q = %v want %v deny=%q other=%v", cmd, got, want, v.Deny, v.Other)
 		}

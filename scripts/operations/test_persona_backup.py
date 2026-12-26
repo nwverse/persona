@@ -89,6 +89,19 @@ class ClassificationTests(unittest.TestCase):
 
 
 class ExcludePatternTests(unittest.TestCase):
+    def test_snapshot_basename_only(self):
+        home = Path("/h/.persona")
+        patterns = pb.exclude_patterns(home, [])
+        self.assertIn("stage1-snapshot.json.gz", patterns)
+        directory = home / "extensions/demo/checkpoints"
+
+        def excluded(path):
+            return any(item.match(pattern) for item in (path, *path.parents) for pattern in patterns)
+
+        self.assertTrue(excluded(directory / "stage1-snapshot.json.gz"))
+        self.assertFalse(excluded(directory / "state.json"))
+        self.assertFalse(excluded(directory / "stage1-snapshot.json.gz.old"))
+
     def test_patterns_are_anchored_at_their_roots(self):
         home, kb = Path("/h/.persona"), Path("/srv/kb")
         lines = pb.exclude_patterns(home, [kb])
