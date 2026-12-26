@@ -326,7 +326,7 @@ import SwiftUI
     }
 
     func saveCodingDefault(_ mode: String) async -> Bool {
-        guard let api = writer, let purpose = codingPurpose, !savingCoding else { return false }
+        guard !unifiedTierSupported, let api = writer, let purpose = codingPurpose, !savingCoding else { return false }
         savingCoding = true
         defer { savingCoding = false }
         do {
@@ -385,7 +385,7 @@ import SwiftUI
     }
 
     func saveRolePermission(id: String, mode: String?) async -> Bool {
-        guard let api = writer, let catalog = rolesCatalog, let role = catalog.roles[id], !savingRole else { return false }
+        guard !unifiedTierSupported, let api = writer, let catalog = rolesCatalog, let role = catalog.roles[id], !savingRole else { return false }
         savingRole = true
         defer { savingRole = false }
         let normalized = mode.flatMap { $0.isEmpty ? nil : $0 }
@@ -419,7 +419,7 @@ import SwiftUI
     }
 
     func savePersonaDefault(_ mode: String) async {
-        guard let api = writer, !mode.isEmpty, !savingPersonaDefault else { return }
+        guard !unifiedTierSupported, let api = writer, !mode.isEmpty, !savingPersonaDefault else { return }
         savingPersonaDefault = true
         defer { savingPersonaDefault = false }
         do {
@@ -442,7 +442,7 @@ import SwiftUI
     }
 
     func savePurposePermission(_ purpose: ModelPurpose, mode: String?) async -> Bool {
-        guard let api = writer, !savingPurpose else { return false }
+        guard !unifiedTierSupported, let api = writer, !savingPurpose else { return false }
         savingPurpose = true
         defer { savingPurpose = false }
         let normalized = mode.flatMap { $0.isEmpty ? nil : $0 }

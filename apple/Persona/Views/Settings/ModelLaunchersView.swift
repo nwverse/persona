@@ -773,7 +773,7 @@ struct ModelLauncherDetailView: View {
     }
 
     private func saveDefaultPermissionMode(_ mode: String) async {
-        guard !savingDefaultMode, let api = requestScope.api(model) else { return }
+        guard cursorUnifiedTier == nil, !savingDefaultMode, let api = requestScope.api(model) else { return }
         savingDefaultMode = true
         defaultModeError = nil
         defer { savingDefaultMode = false }

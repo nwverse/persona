@@ -263,6 +263,14 @@ import SwiftUI
     /// the page had and says why.
     func set(_ change: Change) async {
         guard let api = writer, var shown = state, !saving.contains(change.field) else { return }
+        if Self.unifiedPermissionTier(in: shown) != nil {
+            switch change {
+            case .defaultPermission, .orchestrationPolicy:
+                return
+            default:
+                break
+            }
+        }
         let before = shown
         change.apply(to: &shown)
         state = shown
@@ -294,7 +302,8 @@ import SwiftUI
     /// only asks first (`autonomousConfirmShown`); stepping down from it saves at once. An older hub still on the retired
     /// `model_led` shows Guided, and choosing Guided there writes `guided`.
     func chooseOrchestrationPolicy(_ policy: String) async {
-        guard let current = state?.orchestrationPolicy,
+        guard let s = state, Self.unifiedPermissionTier(in: s) == nil,
+              let current = s.orchestrationPolicy,
               policy != current, AgentFollowUpText.orchestrationPolicies.contains(policy),
               !saving.contains(.orchestrationPolicy), !autonomousConfirmShown else { return }
         if policy == AgentFollowUpText.autonomousPolicy {

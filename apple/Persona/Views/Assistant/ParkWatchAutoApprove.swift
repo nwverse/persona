@@ -20,7 +20,7 @@ import SwiftUI
     }
 
     func toggle(to on: Bool, state: APIClient.AssistantState) async {
-        guard !saving, let api, value != on else { return }
+        guard AgentFollowUpModel.unifiedPermissionTier(in: state) == nil, !saving, let api, value != on else { return }
         let before = value
         value = on
         saving = true

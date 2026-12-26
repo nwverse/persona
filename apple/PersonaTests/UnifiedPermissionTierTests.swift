@@ -422,13 +422,30 @@ import PersonaWire
         ) == nil)
     }
 
-    @Test func agentFollowUpDetectsUnifiedPermissionTierAndOffersPage() throws {
-        let unified = try JSON.decoder.decode(
-            APIClient.AssistantState.self,
-            from: Data(#"{"machine_id":"box","launcher":"claude","cwd":"/a","conversations":[],"manager":"assistant","permission_tier":"auto"}"#.utf8)
-        )
+    @Test func agentFollowUpDetectsUnifiedPermissionTierAndBlocksLegacyWrites() async throws {
+        let unifiedJSON = #"""
+        {"machine_id":"box","launcher":"claude","cwd":"/a","conversations":[],"manager":"assistant",
+         "permission_tier":"auto","orchestration_policy":"guided","default_permission_mode":"auto","park_watch_auto_approve":false}
+        """#
+        let unified = try JSON.decoder.decode(APIClient.AssistantState.self, from: Data(unifiedJSON.utf8))
         #expect(AgentFollowUpModel.unifiedPermissionTier(in: unified) == "auto")
         #expect(AgentFollowUpModel.offered(unified))
+
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/assistant", json: unifiedJSON)
+        hub.on("PUT", "/api/v1/assistant", json: unifiedJSON)
+        let followUp = AgentFollowUpModel(deps: .init(api: { hub.client }, held: { nil }, saved: { _ in }, toast: { _ in }))
+        await followUp.load()
+        await followUp.chooseOrchestrationPolicy("autonomous")
+        await followUp.set(.orchestrationPolicy("autonomous", confirmAutonomous: true))
+        await followUp.set(.defaultPermission("bypassPermissions"))
+        #expect(!followUp.autonomousConfirmShown)
+        #expect(hub.sent("PUT", "/api/v1/assistant").isEmpty)
+
+        let watchModel = ParkWatchAutoApproveModel(on: false, deps: .init(api: { hub.client }, held: { nil }, saved: { _ in }, toast: { _ in }))
+        await watchModel.toggle(to: true, state: unified)
+        #expect(watchModel.value == false)
+        #expect(hub.sent("PUT", "/api/v1/assistant").isEmpty)
 
         let legacy = try JSON.decoder.decode(
             APIClient.AssistantState.self,
