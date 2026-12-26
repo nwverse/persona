@@ -150,6 +150,10 @@ func TestClientCompatibilityConfirmationScope(t *testing.T) {
 	server.apps.byCred["other"] = changed
 	check()
 	stale()
+	changed.Channel = "beta"
+	server.apps.byCred["other"] = changed
+	check()
+	stale()
 	other := *updater.release
 	manifest := *other.Manifest
 	manifest.Files = map[string]update.File{"other": {SHA256: "replacement"}}
@@ -315,5 +319,29 @@ func TestConfirmedClientUpgradeWatchdogRollback(t *testing.T) {
 		if token := postCompatibility(t, restored, body, http.StatusConflict).ConfirmClientCompat; token == "" || token == challenge {
 			t.Fatal("the restored build reused the old confirmation")
 		}
+	}
+}
+
+// The preflight tells new impact from old by the running Hub's own rules, and asks for the build unit the app named.
+func TestOnlinePreflightComparesWithTheRunningRules(t *testing.T) {
+	server, _, _ := compatibilityHub(t)
+	running := hubPolicy{}.WithClientFloors(proto.MinAppBuild, proto.MinClientProtocol).WithBuildFloors(map[string]int64{"ios/beta": 100})
+	server.clientPolicy = &running
+	beta := server.apps.byCred["tablet"] // build 10: only the beta unit is already refused
+	beta.Channel = "beta"
+	server.apps.byCred["beta"] = beta
+	addTestClient(server, &client{device: "live", role: roleFull, meta: clientMeta{Platform: "ios-app", Channel: "beta", ClientProtocol: proto.MinClientProtocol, MinHubProtocol: proto.Protocol}})
+	if _, err := server.upd.check(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if status := server.upd.view().Upgrade; status == nil || status.NewlyIncompatibleCount != 1 || status.PreviouslyIncompatibleCount != 2 {
+		t.Fatalf("impact against the running rules: %+v", status)
+	}
+}
+
+func TestUpgradeRequesterCarriesTheChannel(t *testing.T) {
+	ctx := context.WithValue(t.Context(), requestClientKey{}, requestClient{Platform: "android", Channel: "Beta", Version: "1.0", Build: 7})
+	if by := upgradeRequestedBy(ctx); by != updateprogram.NewRequester("", assistantwire.ClientApp{Platform: "android", Channel: "beta", Version: "1.0", Build: "7"}) {
+		t.Fatalf("requester = %+v", by)
 	}
 }

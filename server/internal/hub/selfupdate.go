@@ -1035,8 +1035,18 @@ type imageView = updateprogram.ImageView
 
 var errUpgradeRecovery = updateprogram.ErrUpgradeRecovery
 
-func (client requestClient) incompatibility(minAppBuild, minClientProtocol int) (string, error) {
-	return updateprogram.ClientIncompatibility(minAppBuild, minClientProtocol, updateprogram.BuildInfo{
+type hubPolicy = installupgrade.HubPolicy
+
+// admissionPolicy is the rules this Hub admits clients by: always its own, never a candidate's.
+func (h *Hub) admissionPolicy() hubPolicy {
+	if h.clientPolicy != nil {
+		return *h.clientPolicy
+	}
+	return installupgrade.RunningHubPolicy()
+}
+
+func (client requestClient) incompatibility(policy hubPolicy) (string, error) {
+	return updateprogram.ClientIncompatibility(policy, updateprogram.BuildInfo{
 		Platform: client.Platform, Channel: client.Channel, Build: client.Build,
 		ClientProtocol: client.ClientProtocol, MinHubProtocol: client.MinHubProtocol,
 	})
