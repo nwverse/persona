@@ -487,6 +487,64 @@ struct TasksKernelSessionTests {
         #expect(session.personalStore === shown && shown.list.value?.map(\.title) == ["Buy coffee beans"])
     }
 
+    /// The disk was slower than the news that the assistant cannot be asked: the list comes all the same, says why it is not newer, and
+    /// goes on as the page's list once it can be asked.
+    @Test func aCopyReadAfterTheAssistantCouldNotBeAsked() async throws {
+        let folder = folder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        _ = await keptBefore(folder, scope())
+        let kept = PersonalTodosKept(folder: folder), (mock, session) = await hub(kept: kept)
+        await mock.on("GET", "/api/v1/managers") { _ in throw URLError(.notConnectedToInternet) }
+        await session.activate(scopeKey: scope(), helloFeatures: Self.features, first: .personal)
+        #expect(session.discoveryLoaded && session.personal(for: scope()) == nil)
+        kept.warm()
+        await kept.warmed()
+        let late = try #require(session.personal(for: scope()), "the list on the phone is not shown")
+        guard case .failed(_, let rows?) = late.list else { Issue.record("it does not say that it is not updated"); return }
+        #expect(rows.map(\.title) == ["From last time"] && !session.canWritePersonal(in: scope()))
+        await mock.on("GET", "/api/v1/managers", json: Self.fullRosterJSON)
+        await late.send(.refresh) // Retry
+        #expect(session.personalStore === late && late.list.value?.map(\.title) == ["Buy coffee beans"] && session.canWritePersonal(in: scope()))
+    }
+
+    /// A read under way is waited for, half a second at most, before the page says that the assistant cannot be asked.
+    @Test func theCopyOnItsWayIsWaitedFor() async throws {
+        let folder = folder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        _ = await keptBefore(folder, scope())
+        let kept = PersonalTodosKept(folder: folder), (mock, session) = await hub(kept: kept)
+        await mock.on("GET", "/api/v1/managers") { _ in throw URLError(.notConnectedToInternet) }
+        kept.warm() // as the page opens, and the answer that there is no connection comes at once
+        await session.activate(scopeKey: scope(), helloFeatures: Self.features, first: .personal)
+        guard case .failed(_, let rows?) = session.personal(for: scope())?.list else { Issue.record("decided before the copy was read"); return }
+        #expect(session.discoveryLoaded && rows.map(\.title) == ["From last time"])
+        let none = PersonalTodosKept(folder: folder.appending(path: "nothing")), began = ContinuousClock.now
+        await none.warmed(within: .seconds(5))
+        #expect(ContinuousClock.now - began < .seconds(1), "nothing under way, nothing to wait for")
+    }
+
+    /// The module was switched off while an answer was being cut, and one more comes after: neither is kept, also with another scope's
+    /// copy in memory. On again, it is.
+    @Test(arguments: [true, false]) func nothingIsKeptOfAModuleThatIsOff(anotherIsHeld: Bool) async throws {
+        let folder = folder(), theirs = scope(manager: "work"), answer = Data(Self.personalListJSON.utf8)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let kept = anotherIsHeld ? await keptBefore(folder, scope()) : PersonalTodosKept(folder: folder)
+        kept.keep(answer, manager: TaskManagerID("work"), for: theirs)
+        kept.forget(theirs)
+        kept.keep(answer, manager: TaskManagerID("work"), for: theirs)
+        try await Task.sleep(for: .milliseconds(100))
+        await CacheWrites.drain()
+        let again = PersonalTodosKept(folder: folder)
+        again.warm()
+        await again.warmed()
+        #expect(kept.page(for: theirs) == nil && again.page(for: theirs) == nil)
+        #expect((again.page(for: scope()) != nil) == anotherIsHeld, "the other one's copy stays")
+        kept.isOn(theirs)
+        kept.keep(answer, manager: TaskManagerID("work"), for: theirs)
+        try await until { kept.page(for: theirs) != nil }
+        #expect(kept.page(for: theirs) != nil)
+    }
+
     /// Signed out while an answer was on its way: it is not kept, not even when the copy held is another group's.
     @Test func anAnswerAfterSigningOutIsNotKept() async throws {
         for groups in [nil, ["g2"]] as [Set<String>?] {

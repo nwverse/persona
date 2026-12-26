@@ -51,6 +51,8 @@ final class PersonalTodosKept {
     /// Groups that were disconnected, nil in it for all: an answer that still comes for one is not kept, until a page opens
     /// on it again.
     @ObservationIgnored private var gone: Set<String?> = []
+    /// Scopes whose module is off: an answer that comes late is not kept either, until it is on again.
+    @ObservationIgnored private var off: Set<TasksKernelScopeKey> = []
     @ObservationIgnored private var memoryWarnings: (any NSObjectProtocol)?
     private let folder: URL?
 
@@ -82,6 +84,12 @@ final class PersonalTodosKept {
     /// Waits for `warm` (tests).
     func warmed() async { await reading?.value }
 
+    /// Waits for a read under way, no longer than `limit`: what a page shows for good should not be decided a moment too early.
+    func warmed(within limit: Duration) async {
+        let end = ContinuousClock.now + limit
+        while reading != nil, ContinuousClock.now < end, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(20)) }
+    }
+
     @concurrent private nonisolated static func read(in folder: URL?) async -> (saved: Saved, page: PersonalTodoPage)? {
         guard let saved = StateCache.load(name, as: Saved.self, in: folder),
               let page = try? PersonalTodoPage(answer: saved.answer) else { return nil }
@@ -96,7 +104,7 @@ final class PersonalTodosKept {
 
     /// Keeps what was just read for `key`, in place of what was kept before.
     func keep(_ answer: Data, manager: TaskManagerID, for key: TasksKernelScopeKey, readAt: Date = .now) {
-        guard !gone.contains(key.group), !gone.contains(nil) else { return }
+        guard !gone.contains(key.group), !gone.contains(nil), !off.contains(key) else { return }
         generation &+= 1
         let asked = generation
         Task {
@@ -116,10 +124,15 @@ final class PersonalTodosKept {
         drop()
     }
 
-    /// The module is off for `key`: its copy is not to be shown again.
+    /// The module is off for `key`: its copy is not to be shown again, nor one that is being cut now.
     func forget(_ key: TasksKernelScopeKey) {
+        off.insert(key)
+        generation &+= 1
         if held?.saved.isOf(key) != false { drop() }
     }
+
+    /// The assistant confirmed the module for `key`.
+    func isOn(_ key: TasksKernelScopeKey) { off.remove(key) }
 
     /// The page is on `key` now: a copy of another account on the same pairing goes, from the disk too.
     func opened(_ key: TasksKernelScopeKey) {

@@ -61,6 +61,8 @@ final class TasksKernelSession {
     @ObservationIgnored private var opened: (scope: TasksKernelScopeKey, store: PersonalTodosStore)? = nil
     /// The last `activate`, for asking the same again (`askAgain`).
     @ObservationIgnored private var asked: (() async -> Void)? = nil
+    /// Why the module could not be confirmed for `scopeKey`.
+    @ObservationIgnored private var unconfirmed: (any Error)? = nil
     /// The side on screen, whose list is read first.
     @ObservationIgnored private var side = TasksKernelSurface.core
     @ObservationIgnored let kept: PersonalTodosKept
@@ -74,6 +76,9 @@ final class TasksKernelSession {
 
     init(kept: PersonalTodosKept? = nil) { self.kept = kept ?? .shared }
 
+    /// The longest a page waits for the phone's own copy before it says that the assistant cannot be asked.
+    nonisolated static let waitsForDisk: Duration = .milliseconds(500)
+
     var isConfigured: Bool { deps != nil }
 
     func configure(_ deps: Deps) {
@@ -83,10 +88,18 @@ final class TasksKernelSession {
     /// The personal list to draw for `scope` in this very frame: what this session has for it, else the copy the phone kept
     /// for it. Never another hub's, account's or assistant's, also while `activate` has not moved on yet.
     func personal(for scope: TasksKernelScopeKey) -> PersonalTodosStore? {
-        if scopeKey == scope, personalStore != nil || discoveryLoaded { return personalStore }
+        let isDecided = discoveryLoaded && (personalAccess == .available || personalAccess == .unavailable)
+        if scopeKey == scope, personalStore != nil || isDecided { return personalStore }
+        return keptStore(for: scope)
+    }
+
+    /// The store for the copy the phone kept, one for the visit. The disk may have been slower than the assistant's answer that it
+    /// cannot be asked: the list comes then all the same, and says why it is not newer.
+    private func keptStore(for scope: TasksKernelScopeKey) -> PersonalTodosStore? {
         if let opened, opened.scope == scope { return opened.store }
         guard let page = kept.page(for: scope) else { return nil }
         let store = PersonalTodosStore(manager: page.manager, kept: page.page, readAt: page.readAt)
+        if scopeKey == scope, discoveryLoaded, let unconfirmed { store.disconnect(unconfirmed) }
         store.onAsk = { [weak self] in await self?.askAgain(for: scope) }
         opened = (scope, store) // one for the visit: the list keeps its place when the hub's answer comes
         return store
@@ -196,18 +209,26 @@ final class TasksKernelSession {
             personal: nextPersonalAccess
         )
 
+        // Nothing to show but why it cannot be asked: the copy may still be on its way from the disk.
+        if nextPersonalAccess != .available, nextPersonalAccess != .unavailable, personalStore == nil, keptStore(for: scopeKey) == nil {
+            await kept.warmed(within: Self.waitsForDisk)
+            guard current() else { return }
+        }
+
         discovery = nextDiscovery
         resolvedManager = effectiveManager
         coreAccess = nextCoreAccess
         personalAccess = nextPersonalAccess
         workspaceAccess = nextWorkspaceAccess
         state = nextState
-        if personalStore == nil { personalStore = personal(for: scopeKey) } // the list on screen goes on as this one
+        if personalStore == nil, nextPersonalAccess != .unavailable { personalStore = keptStore(for: scopeKey) } // the list on screen goes on as this one
         opened = nil
+        unconfirmed = rosterError ?? NotConfirmed(offline: nextPersonalAccess == .offline)
         discoveryLoaded = true
 
         // Personal To-dos store lifecycle (isolated from Core Tasks).
         if nextPersonalAccess == .available, let manager = effectiveManager {
+            kept.isOn(scopeKey)
             if personalStore?.manager != manager { personalStore = nil }
             if personalClient == nil || personalStore == nil {
                 let client = PersonalTodosClient(transport: transport, manager: manager)
@@ -227,7 +248,7 @@ final class TasksKernelSession {
                 personalStore = nil
             } else {
                 // Not confirmed (the assistant is away, the roster could not be read): the list stays, and says so.
-                personalStore?.disconnect(rosterError ?? NotConfirmed(offline: nextPersonalAccess == .offline))
+                if let unconfirmed { personalStore?.disconnect(unconfirmed) }
             }
         }
 
@@ -298,6 +319,7 @@ final class TasksKernelSession {
         scopeKey = nil
         opened = nil
         asked = nil
+        unconfirmed = nil
         transport = nil
         coreClient = nil
         discovery = nil
