@@ -302,24 +302,58 @@ func TestWaitCountsANoticeThatCameLate(t *testing.T) {
 	})
 }
 
-// A manager from before first tries would ask its database about one, which may be what the notification reports on.
-func TestFirstTryHasAnIDOnlyForAManagerThatKnowsIt(t *testing.T) {
-	first := context.WithValue(t.Context(), liveKey{}, true)
+// A manager that does not know the tries a node makes for its command would ask its database about them, which may be
+// what the notification reports on. So the very first one goes without an id.
+func TestOnlyTheVeryFirstTryGoesWithoutAnID(t *testing.T) {
+	try := func(i int) context.Context { return context.WithValue(t.Context(), liveKey{}, i) }
 	for name, tc := range map[string]struct {
 		ctx   context.Context
 		id    string
 		knows bool
 		want  map[string]any
 	}{
-		"a first try, a manager that knows it": {first, "n1", true, map[string]any{"spool_id": "n1", "spool_live": true}},
-		"a first try, an older manager":        {first, "n1", false, map[string]any{}},
-		"a replay, a manager that knows it":    {t.Context(), "n1", true, map[string]any{"spool_id": "n1", "spool_live": false}},
-		"a replay, an older manager":           {t.Context(), "n1", false, map[string]any{"spool_id": "n1", "spool_live": false}},
-		"a node that keeps nothing":            {t.Context(), "", true, map[string]any{}},
+		"the first, a manager that knows": {try(0), "n1", true, map[string]any{"spool_id": "n1", "spool_live": true}},
+		"the next, a manager that knows":  {try(1), "n1", true, map[string]any{"spool_id": "n1", "spool_live": true}},
+		"a replay, a manager that knows":  {t.Context(), "n1", true, map[string]any{"spool_id": "n1", "spool_live": false}},
+		"the first, an older manager":     {try(0), "n1", false, map[string]any{}},
+		"the next, an older manager":      {try(1), "n1", false, map[string]any{"spool_id": "n1", "spool_live": false}},
+		"a replay, an older manager":      {t.Context(), "n1", false, map[string]any{"spool_id": "n1", "spool_live": false}},
+		"a node that keeps nothing":       {t.Context(), "", true, map[string]any{}},
 	} {
 		got := map[string]any{}
 		if MarkTry(tc.ctx, got, tc.id, tc.knows); !maps.Equal(got, tc.want) {
 			t.Errorf("%s: %v, want %v", name, got, tc.want)
 		}
+	}
+}
+
+// While a kept notification's own call is on its way, a retry round leaves it alone. Once that call delivered it, so
+// does a round that read the spool before.
+func TestReplayLeavesANotificationToItsOwnCall(t *testing.T) {
+	sp := OpenSpool(filepath.Join(t.TempDir(), SpoolFile))
+	sent := 0
+	r := &Replay{logf: t.Logf, ownPane: func(p string) string { return p }, notifyCall: func(context.Context, nodeclient.Request, string) (nodeclient.NotifyReply, error) {
+		sent++
+		return nodeclient.NotifyReply{Sent: true}, nil
+	}}
+	answer := make(chan struct{})
+	link := &runLink{start: time.Now(), run: noticeRun{lost: 0, resumed: never, ended: never}, done: make(chan struct{})}
+	var o Observer
+	rep := o.Notify(t.Context(), link, sp, nodeclient.Request{Input: json.RawMessage(`{"title":"t"}`)},
+		func(context.Context, nodeclient.Request, string) (nodeclient.NotifyReply, error) {
+			<-answer
+			return nodeclient.NotifyReply{Sent: true}, nil
+		})
+	kept := sp.Load()
+	if !rep.Queued || len(kept) != 1 {
+		t.Fatalf("%+v, %d kept", rep, len(kept))
+	}
+	if again := r.RetryNotificationsOnce(t.Context(), sp); !again || sent != 0 {
+		t.Fatalf("on its way: again %t, sent %d", again, sent)
+	}
+	close(answer)
+	<-o.noticesDone()
+	if got := r.ReplayNotify(t.Context(), sp, kept[0]); got != notifyDropped || sent != 0 || len(sp.Load()) != 0 {
+		t.Fatalf("delivered: %d, sent %d, %d kept", got, sent, len(sp.Load()))
 	}
 }

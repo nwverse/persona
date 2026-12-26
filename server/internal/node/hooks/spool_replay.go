@@ -68,6 +68,7 @@ func (n *Replay) Run(ctx context.Context, sp *Spool, replayed chan struct{}, sta
 	}
 	sp.replayMu.Lock() // the last connection's replay may still be on its last entry
 	defer sp.replayMu.Unlock()
+	sp.newPass()
 	sent, stale, ahead, blocked := 0, 0, 0, 0
 	later := false // a notification timed out, or the hub is away: the others wait for the retries, not the gate
 	defer func() {
@@ -187,16 +188,21 @@ func (a *ReplayAhead) finish() {
 const (
 	notifySent     = iota // handed over: it leaves the spool
 	NotifyGone            // the connection is gone: kept, no try counted
-	notifyBusy            // the manager still has an earlier try (nodeproto.ErrSpoolBusy): kept, no try counted
+	notifyBusy            // an earlier try is still on its way (also nodeproto.ErrSpoolBusy): kept, no try counted
 	notifyHubAway         // the manager cannot reach the hub now (nodeproto.ErrHubAway): kept, no try counted
 	notifyRefused         // refused: kept, a try counted
 	notifyTimedOut        // not answered in ReplayNotifyTimeout: kept, a try counted
-	notifyDropped         // refused for good, or once too often: gone from the spool
+	notifyDropped         // refused for good, or once too often, or delivered by its own call: gone from the spool
 )
 
 // ReplayNotify hands the manager one kept notification. It counts a failed try (sp.failed) when it was refused or not
 // answered, and drops one that can never be sent; it does not remove a sent one.
 func (n *Replay) ReplayNotify(ctx context.Context, sp *Spool, e spoolEntry) int {
+	if onItsWay, delivered := sp.ownCall(e.ID); onItsWay {
+		return notifyBusy
+	} else if delivered {
+		return notifyDropped
+	}
 	cctx, cancel := context.WithTimeout(ctx, ReplayNotifyTimeout)
 	req := e.Request
 	req.Pane = n.ownPane(req.Pane) // kept as the client sent it (serveSock translates live ones)
@@ -283,6 +289,7 @@ func (n *Replay) RetryNotifications(ctx context.Context, sp *Spool) {
 func (n *Replay) RetryNotificationsOnce(ctx context.Context, sp *Spool) (again bool) {
 	sp.replayMu.Lock()
 	defer sp.replayMu.Unlock()
+	sp.newPass()
 	done := spoolRemovals{sp: sp, logf: n.logf}
 	defer done.flush()
 	seen := make(map[string]bool)

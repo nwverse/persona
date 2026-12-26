@@ -37,15 +37,16 @@ type link interface {
 // connection's end; what is wrong with the notification itself is in the reply.
 type NotifyCall func(ctx context.Context, req nodeclient.Request, id string) (nodeclient.NotifyReply, error)
 
-type liveKey struct{}
+type liveKey struct{} // the number of a try that the node makes for its command, from 0
 
-// MarkTry gives a notification's params the id by which the manager drops a repeat, and says whether this is the first
-// try, the one that the node makes for its command: the manager then need not ask its database. A manager that does not
-// know first tries (nodeproto.NotifyFirstTry) would ask all the same, so it gets one without an id, as before.
+// MarkTry gives a notification's params the id by which the manager drops a repeat, and says whether the node makes
+// this try for its command: the manager then need not ask its database. A manager that does not know such a try
+// (nodeproto.NotifyFirstTry) would ask all the same, so it gets the very first one without an id, as before, and every
+// later one as a replay.
 func MarkTry(ctx context.Context, params map[string]any, id string, knowsFirstTry bool) {
-	first := ctx.Value(liveKey{}) != nil
-	if id != "" && (!first || knowsFirstTry) {
-		params["spool_id"], params["spool_live"] = id, first
+	try, live := ctx.Value(liveKey{}).(int)
+	if id != "" && (!live || try > 0 || knowsFirstTry) {
+		params["spool_id"], params["spool_live"] = id, live && knowsFirstTry
 	}
 }
 
@@ -86,8 +87,9 @@ func (o *Observer) Notify(ctx context.Context, peer link, sp *Spool, req nodecli
 	}
 	n := &notice{sp: sp, entry: e, away: make(chan struct{}), done: make(chan nodeclient.NotifyReply, 1),
 		call: func(ctx context.Context) (nodeclient.NotifyReply, error) { return call(ctx, req, e.ID) }}
-	own, cancel := context.WithCancel(context.WithValue(context.WithoutCancel(ctx), liveKey{}, true))
+	own, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	o.noticeStarted()
+	sp.hold(e.ID)
 	go func() {
 		defer o.noticeEnded()
 		defer cancel()
@@ -157,7 +159,7 @@ func (n *notice) giveUp(cancel context.CancelFunc, why error) nodeclient.NotifyR
 // So is, of one the command was told is kept, a failure on this side, and a refusal, SpoolTriesMost times in all.
 func (n *notice) handOver(ctx context.Context, peer link) nodeclient.NotifyReply {
 	for tries, i := 0, 0; ; i++ {
-		rep, err := n.call(ctx)
+		rep, err := n.call(context.WithValue(ctx, liveKey{}, i))
 		if rep, settled := n.settle(peer, rep, err, &tries); settled {
 			return rep
 		}
@@ -176,6 +178,7 @@ func (n *notice) handOver(ctx context.Context, peer link) nodeclient.NotifyReply
 func (n *notice) settle(peer link, rep nodeclient.NotifyReply, err error, tries *int) (nodeclient.NotifyReply, bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	left := false // it was in the spool and is not any more
 	var refused *rpc.Error
 	switch {
 	case n.gone:
@@ -204,9 +207,11 @@ func (n *notice) settle(peer link, rep nodeclient.NotifyReply, err error, tries 
 			if err := n.sp.remove(n.entry.ID); err != nil {
 				n.sp.log("spool: %v", err)
 			}
+			left = true
 		}
 	}
 	n.settled = true
+	n.sp.letGo(n.entry.ID, left)
 	return rep, true
 }
 
