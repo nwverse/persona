@@ -313,3 +313,29 @@ test('Batch C (waves 132-137): subtasks footer row, neutral source pills, digest
   const allChatsSrc = fs.readFileSync(path.join(etsRoot, 'components/PhoneAllChats.ets'), 'utf8');
   assert.match(allChatsSrc, /\.scrollBar\(BarState\.Off\)/);
 });
+
+test('Batch D (waves 138-143): inbox/health bottom scrims, todo dark contrast, knowledge trash moved & P0 crimson, schedule ellipsis & tag fades', () => {
+  const inboxSrc = fs.readFileSync(path.join(etsRoot, 'components/InboxWorkspacePage.ets'), 'utf8');
+  assert.match(inboxSrc, /inbox\.bottom\.scrim/);
+  assert.match(inboxSrc, /inbox\.detail\.actions/);
+  assert.match(inboxSrc, /\.contentEndOffset\(this\.workspace\.selecting \? 132 : 28\)/);
+
+  const filterPalette = JSON.parse(fs.readFileSync(path.join(etsRoot, '../resources/dark/element/phone_filter_colors.json'), 'utf8'));
+  assert.equal(filterPalette.color.find((c) => c.name === 'phone_filter_fill')?.value, '#223B58');
+
+  const darkPalette = JSON.parse(fs.readFileSync(path.join(etsRoot, '../resources/dark/element/color.json'), 'utf8'));
+  assert.equal(darkPalette.color.find((c) => c.name === 'persona_health_water_wash')?.value, '#44719BFF');
+  assert.equal(darkPalette.color.find((c) => c.name === 'persona_health_protein_wash')?.value, '#44F6B650');
+
+  const kbSrc = fs.readFileSync(path.join(etsRoot, 'components/KnowledgeWorkspacePage.ets'), 'utf8');
+  assert.match(kbSrc, /EdgeFadeScroller\(\{\s*fadeColor:\s*Colors\.grouped,\s*fadeEdgeVp:\s*32,\s*identity:\s*'knowledge\.kinds'\s*\}\)/);
+  assert.match(kbSrc, /this\.entry\.priority === 'P0' && tone === 'attention' \? Colors\.danger/);
+  assert.match(kbSrc, /\.contentEndOffset\(36\)/);
+
+  const schedTagsSrc = fs.readFileSync(path.join(etsRoot, 'components/ScheduleTags.ets'), 'utf8');
+  assert.match(schedTagsSrc, /EdgeFadeScroller\(\{\s*fadeColor:\s*Colors\.grouped,\s*fadeEdgeVp:\s*28,\s*identity:\s*'schedule\.tags\.scroll'\s*\}\)/);
+
+  const healthSrc = fs.readFileSync(path.join(etsRoot, 'components/HealthWorkspacePage.ets'), 'utf8');
+  assert.match(healthSrc, /health\.composer\.scrim/);
+  assert.match(healthSrc, /SymbolGlyph\(Symbols\.expand\)/);
+});
