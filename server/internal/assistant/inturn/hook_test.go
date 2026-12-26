@@ -271,3 +271,17 @@ func TestReceiptGetsFullWindowAfterPickup(t *testing.T) {
 		}
 	})
 }
+
+func TestManualExclusionAlsoExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var b Book[string]
+		if !b.Begin("chat") || b.Begin("chat") {
+			t.Fatal("manual exclusion was not exclusive")
+		}
+		<-time.After(claimTimeout)
+		synctest.Wait()
+		if b.Busy("chat") {
+			t.Fatal("abandoned exclusion leaked")
+		}
+	})
+}

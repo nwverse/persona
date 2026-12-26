@@ -262,6 +262,18 @@ func (s *Engine) claimInTurn(ctx context.Context, st a2aStore, session string, i
 	}
 	returned := false
 	defer func() {
+		// TakeFitting removed the full batch. A cancellation or panic may
+		// leave a suffix that never reached the reversible transition.
+		for _, n := range notes {
+			switch {
+			case n.Conv != nil:
+				s.a2aInTurn.Restore(session, relaypriority.ConvInTurnKey(relayMsgID(session, *n.Conv)), n.At, n)
+			case n.Card != "":
+				s.a2aInTurn.Restore(session, "card:"+n.Card, now, n)
+			default:
+				s.a2aInTurn.Restore(session, DeliveryID(n.Task, n.Seq), now, n)
+			}
+		}
 		if !returned {
 			keep, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			defer cancel()
@@ -277,7 +289,8 @@ func (s *Engine) claimInTurn(ctx context.Context, st a2aStore, session string, i
 			inline.relays = make(map[string]int)
 		}
 	}
-	for _, n := range notes {
+	for ; len(notes) > 0 && ctx.Err() == nil; notes = notes[1:] {
+		n := notes[0]
 		switch {
 		case n.Conv != nil:
 			once := relayMsgID(session, *n.Conv)

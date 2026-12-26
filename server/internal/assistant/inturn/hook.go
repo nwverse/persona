@@ -20,6 +20,7 @@ type flight struct {
 	machine, receipt string
 	finish           func(bool)
 	timer            *time.Timer
+	manualCancel     context.CancelFunc
 }
 
 func (b *Book[T]) Busy(session string) bool {
@@ -30,24 +31,19 @@ func (b *Book[T]) Busy(session string) bool {
 
 // Begin and End are paired manual exclusions. A session-only End cannot
 // release a pickup or receipt, which always have their own identity.
-var manual = &flight{}
-
-func (b *Book[T]) Begin(session string) bool { return b.begin(session, manual) }
-
-func (b *Book[T]) begin(session string, f *flight) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if session == "" || b.flights[session] != nil {
-		return false
-	}
-	if b.flights == nil {
-		b.flights = map[string]*flight{}
-	}
-	b.flights[session] = f
-	return true
+func (b *Book[T]) Begin(session string) bool {
+	return b.start(context.Background(), session, true) != nil
 }
 
-func (b *Book[T]) End(session string) { b.end(session, manual) }
+func (b *Book[T]) End(session string) {
+	b.mu.Lock()
+	f := b.flights[session]
+	b.mu.Unlock()
+	if f != nil && f.manualCancel != nil {
+		f.manualCancel()
+		b.end(session, f)
+	}
+}
 
 func (b *Book[T]) end(session string, f *flight) {
 	b.mu.Lock()
@@ -66,13 +62,23 @@ type pickup struct {
 	flight *flight
 }
 
-func (b *Book[T]) start(ctx context.Context, session string) *pickup {
-	f := &flight{}
-	if ctx.Err() != nil || !b.begin(session, f) {
+func (b *Book[T]) start(ctx context.Context, session string, manual bool) *pickup {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if session == "" || b.flights[session] != nil || ctx.Err() != nil {
 		return nil
 	}
+	if b.flights == nil {
+		b.flights = map[string]*flight{}
+	}
 	ctx, cancel := context.WithTimeout(ctx, claimTimeout)
-	return &pickup{ctx, cancel, context.AfterFunc(ctx, func() { b.end(session, f) }), f}
+	f := &flight{}
+	if manual {
+		f.manualCancel = cancel
+	}
+	stop := context.AfterFunc(ctx, func() { b.end(session, f) })
+	b.flights[session] = f
+	return &pickup{ctx, cancel, stop, f}
 }
 
 func (b *Book[T]) settleLocked(session string, p *pickup) bool {
@@ -82,7 +88,7 @@ func (b *Book[T]) settleLocked(session string, p *pickup) bool {
 // Inline keeps the slot until synchronous settlement completes. Only
 // reversible reservations may be made before the ownership check.
 func (b *Book[T]) Inline(ctx context.Context, session string, take func(context.Context) func(bool) string) string {
-	p := b.start(ctx, session)
+	p := b.start(ctx, session, false)
 	if p == nil {
 		return ""
 	}
@@ -135,7 +141,7 @@ func (b *Book[T]) Pull(ctx context.Context, machine string, q assistantwire.InTu
 		reply.More = true
 		return reply, nil
 	}
-	p := b.start(ctx, session)
+	p := b.start(ctx, session, false)
 	if p == nil {
 		reply.More = true
 		return reply, ctx.Err()
