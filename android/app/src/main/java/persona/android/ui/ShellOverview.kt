@@ -3,11 +3,17 @@ package persona.android.ui
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation3.runtime.EntryProviderScope
 import androidx.navigation3.runtime.NavKey
 import kotlin.coroutines.ContinuationInterceptor
@@ -16,6 +22,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import persona.core.designsystem.LocalIsSidebarRoot
@@ -206,7 +213,9 @@ private fun ShellOverviewPage(
     val conversationTitles = remember(assistantSnapshot.conversations) {
         assistantSnapshot.conversations.associate { it.sessionId to (it.title.orEmpty()) }
     }
+    var expiredAt by remember { mutableLongStateOf(0L) }
     val snapshot = remember(
+        expiredAt,
         scopedTodos,
         scopedSessions,
         scopedInbox,
@@ -228,6 +237,16 @@ private fun ShellOverviewPage(
         )
     }
 
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle, snapshot.nextFinishExpiryMs) {
+        val expiry = snapshot.nextFinishExpiryMs ?: return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            // Recalculate against wall time when the phone wakes up.
+            delay((expiry - System.currentTimeMillis()).coerceAtLeast(0L))
+            expiredAt = expiry
+        }
+    }
+
     val extensionCards: List<ExtensionUiPlace> = slotsState.cards
     val extensionUi = services.extensions?.takeUnless { services.demo }
     val invalidations = extensionSlots?.invalidations ?: emptyFlow()
@@ -236,7 +255,8 @@ private fun ShellOverviewPage(
     val actions = remember(
         context,
         navigator,
-        session.tasks,
+        session,
+        currentAssistant,
         managerGroup,
         onShowAssistantHome,
         onSidebarDestination,
@@ -245,6 +265,12 @@ private fun ShellOverviewPage(
         OverviewActions(
             onOpenMainChat = onShowAssistantHome,
             onOpenTodo = { todoId -> navigator.navigate(TodoDetailRoute(todoId)) },
+            onViewFinished = { item ->
+                val routing = shellTasksRouting(currentAssistant, session.features.value, session)
+                if (routing.canWriteCore && currentAssistant.roster?.ownerOf(item.todo.manager) == routing.managerId.raw) {
+                    session.tasks?.openedFinishedTodo(item)
+                }
+            },
             onOpenTodos = { onSidebarDestination(TodosRoute) },
             onOpenAgent = { key -> navigator.navigate(ChatRoute(key.machineId, key.sessionId, ConversationKind.Agent)) },
             onOpenAgents = { navigator.selectTab(AppTab.Agents); navigator.navigate(AgentsRoute) },
