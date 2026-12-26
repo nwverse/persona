@@ -635,10 +635,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if coverReg.targetID != "" {
 		gapDisposition = coveredByGapDisposition(gapDisposition, coverReg.target)
 	}
-	var readonly bool
 	if verdict == reviewAccepted {
-		readonly, err = s.readonlyStage(ctx, t.ID)
-		if err != nil {
+		if _, err = s.readonlyReportStage(ctx, t.ID); err != nil {
 			return "", err
 		}
 	}
@@ -992,7 +990,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 					return false
 				}
 				if verdict == reviewAccepted {
-					if findingErr = cur.requireMatterReport(readonly); findingErr == nil {
+					if findingErr = s.requireMatterReport(ctx, cur); findingErr == nil {
 						findingErr = deliveryHoldAcceptError(cur, a.Outcome, a.UserCheck, withdraw, false, note, a.Reason)
 					}
 					if findingErr == nil && !a.UserCheck {
@@ -1729,8 +1727,19 @@ func followUpDecisionPiece(s *Service, ctx context.Context, self string, child T
 	return false
 }
 
-func (t Todo) requireMatterReport(readonly bool) error {
-	return gate.RequireReport(readonly && t.Supervision != nil, false, t.Supervision != nil && !t.Supervision.Investigation.unreportedEmpty())
+func (s *Service) requireMatterReport(ctx context.Context, t Todo) error {
+	stage, err := s.readonlyReportStage(ctx, t.ID)
+	if err != nil {
+		return err
+	}
+	declared := t.Supervision != nil && !t.Supervision.Investigation.unreportedEmpty()
+	if !declared && stage.Readonly && taskapp.AllWorkersConfirmedNoReportChannel(stage.NoReportChannelSessions, len(t.Agents), func(i int) (bool, bool, string, string) {
+		a := t.Agents[i]
+		return a.active(), a.Source == sourceReview, s.canonical(a.MachineID), a.SessionID
+	}) {
+		return nil
+	}
+	return gate.RequireReport(stage.Readonly && t.Supervision != nil, false, declared)
 }
 
 // acceptMatterStep runs under both writers. The two last siblings cannot
