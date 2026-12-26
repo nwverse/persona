@@ -19,6 +19,8 @@ import { HealthReadOnlyHistorySection } from './health/HealthReadOnlyHistorySect
 import { HealthSyncSettingsCard } from './health/HealthSyncSettingsCard';
 import { PhoneDictationControl } from './PhoneDictationControl';
 import { PhoneStyle } from '../design/PhoneStyle';
+import { Symbols } from '../design/Symbols';
+import { SmoothstepScrim } from './EdgeFade';
 import { Motion } from '../design/Motion';
 import { PhoneOutlineIcon } from '../design/PhoneOutlineIcon';
 import { Haptics } from '../platform/Haptics';
@@ -377,9 +379,12 @@ export struct HealthWorkspacePage {
           PhoneOutlineIcon({name:'sparkles',iconScale:PhoneStyle.formSize(1,4/3,this.environment.fontScale),color:this.reportTint()})
         }
       }.width(PhoneStyle.formSize(24,32,this.environment.fontScale))
-      Text(tr(key)).fontSize(Tokens.typeSize('cardTitle', this.listCompact())).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontColor(upload ? this.reportTint() : Colors.ink)
+      Text(tr(key)).fontSize(Tokens.typeSize('cardTitle', this.listCompact())).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontColor(Colors.ink)
         .layoutWeight(1).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
-    }.width('100%').padding({left:20,right:20,top:10,bottom:10})
+      if (upload) {
+        SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary]).flexShrink(0).accessibilityLevel('no')
+      }
+    }.width('100%').padding({left:20,right:20,top:10,bottom:10}).alignItems(VerticalAlign.Center)
   }
 
   @Builder suggestionDivider(key: string) {
@@ -453,6 +458,18 @@ export struct HealthWorkspacePage {
       .shadow(PhoneStyle.cardElevation(this.environment.dark)).id('health.privacy')
   }
 
+  @Builder healthBottomScrim() {
+    if (!Colors.stylePage) {
+      SmoothstepScrim({
+        edge: 'bottom',
+        color: Colors.grouped,
+        scrimHeight: 20,
+        solidFraction: 0.1,
+        identity: 'health.composer.scrim'
+      })
+    }
+  }
+
   @Builder home() {
     Refresh({ refreshing: $$this.refreshing }) {
     Scroll() {
@@ -496,7 +513,7 @@ export struct HealthWorkspacePage {
       this.refreshing = true;
       (this.model.connected ? this.workspace.refresh().catch(() => undefined) : Promise.resolve())
         .finally(() => { this.refreshing = false; });
-    })
+    }).overlay(this.healthBottomScrim(), { align: Alignment.Bottom })
   }
 
   private draftOwner(): string {

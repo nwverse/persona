@@ -115,6 +115,7 @@ import { i18n } from '@kit.LocalizationKit';
 import { KnowledgeLandingMenu, knowledgeInk, knowledgePriorityTone, knowledgeRelevanceTone, knowledgeWash } from '../models/KnowledgeListPresentation';
 import { IconActions } from '../design/IconActions';
 import { Symbols } from '../design/Symbols';
+import { EdgeFadeScroller } from './EdgeFade';
 import { PhoneSectionTitle, PhoneStyle } from '../design/PhoneStyle';
 import { Motion } from '../design/Motion';
 import { PhoneOutlineIcon } from '../design/PhoneOutlineIcon';
@@ -209,6 +210,12 @@ struct KnowledgeLibraryRow {
     return tags;
   }
   private priority():string { return knowledgePriorityTone(this.entry.priority); }
+  private priorityInk(tone: string): ResourceColor {
+    return this.entry.priority === 'P0' && tone === 'attention' ? Colors.danger : knowledgeInk(tone, this.environment.dark);
+  }
+  private priorityWash(tone: string): ResourceColor {
+    return this.entry.priority === 'P0' && tone === 'attention' ? Colors.dangerWash : knowledgeWash(tone, this.environment.dark);
+  }
   private rowLineHeight(ordinary:number,largest:number):string {
     return PhoneStyle.settingsExampleLineHeight(ordinary,largest,this.environment.fontScale);
   }
@@ -218,14 +225,14 @@ struct KnowledgeLibraryRow {
       .fontFeature(Tokens.tabularNumerals)
       .fontWeight(bold ? FontWeight.Bold : FontWeight.Medium)
       .lineHeight(this.rowLineHeight(14.33,21.67))
-      .maxLines(1).fontColor(knowledgeInk(tone,nativeEnvironment.dark)).padding({left:6,right:6,top:2,bottom:2})
-      .borderRadius(Tokens.radiusCapsule).backgroundColor(knowledgeWash(tone,nativeEnvironment.dark)).flexShrink(0)
+      .maxLines(1).fontColor(this.priorityInk(tone)).padding({left:6,right:6,top:2,bottom:2})
+      .borderRadius(Tokens.radiusCapsule).backgroundColor(this.priorityWash(tone)).flexShrink(0)
   }
   build() {
     Row({space:12}) {
       Stack() {
-        Rect().width(36).height(36).radius(Tokens.radiusControl).fill(knowledgeWash(this.priority(),nativeEnvironment.dark))
-        SymbolGlyph(this.symbol).fontSize('16vp').fontWeight(FontWeight.Medium).fontColor([knowledgeInk(this.priority(),nativeEnvironment.dark)])
+        Rect().width(36).height(36).radius(Tokens.radiusControl).fill(this.priorityWash(this.priority()))
+        SymbolGlyph(this.symbol).fontSize('16vp').fontWeight(FontWeight.Medium).fontColor([this.priorityInk(this.priority())])
       }.width(36).height(36).flexShrink(0)
       Column({space:4}) {
         Flex({direction:FlexDirection.Row,alignItems:ItemAlign.Baseline,space:{main:LengthMetrics.vp(6)}}) {
@@ -3069,31 +3076,13 @@ export struct KnowledgeWorkspacePage {
   }
   @Builder kindBar() {
     if (this.compactKinds) {
-      Stack({ alignContent: Alignment.End }) {
-        Scroll() {
+      Column() {
+        EdgeFadeScroller({ fadeColor: Colors.grouped, fadeEdgeVp: 32, identity: 'knowledge.kinds' }) {
           Row({ space: Tokens.spaceS }) {
             ForEach(this.visibleKinds(), (kind: string) => { this.kindChip(kind); }, (kind: string) => kind)
           }
           .padding({ right: 20 })
         }
-        .scrollable(ScrollDirection.Horizontal)
-        .scrollBar(BarState.Off)
-        .align(Alignment.Start)
-        .width('100%')
-        .id('knowledge.kinds')
-
-        Row()
-          .width(24)
-          .height(PhoneStyle.formSize(38, 50, this.environment.fontScale))
-          .linearGradient({
-            direction: GradientDirection.Right,
-            colors: [
-              [Colors.groupedTransparent, 0],
-              [Colors.grouped, 1]
-            ]
-          })
-          .hitTestBehavior(HitTestMode.None)
-          .accessibilityLevel('no')
       }
       .width('100%')
       .onAreaChange((_previous: Area, area: Area) => { const width = Number(area.width); if (width !== this.kindsWidth) this.kindsWidth = width; })
@@ -3142,16 +3131,6 @@ export struct KnowledgeWorkspacePage {
             .responseRegion(ButtonStyles.touchRegion(38))
             .bindMenu(this.knowledgeFilters).id('knowledge.filters')
         if (this.initialKind !== 'recordings') {
-          if (this.workspace.kind === 'projects') {
-            Button({ type: ButtonType.Circle }) {
-              SymbolGlyph($r('sys.symbol.trash')).fontSize('16vp').fontColor([Colors.link])
-            }
-            .width(38).height(38).padding(0).backgroundColor(Colors.surface)
-            .responseRegion(ButtonStyles.touchRegion(38))
-            .accessibilityText(tr('kb_trash_title'))
-            .onClick(() => { Haptics.tap(); this.trashSheetOpen = true; })
-            .id('knowledge.trash.open')
-          }
           Button({type:ButtonType.Capsule}) {
             Row({space:4}) {
               SymbolGlyph($r('sys.symbol.book')).fontSize('14vp').fontColor([Colors.link]).accessibilityLevel('no')
@@ -3236,7 +3215,39 @@ export struct KnowledgeWorkspacePage {
           }
         }
 
-      }.cachedCount(5).scrollBar(BarState.Off).width('100%').height('100%') }.onRefreshing(() => {
+        if (this.initialKind !== 'recordings' && this.workspace.kind === 'projects' && !this.workspace.query.trim()) {
+          ListItem() {
+            Button({ type: ButtonType.Normal }) {
+              Row({ space: Tokens.spaceS }) {
+                SymbolGlyph($r('sys.symbol.trash')).fontSize('16vp').fontColor([Colors.secondary]).accessibilityLevel('no')
+                Text(tr('kb_trash_title'))
+                  .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
+                  .fontColor(Colors.secondary)
+                  .layoutWeight(1)
+                  .textAlign(TextAlign.Start)
+                SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary]).accessibilityLevel('no')
+              }
+              .width('100%')
+              .constraintSize({ minHeight: Tokens.touch })
+              .padding({ left: Tokens.page, right: Tokens.page })
+              .alignItems(VerticalAlign.Center)
+            }
+            .width('100%')
+            .padding(0)
+            .backgroundColor(Colors.surface)
+            .borderRadius(PhoneStyle.cardRadius)
+            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+            .shadow(PhoneStyle.cardElevation(this.environment.dark))
+            .clip(true)
+            .accessibilityText(tr('kb_trash_title'))
+            .onClick(() => { Haptics.tap(); this.trashSheetOpen = true; })
+            .id('knowledge.trash.open')
+          }.margin({ top: Tokens.spaceM })
+        }
+
+      }.cachedCount(5).scrollBar(BarState.Off).contentEndOffset(36).width('100%').height('100%') }.onRefreshing(() => {
         this.workspace.refresh().finally(() => { this.refreshing=false; });
       }).layoutWeight(1).width('100%').id('knowledge.entries')
       Column() {}
@@ -4324,7 +4335,7 @@ export struct KnowledgeWorkspacePage {
         }
         if (this.workspace.selected.path === 'recordings') Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('knowledge_forget_recording')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('knowledge_forget_recording', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('knowledge_forget_recording')).bindTips(tr('knowledge_forget_recording')).enabled(this.workspace.canDeleteRecording()).onClick(() => this.confirmDeleteRecording()).id('knowledge.recording.delete')
       }.padding(Tokens.page).width('100%').alignItems(HorizontalAlign.Start)
-    }.align(Alignment.TopStart).scrollable(ScrollDirection.Vertical).scrollBar(BarState.Auto).width('100%').height('100%').id('knowledge.detail.scroll')
+    }.align(Alignment.TopStart).scrollable(ScrollDirection.Vertical).scrollBar(BarState.Off).width('100%').height('100%').id('knowledge.detail.scroll')
   }
 
   @Builder navigationLabel(label: string) {

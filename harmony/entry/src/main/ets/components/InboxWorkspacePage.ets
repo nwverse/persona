@@ -102,7 +102,7 @@ import { toastCenter } from '../models/ToastCenter';
 import { PersonaStatusPill } from '../design/NormalizedPrimitives';
 import { computeHorizontalEdgeFade } from '../core/VisualCraft';
 import type { HorizontalEdgeFadeMetrics } from '../core/VisualCraft';
-import { EdgeFadeScroller, HorizontalEdgeFadeOverlay } from './EdgeFade';
+import { EdgeFadeScroller, HorizontalEdgeFadeOverlay, SmoothstepScrim } from './EdgeFade';
 import { AssistantNotificationsPage } from './AssistantNotificationsPage';
 import type { InboxTodoForwardPresentation, InboxWorkspaceTab } from '../core/InboxHistoryTab';
 import {
@@ -1095,6 +1095,8 @@ export struct InboxWorkspacePage {
 
   @Builder inboxSearch(weighted: boolean) {
     Search({ value: this.workspace.search, placeholder: tr('phone_inbox_search') })
+      .backgroundColor(Colors.control)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: Tokens.radiusCapsule })
       .textFont({ size: Tokens.cappedFontVp('bodyUi', this.environment.fontScale, this.listCompact()) })
       .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.environment.fontScale, this.listCompact()) })
       .minFontScale(Tokens.typeMinScale('bodyUi'))
@@ -1599,7 +1601,7 @@ export struct InboxWorkspacePage {
   private choiceScroller: Scroller = new Scroller();
 
   private choiceEdgeMetrics(): HorizontalEdgeFadeMetrics {
-    return computeHorizontalEdgeFade(this.choiceScrollX, this.choiceContentW, this.choiceViewportW, 24);
+    return computeHorizontalEdgeFade(this.choiceScrollX, this.choiceContentW, this.choiceViewportW, 32);
   }
   private syncChoiceScroll(): void {
     try {
@@ -1649,7 +1651,7 @@ export struct InboxWorkspacePage {
             .accessibilitySelected(this.workspace.statusFilter === choice.key).onClick(() => this.pickChoice(choice.key)).id('inbox.choice.'+choice.key)
         },(choice:InboxQuickFilter) => choice.key + '/' + String(choice.count) + '/' +
           String(this.workspace.statusFilter === choice.key) + '/' + tr(inboxTierLabel(choice.key)))
-      }.padding({left:4,right:0})
+      }.padding({left:4,right:16})
         .onAreaChange((_old: Area, area: Area) => {
           const w = Number(area.width);
           if (Number.isFinite(w) && w > 0 && Math.abs(w - this.choiceContentW) > 0.5) { this.choiceContentW = w; this.syncChoiceScroll(); }
@@ -1932,7 +1934,7 @@ export struct InboxWorkspacePage {
         Row({ space: 0 }) {
           Column() { if (this.inboxListControlShown('core/inbox.filters')) this.choiceBar() }.layoutWeight(1)
           if (this.inboxListControlShown('core/inbox.filters')) {
-            Divider().vertical(true).strokeWidth(0.5).height(22).color(Colors.divider)
+            Divider().vertical(true).strokeWidth(0.75).height(22).color(Colors.divider)
           }
           if (this.inboxListPlacement.visibility.get('core/inbox.selection-actions') === 'pinned') Button({ type: ButtonType.Capsule }) {
             Text(tr(this.workspace.selecting ? 'done' : 'batch_select_toggle'))
@@ -1946,7 +1948,7 @@ export struct InboxWorkspacePage {
           .constraintSize({ minHeight: 34 })
           .responseRegion(ButtonStyles.barTouchRegion(34))
           .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
-          .margin({ left: Tokens.spaceXs })
+          .margin({ left: 2 })
           .backgroundColor(this.workspace.selecting ? Colors.action : Color.Transparent)
           .accessibilityText(tr('batch_select_toggle'))
           .onClick(() => this.toggleSelection())
@@ -2132,11 +2134,12 @@ export struct InboxWorkspacePage {
         }
       }.cachedCount(5).lanes(this.inboxColumns(), workspaceGridGutter(this.inboxColumns()))
         .scrollBar(BarState.Off)
-        .width('100%').height('100%').padding({left:Colors.styleID === 'beautiful' ? this.inboxSidePadding() : 0,right:Colors.styleID === 'beautiful' ? this.inboxSidePadding() : 0,bottom:this.workspace.selecting ? 132 : Tokens.inset})
+        .contentEndOffset(this.workspace.selecting ? 132 : 28)
+        .width('100%').height('100%').padding({left:Colors.styleID === 'beautiful' ? this.inboxSidePadding() : 0,right:Colors.styleID === 'beautiful' ? this.inboxSidePadding() : 0,bottom:0})
       }.layoutWeight(1).width('100%').margin({top:4}).onRefreshing(() => {
         this.refreshing = true;
         this.refreshList().finally(() => { this.refreshing = false; });
-      })
+      }).overlay(this.inboxBottomScrim(), { align: Alignment.Bottom })
       if (this.inboxListControlShown('core/inbox.search')) Row() { this.inboxSearch(true) }
         .width('100%').padding({left:this.inboxSidePadding(),right:this.inboxSidePadding(),top:3,bottom:8})
       } else {
@@ -3008,6 +3011,18 @@ export struct InboxWorkspacePage {
     }
   }
 
+  @Builder inboxBottomScrim() {
+    if (!Colors.stylePage) {
+      SmoothstepScrim({
+        edge: 'bottom',
+        color: Colors.grouped,
+        scrimHeight: 24,
+        solidFraction: 0.1,
+        identity: 'inbox.bottom.scrim'
+      })
+    }
+  }
+
   @Builder detailContent() {
     Column() {
       this.header()
@@ -3064,7 +3079,7 @@ export struct InboxWorkspacePage {
       }.layoutWeight(1).width('100%').scrollBar(BarState.Off).align(Alignment.TopStart)
       if (!this.workspace.isReference()) Column({ space: 0 }) {
         Divider().strokeWidth(0.5).color(Colors.divider)
-        Scroll() {
+        EdgeFadeScroller({ fadeColor: Colors.grouped, fadeEdgeVp: 28, identity: 'inbox.detail.actions' }) {
           Row({ space: Tokens.spaceS }) {
             ForEach(this.leadingInboxDetailActions(), (item: SecondaryAction) => {
               this.inboxDetailButton(item)
@@ -3083,7 +3098,7 @@ export struct InboxWorkspacePage {
             }
             SecondaryMore({ items: this.inboxDetailActions('more'), run: (item: SecondaryAction) => this.runInboxDetailAction(item, 'more') })
           }.alignItems(VerticalAlign.Center).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceS, bottom: Tokens.spaceXs })
-        }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%')
+        }
       }.width('100%')
       this.replyBox()
     }.width('100%').height('100%').backgroundColor(Colors.grouped)
@@ -3601,7 +3616,7 @@ export struct InboxWorkspacePage {
         Button({ type: ButtonType.Circle }) { if (IconActions.busy(this.handoffSendKey())) LoadingProgress().width(Tokens.symbol).height(Tokens.symbol).color(Colors.onAction); else SymbolGlyph(IconActions.symbol(this.handoffSendKey())).fontSize(Tokens.symbolFont).fontColor([IconActions.color(this.handoffSendKey(), true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr(this.handoffSendKey())).bindTips(tr(this.handoffSendKey()))
           .enabled(!!this.handoffText.trim() && this.workspace.canWrite() && this.workspace.handoffDestination !== null).onClick(() => this.confirmHandoff()).alignSelf(ItemAlign.End)
       }.width('100%').padding(Tokens.page).alignItems(HorizontalAlign.Start)
-    }.width('100%').scrollBar(BarState.Auto)
+    }.width('100%').scrollBar(BarState.Off)
   }
 
   build() {

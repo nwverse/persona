@@ -299,7 +299,7 @@ export struct HealthRoutePage {
       .padding({ left: this.sidePadding(), right: this.sidePadding(), top: Tokens.spaceS, bottom: Tokens.page })
     }
     .scrollable(ScrollDirection.Vertical)
-    .scrollBar(BarState.Auto)
+    .scrollBar(BarState.Off)
     .layoutWeight(1)
     .width('100%')
   }
@@ -349,7 +349,7 @@ export struct HealthRoutePage {
             .padding({ left: this.sidePadding(), right: this.sidePadding(), top: Tokens.spaceS, bottom: Tokens.page })
           }
           .scrollable(ScrollDirection.Vertical)
-          .scrollBar(BarState.Auto)
+          .scrollBar(BarState.Off)
           .layoutWeight(1)
           .width('100%')
         }

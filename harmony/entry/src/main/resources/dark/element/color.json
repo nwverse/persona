@@ -370,7 +370,7 @@
     },
     {
       "name": "persona_health_water_wash",
-      "value": "#24719BFF"
+      "value": "#44719BFF"
     },
     {
       "name": "persona_health_protein",
@@ -378,7 +378,7 @@
     },
     {
       "name": "persona_health_protein_wash",
-      "value": "#24F6B650"
+      "value": "#44F6B650"
     },
     {
       "name": "persona_health_action_surface",

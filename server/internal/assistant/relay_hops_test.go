@@ -4,9 +4,12 @@ package assistant
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 // #7391: a relay hop is a request; the first message back, its answer, keeps the hop.
@@ -50,26 +53,33 @@ func TestRelayExchangesKeepTheirHop(t *testing.T) {
 	}
 }
 
-// Two conversations that keep writing to each other are cut after 2 × relayMaxHops messages however slowly they
-// write: the per-pair rate limit forgets after ten minutes, the hops do not.
 func TestRelayPingPongCutAtTwiceTheHops(t *testing.T) {
-	s, send := relayChain(t)
-	sent := 0
-	for ; sent < 100; sent++ {
-		from, to := "a", "b"
-		if sent%2 == 1 {
-			from, to = to, from
+	for _, limit := range []int{1, 3, 4} {
+		service, send := relayChain(t)
+		setSettings(t, service, func(profile *Settings) { profile.RelayMaxHops = limit })
+		checkRelayExchanges(t, service, send, "a", "b", limit)
+		setSettings(t, service, func(profile *Settings) { profile.RelayMaxHops = limit + 1 })
+		if hop, err := send("a", "b"); err != nil || hop != limit+1 {
+			t.Fatalf("after raising limit: hop %d, %v", hop, err)
 		}
-		forgetRate(s)
-		if _, err := send(from, to); err != nil {
-			if !strings.Contains(err.Error(), "hop") {
-				t.Fatalf("cut by %v, not the hops", err)
-			}
-			break
+		if got := relayText(relayMsg{Hop: 1}, service.quoteWords(t.Context(), nil)); got != prompts.RenderRelay(prompts.Relay{Hop: 1, MaxHops: limit + 1}) {
+			t.Fatalf("wrong relay limit after update: %s", got)
 		}
 	}
-	if sent != 2*relayMaxHops {
-		t.Fatalf("%d messages went before the cut, want %d", sent, 2*relayMaxHops)
+}
+
+func checkRelayExchanges(t *testing.T, service *Service, send func(string, string) (int, error), from, to string, limit int) {
+	t.Helper()
+	for index := range 2 * limit {
+		forgetRate(service)
+		if hop, err := send(from, to); err != nil || hop != index/2+1 {
+			t.Fatalf("message %d: hop %d, %v", index+1, hop, err)
+		}
+		from, to = to, from
+	}
+	forgetRate(service)
+	if _, err := send(from, to); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("hop %d from the user's own message (at most %d)", limit+1, limit)) {
+		t.Fatalf("expected refusal after %d exchanges, got %v", limit, err)
 	}
 }
 
