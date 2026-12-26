@@ -51,14 +51,18 @@ type ScheduledScriptSpec struct {
 	Consumer    string                   `json:"consumer,omitempty"`
 	AllowManual bool                     `json:"allow_manual,omitempty"`
 	EventSource string                   `json:"event_source,omitempty"`
-	Generation  uint64                   `json:"generation,omitempty"`
-	Approval    *ScheduledScriptApproval `json:"approval,omitempty"`
+	// Manifest carries optional owner-reviewable specification text pinned into
+	// the approval digest alongside Program. The scheduler never interprets it.
+	Manifest   string                   `json:"manifest,omitempty"`
+	Generation uint64                   `json:"generation,omitempty"`
+	Approval   *ScheduledScriptApproval `json:"approval,omitempty"`
 }
 
 const (
-	ScriptExitOnly    = "exit_only"
-	ScriptJSON        = "json_v1"
-	ScriptOutputLimit = 64 << 10
+	ScriptExitOnly      = "exit_only"
+	ScriptJSON          = "json_v1"
+	ScriptOutputLimit   = 64 << 10
+	ScriptManifestLimit = 32 << 10
 )
 
 // Valid checks the execution envelope on both sides of the node boundary.
@@ -94,6 +98,9 @@ func (s ScheduledScriptSpec) Valid() bool {
 	if !s.Program.Valid() {
 		return false
 	}
+	if !ValidScriptManifest(s.Manifest) {
+		return false
+	}
 	if s.EventSource != "" && (s.Program.Output != ScriptJSON || !ValidScriptEventSource(s.EventSource)) {
 		return false
 	}
@@ -101,6 +108,12 @@ func (s ScheduledScriptSpec) Valid() bool {
 		return s.Owner == "" && s.Consumer == ""
 	}
 	return s.Owner != "" && s.Consumer != ""
+}
+
+// ValidScriptManifest checks the bounded, UTF-8, NUL-free invariant of optional
+// reviewable specification text. Empty is valid and preserves legacy digests.
+func ValidScriptManifest(manifest string) bool {
+	return utf8.ValidString(manifest) && !strings.ContainsRune(manifest, 0) && len(manifest) <= ScriptManifestLimit
 }
 
 // ValidScriptEventSource accepts one explicit internal event name. Wildcards,
