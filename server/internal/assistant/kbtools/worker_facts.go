@@ -144,6 +144,9 @@ func (c *Component) sharedFacts(ctx context.Context, e *kb.Engine, query, projec
 			allowed = append(allowed, entry)
 		}
 	}
+	if project != "" {
+		allowed = memoryapp.ProjectWorkerCandidates(query, allowed)
+	}
 	return allowed, ctx.Err() == nil
 }
 

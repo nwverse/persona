@@ -695,3 +695,29 @@ func TestWorkerSearchRevokedBeforeDelivery(t *testing.T) {
 		t.Fatal(checks, status, rows)
 	}
 }
+
+func TestBoundWorkerFiltersUnrelatedGlobalFacts(t *testing.T) {
+	h := newHost(t)
+	platformtest.ArchiveWriter(h.e.Store.Dir)(t, "projects/example/meta.json", `{"slug":"example"}`)
+	reader := semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+		var rows []wire.MemoryEntry
+		for i, text := range []string{"Review the budget.", "Irrigation is automatic.", "Read the field guide."} {
+			rows = append(rows, wire.MemoryEntry{ID: fmt.Sprint(i), Layer: "fact", Status: "active", SourceRef: "external:guide.md", Text: text})
+		}
+		rows[2].Subjects = []string{"orchard"}
+		const ref = "external:orchard.md"
+		rows = append(rows, wire.MemoryEntry{ID: "inference", Layer: "fact", Status: "active", SourceRef: ref, SourceRefs: []string{ref}, Observation: true, Text: "Verify the budget."})
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
+	})
+	c := NewWithSync(h, reader)
+	search := c.WorkerSearch(&platformtest.MemStore{}, func(context.Context) (string, string) { return "task", "example" }, t.Logf)
+	const query = "orchard irrigation schedule"
+	rows, status, _ := search(t.Context(), query)
+	if status != "ok" || len(rows) != 2 || rows[0].Text != "Irrigation is automatic." || rows[1].Text != "Read the field guide." {
+		t.Errorf("unexpected project search results: %v", rows)
+	}
+	opening := c.HandoffFacts(t.Context(), query, "example", "en", func(context.Context) bool { return true })
+	if len(opening) != 2 || strings.Contains(memoryapp.RenderEntries(opening, "en"), "budget") {
+		t.Error("handoff did not apply the same relevance check")
+	}
+}

@@ -118,3 +118,18 @@ func (e Entry) matchesRecallSubject(lower string) bool {
 	}
 	return false
 }
+
+// ProjectWorkerCandidates keeps scoped facts and terse semantic lookups.
+// For a descriptive task, global material needs independent topic evidence.
+// Call only after project and source authorization.
+func ProjectWorkerCandidates(query string, entries []Entry) []Entry {
+	terms := sceneTerms(query)
+	if len(terms) <= relevantTerms {
+		return entries
+	}
+	lower := strings.ToLower(query)
+	return slices.DeleteFunc(entries, func(e Entry) bool {
+		match := termMatch{terms: terms, scene: true}
+		return e.where == nil && !e.matchesRecallSubject(lower) && !scanTerms(sceneFiller.Replace(e.evidenceText()), true, match.hit)
+	})
+}
