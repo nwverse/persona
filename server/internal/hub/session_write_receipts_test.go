@@ -47,8 +47,7 @@ var sessionWritesWithoutReceipts = map[string]string{
 
 var sessionWriteRoute = regexp.MustCompile(`api\.HandleFunc\("((?:POST|PUT|PATCH|DELETE) [^"]+)"`)
 
-// sessionWriteRoutes are the write routes session_routes.go registers, read from its source: a route is listed even
-// when its handler is wrapped in something the mux does not show.
+// sessionWriteRoutes are the write routes in session_routes.go, read from its source, also those with a wrapped handler.
 func sessionWriteRoutes(t *testing.T) []string {
 	t.Helper()
 	src, err := os.ReadFile("httpauth/session_routes.go")
