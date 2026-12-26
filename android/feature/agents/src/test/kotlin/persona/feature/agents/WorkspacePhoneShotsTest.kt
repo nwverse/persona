@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasAnyAncestor
@@ -20,6 +21,8 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeRight
 import androidx.lifecycle.viewModelScope
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.cancel
@@ -109,6 +112,44 @@ class WorkspacePhoneShotsTest {
         }
         choice.performClick()
         assertEquals(row, picked)
+    }
+
+    @Test fun rememberedComputerIsVisibleAndTheUserCanStillScrollAway() {
+        val choices = List(4) { Machine("other$it", "Computer ${it + 1}", online = it % 2 == 0) } + computers
+        val model = NewAgentViewModel(service, store, MutableStateFlow(choices))
+        var dark by mutableStateOf(false)
+        var style by mutableStateOf(AppStyle.Glass)
+        rule.setContent {
+            PersonaTheme(style = style, darkTheme = dark, reduceMotion = true) {
+                NewAgentPage(model, choices, online = true, onBack = {})
+            }
+        }
+        try {
+            rule.waitUntil(10_000) { !model.state.value.loading && model.state.value.workspaces.isNotEmpty() }
+            val out = File(System.getProperty("persona.shots") ?: "build/workspace-phone-shots").also { it.mkdirs() }
+            for (look in AppStyle.entries) for (night in listOf(false, true)) {
+                rule.runOnIdle { style = look; dark = night }
+                rule.waitForIdle()
+                assertEquals("box", model.state.value.machineId)
+                rule.onNodeWithText("Studio").assertIsDisplayed().assertIsSelected()
+                val bitmap = rule.onRoot().captureToImage().asAndroidBitmap()
+                out.resolve("computer-${look.name.lowercase()}-${if (night) "dark" else "light"}.png").outputStream().use {
+                    check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
+                }
+            }
+            rule.runOnIdle { model.pickWorkspace(catalog.first()) }
+            rule.onNodeWithText("Studio").performClick()
+            assertEquals(catalog.first(), model.state.value.workspace)
+            rule.onNodeWithTag("newAgent.machines").performTouchInput { swipeRight() }
+            rule.runOnIdle { model.prompt("Keep scrolling") }
+            rule.onNodeWithText("Computer 1").assertIsDisplayed()
+            rule.onNodeWithText("Studio").assertIsNotDisplayed()
+            rule.runOnIdle { model.useRecent(RecentSetup("other2", "/code/mobile", "claude")) }
+            rule.waitUntil(10_000) { !model.state.value.loading && model.state.value.machineId == "other2" }
+            assertEquals("Keep scrolling", model.state.value.prompt)
+        } finally {
+            model.viewModelScope.cancel()
+        }
     }
 
     @Test fun chooseFromManyProjects() {

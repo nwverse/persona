@@ -21,11 +21,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import android.content.res.Resources
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 import persona.core.contracts.Machine
@@ -308,6 +317,50 @@ private fun rememberNewAgentBlockerLocator(
     return NewAgentBlockerLocator(itemIndices, orchestratorFocus, locate)
 }
 
+@Composable
+private fun NewAgentMachineChoices(
+    machines: List<Machine>, machineId: String, editable: Boolean, onSelect: (String) -> Unit,
+) {
+    val scroll = rememberScrollState()
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    var target by remember(machineId) { mutableStateOf<IntRange?>(null) }
+    Row(Modifier.fillMaxWidth().heightIn(min = Tokens.MinTouch.android).testTag("newAgent.machines")
+        .horizontalScroll(scroll), horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
+        verticalAlignment = Alignment.CenterVertically) {
+        machines.forEach { machine ->
+            val picked = machine.id == machineId
+            val enabled = editable && machine.online
+            val status = stringResource(if (machine.online) R.string.agents_new_online else R.string.agents_new_offline)
+            val chip = Modifier.widthIn(max = Tokens.Size.box280)
+                .then(if (picked) Modifier.onPlaced { coordinates ->
+                    val left = coordinates.positionInParent().x.roundToInt()
+                    target = left until left + coordinates.size.width
+                } else Modifier)
+                .semantics {
+                    selected = picked
+                    stateDescription = status
+                    if (!enabled) disabled()
+                }
+            JChip(machine.displayName, chip, selected = picked, icon = PhIcons.Laptop, boundedLabel = true,
+                role = Role.RadioButton, status = if (machine.online) Status.Idle else Status.Offline,
+                onClick = if (enabled) ({ if (!picked) onSelect(machine.id) }) else null)
+        }
+    }
+    // Reveal a restored choice after its first layout. Moving only this strip leaves the first message
+    // and its keyboard alone. Manual scrolling does not change the chip's bounds inside the row.
+    LaunchedEffect(machineId, target, scroll.viewportSize, rtl) {
+        val bounds = target ?: return@LaunchedEffect
+        val width = scroll.viewportSize
+        if (width == 0 || bounds.isEmpty()) return@LaunchedEffect
+        val start = if (rtl) scroll.maxValue + width - bounds.last - 1 else bounds.first
+        val end = start + bounds.last - bounds.first + 1
+        when {
+            start < scroll.value || end - start > width -> scroll.scrollTo(start)
+            end > scroll.value + width -> scroll.scrollTo(end - width)
+        }
+    }
+}
+
 private fun LazyListScope.newAgentItems(
     state: NewAgentState, model: NewAgentViewModel, machines: List<Machine>, query: String, onQuery: (String) -> Unit, close: () -> Unit,
     onModels: () -> Unit, prompt: FocusRequester, onWorkspaces: () -> Unit,
@@ -363,12 +416,9 @@ private fun LazyListScope.newAgentItems(
         if (machine?.online != true) Text(stringResource(R.string.agents_new_space_offline), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
     } else item("machines") {
         JSectionHeader(stringResource(R.string.agents_new_machine))
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp.dense)) {
-            machines.forEach { machine ->
-                JChip(machine.displayName, selected = machine.id == state.machineId, icon = PhIcons.Laptop,
-                    status = if (machine.online) Status.Idle else Status.Offline,
-                    onClick = if (editable && machine.online) ({ onQuery(""); model.selectMachine(machine.id) }) else null)
-            }
+        NewAgentMachineChoices(machines, state.machineId, editable) { id ->
+            onQuery("")
+            model.selectMachine(id)
         }
         if (machines.none { it.online }) Text(stringResource(R.string.agents_new_no_online), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
         state.prefillOffline?.let {
