@@ -288,6 +288,7 @@ struct TasksKernelPlacePage: View {
     }
 
     private func configureLiveSession() {
+        guard !session.isConfigured else { return }
         session.configure(.init(
             makeTransport: { _ in
                 guard let api = AppModel.shared.api else { return nil }

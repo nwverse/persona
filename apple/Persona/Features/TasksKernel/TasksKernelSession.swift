@@ -70,6 +70,8 @@ final class TasksKernelSession {
 
     init(kept: PersonalTodosKept? = nil) { self.kept = kept ?? .shared }
 
+    var isConfigured: Bool { deps != nil }
+
     func configure(_ deps: Deps) {
         self.deps = deps
     }
