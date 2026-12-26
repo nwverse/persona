@@ -23,7 +23,7 @@ func TestMainHandoverCarriesAlwaysGrants(t *testing.T) {
 		if err := st.AllowAlways(ctx, "conv1", "Bash", []string{"tool:Bash", "lark:/read"}); err != nil {
 			t.Fatal(err)
 		}
-		if old, _, err := s.newMain(ctx, false, "conv1"); err != nil || old != "conv1" {
+		if old, _, err := s.mainConversation().Renew(ctx, false, "conv1"); err != nil || old != "conv1" {
 			t.Fatalf("newMain: %q %v", old, err)
 		}
 		sess, err := s.start(ctx, StartParams{Main: true})
@@ -59,7 +59,7 @@ func TestMainHandoverCarriesAlwaysGrants(t *testing.T) {
 		if err := st.AllowAlways(ctx, "conv1", "Bash", []string{"tool:Bash"}); err != nil {
 			t.Fatal(err)
 		}
-		if old, err := s.clearMain(ctx, "conv1"); err != nil || old != "conv1" {
+		if old, err := s.mainConversation().Clear(ctx, "conv1"); err != nil || old != "conv1" {
 			t.Fatalf("clearMain: %q %v", old, err)
 		}
 		sess, err := s.start(ctx, StartParams{Main: true})
