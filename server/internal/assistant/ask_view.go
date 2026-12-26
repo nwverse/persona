@@ -38,13 +38,6 @@ func (s *Service) ixSensitive(ctx context.Context, ix proto.Interaction) bool {
 	return ((len(ix.ContextView) > 0 || ix.HasQuestionBody()) && infoTagClip(text) != text) || s.exitPolicy(ctx, text, ix.SessionID, s.ixSpace(ctx, ix)).Redact
 }
 
-// ixState is the core's live record of interaction id: ended (interaction.ended came, maybe while its card was
-// being sent) and pending (it is up now).
-func (s *Service) ixState(id string) (ended, pending bool) {
-	_, pending = s.pendingIx(id)
-	return s.interactionEnded(id), pending
-}
-
 func (s *Service) interactionRuns(ix proto.Interaction) (private, topic *channel.Run) {
 	return channelpace.InteractionRuns(s.channelRuns(channel.Feishu), ix, s.runExt, s.runExts)
 }
