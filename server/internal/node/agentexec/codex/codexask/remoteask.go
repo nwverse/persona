@@ -223,6 +223,12 @@ type Hub interface {
 	Notify(method string, params any) error
 }
 
+// cardEnded names the card that ends: a later one can have the same id.
+type cardEnded struct {
+	ID        string    `json:"id"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
 // AskHub shows ix to its owner and waits for what the hub answers until ctx ends. why and again are RemoteUnanswered's.
 // A hub that is there and does not take the card, its database being away for a moment, is asked again for as long as Codex
 // waits: it is the same card. One that ends without an answer is withdrawn.
@@ -248,7 +254,7 @@ func AskHub(ctx context.Context, hub Hub, logf func(format string, args ...any),
 		if ix.Kind == proto.IxPlan && errors.Is(ctx.Err(), context.Canceled) {
 			method = "interaction.dismiss"
 		}
-		_ = hub.Notify(method, map[string]any{"id": ix.ID, "created_at": ix.CreatedAt})
+		_ = hub.Notify(method, cardEnded{ix.ID, ix.CreatedAt})
 	}
 	res = reply.Resolution
 	fromSupervisor := reply.SupervisorDecision && (parent != "" || answers) && ix.Kind == proto.IxPermission
@@ -427,6 +433,19 @@ func RefusalWords(res proto.Resolution) (text string, owners bool) {
 	return prompts.RenderRefused(text), true
 }
 
+// steerParams is turn/steer's input: words for the turn that runs.
+type steerParams struct {
+	ThreadID       string      `json:"threadId"`
+	ExpectedTurnID string      `json:"expectedTurnId"`
+	Input          []steerText `json:"input"`
+}
+
+type steerText struct {
+	Type         string     `json:"type"`
+	Text         string     `json:"text"`
+	TextElements []struct{} `json:"text_elements"`
+}
+
 // TellTurn says text within the turn that r belongs to. When Codex does not answer it says it once more: twice in one turn is
 // better than not at all. unsaid: the owner's words are surely not in the conversation, because Codex refused them or the turn
 // is over without them; they are a message then, unless the turn was stopped, which says more than they do. What a rule or a
@@ -436,13 +455,12 @@ func TellTurn(ctx context.Context, call func(ctx context.Context, method string,
 	if r.TurnID == "" {
 		return owners, errors.New("the request names no turn")
 	}
-	ask := func(method string, params map[string]any, result any) error {
+	ask := func(method string, params, result any) error {
 		ctx, stop := context.WithTimeout(ctx, 10*time.Second)
 		defer stop()
 		return call(ctx, method, params, result)
 	}
-	steer := map[string]any{"threadId": r.ThreadID, "expectedTurnId": r.TurnID,
-		"input": []any{map[string]any{"type": "text", "text": text, "text_elements": []any{}}}}
+	steer := steerParams{r.ThreadID, r.TurnID, []steerText{{"text", text, []struct{}{}}}}
 	if err = ask("turn/steer", steer, nil); err == nil {
 		return false, nil
 	}
@@ -458,8 +476,7 @@ func TellTurn(ctx context.Context, call func(ctx context.Context, method string,
 			Items  json.RawMessage `json:"items"`
 		} `json:"data"`
 	}
-	latest := map[string]any{"threadId": r.ThreadID, "sortDirection": "desc", "itemsView": "full", "limit": 3}
-	if !owners || ask("thread/turns/list", latest, &page) != nil {
+	if !owners || ask("thread/turns/list", NewLatestTurnsParams(r.ThreadID, 3, true), &page) != nil {
 		return refused && owners, err
 	}
 	for _, turn := range page.Data {
