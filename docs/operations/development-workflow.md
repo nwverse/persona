@@ -82,5 +82,5 @@ People and Agents follow the same steps, each with their own GitHub account. Tem
   (`scripts/ci/changed_ratchets.py`); `python3 scripts/ci/lower_baselines.py` is tidying anyone can run
   (`docs/operations/testing.md`, "Count ratchets"). The Apple ratchets (`TokenRatchetTests`, the perf and isolation baselines) still
   fail on a fall.
-- Releases: `docs/operations/release.md`. After `scripts/release/release.sh` uploads, run `python3 scripts/release/asc_testflight.py wait 45 <build number>`:
-  it adds the build to the internal group and to the external group with Beta App Review. Report the build number and review status only after both.
+- Releases: after upload, follow [Every release](release.md#every-release) with the printed build number.
+  Verify Internal access and the external testing and Beta App Review status for that build before reporting the result.
