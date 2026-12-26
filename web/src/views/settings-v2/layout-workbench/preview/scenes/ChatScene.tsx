@@ -194,8 +194,8 @@ export function ChatScene({
     !(showHidden && entry.visibility === "hidden");
   const footerContextVisible = messageFooterRegion.items.filter((entry) => !isFooterContextHidden(entry));
   const footerContextOverflow = messageFooterRegion.items.filter((entry) => isFooterContextHidden(entry) && entry.visibility !== "hidden");
-  // The production projection applies its adopted-pin limit before host-context filtering.
-  const replySplit = visibleForBar(messageFooterRegion.items, showHidden, messageFooterRegion.limit, undefined, true);
+  // The production projection applies its pinned-item limit (counting all pinned items, adopted or not) before host-context filtering.
+  const replySplit = visibleForBar(messageFooterRegion.items, showHidden, messageFooterRegion.limit);
   const contextVisibleIds = new Set(footerContextVisible.map((entry) => entry.item.id));
   replySplit.exposed = replySplit.exposed.filter((entry) => contextVisibleIds.has(entry.item.id));
   const replyExposedButtons = replySplit.exposed.filter((e) => e.item.id !== "core/message.turn-usage");

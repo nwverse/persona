@@ -129,9 +129,11 @@ function makeSnapshot(opts?: {
   withSecondEntry?: boolean;
   withAdoptableShare?: boolean;
   variantChoices?: string[];
+  headerLimit?: number | null;
 }): PublicPlacements {
   const rev = opts?.revision ?? "rev-1";
   const baselineVariant = opts?.variantChoices?.includes("default") ? { variant: uIPlacementVariantID("default") } : {};
+  const limitField = opts?.headerLimit === null ? {} : { limit: opts?.headerLimit ?? 4 };
   const headerRegularEntries = [
     { id: TASKS_ID, visibility: "pinned" as const, binding: { hosts: ["web"] as ("web")[] } },
     ...(opts?.withSecondEntry
@@ -160,14 +162,14 @@ function makeSnapshot(opts?: {
           region_id: uIPlacementRegionID("core/conversation.header"),
           scope: uIPlacementScope("global"),
           entries: headerRegularEntries,
-          limit: 4,
+          ...limitField,
           ...baselineVariant,
         },
         {
           region_id: uIPlacementRegionID("core/conversation.header"),
           scope: uIPlacementScope("compact"),
           entries: headerCompactEntries,
-          limit: 4,
+          ...limitField,
         },
       ],
       overrides: opts?.headerRegularOverrides ?? [],
@@ -179,14 +181,14 @@ function makeSnapshot(opts?: {
           region_id: uIPlacementRegionID("core/conversation.header"),
           scope: uIPlacementScope("global"),
           entries: recRegularEntries,
-          limit: 4,
+          ...limitField,
           ...baselineVariant,
         },
         {
           region_id: uIPlacementRegionID("core/conversation.header"),
           scope: uIPlacementScope("compact"),
           entries: headerCompactEntries,
-          limit: 4,
+          ...limitField,
         },
       ],
       ...(opts?.variantChoices
@@ -1069,12 +1071,16 @@ describe("InterfaceLayoutPage runtime behavior", () => {
   });
 
   it("adopts chat width only on regular Web and previews the saved header action", async () => {
-    const initial = makeSnapshot();
+    const initial = makeSnapshot({ headerLimit: null });
     const id = uIPlacementID(CONVERSATION_CHAT_WIDTH);
     const region = { scope: uIPlacementScope("web:regular"), region_id: uIPlacementRegionID("core/conversation.header") };
     const bucket: UIPlacementBucket = { ...region, entries: [{ id, visibility: "hidden", binding: { hosts: ["web"] } }] };
     initial.recommendation.baseline.push(bucket);
-    const saved = makeSnapshot({ revision: "rev-2", headerRegularOverrides: [{ ...region, entries: [{ id, visibility: "pinned" }] }] });
+    const saved = makeSnapshot({
+      revision: "rev-2",
+      headerLimit: null,
+      headerRegularOverrides: [{ ...region, entries: [{ id, visibility: "pinned" }] }],
+    });
     saved.recommendation = initial.recommendation;
     saved.layout.baseline.push(bucket);
     const seeded = await seedLivePlacements(initial, () => {
@@ -1100,6 +1106,29 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await flush();
     expect(host.querySelector(preview)).toBeNull();
     expect(host.querySelector(row)).toBeNull();
+
+    // When a limit of 4 is configured on regular Web (which already has 5 pinned defaults ahead of it),
+    // the pinned Chat width action spills into More and remains reachable from the header More menu.
+    const limitedSaved = makeSnapshot({
+      revision: "rev-3",
+      headerLimit: 4,
+      headerRegularOverrides: [{ ...region, entries: [{ id, visibility: "pinned" }] }],
+    });
+    limitedSaved.recommendation.baseline.push(bucket);
+    limitedSaved.layout.baseline.push(bucket);
+    act(() => root.unmount());
+    resetStore();
+    root = createRoot(host);
+    await seedLivePlacements(limitedSaved);
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await flush();
+    const limitedHeader = host.querySelector<HTMLElement>('[data-testid="uil-preview-chat-header"]')!;
+    expect(host.querySelector(preview)).toBeNull();
+    expect(limitedHeader.dataset.headerOverflowIds?.split(",")).toContain(CONVERSATION_CHAT_WIDTH);
+    const moreBtn = limitedHeader.querySelector<HTMLButtonElement>('[data-ui-placement="protected/header.more"] button')!;
+    await act(async () => moreBtn.click());
+    const moreLabels = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((el) => el.textContent);
+    expect(moreLabels).toContain("Chat width");
   });
 
   it("supports adoptable recommendations, keyboard ArrowDown reorder, and real sidebar-pages.ts grouped nav with zero double write", async () => {

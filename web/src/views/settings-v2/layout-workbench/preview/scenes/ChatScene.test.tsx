@@ -132,8 +132,10 @@ it("renders core/message.background-activity as a clean redirect anchor to the B
   }
 });
 
-it("counts adopted footer pins before context filtering and exempts unadopted defaults from a zero limit", async () => {
-  const { initI18n } = await import("../../../../../i18n");
+it("counts all pinned footer actions before context filtering and collapses unadopted defaults under a zero limit", async () => {
+  const { act } = await import("react");
+  const { createRoot } = await import("react-dom/client");
+  const { initI18n, t } = await import("../../../../../i18n");
   await initI18n("en");
   const scope = uIPlacementScope("web:regular");
   const regionId = uIPlacementRegionID("core/message.footer");
@@ -196,17 +198,50 @@ it("counts adopted footer pins before context filtering and exempts unadopted de
   expect(fullFooter.querySelector('[data-ui-placement="core/message.turn-usage"]')).toBeNull();
   expect(fullFooter.querySelector('[data-ui-placement="core/message.copy"]')).not.toBeNull();
 
-  // With limit 0 only adopted pins spill; the untouched fork/quote/usage defaults stay exposed.
+  // With limit 0 every pinned entry—adopted or not—spills into More, matching resolveMessageFooterPlacements.
   const partialAdoption = buildSource(["core/message.copy"], 0);
   const partialResolved = resolveMessageFooterPlacements(partialAdoption, "regular");
   expect(partialResolved.visibility["core/message.copy"]).toBe("more");
-  expect(partialResolved.visibility["core/message.fork"]).toBe("pinned");
+  expect(partialResolved.visibility["core/message.fork"]).toBe("more");
+  expect(partialResolved.visibility["core/message.quote"]).toBe("more");
+  expect(partialResolved.visibility["core/message.turn-usage"]).toBe("more");
   const partialFooter = renderFooter(partialAdoption);
   expect(partialFooter.querySelector('[data-ui-placement="core/message.copy"]')).toBeNull();
-  expect(partialFooter.querySelector('[data-ui-placement="core/message.fork"]')).not.toBeNull();
-  expect(partialFooter.querySelector('[data-ui-placement="core/message.quote"]')).not.toBeNull();
-  expect(partialFooter.querySelector('[data-ui-placement="core/message.turn-usage"]')).not.toBeNull();
-  await initI18n("zh-Hans");
+  expect(partialFooter.querySelector('[data-ui-placement="core/message.fork"]')).toBeNull();
+  expect(partialFooter.querySelector('[data-ui-placement="core/message.quote"]')).toBeNull();
+  expect(partialFooter.querySelector('[data-ui-placement="core/message.turn-usage"]')).toBeNull();
+
+  // Verify the spilled unadopted defaults (e.g. fork, quote) are reachable in the preview More menu.
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    const { regionsById } = withNavigationPreferences(createWorkbenchProjection(partialAdoption)(scope, "regular"), [], false);
+    await act(async () => {
+      root.render(
+        <ChatScene
+          formFactor="regular"
+          chatLogicalWidth={820}
+          regionsById={regionsById}
+          activeRegionId={regionId}
+          focusedItemId={null}
+          showHidden={false}
+          onSelectZone={vi.fn()}
+          onSelectItem={vi.fn()}
+        />,
+      );
+    });
+    const moreBtn = host.querySelector<HTMLButtonElement>('[data-uil-slot="core/message.more"] button')!;
+    await act(async () => { moreBtn.click(); });
+    const menuLabels = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((el) => el.textContent);
+    expect(menuLabels).toContain(t("settings-ui-layout.item_msg_copy"));
+    expect(menuLabels).toContain(t("settings-ui-layout.item_msg_branch"));
+    expect(menuLabels).toContain(t("settings-ui-layout.item_msg_quote"));
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    await initI18n("zh-Hans");
+  }
 });
 
 it("keeps all task-tray capsules visible in ChatScene even when a saved limit is present", async () => {
