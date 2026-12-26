@@ -25,6 +25,7 @@ type answerFlight[T any] struct {
 	cancel   context.CancelFunc
 	cacheKey string
 	val      T
+	age      time.Duration // how old the answer was when it came: a check's question may have been answered before
 	err      error
 }
 
@@ -37,8 +38,18 @@ type AnswerCache[T any] struct {
 	inFlight map[string]*answerFlight[T]
 }
 
-func (c *AnswerCache[T]) putLocked(now time.Time, key string, val T, aliases func(T) []string) {
-	c.putAtLocked(now, now.Add(AnswerTTL), key, val, aliases)
+// putLocked keeps val, which is age old, until it is AnswerTTL old.
+func (c *AnswerCache[T]) putLocked(now time.Time, age time.Duration, key string, val T, aliases func(T) []string) {
+	if age < AnswerTTL {
+		c.putAtLocked(now, now.Add(AnswerTTL-age), key, val, aliases)
+	}
+}
+
+// Renew keeps val, which has just come, as key's answer in place of the one before.
+func (c *AnswerCache[T]) Renew(now time.Time, key string, val T, aliases func(T) []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.putLocked(now, 0, key, val, aliases)
 }
 
 func (c *AnswerCache[T]) putAtLocked(now, exp time.Time, key string, val T, aliases func(T) []string) {
@@ -117,12 +128,13 @@ func (c *AnswerCache[T]) GetOrFetch(
 		c.mu.Unlock()
 		go func() {
 			defer cancel()
-			val, err := fetch(callCtx)
+			var age time.Duration
+			val, err := fetch(context.WithValue(callCtx, ageKey{}, &age))
 			cancel()
 			c.mu.Lock()
-			f.val, f.err = val, err
+			f.val, f.age, f.err = val, age, err
 			if err == nil && cacheKey != "" && (cacheable == nil || cacheable(val)) {
-				c.putLocked(now(), cacheKey, val, aliases)
+				c.putLocked(now(), age, cacheKey, val, aliases)
 			}
 			if c.inFlight[flightKey] == f {
 				delete(c.inFlight, flightKey)
@@ -136,7 +148,7 @@ func (c *AnswerCache[T]) GetOrFetch(
 	case <-f.done:
 		if f.err == nil && cacheKey != "" && cacheKey != f.cacheKey && (cacheable == nil || cacheable(f.val)) {
 			c.mu.Lock()
-			c.putLocked(now(), cacheKey, f.val, aliases)
+			c.putLocked(now(), f.age, cacheKey, f.val, aliases)
 			c.mu.Unlock()
 		}
 		return f.val, f.err

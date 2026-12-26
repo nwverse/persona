@@ -16,7 +16,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistant/platform"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -445,8 +444,8 @@ func TestAChangeStartsAfresh(t *testing.T) {
 	}
 }
 
-// A folder that becomes a repository after the card was looked at is one for Start as well, once the ten seconds are over
-// for which an answer about a folder is kept anywhere: the task would run in another workspace than the card says.
+// The card keeps which repository a folder is in, but Start asks it once more: a folder that has become a repository since
+// the card was looked at is refused at once, because the task would run in another workspace than the card says.
 func TestStartSeesThatAFolderBecameARepository(t *testing.T) {
 	t.Parallel()
 	h, svc, id := slowCard(t, slowCards["a folder to look at"])
@@ -457,7 +456,6 @@ func TestStartSeesThatAFolderBecameARepository(t *testing.T) {
 	h.mu.Lock()
 	h.repo = "/code/app"
 	h.mu.Unlock()
-	<-time.After(platform.AnswerTTL)
 	if started := start(t.Context(), svc, id, before); started.code != http.StatusConflict {
 		t.Errorf("Start with the old card: %d; asked %s", started.code, h.timeline())
 	}

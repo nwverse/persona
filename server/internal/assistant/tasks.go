@@ -1237,11 +1237,7 @@ func (s *Service) taskWorktreeStatus(ctx context.Context, machine, dir string, t
 			if err := s.call(callCtx, machine, "worktree.status", map[string]any{"cwd": dir}, &st); err != nil {
 				return proto.WorktreeStatus{}, err
 			}
-			return proto.WorktreeStatus{
-				Path:     st.Path,
-				Worktree: st.Worktree,
-				Root:     st.Root,
-			}, nil
+			return structureOfStatus(st), nil
 		},
 	)
 }
@@ -1283,12 +1279,20 @@ func (s *Service) resolveTaskRepo(ctx context.Context, t *PlanTask) {
 	t.Repo = repoOfStatus(*st)
 }
 
-// askReposAhead asks which repositories a plan's tasks run in while the check of its start goes on, which does not need to
-// know that of a task in place. The answers are kept for resolveTaskRepo. silent: the task's folder was asked about in
-// vain for as long as resolveTaskRepo would, so there is no use in doing it again right after.
-func (s *Service) askReposAhead(ctx context.Context, tasks, edits []PlanTask) (silent func(PlanTask) bool) {
-	var mu sync.Mutex
-	missed := map[string]bool{}
+// repoNews is what a start hears of one task's folder while its check goes on (askReposAhead).
+type repoNews struct {
+	done    chan struct{} // closed when the rest is set
+	folder  string        // taskDirCacheKey
+	silent  bool          // it was asked about in vain for as long as resolveTaskRepo would
+	changed bool          // it is in another repository than the check goes by, and the task's workspace follows from that
+}
+
+// askReposAhead asks which repositories a plan's tasks run in while the check of its start goes on. The check does not
+// need to know that of a task in place; the answers are kept for resolveTaskRepo. What it does need it may take from the
+// card's last check, up to a minute old, or it would run out of time on a slow computer each time. So that is asked once
+// more, past every kept answer. ctx is the start's, checked the check's (platform.WithQuestions).
+func (s *Service) askReposAhead(ctx, checked context.Context, tasks, edits []PlanTask) []*repoNews {
+	news := make([]*repoNews, len(tasks))
 	for i, t := range tasks {
 		if i < len(edits) {
 			t.Machine, t.Cwd = cmp.Or(edits[i].Machine, t.Machine), cmp.Or(edits[i].Cwd, t.Cwd)
@@ -1296,7 +1300,10 @@ func (s *Service) askReposAhead(ctx context.Context, tasks, edits []PlanTask) (s
 		if t.Skipped || t.Machine == "" || t.Cwd == "" || t.scratchWorkspace() || t.spaceWorkspace() {
 			continue
 		}
+		n := &repoNews{done: make(chan struct{})}
+		news[i] = n
 		go func() {
+			defer close(n.done)
 			var err error
 			defer func() {
 				if err != nil {
@@ -1307,21 +1314,46 @@ func (s *Service) askReposAhead(ctx context.Context, tasks, edits []PlanTask) (s
 			if !s.placeTask(ctx, &t) {
 				return
 			}
-			wait, cancel := context.WithTimeout(ctx, repoLookup)
+			dir, params := taskRunDir(t), map[string]any{"cwd": taskRunDir(t)}
+			n.folder = taskDirCacheKey(t.Machine, dir)
+			_, known := s.tasks.dirMeta.worktree.Kept(s.taskMetaNow(), n.folder)
+			known = known || platform.Kept(checked, t.Machine, "worktree.status", params)
+			wait, cancel := context.WithTimeout(platform.Unhurried(checked), repoLookup)
 			defer cancel()
 			// The check may join this read for a task whose folder it does need, and has more time for it.
-			if _, err = s.taskWorktreeStatus(wait, t.Machine, taskRunDir(t), folderLookup); errors.Is(err, context.DeadlineExceeded) {
-				mu.Lock()
-				defer mu.Unlock()
-				missed[taskDirCacheKey(t.Machine, taskRunDir(t))] = true
+			var before, now proto.WorktreeStatus
+			if before, err = s.taskWorktreeStatus(wait, t.Machine, dir, folderLookup); err != nil {
+				n.silent = errors.Is(err, context.DeadlineExceeded)
+				return
 			}
+			if !known {
+				return
+			}
+			fresh, stop := context.WithTimeout(ctx, repoLookup)
+			defer stop()
+			if err = s.call(fresh, t.Machine, "worktree.status", params, &now); err != nil || structureOfStatus(now) == before {
+				return
+			}
+			platform.Forget(checked, t.Machine, "worktree.status", params)
+			s.tasks.dirMeta.worktree.Renew(s.taskMetaNow(), n.folder, structureOfStatus(now), nil)
+			n.changed = !t.Readonly && (t.Workspace == nil || t.WorkspaceInferred)
 		}()
 	}
-	return func(t PlanTask) bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return missed[taskDirCacheKey(t.Machine, taskRunDir(t))]
+	return news
+}
+
+// structureOfStatus is what is kept of st: which repository a folder is in, and nothing that a commit changes.
+func structureOfStatus(st proto.WorktreeStatus) proto.WorktreeStatus {
+	return proto.WorktreeStatus{Path: st.Path, Worktree: st.Worktree, Root: st.Root}
+}
+
+// repoSilent: t's folder was asked about in vain just now, so there is no use in doing it again.
+func repoSilent(n *repoNews, t PlanTask) bool {
+	if n == nil {
+		return false
 	}
+	<-n.done
+	return n.silent && n.folder == taskDirCacheKey(t.Machine, taskRunDir(t))
 }
 
 func repoOfStatus(st proto.WorktreeStatus) string { return planproposal.RepoOfStatus(st) }

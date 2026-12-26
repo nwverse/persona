@@ -1448,6 +1448,19 @@ func (s *Service) reviewPlanPermissions(ctx context.Context, p *TaskPlan, edits 
 		func(t PlanTask) string { return t.ReservedTodoID }, func(t PlanTask) string { return t.ReuseTodo },
 		planproposal.StartIndices, func(err error) error { return planInvalid{err} })
 }
+
+// planChanged refuses a start whose card was confirmed for something that has changed since, with what it is now.
+func (s *Service) planChanged(ctx context.Context, id string, edits []PlanTask, opts planStartOptions) error {
+	p, err := s.loadPlan(ctx, id)
+	if err != nil {
+		return err
+	}
+	rev, err := s.reviewPlanPermissions(ctx, p, edits, opts)
+	if err != nil {
+		return err
+	}
+	return permconfirm.Changed(rev)
+}
 func (s *Service) confirmPlanPermissions(ctx context.Context, p *TaskPlan, edits []PlanTask, opts *planStartOptions) error {
 	rev, err := s.reviewPlanPermissions(ctx, p, edits, *opts)
 	if err != nil {

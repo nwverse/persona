@@ -89,7 +89,7 @@ func TestAQuestionIsAskedOnce(t *testing.T) {
 		if len(Unanswered(ctx)) != 0 {
 			t.Errorf("unanswered: %v", Unanswered(ctx))
 		}
-		synctest.Sleep(setUpKept - time.Second)
+		synctest.Sleep(answerKept - time.Second)
 		next := WithQuestions(t.Context(), &q, 10*time.Second, time.Second)
 		if got, err := c.question(next, "box", listed); got != "box "+listed || err != nil || c.asked.Load() != 1 {
 			t.Fatalf("kept: %q, %v, asked %d times", got, err, c.asked.Load())
@@ -230,14 +230,14 @@ func TestWhatChangesIsAskedEachTime(t *testing.T) {
 	})
 }
 
-// What a check may take from an answer that is some time old: how a computer is set up for a minute, where a folder is and
-// which repository it is in for the ten seconds that an AnswerCache keeps it. What decides about a worktree, and the settings
-// of Claude Code, are asked for each time: a commit, another branch or another checkout made meanwhile is seen.
+// What a check may take from an answer that is some time old: how a computer is set up and which repository a folder is in,
+// for a minute. What decides about a worktree, and the settings of Claude Code, are asked for each time: a commit, another
+// branch or another checkout made meanwhile is seen.
 func TestHowLongAnAnswerServes(t *testing.T) {
 	for method, kept := range map[string]time.Duration{
 		listed: time.Minute, offered: time.Minute, nodeproto.MethodWorkspaceScratchPrepare: time.Minute,
-		folder: 10 * time.Second, "workspace.resolve": 10 * time.Second,
-		proto.MethodGitStatus: 0, assistantwire.DeviceWorktreePrepare: 0, "workspace.naming.resolve": 0, "workspaces.list": 0, "task.worktree.capabilities": 0,
+		folder: time.Minute, "workspace.resolve": time.Minute,
+		proto.MethodGitStatus: 0, assistantwire.DeviceWorktreePrepare: 0, "workspace.naming.resolve": 0, "workspaces.list": 0, "task.workspace.capabilities": 0,
 		assistantwire.DeviceClaudeSettings: 0,
 	} {
 		synctest.Test(t, func(t *testing.T) {
@@ -261,6 +261,69 @@ func TestHowLongAnAnswerServes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A kept answer can be told and dropped, and then the question goes out again.
+func TestForgettingAKeptAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &computers{after: map[string]time.Duration{"box": time.Second}}
+		var q Questions
+		ctx, params := WithQuestions(t.Context(), &q, time.Minute, 0), map[string]any{"a": 1}
+		told := func(want bool) {
+			t.Helper()
+			if Kept(ctx, "box", folder, params) != want || Kept(ctx, "box", folder, nil) || Kept(t.Context(), "box", folder, params) {
+				t.Errorf("kept is not %t", want)
+			}
+		}
+		told(false)
+		go func() { _, _ = c.question(ctx, "box", folder) }()
+		synctest.Wait()
+		told(false) // it is on its way
+		synctest.Sleep(time.Second)
+		told(true)
+		Forget(ctx, "box", folder, params)
+		told(false)
+		if _, err := c.question(ctx, "box", folder); err != nil || c.asked.Load() != 2 {
+			t.Errorf("%v, asked %d times", err, c.asked.Load())
+		}
+		synctest.Sleep(answerKept)
+		told(false)
+	})
+}
+
+// An AnswerCache does not make an answer younger that a check had kept: it goes when it is AnswerTTL old.
+func TestAKeptAnswerDoesNotGetYounger(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		computer := &computers{after: map[string]time.Duration{"box": 0}}
+		var q Questions
+		var cache AnswerCache[string]
+		read := func(ctx context.Context) {
+			if _, err := cache.GetOrFetch(ctx, time.Now, "box\x00/code", "box\x00/code", time.Minute, nil, nil, func(ctx context.Context) (string, error) {
+				return computer.question(ctx, "box", folder)
+			}); err != nil {
+				t.Error(err)
+			}
+		}
+		check := func() context.Context { return WithQuestions(t.Context(), &q, time.Minute, 0) }
+		if _, err := computer.question(check(), "box", folder); err != nil { // not through the cache
+			t.Fatal(err)
+		}
+		synctest.Sleep(AnswerTTL - time.Second)
+		read(check())
+		if _, kept := cache.Kept(time.Now(), "box\x00/code"); !kept {
+			t.Error("it is nine seconds old and not kept")
+		}
+		synctest.Sleep(time.Second)
+		if _, kept := cache.Kept(time.Now(), "box\x00/code"); kept {
+			t.Error("it is kept longer than ten seconds")
+		}
+		if read(check()); computer.asked.Load() != 1 {
+			t.Errorf("the card asked again within a minute: %d", computer.asked.Load())
+		}
+		if _, kept := cache.Kept(time.Now(), "box\x00/code"); kept {
+			t.Error("everyone else gets an answer that is older than ten seconds")
+		}
+	})
 }
 
 // An answer from before a computer's launchers changed does not answer for the time after it.
