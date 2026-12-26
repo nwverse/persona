@@ -11,7 +11,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -20,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/memoryrpc"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -74,9 +74,9 @@ type MemorySourceRead struct {
 
 // The bounds of one page as memory.schema.json states them: a page's own fields beyond them fail the answer.
 const (
-	memoryPageEntriesMost  = 500
-	memoryAfterMost        = 512
-	memorySourceCacheFresh = time.Minute
+	memoryPageEntriesMost  = memoryrpc.PageEntriesMost
+	memoryAfterMost        = memoryrpc.AfterMost
+	memorySourceCacheFresh = memoryrpc.SourceCacheFresh
 )
 
 // memoryChangedEvent is the optional JSON payload carried by a memory extension's
@@ -110,27 +110,50 @@ type memorySourceState struct {
 	failures                      int
 	retryAt                       time.Time
 	probing                       bool
+	dirtyReason                   string
+	lastFailed                    bool
 }
 
 type memorySourcesTracker struct {
 	mu              sync.Mutex
 	entries         map[memorySourceKey]*memorySourceState
 	engines         *memoryEngineConfig
+	reconfigured    map[memorySourceKey]bool
 	targetedPending bool
 	now             func() time.Time
 	caller          func(extension string) memoryCaller
 	procGen         func(*hubExtension) uint64
 	policyRevision  uint64
+	sceneLifetime   context.Context
+	cancelScene     context.CancelFunc
 
 	// methodMu guards optional-method downgrades and confirmations, keyed by process generation.
 	methodMu    sync.Mutex
 	methodCache map[memoryMethodCacheKey]memoryMethodCacheState
 }
 
+// Uncached v1 scene reads have no pool lease. Invalidate them on a
+// configuration, policy or data change while the request is in flight.
+// Both methods run under mu.
+func (t *memorySourcesTracker) sceneContext() context.Context {
+	if t.sceneLifetime == nil {
+		t.sceneLifetime, t.cancelScene = context.WithCancel(context.Background())
+	}
+	return t.sceneLifetime
+}
+
+func (t *memorySourcesTracker) invalidateScenes() {
+	if t.cancelScene != nil {
+		t.cancelScene()
+		t.sceneLifetime, t.cancelScene = nil, nil
+	}
+}
+
 func (t *memorySourcesTracker) fence(revision uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if revision > t.policyRevision {
+		t.invalidateScenes()
 		for _, st := range t.entries {
 			st.cancel()
 		}
@@ -158,11 +181,16 @@ func (t *memorySourcesTracker) clock() time.Time {
 
 func (t *memorySourcesTracker) dropExtension(ids ...string) {
 	t.mu.Lock()
+	t.invalidateScenes()
 	t.targetedPending = false
 	for key := range t.entries {
 		if slices.Contains(ids, key.extension) {
 			t.entries[key].cancel()
 			delete(t.entries, key)
+			if t.reconfigured == nil {
+				t.reconfigured = map[memorySourceKey]bool{}
+			}
+			t.reconfigured[key] = true
 		}
 	}
 	t.mu.Unlock()
@@ -178,7 +206,9 @@ func (t *memorySourcesTracker) markChanged(hp *hubExtension, epoch, procGen uint
 	}
 	changed := false
 	for _, key := range keys {
+		prev := t.entries[key]
 		st := t.sourceState(key, hp, procGen, epoch)
+		restarted := prev != nil && prev != st
 		if dataGen > 0 {
 			if dataGen <= st.lastGen {
 				continue
@@ -190,9 +220,41 @@ func (t *memorySourcesTracker) markChanged(hp *hubExtension, epoch, procGen uint
 		st.cancel()
 		st.lifetime, st.cancel = context.WithCancel(context.Background())
 		st.probing = false
+		st.lastFailed = false
+		st.dirtyReason = memoryrpc.ChangedDirtyReason(restarted, dataGen)
 		changed = true
 	}
 	if changed {
+		t.invalidateScenes()
+		t.targetedPending = true
+	}
+	return changed
+}
+
+func (t *memorySourcesTracker) markProcessUp(hp *hubExtension, keys []memorySourceKey) bool {
+	procGen := t.procGeneration(hp)
+	if procGen == 0 {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	changed := false
+	for _, key := range keys {
+		st := t.entries[key]
+		if st == nil || (st.runtime == hp && st.procGen == procGen) {
+			continue
+		}
+		if st.runtime == hp && st.procGen == 0 && !st.cachedOK && !st.lastFailed {
+			st.procGen = procGen
+			continue
+		}
+		st = t.sourceState(key, hp, procGen, st.epoch)
+		st.dirty = true
+		st.dirtyReason = memoryrpc.PullReasonPluginRestart
+		changed = true
+	}
+	if changed {
+		t.invalidateScenes()
 		t.targetedPending = true
 	}
 	return changed
@@ -229,6 +291,7 @@ type memoryReadLease struct {
 	state  *memorySourceState
 	ctx    context.Context
 	order  uint64
+	reason string
 	cached MemorySourceRead
 	reuse  bool
 }
@@ -240,16 +303,24 @@ func (t *memorySourcesTracker) beginRead(key memorySourceKey, hp *hubExtension, 
 	if t.engines != cfg || !current() {
 		return memoryReadLease{}, errMemorySourceChanged
 	}
-	st := t.sourceState(key, hp, gen, epoch)
-	lease := memoryReadLease{state: st, ctx: st.lifetime}
-	// A short scene request can borrow the last good pool across the
-	// refresh boundary, but never past the hub's stale-data limit.
-	fresh := memorySourceCacheFresh
-	if scene {
-		fresh = 15 * time.Minute
+	prev := t.entries[key]
+	restarted := prev != nil && (prev.runtime != hp || prev.procGen != gen)
+	fresh := memoryrpc.SourceFreshWindow(scene)
+	reconfigured := t.reconfigured[key]
+	// A legacy scene may borrow the pool but cannot consume a pending
+	// restart notification or create a new cache entry after a settings change.
+	if scene && cfg == nil && (prev == nil || restarted || prev.epoch != epoch) {
+		return memoryReadLease{ctx: t.sceneContext(), reason: memoryrpc.ResolvePullReason(restarted, false, false, reconfigured, false, "", time.Time{}, now, fresh)}, nil
 	}
-	if targeted && !st.dirty && st.cachedOK && now.Sub(st.cachedAt) < fresh {
+	st := t.sourceState(key, hp, gen, epoch)
+	if !scene {
+		delete(t.reconfigured, key)
+	}
+	lease := memoryReadLease{state: st, ctx: st.lifetime}
+	if memoryrpc.CanReuseSourceCache(targeted, st.dirty, st.cachedOK, st.cachedAt, now, fresh) {
 		lease.cached, lease.reuse = cloneMemorySourceRead(st.cached), true
+	} else {
+		lease.reason = memoryrpc.ResolvePullReason(restarted, st.dirty, st.lastFailed, reconfigured, st.cachedOK, st.dirtyReason, st.cachedAt, now, fresh)
 	}
 	if !st.retryAt.IsZero() {
 		if now.Before(st.retryAt) || st.probing {
@@ -291,8 +362,9 @@ func (t *memorySourcesTracker) finishRead(lease memoryReadLease, read MemorySour
 	if !scene && tried && lease.order > st.cachedRead {
 		st.cachedRead = lease.order
 		st.cachedOK = read.Err == nil
+		st.lastFailed = !st.cachedOK
 		if st.cachedOK {
-			st.dirty = false
+			st.dirty, st.dirtyReason = false, ""
 			st.cached, st.cachedAt = cloneMemorySourceRead(read), now
 		}
 	}
@@ -416,6 +488,21 @@ func (ps *extensions) memoryChanged(hp *hubExtension, p *extension.Extension, pa
 	}
 }
 
+func (ps *extensions) memorySourceUp(hp *hubExtension, p *extension.Extension) {
+	if ps == nil || hp == nil || p == nil || ps.get(p.Record.ID) != hp || !sameExtensionRevision(ps.reg.SnapshotExact(p.Record.ID), p) || !extension.DeclaresMemorySources(p) {
+		return
+	}
+	var keys []memorySourceKey
+	for _, src := range ps.reg.MemorySources() {
+		if src.On && src.Extension == p.Record.ID {
+			keys = append(keys, memorySourceKey{extension: src.Extension, contribution: src.Contribution})
+		}
+	}
+	if len(keys) > 0 && ps.memory.markProcessUp(hp, keys) && ps.h != nil {
+		ps.h.notifyMemorySourcesChanged(ps.runtimeContext(nil))
+	}
+}
+
 // errMemoryNotStarted is the one read before the extensions have started: nothing can be told yet, so the caller asks
 // again soon rather than keeping "no memory sources".
 var errMemoryNotStarted = errors.New("the extensions have not started")
@@ -469,7 +556,11 @@ func (h *Manager) memoryReads(ctx context.Context, b MemoryReadBounds, scene *me
 			return []MemorySourceRead{{Err: err}}
 		}
 	}
-	h.MemorySourcesGeneration()
+	if scene == nil {
+		h.MemorySourcesGeneration()
+	} else {
+		ps.memory.fence(memorypurge.Revision())
+	}
 	purgeRevision := memorypurge.Revision()
 	cfg, targets := ps.memoryEngineTargets(primaryOnly)
 	if cfg != nil && scene == nil {
@@ -479,7 +570,7 @@ func (h *Manager) memoryReads(ctx context.Context, b MemoryReadBounds, scene *me
 	results := make([]memoryReadResult, len(targets))
 	var work sync.WaitGroup
 	for i, target := range targets {
-		work.Go(func() {
+		read := func() {
 			if st != nil && !ps.memoryPurgeReadAllowed(ledger, target) {
 				results[i] = memoryReadResult{read: MemorySourceRead{
 					Extension: target.source.Extension, Contribution: target.source.Contribution,
@@ -488,7 +579,12 @@ func (h *Manager) memoryReads(ctx context.Context, b MemoryReadBounds, scene *me
 				return
 			}
 			results[i] = ps.readMemorySource(ctx, b, scene, cfg, target, targeted)
-		})
+		}
+		if cfg == nil {
+			read()
+		} else {
+			work.Go(read)
+		}
 	}
 	work.Wait()
 	budget := 0
@@ -642,7 +738,18 @@ func (ps *extensions) readMemorySource(ctx context.Context, b MemoryReadBounds, 
 		*r = lease.cached
 	default:
 		tried = true
-		r.Pages, r.Err = readMemoryPagesCollect(readCtx, caller, src.Contribution, b, &r.Drops)
+		start := ps.memory.clock()
+		var pages int
+		r.Pages, pages, r.Err = readMemoryQueryCounted(readCtx, caller, &wire.MemoryEntriesParams{Contribution: src.Contribution}, b, &r.Drops)
+		ps.logf("%s", memoryrpc.FormatFullPullLog(src.Extension, src.Contribution, lease.reason, ps.memory.clock().Sub(start), pages, r.Err == nil))
+	}
+	if binding == nil && scene == nil && gen == 0 && r.Err == nil {
+		ps.memory.mu.Lock()
+		cur := ps.memory.procGeneration(out.hp)
+		if lease.ctx.Err() == nil && memoryrpc.InitialProcReady(gen, lease.state.procGen, cur) {
+			lease.state.procGen, out.generation = cur, cur
+		}
+		ps.memory.mu.Unlock()
 	}
 	if !ps.validMemoryRead(out) {
 		r.Err = errMemorySourceChanged
@@ -710,6 +817,11 @@ func readMemoryPagesCollect(ctx context.Context, proc memoryCaller, contribution
 }
 
 func readMemoryQuery(ctx context.Context, proc memoryCaller, p *wire.MemoryEntriesParams, b MemoryReadBounds, drops *map[string]int) ([]wire.MemoryEntriesResult, error) {
+	pages, _, err := readMemoryQueryCounted(ctx, proc, p, b, drops)
+	return pages, err
+}
+
+func readMemoryQueryCounted(ctx context.Context, proc memoryCaller, p *wire.MemoryEntriesParams, b MemoryReadBounds, drops *map[string]int) ([]wire.MemoryEntriesResult, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, b.ReadTimeout)
 	defer cancel()
 	var pages []wire.MemoryEntriesResult
@@ -717,26 +829,26 @@ func readMemoryQuery(ctx context.Context, proc memoryCaller, p *wire.MemoryEntri
 	after, total := "", 0
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, fmt.Errorf("incomplete memory read: %w", err)
+			return nil, len(pages), fmt.Errorf("incomplete memory read: %w", err)
 		}
 		p.Limit, p.After = b.PageLimit, after
 		page, size, err := memoryPage(ctx, proc, *p, b, drops)
 		if err != nil {
-			return nil, err
+			return nil, len(pages), err
 		}
 		total += size
 		if total > b.TotalMost {
-			return nil, fmt.Errorf("incomplete memory read: answers over %d bytes", b.TotalMost)
+			return nil, len(pages), fmt.Errorf("incomplete memory read: answers over %d bytes", b.TotalMost)
 		}
 		pages = append(pages, page)
 		if !page.HasMore || page.After == "" {
-			return pages, nil
+			return pages, len(pages), nil
 		}
 		if b.MaxPages > 0 && len(pages) >= b.MaxPages {
-			return nil, fmt.Errorf("incomplete memory read: over %d pages", b.MaxPages)
+			return nil, len(pages), fmt.Errorf("incomplete memory read: over %d pages", b.MaxPages)
 		}
 		if sent[page.After] {
-			return nil, errors.New("incomplete memory read: repeated cursor")
+			return nil, len(pages), errors.New("incomplete memory read: repeated cursor")
 		}
 		sent[page.After] = true
 		after = page.After
@@ -769,21 +881,11 @@ func memoryPage(ctx context.Context, proc memoryCaller, params wire.MemoryEntrie
 	return page, len(raw), err
 }
 
-// memoryPageShape is a page's own fields, each told missing from wrong.
-type memoryPageShape struct {
-	Entries *[]json.RawMessage `json:"entries"`
-	Tagged  *bool              `json:"tagged"`
-	HasMore *bool              `json:"has_more"`
-	After   *string            `json:"after"`
-	// StandingBytes is the budget the program wants for its standing entries; the assistant caps it.
-	StandingBytes *int64 `json:"standing_bytes"`
-}
-
 // memoryPageOf is raw as a page: refused whole when it is over most bytes or its own fields (entries as an array of at
 // most 500, tagged, has_more, after of at most 512 characters, standing_bytes of at least 0) do not hold to the schema. An entry that is not an
 // entry object is dropped alone; memoryExtensionBatchOf (the assistant's) checks the rest of each entry's rules.
 func memoryPageOf(raw json.RawMessage, most int) (wire.MemoryEntriesResult, error) {
-	return memoryPageOfCollect(raw, most, nil)
+	return memoryrpc.DecodePage(raw, most, nil)
 }
 
 // memoryPageOfCollect is memoryPageOf plus aggregate counters for applicability
@@ -794,73 +896,33 @@ func memoryPageOfCollect(raw json.RawMessage, most int, drops *map[string]int) (
 }
 
 func decodeMemoryPage(raw json.RawMessage, most int, drops *map[string]int, params *wire.MemoryEntriesParams, owner bool) (wire.MemoryEntriesResult, error) {
-	if len(raw) > most {
-		return wire.MemoryEntriesResult{}, fmt.Errorf("an answer of %d bytes, over %d", len(raw), most)
+	if params == nil {
+		return memoryrpc.DecodePage(raw, most, drops)
 	}
-	var shape memoryPageShape
-	if err := json.Unmarshal(raw, &shape); err != nil {
-		return wire.MemoryEntriesResult{}, errors.New("an answer that is not a page")
-	}
-	switch {
-	case shape.Entries == nil:
-		return wire.MemoryEntriesResult{}, errors.New("a page without its entries")
-	case shape.Tagged == nil || shape.HasMore == nil:
-		return wire.MemoryEntriesResult{}, errors.New("a page without tagged or has_more")
-	case len(*shape.Entries) > memoryPageEntriesMost:
-		return wire.MemoryEntriesResult{}, fmt.Errorf("a page of %d entries, over %d", len(*shape.Entries), memoryPageEntriesMost)
-	case shape.After != nil && utf8.RuneCountInString(*shape.After) > memoryAfterMost:
-		return wire.MemoryEntriesResult{}, fmt.Errorf("a cursor over %d characters", memoryAfterMost)
-	case shape.StandingBytes != nil && *shape.StandingBytes < 0:
-		return wire.MemoryEntriesResult{}, errors.New("a negative standing_bytes")
-	}
-	page := wire.MemoryEntriesResult{Tagged: *shape.Tagged, HasMore: *shape.HasMore, Entries: make([]wire.MemoryEntry, 0, len(*shape.Entries))}
-	if shape.After != nil {
-		page.After = *shape.After
-	}
-	if shape.StandingBytes != nil {
-		// Past any budget the assistant allows: kept at its cap there (memoryExtensionStandingMost), never wrapped.
-		page.StandingBytes = int(min(*shape.StandingBytes, 1<<30))
-	}
-	for _, e := range *shape.Entries {
-		var rawEntry memoryEntryJSON
-		// A legacy provider owns its extra fields, including their JSON types.
-		if params == nil {
-			if json.Unmarshal(e, &rawEntry.legacyMemoryEntryJSON) != nil {
-				continue
-			}
-		} else if json.Unmarshal(e, &rawEntry) != nil || !rawEntry.allowed(*params, owner) {
-			continue
+	return memoryrpc.DecodePageFiltered(raw, most, drops, func(data json.RawMessage, w *wire.MemoryEntry) bool {
+		var labels memoryEntryJSON
+		if json.Unmarshal(data, &labels) != nil {
+			return false
 		}
-		w := wire.MemoryEntry(rawEntry.memoryEntryWithoutTriple)
-		if params != nil {
-			w.OriginSpace = mainSpace(w.OriginSpace)
-			if rawEntry.Space != "" {
-				w.OriginSpace = mainSpace(rawEntry.Space)
-			}
+		labels.SourceRef, labels.OriginSpace, labels.Categories = w.SourceRef, w.OriginSpace, w.Categories
+		if !labels.allowed(*params, owner) {
+			return false
 		}
-		decodeMemoryDimension(rawEntry.Where, &w.Where, drops, "where")
-		decodeMemoryDimension(rawEntry.Who, &w.Who, drops, "who")
-		decodeMemoryDimension(rawEntry.When, &w.When, drops, "when")
-		page.Entries = append(page.Entries, w)
-	}
-	return page, nil
+		if labels.Space != "" {
+			w.OriginSpace = labels.Space
+		}
+		w.OriginSpace = mainSpace(w.OriginSpace)
+		return true
+	})
 }
-
-// memoryEntryWithoutTriple is a fresh defined type so it carries no methods;
-// the outer struct's raw where/who/when fields shadow the typed ones.
-type memoryEntryWithoutTriple wire.MemoryEntry
 
 type memoryEntryJSON struct {
-	legacyMemoryEntryJSON
-	Space      string `json:"space"`
-	Project    string `json:"project"`
-	Visibility string `json:"visibility"`
-}
-type legacyMemoryEntryJSON struct {
-	memoryEntryWithoutTriple
-	Where json.RawMessage `json:"where"`
-	Who   json.RawMessage `json:"who"`
-	When  json.RawMessage `json:"when"`
+	Space       string   `json:"space"`
+	Project     string   `json:"project"`
+	Visibility  string   `json:"visibility"`
+	SourceRef   string   `json:"-"`
+	OriginSpace string   `json:"-"`
+	Categories  []string `json:"-"`
 }
 
 // Check v2 labels before converting to the legacy wire entry. Older replies
@@ -892,41 +954,10 @@ func (e memoryEntryJSON) allowed(p wire.MemoryEntriesParams, owner bool) bool {
 	return false
 }
 
-// decodeMemoryDimension decodes one optional block on its own. A wrong JSON
-// type nulls only that dimension and counts it; the rest of the entry survives.
-func decodeMemoryDimension[T any](raw json.RawMessage, dst **T, drops *map[string]int, dimension string) {
-	if len(raw) == 0 {
-		return
-	}
-	if err := json.Unmarshal(raw, dst); err != nil {
-		*dst = nil
-		memoryDimensionDrop(drops, dimension, "json_type")
-	}
-}
-
-func memoryDimensionDrop(drops *map[string]int, dimension, reason string) {
-	if drops == nil {
-		return
-	}
-	if *drops == nil {
-		*drops = map[string]int{}
-	}
-	(*drops)[dimension+"/"+reason]++
-}
-
 // memoryDropsSummary renders sorted "dimension/reason=count" pairs for one log
 // line. It contains no entry ids or text.
 func memoryDropsSummary(drops map[string]int) string {
-	keys := make([]string, 0, len(drops))
-	for key := range drops {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	parts := make([]string, 0, len(keys))
-	for _, key := range keys {
-		parts = append(parts, fmt.Sprintf("%s=%d", key, drops[key]))
-	}
-	return strings.Join(parts, " ")
+	return memoryrpc.FormatDropsSummary(drops)
 }
 
 // memoryConnector says whether connector c is an extension's that declares memory_sources: the extension that runs it

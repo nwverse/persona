@@ -137,6 +137,7 @@ func (t *memorySourcesTracker) engineConfig() *memoryEngineConfig {
 func (t *memorySourcesTracker) replaceEngines(c *memoryEngineConfig) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.invalidateScenes()
 	for _, st := range t.entries {
 		st.cancel()
 	}
