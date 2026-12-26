@@ -710,6 +710,9 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	if tui {
 		p.mode, p.effort = tuiMode, tuiEffort // its start flags: nothing to set by control request (syncAssistantModes)
 	}
+	if !guest && !legacyMCP && !execution.TurnResumeToolsDisabled && !tui && !proto.IsExternalLauncher(launcher) {
+		p.mcpStartup.Arm(n.logf)
+	}
 	local, isLocal := n.managedLauncher(launcher)
 	isLocal = isLocal && local.Local && !tui
 	if isLocal && !resume {
