@@ -146,17 +146,24 @@ class CompactFocusPresetSettingsTest {
         patches: MutableList<UIPlacementPatch>,
         plan: UIPlacementPlan? = presetPlan(),
         access: UIPlacementAccess = UIPlacementAccess.Ready,
+        editResult: () -> UIPlacementEditResult = { UIPlacementEditResult.Saved },
+        onFetchPlan: () -> Unit = {},
     ): UIPlacementEditor =
         object : UIPlacementEditor {
             override val state = MutableStateFlow(UIPlacementEditorState(snapshot, access))
             override fun refresh() = Unit
             override suspend fun edit(preview: UIPlacementSnapshot, change: UIPlacementEdit): UIPlacementEditResult {
                 patches += change.patch(preview)
-                return UIPlacementEditResult.Saved
+                return editResult()
             }
 
-            override suspend fun fetchPlan(scope: UIPlacementScope, source: UIPlacementPlanSource): UIPlacementPlan? =
-                if (source.kind == UIPlacementPlanSourceKind.Preset && source.presetId == CompactFocusPresetId) plan else null
+            override suspend fun fetchPlan(scope: UIPlacementScope, source: UIPlacementPlanSource): UIPlacementPlan? {
+                if (source.kind == UIPlacementPlanSourceKind.Preset && source.presetId == CompactFocusPresetId) {
+                    onFetchPlan()
+                    return plan
+                }
+                return null
+            }
         }
 
     private fun render(editor: UIPlacementEditor) {
@@ -345,5 +352,43 @@ class CompactFocusPresetSettingsTest {
         rule.onNodeWithText("Compact Focus").performClick()
         rule.onNodeWithText("Apply Compact Focus?").assertDoesNotExist()
         assertEquals(0, patches.size)
+    }
+
+    @Config(sdk = [35], qualifiers = "en-w360dp-h960dp-xhdpi")
+    @Test fun tooLargeConflictAndUnknownOutcomesShowDistinctFeedbackAndReloadOnConflict() {
+        val patches = mutableListOf<UIPlacementPatch>()
+        var nextResult = UIPlacementEditResult.TooLarge
+        var fetchCount = 0
+        render(
+            editorFor(
+                snapshot = snapshot(),
+                patches = patches,
+                editResult = { nextResult },
+                onFetchPlan = { fetchCount++ },
+            ),
+        )
+        rule.waitForIdle()
+        val initialFetches = fetchCount
+
+        // Over-limit (413 too_large)
+        rule.onNodeWithText("Compact Focus").performClick()
+        rule.onNodeWithText("Apply").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Too many changes are selected. Clear some choices before applying.").assertExists()
+
+        // Conflict (409) reloads server plan
+        nextResult = UIPlacementEditResult.Conflict
+        rule.onNodeWithText("Compact Focus").performClick()
+        rule.onNodeWithText("Apply").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("The layout has changed. Review the current choice and try again.").assertExists()
+        assertEquals(initialFetches + 1, fetchCount)
+
+        // Unknown outcome (Failed)
+        nextResult = UIPlacementEditResult.Failed
+        rule.onNodeWithText("Compact Focus").performClick()
+        rule.onNodeWithText("Apply").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Couldn't confirm the change. Review the current choice and try again.").assertExists()
     }
 }

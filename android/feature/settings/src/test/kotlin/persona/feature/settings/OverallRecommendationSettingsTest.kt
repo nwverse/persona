@@ -124,6 +124,7 @@ class OverallRecommendationSettingsTest {
         snapshot: UIPlacementSnapshot,
         private val planProvider: (UIPlacementScope, UIPlacementPlanSource) -> UIPlacementPlan?,
         access: UIPlacementAccess = UIPlacementAccess.Ready,
+        var nextEditResult: UIPlacementEditResult = UIPlacementEditResult.Saved,
     ) : UIPlacementEditor {
         override val state = MutableStateFlow(UIPlacementEditorState(snapshot, access))
         val patches = mutableListOf<UIPlacementPatch>()
@@ -133,7 +134,7 @@ class OverallRecommendationSettingsTest {
 
         override suspend fun edit(preview: UIPlacementSnapshot, change: UIPlacementEdit): UIPlacementEditResult {
             patches += change.patch(preview)
-            return UIPlacementEditResult.Saved
+            return nextEditResult
         }
 
         override suspend fun fetchPlan(scope: UIPlacementScope, source: UIPlacementPlanSource): UIPlacementPlan? {
@@ -372,5 +373,40 @@ class OverallRecommendationSettingsTest {
         editor.emit(snapshot(digest = "digest-2", revision = "rev-1"))
         rule.waitForIdle()
         rule.onNodeWithText("Recommended layout updates").assertExists()
+    }
+
+    @Test fun tooLargeConflictAndUnknownOutcomesShowDistinctFeedbackAndReloadOnConflict() {
+        val plan = defaultPlan()
+        val editor = FakeEditor(
+            snapshot = snapshot(),
+            planProvider = { _, source ->
+                if (source.kind == UIPlacementPlanSourceKind.Recommendation) plan else null
+            },
+        )
+        render(editor)
+        rule.waitForIdle()
+        val initialFetches = editor.planRequests.size
+
+        // Over-limit (413 too_large)
+        editor.nextEditResult = UIPlacementEditResult.TooLarge
+        rule.onNodeWithText("Recommended layout updates").performClick()
+        rule.onNodeWithText("Apply selected").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Too many changes are selected. Clear some choices before applying.").assertExists()
+
+        // Conflict (409 revision_conflict / plan_conflict) reloads plan
+        editor.nextEditResult = UIPlacementEditResult.Conflict
+        rule.onNodeWithText("Recommended layout updates").performClick()
+        rule.onNodeWithText("Apply selected").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("The layout has changed. Review the current choice and try again.").assertExists()
+        assertEquals(initialFetches + 1, editor.planRequests.size)
+
+        // Unknown outcome (Failed)
+        editor.nextEditResult = UIPlacementEditResult.Failed
+        rule.onNodeWithText("Recommended layout updates").performClick()
+        rule.onNodeWithText("Apply selected").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Couldn't confirm the change. Review the current choice and try again.").assertExists()
     }
 }

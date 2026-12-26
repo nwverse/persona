@@ -287,8 +287,9 @@ class UIPlacementsReader internal constructor(
             if (!current) return@withLock if (result == UIPlacementEditResult.Failed) result else UIPlacementEditResult.Unavailable
             when (result) {
                 UIPlacementEditResult.Unavailable -> unavailable()
-                // The edit may have raced another writer or lost its receipt. Re-read once and leave the choice to the user.
-                UIPlacementEditResult.Conflict, UIPlacementEditResult.Failed -> readLatest()
+                // The edit may have raced another writer, exceeded the record/body limit, or lost its receipt.
+                // Re-read once and leave the choice to the user.
+                UIPlacementEditResult.Conflict, UIPlacementEditResult.TooLarge, UIPlacementEditResult.Failed -> readLatest()
                 UIPlacementEditResult.Saved -> Unit
             }
             if (!current) return@withLock if (result == UIPlacementEditResult.Failed) result else UIPlacementEditResult.Unavailable
@@ -305,7 +306,9 @@ class UIPlacementsReader internal constructor(
                 null
             }
             if (!current || loaded == null) return null
-            if (loaded.owner != owner || loaded.revision.raw.isBlank() || loaded.planDigest.isBlank()) return null
+            if (loaded.owner != owner || loaded.scope != scope || loaded.source != source ||
+                loaded.revision.raw.isBlank() || loaded.planDigest.isBlank()
+            ) return null
             return loaded
         }
 
@@ -359,6 +362,7 @@ private fun HubFailure?.layoutEditResult(): UIPlacementEditResult {
     val code = rejection?.code
     return when {
         this?.status == 503 -> UIPlacementEditResult.Unavailable
+        this?.status == 413 || this?.code == "too_large" -> UIPlacementEditResult.TooLarge
         // reread is the server's explicit instruction to replace the local preview with the newest state. The
         // protected undo and apply_plan report it on every revision/digest mismatch; the save loop then reads once
         // and never replays.

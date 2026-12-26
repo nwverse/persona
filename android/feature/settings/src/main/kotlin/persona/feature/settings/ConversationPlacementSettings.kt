@@ -228,6 +228,7 @@ fun ProtectedUndoPlacementItem(editor: UIPlacementEditor) {
                                 note = when (outcome) {
                                     UIPlacementEditResult.Saved -> null
                                     UIPlacementEditResult.Conflict -> R.string.settings_layout_conflict
+                                    UIPlacementEditResult.TooLarge -> R.string.settings_layout_recommendation_update_too_many
                                     UIPlacementEditResult.Unavailable -> R.string.settings_layout_unavailable
                                     UIPlacementEditResult.Failed -> R.string.settings_layout_failed
                                 }
@@ -291,6 +292,9 @@ internal fun OverallRecommendationUpdateItem(editor: UIPlacementEditor) {
     val plan = fetchedPlan?.takeIf {
         snapshot != null && it.revision == snapshot.layout.revision && it.scope == form.clientScope
     }
+    LaunchedEffect(form, plan?.revision, plan?.planDigest) {
+        confirmOpen = false
+    }
     val changes = plan?.changes.orEmpty()
     val timelineChanges = plan?.timelineChanges.orEmpty()
     val totalCount = changes.size + timelineChanges.size
@@ -309,7 +313,7 @@ internal fun OverallRecommendationUpdateItem(editor: UIPlacementEditor) {
     val orderedSelectedKeys = buildList {
         changes.forEach { if (it.key in selectedKeys) add(it.key) }
         timelineChanges.forEach { if (it.key in selectedKeys) add(it.key) }
-    }
+    }.distinct()
     Column {
         JGroupItem(GroupPosition.Single) {
             JRow(
@@ -475,6 +479,7 @@ internal fun OverallRecommendationUpdateItem(editor: UIPlacementEditor) {
                             note = when (outcome) {
                                 UIPlacementEditResult.Saved -> null
                                 UIPlacementEditResult.Conflict -> R.string.settings_layout_conflict
+                                UIPlacementEditResult.TooLarge -> R.string.settings_layout_recommendation_update_too_many
                                 UIPlacementEditResult.Unavailable -> R.string.settings_layout_unavailable
                                 UIPlacementEditResult.Failed -> R.string.settings_layout_failed
                             }
@@ -847,13 +852,13 @@ fun CompactFocusPresetItem(editor: UIPlacementEditor) {
     val selectedKeys = buildList {
         activeChanges.forEach { add(it.key) }
         activeTimelineChanges.forEach { add(it.key) }
-    }
+    }.distinct()
     val isEmpty = selectedKeys.isEmpty()
     val hasGlobalChange = activeChanges.any { it.writeScope.raw == "global" } ||
         activeTimelineChanges.isNotEmpty()
     val scope = rememberCoroutineScope()
     var saving by remember(editor) { mutableStateOf(false) }
-    var confirmOpen by remember(editor) { mutableStateOf(false) }
+    var confirmOpen by remember(editor, form, plan.revision, plan.planDigest) { mutableStateOf(false) }
     var note by remember(editor) { mutableStateOf<Int?>(null) }
     val ready = state.access == UIPlacementAccess.Ready && !saving
     Column {
@@ -910,6 +915,7 @@ fun CompactFocusPresetItem(editor: UIPlacementEditor) {
                             note = when (outcome) {
                                 UIPlacementEditResult.Saved -> null
                                 UIPlacementEditResult.Conflict -> R.string.settings_layout_conflict
+                                UIPlacementEditResult.TooLarge -> R.string.settings_layout_recommendation_update_too_many
                                 UIPlacementEditResult.Unavailable -> R.string.settings_layout_unavailable
                                 UIPlacementEditResult.Failed -> R.string.settings_layout_failed
                             }
@@ -1225,6 +1231,7 @@ internal fun PlacementStatusFeedback(
         saving -> R.string.settings_layout_saving
         else -> placementAccessStatusMessage(state.access) ?: when (result) {
             UIPlacementEditResult.Conflict -> R.string.settings_layout_conflict
+            UIPlacementEditResult.TooLarge -> R.string.settings_layout_recommendation_update_too_many
             UIPlacementEditResult.Failed -> R.string.settings_layout_failed
             else -> fallbackStatus
         }

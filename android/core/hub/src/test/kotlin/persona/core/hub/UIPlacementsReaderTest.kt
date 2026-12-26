@@ -78,6 +78,7 @@ import persona.core.contracts.generated.UIPlacementOwnerKind
 import persona.core.contracts.generated.UIPlacementOwnerRef
 import persona.core.contracts.generated.UIPlacementPatch
 import persona.core.contracts.generated.UIPlacementPreset
+import persona.core.contracts.generated.UIPlacementPresetID
 import persona.core.contracts.generated.UIPlacementProtectedUndo
 import persona.core.contracts.generated.UIPlacementReceipt
 import persona.core.contracts.generated.UIPlacementRecommendation
@@ -574,6 +575,94 @@ class UIPlacementsReaderTest {
         request("PATCH")
         request("GET")
         assertEquals(UIPlacementRevision("reconciled"), ready().layout.revision)
+        assertNoRequests()
+    }
+
+    @Test fun applyPlanRevisionConflictTooLargeAndUnknownOutcomesMatchServerContract() = withHub(plan = true) {
+        request("GET")
+        val initial = ready()
+        val samplePlan = UIPlacementPlan(
+            owner = owner,
+            revision = initial.layout.revision,
+            scope = UIPlacementScope("android:compact"),
+            source = UIPlacementPlanSource(UIPlacementPlanSourceKind.Recommendation),
+            planDigest = "plan-digest-1",
+        )
+
+        // 1. Expired plan (409 revision_conflict with reread=true) -> Conflict + single reread, no replay.
+        patchReply.set(MockResponse().setResponseCode(409)
+            .setBody("""{"code":"revision_conflict","reread":true}"""))
+        getReply.set(MockResponse().setBody(body(owner, "rev-after-conflict")))
+        assertEquals(
+            UIPlacementEditResult.Conflict,
+            reader.edit(initial, UIPlacementApplyPlanEdit(samplePlan, listOf("k1"))),
+        )
+        request("PATCH")
+        request("GET")
+        val afterConflict = ready()
+        assertEquals(UIPlacementRevision("rev-after-conflict"), afterConflict.layout.revision)
+
+        // 2. Over-limit (413 too_large) -> TooLarge + single reread, stays Ready without replay.
+        patchReply.set(MockResponse().setResponseCode(413)
+            .setBody("""{"code":"too_large","error":"Request Entity Too Large"}"""))
+        getReply.set(MockResponse().setBody(body(owner, "rev-after-conflict")))
+        val tooLargePlan = samplePlan.copy(revision = afterConflict.layout.revision)
+        assertEquals(
+            UIPlacementEditResult.TooLarge,
+            reader.edit(afterConflict, UIPlacementApplyPlanEdit(tooLargePlan, listOf("k1"))),
+        )
+        request("PATCH")
+        request("GET")
+        val afterTooLarge = ready()
+        assertEquals(UIPlacementRevision("rev-after-conflict"), afterTooLarge.layout.revision)
+
+        // 3. Unknown outcome (500 after server already committed) -> Failed + single reread converges without replay.
+        patchReply.set(MockResponse().setResponseCode(500).setBody("""{"error":"upstream timeout"}"""))
+        getReply.set(MockResponse().setBody(body(owner, "rev-committed-despite-500")))
+        assertEquals(
+            UIPlacementEditResult.Failed,
+            reader.edit(afterTooLarge, UIPlacementApplyPlanEdit(tooLargePlan, listOf("k1"))),
+        )
+        request("PATCH")
+        request("GET")
+        assertEquals(UIPlacementRevision("rev-committed-despite-500"), ready().layout.revision)
+        assertNoRequests()
+    }
+
+    @Test fun fetchPlanNegotiatesTimelineWithoutResolvedAndRejectsMismatchedScopeOrSource() = withHub(
+        presentation = true,
+        plan = true,
+        extraFeatures = listOf("ui_placements_resolved_v1", "ui_placements_timeline_v1"),
+    ) {
+        request("GET", "?view=ui_placements_entry_presentation_v1&resolved=android&timeline=1")
+        val preview = ready()
+        val scope = UIPlacementScope("android:compact")
+        val source = UIPlacementPlanSource(UIPlacementPlanSourceKind.Recommendation)
+
+        // Mismatched scope is rejected as null.
+        val wrongScopePlan = UIPlacementPlan(
+            owner = owner,
+            revision = preview.layout.revision,
+            scope = UIPlacementScope("android:regular"),
+            source = source,
+            planDigest = "digest-mismatch",
+        )
+        planReply.set(MockResponse().setBody(JsonCodec.encodeToString(UIPlacementPlan.serializer(), wrongScopePlan)))
+        assertNull(reader.fetchPlan(scope, source))
+        val planReq1 = planRequest()
+        assertEquals(
+            "/api/v1/navigation/placements/plan?scope=android%3Acompact&source=recommendation&view=ui_placements_entry_presentation_v1&timeline=1",
+            planReq1.path,
+        )
+
+        // Mismatched source is rejected as null.
+        val wrongSourcePlan = wrongScopePlan.copy(
+            scope = scope,
+            source = UIPlacementPlanSource(UIPlacementPlanSourceKind.Preset, UIPlacementPresetID("compact_focus")),
+        )
+        planReply.set(MockResponse().setBody(JsonCodec.encodeToString(UIPlacementPlan.serializer(), wrongSourcePlan)))
+        assertNull(reader.fetchPlan(scope, source))
+        planRequest()
         assertNoRequests()
     }
 

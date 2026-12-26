@@ -26,7 +26,7 @@ data class UIPlacementEditorState(
     val assistant: AssistantManagerChoice.Choice? = null,
 )
 
-enum class UIPlacementEditResult { Saved, Conflict, Unavailable, Failed }
+enum class UIPlacementEditResult { Saved, Conflict, TooLarge, Unavailable, Failed }
 
 interface UIPlacementEditor {
     val state: StateFlow<UIPlacementEditorState>
@@ -125,8 +125,8 @@ data class UIPlacementApplyPlanEdit(
     val selectedKeys: List<String>,
 ) : UIPlacementEdit {
     override fun patch(preview: UIPlacementSnapshot): UIPlacementPatch = UIPlacementPatch(
-        owner = preview.layout.owner,
-        revision = preview.layout.revision,
+        owner = plan.owner,
+        revision = plan.revision,
         operations = listOf(
             UIPlacementApplyPlan(
                 revision = plan.revision,

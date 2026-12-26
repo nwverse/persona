@@ -133,4 +133,32 @@ class UIPlacementApplyPlanTest {
         assertEquals("opaque-digest", op.planDigest)
         assertEquals(opaqueKeys, op.selected)
     }
+
+    @Test fun applyPlanEditBindsPatchRevisionToPlanRevisionEvenWhenPreviewMoved() {
+        val owner = persona.core.contracts.generated.UIPlacementOwnerRef(
+            kind = persona.core.contracts.generated.UIPlacementOwnerKind.HubPublic,
+            hubScope = "hub",
+            managerId = persona.core.contracts.generated.UIPlacementManagerID("owner"),
+        )
+        val plan = UIPlacementPlan(
+            owner = owner,
+            revision = persona.core.contracts.generated.UIPlacementRevision("rev-stale"),
+            scope = persona.core.contracts.generated.UIPlacementScope("android:compact"),
+            source = persona.core.contracts.generated.UIPlacementPlanSource(UIPlacementPlanSourceKind.Recommendation),
+            planDigest = "digest-stale",
+        )
+        val movedPreview = UIPlacementSnapshot(
+            layout = UIPlacementLayout(
+                owner = owner,
+                revision = persona.core.contracts.generated.UIPlacementRevision("rev-newer"),
+            ),
+            recommendation = UIPlacementRecommendation(digest = "d"),
+            planSupported = true,
+        )
+        val patch = UIPlacementApplyPlanEdit(plan, listOf("opaque-key")).patch(movedPreview)
+        val op = patch.operations.single() as UIPlacementApplyPlan
+        assertEquals(owner, patch.owner)
+        assertEquals(plan.revision, patch.revision)
+        assertEquals(patch.revision, op.revision)
+    }
 }
