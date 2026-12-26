@@ -615,8 +615,8 @@ func TestFoldSearchRankingLimitsAndByteCap(t *testing.T) {
 	if err := json.Unmarshal([]byte(text), &bigReply); err != nil {
 		t.Fatalf("big search reply: %v", err)
 	}
-	if len(bigReply.Tools) >= 10 || bigReply.More == 0 {
-		t.Fatalf("full-schema byte cap did not truncate: %d tools, more=%d", len(bigReply.Tools), bigReply.More)
+	if len(bigReply.Tools) >= 10 || bigReply.More != len(big)-len(bigReply.Tools) {
+		t.Fatalf("full-schema byte cap or count mismatch: %d tools, more=%d", len(bigReply.Tools), bigReply.More)
 	}
 	if len(bigReply.Tools) == 0 || bigReply.Tools[0].Name != "big_core_zeta" ||
 		bigReply.Tools[0].Direct == nil || !*bigReply.Tools[0].Direct {
