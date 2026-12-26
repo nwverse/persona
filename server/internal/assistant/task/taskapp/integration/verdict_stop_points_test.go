@@ -338,8 +338,11 @@ func TestHeldJudgmentStaysHeld(t *testing.T) {
 		t.Fatalf("told at once: %q", c.messages()[0])
 	}
 	var relay json.RawMessage
-	if _, err := c.database.Setting(t.Context(), "assistant.relay", &relay); err != nil || !strings.Contains(string(relay), cutTaskID+"|outage_recovery") {
-		t.Fatalf("no message waits for that time (%v): %s", err, relay)
+	if !pollUntil(5*time.Second, func() bool {
+		_, err := c.database.Setting(t.Context(), "assistant.relay", &relay)
+		return err == nil && strings.Contains(string(relay), cutTaskID+"|outage_recovery")
+	}) {
+		t.Fatalf("no message waits for that time: %s", relay)
 	}
 }
 
