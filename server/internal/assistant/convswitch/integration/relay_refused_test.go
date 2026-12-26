@@ -215,3 +215,42 @@ func TestHeldMessageDoesNotKeepItsConversationFromBeingSwitched(t *testing.T) {
 		t.Fatalf("after %v: the old session was sent %+v, the new one %+v", time.Since(start), old, sent)
 	}
 }
+
+// A message that may have arrived keeps its conversation where it is, also when a later try finds the computer away: moved, it
+// could be worked on twice. While it is certain that nothing was taken, the owner can switch.
+func TestMessageThatMayHaveArrivedKeepsItsConversationInPlace(t *testing.T) {
+	for name, tried := range map[string]time.Time{"may have arrived": time.Now().Add(-time.Minute), "never sent": {}} {
+		t.Run(name, func(t *testing.T) {
+			r := newRelayRig(t, "claude", "claude", nil, "")
+			// What a restart finds: the message was looked for as often as it is, and is to be sent again.
+			msg := map[string]any{"from": "main-chat", "from_title": "Main chat", "tool": "conversation_send", "text": "words for chat",
+				"at": time.Now().Add(-time.Minute), "queued_at": time.Now().Add(-time.Minute)}
+			if !tried.IsZero() {
+				msg["tried_at"], msg["looks"] = tried, 3
+			}
+			must(t, r.st.PutSetting(t.Context(), "assistant.relay", map[string]any{"queue": map[string]any{"chat": []any{msg}}}))
+			r.hub.away.Store(true)
+			r.settle(t, "a try finds the computer away", func() bool {
+				r.later(t, time.Minute)
+				return r.said("next retry in") > 0
+			})
+			r.hub.away.Store(false) // nothing else is against the switch
+			busy := 0
+			r.settle(t, "the switch starts, or is refused each time", func() bool { // a try that is still going on is a reason too
+				code, body := r.call(t, http.MethodPost, "assistant/conversations/chat/switch",
+					`{"operation_id":"op-now","expected_epoch":2,"source_machine_id":"server","machine_id":"server","launcher":"gw-key"}`)
+				if code == http.StatusOK {
+					return true
+				}
+				if !strings.Contains(body, `"code":"busy"`) {
+					t.Fatalf("switching: %d %s", code, body)
+				}
+				busy++
+				return busy == 50 && !tried.IsZero()
+			})
+			if !tried.IsZero() && busy < 50 {
+				t.Fatal("the conversation was moved away from a message that may have arrived")
+			}
+		})
+	}
+}

@@ -840,10 +840,10 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				} else if failure != relayFailedInDoubt && failure != relayFailedGone {
 					on = s.logicalExecutionMachine(context.Background(), machine, id)
 					b.mu.Lock()
-					end, delay := b.holdsLocked().Next(&b.permanentFails, id, relayMsgID(id, msg), len(b.st.Queue[id]) <= 1, err, failure, relayPermanentMaxRetries, msg.queuedSince(), relayRetryGap, b.msgBackoff[id][relayMsgID(id, msg)], b.clock())
+					end, delay := b.holdsLocked().Next(&b.permanentFails, id, relayMsgID(id, msg), err, failure, relayPermanentMaxRetries, msg.queuedSince(), relayRetryGap, b.msgBackoff[id][relayMsgID(id, msg)], b.clock())
 					b.mu.Unlock()
 					if ended = end == supervisequeue.CodeExpired; end != "" {
-						s.logf("relay to %s: stopping delivery (%s): %v", short(id), end, err)
+						s.logf("relay to %s: not taken for good (%s): %v", short(id), end, err)
 						stays, then = s.relayRefused(machine, id, &msg, &rpc.Error{Code: end, Message: err.Error()})
 						refused = !ended || !stays // what can't leave goes on at the same pace
 					}
@@ -942,7 +942,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				writerlease.SetMapEntry(&b.failedAt, id, now)
 				b.recordMsgFailedLocked(id, msg, now)
 				if supervisequeue.Paced(failure) {
-					failed, notify := s.recordFailedLocked(machine, on, id, relayMsgID(id, msg), err, now)
+					failed, notify := s.recordFailedLocked(machine, on, id, b.sentByLocked(id)(msg), err, now)
 					retry, offlineLog, offlineHandled = failed.Retry(retry)
 					then = supervisequeue.ChainCtxFunc(then, notify)
 				}
@@ -972,6 +972,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			if leaves {
 				var headChanged bool
 				var saveErr error
+				b.holdsLocked().Left(id, ended, len(b.st.Queue[id])-1) // saved with the queue
 				taken, replay, headChanged, saveErr = s.retireRelayHeadLocked(id, msg, !landed && !refused && !suppressed && !confirmExhausted)
 				switch {
 				case saveErr != nil:
@@ -1069,17 +1070,16 @@ func (b *relayBook) holdsLocked() *supervisequeue.HeldQueues {
 }
 func (b *relayBook) sentByLocked(to string) func(relayMsg) supervisequeue.Sender {
 	return func(m relayMsg) supervisequeue.Sender {
-		mid := relayMsgID(to, m)
-		return supervisequeue.SentBy(mid, m.From, m.Tool, m.DeliveryQueued || !m.DoubtedAt.IsZero() || !b.doubted[mid].IsZero(), m.queuedSince())
+		return supervisequeue.SenderOf(relayMsgID(to, m), (*relayMessage)(&m), b.doubted)
 	}
 }
 
-// recordFailedLocked paces the messages that wait for conversation id, which runs on computer on and did not take message mid
-// ("" any of them). notify tells who is to hear of it now, except those that were answered.
-func (s *Service) recordFailedLocked(machine, on, id, mid string, err error, now time.Time, answered ...string) (failed supervisequeue.Failed[relayMsg], notify func(context.Context)) {
+// recordFailedLocked paces the messages that wait for conversation id, which runs on computer on and did not take message
+// tried (none: any of them). notify tells who is to hear of it now, except those that were answered.
+func (s *Service) recordFailedLocked(machine, on, id string, tried supervisequeue.Sender, err error, now time.Time, answered ...string) (failed supervisequeue.Failed[relayMsg], notify func(context.Context)) {
 	b := &s.relays
 	loaded := s.relayLocked(context.Background())
-	failed = supervisequeue.RecordFailed(b.holdsLocked(), short(id), id, machine, on, mid, err, b.st.Queue, b.sentByLocked(id), relayRetryGap, now)
+	failed = supervisequeue.RecordFailed(b.holdsLocked(), short(id), id, machine, on, tried, err, b.st.Queue, b.sentByLocked(id), relayRetryGap, now)
 	if !loaded || !failed.Changed() {
 		return failed, nil
 	}
@@ -1101,7 +1101,7 @@ func (s *Service) scheduleQueuedRetry(machine, id string, err error, answered ..
 		b, on := &s.relays, s.logicalExecutionMachine(context.Background(), machine, id)
 		b.mu.Lock()
 		now := b.clock()
-		failed, notify := s.recordFailedLocked(machine, on, id, "", err, now, answered...)
+		failed, notify := s.recordFailedLocked(machine, on, id, supervisequeue.Sender{}, err, now, answered...)
 		writerlease.SetMapEntry(&b.failedAt, id, now)
 		if wait, _, _ := failed.Retry(relayRetryGap); wait > 0 {
 			s.drainAfterLocked(machine, id, wait)

@@ -830,11 +830,6 @@ type RelayRefused struct {
 	Passing                        bool // and that is expected to pass by itself
 }
 
-// RelayResumed tells a conversation that was told that its messages wait at another (RelayRefused.Held) that they go in.
-type RelayResumed struct{ ID, Title string }
-
-func RenderRelayResumed(d RelayResumed) string { return render("assistant/relay_resumed", d) }
-
 func RenderRelayRefused(d RelayRefused) string {
 	if d.Held {
 		return render("assistant/relay_held", d)

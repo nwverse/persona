@@ -241,11 +241,16 @@ func (r *relayRig) again(t *testing.T, d time.Duration, tries func() int) {
 }
 
 // ended counts the tries of a message to chat that came to nothing and are over.
-func (r *relayRig) ended() (n int) {
+func (r *relayRig) ended() int {
+	return r.said("relay to chat: ") + r.said(" to chat: refused for good")
+}
+
+// said counts the lines with words that the service logged of its relays.
+func (r *relayRig) said(words string) (n int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, line := range r.log {
-		if strings.HasPrefix(line, "relay to chat: ") || strings.Contains(line, " to chat: refused for good") {
+		if strings.Contains(line, words) {
 			n++
 		}
 	}

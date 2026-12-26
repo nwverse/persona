@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -59,14 +60,24 @@ func (h *hub) next(conv, id, code string, queued, now time.Time) (end string, de
 	if h.backoff == nil {
 		h.backoff = map[string]time.Duration{}
 	}
-	end, delay = h.holds().Next(&h.fails, conv, id, len(h.queues[conv]) <= 1, refusal(code), classOf(code), 3, queued, retryBase, h.backoff[id], now)
+	end, delay = h.holds().Next(&h.fails, conv, id, refusal(code), classOf(code), 3, queued, retryBase, h.backoff[id], now)
 	h.backoff[id] = delay
 	return end, delay
 }
 
+// tried is the message id of conv's queue, none for "".
+func (h *hub) tried(conv, id string) supervisequeue.Sender {
+	for _, m := range h.queues[conv] {
+		if id != "" && m.id == id {
+			return m.sentBy()
+		}
+	}
+	return supervisequeue.Sender{}
+}
+
 // fail is a try at conv on machine with the message id ("" any) that is refused with code, and who is told of it.
 func (h *hub) fail(conv, machine, id, code string, now time.Time, answered ...string) (wait time.Duration, owner int, senders []string, about prompts.RelayRefused) {
-	failed := supervisequeue.RecordFailed(h.holds(), conv, conv, "hub", machine, id, refusal(code), h.queues, queuedMessage.sentBy, retryBase, now)
+	failed := supervisequeue.RecordFailed(h.holds(), conv, conv, "hub", machine, h.tried(conv, id), refusal(code), h.queues, queuedMessage.sentBy, retryBase, now)
 	failed.Tell(answered, func(string, string) { owner++ }, func(m queuedMessage, a prompts.RelayRefused) { senders, about = append(senders, m.from), a })
 	wait, _, _ = failed.Retry(0)
 	return wait, owner, senders, about
@@ -130,7 +141,7 @@ func TestPaceOfEveryRefusal(t *testing.T) {
 		h := &hub{queues: map[string][]queuedMessage{"chat": {{id: "1", from: "lead", tool: "conversation_send", queued: start}}}}
 		got, now := pace{none, none, none, 0}, start
 		for now.Sub(start) < 72*time.Hour {
-			end, own := h.holds().Next(&h.fails, "chat", "1", true, refusal(code), supervisequeue.FailureNotNow, 3, start, retryBase, h.backoff["1"], now)
+			end, own := h.holds().Next(&h.fails, "chat", "1", refusal(code), supervisequeue.FailureNotNow, 3, start, retryBase, h.backoff["1"], now)
 			if end != "" {
 				if got.end = now.Sub(start); end != supervisequeue.CodeExpired {
 					t.Errorf("%s: ends with %s", code, end)
@@ -222,7 +233,8 @@ func TestHeldQueuesTellEverybodyOnce(t *testing.T) {
 				rt.Fatalf("%s after %v of %s: ends with %q, want it to end: %v", conv, lasted(queue[i]), code, end, want)
 			}
 			if end != "" {
-				if h.queues[conv] = without(queue, i); len(queue) == 1 {
+				h.queues[conv] = without(queue, i)
+				if h.holds().Left(conv, true, len(queue)-1); len(queue) == 1 {
 					*m = model{owner: map[problem]bool{}, senders: map[string]bool{}, refused: map[string]bool{}}
 				}
 				return
@@ -265,7 +277,7 @@ func TestHeldQueuesTellEverybodyOnce(t *testing.T) {
 			if m.saved != nil && (m.saved.kind != kind || !m.saved.since.Equal(since) || now.Sub(m.saved.last) >= time.Hour) {
 				m.saved, told = nil, true
 			}
-			if told && m.saved == nil {
+			if (told || kind == "passing" && now.Sub(since) >= 5*time.Minute) && m.saved == nil {
 				m.saved = &stretch{kind, since, now}
 			}
 			if _, owner, senders, _ := h.fail(conv, machine, queue[i].id, code, now); owner != wantOwner || !slices.Equal(senders, wantSenders) {
@@ -372,7 +384,7 @@ func TestRefusedMessageLeavesTheOthersTheirTurn(t *testing.T) {
 	h := &hub{queues: map[string][]queuedMessage{"chat": {{id: "1", from: "lead", tool: "conversation_send", queued: now}, {id: "2", from: "other", tool: "conversation_send", queued: now}}}}
 	for try, want := range []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute} {
 		_, own := h.next("chat", "1", "internal", now, now)
-		failed := supervisequeue.RecordFailed(h.holds(), "chat", "chat", "hub", "box", "1", refusal("internal"), h.queues, queuedMessage.sentBy, retryBase, now)
+		failed := supervisequeue.RecordFailed(h.holds(), "chat", "chat", "hub", "box", h.tried("chat", "1"), refusal("internal"), h.queues, queuedMessage.sentBy, retryBase, now)
 		var told []string
 		failed.Tell(nil, func(string, string) {}, func(m queuedMessage, _ prompts.RelayRefused) { told = append(told, m.from) })
 		look, _, _ := failed.Retry(own)
@@ -386,6 +398,59 @@ func TestRefusedMessageLeavesTheOthersTheirTurn(t *testing.T) {
 	}
 	if told, _ := supervisequeue.Took(h.holds(), "chat", "1", h.queues["chat"][:1], queuedMessage.sentBy, false); !slices.Equal(told, []string{"lead"}) {
 		t.Fatalf("told %v", told)
+	}
+}
+
+// What can't leave the queue goes on after its day, at the pace that it had by then, and nobody hears of it again.
+func TestWhatStaysAfterItsDay(t *testing.T) {
+	start := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+	h := &hub{queues: map[string][]queuedMessage{"chat": {{id: "1", from: "approval-result-1", tool: "ask_answer", queued: start}}}}
+	owners, over := 0, 0
+	for now := start; now.Sub(start) < 40*time.Hour; {
+		end, own := h.next("chat", "1", "cursor_acp_unavailable", start, now)
+		if end != "" {
+			if over++; own != 10*time.Minute {
+				t.Fatalf("after %v it is tried again in %v", now.Sub(start), own)
+			}
+			h.holds().Left("chat", false, 1)
+		}
+		_, owner, _, _ := h.fail("chat", "box", "1", "cursor_acp_unavailable", now)
+		owners += owner
+		now = now.Add(own)
+	}
+	if owners != 1 || over < 90 {
+		t.Fatalf("the owner is told %d times, its day is over at %d tries", owners, over)
+	}
+}
+
+// A supervision model that does not fit holds supervision only: what else the conversation refuses has its hour and its day.
+func TestSupervisionModelHoldHasItsOwnCount(t *testing.T) {
+	start := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+	h := &hub{queues: map[string][]queuedMessage{"chat": {{id: "1", from: "lead", tool: "conversation_send", queued: start}, {id: "2", from: "supervise", tool: "supervise", queued: start}}}}
+	owners, ended := map[string]int{}, time.Duration(0)
+	for now := start; ended == 0 && now.Sub(start) < 40*time.Hour; now = now.Add(30 * time.Minute) {
+		if end, _ := h.next("chat", "1", "internal", start, now); end != "" {
+			ended = now.Sub(start)
+		}
+		for id, code := range map[string]string{"1": "internal", "2": "supervision_model_incompatible"} {
+			_, owner, _, _ := h.fail("chat", "box", id, code, now)
+			owners[code] += owner
+		}
+	}
+	if ended != 24*time.Hour || owners["internal"] != 1 || owners["supervision_model_incompatible"] != 1 {
+		t.Fatalf("ends after %v, the owner is told %v", ended, owners)
+	}
+
+	now := start.Add(40 * time.Hour)
+	h.fail("chat", "box", "2", "supervision_model_incompatible", now)
+	h.fail("chat", "box", "1", "launcher_missing", now)
+	h.fail("chat", "box", "2", "supervision_model_incompatible", now)
+	if told, _ := supervisequeue.Took(h.holds(), "chat", "1", h.queues["chat"], queuedMessage.sentBy, false); !slices.Equal(told, []string{"lead"}) {
+		t.Fatalf("a message went in, told %v", told)
+	}
+	h.queues["chat"] = h.queues["chat"][1:]
+	if supervisequeue.OnlyChangeHelps(h.holds(), "chat", h.queues["chat"], queuedMessage.sentBy, now) {
+		t.Fatal("the missing launcher still counts after a message went in")
 	}
 }
 
@@ -447,12 +512,38 @@ func TestOnlyChangeHelps(t *testing.T) {
 			if code != "" {
 				h.fail("chat", "box", "", code, now)
 			}
-			if got := supervisequeue.OnlyChangeHelps(h.holds(), "chat", h.queues["chat"], queuedMessage.sentBy); got != (want && !doubt) {
+			if got := supervisequeue.OnlyChangeHelps(h.holds(), "chat", h.queues["chat"], queuedMessage.sentBy, now); got != (want && !doubt) {
 				t.Errorf("%q, in doubt %v: %v", code, doubt, got)
 			}
-			if h.fail("chat", "box", "", "busy", now); supervisequeue.OnlyChangeHelps(h.holds(), "chat", h.queues["chat"], queuedMessage.sentBy) {
+			if code != "" && supervisequeue.OnlyChangeHelps(h.holds(), "chat", h.queues["chat"], queuedMessage.sentBy, now.Add(4*time.Hour)) {
+				t.Errorf("%q, refused four hours ago: a message that is only next in line does not keep the conversation there", code)
+			}
+			if h.fail("chat", "box", "", "busy", now); supervisequeue.OnlyChangeHelps(h.holds(), "chat", h.queues["chat"], queuedMessage.sentBy, now) {
 				t.Errorf("%q, then busy: still not blocked", code)
 			}
+		}
+	}
+}
+
+// Any mark of an earlier try means that the message may be there, on it or kept beside it.
+func TestSenderOfAMessageThatWasTried(t *testing.T) {
+	at := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+	type message = db.RelayMessage[struct{}, struct{}]
+	for name, tc := range map[string]struct {
+		msg     message
+		doubted map[string]time.Time
+		want    bool
+	}{
+		"never tried":         {msg: message{}},
+		"tried":               {msg: message{TriedAt: at}, want: true},
+		"in doubt":            {msg: message{DoubtedAt: at}, want: true},
+		"queued there":        {msg: message{DeliveryQueued: true}, want: true},
+		"in doubt, kept here": {doubted: map[string]time.Time{"1": at}, want: true},
+		"another in doubt":    {doubted: map[string]time.Time{"2": at}},
+	} {
+		tc.msg.From, tc.msg.Tool, tc.msg.At = "lead", "conversation_send", at
+		if got := supervisequeue.SenderOf("1", &tc.msg, tc.doubted); got != supervisequeue.SentBy("1", "lead", "conversation_send", tc.want, at) {
+			t.Errorf("%s: %+v, want it may be there: %v", name, got, tc.want)
 		}
 	}
 }

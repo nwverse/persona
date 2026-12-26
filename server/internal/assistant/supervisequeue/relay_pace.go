@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -50,7 +51,8 @@ const (
 	never = time.Duration(math.MaxInt64)
 	// waitBackoffMax caps the gap between two tries of what passes by itself.
 	waitBackoffMax = 10 * time.Minute
-	// briefAfter is how long one of briefCodes, or a computer being offline, lasts before the sender hears of it.
+	// briefAfter is how long one of briefCodes, or a computer being offline, lasts before the sender hears of it, and anything
+	// that passes before a restart no longer starts its hour and its day again.
 	briefAfter = 5 * time.Minute
 	// waitOwnerAfter is how long something that should pass lasts before the owner hears of it, waitEnd before the message
 	// ends as undelivered.
@@ -141,6 +143,13 @@ func SentBy(id, from, tool string, mayBeThere bool, queued time.Time) Sender {
 	return Sender{id: id, from: from, tool: tool, mayBeThere: mayBeThere, queued: queued}
 }
 
+// SenderOf is the Sender of queued message m. An earlier try of it may have arrived when any mark of a try is left on it: a
+// refusal that says that nothing was taken leaves none. doubted has those that are not on the message.
+func SenderOf[Q, R any](id string, m *db.RelayMessage[Q, R], doubted map[string]time.Time) Sender {
+	mayBeThere := m.DeliveryQueued || !m.TriedAt.IsZero() || !m.DoubtedAt.IsZero() || !doubted[id].IsZero()
+	return SentBy(id, m.From, m.Tool, mayBeThere, QueuedSince(m.QueuedAt, m.At))
+}
+
 // hears reports whether there is somebody to tell of the message's fate at conversation conv: Persona's notices, which these
 // tellings are too, have nobody, so that two conversations that take nothing never go on telling each other.
 func (s Sender) hears(conv string) bool {
@@ -224,32 +233,37 @@ func (f Failed[M]) Tell(answered []string, owner func(code, on string), sender f
 
 // Next is what follows for message id, queued at queued for conv, after a refusal with err that did not end it: delay is its
 // own wait (previous is the last one, gap the first), or end the code it ends with now. permanent counts the refusals in a
-// row that a few tries end (PermanentRPCError), which are at most tries. Once the last message there ends of waiting, the next
-// that is not taken is news.
-func (h *HeldQueues) Next(permanent *map[string]int, conv, id string, alone bool, err error, failure, tries int, queued time.Time, gap, previous time.Duration, now time.Time) (end string, delay time.Duration) {
+// row that a few tries end (PermanentRPCError), which are at most tries. What can't leave the queue goes on with delay.
+func (h *HeldQueues) Next(permanent *map[string]int, conv, id string, err error, failure, tries int, queued time.Time, gap, previous time.Duration, now time.Time) (end string, delay time.Duration) {
 	code, permanently := PermanentRPCError(err)
 	delay, fails := RelayRetryDelay(permanent, id, failure, permanently, gap, previous)
+	if pace := PaceOf(HeldCode(err)); !permanently && Paced(failure) && !pace.together && pace.gap > gap && gap > 0 {
+		delay = min(max(gap, 2*previous), pace.gap)
+	}
 	if h.ended(conv, err, failure, queued, now) {
-		if alone {
-			h.setup.forget(conv)
-			h.keep(conv, func(string) bool { return false })
-		}
 		return CodeExpired, delay
 	}
 	if permanently && fails >= tries {
 		return code, delay
 	}
-	if pace := PaceOf(HeldCode(err)); !permanently && Paced(failure) && !pace.together && pace.gap > gap && gap > 0 {
-		delay = min(max(gap, 2*previous), pace.gap)
-	}
 	return "", delay
 }
 
-// RecordFailed notes that conversation conv of machine, which runs on computer on, did not take message id ("" any that
-// waits there) because of err (Paced). queues is what waits, by conversation, and sentBy who sent a message there. The owner
+// Left notes that a message is leaving conv's queue, where waiting are left. Once the last one there ended of waiting, the next that
+// is not taken is news.
+func (h *HeldQueues) Left(conv string, ended bool, waiting int) {
+	if ended && waiting == 0 {
+		h.setup.forget(conv)
+		h.keep(conv, func(string) bool { return false })
+	}
+}
+
+// RecordFailed notes that conversation conv of machine, which runs on computer on, did not take the message of tried (none:
+// any that waits there) because of err (Paced). tried is as the try left it; the queue may still have the mark that it began.
+// queues is what waits, by conversation, and sentBy who sent a message there. The owner
 // hears once of the same problem on the same computer, however many conversations it holds up, and a sender once until its
 // messages go in: when one of them was refused, or when what holds them is the conversation's.
-func RecordFailed[M any](h *HeldQueues, label, conv, machine, on, id string, err error, queues map[string][]M, sentBy func(M) Sender, base time.Duration, now time.Time) Failed[M] {
+func RecordFailed[M any](h *HeldQueues, label, conv, machine, on string, tried Sender, err error, queues map[string][]M, sentBy func(M) Sender, base time.Duration, now time.Time) Failed[M] {
 	raw, _ := ErrorCode(err)
 	code := HeldCode(err)
 	pace := PaceOf(code)
@@ -257,23 +271,30 @@ func RecordFailed[M any](h *HeldQueues, label, conv, machine, on, id string, err
 	if out.wait, out.log, out.offline = h.offline.RecordIfOffline(label, conv, err, raw, assistantwire.CodeMachineOffline, base, now); !out.offline && pace.together {
 		out.wait = h.setup.Record(conv, machine, code, base, max(base, pace.gap), now)
 	}
+	if code == assistantwire.CodeSupervisionModelIncompatible { // only supervision waits for it: the rest there counts by itself
+		out.owner = h.mark(conv, code)
+		out.changed = out.owner
+		return out
+	}
 	clock, held := h.clock(conv)
 	if held && now.Sub(clock.last) > waitEnd { // nobody still counts on what was told then
-		out.changed = h.keep(conv, func(string) bool { return false })
+		out.changed = h.keep(conv, func(mark string) bool { return mark == assistantwire.CodeSupervisionModelIncompatible })
 	}
 	since, _ := h.began(conv, pace.waitsFor, now)
 	next := holdClock{waitsFor: pace.waitsFor, code: code, on: on, since: since, last: now, refused: map[string]bool{}}
 	var oldest time.Time
 	for _, msg := range queues[conv] {
 		by := sentBy(msg)
+		if by.id == tried.id {
+			by = tried
+		}
 		if oldest.IsZero() || by.queued.Before(oldest) {
 			oldest = by.queued
 		}
-		if id == "" || by.id == id || clock.refused[by.id] {
+		if tried.id == "" || by.id == tried.id || clock.refused[by.id] {
 			next.refused[by.id] = true
 		}
-		if !pace.together && !next.refused[by.id] || !by.hears(conv) || by.mayBeThere || lasted(since, by.queued, now) < pace.sender ||
-			code == assistantwire.CodeSupervisionModelIncompatible {
+		if !pace.together && !next.refused[by.id] || !by.hears(conv) || by.mayBeThere || lasted(since, by.queued, now) < pace.sender {
 			continue
 		}
 		if h.mark(conv, toldMark+by.from+":"+pace.told()) {
@@ -292,10 +313,8 @@ func RecordFailed[M any](h *HeldQueues, label, conv, machine, on, id string, err
 	if saved, ok := savedClock((*h.notified)[conv]); ok && (saved.waitsFor != next.waitsFor || !saved.since.Equal(since.Truncate(time.Second)) || now.Sub(saved.last) >= sinceKept) {
 		out.changed = h.keep(conv, func(mark string) bool { return !strings.HasPrefix(mark, sinceMark) })
 	}
-	if out.changed {
-		if _, ok := savedClock((*h.notified)[conv]); !ok {
-			h.mark(conv, next.mark())
-		}
+	if _, ok := savedClock((*h.notified)[conv]); !ok && (out.changed || pace.end != never && now.Sub(since) >= briefAfter) {
+		out.changed = h.mark(conv, next.mark())
 	}
 	return out
 }
@@ -312,10 +331,6 @@ func (p Pace) told() string {
 // do not yet, from any conversation that still waits.
 func tellOwner[M any](h *HeldQueues, conv, on, code, launcher string, queues map[string][]M) (newly, due bool) {
 	marks := (*h.notified)[conv]
-	if code == assistantwire.CodeSupervisionModelIncompatible { // of a setting, not of a computer
-		due = h.mark(conv, code)
-		return due, due
-	}
 	problem := onMark + strings.Join([]string{code, on, launcher}, " ")
 	if !h.mark(conv, problem) {
 		return false, false
@@ -441,6 +456,8 @@ func Took[M any](h *HeldQueues, conv, id string, queue []M, sentBy func(M) Sende
 	*h.notified, _ = h.setup.Delivered(*h.notified, conv, supervision)
 	if delete(clock.refused, id); others {
 		h.setup.clocks[conv] = clock
+	} else {
+		delete(h.setup.clocks, conv) // Delivered leaves it while the supervision model holds the conversation's supervision
 	}
 	for _, mark := range before {
 		sent, isTold := strings.CutPrefix(mark, toldMark)
@@ -506,8 +523,8 @@ func (h *HeldQueues) RetryNow(conv string) {
 // OnlyChangeHelps reports whether conv's queue can't go in as the conversation is now, for a reason that does not pass by
 // itself, and none of it may have arrived: the queue then does not keep the conversation from being switched, which may be
 // the one thing that lets it in.
-func OnlyChangeHelps[M any](h *HeldQueues, conv string, queue []M, sentBy func(M) Sender) bool {
+func OnlyChangeHelps[M any](h *HeldQueues, conv string, queue []M, sentBy func(M) Sender, now time.Time) bool {
 	clock, held := h.setup.clocks[conv]
-	return held && clock.waitsFor != waitsPassing && clock.waitsFor != assistantwire.CodeSupervisionModelIncompatible && // which holds only some of it
+	return held && clock.waitsFor != waitsPassing && now.Sub(clock.last) <= unbroken &&
 		!slices.ContainsFunc(queue, func(msg M) bool { return sentBy(msg).mayBeThere })
 }

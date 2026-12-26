@@ -2755,13 +2755,14 @@ operation then read as accepted and the bubble waited for the transcript and wen
   own queue by then is dropped, and these notices have no sender of their own to tell: two conversations that both take
   nothing do not go on telling each other. The hour and the day count refusals without a pause of more than three hours,
   as nothing is refused while the conversation is at work. What was told, and since when, is kept in
-  `relayState.SetupNotified`: a restart neither repeats it nor starts them again. After a day without a refusal it no
-  longer counts.
+  `relayState.SetupNotified`: a restart neither repeats it nor, once the refusals have lasted five minutes, starts them
+  again. After a day without a refusal it no longer counts. What can't leave the queue (an approval result, an answer in
+  the main conversation) goes on at the same pace after its day.
 
   The gap ends early when the default, the conversation's launcher or its pin is chosen again (`choiceChanged`), when a switch of the
   conversation takes effect, when a computer's launchers change, and at the end of a turn the owner starts there
   themselves. A conversation whose messages wait for something to be put right, or for an offline computer, can be
-  switched meanwhile (`supervisequeue.OnlyChangeHelps`). Before, waiting messages kept every conversation from being
+  switched meanwhile, unless one of them may have arrived (`supervisequeue.OnlyChangeHelps`). Before, waiting messages kept every conversation from being
   switched, also when a switch was the only thing that could let them in.
 
   A runtime that takes the message and only then fails the turn (a signed-out Claude Code or Codex) is not a refusal and is
