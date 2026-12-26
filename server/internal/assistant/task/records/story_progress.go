@@ -15,7 +15,7 @@ import (
 func ListCriteria(rows []db.TodoCriterion) []assistantwire.TodoListCriterion {
 	out := make([]assistantwire.TodoListCriterion, len(rows))
 	for i, c := range rows {
-		out[i] = assistantwire.TodoListCriterion{Criterion: c.Criterion, State: c.State}
+		out[i] = assistantwire.TodoListCriterion{Criterion: c.Criterion, State: assistantwire.TodoStoryCriterionState(c.State)}
 		if slices.ContainsFunc(c.Artifacts, func(a assistantwire.CriterionArtifact) bool { return a.Stale }) {
 			out[i].Artifacts = []assistantwire.TodoListArtifact{{Stale: true}}
 		}

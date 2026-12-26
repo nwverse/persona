@@ -105,10 +105,10 @@ const (
 // TodoListCriterion is the legacy compact checklist. Keep the lookup key whole
 // (#22450), but leave the author's identity and raw evidence on the detail.
 type TodoListCriterion struct {
-	Criterion    string                `json:"criterion"`
-	State        string                `json:"state"`
-	Artifacts    []TodoListArtifact    `json:"artifacts,omitempty"`
-	Verification TodoStoryVerification `json:"verification,omitempty"`
+	Criterion    string                  `json:"criterion"`
+	State        TodoStoryCriterionState `json:"state"`
+	Artifacts    []TodoListArtifact      `json:"artifacts,omitempty"`
+	Verification TodoStoryVerification   `json:"verification,omitempty"`
 }
 
 type TodoListArtifact struct {
