@@ -39,12 +39,22 @@ func TestWhatKeepsTheOwnersWorkspaceOpen(t *testing.T) {
 	row := func(key string, change func(*proto.Session)) func(*world) {
 		return func(w *world) { w.edit(key, change) }
 	}
+	callerIn := func(space string) func(*world) {
+		return func(w *world) {
+			w.spaces["main"] = space
+			w.edit("home/main", func(r *proto.Session) { r.Space = space })
+		}
+	}
 	for _, c := range []struct {
 		name string
 		do   func(*world)
 		want open
 	}{
 		{"nothing", func(*world) {}, all},
+		{"the caller is in an open space", callerIn("plain"), open{write: true, start: true, plan: true}},
+		{"the caller's space confirms", callerIn("confirm"), none},
+		{"the caller's space redacts", callerIn("redact"), none},
+		{"the caller's space is kept from the main conversation", callerIn("restricted"), none},
 
 		{"the caller is a guest", func(w *world) { w.guest = "main" }, none},
 		{"the caller writes to other people", func(w *world) { w.outward = "main" }, none},
