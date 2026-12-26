@@ -125,7 +125,7 @@ export function OverviewDigest() {
   const topN = topNOf(digest);
   const axisClusters = clustersOf(digest);
   // Older managers only report the selected axis. Keep the switch until every axis is known to be ungrouped.
-  const showClusterSection = axisClusters.length > 0 && digest?.has_named_clusters !== false;
+  const showClusterSection = axisClusters.length > 0 && digest?.named_clusters !== "none";
   const allClusters = axisClusters.some((c) => c.key !== CLUSTER_UNGROUPED) ? axisClusters : [];
   const historical = axis === "project" ? allClusters.filter((cluster) => (cluster.open ?? cluster.total) === 0) : [];
   const clusters = axis === "project" && !showHistory ? allClusters.filter((cluster) => (cluster.open ?? cluster.total) > 0) : allClusters;

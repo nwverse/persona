@@ -1,7 +1,7 @@
 {
   "generated_at": "2026-12-05T12:00:00Z",
   "axis": "category",
-  "has_named_clusters": false,
+  "named_clusters": "none",
   "clusters": [
     {
       "key": "ungrouped",

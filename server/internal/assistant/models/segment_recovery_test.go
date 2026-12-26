@@ -290,6 +290,38 @@ func TestSwitchedConversationTakesWhatStandsInForTheDefault(t *testing.T) {
 	}
 }
 
+// A launcher that comes back while the message waits, but can't run the assistant now, gives way to a substitute like one
+// that was there so from the start; for a queued message, which only looks once more, as well.
+func TestLauncherThatComesBackUnfitGivesWay(t *testing.T) {
+	shortenM7(t, &launcherRecoverySecond, 20*time.Second) // it is back at the first look
+	shortenM7(t, &launcherRecoveryPoll, time.Millisecond)
+	for _, queued := range []bool{false, true} {
+		tc := segmentCase{listed: []string{"same"}, def: "other", model: "m-kept", substitutes: []string{"same"}}
+		c := tc.component(t)
+		if _, err := c.PickerLaunchers(t.Context(), "server"); err != nil { // the list it is missing from is read
+			t.Fatal(err)
+		}
+		f := c.host.(segmentHost).serviceHost
+		f.mu.Lock()
+		f.launcherList = append(f.launcherList, proto.Launcher{Name: "own", Agent: "claude", Source: "adapter"}) // a runtime without the capability
+		f.mu.Unlock()
+		ctx := t.Context()
+		if queued {
+			ctx = context.WithValue(ctx, recoveryWaitedKey{}, true)
+		}
+		if got, p, err := tc.send(ctx, c); err != nil || got != "same" {
+			t.Errorf("queued %v: on %q with %v (%v), want the substitute same", queued, got, p, err)
+		}
+		f.mu.Lock()
+		if !slices.ContainsFunc(f.calls, func(call assistantwire.DeviceCall) bool {
+			return call.Method == assistantwire.DeviceLaunchersList && strings.Contains(string(call.Params), `"refresh":true`)
+		}) {
+			t.Errorf("queued %v: it was there from the start, nothing looked again", queued)
+		}
+		f.mu.Unlock()
+	}
+}
+
 // A conversation that switches while its message waits for the launcher: the message goes to the queue while the switch is
 // on its way, and is refused as sent to a conversation that changed once it is done.
 func TestSwitchWhileAMessageWaitsForTheLauncher(t *testing.T) {
@@ -394,21 +426,25 @@ func TestSwitchedConversationRunsOnlyOnWhatTheOwnerChose(t *testing.T) {
 			ran:         rapid.SampledFrom([]string{"", "own", "same", "same2"}).Draw(rt, "ran"),
 			unread:      rapid.Bool().Draw(rt, "unread"),
 			pinned:      rapid.Bool().Draw(rt, "pinned"),
+			unfit:       rapid.Bool().Draw(rt, "unfit"),
 		}
+		there := slices.Contains(tc.listed, "own")
 		canGoOn := func(n string) bool { return strings.HasPrefix(n, "same") && slices.Contains(tc.listed, n) }
 		standIn := tc.def // what a conversation that never switched runs on
-		if !slices.Contains(tc.listed, tc.def) && slices.Contains(tc.listed, tc.backup) {
+		if (!slices.Contains(tc.listed, tc.def) || tc.def == "own" && tc.unfit) && slices.Contains(tc.listed, tc.backup) {
 			standIn = tc.backup
 		}
 		follows := tc.follows && !tc.pinned && tc.model == ""
 		want := "" // refused
 		switch i := slices.IndexFunc(tc.substitutes, canGoOn); {
-		case tc.unread || slices.Contains(tc.listed, "own"):
+		case tc.unread || there && !tc.unfit:
 			want = "own"
 		case follows && tc.asked == "" && tc.def == "own" && canGoOn(standIn):
 			want = standIn
 		case i >= 0:
 			want = tc.substitutes[i]
+		case there:
+			want = "own" // the send itself refuses it
 		case follows && canGoOn(standIn):
 			want = standIn
 		}

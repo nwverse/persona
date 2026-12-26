@@ -73,7 +73,7 @@ export interface OverviewDigest {
   top_n?: DigestPriorityItem[];
   clusters?: DigestCluster[];
   /** Any grouping has a named cluster, including project history. Older managers omit this. */
-  has_named_clusters?: boolean;
+  named_clusters?: "present" | "none";
   totals?: DigestTotals;
 }
 

@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
@@ -139,7 +141,7 @@ func TestGeneratedConfigNamesTheNodesDirectory(t *testing.T) {
 			t.Errorf("doctor: %s is %s: %v", c.Name, c.State, c.Items)
 		}
 	}
-	if c := checkCommandPaths(dir); c.Status != DoctorOK {
+	if c := doctor.CheckCommandPathsIn(dir, i18n.Default); c.Status != DoctorOK {
 		t.Errorf("doctor: command paths %s: %s %v", c.Status, c.Detail, c.Items)
 	}
 }

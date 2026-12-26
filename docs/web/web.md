@@ -2012,13 +2012,21 @@ over it, a blank line between; picking ends once it is copied.
 **Export image** (#9469, `views/shell/chat/ExportImage.tsx`): a dialog (a bottom sheet on a phone, its ✕ kept) with a preview
 of the picture, **Include questions** when it means something, **Title and date**, and **Copy image** (one page only,
 `ClipboardItem`) and **Download PNG** or **Download N** (`Persona-1.png`…). What goes is drawn off screen as the chat
-draws it, 390 px wide at the screen's 2× or 3×, light or dark as the page is, the text at the reading size: on top the
+draws it, 390 px wide by default at the screen's 2× or 3×, light or dark as the page is, the text at the reading size: on top the
 chat's title, the day (or days) and who answers, never the computer or project; then your bubbles with your photos, and
 each reply under its author with the chat's own Markdown (formulas, diagrams, cards as the chat draws them; a code
 block's Copy and a diagram's tools left out); pictures laid out as a reply's (`ReplyImages`, #9474), all of them (no
 "+N"); at the foot of each page Persona's mark (the assistant's face, its name and "(Persona)") and "2/3" when there are
-several. Pages break between messages and cut one taller than a page, at most 16,000 px and 64 MB to decode each
-(`pagePlan`, `pageHeight`, as iOS `ExportPages`). The dialog is a chunk of its own, loaded on the first press of Export
+several. **Auto split** breaks between messages and cuts one taller than a page, at most 16,000 px and 64 MiB
+to decode each (`pagePlan`, `pageHeight`, as iOS `ExportPages`). **Single image** keeps the whole sheet together and
+reduces resolution only when needed to fit those same limits (`singleImageScale`, #42118).
+
+**Download PNG** shows **Preparing…** while the browser draws the picture. The dialog requests the download as soon
+as the PNG is ready. If no file appears, press Download again to reuse the PNG or right-click or press and hold
+a thumbnail to save that page at full resolution. Editing the picture or closing the dialog releases those images and
+cancels pending downloads. If a rendering step stalls for 30 seconds, the dialog keeps the preview and allows a retry.
+
+The dialog is a chunk of its own, loaded on the first press of Export
 image, and the library that draws the page into a PNG, `html-to-image` (MIT), is imported only by it, so it loads only
 when Export image is pressed and is never on the first screen. Every entry opens the dialog through
 `web/src/views/shell/chat/share-image.ts` (`openShareImage`, `openShareMessage`, `openShareSelection`, #26208); the sources it

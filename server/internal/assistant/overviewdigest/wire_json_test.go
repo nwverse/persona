@@ -46,7 +46,7 @@ func TestNamedClustersAcrossAxes(t *testing.T) {
 		for _, axis := range []string{overviewdigest.AxisCategory, overviewdigest.AxisDirection, overviewdigest.AxisProject} {
 			in.Axis = axis
 			d := overviewdigest.Build(in)
-			if d.HasNamedClusters == nil || !*d.HasNamedClusters {
+			if d.NamedClusters != assistantwire.OverviewNamedClustersPresent {
 				t.Errorf("missing grouping for %s on %s", item.ID, axis)
 			}
 		}

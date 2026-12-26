@@ -208,7 +208,7 @@ func Build(in assistantwire.OverviewDigestInput) assistantwire.OverviewDigest {
 	d.TopN = topN
 
 	d.Clusters = buildClusters(in.Items, axis, now, in.CategoryNames, in.DirectionNames, clusterScore, allCandidates)
-	d.HasNamedClusters = new(hasNamedClusters(in.Items))
+	d.NamedClusters = namedClusters(in.Items)
 
 	d.Totals = &assistantwire.OverviewDigestTotals{
 		Items:             len(in.Items),
@@ -500,15 +500,15 @@ func reason(code string, params *assistantwire.OverviewReasonParams) assistantwi
 
 // An ungrouped category can still have a project or direction. Check the same rows as buildClusters
 // so clients can keep the switch available without requesting a digest for each axis.
-func hasNamedClusters(items []assistantwire.OverviewDigestItem) bool {
+func namedClusters(items []assistantwire.OverviewDigestItem) assistantwire.OverviewNamedClusters {
 	for i := range items {
 		for _, axis := range [...]string{AxisCategory, AxisDirection, AxisProject} {
 			if clusterKey(&items[i], axis) != ClusterUngrouped {
-				return true
+				return assistantwire.OverviewNamedClustersPresent
 			}
 		}
 	}
-	return false
+	return assistantwire.OverviewNamedClustersNone
 }
 
 // clusterKey resolves an item's group key on the axis. The label is resolved separately with the name maps.

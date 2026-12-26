@@ -363,6 +363,220 @@ class NewAgentHostTest {
         }
     }
 
+    private inner class ChangingHosts : AgentCreationService by Service() {
+        val machines = MutableStateFlow(listOf(box))
+        val reads = mutableListOf<String>()
+        val requests = mutableListOf<AgentStartRequest>()
+        var fail = false
+        var holdNext = false
+        var worktree: CompletableDeferred<WorktreeAdded>? = null
+        var created = 0
+        lateinit var finishOld: Continuation<Unit>
+        val default get() = machines.value.single().engineDefault!!
+        fun switchTo(engine: String) { machines.value = listOf(box.copy(engineDefault = engine)) }
+
+        override suspend fun launcherList(machineId: String) = launcherList(machineId, null)
+        override suspend fun launcherList(machineId: String, host: String?): AssistantLaunchers {
+            val engine = host ?: default
+            reads += engine
+            if (holdNext) {
+                holdNext = false
+                suspendCoroutine<Unit> { finishOld = it }
+            }
+            if (fail) error("Temporarily unavailable")
+            return AssistantLaunchers(listOf(AgentLauncher(engine), AgentLauncher("shared", source = engine)))
+        }
+
+        override suspend fun launcherModels(machineId: String, launcher: String, refresh: Boolean, host: String?): LauncherModels {
+            val engine = host ?: default
+            return LauncherModels("claude", listOf(AgentModel("model-$engine", engine)))
+        }
+
+        override suspend fun worktreeStatus(machineId: String, cwd: String, kind: String?) =
+            worktree?.let { WorktreeStatus(path = cwd) }
+
+        override suspend fun addWorktree(machineId: String, cwd: String, nameHint: String, branch: String, kind: String?): WorktreeAdded {
+            created++
+            return requireNotNull(worktree).await()
+        }
+
+        override suspend fun start(request: AgentStartRequest, operationId: String): AgentStartResult {
+            requests += request
+            return AgentStartResult.Created(Session(machineId = request.machineId, sessionId = "s1"))
+        }
+    }
+
+    private fun changingHosts(
+        launcher: String = "shared",
+        configure: ChangingHosts.() -> Unit = {},
+        verify: TestScope.(ChangingHosts, NewAgentViewModel) -> Unit,
+    ) = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val service = ChangingHosts().apply(configure)
+        val model = NewAgentViewModel(service, Store(launcher), service.machines)
+        try {
+            verify(service, model)
+        } finally {
+            model.viewModelScope.cancel()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test fun changingDefaultRefreshesASameNamedLaunchersModelsWithoutResettingTheDraft() = changingHosts { service, model ->
+        advanceUntilIdle()
+        model.prompt("Keep this")
+        model.pickModel("model-orca")
+        service.switchTo("paseo")
+        advanceUntilIdle()
+        assertEquals("paseo", model.state.value.runningLauncher?.source)
+        assertEquals("model-paseo", model.state.value.modelList?.models?.single()?.id)
+        model.submit()
+        advanceUntilIdle()
+        val request = service.requests.single()
+        assertEquals("shared", request.launcher)
+        assertEquals("Keep this", request.prompt)
+        assertNull(request.model)
+        assertNull(request.host)
+    }
+
+    @Test fun aTapBeforeTheComputerUpdateNeverStartsAnUnavailableLauncherOrItsFallback() = changingHosts("orca") { service, model ->
+        advanceUntilIdle()
+        model.prompt("Keep this")
+        service.switchTo("paseo")
+        model.submit()
+        advanceUntilIdle()
+        assertTrue(service.requests.isEmpty())
+        assertEquals("paseo", model.state.value.selection.launcher)
+        assertNotNull(model.state.value.hostDropped)
+        model.submit()
+        advanceUntilIdle()
+        assertEquals("paseo", service.requests.single().launcher)
+        assertEquals("Keep this", service.requests.single().prompt)
+    }
+
+    @Test fun anExplicitWorkspaceSurvivesDefaultChangesAndRecentUsesTheNewDefault() = changingHosts { service, model ->
+        advanceUntilIdle()
+        model.pickWorkspace(ws("paseo"))
+        advanceUntilIdle()
+        for (engine in listOf("paseo", "orca")) {
+            service.switchTo(engine)
+            advanceUntilIdle()
+            assertTrue(model.state.value.hostReady)
+            assertEquals(ws("paseo"), model.state.value.workspace)
+            assertEquals("paseo", model.state.value.runningLauncher?.source)
+            assertEquals("/code/app", model.state.value.selection.cwd)
+        }
+        service.switchTo("paseo")
+        model.useRecent(RecentSetup("box", "/code/new", launcher = "paseo"))
+        advanceUntilIdle()
+        model.submit()
+        advanceUntilIdle()
+        val request = service.requests.single()
+        assertNull(request.host)
+        assertEquals("/code/new", request.cwd)
+        assertEquals("paseo", request.launcher)
+    }
+
+    @Test fun retryAfterAChangedDefaultCannotReuseTheOldDefaultCacheEntry() = changingHosts { service, model ->
+        advanceUntilIdle()
+        service.fail = true
+        service.switchTo("paseo")
+        advanceUntilIdle()
+        assertTrue(model.state.value.hostUnread)
+        model.submit()
+        advanceUntilIdle()
+        assertTrue(service.requests.isEmpty())
+        service.fail = false
+        model.reload()
+        advanceUntilIdle()
+        assertEquals("paseo", model.state.value.runningLauncher?.source)
+        assertEquals(listOf("orca", "paseo", "paseo"), service.reads)
+    }
+
+    @Test fun lateInitialDefaultReadIsDiscardedWhenTheDefaultChanges() = changingHosts(configure = { holdNext = true }) { service, model ->
+        runCurrent()
+        service.switchTo("paseo")
+        service.finishOld.resume(Unit)
+        advanceUntilIdle()
+        assertEquals("paseo", model.state.value.runningLauncher?.source)
+        assertTrue(model.state.value.hostReady)
+        assertEquals(listOf("orca", "paseo"), service.reads)
+    }
+
+    @Test fun aCancelledDefaultReadCannotPopulateTheCacheForALaterSwitch() = changingHosts { service, model ->
+        advanceUntilIdle()
+        service.holdNext = true
+        service.switchTo("paseo")
+        runCurrent()
+        assertTrue(model.state.value.hostLoading)
+        service.switchTo("orca")
+        runCurrent()
+        service.finishOld.resume(Unit)
+        advanceUntilIdle()
+        assertEquals("orca", model.state.value.runningLauncher?.source)
+        service.switchTo("paseo")
+        advanceUntilIdle()
+        assertEquals(listOf("orca", "paseo", "paseo"), service.reads)
+        assertEquals("paseo", model.state.value.runningLauncher?.source)
+    }
+
+    @Test fun returningToTheOriginalEngineMidSubmitDoesNotStrandTheForm() = changingHosts { service, model ->
+        advanceUntilIdle()
+        model.prompt("Still here")
+        service.holdNext = true
+        service.switchTo("paseo")
+        model.submit()
+        runCurrent()
+        service.switchTo("orca")
+        runCurrent()
+        service.finishOld.resume(Unit)
+        advanceUntilIdle()
+        assertTrue(model.state.value.hostReady)
+        assertFalse(model.state.value.starting)
+        assertTrue(service.requests.isEmpty())
+        model.submit()
+        advanceUntilIdle()
+        assertEquals("Still here", service.requests.single().prompt)
+    }
+
+    @Test fun anImmediateTapCannotSilentlyDropTheChosenModel() = changingHosts { service, model ->
+        advanceUntilIdle()
+        model.pickModel("model-orca")
+        service.switchTo("paseo")
+        model.submit()
+        advanceUntilIdle()
+        assertTrue(service.requests.isEmpty())
+        assertTrue(model.state.value.hostReady)
+        assertFalse(model.state.value.starting)
+        model.pickModel("model-paseo")
+        model.submit()
+        advanceUntilIdle()
+        assertEquals("model-paseo", service.requests.single().model)
+    }
+
+    @Test fun aRefreshFailureAfterCreatingAWorktreeKeepsTheCheckoutForRetry() = changingHosts(configure = { worktree = CompletableDeferred() }) { service, model ->
+        advanceUntilIdle()
+        model.prompt("Keep the draft")
+        model.inWorktree(true)
+        model.submit()
+        runCurrent()
+        assertEquals(1, service.created)
+        service.fail = true
+        service.switchTo("paseo")
+        requireNotNull(service.worktree).complete(WorktreeAdded("/code/created"))
+        advanceUntilIdle()
+        assertTrue(service.requests.isEmpty())
+        assertTrue(model.state.value.hostUnread)
+        service.fail = false
+        model.reload()
+        advanceUntilIdle()
+        model.submit()
+        advanceUntilIdle()
+        assertEquals(1, service.created)
+        assertEquals("/code/created", service.requests.single().cwd)
+        assertEquals("Keep the draft", service.requests.single().prompt)
+    }
+
     private class Store(private val launcher: String) : AgentCreationStore {
         override suspend fun lastMachine(scope: String) = "box"
         override suspend fun defaults(scope: String, machine: String) = AgentDefaults("/code/remembered", launcher)

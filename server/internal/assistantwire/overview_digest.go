@@ -55,6 +55,16 @@ const (
 	OverviewLifecycleUnset            OverviewLifecycleState = "unset"
 )
 
+// OverviewNamedClusters reports whether any grouping axis contains a named cluster.
+type OverviewNamedClusters string
+
+const (
+	// OverviewNamedClustersPresent means at least one axis has a named group, including project history.
+	OverviewNamedClustersPresent OverviewNamedClusters = "present"
+	// OverviewNamedClustersNone means every item is ungrouped on all three axes.
+	OverviewNamedClustersNone OverviewNamedClusters = "none"
+)
+
 // OverviewDigest is the whole answer of GET /api/v1/assistant/overview-digest. Every field is omitempty so an
 // older client or a newer manager rolling back keeps parsing the parts it knows.
 type OverviewDigest struct {
@@ -66,9 +76,9 @@ type OverviewDigest struct {
 	TopN []OverviewPriorityItem `json:"top_n,omitempty"`
 	// Clusters are the theme groups on Axis, ordered by urgency then key.
 	Clusters []OverviewCluster `json:"clusters,omitempty"`
-	// HasNamedClusters reports whether any axis has a group other than Ungrouped, including closed items.
-	// Older managers only report the requested axis.
-	HasNamedClusters *bool `json:"has_named_clusters,omitempty"`
+	// NamedClusters reports whether any axis has a group other than Ungrouped, including closed items.
+	// Older managers omit it, leaving the zero value as unknown.
+	NamedClusters OverviewNamedClusters `json:"named_clusters,omitempty"`
 	// Totals are the population counts behind the digest.
 	Totals *OverviewDigestTotals `json:"totals,omitempty"`
 }

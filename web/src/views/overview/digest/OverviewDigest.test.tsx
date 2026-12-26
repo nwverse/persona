@@ -288,9 +288,9 @@ describe("OverviewDigest", () => {
     expect(host.querySelector('[data-testid="digest-charts"]')).toBeNull();
   });
 
-  it.each([true, undefined])("keeps a single named project reachable with ungrouped categories (has_named_clusters=%s)", async (hint) => {
+  it.each(["present", undefined])("keeps a single named project reachable with ungrouped categories (named_clusters=%s)", async (coverage) => {
     fetchMock.mockImplementation(async (axis: string) => ({
-      ...ungrouped, axis, has_named_clusters: hint,
+      ...ungrouped, axis, named_clusters: coverage,
       clusters: axis === "project" ? [{ key: "garden", label: "Garden", total: 1, open: 1 }] : ungrouped.clusters,
     }));
     act(() => root.render(<OverviewDigest />));
