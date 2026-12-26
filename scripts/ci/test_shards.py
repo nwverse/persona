@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -423,8 +424,6 @@ class ServerShardCommandTests(unittest.TestCase):
         self.assertIn("streamed to the lane log", text)
 
     def test_race_flag_forwards_cli_race_and_max_procs_caps_concurrency(self):
-        import threading
-
         db = "/tmp/db.json"
         rest_pkgs = [f"example/server/internal/pkg{i:02d}" for i in range(server.REST_BATCH_MIN)]
         all_pkgs = rest_pkgs + ["example/server/internal/db"]
@@ -1039,6 +1038,127 @@ def synth_tree_pids(marker):
 
 
 class ServerProcessGroupReapTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "POSIX signal handling")
+    def test_cancellation_at_each_launch_boundary(self):
+        # Model a signal immediately before, during or after the main thread's warm/list launch.
+        for boundary in ("before", "during", "after"):
+            child = mock.Mock(pid=101)
+            child.poll.return_value = None
+
+            def launch(*args, **kwargs):
+                if boundary == "during":
+                    server.handle_termination_signal(signal.SIGINT, None)
+                    server.handle_termination_signal(signal.SIGTERM, None)
+                    host.kill.assert_not_called()
+                return child
+
+            with self.subTest(boundary=boundary), mock.patch.object(server, "_STOP_SIGNAL", None, create=True), \
+                    mock.patch.object(server, "ACTIVE_GROUPS", {}), mock.patch.object(server, "os") as host, \
+                    mock.patch.object(server.signal, "signal"), mock.patch.object(server, "group_has_members", return_value=False), \
+                    mock.patch.object(server.subprocess, "Popen", side_effect=launch) as popen:
+                host.name = "posix"
+                if boundary != "before":
+                    server.spawn_group(["warm"])
+                if boundary != "during":
+                    server.handle_termination_signal(signal.SIGINT, None)
+                with self.assertRaises(server.concurrent.futures.CancelledError):
+                    server.spawn_group(["queued"])
+                self.assertEqual(popen.call_count, int(boundary != "before"))
+                expected = [] if boundary == "before" else [mock.call(child.pid, signal.SIGTERM)]
+                self.assertEqual(host.killpg.call_args_list, expected)
+                host.kill.assert_called_once_with(host.getpid(), signal.SIGINT)
+                child.wait.assert_not_called()
+                self.assertFalse(server.ACTIVE_GROUPS)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX signal handling")
+    def test_termination_notifies_live_and_starting_workers_before_waiting(self):
+        class InterruptOnDiscard(dict):
+            def pop(self, key, default=None):
+                if key.pid == 100:
+                    server.handle_termination_signal(signal.SIGTERM, None)
+                return super().pop(key, default)
+
+        starting = threading.Event()
+        release = threading.Event()
+        leader_exited = threading.Event()
+        notified = set()
+
+        def launch(command, **kwargs):
+            child = mock.Mock(pid=command[0])
+            child.poll.return_value = None
+            if child.pid == 102:
+                starting.set()
+                self.assertTrue(release.wait(timeout=5))
+            return child
+
+        def send(pid, signum):
+            self.assertEqual(signum, signal.SIGTERM)
+            notified.add(pid)
+            if pid == 101:
+                release.set()  # the other Popen returns only after cancellation begins
+
+        def finish_late_launch():
+            child = server.spawn_group([102])
+            child.poll.return_value = -signal.SIGTERM
+            server.reap_group(child)
+            leader_exited.set()
+
+        def members(pid):
+            self.assertTrue({101, 104} <= notified)
+            return False
+
+        def wait_for_launch(interval):
+            # The late launcher must send TERM itself, before the coordinator's next poll.
+            self.assertTrue(leader_exited.wait(timeout=5))
+            self.assertIn(102, notified)
+
+        with mock.patch.object(server, "_STOP_SIGNAL", None, create=True), \
+                mock.patch.object(server, "ACTIVE_GROUPS", InterruptOnDiscard()), \
+                mock.patch.object(server, "os") as host, mock.patch.object(server.signal, "signal"), \
+                mock.patch.object(server, "group_has_members", side_effect=members) as probe, \
+                mock.patch.object(server.time, "sleep", side_effect=wait_for_launch), \
+                mock.patch.object(server.subprocess, "Popen", side_effect=launch) as popen, \
+                server.concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            host.name = "posix"
+            host.killpg.side_effect = send
+            finished = mock.Mock(pid=100)
+            server.ACTIVE_GROUPS[finished] = False
+            server.spawn_group([101])
+            server.spawn_group([104])
+            late = pool.submit(finish_late_launch)
+            self.assertTrue(starting.wait(timeout=5))
+            queued = pool.submit(server.spawn_group, [103])
+            server._unregister_process(finished)
+            late.result(timeout=5)
+            with self.assertRaises(server.concurrent.futures.CancelledError):
+                queued.result(timeout=5)
+            self.assertEqual(popen.call_count, 3)
+            self.assertCountEqual(host.killpg.call_args_list, [mock.call(pid, signal.SIGTERM) for pid in (101, 102, 104)])
+            self.assertCountEqual(probe.call_args_list, [mock.call(pid) for pid in (101, 102, 104)])
+            self.assertFalse(server.ACTIVE_GROUPS)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX signal handling")
+    def test_unavailable_groups_do_not_block_termination_or_leave_stale_entries(self):
+        children = [mock.Mock(pid=pid) for pid in (101, 102, 103, 104)]
+        for child in children:
+            child.poll.return_value = 0 if child.pid == 101 else None
+
+        def send(pid, signum):
+            if pid == 102:
+                raise PermissionError()
+            if pid == 103:
+                raise ProcessLookupError()
+
+        with mock.patch.object(server, "ACTIVE_GROUPS", dict.fromkeys(children, False)), \
+                mock.patch.object(server.os, "killpg", side_effect=send) as killpg, \
+                mock.patch.object(server, "group_has_members", side_effect=[True, False]), \
+                mock.patch.object(server, "GROUP_TERM_GRACE_SECONDS", 0):
+            server.reap_all_active_groups(signal_context=True)
+            self.assertCountEqual(killpg.call_args_list, [
+                mock.call(102, signal.SIGTERM), mock.call(103, signal.SIGTERM),
+                mock.call(104, signal.SIGTERM), mock.call(104, signal.SIGKILL)])
+            self.assertFalse(server.ACTIVE_GROUPS)
+
     def test_group_runners_unregister_processes_on_normal_completion(self):
         # Finding 3: a process that exits normally must still leave ACTIVE_GROUPS (the finally reap/discard path).
         before = set(server.ACTIVE_GROUPS)
@@ -1074,9 +1194,7 @@ class ServerProcessGroupReapTests(unittest.TestCase):
                     server.reap_group(process)
 
     def test_signal_context_reap_does_not_block_on_a_held_registry_lock(self):
-        # Finding 2 regression: simulate the signal handler interrupting the main thread while it owns the plain,
-        # non-reentrant ACTIVE_GROUPS_LOCK. The signal-context snapshot and discard must use non-blocking lock
-        # attempts (or an unlocked copy) and still reap every group instead of deadlocking.
+        # Simulate the signal handler interrupting the main thread while it already owns the registry lock.
         if server.os.name != "posix":
             self.skipTest("process-group reaping is POSIX-only")
         with tempfile.TemporaryDirectory(prefix="shard-signal-lock-") as directory:
