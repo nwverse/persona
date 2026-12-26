@@ -803,6 +803,8 @@ class GoDependenciesTests(unittest.TestCase):
         readers = [("the library", cbp.zstd)] if cbp.zstd is not None else []
         if shutil.which("zstd"):
             readers.append(("the command", None))
+        if not readers:
+            self.skipTest("needs Python 3.14 or the zstd command")
         return readers
 
     @unittest.skipUnless(shutil.which("go"), "needs go")

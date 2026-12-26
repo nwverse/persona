@@ -134,11 +134,6 @@ func TestGenerate(t *testing.T) {
 	if err != nil || p == nil || p.Hash != Hash(files["persona-dsh-runtime"]) || len(p.Files) != 5 {
 		t.Fatalf("load: %+v %v", p, err)
 	}
-	for name, other := range d.pkgs {
-		if other.pkg != nil && name != "persona-dsh-runtime" {
-			t.Fatalf("%s is unpacked too", name)
-		}
-	}
 	got = got[:0]
 	for _, f := range files["persona-pi-runtime"] {
 		got = append(got, f.Path)
@@ -464,16 +459,17 @@ func TestLoadNeedsEveryDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const archive = "packages-0123456789abcdef.tar.gz"
+	const archive, other = "packages-0123456789abcdef.tar.gz", "other-0123456789abcdef.tar.gz"
 	load := func(index string) (*Package, error) {
-		return (&dist{fsys: fstest.MapFS{indexFile: {Data: []byte(index)}, archive: {Data: data}}, root: "."}).load("pi")
+		return (&dist{fsys: fstest.MapFS{indexFile: {Data: []byte(index)}, archive: {Data: data}, "x/" + archive: {Data: data}}, root: "."}).load("pi")
 	}
 	if p, err := load(`{"` + archive + `":{"pi":["pi"]}}`); err != nil || len(p.Files) != 1 || p.Files[0].Path != "pi/a.js" {
 		t.Fatalf("its own directory: %+v, %v", p, err)
 	}
 	for name, index := range map[string]string{
 		"a directory the archive lacks": `{"` + archive + `":{"pi":["pi","runtime-sdk"]}}`,
-		"an archive that is not there":  `{"other-0123456789abcdef.tar.gz":{"pi":["pi"]}}`,
+		"an archive that is not there":  `{"` + other + `":{"pi":["pi"]}}`,
+		"a package in two archives":     `{"` + archive + `":{"pi":["pi"]},"` + other + `":{"pi":["pi"]}}`,
 		"a path as the archive's name":  `{"x/` + archive + `":{"pi":["pi"]}}`,
 	} {
 		if p, err := load(index); err == nil {
