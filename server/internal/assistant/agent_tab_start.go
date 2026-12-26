@@ -6,24 +6,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// agentTabNameStart binds a start's naming input to the session and exact placeholder the node answered with. The
-// requested name is only a fallback for an incomplete answer: the node's expected-name recheck remains the authority.
-// A session in Claude's desktop app or an engine runtime (such as T3 Code) has no terminal tab: it gets none to name
-// (nameAgentTabLater skips the empty one); Claude Desktop names its session via agentnaming/desktop_start_naming.go
-// (#13728), and runtimes own their own session titles.
 func agentTabNameStart(machine string, c proto.Session, requested, nameFrom string) assistantwire.AgentTabNameStart {
-	if c.SourceKind == proto.SourceClaudeDesktop || c.SourceKind == proto.SourceRuntime {
-		return assistantwire.AgentTabNameStart{}
-	}
-	return assistantwire.AgentTabNameStart{
-		MachineID: assistantwire.AgentMachineID(machine), SessionID: assistantwire.AgentSessionID(c.SessionID),
-		TabID:           assistantwire.AgentTabID(cmp.Or(c.SlotID, c.TabID)),
-		ExpectedTabName: cmp.Or(c.RenamableTabName(), requested), NameFrom: nameFrom,
-	}
+	return agentnaming.TabNameStart(machine, c, requested, nameFrom)
 }
 
 // Budgets for the detached start-naming job (#15674). Unlike the synchronous agents.tab_name and

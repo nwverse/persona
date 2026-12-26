@@ -304,7 +304,7 @@
       "type": "string",
       "x-enum": "closed",
       "enum": ["binding", "visibility", "order", "limit", "variant", "slot", "entry_variant", "indent"],
-      "description": "A confirmed leaf. Binding adopts the recommended group and host applicability, and seeds visibility when the entry has none. Order, slot and entry_variant are addressed by entry. Limit, variant and indent are addressed by region."
+      "description": "A confirmed or planned leaf. Binding adopts the recommended group and host applicability, and seeds visibility when the entry has none. Order, slot and entry_variant are addressed by entry in legacy confirmations; plan changes address region-level order, limit, variant and indent without an entry ID. Timeline changes use UIPlacementTimelinePlanChange instead."
     },
     "UIPlacementConfirmation": {
       "type": "object",
@@ -329,7 +329,9 @@
         {"$ref": "#/$defs/UIPlacementSetTimelinePosition"},
         {"$ref": "#/$defs/UIPlacementSetTimelineScene"},
         {"$ref": "#/$defs/UIPlacementClearTimelineOverride"},
-        {"$ref": "#/$defs/UIPlacementUndoGroupedAdoption"}
+        {"$ref": "#/$defs/UIPlacementUndoGroupedAdoption"},
+        {"$ref": "#/$defs/UIPlacementApplyPlan"},
+        {"$ref": "#/$defs/UIPlacementTakeOverTimeline"}
       ],
       "x-discriminator": "op",
       "x-enum": "closed",
@@ -475,6 +477,157 @@
         "recommendation_digest": {"type": "string", "minLength": 1}
       }
     },
+    "UIPlacementHost": {
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["web", "ios", "macos", "android", "harmony"],
+      "description": "A supported client host for resolved placement reads."
+    },
+    "UIPlacementMountID": {
+      "type": "string",
+      "x-id": "UIPlacementMountID",
+      "minLength": 1,
+      "description": "An optional mount point within a region when the same region has multiple host entry points with distinct behavior."
+    },
+    "UIPlacementCountRule": {
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["overflow", "content", "truncate", "protected_total", "none"],
+      "description": "How a host applies a region's numeric limit to visible entries."
+    },
+    "UIPlacementResolvedSource": {
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["override", "adopted", "released"],
+      "description": "Which layer produced an entry's resolved placement."
+    },
+    "UIPlacementResolvedEntry": {
+      "type": "object",
+      "description": "One entry in a server-resolved region, ordered in final display order including hidden entries.",
+      "required": ["id", "visibility", "source"],
+      "properties": {
+        "id": {"$ref": "#/$defs/UIPlacementID"},
+        "visibility": {"$ref": "#/$defs/UIPlacementVisibility"},
+        "slot": {"$ref": "#/$defs/UIPlacementSlotID"},
+        "variant": {"$ref": "#/$defs/UIPlacementEntryVariantID"},
+        "source": {"$ref": "#/$defs/UIPlacementResolvedSource"}
+      }
+    },
+    "UIPlacementResolvedBucket": {
+      "type": "object",
+      "description": "One server-resolved region for a host scope, including unadopted released entries, final order and counting rule.",
+      "required": ["scope", "region_id", "count_rule", "entries"],
+      "properties": {
+        "scope": {"$ref": "#/$defs/UIPlacementScope"},
+        "region_id": {"$ref": "#/$defs/UIPlacementRegionID"},
+        "mount": {"$ref": "#/$defs/UIPlacementMountID"},
+        "count_rule": {"$ref": "#/$defs/UIPlacementCountRule"},
+        "limit": {"type": "integer", "minimum": 0, "maximum": 2147483647, "x-go-pointer": true},
+        "variant": {"$ref": "#/$defs/UIPlacementVariantID"},
+        "indent": {"$ref": "#/$defs/UIPlacementIndent"},
+        "entries": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementResolvedEntry"}}
+      }
+    },
+    "UIPlacementPlanSourceKind": {
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["recommendation", "preset"],
+      "description": "Whether a diff plan targets the current recommendation or a named preset."
+    },
+    "UIPlacementPlanSource": {
+      "type": "object",
+      "description": "The target source of a server-computed diff plan.",
+      "required": ["kind"],
+      "properties": {
+        "kind": {"$ref": "#/$defs/UIPlacementPlanSourceKind"},
+        "preset_id": {"$ref": "#/$defs/UIPlacementPresetID"}
+      }
+    },
+    "UIPlacementPlanValue": {
+      "type": "object",
+      "description": "Before or after leaf value in a diff plan change. Carries only the field(s) changed by that item.",
+      "properties": {
+        "visibility": {"$ref": "#/$defs/UIPlacementVisibility"},
+        "slot": {"$ref": "#/$defs/UIPlacementSlotID"},
+        "variant": {"$ref": "#/$defs/UIPlacementVariantID", "description": "The region variant ID when leaf is variant."},
+        "entry_variant": {"$ref": "#/$defs/UIPlacementEntryVariantID", "description": "The entry variant ID when leaf is binding or entry_variant."},
+        "order": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementID"}},
+        "limit": {"type": "integer", "minimum": 0, "maximum": 2147483647, "x-go-pointer": true},
+        "indent": {"$ref": "#/$defs/UIPlacementIndent"}
+      }
+    },
+    "UIPlacementPlanChangeState": {
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["new", "update", "overrides", "dormant"],
+      "description": "Whether applying a planned change adopts a new item, updates the accepted baseline, replaces an explicit override, or activates a dormant unbound choice."
+    },
+    "UIPlacementPlanChange": {
+      "type": "object",
+      "description": "One selectable item in a server-computed diff plan. Clients treat key as an opaque string.",
+      "required": ["key", "region_id", "leaf", "write_scope", "target", "state"],
+      "properties": {
+        "key": {"type": "string", "minLength": 1},
+        "region_id": {"$ref": "#/$defs/UIPlacementRegionID"},
+        "id": {"$ref": "#/$defs/UIPlacementID", "description": "Present for entry-level changes; omitted for region-level order, limit, variant and indent changes."},
+        "leaf": {"$ref": "#/$defs/UIPlacementLeaf"},
+        "write_scope": {"$ref": "#/$defs/UIPlacementScope"},
+        "current": {"$ref": "#/$defs/UIPlacementPlanValue"},
+        "target": {"$ref": "#/$defs/UIPlacementPlanValue"},
+        "state": {"$ref": "#/$defs/UIPlacementPlanChangeState"}
+      }
+    },
+    "UIPlacementTimelinePlanChange": {
+      "type": "object",
+      "description": "One selectable timeline class position change in a server-computed diff plan. Clients treat key as an opaque string.",
+      "required": ["key", "class_id", "write_scope", "target", "state"],
+      "properties": {
+        "key": {"type": "string", "minLength": 1},
+        "class_id": {"$ref": "#/$defs/UIPlacementTimelineClassID"},
+        "write_scope": {"$ref": "#/$defs/UIPlacementScope"},
+        "current": {"$ref": "#/$defs/UIPlacementTimelinePosition"},
+        "target": {"$ref": "#/$defs/UIPlacementTimelinePosition"},
+        "state": {"$ref": "#/$defs/UIPlacementPlanChangeState"}
+      }
+    },
+    "UIPlacementPlan": {
+      "type": "object",
+      "description": "A stateless server-computed diff plan for one client scope against the current recommendation or a named preset. Keys across changes and timeline_changes must be unique within a plan.",
+      "required": ["owner", "revision", "scope", "source", "plan_digest", "changes"],
+      "properties": {
+        "owner": {"$ref": "#/$defs/UIPlacementOwnerRef"},
+        "revision": {"$ref": "#/$defs/UIPlacementRevision"},
+        "scope": {"$ref": "#/$defs/UIPlacementScope"},
+        "source": {"$ref": "#/$defs/UIPlacementPlanSource"},
+        "plan_digest": {"type": "string", "minLength": 1},
+        "changes": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementPlanChange"}},
+        "timeline_changes": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementTimelinePlanChange"}}
+      }
+    },
+    "UIPlacementApplyPlan": {
+      "type": "object",
+      "description": "Batch-exclusive operation applying selected opaque keys from a server-computed diff plan's changes and timeline_changes against its revision and plan_digest.",
+      "required": ["op", "revision", "plan_digest", "scope", "source", "selected"],
+      "properties": {
+        "op": {"const": "apply_plan"},
+        "revision": {"$ref": "#/$defs/UIPlacementRevision"},
+        "plan_digest": {"type": "string", "minLength": 1},
+        "scope": {"$ref": "#/$defs/UIPlacementScope"},
+        "source": {"$ref": "#/$defs/UIPlacementPlanSource"},
+        "selected": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}
+      }
+    },
+    "UIPlacementTakeOverTimeline": {
+      "type": "object",
+      "description": "First operation in a batch that adopts the public timeline from the current effective fold state, optionally keeping inactive choices before following timeline edits.",
+      "required": ["op", "revision", "recommendation_digest"],
+      "properties": {
+        "op": {"const": "take_over_timeline"},
+        "revision": {"$ref": "#/$defs/UIPlacementRevision"},
+        "recommendation_digest": {"type": "string", "minLength": 1},
+        "keep_inactive_choices": {"type": "boolean"}
+      }
+    },
     "UIPlacementPatch": {
       "type": "object",
       "required": ["owner", "revision", "operations"],
@@ -507,7 +660,7 @@
     "UIPlacementRejectCode": {
       "type": "string",
       "x-enum": "closed",
-      "enum": ["invalid_operation", "unknown_operation", "owner_mismatch", "revision_conflict", "recommendation_conflict", "anchor_unavailable"]
+      "enum": ["invalid_operation", "unknown_operation", "owner_mismatch", "revision_conflict", "recommendation_conflict", "anchor_unavailable", "plan_conflict"]
     },
     "UIPlacementRejection": {
       "type": "object",

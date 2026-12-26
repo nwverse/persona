@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/assistant/actionbatchhost"
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
+	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/askvalidation"
@@ -1519,15 +1520,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		sctx, cancel := startContext()
 		defer cancel()
-		// Start with a local placeholder; the model names the returned session in the background.
-		// When targeting an existing to-do, pass its explicit title instead of marking a placeholder.
+		// Start with a local placeholder; when targeting an existing to-do, pass its explicit title instead.
 		title := localTabName(a.Prompt)
 		params := map[string]any{"cwd": a.Cwd, "tab_name": title, "title": title}
-		if explicit := strings.TrimSpace(targetTodo.Title); targetTodo.ID != "" && explicit != "" {
-			params["title"] = explicit
-		} else {
-			params["title_placeholder"] = true
-		}
+		agentnaming.SetStartTitleOrPlaceholder(params, map[bool]string{true: targetTodo.Title}[targetTodo.ID != ""])
 		if len(a.ModelAliases) != 0 {
 			params["model_aliases"] = a.ModelAliases
 		}

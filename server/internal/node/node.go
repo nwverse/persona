@@ -1601,8 +1601,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 	}
 	if p.VisitorBind != "" {
-		if !p.Visitor || p.Guest != nil || p.ResumeSessionID != "" || !(method == "assistant.send" && p.NewSessionID != "" && p.SessionID == "" ||
-			method == "session.start" && p.Host == proto.HostAgy && p.SessionID != "" && p.InPane == "") {
+		if !p.Visitor || p.Guest != nil || p.ResumeSessionID != "" || !(method == "assistant.send" && p.NewSessionID != "" && p.SessionID == "" || method == "session.start" && p.Host == proto.HostAgy && p.SessionID != "" && p.InPane == "") {
 			return nil, nodekit.ErrVisitorMismatch
 		}
 		ctx = nodekit.WithVisitorBinding(ctx, p.VisitorBind)
@@ -2904,6 +2903,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				}
 			}()
 		}
+		requestedHost := p.Host
 		if p.ResumeSessionID != "" && p.Host == "" {
 			resumeCtx, err := n.forkTerminal(n.withResumeHost(ctx, p.ResumeSessionID), p.ResumeSessionID)
 			if err != nil {
@@ -2980,12 +2980,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				return nil, err
 			}
 		}
-		tab := ""
-		if p.TabName != nil {
-			tab = *p.TabName
-		}
+		tab := runtimeextras.DerefString(p.TabName)
 		rp = runtimeStartParams{Cwd: p.Cwd, Prompt: nodekit.TaskFallback(nodekit.TaskFallback(p.Prompt, p.TaskInstructions), p.TaskAttachments), Launcher: p.Launcher, Model: p.Model, PermissionMode: p.PermissionMode,
-			Effort: p.Effort, Title: explicitRuntimeTitle(p.Title, tab, p.TitlePlaceholder), PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Orchestrator: p.Orchestrator, ModelSource: p.ModelSource, WorkspaceID: p.WorkspaceID, DesktopProjectID: p.DesktopProjectID, Resume: p.ResumeSessionID, AgentType: p.AgentType, ClientMsgID: p.ClientMsgID, Images: runtimeImages, RequireLauncher: p.RequireLauncher, DeferMCP: p.DeferMCP}
+			Effort: p.Effort, Title: runtimeextras.ExplicitRuntimeTitle(p.Title, p.TabName, p.TitlePlaceholder), PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Orchestrator: p.Orchestrator, ModelSource: p.ModelSource, WorkspaceID: p.WorkspaceID, DesktopProjectID: p.DesktopProjectID, Resume: p.ResumeSessionID, AgentType: p.AgentType, ClientMsgID: p.ClientMsgID, Images: runtimeImages, RequireLauncher: p.RequireLauncher, DeferMCP: p.DeferMCP}
 		if (isDesktopLauncher(p.Launcher) || isCodexAppLauncher(p.Launcher)) &&
 			strings.TrimSpace(p.Prompt) == "" && strings.TrimSpace(p.TaskAttachments) == "" {
 			// Platform instructions configure a task; they are not a desktop conversation's first message.
@@ -3029,6 +3026,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 			work.runtime, work.runtimeModel = h, cmp.Or(rp.Model, model)
 		}
+		if p.ResumeSessionID == "" && rp.SessionID != "" {
+			if err := n.checkReadonlySessionIDReplayRoute(ctx, p.Host, p.Launcher, p.AgentType, rp.SessionID); err != nil {
+				return nil, err
+			}
+		}
 		if p.VisitorRuntime != "" && (isDesktopLauncher(p.Launcher) || isCodexAppLauncher(p.Launcher) || p.VisitorRuntime == opencodeRuntimeID) {
 			return nil, nodekit.ErrVisitorMismatch
 		}
@@ -3070,8 +3072,20 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				return n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 			}
 		}
-		if err := n.checkStartHost(p.Host); err != nil {
-			return nil, err
+		startHostErr := n.checkStartHost(p.Host)
+		if method == "session.start" && p.ResumeSessionID != "" {
+			if err := n.checkReadonlyResumeHost(requestedHost, p.ResumeSessionID); err != nil {
+				return nil, err
+			}
+		}
+		if startHostErr != nil && !(p.Host == proto.HostAgy && p.ResumeSessionID != "" && runtimeextras.ReadonlyResumeHostMatchesAgy(n.enforcedReadonlyRuntimeOf(p.ResumeSessionID))) {
+			return nil, startHostErr
+		}
+		if method == "session.start" && p.ResumeSessionID != "" {
+			if s, instead, err, handled := n.runtimeResume(withStartHost(ctx, p.Host), rp); handled {
+				res, err := n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
+				return withInstead(res, err, instead)
+			}
 		}
 		ctx = withStartHost(ctx, p.Host)
 		if _, ok := engineRuntimes[n.startKind(ctx)]; ok { // the start's host is a runtime (Paseo): it is its (runtimecontrol.go)

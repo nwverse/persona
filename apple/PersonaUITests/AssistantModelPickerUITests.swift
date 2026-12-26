@@ -61,7 +61,7 @@ final class AssistantModelPickerUITests: XCTestCase {
             change.tap()
             let haiku = app.buttons["assistantModel.claude.haiku"].firstMatch
             let opened = haiku.waitForExistence(timeout: 15)
-            sleep(1) // the sheet settles at its medium height
+            sleep(1) // the sheet settles
             try shot(app, scheme, "3-sheet")
             XCTAssertTrue(opened, "\(scheme): the model sheet does not list Haiku 5.5:\n\(app.debugDescription)")
 
@@ -79,6 +79,53 @@ final class AssistantModelPickerUITests: XCTestCase {
                            "\(scheme): the hub has no new PUT claude/haiku: \((try? mock("model_pick")) ?? [:])")
 
             app.terminate()
+        }
+    }
+
+    /// A folded provider is searchable without opening it. Clearing the query restores manual folds.
+    @MainActor func testSearchAndLauncherDisclosure() throws {
+        for scheme in ["light", "dark"] {
+            _ = try mock("model_pick?reset=1")
+            let app = launch(scheme, english)
+            defer { app.terminate() }
+            let modes = modelButton(app, scheme)
+            modes.tap()
+            let change = changeModel(app)
+            XCTAssertTrue(change.waitForExistence(timeout: 10))
+            change.tap()
+            let opus = app.buttons["assistantModel.claude.opus"].firstMatch
+            XCTAssertTrue(opus.waitForExistence(timeout: 15))
+            let team = app.buttons["assistantModel.team-api.claude-sonnet-5-5"].firstMatch
+            XCTAssertFalse(team.exists)
+            try shot(app, scheme, "folded")
+            let current = app.buttons["assistantModel.launcher.claude"].firstMatch
+            current.tap()
+            XCTAssertTrue(opus.waitForNonExistence(timeout: 5))
+            expand("team-api", in: app)
+            XCTAssertTrue(team.waitForExistence(timeout: 5))
+            expand("sonnetcc", in: app)
+            let unavailable = app.descendants(matching: .any)["assistantModel.unavailable.gpt-direct"].firstMatch
+            XCTAssertTrue(unavailable.waitForExistence(timeout: 5))
+            let original = app.buttons["assistantModel.locked.sonnetcc.original"].firstMatch
+            XCTAssertTrue(reveal(original, app))
+            try shot(app, scheme, "expanded")
+            original.tap()
+            XCTAssertEqual(original.value as? String, "Expanded")
+            original.tap()
+            let search = app.searchFields.firstMatch
+            XCTAssertTrue(search.waitForExistence(timeout: 5))
+            search.tap()
+            search.typeText("sonnet")
+            let sonnet = app.buttons["assistantModel.claude.sonnet"].firstMatch
+            XCTAssertTrue(sonnet.waitForExistence(timeout: 5))
+            XCTAssertTrue(team.exists)
+            XCTAssertTrue(team.label.contains("team-api"))
+            XCTAssertTrue(sonnet.label.contains("claude ·"))
+            try shot(app, scheme, "search")
+            search.buttons.firstMatch.tap()
+            XCTAssertTrue(current.waitForExistence(timeout: 5))
+            XCTAssertFalse(opus.exists)
+            XCTAssertTrue(team.exists)
         }
     }
 
@@ -108,6 +155,7 @@ final class AssistantModelPickerUITests: XCTestCase {
                           "\(scheme): Follow default button missing from missing-launcher card:\n\(app.debugDescription)")
             XCTAssertTrue(followDefault.isEnabled, "\(scheme): Follow default button is disabled")
 
+            expand("runtime", in: app)
             let runtimeDefault = app.buttons["assistantModel.runtime.default"].firstMatch
             XCTAssertTrue(runtimeDefault.waitForExistence(timeout: 10),
                           "\(scheme): runtime Default row missing:\n\(app.debugDescription)")
@@ -175,17 +223,23 @@ final class AssistantModelPickerUITests: XCTestCase {
                 XCTAssertTrue(listed, "\(size)/\(scheme): no Change Model…:\n\(app.debugDescription)")
                 change.tap()
 
+                expand("runtime", in: app)
                 let runtime = app.buttons["assistantModel.runtime.default"].firstMatch
                 XCTAssertTrue(runtime.waitForExistence(timeout: 15),
                               "\(size)/\(scheme): runtime missing; needs MOCK_ASSISTANT_LAUNCHER_FIXTURE=1:\n\(app.debugDescription)")
                 reveal(runtime, app)
                 XCTAssertTrue(runtime.isEnabled, "\(size)/\(scheme): runtime is not eligible")
+                expand("team-api", in: app)
                 let team = app.buttons["assistantModel.team-api.claude-sonnet-4-5"].firstMatch
                 XCTAssertTrue(team.waitForExistence(timeout: 5), "\(size)/\(scheme): team-api missing:\n\(app.debugDescription)")
                 reveal(team, app)
                 XCTAssertTrue(team.isEnabled, "\(size)/\(scheme): team-api is not eligible")
-                let codex = app.descendants(matching: .any)["assistantModel.unavailable.codex-gw"].firstMatch
-                XCTAssertTrue(codex.waitForExistence(timeout: 5), "\(size)/\(scheme): codex-gw missing:\n\(app.debugDescription)")
+                // The shared fixture now offers the managed Codex gateway, subject to engine eligibility.
+                let codex = app.buttons["assistantModel.launcher.codex-gw"].firstMatch
+                XCTAssertTrue(scrollTo(codex, app), "\(size)/\(scheme): codex-gw missing:\n\(app.debugDescription)")
+                expand("codex-gw", in: app)
+                let restriction = app.descendants(matching: .any)["assistantModel.otherEngine.codex-gw"].firstMatch
+                XCTAssertTrue(restriction.waitForExistence(timeout: 5))
                 for words in ["默认", "This time only", "Just Once"] {
                     let match = app.descendants(matching: .any).matching(NSPredicate(
                         format: "label CONTAINS %@ OR value CONTAINS %@", words, words)).firstMatch
@@ -224,6 +278,7 @@ final class AssistantModelPickerUITests: XCTestCase {
             XCTAssertTrue(change.waitForExistence(timeout: 10))
             change.tap()
 
+            expand("codex", in: app)
             let row = app.buttons["assistantModel.codex.gpt-5.5-codex"].firstMatch
             XCTAssertTrue(reveal(row, app))
             row.tap()
@@ -280,6 +335,7 @@ final class AssistantModelPickerUITests: XCTestCase {
             let change = changeModel(app)
             XCTAssertTrue(change.waitForExistence(timeout: 10))
             change.tap()
+            expand("codex", in: app)
             XCTAssertTrue(scrollTo(row, app))
         }
         func submitChoice() {
@@ -347,6 +403,7 @@ final class AssistantModelPickerUITests: XCTestCase {
                 let change = changeModel(app)
                 XCTAssertTrue(change.waitForExistence(timeout: 10))
                 change.tap()
+                expand("codex", in: app)
                 XCTAssertTrue(scrollTo(row, app))
             }
             func openTitlePicker() {
@@ -361,6 +418,7 @@ final class AssistantModelPickerUITests: XCTestCase {
                                                              "assistantModel.openFromTopBar", "Switch model")).firstMatch
                 XCTAssertTrue(entry.waitForExistence(timeout: 5), app.debugDescription)
                 entry.tap()
+                expand("codex", in: app)
                 XCTAssertTrue(scrollTo(row, app))
             }
             func attempts() throws -> [[String: Any]] {
@@ -721,6 +779,12 @@ final class AssistantModelPickerUITests: XCTestCase {
             format: "identifier == %@ OR label BEGINSWITH %@ OR label BEGINSWITH %@",
             "sessionModes.assistantModel", "Change Model", "更改模型")) // i18n-ignore: en/zh-Hans menu titles
             .firstMatch
+    }
+
+    @MainActor private func expand(_ launcher: String, in app: XCUIApplication) {
+        let header = app.buttons["assistantModel.launcher.\(launcher)"].firstMatch
+        XCTAssertTrue(reveal(header, app), "Missing launcher \(launcher):\n\(app.debugDescription)")
+        if header.value as? String != "Expanded" { header.tap() }
     }
 
     /// Drags the sheet's list until `row` exists, for up to 15 s. The list makes its rows lazily, so a row below the

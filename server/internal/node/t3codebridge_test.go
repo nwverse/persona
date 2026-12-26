@@ -50,7 +50,6 @@ type fakeT3Code struct {
 	allDefault  map[string]any // settings.json defaultModelSelection (setAllProjectsDefault)
 	startModels []string       // "<project> <instance>/<model>"
 	launches    []string       // "<how> <instance>/<model> <options> <runtimeMode>/<interactionMode>"
-	titles      []string       // "<how> <title>[ generate]"
 
 	// Full-access sign-in used when TestT3CodeBridgeSessionsAndOperations stops full-access thr-1.
 	clients   map[string]string
@@ -311,11 +310,6 @@ func (f *fakeT3Code) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		f.launches = append(f.launches, how+" "+ran+" "+cmp.Or(strings.Join(opts, ","), "-")+" "+mode+"/"+interaction)
-		titleLine := how + " " + fmt.Sprint(args["title"])
-		if gen, _ := args["generateTitle"].(bool); gen {
-			titleLine += " generate"
-		}
-		f.titles = append(f.titles, titleLine)
 		writeT3Tool(w, msg.ID, map[string]any{"threadId": t3codeFakeLaunched, "projectId": args["projectId"], "runId": "run-10", "status": "starting",
 			"modelSelection": map[string]any{"instanceId": instance, "model": model}})
 	default:
@@ -478,7 +472,7 @@ func (f *fakeT3Code) cli(_ context.Context, stdin string, args ...string) ([]byt
 		f.sends = append(f.sends, args[3]+" "+stdin)
 		return json.Marshal(map[string]any{"threadId": args[3], "status": "started", "delivery": "started"})
 	case strings.HasPrefix(joined, "thread start --json "):
-		rest, flags, opts, gen := args[3:], map[string]string{}, []string{}, false
+		rest, flags, opts := args[3:], map[string]string{}, []string{}
 		for len(rest) > 2 && strings.HasPrefix(rest[0], "--") {
 			if v, ok := strings.CutPrefix(rest[0], "--title="); ok {
 				flags["--title"], rest = v, rest[1:]
@@ -486,7 +480,7 @@ func (f *fakeT3Code) cli(_ context.Context, stdin string, args ...string) ([]byt
 			}
 			switch rest[0] {
 			case "--generate-title":
-				gen, rest = true, rest[1:]
+				rest = rest[1:]
 				continue
 			case "--option":
 				opts = append(opts, rest[1])
@@ -502,11 +496,6 @@ func (f *fakeT3Code) cli(_ context.Context, stdin string, args ...string) ([]byt
 		}
 		opts = append(opts, defOpts...)
 		f.launches = append(f.launches, "cli "+ran+" "+cmp.Or(strings.Join(opts, ","), "-")+" full-access/default")
-		titleLine := "cli " + flags["--title"]
-		if gen {
-			titleLine += " generate"
-		}
-		f.titles = append(f.titles, titleLine)
 		f.starts = append(f.starts, project+" "+stdin)
 		return json.Marshal(map[string]any{"threadId": cmp.Or(f.startID, "thr-new"), "projectId": project, "runId": "run-9"})
 	}

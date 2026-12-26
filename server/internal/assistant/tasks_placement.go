@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
+	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launch"
@@ -827,9 +828,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 	}
 	params["cwd"], params["prompt"], params["tab_name"] = t.Cwd, basePrompt, localTabName(t.Title)
-	if title := strings.TrimSpace(t.Title); title != "" {
-		params["title"] = title
-	}
+	agentnaming.SetExplicitStartTitle(params, t.Title)
 	startID := taskStartIDPrefix + newStartSessionID()
 	if t.startAttempt != nil {
 		startID = taskStartIDPrefix + string(t.startAttempt.Key)
