@@ -76,6 +76,7 @@ func (h handoff) bounded() handoff {
 func (h handoff) render(zone *time.Location, text, agent string) string {
 	hp := prompts.MainHandoff{FromID: h.From, Summary: h.Summary, Recent: h.turns(), Text: text}
 	local := h.Until.In(zone)
+	// i18n-ignore: a model reads it inside prompts/assistant/main_handoff, which is in the same words
 	hp.Until = fmt.Sprintf("%d月%d日 %02d:%02d", local.Month(), local.Day(), local.Hour(), local.Minute())
 	if agent == agentprompt.Antigravity {
 		if ordered, ok := agentprompt.WorkflowCommand(text); ok {

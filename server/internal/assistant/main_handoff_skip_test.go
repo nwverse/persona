@@ -3,11 +3,13 @@
 package assistant
 
 import (
+	"context"
 	"encoding/json"
 	"reflect"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -43,6 +45,17 @@ func TestDirectionHandoffAsksToSkipTheBackgroundRounds(t *testing.T) {
 	mainHandoffCheck(t, asked[1]["skip_background"] == true && asked[1]["session_id"] == "conv1", "on, the handoff is asked to skip the background rounds: %+v", asked[1])
 }
 
+const mainHandoffKey = "assistant.main_handoff"
+
+func leaveMainHandoff(ctx context.Context, s *Service, h mainHandoff) error {
+	return s.store().PutSetting(ctx, mainHandoffKey, h)
+}
+
+// leftMainHandoff is what is stored for the next main conversation.
+func leftMainHandoff(t *testing.T, s *Service) mainHandoff {
+	return grouptest.Read[mainHandoff](t, s.store(), mainHandoffKey)
+}
+
 // mainchat keeps its own record of a handoff; a segment switch and a direction's replacement read the root's. Both are
 // stored and answered by nodes under the same fields: one that only the other has would be dropped on the way through.
 func TestMainHandoffRecordsShareTheirFields(t *testing.T) {
@@ -75,9 +88,7 @@ func TestSupersededMainStartKeepsTheNewerSelection(t *testing.T) {
 	mustDo(t, err)
 	before := leftMainHandoff(t, s)
 	f.mu.Lock()
-	f.beforeAssistantSend = func() {
-		setSettings(t, s, func(v *Settings) { v.Main, v.MainMachineID = "chosen", "server" })
-	}
+	f.beforeAssistantSend = func() { setSettings(t, s, func(v *Settings) { v.Main, v.MainMachineID = "chosen", "server" }) }
 	f.mu.Unlock()
 	_, err = s.mainConversation().Start(ctx, StartParams{Text: "Continue"})
 	mustDo(t, err)

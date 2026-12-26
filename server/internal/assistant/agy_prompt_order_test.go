@@ -123,7 +123,7 @@ func TestAgyMainSendKeepsWorkflowCommandBeforeHandoff(t *testing.T) {
 	s.originSet(ctx, "server", "main-empty", OriginUser, "", "")
 	send := func(text string) string {
 		t.Helper()
-		if err := leaveMainHandoff(ctx, s, mainHandoff{From: "old-main", For: "main-empty", MachineID: "server", Summary: "old work", Until: time.Now().UTC()}); err != nil {
+		if err := s.store().PutSetting(ctx, "assistant.main_handoff", mainHandoff{From: "old-main", For: "main-empty", MachineID: "server", Summary: "old work", Until: time.Now().UTC()}); err != nil {
 			t.Fatal(err)
 		}
 		out, err := s.SendParams(ctx, SendParams{MachineID: "server", SessionID: "main-empty", Human: true,

@@ -218,21 +218,6 @@ func logicalSummaryTestTimeout(t *testing.T, d time.Duration) {
 	t.Cleanup(func() { logicalSummaryTimeout = old })
 }
 
-const mainHandoffKey = "assistant.main_handoff"
-
-// leaveMainHandoff stores h as what the old main conversation left.
-func leaveMainHandoff(ctx context.Context, s *Service, h mainHandoff) error {
-	return s.store().PutSetting(ctx, mainHandoffKey, h)
-}
-
-// leftMainHandoff is what is stored for the next main conversation.
-func leftMainHandoff(t *testing.T, s *Service) (h mainHandoff) {
-	t.Helper()
-	_, err := s.store().Setting(t.Context(), mainHandoffKey, &h)
-	mustDo(t, err)
-	return h
-}
-
 func logicalSummaryTestHandoff() mainHandoff {
 	h := mainHandoff{}
 	h.Recent = append(h.Recent, struct {

@@ -295,6 +295,7 @@ func TestMainAutoRotateCommitRefusesInputWithNoDelivery(t *testing.T) {
 	f.setSessions("server", row)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	mustDo(t, leaveMainHandoff(ctx, s, mainHandoff{From: "older"}))
 	result := make(chan error, 1)
 	go func() {
 		_, err := s.mainConversation().RotateIfIdle(ctx, now, &mainchat.RotationHistory{})
@@ -316,7 +317,7 @@ func TestMainAutoRotateCommitRefusesInputWithNoDelivery(t *testing.T) {
 			t.Errorf("input refusal = %d %s", rec.Code, rec.Body)
 		}
 	}
-	if err := <-result; !errors.Is(err, writeErr) || s.settings(ctx).Main != row.SessionID || s.isArchived(row.SessionID) || leftMainHandoff(t, s).From != "" {
+	if err := <-result; !errors.Is(err, writeErr) || s.settings(ctx).Main != row.SessionID || s.isArchived(row.SessionID) || leftMainHandoff(t, s).From != "older" {
 		t.Fatalf("failed transaction left a partial rotation: %v", err)
 	}
 	if p, err := s.SendParams(ctx, message); err != nil || p["text"] != "Retry me" {

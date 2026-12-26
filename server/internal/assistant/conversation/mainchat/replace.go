@@ -168,5 +168,6 @@ func (c *Chat) putAway(ctx context.Context, away Former) error {
 
 func (c *Chat) renameFormer(ctx context.Context, away Former) {
 	local := away.until.In(c.core.Location(ctx))
+	// i18n-ignore: the title every main conversation put away so far is stored under; the move keeps its words
 	c.archive.Rename(away.machine, away.session, fmt.Sprintf("旧主对话 · 至 %d月%d日", local.Month(), local.Day()))
 }
