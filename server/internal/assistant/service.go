@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
-	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/clubagentread"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistant/convattention"
@@ -321,9 +320,8 @@ type Service struct {
 	// trans reaches the transcription contributions: the extensions' when they offer it (SetExtensions); nil: none
 	// (tests).
 	trans              exttranscribe.Transcribers
-	transcriptionReady transcriptionReadiness
-	dictationReady     dictationReadiness
-	dictationComp      dictationSocketRef // the dictation socket, made on first use (sockets.go)
+	transcriptionReady exttranscribe.Ready // whether a meeting and dictation can use them (meeting_transcription_settings.go)
+	dictationComp      dictationSocketRef  // the dictation socket, made on first use (sockets.go)
 	// heard is told when the owner speaks in a conversation (extensions.go ownerHeard): the extensions' when they
 	// listen; nil: none.
 	heard ownerHeard
@@ -2076,7 +2074,9 @@ func (s *Service) SessionsChanged(ctx context.Context, d DeviceSessions) {
 	s.directionTreeSessions(d)          // an Agent of the direction tree may have moved (direction_tree.go)
 	s.agentNaming().SessionsChanged(d)
 	s.autoFresh().ObserveCompactions(d.MachineID, d.Sessions)
-	channelpace.RecheckOwnershipSessions(ctx, handlerHost{s}, d.MachineID, d.Sessions)
+	if ids := s.noteNodeSessionsOwned(d.MachineID, d.Sessions); len(ids) > 0 {
+		s.larkModule().AskSessionVerified(d.MachineID, ids)
+	}
 }
 func randomHex(n int) string {
 	b := make([]byte, n)

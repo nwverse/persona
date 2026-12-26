@@ -998,6 +998,8 @@ data class Session(
     @SerialName("driver") val driver: DriverDescriptorWire? = null,
     /** The Orca bot that owns this session, when the hub stamps it (#42034); null for every other session and older hubs. */
     @SerialName("bot") val bot: SessionBot? = null,
+    /** The runtime explicitly marked this turn unread again, even if the phone saw it before. */
+    @SerialName("runtime_marked_unread") val runtimeMarkedUnread: Boolean = false,
     /** Read-only history returned by /info. Local to an open page, never a list row or a wire flag. */
     @Transient val unlisted: Boolean = false,
 ) {

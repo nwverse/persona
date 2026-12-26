@@ -259,7 +259,6 @@ func swapBotmuxSeams(t *testing.T, svc engineport.Botmux, ok bool) {
 	t.Helper()
 	oldSvc := botmuxServiceFor
 	oldBin := botmuxBin
-	oldNew := newBotmux
 	botmuxServiceFor = func() (engineport.Botmux, bool) { return svc, ok }
 	botmuxBin = func() string {
 		if !ok || svc == nil {
@@ -267,13 +266,7 @@ func swapBotmuxSeams(t *testing.T, svc engineport.Botmux, ok bool) {
 		}
 		return svc.FindBin()
 	}
-	newBotmux = func(bin string, logf func(string, ...any)) host.Host {
-		if !ok || svc == nil {
-			return nil
-		}
-		return svc.OpenHost(bin, logf)
-	}
-	t.Cleanup(func() { botmuxServiceFor, botmuxBin, newBotmux = oldSvc, oldBin, oldNew })
+	t.Cleanup(func() { botmuxServiceFor, botmuxBin = oldSvc, oldBin })
 }
 
 // nodeHostsFor mounts botmux only when the switch wants it and the port supplies a binary and host.
@@ -471,9 +464,9 @@ func TestBotmuxSessionNoticeAndCaps(t *testing.T) {
 func TestBotmuxDeliveryRefusalSeams(t *testing.T) {
 	base := fmt.Errorf("%w: botmux refused", host.ErrNotDelivered)
 
-	oldKind := botmuxOwnerRefusalKind
-	botmuxOwnerRefusalKind = func(error) (string, bool) { return engineport.BotmuxCodeOwnerMismatch, true }
-	t.Cleanup(func() { botmuxOwnerRefusalKind = oldKind })
+	swapBotmuxSeams(t, &bmxService{
+		refusalKind: func(error) (string, bool) { return engineport.BotmuxCodeOwnerMismatch, true },
+	}, true)
 	r := deliveryRefusal(base)
 	var re *rpc.Error
 	if !errors.As(r, &re) || re.Code != notDelivered {
@@ -485,10 +478,9 @@ func TestBotmuxDeliveryRefusalSeams(t *testing.T) {
 		t.Fatalf("reason data = %v", data)
 	}
 
-	botmuxOwnerRefusalKind = func(error) (string, bool) { return "", false }
-	oldDown := botmuxDaemonDown
-	botmuxDaemonDown = func(error) (string, string, bool) { return "cli_test_app", "daemon offline", true }
-	t.Cleanup(func() { botmuxDaemonDown = oldDown })
+	swapBotmuxSeams(t, &bmxService{
+		daemonDown: func(error) (string, string, bool) { return "cli_test_app", "daemon offline", true },
+	}, true)
 	if r := deliveryRefusal(base); r == nil {
 		t.Fatal("daemon-down error must become a refusal")
 	}

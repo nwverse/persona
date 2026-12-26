@@ -36,7 +36,7 @@ func (n *Node) sampleMetrics(ctx context.Context) {
 		if procs, ok := claudeProcessCount(); ok { // nil off Linux: the hub then skips its process cap, never reads zero
 			s.ClaudeProcs = &procs
 		}
-		s.Problems, s.Disks = n.machineProblems(start), n.machineDisks() // local health and writable disks
+		s.Problems, s.Disks = n.health.Problems(start, n.home, n.dir, n.logf), n.health.Disks() // local health and writable disks
 		s.RuntimePools = n.runtimes.runtimePools()
 		s.FrameGateBackpressure = n.termManager().FrameGateBackpressureSample() // lock-free local terminal totals
 		took += time.Since(start)

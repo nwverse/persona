@@ -18,8 +18,6 @@ import (
 // in machineops/doctor (CodexHooksFileIssues); this file owns the Codex registry,
 // remote app-servers and the bounded home index probe.
 
-const codexHooksCheckName = doctor.CodexHooksCheckName
-
 // The check is optional only when no Codex home is discovered. Doctor never installs or trusts hooks.
 func (n *Node) codexHooksCheckIn(ctx context.Context, lang i18n.Lang) (DoctorCheck, bool) {
 	homes := n.codexInventory().Homes
@@ -34,7 +32,7 @@ func (n *Node) codexHooksCheckIn(ctx context.Context, lang i18n.Lang) (DoctorChe
 		}
 		r.mu.Unlock()
 	}
-	c := DoctorCheck{Name: codexHooksCheckName, Status: DoctorOK, Items: []string{}}
+	c := DoctorCheck{Name: doctor.CodexHooksCheckName, Status: DoctorOK, Items: []string{}}
 	localOnly := len(homes) == 0
 	if localOnly {
 		homes = []string{n.codexHome()}
@@ -61,7 +59,7 @@ func (n *Node) codexHooksCheckIn(ctx context.Context, lang i18n.Lang) (DoctorChe
 		}
 		c.Items = append(c.Items, issues...)
 	}
-	ctx, cancel := context.WithTimeout(ctx, doctorDialTimeout)
+	ctx, cancel := context.WithTimeout(ctx, doctor.DoctorDialTimeout)
 	defer cancel()
 	for _, remote := range remotes {
 		entries, err := remote.codexHooksTrust(ctx)
@@ -90,11 +88,11 @@ func (n *Node) codexHooksCheckIn(ctx context.Context, lang i18n.Lang) (DoctorChe
 func codexHooksCheckFromNode(sock, home string) func(context.Context, i18n.Lang) (DoctorCheck, bool) {
 	return func(ctx context.Context, lang i18n.Lang) (DoctorCheck, bool) {
 		if _, err := os.Stat(sock); err == nil {
-			dctx, cancel := context.WithTimeout(ctx, doctorDialTimeout)
+			dctx, cancel := context.WithTimeout(ctx, doctor.DoctorDialTimeout)
 			defer cancel()
 			if line, err := nodeclient.DialAt(dctx, sock, sockRequest{Kind: "codex_hooks", Locale: string(lang)}); err == nil {
 				var c DoctorCheck
-				if json.Unmarshal(line, &c) == nil && c.Name == codexHooksCheckName {
+				if json.Unmarshal(line, &c) == nil && c.Name == doctor.CodexHooksCheckName {
 					return c, true
 				}
 			}

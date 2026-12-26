@@ -164,10 +164,10 @@ func classifyComposerWorkspace(ctx context.Context, o *Host, w orcart.Worktree) 
 	return w, nil
 }
 
-func FolderWorkspace(w orcart.Worktree) bool { return FolderKind(w.WorkspaceKind) }
+func FolderWorkspace(w orcart.Worktree) bool { return folderKind(w.WorkspaceKind) }
 
-// FolderKind: a workspace of this kind is a folder, not a Git worktree.
-func FolderKind(kind string) bool { return kind == "folder" || kind == "folder-workspace" }
+// folderKind: a workspace of this kind is a folder, not a Git worktree.
+func folderKind(kind string) bool { return kind == "folder" || kind == "folder-workspace" }
 
 func composerCapabilities(ctx context.Context, o *Host) ([]string, error) {
 	st, err := o.c.Probe(ctx)
@@ -362,7 +362,7 @@ func (resolve Composer) Create(ctx context.Context, kind, id string, raw json.Ra
 		if _, err = rand.Read(seed[:]); err != nil {
 			return res, err
 		}
-		name = GeneratedNames[int(seed[0])%len(GeneratedNames)]
+		name = generatedNames[int(seed[0])%len(generatedNames)]
 	}
 	if len(name) > maxBranch || strings.ContainsAny(name, "/\\\r\n\x00") || name == "." || name == ".." {
 		return res, composerError(ctx, "name_invalid")

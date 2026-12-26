@@ -27,10 +27,10 @@ type recentStartEntry struct {
 	expiresAt time.Time
 }
 
-// RecentStarts retains newly started assistant conversations in memory for a short
-// TTL so GET /api/v1/assistant and fleet.sessions publication include them even while
-// a node's initial sessions.list is delayed. Real node rows always take precedence
-// and clear the temporary entry.
+// RecentStarts retains newly started conversations and coding Agent sessions in memory
+// for a short TTL so GET /api/v1/assistant, agents_list, agent_read, and fleet.sessions
+// include them even while a node's sessions.list lags or is incomplete. Real node rows
+// always take precedence and clear the temporary entry.
 type RecentStarts struct {
 	mu  sync.Mutex
 	by  map[recentStartKey]recentStartEntry
@@ -63,10 +63,21 @@ func (r *RecentStarts) NextExpiry() time.Time {
 	return earliest
 }
 
-// Record stores a newly started conversation for machine until ttl elapses or the
-// node lists it.
+// Record stores a newly started assistant conversation for machine until ttl elapses
+// or the node lists it. Non-assistant rows are ignored; callers recording work Agent
+// starts use RecordSession.
 func (r *RecentStarts) Record(machine string, row proto.Session, now time.Time) {
-	if r == nil || machine == "" || row.SessionID == "" || !row.Assistant || row.IsDeleted() {
+	if !row.Assistant {
+		return
+	}
+	r.RecordSession(machine, row, now)
+}
+
+// RecordSession stores any newly started non-deleted session (assistant conversation
+// or coding Agent) for machine until ttl elapses, the node lists it (including by
+// alias), or it is explicitly forgotten.
+func (r *RecentStarts) RecordSession(machine string, row proto.Session, now time.Time) {
+	if r == nil || machine == "" || row.SessionID == "" || row.IsDeleted() {
 		return
 	}
 	row.MachineID = machine
@@ -88,7 +99,8 @@ func (r *RecentStarts) Record(machine string, row proto.Session, now time.Time) 
 	r.ver.Add(1)
 }
 
-// Lookup returns a non-expired newly started conversation for machine and sid.
+// Lookup returns a non-expired newly started conversation for machine and sid,
+// matching either the primary SessionID or a unique session alias.
 func (r *RecentStarts) Lookup(machine, sid string, now time.Time, sameMachine func(string, string) bool) (proto.Session, bool) {
 	if r == nil || machine == "" || sid == "" {
 		return proto.Session{}, false
@@ -99,35 +111,46 @@ func (r *RecentStarts) Lookup(machine, sid string, now time.Time, sameMachine fu
 		return proto.Session{}, false
 	}
 	r.pruneLocked(now)
+	var aliasRow proto.Session
+	aliasMatches := 0
 	for k, e := range r.by {
-		if k.session != sid {
+		if k.machine != machine && (sameMachine == nil || !sameMachine(k.machine, machine)) {
 			continue
 		}
-		if k.machine == machine || (sameMachine != nil && sameMachine(k.machine, machine)) {
+		if k.session == sid || e.row.SessionID == sid {
 			row := e.row
 			row.MachineID = machine
 			return row, true
 		}
+		if proto.SessionNamesID(e.row, sid) {
+			aliasRow = e.row
+			aliasMatches++
+		}
+	}
+	if aliasMatches == 1 {
+		aliasRow.MachineID = machine
+		return aliasRow, true
 	}
 	return proto.Session{}, false
 }
 
-// Forget removes one session (for example when deleted or archived).
-func (r *RecentStarts) Forget(machine, sid string) {
+// Forget removes any retained session for machine matching sid by primary ID or alias.
+// An optional sameMachine predicate matches canonical/aliased machine IDs.
+func (r *RecentStarts) Forget(machine, sid string, sameMachine ...func(string, string) bool) {
 	if r == nil || sid == "" {
 		return
 	}
+	var matchMachine func(string, string) bool
+	if len(sameMachine) > 0 {
+		matchMachine = sameMachine[0]
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if machine != "" {
-		if _, ok := r.by[recentStartKey{machine: machine, session: sid}]; ok {
-			delete(r.by, recentStartKey{machine: machine, session: sid})
-			r.ver.Add(1)
+	for k, e := range r.by {
+		if machine != "" && k.machine != machine && (matchMachine == nil || !matchMachine(k.machine, machine)) {
+			continue
 		}
-		return
-	}
-	for k := range r.by {
-		if k.session == sid {
+		if k.session == sid || proto.SessionNamesID(e.row, sid) {
 			delete(r.by, k)
 			r.ver.Add(1)
 		}
@@ -135,8 +158,8 @@ func (r *RecentStarts) Forget(machine, sid string) {
 }
 
 // Merge appends any non-expired newly started rows for machine that are absent from
-// list, and drops entries that are now present in list. When sameMachine is nil,
-// exact machine string equality is used.
+// list, and drops entries that are now present in list (by primary ID or alias on
+// either side). When sameMachine is nil, exact machine string equality is used.
 func (r *RecentStarts) Merge(machine string, list []proto.Session, now time.Time, sameMachine func(string, string) bool) []proto.Session {
 	if r == nil || machine == "" {
 		return list
@@ -153,6 +176,11 @@ func (r *RecentStarts) Merge(machine string, list []proto.Session, now time.Time
 	listed := make(map[string]bool, len(list))
 	for i := range list {
 		listed[list[i].SessionID] = true
+		for _, alias := range list[i].Aliases() {
+			if alias != "" {
+				listed[alias] = true
+			}
+		}
 	}
 	var add []proto.Session
 	for k, e := range r.by {
@@ -163,7 +191,16 @@ func (r *RecentStarts) Merge(machine string, list []proto.Session, now time.Time
 		if !match {
 			continue
 		}
-		if listed[k.session] {
+		alreadyListed := listed[k.session] || (e.row.SessionID != "" && listed[e.row.SessionID])
+		if !alreadyListed {
+			for _, alias := range e.row.Aliases() {
+				if alias != "" && listed[alias] {
+					alreadyListed = true
+					break
+				}
+			}
+		}
+		if alreadyListed {
 			delete(r.by, k)
 			r.ver.Add(1)
 			continue

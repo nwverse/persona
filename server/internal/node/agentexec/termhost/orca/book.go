@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
@@ -20,11 +21,11 @@ import (
 // needs once Orca no longer lists it. Kept in the node's private cache folder, so a node that restarts gives every
 // chat the id it had and keeps listing the chats closed in Orca.
 const (
-	// BookMax bounds the book: the chats listed last.
-	BookMax = 300
-	// ClosedMax and ClosedWindow bound the closed chats listed: the latest 80 of the last 7 days.
-	ClosedMax    = 80
-	ClosedWindow = 7 * 24 * time.Hour
+	// bookMax bounds the book: the chats listed last.
+	bookMax = 300
+	// closedMax and closedWindow bound the closed chats listed: the latest 80 of the last 7 days.
+	closedMax    = 80
+	closedWindow = 7 * 24 * time.Hour
 	// StartPrefix starts the Orca session id of a chat Persona started: the rest is its id.
 	StartPrefix = "persona-"
 )
@@ -118,8 +119,17 @@ func (b *Book) KeepBotQuestions(kept []orcawire.BotQuestion) {
 	b.questions = raw
 }
 
-// PersonaID is the Persona session id of a chat the book has no entry for.
-func PersonaID(orca, agent, provider string) string {
+// StartID validates a requested Persona chat session id for Orca chat start, falling back to fallback when the
+// requested id is not a valid runtime id or cannot form a valid prefixed Orca chat id.
+func StartID(requested string, fallback func() string) string {
+	if !runtimeID.MatchString(requested) || !orcahost.ValidChatID(StartPrefix+requested) {
+		return fallback()
+	}
+	return requested
+}
+
+// personaID is the Persona session id of a chat the book has no entry for.
+func personaID(orca, agent, provider string) string {
 	if rest, ok := strings.CutPrefix(orca, StartPrefix); ok && runtimeID.MatchString(rest) {
 		return rest
 	}
@@ -151,12 +161,20 @@ func (b *Book) Note(e Entry, now time.Time) Entry {
 		e.Persona = old.Persona
 		e.Provider = firstOf(e.Provider, old.Provider)
 		e.Title, e.Named = firstOf(e.Title, old.Title), firstOf(e.Named, old.Named)
-		if e.Bot == "" { // not told whose chat it is (the bots are not read yet): what is known stands
-			e.Bot, e.Home = old.Bot, old.Home
+		if e.Bot == "" && e.BotID == "" { // not told whose chat it is (the bots are not read yet): what is known stands
+			e.BotID, e.Bot, e.Home = old.BotID, old.Bot, old.Home
+		} else {
+			if e.BotID == "" { // worktree.ps may know the name before the bots' list supplies the id and authoritative Home
+				e.BotID = old.BotID
+				if !e.Home {
+					e.Home = old.Home
+				}
+			}
+			e.Bot = firstOf(e.Bot, old.Bot)
 		}
 		e.Updated = max(e.Updated, old.Updated)
 	} else {
-		e.Persona = PersonaID(e.Orca, e.Agent, e.Provider)
+		e.Persona = personaID(e.Orca, e.Agent, e.Provider)
 		if e.Updated == 0 { // a chat with no turn yet: it changed when it was opened, as far as anyone can tell
 			e.Updated = now.UnixMilli()
 		}
@@ -164,14 +182,14 @@ func (b *Book) Note(e Entry, now time.Time) Entry {
 	e.Seen = now.UnixMilli()
 	if e.Home { // a bot has one Home Chat: the one it had before a reset is a chat like any other from now on
 		for _, o := range b.byOrca {
-			if o.Home && o.Space == e.Space && o.Orca != e.Orca {
+			if o.Home && o.Orca != e.Orca && ((o.Space == e.Space && (e.Space != "" || e.BotID == "")) || (e.BotID != "" && o.BotID == e.BotID)) {
 				o.Home, b.dirty = false, true
 			}
 		}
 	}
 	if old == nil || *old != e {
 		// Seen alone moving is not worth a write: it only orders the closed chats, and an hour does not change that.
-		if old == nil || old.Seen < e.Seen-int64(time.Hour/time.Millisecond) || EntryChanged(*old, e) {
+		if old == nil || old.Seen < e.Seen-int64(time.Hour/time.Millisecond) || entryChanged(*old, e) {
 			b.dirty = true
 		}
 		c := e
@@ -190,18 +208,18 @@ func (b *Book) Name(orca, name string) {
 	}
 }
 
-// EntryChanged reports whether a and b differ in more than when they were last seen.
-func EntryChanged(a, b Entry) bool {
+// entryChanged reports whether a and b differ in more than when they were last seen.
+func entryChanged(a, b Entry) bool {
 	a.Seen, b.Seen = 0, 0
 	return a != b
 }
 
-// Closed is the chats of the book not open in Orca now (open: their Orca ids) seen within ClosedWindow, newest first,
-// at most ClosedMax, skipping those whose Persona id an open chat has.
+// Closed is the chats of the book not open in Orca now (open: their Orca ids) seen within closedWindow, newest first,
+// at most closedMax, skipping those whose Persona id an open chat has.
 func (b *Book) Closed(open map[string]bool, taken map[string]string, now time.Time) []Entry {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	since := now.Add(-ClosedWindow).UnixMilli()
+	since := now.Add(-closedWindow).UnixMilli()
 	var out []Entry
 	for orca, e := range b.byOrca {
 		if open[orca] || e.Seen < since || taken[e.Persona] != "" {
@@ -218,8 +236,8 @@ func (b *Book) Closed(open map[string]bool, taken map[string]string, now time.Ti
 		}
 		return strings.Compare(x.Orca, y.Orca)
 	})
-	if len(out) > ClosedMax {
-		out = out[:ClosedMax]
+	if len(out) > closedMax {
+		out = out[:closedMax]
 	}
 	return out
 }
@@ -302,11 +320,11 @@ func (b *Book) Flush(now time.Time, force bool) {
 		}
 		return strings.Compare(x.Orca, y.Orca)
 	})
-	if len(entries) > BookMax {
-		for _, e := range entries[BookMax:] {
+	if len(entries) > bookMax {
+		for _, e := range entries[bookMax:] {
 			delete(b.byOrca, e.Orca)
 		}
-		entries = entries[:BookMax]
+		entries = entries[:bookMax]
 	}
 	b.dirty = false
 	path := b.path

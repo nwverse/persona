@@ -28,17 +28,18 @@ func orcaBridgeNode(t *testing.T) (*Node, *runtimeHub, *orcaisotest.Chats) {
 // orcaBridgeNodeOn is a node whose bridge runs against o, with its book in book ("": in memory).
 func orcaBridgeNodeOn(t *testing.T, o *orcaisotest.Chats) (*Node, *runtimeHub) {
 	t.Helper()
-	saved, savedPoll, savedTabs := orcaClient, orcaBridgePoll, orcaTabsPoll
+	saved, savedPoll := orcaClient, orcaBridgePoll
 	orcaClient = func() *orcart.Client { return &orcart.Client{MetaPath: o.Fake.MetaPath} }
-	orcaBridgePoll, orcaTabsPoll = 50*time.Millisecond, 50*time.Millisecond
+	orcaBridgePoll = 50 * time.Millisecond
 	n, hub := runtimeNode(t)
 	if n.runtimeHost == nil {
 		t.Fatal("no runtime host")
 	}
+	n.runtimeHost.orca().setTabsPoll(50 * time.Millisecond)
 	n.runtimeHost.setOrcaBridge(true)
 	t.Cleanup(func() {
 		n.runtimeHost.setOrcaBridge(false)
-		orcaClient, orcaBridgePoll, orcaTabsPoll = saved, savedPoll, savedTabs
+		orcaClient, orcaBridgePoll = saved, savedPoll
 	})
 	return n, hub
 }
@@ -103,27 +104,6 @@ func TestBridgeReportedBotmuxPreview(t *testing.T) {
 			}
 		}
 	})
-}
-
-// Before the transcript is on disk the bridge answers session.items from Orca's journal with a page the hub can read:
-// history is a string (the journal's epoch; the hub's itemSpan), never a bool (#4886).
-func TestOrcaBridgeItemsBeforeTranscriptDecodeAsSpan(t *testing.T) {
-	n, _, _ := orcaBridgeNode(t)
-	raw, err := nodeCall(t, n, "session.items", map[string]any{"session_id": orcaisotest.ChatUUID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var page struct {
-		Items   []json.RawMessage `json:"items"`
-		History string            `json:"history,omitempty"`
-		ToSeq   *int              `json:"to_seq,omitempty"`
-	}
-	if err := json.Unmarshal(raw, &page); err != nil {
-		t.Fatalf("hub can't read %s: %v", raw, err)
-	}
-	if len(page.Items) != 0 || page.History != "orca:ep-1.items2" || page.ToSeq == nil || *page.ToSeq != 0 {
-		t.Fatalf("page %s", raw)
-	}
 }
 
 // A Codex chat is listed once, as its Codex thread (the node lists no second row from Codex's history), named and placed
@@ -305,23 +285,6 @@ func TestOrcaChatPageComesFromOrca(t *testing.T) {
 	}
 }
 
-// The bridge's refusals keep the codes the node and the apps act on, and carry a reason the hub words in the user's
-// language; Orca's own words go with a refusal.
-func TestOrcaBridgeErrorsCarryReasons(t *testing.T) {
-	n, _, o := orcaBridgeNode(t)
-	o.Fake.Handle("agentSession.send", func(map[string]any) any {
-		return map[string]any{"ok": false, "refusal": map[string]any{"code": "agent_session_busy", "message": "The chat is busy."}}
-	})
-	_, err := nodeCall(t, n, "session.send", map[string]any{"session_id": orcaisotest.ChatUUID, "text": "x", "client_msg_id": "m-r"})
-	if err == nil || !strings.Contains(err.Error(), "The chat is busy.") {
-		t.Fatalf("refusal %v", err)
-	}
-	_, err = nodeCall(t, n, "session.interrupt", map[string]any{"session_id": "5d2c7a10-3b4e-4f6a-8c9d-0e1f2a3b4c5d"})
-	if err == nil {
-		t.Fatal("an unknown chat interrupted")
-	}
-}
-
 // A session the bridge does not list is not Orca's: asked who owns it (session.items, runtimeFor), the bridge says
 // so instead of answering an empty page, and the node does not hand the session to it. An empty page claimed every
 // session the node had lost track of, an assistant conversation included, and its next message was refused with
@@ -377,190 +340,9 @@ func TestOrcaBridgeSendsInterruptsAndSetsModes(t *testing.T) {
 		t.Fatalf("options %v", set)
 	}
 	if _, err := nodeCall(t, n, "session.modes", map[string]any{"session_id": orcaisotest.ChatUUID, "permission_mode": "plan"}); err != nil {
-		t.Fatal(err) // Orca's interaction mode (orcabridge_controls_test.go)
+		t.Fatal(err) // Orca's interaction mode
 	}
 	if set = o.Fake.Params("agentSession.setOption"); len(set) != 3 || set[2]["key"] != "interactionMode" || set[2]["value"] != "plan" {
 		t.Fatalf("options %v", set)
-	}
-}
-
-// The detail is the tool's input as JSON, as Orca 1.4.246 sends a Bash approval.
-const orcaApproval = `[{"itemId":"it-1","revision":2,"body":{"kind":"approval","title":"Allow Bash?",
-"detail":"{\n  \"command\": \"rm -rf build\",\n  \"description\": \"Remove the build\"\n}",
-"options":[{"id":"allow","label":"Allow"},{"id":"allowForSession","label":"Allow for this session"},{"id":"deny","label":"Deny"}],
-"resolution":{"state":"pending"}}}]`
-
-// Orca's pending approval is a Claude permission card on the phone; "always" answers with Orca's for-this-session
-// option, at the prompt's revision.
-func TestOrcaBridgeApprovalCard(t *testing.T) {
-	_, hub, o := orcaBridgeNode(t)
-	allow := true
-	hub.mu.Lock()
-	hub.resolve = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: &allow, Always: true} }
-	hub.mu.Unlock()
-	o.Set("blocked", orcaApproval)
-	waitFor(t, "the answer in Orca", func() bool { return len(o.Answered("agentSession.respondToApproval")) > 0 })
-	hub.mu.Lock()
-	ix := hub.asked[0]
-	hub.mu.Unlock()
-	if ix.Kind != proto.IxPermission || ix.ToolName != "Bash" || ix.Summary != "rm -rf build" || ix.SessionID != orcaisotest.ChatUUID ||
-		ix.Agent != "" || !strings.Contains(string(ix.ToolInput), `"description":"Remove the build"`) {
-		t.Fatalf("card %+v", ix)
-	}
-	got := o.Answered("agentSession.respondToApproval")[0]
-	if got["optionId"] != "allowForSession" || got["itemId"] != "it-1" || got["expectedRevision"] != float64(2) {
-		t.Fatalf("answer %v", got)
-	}
-	o.Set("working", "[]")
-	time.Sleep(200 * time.Millisecond)
-	if n := len(o.Answered("agentSession.respondToApproval")); n != 1 {
-		t.Errorf("answered %d times", n)
-	}
-}
-
-// #3828: a subagent's approval blocks the row while the main agent works on (waiting for the subagent): the chat is
-// blocked and the approval reaches the phone as a card of that subagent.
-func TestOrcaBridgeSubagentApprovalCard(t *testing.T) {
-	n, hub, o := orcaBridgeNode(t)
-	release := make(chan struct{})
-	hub.mu.Lock()
-	hub.resolve = func(proto.Interaction) proto.Resolution { <-release; return proto.Resolution{Dismiss: true} }
-	hub.mu.Unlock()
-	defer close(release)
-	o.With(func(o *orcaisotest.Chats) { o.Main = "working" })
-	o.Set("blocked", strings.Replace(orcaApproval, `"revision":2,`, `"revision":2,"agentId":"sub-1",`, 1))
-	waitFor(t, "the subagent's card", func() bool { hub.mu.Lock(); defer hub.mu.Unlock(); return len(hub.asked) > 0 })
-	hub.mu.Lock()
-	ix := hub.asked[0]
-	hub.mu.Unlock()
-	if ix.AgentID != "sub-1" || ix.SessionID != orcaisotest.ChatUUID || ix.Kind != proto.IxPermission {
-		t.Fatalf("card %+v", ix)
-	}
-	if s := listed(t, n)[orcaisotest.ChatUUID]; s.Status != proto.StatusBlocked {
-		t.Fatalf("status %s, want blocked", s.Status)
-	}
-}
-
-// A card answered in Orca first leaves the phone.
-func TestOrcaBridgeWithdrawsAnsweredCards(t *testing.T) {
-	_, hub, o := orcaBridgeNode(t)
-	release := make(chan struct{})
-	hub.mu.Lock()
-	hub.resolve = func(proto.Interaction) proto.Resolution { <-release; return proto.Resolution{Dismiss: true} }
-	hub.mu.Unlock()
-	defer close(release)
-	o.Set("blocked", orcaApproval)
-	waitFor(t, "the card", func() bool { hub.mu.Lock(); defer hub.mu.Unlock(); return len(hub.asked) > 0 })
-	o.Set("working", "[]") // answered on the computer
-	waitFor(t, "the card withdrawn", func() bool {
-		hub.mu.Lock()
-		defer hub.mu.Unlock()
-		return len(hub.cancels) == 1 && hub.cancels[0] == hub.asked[0].ID
-	})
-	if n := len(o.Answered("agentSession.respondToApproval")); n != 0 {
-		t.Errorf("answered %d times", n)
-	}
-}
-
-// A question's answers go back as Orca's question and option ids, a multi-select's labels joined with ", ", words
-// that match no option as the written answer.
-func TestOrcaBridgeQuestionCard(t *testing.T) {
-	_, hub, o := orcaBridgeNode(t)
-	hub.mu.Lock()
-	hub.resolve = func(ix proto.Interaction) proto.Resolution {
-		return proto.Resolution{Answers: map[string]string{"Which tests?": "Unit, E2E", "Where?": "staging-2"}}
-	}
-	hub.mu.Unlock()
-	o.Set("blocked", `[{"itemId":"q-1","revision":1,"body":{"kind":"question","question":"Which tests?","options":[],
-"questions":[{"id":"qa","question":"Which tests?","multiSelect":true,"options":[{"id":"u","label":"Unit"},{"id":"e","label":"E2E"}]},
-{"id":"qb","question":"Where?","multiSelect":false,"options":[{"id":"s","label":"staging"}]}],"resolution":{"state":"pending"}}}]`)
-	waitFor(t, "the answer in Orca", func() bool { return len(o.Answered("agentSession.respondToQuestion")) > 0 })
-	hub.mu.Lock()
-	ix := hub.asked[0]
-	hub.mu.Unlock()
-	if ix.Kind != proto.IxQuestion || len(ix.Questions) != 2 || !ix.Questions[0].MultiSelect || ix.Questions[0].Options[1].Label != "E2E" {
-		t.Fatalf("card %+v", ix)
-	}
-	got, _ := json.Marshal(o.Answered("agentSession.respondToQuestion")[0]["answers"])
-	if want := `[{"optionIds":["u","e"],"questionId":"qa"},{"optionIds":[],"other":"staging-2","questionId":"qb"}]`; string(got) != want {
-		t.Fatalf("answers %s, want %s", got, want)
-	}
-}
-
-// An answer Orca turns down is not lost: while Orca still waits on the approval, it goes on the phone again as a new
-// card, which says in Orca's words why the last answer was not taken; the next answer goes to Orca.
-func TestOrcaBridgeOffersARefusedAnswerAgain(t *testing.T) {
-	_, hub, o := orcaBridgeNode(t)
-	allow := true
-	hub.mu.Lock()
-	hub.resolve = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: &allow} }
-	hub.mu.Unlock()
-	o.Fake.Handle("agentSession.respondToApproval", func(map[string]any) any {
-		if len(o.Answered("agentSession.respondToApproval")) == 1 {
-			return map[string]any{"ok": false, "refusal": map[string]any{"code": "agent_session_revision_stale",
-				"message": "The request changed; answer it again."}}
-		}
-		return map[string]any{"ok": true, "value": map[string]any{}}
-	})
-	o.Set("blocked", orcaApproval)
-	waitFor(t, "the second card", func() bool { hub.mu.Lock(); defer hub.mu.Unlock(); return len(hub.asked) >= 2 })
-	waitFor(t, "the second answer in Orca", func() bool { return len(o.Answered("agentSession.respondToApproval")) >= 2 })
-	hub.mu.Lock()
-	first, second := hub.asked[0], hub.asked[1]
-	hub.mu.Unlock()
-	if first.ID == second.ID || first.Reason != "" || second.Reason != "The request changed; answer it again." ||
-		second.Kind != proto.IxPermission || second.ToolName != "Bash" {
-		t.Fatalf("cards %+v / %+v", first, second)
-	}
-	o.Set("working", "[]")
-	polls := o.Fake.Count("worktree.ps")
-	waitFor(t, "a few more refreshes", func() bool { return o.Fake.Count("worktree.ps") >= polls+3 })
-	if n := len(o.Answered("agentSession.respondToApproval")); n != 2 {
-		t.Errorf("answered %d times", n)
-	}
-}
-
-// A question of five parts keeps all five answers: every one goes to Orca, none is cut off.
-func TestOrcaBridgeKeepsEveryAnswer(t *testing.T) {
-	_, hub, o := orcaBridgeNode(t)
-	var qs []string
-	answers := map[string]string{}
-	for i := range 5 {
-		q := "Question " + string(rune('A'+i)) + "?"
-		qs = append(qs, `{"id":"q`+string(rune('a'+i))+`","question":"`+q+`","multiSelect":false,"options":[{"id":"y","label":"Yes"}]}`)
-		answers[q] = "Yes"
-	}
-	hub.mu.Lock()
-	hub.resolve = func(proto.Interaction) proto.Resolution { return proto.Resolution{Answers: answers} }
-	hub.mu.Unlock()
-	o.Set("blocked", `[{"itemId":"q-5","revision":1,"body":{"kind":"question","question":"Question A?","options":[],"questions":[`+
-		strings.Join(qs, ",")+`],"resolution":{"state":"pending"}}}]`)
-	waitFor(t, "the answer in Orca", func() bool { return len(o.Answered("agentSession.respondToQuestion")) > 0 })
-	got := o.Answered("agentSession.respondToQuestion")[0]["answers"].([]any)
-	if len(got) != 5 {
-		t.Fatalf("%d answers: %v", len(got), got)
-	}
-}
-
-func TestOrcaPlanModeChoiceIsAudited(t *testing.T) {
-	_, hub, o := orcaBridgeNode(t)
-	yes := true
-	hub.mu.Lock()
-	hub.resolve = func(proto.Interaction) proto.Resolution {
-		return proto.Resolution{Approve: &yes, Mode: "bypassPermissions", ModeActor: &proto.ModeActor{Kind: "device", DeviceID: "d1", DeviceName: "Phone"}}
-	}
-	hub.mu.Unlock()
-	plan := strings.Replace(orcaApproval, `"title":"Allow Bash?"`, `"title":"Approve plan?","subject":{"kind":"plan","text":"Inspect the project."}`, 1)
-	o.Set("blocked", plan)
-	waitFor(t, "the mode audit", func() bool { hub.mu.Lock(); defer hub.mu.Unlock(); return len(hub.modeSets) > 0 })
-	hub.mu.Lock()
-	events := append([]proto.ModeSetEvent(nil), hub.modeSets...)
-	hub.mu.Unlock()
-	if len(events) != 1 || events[0].SessionID != orcaisotest.ChatUUID || events[0].From != "acceptEdits" || events[0].To != "bypassPermissions" || events[0].Actor.DeviceID != "d1" {
-		t.Fatalf("audit: %+v", events)
-	}
-	set := o.Fake.Params("agentSession.setOption")
-	if len(set) != 1 || set[0]["value"] != "full-access" {
-		t.Fatalf("mode not applied: %+v", set)
 	}
 }

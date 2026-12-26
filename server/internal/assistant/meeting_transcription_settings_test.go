@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -168,8 +170,8 @@ func TestMeetingTranscriptionReadiness(t *testing.T) {
 	s := newTestService(t, newFakeHub().withMachine())
 	f := newSettingsTranscribers()
 	s.SetExtensions(f)
-	if s.transcriptionReadyNow() {
-		t.Fatal("ready while recording is not running")
+	if s.transcriptionReadyNow() || s.transcriptionReadyAwait() || len(f.calls) != 0 {
+		t.Fatal("ready, or asked, while recording is not running")
 	}
 	s.SetExtensions(nil)
 	startRecording(s)
@@ -180,47 +182,82 @@ func TestMeetingTranscriptionReadiness(t *testing.T) {
 	if !s.transcriptionReadyNow() {
 		t.Fatal("not ready with a usable transcriber")
 	}
-	good := f.info
-	for _, tc := range []struct {
-		name string
-		info extwire.TranscriptionInfo
-		err  error
-	}{
-		{"unavailable", good, errors.New("offline")},
-		{"setup", extwire.TranscriptionInfo{Protocol: 1, Features: good.Features, Setup: extwire.TSetupLiveUpstream}, nil},
-		{"protocol", extwire.TranscriptionInfo{Protocol: 2, Features: good.Features}, nil},
-		{"missing live", extwire.TranscriptionInfo{Protocol: 1, Features: []string{extwire.TranscriptionReplay}}, nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f.set(tc.info, tc.err)
-			if !s.transcriptionReadyNow() {
-				t.Fatal("did not use cached true")
-			}
-			s.transcriptionReadinessChanged()
-			if s.transcriptionReadyNow() {
-				t.Fatal("ready after availability changed")
-			}
-			f.set(good, nil)
-			if s.transcriptionReadyNow() {
-				t.Fatal("did not use cached false")
-			}
-			s.transcriptionReady.mu.Lock()
-			s.transcriptionReady.at = time.Now().Add(-transcriptionReadyInterval)
-			s.transcriptionReady.mu.Unlock()
-			if !s.transcriptionReadyNow() {
-				t.Fatal("expired cache did not refresh")
-			}
-		})
-	}
-	// A contribution without replay transcribes live; its live sentences become final (meeting-minutes.md "How it ends").
-	f.set(extwire.TranscriptionInfo{Protocol: 1, Features: []string{extwire.TranscriptionLive}}, nil)
-	s.transcriptionReadinessChanged()
-	if !s.transcriptionReadyNow() {
-		t.Fatal("a contribution with live and no replay is not ready")
-	}
 	s.SetExtensions(nil)
 	if s.transcriptionReadyNow() {
 		t.Fatal("ready after removing transcribers")
+	}
+}
+
+// Dictation takes a contribution that can transcribe; a meeting also a running recording extension. A page left open is
+// told when the contribution breaks and when it comes back.
+func TestTranscriptionReadinessWithAndWithoutRecording(t *testing.T) {
+	for _, recording := range []bool{false, true} {
+		for _, own := range []string{"", "example/text"} {
+			t.Run(fmt.Sprintf("recording %v, dictation's own %q", recording, own), func(t *testing.T) {
+				hub := newFakeHub().withMachine()
+				s := newTestService(t, hub)
+				f := newSettingsTranscribers()
+				good := f.info
+				s.trans = f
+				if recording {
+					startRecording(s)
+				}
+				transcriptionSettingsRequest(t, s, "PUT", "", `{"dictation_transcription_extension":"`+own+`"}`, 200)
+				shows := func(dictation, meeting bool) bool {
+					out := transcriptionSettingsRequest(t, s, "GET", "", "", 200)
+					return out["dictation_transcription_ready"] == dictation && out["meeting_transcription_ready"] == meeting
+				}
+				told := func() (n int) {
+					hub.mu.Lock()
+					defer hub.mu.Unlock()
+					for _, event := range hub.events {
+						if event == "assistant_settings" {
+							n++
+						}
+					}
+					return n
+				}
+				waitUntil(t, func() bool { return shows(true, recording) })
+				for _, err := range []error{errors.New("offline"), nil} {
+					before := told()
+					f.set(good, err)
+					s.transcriptionReadinessChanged()
+					waitUntil(t, func() bool { return shows(err == nil, err == nil && recording) && told() > before })
+				}
+				f.mu.Lock()
+				meetings := slices.Contains(f.calls, "")
+				f.mu.Unlock()
+				if meetings != (recording || own == "") {
+					t.Fatalf("asked the meetings' contribution: %v", meetings)
+				}
+				if recording { // the recording extension stops; nothing else changes
+					s.backgroundComponents.recordingRuntime.SetCandidateReady("run", 1, false)
+					if !shows(true, false) || s.transcriptionReadyNow() {
+						t.Fatal("a meeting is ready without recording, or dictation is not")
+					}
+				}
+			})
+		}
+	}
+}
+
+// The reads an event leads to never join one begun before it.
+func TestTranscriptionReadinessEventDetachesReadsInFlight(t *testing.T) {
+	s := newTestService(t, newFakeHub().withMachine())
+	builds, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	read := func() {
+		s.prefs.profileFlight.Serve(httptest.NewRecorder(), httptest.NewRequest("GET", "/api/v1/assistant", nil), "", false, "", "", true, true, "en",
+			func(http.ResponseWriter, *http.Request) { builds <- struct{}{}; <-release })
+	}
+	go read()
+	<-builds
+	s.transcriptionReadyTold()
+	go read()
+	select {
+	case <-builds:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the read after the event joined the one before")
 	}
 }
 
@@ -265,41 +302,6 @@ func TestMeetingTranscriptionReadinessDiscardsOldProbe(t *testing.T) {
 	defer f.mu.Unlock()
 	if !reflect.DeepEqual(f.calls, []string{"", ref}) {
 		t.Fatalf("wrong selection or fallback: %v", f.calls)
-	}
-}
-
-func TestMeetingTranscriptionReadinessLoop(t *testing.T) {
-	old := transcriptionReadyInterval
-	transcriptionReadyInterval = 10 * time.Millisecond
-	t.Cleanup(func() { transcriptionReadyInterval = old })
-	s := newTestService(t, newFakeHub().withMachine())
-	startRecording(s)
-	f := newSettingsTranscribers()
-	s.trans = f
-	calls := make(chan struct{}, 16)
-	f.hook = func(context.Context, string) {
-		select {
-		case calls <- struct{}{}:
-		default:
-		}
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); s.transcriptionReadyLoop(ctx) }()
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Error("readiness loop did not stop")
-		}
-	})
-	for i := 0; i < 2; i++ {
-		select {
-		case <-calls:
-		case <-time.After(5 * time.Second):
-			t.Fatal("periodic probe missing")
-		}
 	}
 }
 
@@ -424,9 +426,6 @@ func TestMeetingTranscriptionCardsAndNoDatabase(t *testing.T) {
 }
 
 func TestMeetingTranscriptionReadinessWakesOnChange(t *testing.T) {
-	old := transcriptionReadyInterval
-	transcriptionReadyInterval = time.Hour
-	t.Cleanup(func() { transcriptionReadyInterval = old })
 	s := newTestService(t, newFakeHub().withMachine())
 	startRecording(s)
 	f := newSettingsTranscribers()
@@ -435,7 +434,7 @@ func TestMeetingTranscriptionReadinessWakesOnChange(t *testing.T) {
 	f.hook = func(context.Context, string) { calls <- struct{}{} }
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { defer close(done); s.transcriptionReadyLoop(ctx) }()
+	go func() { defer close(done); s.transcriptionReady.Loop(ctx, s.transcriptionSource()) }()
 	t.Cleanup(func() {
 		cancel()
 		select {

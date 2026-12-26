@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 )
 
@@ -45,24 +44,7 @@ func PrintDoctor(out io.Writer, rep DoctorReport) {
 	doctor.Print(out, rep)
 }
 
-// PrintDoctorIn writes rep in the requested language.
-func PrintDoctorIn(out io.Writer, rep DoctorReport, lang i18n.Lang) {
-	doctor.PrintIn(out, rep, lang)
-}
-
 // DoctorCommand is `personad node doctor [--json] [--fix]`.
 func DoctorCommand(ctx context.Context, args []string, out io.Writer) (failed bool, err error) {
 	return doctor.RunCommand(ctx, args, out, DefaultDoctorOptions, preflightChild)
-}
-
-// doctorCommand is the test-injectable CLI entry point.
-func doctorCommand(ctx context.Context, args []string, out io.Writer, defaults func() (DoctorOptions, error)) (failed bool, err error) {
-	return doctor.RunCommand(ctx, args, out, func() (doctor.Options, error) {
-		opts, err := defaults()
-		if err != nil {
-			return doctor.Options{}, err
-		}
-		ensureDoctorPorts(&opts)
-		return opts, nil
-	}, preflightChild)
 }

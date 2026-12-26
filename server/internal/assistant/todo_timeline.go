@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/spacework"
 	"github.com/nwverse/persona/server/internal/assistant/task/rounds"
@@ -248,9 +249,7 @@ func (s *Service) todoFeed(ctx context.Context, id string, ext bool) ([]timeline
 		if err != nil {
 			return nil, err
 		}
-		for _, r := range rows {
-			items = append(items, FeedItem{ID: r.ID, Conversation: r.Conversation, At: r.At, Kind: r.Kind, Ref: cmp.Or(r.Ref, id), Body: r.Body})
-		}
+		items = feedwindow.FeedItemsOfRows(rows, id)
 	} else {
 		s.tasks.mu.Lock()
 		for _, list := range s.tasks.feed {

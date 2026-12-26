@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 )
 
 func TestDoctorFixCodexHooksRepairsAndStripsLegacyPermissionRequest(t *testing.T) {
@@ -47,8 +49,8 @@ func TestDoctorFixCodexHooksRepairsAndStripsLegacyPermissionRequest(t *testing.T
 	}
 
 	rep := RunDoctor(context.Background(), opts)
-	if !slices.Contains(rep.Fixed, codexHooksCheckName) {
-		t.Fatalf("expected %q in rep.Fixed, got %v", codexHooksCheckName, rep.Fixed)
+	if !slices.Contains(rep.Fixed, doctor.CodexHooksCheckName) {
+		t.Fatalf("expected %q in rep.Fixed, got %v", doctor.CodexHooksCheckName, rep.Fixed)
 	}
 
 	body, err := os.ReadFile(hooksPath)

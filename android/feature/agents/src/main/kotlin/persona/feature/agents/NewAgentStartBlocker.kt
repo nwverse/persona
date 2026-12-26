@@ -112,6 +112,15 @@ internal fun firstStartBlocker(state: NewAgentState, machines: List<Machine>): N
             legacyTag = "newAgent.presetLoading",
         )
     }
+    if (state.choiceNeedsModels) {
+        return NewAgentStartBlocker(
+            code = NewAgentStartBlockerCode.LoadingOptions,
+            message = AgentText(R.string.agents_model_loading),
+            tone = NewAgentStartBlockerTone.Busy,
+            target = NewAgentBlockerTarget.Model,
+            transient = true,
+        )
+    }
     val space = state.space
     if (space != null) {
         if (space.machineId != state.machineId || machines.none { it.id == space.machineId && it.online }) {

@@ -15,11 +15,11 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// ImageKeep is how long an image written for Orca stays: it only has to last until Orca has read it.
-const ImageKeep = 24 * time.Hour
+// imageKeep is how long an image written for Orca stays: it only has to last until Orca has read it.
+const imageKeep = 24 * time.Hour
 
 // Images writes the phone's images out as files for Orca (Orca takes images as files on this machine), named by
-// their content, in a folder of this user only; images older than ImageKeep go first.
+// their content, in a folder of this user only; images older than imageKeep go first.
 func Images(images []proto.Image) ([]string, error) {
 	if len(images) == 0 {
 		return nil, nil
@@ -28,7 +28,7 @@ func Images(images []proto.Image) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("image: %w", err)
 	}
-	pruneOlder(dir, ImageKeep)
+	pruneOlder(dir, imageKeep)
 	var paths []string
 	for _, img := range images {
 		data := img.Data
