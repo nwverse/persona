@@ -303,6 +303,7 @@ func localMainFacts(ctx context.Context, e *kb.Engine, query string) []memoryapp
 	// search page. Unused summary slots go back to logs and chat summaries.
 	const candidates, summaries = 36, 16
 	decisions := localDecisions(ctx, e, query)
+	rules := mainWorkingFacts(ctx, query)
 	projectSummary := func(path string) bool {
 		return strings.HasPrefix(path, kb.KindProject+"/") && strings.HasSuffix(path, "/summary.md")
 	}
@@ -312,10 +313,10 @@ func localMainFacts(ctx context.Context, e *kb.Engine, query string) []memoryapp
 	if ctx.Err() != nil {
 		return nil
 	}
-	hits = append(hits, e.SearchTieredHits(ctx, query, candidates-len(hits)-len(decisions), func(path string) bool {
+	hits = append(hits, e.SearchTieredHits(ctx, query, candidates-len(hits)-len(decisions)-len(rules), func(path string) bool {
 		return skip(path) || projectSummary(path)
 	})...)
-	out := decisions
+	out := append(rules, decisions...)
 	for _, hit := range hits {
 		if ctx.Err() != nil {
 			return nil
@@ -402,4 +403,34 @@ func localDecisions(ctx context.Context, e *kb.Engine, query string) []memoryapp
 		}
 	}
 	return memoryapp.FuseMainFacts(query, rows, nil)
+}
+
+type mainRulesKey struct{}
+
+// WithMainWorkingRules binds a lazy owner-only working rule reader.
+func WithMainWorkingRules(ctx context.Context, read func(context.Context) string) context.Context {
+	return context.WithValue(ctx, mainRulesKey{}, read)
+}
+
+func mainWorkingFacts(ctx context.Context, query string) []memoryapp.Entry {
+	read, _ := ctx.Value(mainRulesKey{}).(func(context.Context) string)
+	if read == nil || ctx.Err() != nil {
+		return nil
+	}
+	var rules []memoryapp.Entry
+	for _, line := range strings.Split(read(ctx), "\n") {
+		text := strings.TrimSpace(line)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if len(text) > memoryapp.HandoffFactMax || !memoryQueryAllowed(text) || kb.AutomatedStatus(text) {
+			continue
+		}
+		row, ok, _ := memoryapp.FromWire(wire.MemoryEntry{ID: fmt.Sprintf("rule-%x", sha256.Sum256([]byte(text))), Text: text, SourceRef: "owner:working-rules", Layer: "fact", Status: "active"})
+		if ok {
+			rules = append(rules, row.AtSource("archive", true, true))
+		}
+	}
+	out := memoryapp.FuseMainFacts(query, rules, nil)
+	return out[:min(2, len(out))]
 }

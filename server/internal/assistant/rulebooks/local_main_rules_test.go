@@ -84,3 +84,18 @@ func TestMainSectionFitsLocalAndLedgerRulesTogether(t *testing.T) {
 		t.Fatalf("local and ledger rules did not share the %d-byte budget (got %d bytes)", mainRulebooksMaxBytes, len(section))
 	}
 }
+
+func TestMainWorkingTextScope(t *testing.T) {
+	dir := t.TempDir()
+	const rule = "Check backup records before rolling back."
+	if err := os.WriteFile(filepath.Join(dir, localMainRulesFile), []byte(rule), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c := New(mainHost{}).WithLocalMainRules(filepath.Join(dir, "manager.json"))
+	owner := func(_ context.Context, machine, session string) bool { return machine == "home" && session == "main-1" }
+	for _, tc := range []struct{ machine, session, want string }{{"home", "main-1", rule}, {"home", "guest", ""}, {"other", "main-1", ""}, {"", "main-1", ""}} {
+		if got := c.MainWorkingText(t.Context(), tc.machine, tc.session, owner); got != tc.want {
+			t.Error("owner session check failed")
+		}
+	}
+}

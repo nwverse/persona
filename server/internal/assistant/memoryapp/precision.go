@@ -1,6 +1,7 @@
 package memoryapp
 
 import (
+	"math/bits"
 	"slices"
 	"strings"
 
@@ -146,6 +147,8 @@ func HasFactSubject(query string) bool { return len(sceneTerms(query)) >= releva
 // FuseMainFacts ranks direct, authorized evidence together. Require stronger
 // overlap for local text than for a provider's semantic shortlist.
 func FuseMainFacts(query string, local, semantic []Entry) []Entry {
+	requested := evidenceFor(query)
+	coverage := map[string]factCoverage{}
 	terms := sceneTerms(query)
 	allTerms := splitTerms(query, true)
 	ids := recallNumber.FindAllString(query, -1)
@@ -154,6 +157,13 @@ func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 	var out []Entry
 	for i, e := range append(local, semantic...) {
 		text := e.evidenceText()
+		facets := evidenceFor(text)
+		if !requested.applicable(facets) {
+			continue
+		}
+		overlap := requested & facets
+		count := bits.OnesCount32(uint32(overlap))
+		rule := i < len(local) && e.SourceRef() == "owner:working-rules"
 		decision := i < len(local) && strings.HasSuffix(e.SourceRef(), "/memory.jsonl")
 		seen := map[string]bool{}
 		matched := map[string]bool{}
@@ -181,7 +191,11 @@ func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 			// An accepted choice can name defaults and constraints that are
 			// common filler in ordinary prose. Require a specific anchor as well.
 			corroborated := decision && len(seen) > 0 && len(matched) >= max(4, (len(allTerms)+4)/5)
-			if len(seen) < max(2, (len(terms)+4)/5) && !corroborated {
+			supported := overlap.has(theme|screenshot) || overlap.has(role|shared) || overlap.has(role|private) || overlap.has(unbound|role) || overlap.has(waiting|polling) || overlap.has(language|reporting)
+			if rule && !requested.allowsRule(overlap) {
+				continue
+			}
+			if len(seen) < max(2, (len(terms)+4)/5) && !corroborated && !supported && !rule {
 				continue
 			}
 			if len(ids) > 0 && !slices.ContainsFunc(ids, func(id string) bool { return slices.Contains(recallNumber.FindAllString(text, -1), id) }) {
@@ -202,6 +216,20 @@ func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 				}
 			}
 		}
+		score += 2 * count
+		if rule {
+			score += 7
+		}
+		if requested.has(unbound) && facets.has(global|shared) {
+			score += 6
+		}
+		if requested.has(role|private) && facets.has(role|shared|private) {
+			score += 6
+		}
+		if overlap.has(unbound) || overlap.has(bound) {
+			score += 5
+		}
+		coverage[e.ID()] = factCoverage{terms: seen, facets: overlap}
 		scores[e.ID()] = score
 		out = append(out, e)
 	}
@@ -220,13 +248,10 @@ func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 	for _, e := range out {
 		key := strings.TrimRight(strings.ToLower(strings.Join(strings.Fields(e.evidenceText()), " ")), ".!?。！？") // i18n-ignore: sentence punctuation cutset, not copy
 		// For narrative summaries, collapse repeated word sets under the same
-		// source and query topic. Keep the order of accepted decisions intact:
+		// scope. Keep the order of accepted decisions intact:
 		// exchanging two arguments can reverse a constraint.
 		if topic := topics[e.ID()]; topic != "" && strings.HasSuffix(e.SourceRef(), "/summary.md") {
-			words := strings.Fields(key)
-			if len(words) >= 4 {
-				slices.Sort(words)
-				repeated := topic + "\x00" + strings.Join(words, " ")
+			if repeated := summaryKey(key); repeated != "" {
 				if unique[repeated] {
 					continue
 				}
@@ -248,6 +273,7 @@ func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 		}
 		primary = append(primary, e)
 	}
+	preferCoverage(primary, coverage)
 	ranked := append(primary, additional...)
 	return ranked[:min(len(ranked), FactCandidates)]
 }

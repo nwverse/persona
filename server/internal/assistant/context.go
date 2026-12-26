@@ -818,7 +818,14 @@ func (s *Service) mainFactsSection(ctx context.Context, p ContextParams, dedup *
 	if !f.MemoryMain || f.Scene.InSpace() || !f.TopicKnown {
 		return ""
 	}
-	facts := kbtools.NewWithSync(kbToolsHost{s}, s.ext).MainFacts(kbtools.WithMemoryPersonal(ctx, true), p.Query, infoTagOf(s).MainQueryScreen(f.Topic, !s.noInfoTag), kbtools.RecentMainTurns(s.recentTurns, p.MachineID, p.SessionID))
+	personal := kbtools.WithMemoryPersonal(ctx, true)
+	personal = kbtools.WithMainWorkingRules(personal, func(read context.Context) string {
+		if !s.settings(read).directPromptOn() {
+			return ""
+		}
+		return s.rulebooks().MainWorkingText(read, p.MachineID, p.SessionID, s.canReadPersonalMemory)
+	})
+	facts := kbtools.NewWithSync(kbToolsHost{s}, s.ext).MainFacts(personal, p.Query, infoTagOf(s).MainQueryScreen(f.Topic, !s.noInfoTag), kbtools.RecentMainTurns(s.recentTurns, p.MachineID, p.SessionID))
 	if len(facts) == 0 {
 		return ""
 	}

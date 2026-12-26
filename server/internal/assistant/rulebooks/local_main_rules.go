@@ -1,6 +1,7 @@
 package rulebooks
 
 import (
+	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -24,6 +25,22 @@ func (c *Component) WithLocalMainRules(configFile string) *Component {
 
 // localMainRules reads the dedicated owner file after MainSection has checked the session's scope.
 func (c *Component) localMainRules() string {
+	if text := c.localWorkingText(); text != "" {
+		return prompts.RenderLocalMainRules(text)
+	}
+	return ""
+}
+
+// MainWorkingText exposes the same bounded working rules as the main snapshot,
+// without template instructions. Never use this for leader or worker contexts.
+func (c *Component) MainWorkingText(ctx context.Context, machine, session string, ownersOnly func(context.Context, string, string) bool) string {
+	if ctx.Err() != nil || machine == "" || session == "" || session != c.host.MainConversation(ctx) || !ownersOnly(ctx, machine, session) {
+		return ""
+	}
+	return c.localWorkingText()
+}
+
+func (c *Component) localWorkingText() string {
 	if c.mainRulesDir == "" {
 		return ""
 	}
@@ -57,7 +74,7 @@ func (c *Component) localMainRules() string {
 	if len(section) > mainRulebooksMaxBytes {
 		return ""
 	}
-	return section
+	return markdown
 }
 
 func validMainRulesFile(info os.FileInfo) bool {

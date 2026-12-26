@@ -1,0 +1,175 @@
+package memoryapp
+
+import (
+	"math/bits"
+	"slices"
+	"strings"
+
+	"github.com/nwverse/persona/server/internal/lazyre"
+)
+
+// Independent facets describe the scope and type of evidence, never answers.
+// A topical synonym alone cannot admit an archive hit.
+type evidenceFacets uint32
+
+const (
+	unbound evidenceFacets = 1 << iota
+	bound
+	global
+	shared
+	private
+	role
+	waiting
+	approval
+	polling
+	testScope
+	language
+	reporting
+	theme
+	screenshot
+	partition
+	alert
+	backup
+	rollback
+	deployment
+	revision
+	measurement
+	verification
+	pairedThemes
+	testBreadth
+)
+
+var unboundPattern = lazyre.New(`(?i)无项目|(?:没[有]?|未|不|无|尚未)绑定|项目(?:名)?为空|未指定项目|unbound|without (?:a )?(?:bound )?project|no project`) // i18n-ignore: query vocabulary
+
+var facetPatterns = []struct {
+	facet evidenceFacets
+	re    *lazyre.Regexp
+}{
+	{unbound, unboundPattern},
+	{bound, lazyre.New(`(?i)绑定项目|已绑定|项目绑定|bound project|project binding`)},  // i18n-ignore: query vocabulary
+	{global, lazyre.New(`(?i)全局|通用|global`)},                                // i18n-ignore: query vocabulary
+	{shared, lazyre.New(`(?i)共享|分享|shared`)},                                // i18n-ignore: query vocabulary
+	{private, lazyre.New(`(?i)私有|私密|私下|个人|private`)},                        // i18n-ignore: query vocabulary
+	{role, lazyre.New(`(?i)派活|派发|派出|执行者|worker|delegate`)},                  // i18n-ignore: query vocabulary
+	{waiting, lazyre.New(`(?i)等候|等待|wait\b|wait_`)},                         // i18n-ignore: query vocabulary
+	{approval, lazyre.New(`(?i)审批|批准|点头|同意|approv`)},                        // i18n-ignore: query vocabulary
+	{polling, lazyre.New(`(?i)轮询|刷新|一直刷|polling`)},                          // i18n-ignore: query vocabulary
+	{testScope, lazyre.New(`(?i)测试|用例|\btests?\b|testing`)},                 // i18n-ignore: query vocabulary
+	{language, lazyre.New(`(?i)语言|中文|英文|汉语|language`)},                      // i18n-ignore: query vocabulary
+	{reporting, lazyre.New(`(?i)报告|汇报|回复|report`)},                          // i18n-ignore: query vocabulary
+	{theme, lazyre.New(`(?i)主题|明暗|深色|浅色|暗色|亮色|theme|dark mode|light mode`)}, // i18n-ignore: query vocabulary
+	{screenshot, lazyre.New(`(?i)截图|截屏|screenshot`)},                        // i18n-ignore: query vocabulary
+	{partition, lazyre.New(`(?i)分区|partition`)},                             // i18n-ignore: query vocabulary
+	{alert, lazyre.New(`(?i)告警|报警|alert`)},                                  // i18n-ignore: query vocabulary
+	{backup, lazyre.New(`(?i)备份|backup`)},                                   // i18n-ignore: query vocabulary
+	{rollback, lazyre.New(`(?i)回滚|回退|还原|rollback|restore`)},                 // i18n-ignore: query vocabulary
+	{deployment, lazyre.New(`(?i)部署|在服|上线|deploy`)},                         // i18n-ignore: query vocabulary
+	{revision, lazyre.New(`(?i)版本|提交|构建|revision|commit|build`)},            // i18n-ignore: query vocabulary
+	{measurement, lazyre.New(`(?i)口径|指标|读数|数值|metric`)},                     // i18n-ignore: query vocabulary
+	{pairedThemes, lazyre.New(`(?i)明暗|深浅|浅深|亮暗|(?:浅色|亮色|light).{0,20}(?:深色|暗色|dark)|(?:深色|暗色|dark).{0,20}(?:浅色|亮色|light)`)}, // i18n-ignore: query vocabulary
+	{testBreadth, lazyre.New(`(?i)全量|整包|定向|精确|full suite|targeted`)},                                                        // i18n-ignore: query vocabulary
+	{verification, lazyre.New(`(?i)验收|核对|验证|verification`)},                                                                 // i18n-ignore: query vocabulary
+}
+
+func evidenceFor(s string) evidenceFacets {
+	var f evidenceFacets
+	for _, p := range facetPatterns {
+		input := s
+		if p.facet == bound && unboundPattern.MatchString(s) {
+			input = unboundPattern.ReplaceAllString(s, " ")
+		}
+		if p.re.MatchString(input) {
+			f |= p.facet
+		}
+	}
+	return f
+}
+
+func (f evidenceFacets) has(mask evidenceFacets) bool { return f&mask == mask }
+
+func (q evidenceFacets) applicable(f evidenceFacets) bool {
+	if q.has(unbound) && !q.has(bound) && f.has(bound) && !f.has(unbound) {
+		return false
+	}
+	if q.has(bound) && !q.has(unbound) && f.has(unbound) && !f.has(bound) {
+		return false
+	}
+	if q.has(theme|screenshot) && !f.has(pairedThemes|screenshot) && q&(deployment|revision|approval) == 0 {
+		return false
+	}
+	if q.has(role|private) && !f.has(private) && !f.has(role|shared) {
+		return false
+	}
+	if q.has(partition|alert) && !f.has(partition) {
+		return false
+	}
+	return true
+}
+
+type factCoverage struct {
+	terms  map[string]bool
+	facets evidenceFacets
+}
+
+func (c factCoverage) novelty(other factCoverage) int {
+	n := bits.OnesCount32(uint32(c.facets &^ other.facets))
+	for term := range c.terms {
+		if !other.terms[term] {
+			n++
+		}
+	}
+	return n
+}
+
+// Reward independent constraints before a second description of an already
+// represented aspect. Keep the original stable order when coverage ties.
+func preferCoverage(rows []Entry, coverage map[string]factCoverage) {
+	used := factCoverage{terms: map[string]bool{}}
+	for i := 0; i < len(rows) && i < FactCount; i++ {
+		best := i
+		for j := i + 1; j < len(rows) && i > 0; j++ {
+			if rows[j].Inferred() != rows[i].Inferred() {
+				continue
+			}
+			if coverage[rows[j].ID()].novelty(used) > coverage[rows[best].ID()].novelty(used) {
+				best = j
+			}
+		}
+		next := rows[best]
+		copy(rows[i+1:best+1], rows[i:best])
+		rows[i] = next
+		c := coverage[next.ID()]
+		used.facets |= c.facets
+		for term := range c.terms {
+			used.terms[term] = true
+		}
+	}
+}
+
+var clausePunctuation = strings.NewReplacer(",", " ", ".", " ", "!", " ", "?", " ")
+
+func (q evidenceFacets) allowsRule(overlap evidenceFacets) bool {
+	return overlap.has(reporting|language) || overlap.has(testScope|testBreadth) ||
+		q.has(waiting) && q&(approval|polling) != 0 && overlap.has(waiting)
+}
+
+// Do not compare unordered bags of words for directed or conditional claims.
+// In ordinary summaries redundant articles and explicit temporal modifiers
+// can differ after a clause moves to the front.
+var orderedClaim = lazyre.New(`\b(from|to|into|not|never|unless|except|instead|replaces?|before .+ after)\b|[→←]`)
+
+func summaryKey(text string) string {
+	if orderedClaim.MatchString(text) {
+		return ""
+	}
+	words := strings.Fields(clausePunctuation.Replace(text))
+	before := slices.Contains(words, "before")
+	words = slices.DeleteFunc(words, func(w string) bool {
+		return w == "the" || w == "a" || w == "an" || before && w == "prior"
+	})
+	if len(words) < 4 {
+		return ""
+	}
+	slices.Sort(words)
+	return "summary\x00" + strings.Join(words, " ")
+}

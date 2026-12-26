@@ -1227,3 +1227,106 @@ func TestMainFactsDistinctDecisionDirections(t *testing.T) {
 		t.Error("different decisions collapsed")
 	}
 }
+
+func rankedArchiveText(t *testing.T, query string, lines ...string) []string {
+	t.Helper()
+	var rows []memoryapp.Entry
+	for i, text := range lines {
+		row, ok, _ := memoryapp.FromWire(wire.MemoryEntry{ID: fmt.Sprint(i), Text: text, SourceRef: fmt.Sprintf("projects/garden-%d/summary.md", i), Layer: "fact", Status: "active"})
+		if !ok {
+			t.Fatal("invalid fixture")
+		}
+		rows = append(rows, row.AtSource("archive", true, true))
+	}
+	var result []string
+	for _, v := range memoryapp.FuseMainFacts(query, rows, nil) {
+		result = append(result, v.Assistant("").Text)
+	}
+	return result
+}
+
+func TestMainFactsApplicableCondition(t *testing.T) {
+	got := rankedArchiveText(t, "Which orchard resources are available without a bound project?",
+		"Orchard resources are available for a bound project in its own scope.",
+		"Without a bound project, orchard resources are global only.",
+		"Orchard resources are global only without a bound project.")
+	if len(got) != 1 || !strings.Contains(got[0], "global only") {
+		t.Errorf("incorrect condition or duplicate: %d", len(got))
+	}
+}
+func TestMainFactsComplementaryConstraints(t *testing.T) {
+	got := rankedArchiveText(t, "orchard deployment backup rollback verification",
+		"Orchard deployment verification checklist prepared.",
+		"Orchard deployment verification checklist approved.",
+		"Orchard deployment verification checklist reviewed.",
+		"Orchard backup protects retained files.",
+		"Orchard rollback restores the earlier configuration.")
+	if len(got) < 3 || !strings.Contains(strings.Join(got[:3], " "), "restores") || !strings.Contains(strings.Join(got[:3], " "), "protects") {
+		t.Error("process updates displaced independent constraints")
+	}
+}
+func TestMainFactsTopicEvidence(t *testing.T) {
+	got := rankedArchiveText(t, "园艺页面主题验收 截图需要哪两套", "园艺页面的验收截图已上传。", "明暗两套截图都需核验。") // i18n-ignore: multilingual retrieval fixtures
+	if len(got) != 1 || !strings.Contains(got[0], "明暗") {
+		t.Error("generic screenshot displaced the theme constraint")
+	} // i18n-ignore: fixture
+}
+func TestMainFactsTrustedRulePriority(t *testing.T) {
+	h := newHost(t)
+	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: "Orchard testing report language rollout started."}}); err != nil {
+		t.Fatal(err)
+	}
+	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult { return nil }))
+	reads := 0
+	read := func(context.Context) string {
+		reads++
+		return "Write report summaries in the requested language.\nprivate key for report language"
+	}
+	ctx := WithMainWorkingRules(WithMemoryPersonal(t.Context(), true), read)
+	const q = "orchard testing report language"
+	for _, x := range []context.Context{WithMemoryPersonal(ctx, false), kbrel.WithCaller(ctx, kbrel.Caller{Known: true, Guest: true}), kbrel.WithCaller(ctx, kbrel.Caller{Known: true, Space: "other"})} {
+		if got := c.MainFacts(x, q, nil); len(got) != 0 {
+			t.Error("rule scope escaped")
+		}
+	}
+	New(h).MainFacts(ctx, q, nil)
+	c.MainFacts(ctx, "hello", nil)
+	if reads != 0 {
+		t.Error("rule read before authorization")
+	}
+	got := c.MainFacts(ctx, q, nil)
+	if reads != 1 || len(got) == 0 || !strings.Contains(got[0].Assistant("").Text, "requested") {
+		t.Error("missing trusted working rule")
+	}
+	for _, v := range got {
+		if strings.Contains(v.Assistant("").Text, "private key") {
+			t.Error("unsafe rule")
+		}
+	}
+}
+
+func TestMainRulesRejectIncidentalTopic(t *testing.T) {
+	ctx := WithMainWorkingRules(t.Context(), func(context.Context) string { return "Verify deployment reports before reviewing a release." })
+	if len(mainWorkingFacts(ctx, "Which lighthouse deployment earned the glass award?")) != 0 {
+		t.Error("unrelated deployment rule")
+	}
+}
+
+func TestMainFactsRestatedDecision(t *testing.T) {
+	got := rankedArchiveText(t, "orchard irrigation schedule",
+		"Orchard irrigation schedule requires approval before opening the north valve.",
+		"Before opening the north valve, the orchard irrigation schedule requires prior approval.",
+		"Orchard irrigation schedule forbids opening the north valve.")
+	if len(got) != 2 || !strings.Contains(strings.Join(got, " "), "forbids") {
+		t.Error("lost a contrary fact or retained a restatement")
+	}
+}
+
+func TestMainFactsOpposingSummary(t *testing.T) {
+	got := rankedArchiveText(t, "orchard irrigation migration",
+		"Orchard irrigation migration from east to west.",
+		"Orchard irrigation migration from west to east.")
+	if len(got) != 2 {
+		t.Error("opposite migration collapsed")
+	}
+}
