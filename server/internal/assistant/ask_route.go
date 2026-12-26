@@ -435,7 +435,7 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 		lead, _ = s.supervisorAboveTask(ctx, t)
 	}
 	if ix.Kind == proto.IxScreen {
-		if s.ixPolicy(ctx, ix).ConfirmOutbound || s.todoPolicy(ctx, t).ConfirmOutbound {
+		if s.ixPolicy(ctx, ix).ConfirmsOutbound() || s.todoPolicy(ctx, t).ConfirmsOutbound() {
 			return nil, "", "", false
 		}
 		if lead == "" || lead == cfg.Main {

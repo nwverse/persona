@@ -14,11 +14,7 @@ func localAgyCompactionRuntime(h *runtimeConn) bool {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	agent := h.hello.Agent
-	if agent == "" {
-		agent = h.hello.Runtime
-	}
-	return agent == agyAgent && h.daemon == "" && !h.hello.Caps.RemoteAgent && h.hello.Runtime != agyDesktopRuntimeID && h.hello.Runtime != agyRemoteRuntimeID
+	return agy.IsLocalCompactionRuntime(h.hello.Agent, h.hello.Runtime, h.daemon, h.hello.Caps.RemoteAgent)
 }
 
 func (n *Node) refreshAgyCompactions(id string, assistant bool, pass *codexListPass) {
@@ -26,19 +22,14 @@ func (n *Node) refreshAgyCompactions(id string, assistant bool, pass *codexListP
 		return
 	}
 	st, ok := n.state.get(id)
-	if !ok || !agy.CompactionSessionEligible(st.RemoteAgent, assistant, st.RuntimeAssistant, st.TaskExecution, st.IsMain) {
-		return
-	}
 	h := n.runtimes.ownerOf(id)
-	if !localAgyCompactionRuntime(h) {
+	if !ok || !agy.CompactionSessionEligible(st.RemoteAgent, assistant, st.RuntimeAssistant, st.TaskExecution, st.IsMain) || !localAgyCompactionRuntime(h) {
 		return
 	}
-	unlock, ok := n.execution().Writes().TryTake(id)
-	if !ok {
-		return
+	if unlock, ok := n.execution().Writes().TryTake(id); ok {
+		defer unlock()
+		n.observeAgyCompactionsLockedFor(h, id, false, pass)
 	}
-	defer unlock()
-	n.observeAgyCompactionsLockedFor(h, id, false, pass)
 }
 
 func (n *Node) observeAgyCompactionsLocked(h *runtimeConn, id string, startedNew bool) *agyCompactionCursor {
@@ -53,35 +44,23 @@ func (n *Node) observeAgyCompactionsLockedFor(h *runtimeConn, id string, started
 	if h == nil {
 		h = n.runtimes.ownerOf(id)
 	}
-	rtID, dir := "", ""
+	var conversation, dir string
+	var ok bool
 	if localAgyCompactionRuntime(h) {
-		rtID, dir = h.id(), h.agyDataDir()
+		dir = h.agyDataDir()
 		n.rememberAgyRoot(dir)
+		conversation, _, ok = n.agyRuntimeConversation(h, id)
+	} else {
+		conversation, ok = agy.CompactionConversationID(id, validID)
 	}
-	conversation, ok := agy.CompactionConversationIDForRuntime(id, rtID, validID)
 	if !ok {
 		return nil
 	}
-	if dir == "" || !agy.HasConversation(dir, conversation) {
-		dir = n.agyRootKnownFor(conversation)
-	}
+	dir = agy.ResolveCompactionRoot(dir, conversation, n.agyRootKnownFor)
 	u, readable := n.agyTranscriptMetaIn(dir, conversation, time.Now().UTC(), agyTranscriptPath)
 	pass.rememberAgyMeta(conversation, u, readable)
-	n.mu.Lock()
-	cursor := n.agyCompactions[id]
-	known := cursor != nil
-	if !known && (readable || startedNew) {
-		cursor = agy.NewCompactionCursor(len(u.Checkpoints()))
-		if n.agyCompactions == nil {
-			n.agyCompactions = make(map[string]*agyCompactionCursor)
-		}
-		n.agyCompactions[id] = cursor
-	}
-	n.mu.Unlock()
-	if !readable {
-		return cursor
-	}
-	if cursor.Observe(u.Checkpoints(), u.LastInput(), known) {
+	cursor, compacted := agy.ObserveCompaction(&n.mu, &n.agyCompactions, id, startedNew, readable, u.Checkpoints(), u.LastInput())
+	if compacted {
 		n.contextCompacted(id)
 	}
 	return cursor

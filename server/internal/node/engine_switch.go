@@ -409,7 +409,7 @@ func (n *Node) startEngine(ctx context.Context, c *engineCarry, h *pendingHandof
 		resumeConv := ""
 		exec := fresh
 		if h.Resumed {
-			resumeConv = strings.TrimPrefix(p.parked, agyAgent+"-")
+			resumeConv = modelswitch.AgyResumeConversation(p.parked)
 			exec = p.resume
 		}
 		var s *proto.Session

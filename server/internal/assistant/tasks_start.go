@@ -367,7 +367,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			continue
 		}
 		p.Tasks[i].rememberKind = remember
-		if schedule.ScheduleGrants(ctx) && ownerStarts(ctx) && p.Tasks[i].Schedule != "" && !p.Tasks[i].Readonly && !s.selfPolicy(ctx, p.Conversation).ConfirmOutbound {
+		if schedule.ScheduleGrants(ctx) && ownerStarts(ctx) && p.Tasks[i].Schedule != "" && !p.Tasks[i].Readonly && !s.selfPolicy(ctx, p.Conversation).ConfirmsOutbound() {
 			p.Tasks[i].grantSchedule = p.Tasks[i].Schedule
 		}
 	}
@@ -2544,7 +2544,7 @@ func (s *Service) reconcileBeforeManualRetry(ctx context.Context, planID string,
 	var live []proto.Session
 	for _, c := range list {
 		if !liveWorkspaceSession(c) || startfailure.SessionBelongsToOtherTodo(c, cur.ID, linked) ||
-			!sessionMatchesTaskDir(dirKey, c, wsDir) || !startfailure.FreshForDedicatedReconcile(c, since) {
+			!taskapp.SessionInDir(dirKey, c, wsDir) || !startfailure.FreshForDedicatedReconcile(c, since) {
 			continue
 		}
 		if c.SourceKind != proto.SourceRuntime && !c.StartedByPersona {
