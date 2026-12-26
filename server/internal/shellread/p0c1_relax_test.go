@@ -107,6 +107,7 @@ func TestP0C1ShellreadRelaxationsAndRedlines(t *testing.T) {
 		{"awk", `{print $1 | "sh"}`},
 		{"awk", `{print $1 |& "sh"}`},
 		{"awk", `{print ENVIRON["HOME"]}`},
+		{"awk", `BEGIN{ARGV[1]=".env";ARGC=2}{print}`},
 		{"awk", `@load "filefuncs"`},
 		{"awk", `@include "evil.awk"`},
 		{"awk", `-f`, `evil.awk`},

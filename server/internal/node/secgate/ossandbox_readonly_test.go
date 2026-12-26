@@ -104,6 +104,9 @@ func TestEvaluateWithOSSandboxAllowsReadonlyCommandsAndKeepsRedlines(t *testing.
 		`rg -f .env server/`,
 		`git show HEAD:.env`,
 		`git diff -- .env`,
+		`awk 'BEGIN{ARGV[1]=".env";ARGC=2}{print}'`,
+		`go doc --src -u ./.claude/worktrees/other/pkg`,
+		`go doc --src -u ./innocent_link`,
 		"echo " + filepath.Join(home, ".ssh", "*"),
 		`echo /etc/*`,
 	} {
