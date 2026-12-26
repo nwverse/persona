@@ -1,5 +1,12 @@
 # Lessons: extension settings lifecycle
 
+- An omitted model selects the global budget (#42229). Check tool arguments against the advertised
+  field names before decoding into a struct. A typo or a null value can otherwise look like omission.
+  Test the saved limits after a rejected call and a corrected retry in the same session.
+
+- Keep hub calls outside the usage store lock (#42218). A pending notification or quota lookup
+  can otherwise block a local card. In tests, have the fake hub wait for a local read before replying.
+
 - A successful first sync does not guarantee continuous coverage (#41996). Token Usage records when
   the last successful read started for each computer. The hub's 24-hour series includes a partial
   ten-minute step, so allow for that step when deciding whether to request the week again.

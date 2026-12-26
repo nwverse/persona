@@ -638,6 +638,8 @@ import Testing
             layout: fixture.layout, recommendation: fixture.recommendation, scope: .iPhone,
             regions: [fixture.region])
         var patches: [UIPlacementPatch] = []
+        var currentLayout = fixture.layout
+        var currentUndo: UIPlacementProtectedUndo?
         let undo = UIPlacementProtectedUndo(revision: UIPlacementRevision("rev-2"),
                                             scopes: [clientScope], presetId: nil)
         await reader.hello(hello, write: { patch in
@@ -645,6 +647,8 @@ import Testing
             if patch.operations.first?.op == "undo_grouped_adoption" {
                 var restored = fixture.layout
                 restored.revision = UIPlacementRevision("rev-3")
+                currentLayout = restored
+                currentUndo = nil
                 return try JSON.encoder.encode(UIPlacementReceipt(layout: restored))
             }
             var applied = fixture.layout
@@ -653,9 +657,12 @@ import Testing
             applied.baseline = [UIPlacementBucket(
                 scope: clientScope, regionId: header,
                 entries: [hosted(tasks, .more), hosted(share, .pinned)])]
+            currentLayout = applied
+            currentUndo = undo
             return try JSON.encoder.encode(UIPlacementReceipt(layout: applied, protectedUndo: undo))
         }) {
-            try JSON.encoder.encode(State(layout: fixture.layout, recommendation: fixture.recommendation))
+            try JSON.encoder.encode(State(layout: currentLayout, recommendation: fixture.recommendation,
+                                          protectedUndo: currentUndo))
         }?.value
 
         #expect(reader.recommendationUpdatePlan == plan)
@@ -821,6 +828,13 @@ import Testing
     private struct State: Encodable {
         let layout: UIPlacementLayout
         let recommendation: UIPlacementRecommendation
+        var protectedUndo: UIPlacementProtectedUndo? = nil
+
+        enum CodingKeys: String, CodingKey {
+            case layout
+            case recommendation
+            case protectedUndo = "protected_undo"
+        }
     }
 
     private func allPermutations(_ items: [UIPlacementID]) -> [[UIPlacementID]] {

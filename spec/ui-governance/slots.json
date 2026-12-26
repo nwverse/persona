@@ -506,6 +506,14 @@
     },
     {
       "client": "ios",
+      "surface": "settings-appearance",
+      "adapter": "swiftui",
+      "binding": {
+        "apple/Persona/Views/Settings/AppearanceSettingsView.swift": {"containers": ["AppearanceSection"], "bindings": ["hideInlinePaste"]}
+      }
+    },
+    {
+      "client": "ios",
       "surface": "drawer",
       "adapter": "swiftui",
       "binding": {

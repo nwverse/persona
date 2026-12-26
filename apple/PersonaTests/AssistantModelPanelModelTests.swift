@@ -1339,6 +1339,71 @@ struct AssistantModelPanelModelTests {
         #expect(recorder.switchRequests.isEmpty && recorder.segmentReads == 0)
     }
 
+    @Test func sheetPrioritizesCurrentThenHealthyAndFoldsFailures() async throws {
+        let recorder = Recorder()
+        recorder.launcherResponse = .init(launchers: [
+            Launcher(name: "locked", model: nil),
+            Launcher(name: "work", displayName: "Team gateway", model: nil),
+            Launcher(name: "other", model: nil, agent: "codex"),
+            Launcher(name: "failed", model: nil),
+            Launcher(name: "claude", model: nil),
+            Launcher(name: "agy", model: nil, agent: "agy")
+        ], default: nil, unavailable: nil)
+        recorder.modelLists["locked"] = .init(agent: "claude", models: [
+            AgentModel(id: "default", name: "Default", isDefault: true), AgentModel(id: "hidden", name: "Hidden")
+        ], locked: "Probe detail")
+        recorder.modelErrors["failed"] = APIError(status: 500, message: "Read failed")
+        recorder.modelLists["work"] = .init(agent: "claude", models: [
+            AgentModel(id: "alpha", name: "Quick", resolved: "stable-v2"),
+            AgentModel(id: "beta", name: "Large")
+        ], locked: nil)
+        let panel = AssistantModelPanelModel(key: key, machine: machine, deps: deps(recorder))
+        await panel.load()
+        let list = panel.modelList(session: try session())
+        #expect(list.ready.map(\.id) == ["claude", "work", "agy"])
+        #expect(list.ready.map(\.active) == [true, false, false])
+        #expect(list.ready.last?.accounts == true)
+        #expect(list.attention.map(\.id) == ["locked", "other", "failed"])
+        #expect(list.attention.allSatisfy { !$0.active })
+        #expect(list.attention.first?.rows.map(\.id) == [""])
+        #expect(list.attention.first?.locked == "Probe detail")
+        #expect(list.filtered("Hidden").attention.isEmpty)
+        #expect(list.filtered("Probe detail").attention.isEmpty)
+        for query in [" quick ", "ALPHA", "stable-v2"] {
+            let found = list.filtered(query)
+            #expect(found.searching)
+            #expect(found.ready.map(\.id) == ["work"])
+            #expect(found.ready.first?.rows.map(\.id) == ["alpha"])
+        }
+        for query in ["team GATEWAY", "work"] {
+            #expect(list.filtered(query).ready.first?.rows.map(\.id) == ["alpha", "beta"])
+        }
+        #expect(!list.filtered("  \n").searching)
+        #expect(list.filtered("missing").ready.isEmpty)
+    }
+
+    @Test func currentExecutionRouteOpensFirstAndSupervisionRemainsEnforced() async throws {
+        let recorder = Recorder()
+        recorder.canSwitch = true
+        recorder.switchState = .init(enabled: true, epoch: 8, supervisionRequired: true)
+        recorder.launcherResponse = .init(launchers: [Launcher(name: "claude", model: nil),
+            Launcher(name: "limited", model: nil, agent: "agy", source: "runtime")], default: nil, unavailable: nil)
+        recorder.catalog = claudeRouteCatalog
+        let panel = AssistantModelPanelModel(key: key, machine: machine, deps: deps(recorder))
+        await panel.load()
+        var current = try session()
+        current.modelPick = ModelPick(launcher: "", model: "claude-sonnet-5-5", effort: nil, runtime: "claude", channel: "gw")
+        let list = panel.modelList(session: current)
+        let route = try #require(list.ready.first)
+        #expect(route.route?.channel == "gw")
+        #expect(route.active)
+        #expect(route.rows.first?.selected == true)
+        #expect(list.ready.dropFirst().allSatisfy { !$0.active })
+        #expect(list.filtered("Gateway").ready.first?.id == route.id)
+        #expect(list.filtered("Sonnet").ready.first?.owner == "gw")
+        #expect(list.attention.map(\.id) == ["limited"])
+    }
+
     private func session(launcher: String = "claude", agent: String = "claude", effort: String = "high") throws -> Session {
         let json = #"{"machine_id":"box","session_id":"main","launcher":"\#(launcher)","agent":"\#(agent)","model":"opus","effort":"\#(effort)","permission_mode":"acceptEdits"}"#
         return try JSON.decoder.decode(Session.self, from: Data(json.utf8))

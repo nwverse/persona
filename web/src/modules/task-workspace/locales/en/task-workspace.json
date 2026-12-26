@@ -381,6 +381,7 @@
   "okr_data_fresh": "Data up to date",
   "okr_data_stale": "Data stale",
   "okr_data_missing": "No valid measurement",
+  "okr_no_data": "No data",
   "okr_data_untrusted": "Last reading invalid",
   "okr_data_provisional": "Provisional reading",
   "okr_data_definition_changed": "Definition updated",

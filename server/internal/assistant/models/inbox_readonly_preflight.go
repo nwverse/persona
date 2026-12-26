@@ -131,15 +131,108 @@ func runtimeEnforcesReadonly(rt string) bool {
 	return rt != "" && rt != "agy" && (rt == "cursor" || (!proto.IsWorkAgentType(rt) && !proto.IsNoModeAgentType(rt)))
 }
 
+// inboxHostSnapshot is the read-only inventory of one start host (the machine's own terminal list or one runtime
+// engine's list), already normalized the way the preflight answer is. A tier whose start host differs from the
+// machine default must be judged against its own snapshot; mixing hosts would let a terminal list justify an engine
+// tier or vice versa.
+type inboxHostSnapshot struct {
+	byName       map[string]proto.Launcher
+	enforcedByRT map[string]bool
+	unsupported  map[string]bool
+	hostRuntime  bool
+	liveKnown    bool
+}
+
+// buildInboxHostSnapshot derives the family facts for one host from its live list. An engine host runs its own
+// launchers; entries it appended from other runtimes still start on those runtimes, so they get the same-family block
+// as a terminal host's entries. Only the engine-owned entries (source equal to the engine host) establish no local
+// family block; their explicit ReadonlyUnsupported claim is what counts.
+func buildInboxHostSnapshot(liveList []proto.Launcher, hostRuntime, liveKnown bool, engineHost string) inboxHostSnapshot {
+	snap := inboxHostSnapshot{
+		byName:      make(map[string]proto.Launcher, len(liveList)),
+		hostRuntime: hostRuntime,
+		liveKnown:   liveKnown,
+	}
+	for _, l := range liveList {
+		snap.byName[l.Name] = l
+	}
+	if !liveKnown {
+		return snap
+	}
+	engineOwned := func(l proto.Launcher) bool {
+		return hostRuntime && engineHost != "" && compat.Source(l.Source) == engineHost
+	}
+	snap.enforcedByRT = map[string]bool{}
+	for _, l := range liveList {
+		if engineOwned(l) || !launcherEnforcesReadonly(l) {
+			continue
+		}
+		snap.enforcedByRT[snapshotRuntime(l)] = true
+	}
+	snap.unsupported = map[string]bool{}
+	for _, l := range liveList {
+		if isExternalAdapterLauncher(l) {
+			continue
+		}
+		if engineOwned(l) {
+			if l.ReadonlyUnsupported {
+				snap.unsupported[l.Name] = true
+			}
+			continue
+		}
+		rt := snapshotRuntime(l)
+		if l.ReadonlyUnsupported || (snap.enforcedByRT[rt] && !launcherEnforcesReadonly(l)) {
+			snap.unsupported[l.Name] = true
+		}
+	}
+	return snap
+}
+
+// inboxHostSnapshotFor reads and validates the inventory of engineHost ("" the machine's own terminal list). The
+// answer is confirmed only when the list is known and its host-runtime flag agrees with the requested host; otherwise
+// ok is false and the caller omits the tier instead of recommending on an unverified inventory.
+func (c *Component) inboxHostSnapshotFor(ctx context.Context, target assistantwire.Device, engineHost string) (inboxHostSnapshot, bool) {
+	lctx, cancel := context.WithTimeout(WithLauncherStartRead(ctx), c.host.AgentStartListTimeout())
+	defer cancel()
+	res, listErr := c.machineLauncherListing(lctx, target.ID, engineHost)
+	if listErr != nil {
+		return inboxHostSnapshot{}, false
+	}
+	tList, tHostRuntime := c.MachineLaunchersFrom(lctx, target.ID, res, true, target)
+	tLiveKnown := res.Launchers != nil && (tHostRuntime || slices.ContainsFunc(tList, func(l proto.Launcher) bool {
+		src := compat.Source(l.Source)
+		return src != "persona" && src != "builtin"
+	}))
+	if !tLiveKnown {
+		return inboxHostSnapshot{}, false
+	}
+	if engineHost != "" && !tHostRuntime {
+		return inboxHostSnapshot{}, false
+	}
+	if engineHost == "" && tHostRuntime {
+		return inboxHostSnapshot{}, false
+	}
+	tList = c.launchersWithinScope(ctx, target.ID, tList)
+	if engineHost == "" {
+		for _, ov := range c.host.Hello(ctx).Models.Launchers[target.ID] {
+			if ov.Name != "" && !proto.IsExternalLauncher(ov.Name) && ov.Source != proto.ExternalLauncherSource &&
+				!slices.ContainsFunc(tList, func(l proto.Launcher) bool { return l.Name == ov.Name }) {
+				tList = append(tList, ov.Launcher)
+			}
+		}
+	}
+	return buildInboxHostSnapshot(tList, tHostRuntime, tLiveKnown, engineHost), true
+}
+
 func (c *Component) compatibleReadonlyTiers(ctx context.Context, target assistantwire.Device, rolesEnabled bool, excludeTier string, liveList []proto.Launcher, hostRuntime, liveKnown bool) []string {
 	profile, err := c.ActiveTiers(ctx)
 	if err != nil || profile == nil || len(profile.Tiers) == 0 {
 		return nil
 	}
 	decl := c.ExecDeclOf(ctx, true, "", []assistantwire.Device{target})
-	liveByName := make(map[string]proto.Launcher, len(liveList))
-	for _, l := range liveList {
-		liveByName[l.Name] = l
+	defaultEngineHost := AgentStartHost(target, "")
+	snapshots := map[string]inboxHostSnapshot{
+		defaultEngineHost: buildInboxHostSnapshot(liveList, hostRuntime, liveKnown, defaultEngineHost),
 	}
 	apiOnly := map[string]bool{}
 	for _, sl := range c.StoredLaunchers(ctx) {
@@ -153,8 +246,17 @@ func (c *Component) compatibleReadonlyTiers(ctx context.Context, target assistan
 			continue
 		}
 		tier := profile.Tiers[name]
+		tierEngineHost := AgentStartHost(target, tier.StartHost())
 		if companionHost(tier.StartHost()) || (tier.Readonly && !readonlyPermissionMode(tier.PermissionMode)) {
 			continue
+		}
+		snap, ok := snapshots[tierEngineHost]
+		if !ok {
+			snap, ok = c.inboxHostSnapshotFor(ctx, target, tierEngineHost)
+			if !ok {
+				continue
+			}
+			snapshots[tierEngineHost] = snap
 		}
 		for _, cand := range c.ReprojectCandidates(ctx, tier.List()) {
 			launcher := strings.TrimSpace(cand.Launcher)
@@ -162,11 +264,14 @@ func (c *Component) compatibleReadonlyTiers(ctx context.Context, target assistan
 				c.desktopAppProvider(ctx, LauncherProvider(launcher)) || c.LauncherScopeErr(ctx, target.ID, launcher) != nil {
 				continue
 			}
-			l, inLive := liveByName[launcher]
+			l, inLive := snap.byName[launcher]
 			alias, hasAlias := decl.Alias(launcher)
 			var rt, ch string
-			if liveKnown {
+			if snap.liveKnown {
 				if !inLive {
+					continue
+				}
+				if isExternalAdapterLauncher(l) {
 					continue
 				}
 				rt = snapshotRuntime(l)
@@ -179,15 +284,37 @@ func (c *Component) compatibleReadonlyTiers(ctx context.Context, target assistan
 			} else {
 				rt = c.launcherKindOn(ctx, target.ID, launcher)
 			}
-			if rt == "codex" && ((inLive && l.ReadonlyUnsupported) || slices.Contains(decl.readonlyUnsupported[target.ID], launcher)) {
+			engineOwned := snap.liveKnown && inLive && snap.hostRuntime && tierEngineHost != "" &&
+				compat.Source(l.Source) == tierEngineHost
+			if snap.liveKnown {
+				if engineOwned {
+					if l.ReadonlyUnsupported {
+						continue
+					}
+				} else if l.ReadonlyUnsupported || snap.unsupported[launcher] {
+					continue
+				}
+			} else if slices.Contains(decl.readonlyUnsupported[target.ID], launcher) {
 				continue
 			}
-			agyEnforced := rt == "agy" && inLive && l.EnforceReadonly && !proto.IsEngineHost(tier.StartHost()) &&
-				!slices.Contains(decl.readonlyUnsupported[target.ID], launcher)
-			if !hostRuntime && !runtimeEnforcesReadonly(rt) && !agyEnforced {
+			if snap.liveKnown && inLive {
+				if engineOwned {
+					// The engine runs its own entries under its own contract; a non-empty runtime is enough.
+					if strings.TrimSpace(rt) == "" {
+						continue
+					}
+				} else {
+					// Terminal entries start on the machine; an entry appended to an engine listing from another
+					// runtime starts on that runtime instead, so it must qualify in its own right.
+					hostOK := (tierEngineHost == "" || (snap.hostRuntime && !engineOwned)) &&
+						(rt != "agy" || !proto.IsEngineHost(tier.StartHost()))
+					if !runtimeEnforcesReadonly(rt) && !(hostOK && launcherEnforcesReadonly(l)) {
+						continue
+					}
+				}
+			} else if !snap.hostRuntime && !runtimeEnforcesReadonly(rt) {
 				continue
-			}
-			if hostRuntime && strings.TrimSpace(rt) == "" {
+			} else if snap.hostRuntime && strings.TrimSpace(rt) == "" {
 				continue
 			}
 			if ch != "" {
