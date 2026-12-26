@@ -108,3 +108,25 @@ func TestScopeItemsPagesAndSorts(t *testing.T) {
 		}
 	}
 }
+
+func TestCurrentRestartNoticeCheckpoint(t *testing.T) {
+	d := &fakeDeps{file: writeTranscript(t), cause: proto.StopRestart, echo: []proto.Item{
+		{ID: "owner", Seq: 1, Role: "user", Kind: proto.KindText, ClientMsgID: "o", Text: "Check logs"},
+		{ID: "abort", Seq: 2, Role: "system", Kind: proto.KindNotice, Text: transcript.InterruptedNotice},
+	}}
+	req := &Request{ownerID: "o", after: "abort", checkpoint: 2, claimToken: "t"}
+	if err := Current(t.Context(), d, "s", req); err != nil {
+		t.Fatal(err)
+	}
+	for _, cause := range []proto.StopCause{proto.StopUser, proto.StopExit, proto.StopUnknown, proto.StopIdle} {
+		d.cause = cause
+		if Current(t.Context(), d, "s", req) == nil {
+			t.Fatalf("accepted %v", cause)
+		}
+	}
+	d.cause = proto.StopRestart
+	req.checkpoint--
+	if Current(t.Context(), d, "s", req) == nil {
+		t.Fatal("accepted a moved checkpoint")
+	}
+}

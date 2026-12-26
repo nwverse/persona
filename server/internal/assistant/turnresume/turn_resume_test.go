@@ -1185,3 +1185,64 @@ func TestTurnResumeDoesNotContinueSafeguardsRefusal(t *testing.T) {
 		})
 	}
 }
+
+func TestRestartInterruptedNoticeRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		row, end proto.StopCause
+		state    string
+		sends    int
+	}{
+		{"restart", proto.StopRestart, proto.StopRestart, db.TurnResuming, 1},
+		{"end before history", proto.StopUnknown, proto.StopRestart, db.TurnResuming, 1},
+		{"history only", proto.StopRestart, proto.StopUnknown, db.TurnResuming, 1},
+		{"stop generation", proto.StopRestart, proto.StopRestart, db.TurnCancelled, 0},
+		{"user stop", proto.StopUser, proto.StopRestart, db.TurnCancelled, 0},
+		{"user end", proto.StopRestart, proto.StopUser, db.TurnCancelled, 0},
+		{"exit", proto.StopRestart, proto.StopExit, db.TurnCancelled, 0},
+		{"unknown", proto.StopUnknown, proto.StopUnknown, db.TurnCancelled, 0},
+		{"earlier stop", proto.StopRestart, proto.StopRestart, db.TurnCancelled, 0},
+		{"new input", proto.StopRestart, proto.StopRestart, db.TurnCancelled, 0},
+		{"answered", proto.StopRestart, proto.StopRestart, db.TurnDone, 0},
+		{"unsafe tool", proto.StopRestart, proto.StopRestart, db.TurnNeedsManual, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newResumeHarness()
+			h.fh.historyOK = true
+			h.fh.historyRow = proto.Session{SessionID: "s1", Agent: "codex", Capabilities: &proto.SessionCapabilities{StopCause: tc.row}}
+			h.fh.execution.Harness = "codex"
+			notice := proto.Item{ID: "abort", Seq: 14, Role: "system", Kind: proto.KindNotice, Text: transcript.InterruptedNotice}
+			switch tc.name {
+			case "stop generation":
+				h.fs.stopGen++
+			case "earlier stop":
+				old := notice
+				old.ID, old.Seq = "old", 13
+				h.fh.items = append(h.fh.items, old)
+			case "answered":
+				h.fh.items = append(h.fh.items, proto.Item{ID: "answer", Seq: 13, Role: "assistant", Kind: proto.KindText, Text: "All done."})
+			case "unsafe tool":
+				h.fh.items = append(h.fh.items, proto.Item{ID: "write", Seq: 13, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Write", ToolUseID: "w"})
+			}
+			h.fh.items = append(h.fh.items, notice)
+			if tc.name == "new input" {
+				h.fh.items = append(h.fh.items, proto.Item{ID: "new", Seq: 15, Role: "user", Kind: proto.KindText, ClientMsgID: "other", Text: "New question"})
+			}
+			end := h.fh.historyRow
+			end.Capabilities = &proto.SessionCapabilities{StopCause: tc.end}
+			h.comp.SettleLedger(t.Context(), "m1", end)
+			if h.sends() != 0 || tc.sends == 1 && h.row().State != db.TurnPending {
+				t.Fatalf("end: state=%s sends=%d", h.row().State, h.sends())
+			}
+			if tc.name == "end before history" {
+				h.fh.historyRow.Capabilities = end.Capabilities
+			}
+			for range 2 {
+				h.comp.Sweep(t.Context(), time.Now())
+			}
+			if h.row().State != tc.state || h.sends() != tc.sends {
+				t.Fatalf("state=%s sends=%d reason=%s", h.row().State, h.sends(), h.row().Reason)
+			}
+		})
+	}
+}
