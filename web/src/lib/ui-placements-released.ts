@@ -69,6 +69,39 @@ import {
   PHONE_MESSAGES_TAB,
   mobileTabBarPlacementBinding,
 } from "../views/phone-tab-bar-placements";
+import {
+  SIDEBAR_CONVERSATION_MENU_DEFAULTS,
+  SIDEBAR_CONVERSATION_MENU_ENTRY_IDS,
+  sidebarConversationMenuPlacementBinding,
+  type SidebarConversationMenuEntryID,
+} from "../views/sidebar-conversation-menu-placements";
+import {
+  SIDEBAR_HOVER_CARD_REGION,
+  SIDEBAR_HOVER_DETAIL_ORDER,
+  sidebarHoverCardPlacementBinding,
+  type SidebarHoverCardEntryID,
+} from "../views/sidebar-hover-card-placements";
+import {
+  CONVERSATION_ACTION_IDS,
+  CONVERSATION_SECTION_IDS,
+  NAV_FULLSCREEN,
+  NAV_OPEN_SPLIT,
+  NAV_SEARCH_CHATS,
+  NAV_SIDEBAR_SPACES,
+  NAV_SIDEBAR_USAGE,
+  NAV_THEME,
+  SIDEBAR_AGENTS_REGION,
+  SIDEBAR_CONVERSATIONS_REGION,
+  SIDEBAR_FOOTER_REGION,
+  SIDEBAR_HEADER_REGION,
+  sidebarAgentsPlacementBinding,
+  sidebarConversationsPlacementBinding,
+  sidebarHeaderPlacementBinding,
+  type SidebarAgentsEntryID,
+  type SidebarConversationsEntryID,
+  type SidebarFooterEntryID,
+  type SidebarHeaderEntryID,
+} from "../views/sidebar-placements";
 
 export type MessageMoreEntryID = keyof typeof messageMorePlacementBinding.entries;
 export type MessageMoreMount = "desktop" | "context" | "side";
@@ -225,4 +258,79 @@ export function releasedAgentsHistorySpec(): ReleasedRegionSpec<AgentsHistoryEnt
     AGENTS_HISTORY_ENTRY_IDS,
     AGENTS_HISTORY_DEFAULTS,
   );
+}
+
+export function releasedSidebarHeaderSpec(): ReleasedRegionSpec<SidebarHeaderEntryID> {
+  return {
+    regionId: SIDEBAR_HEADER_REGION,
+    countRule: "overflow",
+    entries: [
+      { id: NAV_SEARCH_CHATS, visibility: sidebarHeaderPlacementBinding.entries[NAV_SEARCH_CHATS].defaultVisibility, variant: "icon" },
+      { id: NAV_OPEN_SPLIT, visibility: sidebarHeaderPlacementBinding.entries[NAV_OPEN_SPLIT].defaultVisibility, variant: "icon" },
+      { id: NAV_THEME, visibility: sidebarHeaderPlacementBinding.entries[NAV_THEME].defaultVisibility, variant: "icon" },
+      { id: NAV_FULLSCREEN, visibility: sidebarHeaderPlacementBinding.entries[NAV_FULLSCREEN].defaultVisibility, variant: "icon" },
+    ],
+  };
+}
+
+export function releasedSidebarConversationsSpec(): ReleasedRegionSpec<SidebarConversationsEntryID> {
+  const entries = (Object.entries(sidebarConversationsPlacementBinding.entries) as [
+    SidebarConversationsEntryID,
+    { readonly defaultVisibility: UIPlacementVisibility },
+  ][]).map(([id, spec]): ReleasedEntrySpec<SidebarConversationsEntryID> => ({
+    id,
+    visibility: spec.defaultVisibility,
+  }));
+  return {
+    regionId: SIDEBAR_CONVERSATIONS_REGION,
+    countRule: "content",
+    entries,
+    orderGroups: [CONVERSATION_ACTION_IDS, CONVERSATION_SECTION_IDS],
+  };
+}
+
+export function releasedSidebarAgentsSpec(): ReleasedRegionSpec<SidebarAgentsEntryID> {
+  // On Web, all 9 sidebar-agents entries shipped visible before adoption (including mark-all-seen & archives).
+  const ids = Object.keys(sidebarAgentsPlacementBinding.entries) as readonly SidebarAgentsEntryID[];
+  return {
+    regionId: SIDEBAR_AGENTS_REGION,
+    countRule: "none",
+    entries: ids.map((id) => ({ id, visibility: "pinned" })),
+  };
+}
+
+export function releasedSidebarFooterSpec(): ReleasedRegionSpec<SidebarFooterEntryID> {
+  return {
+    regionId: SIDEBAR_FOOTER_REGION,
+    countRule: "none",
+    entries: [
+      { id: NAV_SIDEBAR_SPACES, visibility: "pinned", variant: "icon-label" },
+      { id: NAV_SIDEBAR_USAGE, visibility: "pinned", variant: "summary" },
+    ],
+  };
+}
+
+export function releasedSidebarConversationMenuSpec(): ReleasedRegionSpec<SidebarConversationMenuEntryID> {
+  return releasedSpecFromDefaults(
+    sidebarConversationMenuPlacementBinding.region,
+    "overflow",
+    SIDEBAR_CONVERSATION_MENU_ENTRY_IDS,
+    SIDEBAR_CONVERSATION_MENU_DEFAULTS,
+  );
+}
+
+export function releasedSidebarHoverCardSpec(): ReleasedRegionSpec<SidebarHoverCardEntryID> {
+  const entries = (Object.entries(sidebarHoverCardPlacementBinding.entries) as [
+    SidebarHoverCardEntryID,
+    { readonly defaultVisibility: UIPlacementVisibility },
+  ][]).map(([id, spec]): ReleasedEntrySpec<SidebarHoverCardEntryID> => ({
+    id,
+    visibility: spec.defaultVisibility,
+  }));
+  return {
+    regionId: SIDEBAR_HOVER_CARD_REGION,
+    countRule: "none",
+    entries,
+    orderGroups: [SIDEBAR_HOVER_DETAIL_ORDER],
+  };
 }

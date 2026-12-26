@@ -3,8 +3,10 @@
 // Preserves 100% identical menu items, order, and dividers on legacy Hubs, unadopted baselines,
 // and default recommendations while supporting show (pinned), tuck (more), hide, and reorder.
 import type { PublicPlacements } from "../lib/ui-placements-client";
-import { effectiveUIPlacements, orderPlacementGroup } from "../lib/ui-placements-effective";
+import { effectiveUIPlacements } from "../lib/ui-placements-effective";
 import { webUIPlacementScope, type UIPlacementFormFactor } from "../lib/ui-placements-projection";
+import { releasedSidebarConversationMenuSpec } from "../lib/ui-placements-released";
+import { findResolvedRegion, resolvedRegionsOf, resolveRegionPlacements } from "../lib/ui-placements-resolve";
 import type { WebUIPlacementEntryID, WebUIPlacementRegionID } from "../lib/ui-placements-registry";
 import { uIPlacementRegionID, type UIPlacementVisibility } from "../lib/ui-placements-wire";
 import { CONVERSATION_HEADER_REGION, CONVERSATION_NEW_SEGMENT, projectHeaderBucket } from "./chat/conversation-header-placements";
@@ -62,8 +64,6 @@ export interface ResolvedSidebarConversationMenuPlacements {
   more: readonly SidebarConversationMenuEntryID[];
 }
 
-const KNOWN_IDS = new Set<string>(SIDEBAR_CONVERSATION_MENU_ENTRY_IDS);
-
 const BUNDLED_FALLBACK_BASE = {
   live: false,
   showNewSegment: true,
@@ -87,63 +87,41 @@ export function resolveSidebarConversationMenuPlacements(
 ): ResolvedSidebarConversationMenuPlacements {
   const fallback = BUNDLED_FALLBACK_BY_FORM[formFactor];
   if (!placements) return fallback;
-  const sheet = effectiveUIPlacements(placements, webUIPlacementScope(formFactor));
+  const scope = webUIPlacementScope(formFactor);
+  const resolvedRegions = resolvedRegionsOf(placements);
+  const sheet = effectiveUIPlacements(placements, scope);
   // Mirror these two header commands only when the user's header layout allows them.
-  const header = projectHeaderBucket(sheet.find((item) => item.region_id === CONVERSATION_HEADER_REGION));
+  const resolvedHeader = findResolvedRegion(resolvedRegions, scope, CONVERSATION_HEADER_REGION);
+  const headerEntries = resolvedHeader
+    ? resolvedHeader.entries
+    : projectHeaderBucket(sheet.find((item) => item.region_id === CONVERSATION_HEADER_REGION)).entries;
   const shared = {
-    showNewSegment: !header.entries.some((item) => item.id === CONVERSATION_NEW_SEGMENT && item.visibility === "hidden"),
-    showProject: fixedChatKeys(sheet, headerOverflowPlacementBinding).has("conversation-project"),
+    showNewSegment: !headerEntries.some((item) => item.id === CONVERSATION_NEW_SEGMENT && item.visibility === "hidden"),
+    showProject: fixedChatKeys(sheet, headerOverflowPlacementBinding, resolvedRegions, formFactor).has("conversation-project"),
   };
-  const bucket = sheet.find((item) => item.region_id === SIDEBAR_CONVERSATION_MENU_REGION);
-  if (!bucket?.entries?.length) return { ...fallback, ...shared };
 
-  const liveById = new Map<SidebarConversationMenuEntryID, UIPlacementVisibility>();
-  for (const entry of bucket.entries) {
-    if (!entry.binding?.hosts.includes("web") || !entry.visibility) continue;
-    if (!KNOWN_IDS.has(entry.id)) continue;
-    const id = entry.id as SidebarConversationMenuEntryID;
-    liveById.set(id, entry.visibility);
-  }
-  if (!liveById.size) return { ...fallback, ...shared };
-
-  const order = orderPlacementGroup(SIDEBAR_CONVERSATION_MENU_ENTRY_IDS, liveById);
-  const visibility = { ...SIDEBAR_CONVERSATION_MENU_DEFAULTS };
-  for (const [id, vis] of liveById) visibility[id] = vis;
-
-  const limit = bucket.limit !== undefined && bucket.limit >= 0 ? bucket.limit : undefined;
-  const pinned: SidebarConversationMenuEntryID[] = [];
-  const overflowedPinned: SidebarConversationMenuEntryID[] = [];
-  const explicitMore: SidebarConversationMenuEntryID[] = [];
-
-  for (const id of order) {
-    const vis = visibility[id];
-    if (vis === "pinned") {
-      if (limit === undefined || pinned.length < limit) {
-        pinned.push(id);
-      } else {
-        visibility[id] = "more";
-        overflowedPinned.push(id);
-      }
-    } else if (vis === "more") {
-      explicitMore.push(id);
-    }
+  const resolved = resolveRegionPlacements(placements, formFactor, releasedSidebarConversationMenuSpec(), {
+    bucket: sheet.find((item) => item.region_id === SIDEBAR_CONVERSATION_MENU_REGION),
+    resolvedRegion: findResolvedRegion(resolvedRegions, scope, SIDEBAR_CONVERSATION_MENU_REGION),
+  });
+  if (!resolved.fromServerResolved && !resolved.adopted.size) {
+    return { ...fallback, ...shared };
   }
 
   const isDefault =
-    pinned.length === 0 &&
-    overflowedPinned.length === 0 &&
-    explicitMore.length === SIDEBAR_CONVERSATION_MENU_ENTRY_IDS.length &&
-    order.every((id, idx) => id === SIDEBAR_CONVERSATION_MENU_ENTRY_IDS[idx] && visibility[id] === "more");
+    resolved.pinned.length === 0 &&
+    resolved.more.length === SIDEBAR_CONVERSATION_MENU_ENTRY_IDS.length &&
+    resolved.order.every((id, idx) => id === SIDEBAR_CONVERSATION_MENU_ENTRY_IDS[idx] && resolved.visibility[id] === "more");
 
   return {
     ...shared,
     live: true,
     formFactor,
     isDefault,
-    visibility,
-    order,
-    pinned,
-    more: [...overflowedPinned, ...explicitMore],
+    visibility: resolved.visibility,
+    order: resolved.order,
+    pinned: resolved.pinned,
+    more: resolved.more,
   };
 }
 
