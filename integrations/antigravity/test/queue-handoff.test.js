@@ -7890,3 +7890,99 @@ test('a message cut before it was written keeps its place over a restart', async
   await fx.restart()
   assert.deepEqual(fx.row().queued.filter(text => text !== 'Second'), ['First', 'Third'])
 })
+
+for (const step of ['ensureSessionLoaded', 'setMode']) test(`a message whose own preparation fails (${step}) after Send now cut it is not sent later, as its sender heard that it was not sent`, async t => {
+  const fx = await startFixture(t)
+  const history = heldPromptExport(fx)
+  await fx.n.peer.call('session.start', { cwd: fx.dir, assistant: true })
+  const original = AgyAcpClient.prototype[step], gate = Promise.withResolvers()
+  let calls = 0
+  t.mock.method(AgyAcpClient.prototype, step, async function (...args) {
+    if (++calls > 1) return original.apply(this, args)
+    await gate.promise
+    throw new Error('Refused by the program')
+  })
+  const send = (text, client_msg_id, mode) => fx.n.peer.call('session.send', { session_id: fx.pid, assistant: true, text, client_msg_id, mode })
+  const first = send('First', 'one', 'plan').then(() => 'sent', error => error.message)
+  await until('the first is being prepared', () => calls === 1, SLOW)
+  await send('Second', 'two', 'default')
+  await fx.n.peer.call('session.queue.send_now', { session_id: fx.pid })
+  gate.resolve()
+  assert.match(await first, /Refused by the program/)
+  await until('the second is out', () => history.prompts().length === 1, SLOW)
+  history.input('Second', 'two')
+  history.reply('Second reply')
+  history.respond(0)
+  await until('nothing runs', () => fx.runtime.idle(), SLOW)
+  await new Promise(resolve => setTimeout(resolve, 200))
+  assert.deepEqual(history.prompts(), ['Second'])
+  assert.equal(fx.row().queued, undefined)
+})
+
+test('Send now pressed twice after a restart: the first message is out before the second press cuts', async t => {
+  const { fx, history, call, queue } = await heldQueue(t)
+  await queue('First', 'one')
+  await queue('Second', 'two')
+  await fx.restart()
+  const original = AgyAcpClient.prototype.ensureSessionLoaded
+  let loads = 0
+  t.mock.method(AgyAcpClient.prototype, 'ensureSessionLoaded', async function (...args) {
+    const loaded = await original.apply(this, args)
+    loads++
+    await new Promise(resolve => setTimeout(resolve, 400))
+    return loaded
+  })
+  const one = call('session.queue.send_now') // answered only once the first message is out
+  await until('the first is being prepared', () => loads > 0, SLOW)
+  assert.deepEqual(fx.row().queued, ['Second'])
+  const two = call('session.queue.send_now')
+  await until('one is out', () => history.prompts().length >= 2, SLOW)
+  assert.equal(history.prompts()[1], 'First')
+  history.input('First', 'one')
+  await Promise.all([one, two])
+  await until('both are out', () => history.prompts().length === 3, SLOW)
+  assert.deepEqual(history.prompts(), ['Opening turn', 'First', 'Second'])
+})
+
+test('the turn ends while the first press waits for its record: the second press lets the first message out', async t => {
+  const fx = await startFixture(t)
+  const history = heldPromptExport(fx)
+  const call = (method, params) => fx.n.peer.call(method, { session_id: fx.pid, ...params })
+  await fx.n.peer.call('session.start', { cwd: fx.dir, assistant: true, prompt: 'Opening turn', client_msg_id: 'open' })
+  await until('the opening turn is out', () => history.prompts().length === 1, SLOW)
+  for (const [text, client_msg_id, mode] of [['First', 'one', 'plan'], ['Second', 'two', 'default']]) await call('session.send', { assistant: true, text, client_msg_id, mode })
+  fx.setControl({ setModeDelayMs: 300 })
+  const pressed = call('session.queue.send_now') // the opening turn is not in the record yet
+  await new Promise(resolve => setTimeout(resolve, 60))
+  fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Opening reply' } })
+  fx.pushUpdate({ end: true })
+  await pressed
+  await until('the first is being prepared', () => fx.row()?.queued?.join() === 'Second', SLOW)
+  assert.equal(fx.calls().filter(c => c.method === 'session/cancel').length, 0)
+  const second = call('session.queue.send_now')
+  await until('one is out', () => history.prompts().length === 2, SLOW)
+  assert.equal(history.prompts()[1], 'First')
+  history.input('First', 'one')
+  await second
+  await until('the second is out', () => history.prompts().at(-1) === 'Second', SLOW)
+})
+
+test('a press whose message was withdrawn does not use up the second of the next press', async t => {
+  const { fx, call, taken, record, cuts } = await realQueue(t, { hold: ['Opening turn', 'Joined'], recordMs: 40 })
+  await call('session.queue.edit', { keep: [] })
+  fx.setControl({ real: { recordMs: 1_500, hold: ['Opening turn', 'Filler'] } })
+  await call('session.send', { assistant: true, text: 'Filler', client_msg_id: 'fill', steer: true })
+  await call('session.send', { assistant: true, text: 'Gone', client_msg_id: 'gone', mode: 'plan' })
+  const withdrawn = call('session.queue.send_now')
+  await new Promise(resolve => setTimeout(resolve, 30))
+  await call('session.queue.edit', { keep: [] })
+  await withdrawn
+  assert.equal(cuts(), 0)
+  await until('the filler is in the record', () => record().includes('Filler'), SLOW)
+  fx.setControl({ real: { recordMs: 40, hold: ['Opening turn', 'Filler', 'Joined'] } })
+  await call('session.send', { assistant: true, text: 'Joined', client_msg_id: 'joined', steer: true })
+  await call('session.send', { assistant: true, text: 'Next', client_msg_id: 'next', mode: 'plan' })
+  await call('session.queue.send_now')
+  await until('the next one is answered', () => taken().includes('Next') && fx.runtime.idle(), SLOW)
+  assert.deepEqual(record(), ['Opening turn', 'Filler', 'Joined', 'Next'])
+})

@@ -1973,14 +1973,14 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     return turn.sent.slice(steps.filter(step => step.step_index > turn.exportedBaseMax && explicitInput(step)).length);
   }
   // A message that is cut within some 20 ms never gets into Antigravity's export, although the model reads it.
-  // One that Send now was pressed for before is also let out first, so that messages go in the order of the presses.
+  // One from the queue that is still being prepared is also let out first, so that messages go in the order of the presses.
   // One second for a turn, before and after its cut together. Reading a huge export takes a while: look less often then.
   async function awaitExported(rawId, turn) {
-    const pid = toPersonaId(rawId);
-    turn.exportedBy ??= workClock() + 1_000;
-    for (let at; at = workClock(), !stopped && !turn.discardPending && at < turn.exportedBy &&
-        (turn.written ? promptTurns.get(pid) === turn && notExported(rawId, turn).length : turn.asked && activeTurns.get(pid)?.turn === turn);)
+    const pid = toPersonaId(rawId), by = turn.exportedBy ?? workClock() + 1_000;
+    for (let at; at = workClock(), !stopped && !turn.discardPending && at < by &&
+        (turn.written ? promptTurns.get(pid) === turn && notExported(rawId, turn).length : turn.fromQueue && activeTurns.get(pid)?.turn === turn);)
       await waitBounded(new Promise(() => {}), 10 + 4 * (workClock() - at));
+    return by;
   }
   // Behind the message that Send now was pressed for, before the rest.
   function putBack(pid, turn, back) {
@@ -5780,7 +5780,11 @@ function startQueue(rawId, pid, entry, detach = false) {
 function markEntry(entry,key){entry.timing&&(entry.timing[key]=Date.now()-entry.at)}
 function sendTiming(entry){return markEntry(entry,"ready"),entry.timing&&{timing:{...entry.timing}}}
 function promiseForEntry(entry) {
-  return new Promise((resolve, reject) => Object.assign(entry, { resolve, reject }));
+  // told: whether its sender heard that it was not sent. Only the first answer counts.
+  return new Promise((resolve, reject) => Object.assign(entry, {
+    resolve: value => { entry.told ??= false; resolve(value); },
+    reject: error => { entry.told ??= true; reject(error); },
+  }));
 }
 function queuedPromptBusy(reason = "background_tasks") { // #32474: background work holds the request open, no room
   return new RpcError("Antigravity session is busy", "busy", { delivered: "none", reason, retryable: true });
@@ -5832,21 +5836,20 @@ async function runQueue(rawId, pid, runner, entry) {
   const abandoned = () => stopped || runner.parkQueue || archived.has(rawId) || unreadableSessions.has(rawId);
   try {
     while (entry) {
-      let refusal, told = false;
+      let refusal;
       try {
         // only with a change waiting: an await here would move the setup window steers land in
         if (!entry.pin && !entry.continuation && pendingModels.waiting(rawId)) await applyPendingBeforeTurn(rawId, entry);
         await runTurn(rawId, pid, runner, entry);
       } catch (error) {
         entry.reject?.(error);
-        told = !!entry.reject && entry.timing?.ready === undefined;
         if (!error.acpFailureLogged) log(`agy prompt setup failed (${pid})`);
         if (definiteRefusal(error)) refusal = error;
       }
       if (refusal && !runner.turn?.written && !stopped && !archived.has(rawId)) {
         refuseQueued(rawId, pid, entry, refusal);
       } else if (runner.turn?.cutFor && !runner.turn.written && !runner.turn.discardPending && !stopped && !archived.has(rawId) && sendable(entry) &&
-          !told && !entry.pin && (entry.queueText || entry.images.length)) {
+          !entry.told && !entry.pin && (entry.queueText || entry.images.length)) {
         // Send now cut the turn before anything was written. Not one whose sender heard that it failed, and nothing of the runtime's own.
         putBack(pid, runner.turn, [entry]);
       } else if (entry.input && !entry.continuation && !runner.turn?.written && !stopped &&
@@ -5952,7 +5955,7 @@ const { pin } = entry;
 // Direct sends resolve at prepare(), before nativePrompt.run. A pinned
 // send resolves on write instead, and a queued input already has an owner.
 const directSetup = !entry.fromQueue && !entry.input && !continuation && !pin;
-const turn={pin,seq:nextTurnSeq++,historySeq:void 0,userText,compaction,clientMsgId:typeof params.client_msg_id=="string"&&params.client_msg_id?params.client_msg_id:void 0,streamingText:"",liveSteps:[],activeThoughtStep:null,pendingThought:"",liveToolsById:new Map,nextToolNum:0,thoughtTimer:void 0,priorPending:[],exportedBaseMax:void 0,baseMaxIndex:void 0,nextStepIndex:void 0,startedIso:"",failed:!1,newMessage:!1,startedAt:Date.now(),bgSettledIndex:void 0,pollTimer:void 0,cancelled:!1,asked:entry.asked};runner.turn=turn,runner.exportPoll=void 0,runner.setupPending=!0,runner.pendingSteers=[];
+const turn={pin,seq:nextTurnSeq++,historySeq:void 0,userText,compaction,clientMsgId:typeof params.client_msg_id=="string"&&params.client_msg_id?params.client_msg_id:void 0,streamingText:"",liveSteps:[],activeThoughtStep:null,pendingThought:"",liveToolsById:new Map,nextToolNum:0,thoughtTimer:void 0,priorPending:[],exportedBaseMax:void 0,baseMaxIndex:void 0,nextStepIndex:void 0,startedIso:"",failed:!1,newMessage:!1,startedAt:Date.now(),bgSettledIndex:void 0,pollTimer:void 0,cancelled:!1,fromQueue:entry.fromQueue};runner.turn=turn,runner.exportPoll=void 0,runner.setupPending=!0,runner.pendingSteers=[];
 if (!continuation) {
 const cur=isAsst?assistantAcps.get(rawId):void 0;runner.acp=void 0,runner.nativePrompt=void 0,runner.activeIsAsst=isAsst,runner.activePolicy=nextPolicy,runner.activeEnvKey=isAsst?envKey(desiredEnv(cur,cleanEnv(params.env),entry.envSeq)??cur?.assistantEnv):"",runner.activeChannelKey=params.channel?normalizeChannel(params.channel,providerEnv,agyDir).key:(isAsst?cur?.channelSpec?.key:acpPool.sessionPools.has(rawId)?acpOf(rawId)?.channelSpec?.key:void 0)||(personaSessions.get(rawId)?.channel?savedChannelKey(rawId):defaultChannel.key),runner.activeGuest=!1,runner.activeInbox=!1,runner.activeGuestPolicyKey="",runner.activeInboxPolicyKey="",runner.heldSince=void 0,runner.activeModel=params.model||sessionModels.get(rawId)||readStoredModel(rawId)||configuredModel()||"",runner.activeMode=params.mode||effectiveModeOf(rawId),runner.activeEffort=params.effort||readStoredMode(rawId)?.effort||"";try{const g=wantGuestOf(rawId,params.guest_policy,params.origin),i=!g&&(params.origin!==void 0?params.origin===INBOX_ORIGIN:isInboxSession(rawId));runner.activeGuest=g,runner.activeInbox=i,g&&(runner.activeGuestPolicyKey=JSON.stringify(normalizeGuestPolicy(params.guest_policy??guestSessions.get(rawId)?.rawPolicy??personaSessions.get(rawId)?.guest_policy))),i&&(runner.activeInboxPolicyKey=JSON.stringify(normalizeInboxPolicy(params.inbox_policy??inboxSessions.get(rawId)?.rawPolicy??personaSessions.get(rawId)?.inbox_policy,agyDir,home)))}catch{}try{runner.activeOrchestrator=validateOrchestratorParam(params.orchestrator)}catch{runner.activeOrchestrator={planner:"",executor:""}}
 }
@@ -6416,11 +6419,11 @@ async function sendNow(params) {
   }
   const { turn } = runner;
   if (turn) {
-    await awaitExported(rawId, turn);
+    const by = await awaitExported(rawId, turn);
     // Not when it ended or was stopped meanwhile, nor when the message was withdrawn.
     if (activeTurns.get(pid) === runner && runner.turn === turn && !turn.cancelled && queuedTurns.get(pid)?.includes(head)) {
       turn.cutFor = head;
-      head.asked = true;
+      turn.exportedBy = by; // one second in all, before and after the cut
       await cancelPrompt(rawId, turn);
     }
   }

@@ -1708,7 +1708,8 @@ the export, so such a message would vanish from the conversation although it was
 - Before Send Now cuts, it waits until the export shows every message of the running turn (`awaitExported` in
   `lib/runtime.js`), at most one second for a turn, before and after its cut together. A turn that ends or is stopped
   meanwhile is not cut, and neither is one when the message Send Now was pressed for was withdrawn. Stop never waits.
-  A message that Send Now was pressed for before is let out first in the same second, so messages go in the order of the presses.
+  A message from the queue that is still being prepared is let out first in the same second, so messages go in the order of the
+  presses, also after a restart. One that takes longer than that to prepare goes behind the message pressed after it.
 - After any cut, the next requests wait until 100 ms have passed, and go out in their order (`prompt` in `src/acp.js`). A cut
   that arrives just as the turn ends hits the request that follows within some 10 ms.
 
