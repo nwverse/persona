@@ -6,7 +6,7 @@ import { moduleOn, resetModulesForTest } from "../../core/module-host";
 import { initI18n, t } from "../../i18n";
 import { setToken } from "../../lib/api";
 import { anchorOf } from "../../lib/comment-marks";
-import { textQuote } from "../../lib/comments";
+import { textQuote } from "../../lib/comments-code";
 import { addQuote, getQuotes, setQuotes, type CommentImagePicker } from "../../lib/drafts";
 import { clearMemoryPages, feedCacheScope, writeMemoryPage } from "../../lib/feed-cache";
 import type { MessagePick } from "../../lib/message-pick";

@@ -29,7 +29,7 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
     },
     "verdict": {
       "type": "string",
-      "enum": ["accepted", "rework", "needs_user", "parked", "cancelled", "findings"]
+      "enum": ["accepted", "rework", "needs_user", "parked", "cancelled", "findings", "stage"]
     },
     "owner_cancel_decision_id": {
       "type":"string"
@@ -58,6 +58,7 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
         }
       }
     },
+    "stage": {"type": "object"},
     "rework_kind": {
       "type": "string",
       "enum": ["external_input", "substantive_new", "repeated_error", "low_roi_edge"]
@@ -196,7 +197,7 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
       "properties": {
         "reason": {
           "type": "string",
-          "description": "accepted: explicit rationale overriding a current blocking/failed independent auto-review"
+          "description": "accepted: why override a blocking/failed auto-review"
         }
       }
     },

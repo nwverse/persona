@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import fixture from "../../../spec/fixtures/entries/cases.json";
-import { assistantEntries, decisionLaterKey, isRunningItemActive, needsYouBySupervisor, taskRequestRouting, type AssistantEntriesInput, type NeedsYouItem, type RunningItem } from "./assistant-entries";
+import { assistantEntries, decisionLaterKey, isRunningItemActive, taskRequestRouting, type AssistantEntriesInput, type NeedsYouItem, type RunningItem } from "./assistant-entries";
+import { needsYouBySupervisor } from "./assistant-entries-tray";
 import { buildRowSteps } from "./assistant-overview";
 import { computeConversationSubtaskStatuses, mergeLeaderCountsWithSubtasks } from "./conversation-subtask-status";
 import { parkedTaskRoots } from "./parked-task-roots";

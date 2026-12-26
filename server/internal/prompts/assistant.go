@@ -80,11 +80,10 @@ type AssistantClaudeMD struct {
 	// memory and to propose the user's own collaboration rules for lasting preferences instead.
 	AutoMemoryOff bool
 
-	// CompactInstructions selects the compaction block embedded in CLAUDE.md (#32648). Empty mode renders the shipped
-	// template; Custom uses CompactCustom verbatim; None emits no block (the runtime's built-in compact prompt).
-	CompactMode       string
-	CompactCustom     string
-	CompactSizeClause string
+	// CompactMode selects the optional compaction block embedded in CLAUDE.md (#32648, #42266). Default and none emit
+	// nothing so each runtime uses its native compaction; custom emits CompactCustom verbatim.
+	CompactMode   string
+	CompactCustom string
 
 	// LarkCLI: hub.json configures lark-cli (docs/plans/plan-lark-cli.md), on the assistant's PATH.
 	LarkCLI bool
@@ -148,14 +147,7 @@ func UrgentRuleBuiltinIn(id, language string) string {
 }
 
 func RenderAssistantClaudeMD(d AssistantClaudeMD) string {
-	// Callers that build the struct directly (tests, other render paths) get the historical 4 KB clause; the
-	// assistant service always supplies the configured clause explicitly (#32648).
-	if d.CompactMode == "" {
-		d.CompactMode = CompactModeDefault
-	}
-	if d.CompactMode == CompactModeDefault && d.CompactSizeClause == "" {
-		d.CompactSizeClause = CompactSizeClause(d.Language, DefaultCompactMaxBytes)
-	}
+	d.CompactMode = NormalizeCompactMode(d.CompactMode)
 	if d.Direct {
 		return render("assistant/direct_claude_md", d)
 	}
@@ -183,7 +175,7 @@ type AssistantHealthClaudeMD struct {
 }
 
 func RenderAssistantHealthClaudeMD(d AssistantHealthClaudeMD) string {
-	d.AutoCompact.defaults(d.Language)
+	d.AutoCompact.CompactMode = NormalizeCompactMode(d.AutoCompact.CompactMode)
 	return render("assistant/health_claude_md", d)
 }
 

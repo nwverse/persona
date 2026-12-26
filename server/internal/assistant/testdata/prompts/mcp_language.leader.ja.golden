@@ -250,7 +250,8 @@
             "rework",
             "needs_user",
             "cancelled",
-            "findings"
+            "findings",
+            "stage"
           ]
         },
         "findings_review": {
@@ -307,6 +308,9 @@
             }
           }
         },
+        "stage": {
+          "type": "object"
+        },
         "rework_kind": {
           "type": "string",
           "enum": [
@@ -334,7 +338,7 @@
           "properties": {
             "reason": {
               "type": "string",
-              "description": "accepted: explicit rationale overriding a current blocking/failed independent auto-review"
+              "description": "accepted: why override a blocking/failed auto-review"
             }
           }
         },

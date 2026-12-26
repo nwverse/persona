@@ -83,7 +83,7 @@ func (s *Service) trackSpaceNode(machine string) bool {
 // spaceClaudeMD is the space baseline the node follows with the track's SPACE.md.
 func (s *Service) spaceClaudeMD(ctx context.Context, here string, e trackEntry, workGuide bool) string {
 	hello := s.hello(ctx)
-	d := prompts.AssistantSpaceClaudeMD{AutoCompact: s.automaticCompactPolicy(ctx, answerLanguage(hello.Locale)), Owner: strings.TrimSpace(hello.Owner), Assistant: hello.AssistantName, Title: oneLine(e.Title), DirName: e.DirName,
+	d := prompts.AssistantSpaceClaudeMD{AutoCompact: s.automaticCompactPolicy(ctx), Owner: strings.TrimSpace(hello.Owner), Assistant: hello.AssistantName, Title: oneLine(e.Title), DirName: e.DirName,
 		Language: answerLanguage(hello.Locale), WorkGuide: workGuide, CollaborationRoles: s.collaborationRolesEnabled(ctx)}
 	if e.Config.Domain == "general" && spaceprofileadapt.FromConfig(e.Slug, e.DirName, e.Config, "").Domain == "general" {
 		d.Notes = s.notes(ctx)

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona-extensions/extensions/feishu-bots/internal/feishu"
+	"github.com/nwverse/persona-extensions/extensions/feishu-bots/internal/meeting"
 	"github.com/nwverse/persona-extensions/extensions/feishu-bots/internal/proactive"
 	"github.com/nwverse/persona-extensions/extensions/feishu-bots/internal/store"
 	"github.com/nwverse/persona/sdk/go/ext"
@@ -110,6 +111,7 @@ func (s *Service) describeWriteTool(name string, args json.RawMessage) (wire.MCP
 		var in struct {
 			BotID          string `json:"bot_id"`
 			MeetingNo      string `json:"meeting_no"`
+			SummaryChatID  string `json:"summary_chat_id"`
 			LeaveMeetingID string `json:"leave_meeting_id"`
 		}
 		if err := json.Unmarshal(args, &in); err != nil || strings.TrimSpace(in.BotID) == "" {
@@ -123,6 +125,14 @@ func (s *Service) describeWriteTool(name string, args json.RawMessage) (wire.MCP
 		if strings.TrimSpace(in.MeetingNo) == "" {
 			return wire.MCPToolDescribeResult{
 				Summary: fmt.Sprintf("List recent Feishu meetings for bot %q.", in.BotID),
+			}, nil
+		}
+		if chatID := strings.TrimSpace(in.SummaryChatID); chatID != "" {
+			if !feishu.ValidChatID(chatID) {
+				return wire.MCPToolDescribeResult{}, &ext.Error{Code: "invalid", Message: "summary_chat_id must be a valid Feishu chat_id starting with oc_"}
+			}
+			return wire.MCPToolDescribeResult{
+				Summary: fmt.Sprintf("Have Feishu bot %q join live Feishu meeting %s and deliver summary to group %s.", in.BotID, in.MeetingNo, chatID),
 			}, nil
 		}
 		return wire.MCPToolDescribeResult{
@@ -383,6 +393,7 @@ func (s *Service) toolUpsertBot(args json.RawMessage) (wire.MCPToolCallResult, e
 		MeetingExcludeKeywords []string `json:"meeting_exclude_keywords"`
 		MeetingGreeting        *string  `json:"meeting_greeting"`
 		MeetingSummaryPrompt   *string  `json:"meeting_summary_prompt"`
+		MeetingSummaryChatID   *string  `json:"meeting_summary_chat_id"`
 		MeetingQAEnabled       *bool    `json:"meeting_qa_enabled"`
 		MeetingWakeKeywords    []string `json:"meeting_wake_keywords"`
 		MeetingQACooldownSec   *int     `json:"meeting_qa_cooldown_sec"`
@@ -452,6 +463,9 @@ func (s *Service) toolUpsertBot(args json.RawMessage) (wire.MCPToolCallResult, e
 	}
 	if in.MeetingSummaryPrompt != nil {
 		cfg.Meeting.SummaryPrompt = *in.MeetingSummaryPrompt
+	}
+	if in.MeetingSummaryChatID != nil {
+		cfg.Meeting.SummaryChatID = *in.MeetingSummaryChatID
 	}
 	if in.MeetingQAEnabled != nil {
 		cfg.Meeting.QAEnabled = *in.MeetingQAEnabled
@@ -556,6 +570,7 @@ func (s *Service) toolJoinMeeting(ctx context.Context, args json.RawMessage) (wi
 		BotID          string `json:"bot_id"`
 		MeetingNo      string `json:"meeting_no"`
 		Password       string `json:"password"`
+		SummaryChatID  string `json:"summary_chat_id"`
 		LeaveMeetingID string `json:"leave_meeting_id"`
 	}
 	if err := json.Unmarshal(args, &in); err != nil {
@@ -579,11 +594,17 @@ func (s *Service) toolJoinMeeting(ctx context.Context, args json.RawMessage) (wi
 		}
 		return mcpJSON(map[string]any{"meetings": meetings})
 	}
+	summaryChatID := strings.TrimSpace(in.SummaryChatID)
+	if summaryChatID != "" && !feishu.ValidChatID(summaryChatID) {
+		return wire.MCPToolCallResult{}, &ext.Error{Code: "invalid", Message: "summary_chat_id must be a valid Feishu chat_id starting with oc_"}
+	}
 	client := s.clientFor(cfg)
 	if client == nil {
 		return wire.MCPToolCallResult{}, &ext.Error{Code: "invalid", Message: "bot is missing App ID / App Secret"}
 	}
-	rec, err := s.meeting.JoinByNumber(ctx, cfg, client, in.MeetingNo, in.Password, "Manual join")
+	rec, err := s.meeting.JoinByNumberWithOptions(ctx, cfg, client, in.MeetingNo, in.Password, "Manual join", meeting.JoinOptions{
+		SummaryChatID: summaryChatID,
+	})
 	if err != nil {
 		return wire.MCPToolCallResult{}, err
 	}
