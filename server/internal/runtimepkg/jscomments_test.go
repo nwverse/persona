@@ -162,11 +162,68 @@ func TestPackedRuntimeLines(t *testing.T) {
 	}
 }
 
-// checkSourcePositions looks up every token of packed, at its first and at its last byte.
+// A script whose tokens would read differently without a space is packed with its lines and its space: the lexer takes the
+// `/` after `if (x)` for a division, and the syntax tree tells.
+func TestPackedRuntimeFallsBackToItsLines(t *testing.T) {
+	src := "if (x) /a,  b/.test(y)\nf(\n  1,\n)\n"
+	if out, ok := joinedJS([]byte(src)); ok || string(out) != src {
+		t.Errorf("joined as %q, %t", out, ok)
+	}
+	if out := string(packedJS("pi/lib/a.js", []byte(src))); !strings.Contains(out, "/a,  b/") || strings.Count(out, "\n") != strings.Count(src, "\n") {
+		t.Errorf("packed as %q", out)
+	}
+}
+
+// Places by hand, in the units that Node counts: a carriage return and U+2028 end a line too, and an emoji is two columns.
+func TestSourcePosition(t *testing.T) {
+	src := "#!/usr/bin/env node\n// drop\r\nconst a = '\U0001F600'\r\n\r\nf(a,\u2028  /* drop */ `x\ny`,\r  b.c)\n"
+	packed := "#!/usr/bin/env node\nconst a='\U0001F600'\nf(a,`x\ny`,b.c)\n"
+	if got := string(packedJS("pi/lib/a.js", []byte(src))); got != packed {
+		t.Fatalf("packed as %q", got)
+	}
+	for _, tc := range []struct {
+		line, column int
+		want         Place
+	}{
+		{1, 3, Place{1, 3, "#!/usr/bin/env node"}},
+		{2, 7, Place{3, 7, "const a = '\U0001F600'"}},   // a
+		{2, 12, Place{3, 14, "const a = '\U0001F600'"}}, // the quote after the emoji
+		{3, 1, Place{5, 1, "f(a,"}},                     // f
+		{3, 5, Place{6, 14, "/* drop */ `x"}},           // the template
+		{4, 1, Place{7, 1, "y`,"}},                      // its second line
+		{4, 6, Place{8, 5, "b.c)"}},                     // c
+	} {
+		if got, ok := SourcePosition([]byte(src), []byte(packed), tc.line, tc.column); !ok || got != tc.want {
+			t.Errorf("%d:%d: %+v, %t; want %+v", tc.line, tc.column, got, ok, tc.want)
+		}
+	}
+	for name, tc := range map[string]struct {
+		src, packed  string
+		line, column int
+	}{
+		"no such line":        {src, packed, 9, 1},
+		"no such column":      {src, packed, 3, 99},
+		"column zero":         {src, packed, 3, 0},
+		"a token more":        {src + "g\n", packed, 3, 1},
+		"another token":       {strings.Replace(src, "b.c", "b.d", 1), packed, 4, 6},
+		"it is no JavaScript": {"'\n" + src, "'\n" + packed, 4, 1},
+	} {
+		if got, ok := SourcePosition([]byte(tc.src), []byte(tc.packed), tc.line, tc.column); ok {
+			t.Errorf("%s: found %+v", name, got)
+		}
+	}
+	long := strings.Repeat("a;", 5000) + "b;" + strings.Repeat("c;", 5000)
+	if got, ok := SourcePosition([]byte(long), []byte(long), 1, 10001); !ok || got.Column != 10001 || len(got.Text) != 2*placeText || !strings.Contains(got.Text, "a;b;c;") {
+		t.Errorf("in a long line: %+v, %t", got, ok)
+	}
+}
+
+// checkSourcePositions looks up some tokens of packed, at their first and at their last byte.
 func checkSourcePositions(t testing.TB, name string, src, packed []byte) {
 	t.Helper()
-	from, to := tokenStarts(packed), tokenStarts(src)
-	if len(from) != len(to) {
+	from, fromOK := tokenStarts(packed)
+	to, toOK := tokenStarts(src)
+	if !fromOK || !toOK || len(from) != len(to) {
 		t.Errorf("%s: %d tokens packed of %d", name, len(from), len(to))
 		return
 	}
@@ -179,10 +236,9 @@ func checkSourcePositions(t testing.TB, name string, src, packed []byte) {
 			if !utf8.RuneStart(from[i].text[in]) {
 				continue
 			}
-			line, column := positionOf(packed, from[i].offset+in)
-			wantLine, wantColumn := positionOf(src, to[i].offset+in)
-			if gotLine, gotColumn, ok := SourcePosition(src, packed, line, column); !ok || gotLine != wantLine || gotColumn != wantColumn {
-				t.Errorf("%s: %q at %d:%d is said to come from %d:%d (%t), not from %d:%d", name, from[i].text, line, column, gotLine, gotColumn, ok, wantLine, wantColumn)
+			at, want := placeOf(packed, from[i].offset+in), placeOf(src, to[i].offset+in)
+			if got, ok := SourcePosition(src, packed, at.Line, at.Column); !ok || got != want {
+				t.Errorf("%s: %q at %d:%d is said to come from %+v (%t), not from %+v", name, from[i].text, at.Line, at.Column, got, ok, want)
 				return
 			}
 		}

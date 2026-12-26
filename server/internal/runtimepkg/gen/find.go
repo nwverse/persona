@@ -31,6 +31,7 @@ func find(w io.Writer, src, hash string, places []string) error {
 	}
 	commit := ""
 	if files == nil {
+		fmt.Fprintf(w, "not the sources here; looking at the %d commits before, which takes a few minutes\n", commitsLooked)
 		if commit, src, files, err = earlierPackage(src, hash); err != nil {
 			return err
 		}
@@ -53,9 +54,9 @@ func find(w io.Writer, src, hash string, places []string) error {
 			if err != nil {
 				return err
 			}
-			if line, column, found = runtimepkg.SourcePosition(source, f.Data, line, column); found {
-				text := strings.Split(string(source), "\n")[line-1]
-				fmt.Fprintf(w, "integrations/%s:%d:%d\t%.200s\n", f.Path, line, column, strings.TrimSpace(text))
+			var at runtimepkg.Place
+			if at, found = runtimepkg.SourcePosition(source, f.Data, line, column); found {
+				fmt.Fprintf(w, "integrations/%s:%d:%d\t%s\n", f.Path, at.Line, at.Column, at.Text)
 			}
 		}
 		if !found {
@@ -107,7 +108,7 @@ func earlierPackage(src, hash string) (commit, dir string, files []runtimepkg.Fi
 		}
 		os.RemoveAll(dir)
 	}
-	return "", "", nil, fmt.Errorf("no package %s in %d commits: check out the commit the program was built from (`personad version`), whose own generator made it", hash, len(strings.Fields(string(out))))
+	return "", "", nil, fmt.Errorf("no package %s in %d commits: check out the commit the program was built from (`personad version`) and run this there; a package from before this command has the lines of its sources", hash, len(strings.Fields(string(out))))
 }
 
 func unpackTar(data []byte, dir string) error {

@@ -50,7 +50,7 @@ func TestFind(t *testing.T) {
 		if err := find(&out, src, tc.hash, []string{tc.place}); err != nil || !strings.HasSuffix(out.String(), tc.want) {
 			t.Errorf("%s: %q, %v; want %q", tc.place, out.String(), err, tc.want)
 		}
-		if strings.HasPrefix(out.String(), "at commit") != (tc.hash != newer) {
+		if strings.Contains(out.String(), "at commit") != (tc.hash != newer) {
 			t.Errorf("%s: %q", tc.place, out.String())
 		}
 	}
