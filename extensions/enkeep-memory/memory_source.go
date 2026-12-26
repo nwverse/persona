@@ -1598,29 +1598,17 @@ func (a *app) exitTraces(st *store.State) ([]memsrc.Candidate, []entry.ExitTrace
 	return outCands, res.traces
 }
 
-// recallCatalogDataForState returns the bounded hot-index catalog summary,
-// building the index once from the published state if the publish worker has
-// not done so yet. Read-only.
-func (a *app) recallCatalogDataForState(st *store.State) *memsrc.RecallCatalogData {
+// recallCatalogDataForState returns the bounded hot-index catalog summary if
+// the background index build has published one. It never builds the index
+// synchronously on a read path; if the index is not ready yet it kicks off the
+// single-flight background builder and returns nil so memory.entries stays fast.
+func (a *app) recallCatalogDataForState(_ *store.State) *memsrc.RecallCatalogData {
 	if a == nil {
 		return nil
 	}
-	memGen := a.memCacheGeneration()
-	var snapSeq uint64
-	if a.c != nil && a.c.Live != nil {
-		if snap := a.c.Live.Snapshot(); snap != nil {
-			snapSeq = snap.Seq
-		}
-	}
-	deltaGen := a.liveDeltaGen()
 	idx := a.recallIndex.Load()
 	if idx == nil {
-		idx = BuildRecallIndexFromState(st, a.sharedRejectedLineages(), memsrc.DefaultRecallIndexOptions())
-		if idx != nil {
-			a.storeRecallIndex(idx, snapSeq, deltaGen, memGen)
-		}
-	}
-	if idx == nil {
+		a.scheduleRecallIndexBuild()
 		return nil
 	}
 	cat := idx.Catalog()

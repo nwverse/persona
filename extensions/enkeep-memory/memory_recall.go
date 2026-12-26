@@ -165,17 +165,15 @@ func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error
 	}
 
 	idx := a.recallIndex.Load()
-	if idx == nil || !idx.IncludesSidecars() {
-		// Lazy bounded build (or one-time upgrade of a startup state-only cache)
-		// from the current published snapshot and read-only sidecars so the
-		// method works consistently before or after the first Publish worker run.
-		if built, snapSeq, deltaGen, builtGen := a.buildRecallIndexFromSnapshotWithVersion(); built != nil {
-			idx = built
-			a.storeRecallIndex(built, snapSeq, deltaGen, builtGen)
-		}
-	}
 	if idx == nil {
-		return &memsrc.RecallResponse{Items: []memsrc.RecallItem{}, Warnings: []string{"recall_not_ready"}}, nil
+		// Never block the RPC on a synchronous cold index build: trigger the
+		// single-flight background builder and return a structured not_ready
+		// error so the platform falls back to legacy recall cleanly.
+		a.scheduleRecallIndexBuild()
+		return nil, &ext.Error{Code: "not_ready", Message: "enkeep recall index is still warming up"}
+	}
+	if !idx.IncludesSidecars() {
+		a.scheduleRecallIndexBuild()
 	}
 
 	// Validate hot-index candidates against the current effective state and
@@ -202,10 +200,10 @@ func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error
 				liveExtras, corpusStats = queryLiveRecallCandidatesWithDerived(ctx, liveIn, derived, req, memsrc.DefaultRecallIndexOptions())
 			}
 		} else {
-			return &memsrc.RecallResponse{Items: []memsrc.RecallItem{}, Warnings: []string{"recall_not_ready"}}, nil
+			return nil, &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
 		}
 	} else {
-		return &memsrc.RecallResponse{Items: []memsrc.RecallItem{}, Warnings: []string{"recall_not_ready"}}, nil
+		return nil, &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
 	}
 
 	if ctx != nil {
@@ -550,12 +548,119 @@ func (a *app) buildRecallIndexFromSnapshotWithVersion() (idx *memsrc.RecallIndex
 	opts := memsrc.DefaultRecallIndexOptions()
 	opts.IncludesSidecars = true
 	in, stancesGen := a.recallProjectionInputs(st)
+	if hook := a.onRecallIndexBuildStart; hook != nil {
+		hook()
+	}
 	return buildRecallIndexWithDerived(in, a.recallDerivedFor(in, stancesGen, memGen), opts), snapSeq, deltaGen, memGen
+}
+
+func (a *app) currentRecallBuildVersion() (snapSeq, deltaGen, memGen uint64, ok bool) {
+	if a == nil || a.c == nil || a.c.Live == nil {
+		return 0, 0, 0, false
+	}
+	memGen = a.memCacheGeneration()
+	snap := a.c.Live.Snapshot()
+	if snap == nil || snap.State == nil {
+		return 0, 0, memGen, false
+	}
+	return snap.Seq, a.liveDeltaGen(), memGen, true
+}
+
+func (a *app) recallIndexMatchesVersion(snapSeq, deltaGen, memGen uint64) bool {
+	a.memCacheMu.RLock()
+	defer a.memCacheMu.RUnlock()
+	cur := a.recallIndex.Load()
+	return cur != nil && cur.IncludesSidecars() &&
+		a.recallIndexSnapSeq == snapSeq &&
+		a.recallIndexDeltaGen == deltaGen &&
+		a.recallIndexBuildGen == memGen
+}
+
+// scheduleRecallIndexBuild ensures at most one background goroutine builds the
+// unified recall hot index at a time. Concurrent callers on the same snapshot
+// version coalesce onto the single active worker without scheduling duplicate
+// rebuilds; if the snapshot or sidecar generation advances while a build is in
+// flight, recallBuildPending triggers one follow-up pass. Request cancellation
+// never cancels the background worker.
+func (a *app) scheduleRecallIndexBuild() {
+	snapSeq, deltaGen, memGen, ok := a.currentRecallBuildVersion()
+	if !ok {
+		return
+	}
+	a.recallBuildMu.Lock()
+	if a.recallBuildClosed || a.closing.Load() {
+		a.recallBuildMu.Unlock()
+		return
+	}
+	if a.recallBuildRunning {
+		if !a.recallBuildHasVer ||
+			snapSeq != a.recallBuildSnapSeq ||
+			deltaGen != a.recallBuildDeltaGen ||
+			memGen != a.recallBuildMemGen {
+			a.recallBuildPending = true
+		}
+		a.recallBuildMu.Unlock()
+		return
+	}
+	a.recallBuildRunning = true
+	a.recallBuildPending = false
+	a.recallBuildSnapSeq = snapSeq
+	a.recallBuildDeltaGen = deltaGen
+	a.recallBuildMemGen = memGen
+	a.recallBuildHasVer = true
+	a.recallBuildWG.Add(1)
+	a.recallBuildMu.Unlock()
+
+	go a.runRecallIndexBuilder()
+}
+
+func (a *app) runRecallIndexBuilder() {
+	defer a.recallBuildWG.Done()
+	for {
+		if a.isClosed() {
+			a.recallBuildMu.Lock()
+			a.recallBuildRunning = false
+			a.recallBuildPending = false
+			a.recallBuildHasVer = false
+			a.recallBuildMu.Unlock()
+			return
+		}
+		if snapSeq, deltaGen, memGen, ok := a.currentRecallBuildVersion(); ok {
+			a.recallBuildMu.Lock()
+			a.recallBuildSnapSeq = snapSeq
+			a.recallBuildDeltaGen = deltaGen
+			a.recallBuildMemGen = memGen
+			a.recallBuildHasVer = true
+			a.recallBuildMu.Unlock()
+		}
+		if built, snapSeq, deltaGen, builtGen := a.buildRecallIndexFromSnapshotWithVersion(); built != nil {
+			a.storeRecallIndex(built, snapSeq, deltaGen, builtGen)
+		}
+		a.recallBuildMu.Lock()
+		if a.recallBuildClosed || a.closing.Load() || !a.recallBuildPending {
+			a.recallBuildRunning = false
+			a.recallBuildPending = false
+			a.recallBuildHasVer = false
+			a.recallBuildMu.Unlock()
+			return
+		}
+		a.recallBuildPending = false
+		a.recallBuildMu.Unlock()
+	}
+}
+
+// waitRecallIndexBuild waits until any active background recall index build finishes.
+func (a *app) waitRecallIndexBuild() {
+	if a == nil {
+		return
+	}
+	a.recallBuildWG.Wait()
 }
 
 // rebuildRecallIndexAfterPublish swaps a fresh bounded index. Called from the
 // publish worker (off the store lock); older in-flight builds never overwrite
-// a newer stored index.
+// a newer stored index. While rebuilding, existing readers continue serving
+// from the previously stored index (validated against live state).
 func (a *app) rebuildRecallIndexAfterPublish(st *store.State) {
 	if a == nil || st == nil {
 		return
@@ -574,9 +679,72 @@ func (a *app) rebuildRecallIndexAfterPublish(st *store.State) {
 	opts := memsrc.DefaultRecallIndexOptions()
 	opts.IncludesSidecars = true
 	in, stancesGen := a.recallProjectionInputs(eff)
+	if hook := a.onRecallIndexBuildStart; hook != nil {
+		hook()
+	}
 	idx := buildRecallIndexWithDerived(in, a.recallDerivedFor(in, stancesGen, memGen), opts)
 	if idx != nil {
 		a.storeRecallIndex(idx, snapSeq, deltaGen, memGen)
+	}
+}
+
+// rebuildRecallIndexAfterPublishSingleFlight serializes publish-worker index
+// rebuilds with the single-flight background builder so at most one build runs
+// at a time across startup, RPC warmup triggers, and Publish refreshes.
+func (a *app) rebuildRecallIndexAfterPublishSingleFlight(st *store.State) {
+	if a == nil || st == nil {
+		return
+	}
+	snapSeq, deltaGen, memGen, hasVer := a.currentRecallBuildVersion()
+	if hasVer && a.recallIndexMatchesVersion(snapSeq, deltaGen, memGen) {
+		return
+	}
+	a.recallBuildMu.Lock()
+	if a.recallBuildClosed || a.closing.Load() {
+		a.recallBuildMu.Unlock()
+		return
+	}
+	if a.recallBuildRunning {
+		if !hasVer || !a.recallBuildHasVer ||
+			snapSeq != a.recallBuildSnapSeq ||
+			deltaGen != a.recallBuildDeltaGen ||
+			memGen != a.recallBuildMemGen {
+			a.recallBuildPending = true
+		}
+		a.recallBuildMu.Unlock()
+		a.recallBuildWG.Wait()
+		return
+	}
+	a.recallBuildRunning = true
+	a.recallBuildPending = false
+	a.recallBuildSnapSeq = snapSeq
+	a.recallBuildDeltaGen = deltaGen
+	a.recallBuildMemGen = memGen
+	a.recallBuildHasVer = hasVer
+	a.recallBuildWG.Add(1)
+	a.recallBuildMu.Unlock()
+	defer a.recallBuildWG.Done()
+
+	for {
+		if s2, d2, m2, ok2 := a.currentRecallBuildVersion(); ok2 {
+			a.recallBuildMu.Lock()
+			a.recallBuildSnapSeq = s2
+			a.recallBuildDeltaGen = d2
+			a.recallBuildMemGen = m2
+			a.recallBuildHasVer = true
+			a.recallBuildMu.Unlock()
+		}
+		a.rebuildRecallIndexAfterPublish(st)
+		a.recallBuildMu.Lock()
+		if a.recallBuildClosed || a.closing.Load() || !a.recallBuildPending {
+			a.recallBuildRunning = false
+			a.recallBuildPending = false
+			a.recallBuildHasVer = false
+			a.recallBuildMu.Unlock()
+			return
+		}
+		a.recallBuildPending = false
+		a.recallBuildMu.Unlock()
 	}
 }
 

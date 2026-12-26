@@ -271,9 +271,9 @@ func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, st
 	}
 	// Rebuild the bounded unified-recall hot projection from the current
 	// effective state BEFORE warming the pool so the warm nucleus4k page can
-	// inject the fresh Seg 4 catalog. Read-only O(N) gate projection; swaps
-	// atomically when the cache generation has not advanced.
-	a.rebuildRecallIndexAfterPublish(st)
+	// inject the fresh Seg 4 catalog. Runs through the single-flight builder
+	// so startup warmup and publish refreshes never run two builds concurrently.
+	a.rebuildRecallIndexAfterPublishSingleFlight(st)
 	a.warmMemoryPoolForSnapshot(st)
 }
 
@@ -303,6 +303,7 @@ func (a *app) DrainPublish() {
 		return
 	}
 	a.drainPublishContext(nil)
+	a.recallBuildWG.Wait()
 	a.warmWG.Wait()
 }
 
