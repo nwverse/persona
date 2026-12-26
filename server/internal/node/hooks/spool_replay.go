@@ -265,8 +265,9 @@ func SleepContext(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// RetryNotifications tries again, on this connection, the notifications its replay kept: after each wait of
-// ReplayRetryAfter (the last one repeating), until none is left or the connection ends. Refusals count, so one goes
+// RetryNotifications tries again, on this connection, the notifications its replay kept, and one that the connection
+// before put in the spool after the replay had looked: after each wait of ReplayRetryAfter (the last one repeating),
+// until none is left or the connection ends. Refusals count, so one goes
 // after SpoolTriesMost of them; "not now" answers (the manager still sending it, or away from the hub) do not, and
 // only the age limit (SpoolMaxAge, from when standby took it) bounds those. New hooks do not wait for this: the gate
 // opened with the replay.

@@ -1068,9 +1068,8 @@ func (n *Node) startState(ctx context.Context, adopted []*assistantProc) {
 	if n.spool != nil {
 		n.replayed = make(chan struct{})
 		go func() {
-			if n.replaySpool(ctx, n.spool) { // notifications the manager did not take: again on this connection
-				n.replay().RetryNotifications(ctx, n.spool)
-			}
+			n.replaySpool(ctx, n.spool)
+			n.replay().RetryNotifications(ctx, n.spool) // what the manager did not take, or the last connection kept late
 		}()
 	}
 }

@@ -80,14 +80,17 @@ func (o *Observer) Wait(d time.Duration) {
 	o.mu.Unlock()
 	end := time.NewTimer(d)
 	defer end.Stop()
-	for _, done := range []<-chan struct{}{sending, o.noticesDone()} {
-		if done == nil {
-			continue
-		}
+	if sending != nil {
 		select {
-		case <-done:
+		case <-sending:
 		case <-end.C:
 			return
+		}
+	}
+	if quiet := o.noticesDone(); quiet != nil { // counted only now: one may have come meanwhile
+		select {
+		case <-quiet:
+		case <-end.C:
 		}
 	}
 }

@@ -488,6 +488,7 @@ func TestSpoolDedupeRealPostgresRestartAndExpiry(t *testing.T) {
 type hungStore struct {
 	fakeSpoolDedupeStore
 	release chan struct{}
+	asked   chan struct{} // a write is asked for
 	written chan struct{} // a write is done
 }
 
@@ -502,15 +503,20 @@ func (h *hungStore) HasActiveNodeSpoolDedupe(ctx context.Context, machine, key, 
 }
 
 func (h *hungStore) RecordNodeSpoolDedupe(ctx context.Context, machine, key, category string, ttl time.Duration) (bool, error) {
+	h.asked <- struct{}{}
 	<-h.release
 	defer func() { h.written <- struct{}{} }()
 	return h.fakeSpoolDedupeStore.RecordNodeSpoolDedupe(ctx, machine, key, category, ttl)
 }
 
+func newHungStore() *hungStore {
+	return &hungStore{release: make(chan struct{}), asked: make(chan struct{}, 4), written: make(chan struct{}, 4)}
+}
+
 // A notification sent for its command does not wait for the database: it may say that the database is down. Its id gets
 // there all the same, so that the next manager drops the replay of one whose answer was lost.
 func TestLiveNotifyDoesNotWaitForTheDatabase(t *testing.T) {
-	st := &hungStore{release: make(chan struct{}), written: make(chan struct{}, 4)}
+	st := newHungStore()
 	forwarded := 0
 	manager := func() *Machine {
 		d := newTestDevices(t)
@@ -547,6 +553,32 @@ func TestLiveNotifyDoesNotWaitForTheDatabase(t *testing.T) {
 		if r, _ := out.(map[string]any); err != nil || r["duplicate"] != true || forwarded != 1 {
 			t.Fatalf("its replay to %s: %v %v, forwarded %d", name, out, err, forwarded)
 		}
+	}
+}
+
+// When the link to the hub dropped after the notification went out, the phone may have it, and its node will send it
+// again: the id is in the database before the node hears of it.
+func TestLiveNotifyThatMayHaveGoneOutIsWrittenFirst(t *testing.T) {
+	st := newHungStore()
+	d := newTestDevices(t)
+	d.opts.Store = st
+	d.opts.Hub.(*fakeHost).request = func(context.Context, devicewire.NodeCall) (json.RawMessage, error) { return nil, rpc.ErrDropped }
+	m := newMachine(d, MachineConfig{ID: "box", Name: "Box", Kind: "ssh", SSHHost: "box.invalid"})
+	answered := make(chan struct{})
+	go func() {
+		defer close(answered)
+		_, _ = m.onRequest(t.Context(), "notify", json.RawMessage(`{"title":"t","spool_live":true,"spool_id":"n1"}`))
+	}()
+	<-st.asked
+	select {
+	case <-answered:
+		t.Fatal("answered before its id was written")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(st.release)
+	<-answered
+	if len(st.written) != 1 {
+		t.Fatalf("written %d times", len(st.written))
 	}
 }
 

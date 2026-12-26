@@ -416,9 +416,9 @@ func sessionsOf(events []map[string]any) []string {
 // once the connection is resumed. One whose connection is never resumed is kept, and the next connection gets it
 // (#10829's review). So does a notification (#42030).
 func TestAttachHookEventsDoNotWaitForAResume(t *testing.T) {
-	was := resumeWindow
-	resumeWindow = 3 * time.Second
-	t.Cleanup(func() { resumeWindow = was })
+	was, retry := resumeWindow, hooks.ReplayRetryAfter
+	resumeWindow, hooks.ReplayRetryAfter = 3*time.Second, []time.Duration{5 * time.Second}
+	t.Cleanup(func() { resumeWindow, hooks.ReplayRetryAfter = was, retry })
 	notes := make(chan string, 8) // "<title> <whether a first try> <spool id>" of what a manager was given
 	take := func(_ context.Context, method string, raw json.RawMessage) (any, error) {
 		if method == "notify" {
@@ -441,7 +441,7 @@ func TestAttachHookEventsDoNotWaitForAResume(t *testing.T) {
 	}
 	arrived := func(title string) {
 		t.Helper()
-		waitFor(t, title, func() bool { return len(notes) > 0 })
+		waitWithin(t, 20*time.Second, title, func() bool { return len(notes) > 0 })
 		if got := <-notes; !strings.HasPrefix(got, title+" ") || got == title+" " || len(notes) != 0 {
 			t.Fatalf("the manager was given %q and %d more, want %s once, with its id", got, len(notes), title)
 		}
@@ -502,6 +502,11 @@ func TestAttachHookEventsDoNotWaitForAResume(t *testing.T) {
 		t.Fatalf("replayed %v", got)
 	}
 	arrived("next-connection false")
+	late := hooks.NewEntry("late", time.Now(), "notify", sockRequest{Kind: "notify", Input: json.RawMessage(`{"title":"late"}`)})
+	if _, err := hooks.OpenSpool(hooks.SpoolPath()).Add(late); err != nil { // the last connection kept it after the replay
+		t.Fatal(err)
+	}
+	arrived("late false")
 	if r.made.Load() != 2 {
 		t.Fatalf("%d Nodes made", r.made.Load())
 	}

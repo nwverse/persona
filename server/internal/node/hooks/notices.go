@@ -148,7 +148,7 @@ func (n *notice) giveUp(cancel context.CancelFunc, why error) nodeclient.NotifyR
 
 // handOver makes the call until the manager took the notification, refused it, or the connection ended. "Not now" (the
 // manager cannot reach the hub, or still sends an earlier try) is asked again after the waits of a replay's retries.
-// So is a refusal of one the command was told is kept, SpoolTriesMost times in all.
+// So is, of one the command was told is kept, a failure on this side, and a refusal, SpoolTriesMost times in all.
 func (n *notice) handOver(ctx context.Context, peer link) nodeclient.NotifyReply {
 	for tries, i := 0, 0; ; i++ {
 		rep, err := n.call(ctx)
@@ -185,6 +185,8 @@ func (n *notice) settle(peer link, rep nodeclient.NotifyReply, err error, tries 
 			close(n.away)
 		}
 		return rep, false
+	case err != nil && refused == nil && n.kept && time.Since(n.entry.At) < SpoolMaxAge:
+		return rep, false // it did not get to the manager, and the command was told that it is kept
 	case refused != nil && n.kept && *tries+1 < SpoolTriesMost:
 		*tries++
 		return rep, false

@@ -195,7 +195,8 @@ func (m *Machine) observeSpoolStoreErr(err error) {
 //
 // A live one (spool_live: sent for its command, not a replay) is no repeat of an earlier connection's, so neither it
 // nor its answer waits for the database, which may be what it reports on. Its id is written there all the same: when
-// only the answer was lost the node sends it again, maybe to the next manager.
+// only the answer was lost the node sends it again, maybe to the next manager. When the link to the hub dropped, that is
+// certain, and the id is there before the node hears of it.
 func (m *Machine) handleSpooledNotify(ctx context.Context, id, method string, params json.RawMessage) (any, error) {
 	live := spoolLive(params)
 	if !live {
@@ -231,7 +232,7 @@ func (m *Machine) handleSpooledNotify(ctx context.Context, id, method string, pa
 			_, rerr := st.RecordNodeSpoolDedupe(sctx, m.cfg.ID, id, db.SpoolDedupeKindNotify, m.spooled.window())
 			m.observeSpoolStoreErr(rerr)
 		}
-		if live {
+		if live && !dropped {
 			go record()
 		} else {
 			record()

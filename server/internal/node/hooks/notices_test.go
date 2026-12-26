@@ -20,12 +20,15 @@ import (
 
 const never = time.Duration(-1)
 
+// onThisSide is a try that fails before it gets to the manager, on a connection that goes on.
+const onThisSide = "on this side"
+
 // noticeRun is one notification and what happens around it, in times since the command asked. Its connection is as
 // rpc.Peer's: a call waits through a lost transport, reaches the manager once it is resumed, and fails when it ends.
 type noticeRun struct {
 	lost, resumed, ended time.Duration // of the transport; never: it does not happen
 	think                time.Duration // how long the manager takes to answer
-	refuse               []string      // the codes the manager answers first, one a try
+	refuse               []string      // the codes the manager answers first, one a try; onThisSide: it is not reached
 	leave                time.Duration // when the command goes away
 	replaced             bool          // the node's session ends a moment before its peer, as when a new connection takes over
 }
@@ -112,7 +115,9 @@ func (run noticeRun) play(t *testing.T) (end noticeEnd) {
 			}
 			end.ids[id] = true
 			if end.refused < len(run.refuse) {
-				end.refused++
+				if end.refused++; run.refuse[end.refused-1] == onThisSide {
+					return nodeclient.NotifyReply{Error: onThisSide}, errors.New(onThisSide)
+				}
 				return nodeclient.NotifyReply{Error: "refused"}, &rpc.Error{Code: run.refuse[end.refused-1], Message: "refused"}
 			}
 			if !known[id] {
@@ -207,6 +212,7 @@ func TestNoticeOutlivesTheCommandAndTheConnection(t *testing.T) {
 		{"the hub is away for a moment", noticeRun{never, never, never, s, []string{nodeproto.ErrHubAway, nodeproto.ErrSpoolBusy}, never, false}, queued, 1, false},
 		{"the hub is away, then the connection ends", noticeRun{never, never, 20 * s, s, []string{nodeproto.ErrHubAway}, never, false}, queued, 0, true},
 		{"refused after it was told, then taken", noticeRun{0, 40 * s, never, s, []string{"unavailable"}, never, false}, queued, 1, false},
+		{"failed on this side after it was told, then taken", noticeRun{0, 40 * s, never, s, slices.Repeat([]string{onThisSide}, 3*SpoolTriesMost), never, false}, queued, 1, false},
 		{"refused for good after it was told", noticeRun{0, 40 * s, never, s, slices.Repeat([]string{"muted"}, SpoolTriesMost), never, false}, queued, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -235,7 +241,7 @@ func TestNoticeInAnyOrderOfEvents(t *testing.T) {
 		}
 		run.think = time.Duration(rapid.IntRange(0, 400).Draw(r, "think")) * 100 * time.Millisecond
 		run.replaced = run.ended != never && rapid.Bool().Draw(r, "replaced")
-		run.refuse = rapid.SliceOfN(rapid.SampledFrom([]string{nodeproto.ErrHubAway, nodeproto.ErrSpoolBusy, "muted"}), 0, 3).Draw(r, "refuse")
+		run.refuse = rapid.SliceOfN(rapid.SampledFrom([]string{nodeproto.ErrHubAway, nodeproto.ErrSpoolBusy, "muted", onThisSide}), 0, 3).Draw(r, "refuse")
 		end := run.play(t)
 		end.check(func(format string, args ...any) { r.Errorf(format+" (%+v)", append(args, end)...) }, run)
 	})
@@ -272,4 +278,25 @@ func TestNoticeThatCannotBeKept(t *testing.T) {
 		t.Fatalf("told %+v", rep)
 	}
 	<-stopped
+}
+
+// A notification that comes while the last hook events go out is waited for too: the next connection replays right after.
+func TestWaitCountsANoticeThatCameLate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sending := make(chan struct{})
+		o := Observer{sending: sending}
+		waited := make(chan struct{})
+		go func() { o.Wait(time.Minute); close(waited) }()
+		synctest.Wait()
+		o.noticeStarted()
+		close(sending)
+		synctest.Wait()
+		select {
+		case <-waited:
+			t.Fatal("Wait did not count the notification")
+		default:
+		}
+		o.noticeEnded()
+		<-waited
+	})
 }
