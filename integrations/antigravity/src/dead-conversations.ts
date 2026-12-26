@@ -1,0 +1,148 @@
+import { readFileSync } from "node:fs";
+import { uptime } from "node:os";
+
+// Antigravity keeps a conversation's status in its database, and nobody corrects it when the process that worked on it
+// is killed. Persona knows the owner of the turns it drives (STALE_WORKING); of a subagent's or a terminal's conversation
+// it knows none. What tells there is time: whoever wrote to the conversation last was there then, so it is gone when every
+// agy that lives now started later. An open database tells nothing: agy closes it while a command runs.
+
+/** How far the times of files and of processes may be apart: nearer than that, nobody can tell which came first. */
+const CLOCKS_MS = 5000;
+/** A command's process starts within this time of its step. */
+const START_MS = 10_000;
+
+/** When the host started, by the earliest clock it was read with: a clock set forward must not make what runs look newer. */
+let hostStart = Infinity;
+const hostStarted = () => hostStart = Math.min(hostStart, Number(/^btime (\d+)/m.exec(readFileSync("/proc/stat", "utf8"))?.[1]) * 1000);
+
+/** When this computer, or the container the companion runs in, was started; NaN when that cannot be read. */
+export function bootedAt(): number {
+  if (process.platform !== "linux") return Date.now() - uptime() * 1000;
+  try {
+    const stat = readFileSync("/proc/1/stat", "utf8");
+    return hostStarted() + Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]) * 10;
+  } catch { return NaN; }
+}
+
+/** What runs of Antigravity, as Persona's node program reads it (server/internal/node/agentexec/agy/agyprocs). */
+export interface Processes {
+  /** the agy that runs longest, whoever runs it; null: none runs */
+  oldest_agy: { pid: number; at: number } | null;
+  /** when the commands started that Antigravity left running, by conversation; null where that cannot be told; "": of whatever does not say whose it is */
+  commands: Record<string, number[]> | null;
+}
+
+type ExecFile = (file: string, args: string[], options: object, done: (err: Error | null, stdout: string) => void) => unknown;
+
+/**
+ * What runs of Antigravity; undefined when that cannot be told. Each call starts a program, so it is asked only when a
+ * conversation may have died at work.
+ */
+export async function agyProcesses(node: string, program: string, execFile: ExecFile): Promise<Processes | undefined> {
+  try {
+    const found = JSON.parse(await new Promise<string>((resolve, reject) => {
+      execFile(node, ["node", "agy-processes", program], { windowsHide: true, timeout: 5000, maxBuffer: 1 << 20 }, (err, stdout) => { err ? reject(err) : resolve(stdout); });
+    })) as Processes;
+    if (process.platform !== "linux") return found; // Linux counts from the host's start
+    const host = hostStarted();
+    if (found.oldest_agy) found.oldest_agy.at += host;
+    for (const [id, starts] of Object.entries(found.commands ?? {})) found.commands![id] = starts.map(at => at + host);
+    return found;
+  } catch {
+    return undefined;
+  }
+}
+
+export type CommandLeft = "running" | "ended" | "unknown";
+
+/**
+ * What became of the commands that started at tasks, from the starts of what still runs for their conversation: one runs
+ * when something runs that started when it did. Each service has one that started nearer to it. Something else may be a
+ * part of a command that was left behind, and so may be what started with it and does not say whose it is (hidden).
+ */
+export function commandLeft(tasks: number[], services: number[], running: number[] | undefined, hidden: number[] = []): CommandLeft {
+  if (!running) return "unknown";
+  const far = (at: number | undefined, starts: number[]) => Math.min(...starts.map(start => Math.abs(at! - start)));
+  const others = [...running];
+  for (const service of services) {
+    others.sort((a, b) => far(a, [service]) - far(b, [service]));
+    if (far(others[0], [service]) < Math.min(START_MS, far(others[0], tasks))) others.shift();
+  }
+  const near = (at: number) => far(at, tasks) < START_MS;
+  return others.some(near) ? "running" : others.length || hidden.some(near) ? "unknown" : "ended";
+}
+
+/**
+ * What the row of a session says whose process ended while it waited for a background command. The manager says it in the
+ * reader's language (server/internal/i18n/locales, agy_cut_running and the others, which it finds by these words).
+ */
+export const cutCommandText: Record<CommandLeft, string> = {
+  running: "The session stopped, but its background command is still running. Do not start it again.",
+  ended: "The session stopped, and its background command is gone too.",
+  unknown: "The session stopped. Its background command may still be running: check before starting it again.",
+};
+
+/** A conversation whose status says that it works, and that nobody Persona knows of works on. */
+export interface Suspect {
+  id: string;
+  /** its status is that of a turn that only waits for something it started */
+  waits: boolean;
+  steps: number;
+  writtenAt: number;
+}
+
+interface Ports {
+  /** none once the companion stops */
+  suspects(): Suspect[];
+  /** it is dead, as it was seen twice */
+  dead(suspect: Suspect): void;
+  /** starts a program: not asked more than once a minute */
+  processes(): Promise<Processes | undefined>;
+  lives(pid: number): boolean;
+  log(line: string): void;
+}
+
+/**
+ * Finds conversations that died at work: every agy that lives started after the last write to it, and nothing was written
+ * for a minute, in two looks ten seconds apart. What cannot be told stays as it is. Call what it returns when something may
+ * be dead: it looks soon, unless a look is on its way.
+ */
+export function createDeadConversations(ports: Ports, { quietMs = 60_000, betweenMs = 10_000, restMs = 60_000 } = {}) {
+  let seen = new Set<string>(), planned = false, found: Processes | undefined, foundAt = 0; // one look at a time, each at least a pause after the last
+  const quiet = () => ports.suspects().filter(suspect => suspect.writtenAt < Date.now() - quietMs);
+  function plan(ms = betweenMs) {
+    if (!planned) setTimeout(look, ms).unref();
+    planned = true;
+  }
+  async function look() {
+    const before = seen;
+    let next = 0;
+    seen = new Set();
+    try {
+      if (ports.suspects().length) {
+        next = restMs;
+        // The agy that runs longest does so until it ends, so nothing is asked meanwhile, but for its number being given
+        // out again. Nor is anything at the second look: whatever wrote since the answer is not quiet yet.
+        const age = Date.now() - foundAt;
+        if (quiet().length && !(before.size && age < quietMs) && !(found?.oldest_agy && age < 10 * restMs && ports.lives(found.oldest_agy.pid))) {
+          found = await ports.processes();
+          foundAt = Date.now();
+        }
+        for (const suspect of quiet()) { // as they are now: one may have been taken up, or written to
+          const key = JSON.stringify(suspect);
+          if (!(found && (!found.oldest_agy || suspect.writtenAt + CLOCKS_MS < found.oldest_agy.at))) continue;
+          if (before.has(key)) ports.dead(suspect);
+          else {
+            seen.add(key);
+            next = betweenMs;
+          }
+        }
+      }
+    } catch (err) {
+      ports.log(`persona: agy dead conversations: ${err instanceof Error ? err.message : err}`);
+    }
+    planned = false;
+    if (next) plan(next);
+  }
+  return () => plan();
+}

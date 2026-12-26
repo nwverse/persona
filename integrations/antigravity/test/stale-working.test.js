@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -9,7 +9,8 @@ import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { isPidDead } from '../lib/acp.js'
 import { POLICY_DIR_NAME, readPolicy, syncPolicy } from '../lib/policy.js'
 import { createAgyRuntime } from './fast-timing.mjs'
-import { STALE_WORKING } from '../lib/work-progress.js'
+import { cutCommandText } from '../lib/dead-conversations.js'
+import { CUT_TURN, STALE_WORKING } from '../lib/work-progress.js'
 
 const RAW = '11111111-2222-4333-8444-555555555555'
 const FORK_ID = '22222222-3333-4444-8555-666666666666'
@@ -773,16 +774,17 @@ test('autonomous wake records a live owner and restart recovers immediately afte
 })
 
 test('autonomous wake owner stays protected while its agy child is still alive after restart', async (t) => {
+  let childPid
   const fx = await setupSession(t, {
     triggerStale: 'none',
     summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
     promptPlan: wakePromptPlan,
-    runtimeOpts: { exportPollMs: 40, autonomousIdleMs: 60_000 },
+    runtimeOpts: { exportPollMs: 40, autonomousIdleMs: 60_000, isPidDead: (pid) => (pid === childPid ? false : isPidDead(pid)) },
   })
-  const childPid = await startAutonomousWake(fx)
+  childPid = await startAutonomousWake(fx) // it outlives the companion that stops, too
   fx.setSummary('CASCADE_RUN_STATUS_RUNNING', 20)
 
-  await fx.restart({ isPidDead: (pid) => (pid === childPid ? false : isPidDead(pid)) })
+  await fx.restart()
   assert.equal(fx.row()?.status, 'working', 'live wake child must keep the conversation working')
   assert.equal(ownerMark(fx), `p:${process.pid}:${childPid}`, 'live owner marker must remain intact')
 })
@@ -1077,6 +1079,204 @@ test('stopping an autonomous wake clears the owner marker', async (t) => {
   await fx.node.peer.call('session.interrupt', { session_id: SESSION })
   await until('stopped wake retired', () => fx.runtime.idle() && fx.row()?.status !== 'working', SLOW)
   assert.equal(ownerMark(fx), '', 'Stop must not leave a live-owner marker behind')
+})
+
+// What Antigravity's database says of a conversation, with a last write that long ago.
+function nativeState(fx, status, steps, { waits = true, ago = 0 } = {}) {
+  const at = new Date(Date.now() - ago)
+  fx.db.prepare('UPDATE conversation_summaries SET status = ?, step_count = ?, not_fully_idle = ?, last_modified_time = ? WHERE conversation_id = ?')
+    .run(`CASCADE_RUN_STATUS_${status}`, steps, waits ? 1 : 0, at.toISOString(), RAW)
+  utimesSync(join(fx.brainDir, '.system_generated/logs/transcript_full.jsonl'), at, at)
+}
+
+// A switch of the companion ends its agy too. Whatever the turn was at then, and whatever its agy still wrote on the way
+// down, the next companion does not show it at work, and one after that says the same.
+for (const [name, status, late] of [
+  ['at work', 'RUNNING', 0], ['at work, with a last step written late', 'RUNNING', 1],
+  ['waiting for a background command', 'IDLE', 0], ['waiting for a background command, with two steps written late', 'IDLE', 2],
+]) {
+  test(`a turn cut by the switch of the companion stops working: ${name}`, async (t) => {
+    const fx = await setupSession(t, { triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE' })
+    await fx.node.peer.call('session.send', { session_id: SESSION, text: 'Go on' })
+    await until('the prompt reached agy', () => fx.calls().some((c) => c.method === 'session/prompt'), SLOW)
+    nativeState(fx, status, 8)
+    await until('working', () => fx.row()?.status === 'working', SLOW)
+    const stopped = fx.runtime.stop()
+    nativeState(fx, status, 8 + late) // agy writes on its way down
+    await stopped
+    assert.equal(ownerMark(fx), String(8 + late), 'the companion settles what it cut, once agy is gone')
+    for (const again of [false, true]) {
+      await fx.restart()
+      assert.notEqual(fx.row()?.status, 'working', again ? 'after a second switch' : 'after the switch')
+      assert.equal(ownerMark(fx), String(8 + late))
+    }
+    nativeState(fx, 'RUNNING', 9 + late) // somebody goes on with it
+    await assertModesHeld(fx.node, fx.calls)
+    await until('working again', () => fx.row()?.status === 'working', SLOW)
+  })
+}
+
+// A subagent's conversation, or a terminal's, has no owner on record.
+const deadLook = { quietMs: 60_000, betweenMs: 60, restMs: 60 }
+for (const status of ['RUNNING', 'IDLE']) {
+  for (const [name, oldest, dead] of [
+    ['every agy started after its last write', 1800_000, true],
+    ['an agy from before its last write still runs', 7200_000, false],
+    ['nobody can tell which agy runs', undefined, false],
+  ]) {
+    test(`a conversation without an owner, ${status}, ${dead ? 'stops working' : 'stays at work'}: ${name}`, async (t) => {
+      const fx = await setupSession(t, { triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE' })
+      nativeState(fx, status, 6, { ago: 3600_000 })
+      let looks = 0
+      const opts = { deadLook, staleNativeWorkingMs: 24 * 3600_000, processes: async () => { looks++; return oldest && { oldest_agy: { pid: process.pid, at: Date.now() - oldest }, commands: {} } } }
+      await fx.restart(opts)
+      if (!dead) {
+        await until('it was looked at', () => looks >= 1, SLOW)
+        await new Promise((ok) => setTimeout(ok, 5 * deadLook.betweenMs))
+        assert.equal(fx.row()?.status, 'working')
+        return
+      }
+      await until('no longer at work', () => fx.row()?.status !== 'working', SLOW)
+      assert.equal(ownerMark(fx), '6')
+      await fx.restart({ ...opts, processes: async () => undefined })
+      assert.notEqual(fx.row()?.status, 'working', 'the next companion knows')
+      nativeState(fx, 'RUNNING', 7)
+      await assertModesHeld(fx.node, fx.calls)
+      await until('at work again once it writes', () => fx.row()?.status === 'working', SLOW)
+    })
+  }
+}
+
+// The transcript of a turn that started a command in the background and has not heard of its end.
+function startsBackgroundCommand(fx, args = {}) {
+  const at = new Date().toISOString()
+  appendFileSync(join(fx.brainDir, '.system_generated/logs/transcript_full.jsonl'), [
+    { step_index: 4, type: 'USER_INPUT', status: 'DONE', created_at: at, content: 'Run the long check' },
+    { step_index: 5, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content: 'It runs in the background.', tool_calls: [{ name: 'run_command', args: { CommandLine: 'make check', ...args } }] },
+    { step_index: 6, type: 'GENERIC', status: 'RUNNING', created_at: at, content: `Created At: ${at}\nTool is running as a background task with task id: ${RAW}/task-6\nTask Description: make check` },
+  ].map((step) => JSON.stringify(step)).join('\n') + '\n')
+}
+
+const deadOwner = { isPidDead: (pid) => pid === 999991 || pid === 999992 }
+// All that runs of Antigravity: an agy from before, and what the conversation's commands left.
+const commandsOf = (...starts) => async () => ({ oldest_agy: { pid: process.pid, at: Date.now() - 7200_000 }, commands: { [RAW]: starts } })
+
+test('a session cut while a background command runs says so, and says when the command is gone, after every switch the same', async (t) => {
+  const fx = await setupSession(t, { triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE' })
+  startsBackgroundCommand(fx)
+  nativeState(fx, 'IDLE', 7)
+  writeFileSync(join(fx.brainDir, STALE_WORKING), 'p:999991:999992\n')
+  let running = commandsOf(Date.now())
+  const opts = { ...deadOwner, processes: () => running(), cutCommandMs: 40 }
+  const says = (left) => () => fx.row()?.turn_error === cutCommandText[left]
+  await fx.restart(opts)
+  await until('it says that the command still runs', says('running'), SLOW)
+  assert.notEqual(fx.row().status, 'working')
+  const turn = () => [fx.row().rev, fx.row().updated_at] // by which a manager knows that it was told of this turn already
+  const told = turn()
+  assert.deepEqual([fx.row().turn_error_kind, fx.row().turn_error_code], ['user', 'foreground_unconfirmed'])
+  assert.equal(fx.row().agy_pane_background?.length, 1, 'the row still lists the command')
+
+  await fx.restart(opts)
+  await until('the next companion says the same', says('running'), SLOW)
+
+  running = commandsOf(Date.now() - 3600_000) // a server from before is all that is left
+  await until('it does not claim more than it knows', says('unknown'), SLOW)
+  running = commandsOf()
+  await until('it says that the command is gone', says('ended'), SLOW)
+  assert.deepEqual(turn(), told)
+  assert.equal(fx.row().agy_pane_background, undefined)
+
+  await fx.restart(opts)
+  await until('the next companion finds the same', says('ended'), SLOW)
+  assert.deepEqual(turn(), told)
+
+  await fx.node.peer.call('session.send', { session_id: SESSION, text: 'Interrupt me' })
+  await until('the next message takes the words away', () => fx.row()?.turn_error === undefined, SLOW)
+  assert.equal(readFileSync(join(fx.brainDir, CUT_TURN), 'utf8').trim(), '')
+})
+
+for (const [name, setup] of Object.entries({
+  'the user stopped it': async (t) => { const fx = await setupSession(t); startsBackgroundCommand(fx); return fx },
+  'it waited for nothing': async (t) => {
+    const fx = await setupSession(t, { triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE' })
+    writeFileSync(join(fx.brainDir, STALE_WORKING), 'p:999991:999992\n')
+    return fx
+  },
+  'what runs is a service': async (t) => {
+    const fx = await setupSession(t, { triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE' })
+    startsBackgroundCommand(fx, { IsDaemon: true })
+    writeFileSync(join(fx.brainDir, STALE_WORKING), 'p:999991:999992\n')
+    return fx
+  },
+  'an older companion stopped it since': async (t) => { // it does not know the record of the cut
+    const fx = await setupSession(t, { triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE' })
+    startsBackgroundCommand(fx)
+    writeFileSync(join(fx.brainDir, CUT_TURN), '3')
+    writeFileSync(join(fx.brainDir, STALE_WORKING), '7\n')
+    return fx
+  },
+})) {
+  test(`a session that is not at work after a switch says nothing of a command when ${name}`, async (t) => {
+    const fx = await setup(t)
+    nativeState(fx, 'IDLE', name === 'the user stopped it' ? fx.stepCount : 7)
+    await fx.restart({ ...deadOwner, processes: commandsOf(Date.now()) })
+    await new Promise((ok) => setTimeout(ok, 300))
+    assert.notEqual(fx.row()?.status, 'working')
+    assert.equal(fx.row()?.turn_error, undefined)
+  })
+}
+
+test('the subagents of a cut turn were cut with it, also while an older agy lives', async (t) => {
+  const fx = await setupSession(t, { triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE' })
+  const [child, grandchild, taken] = ['c', 'd', 'e'].map((c) => `${c.repeat(8)}-2222-4333-8444-555555555555`)
+  const file = (id) => join(fx.config, 'brain', id, '.system_generated/logs/transcript_full.jsonl')
+  const ago = (ms) => new Date(Date.now() - ms)
+  const invokes = (from, ...ids) => ids.flatMap((id, n) => [
+    { step_index: from + 2 * n, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: ago(9000).toISOString(), tool_calls: [{ name: 'invoke_subagent' }] },
+    { step_index: from + 2 * n + 1, type: 'GENERIC', status: 'DONE', created_at: ago(9000).toISOString(),
+      content: `Created At: ${ago(9000).toISOString()}\nCompleted At: ${ago(9000).toISOString()}\nCreated the following subagent:\n${JSON.stringify({ conversationId: id })}\nThe subagent will send you a message when done.` },
+  ]).map((step) => JSON.stringify(step)).join('\n') + '\n'
+  const conversation = (id, records, wroteAgo) => {
+    mkdirSync(join(fx.config, 'brain', id, '.system_generated/logs'), { recursive: true })
+    writeFileSync(file(id), records)
+    utimesSync(file(id), ago(wroteAgo), ago(wroteAgo))
+    fx.db.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, 1, 0, ?, ?, ?, ?)')
+      .run(id, 'CASCADE_RUN_STATUS_RUNNING', 2, 'Subagent', JSON.stringify([`file://${fx.home}`]), ago(wroteAgo).toISOString())
+  }
+  appendFileSync(join(fx.brainDir, '.system_generated/logs/transcript_full.jsonl'), invokes(4, child, taken))
+  conversation(child, invokes(0, grandchild), 90_000)
+  conversation(grandchild, invokes(0), 90_000)
+  conversation(taken, invokes(0), 1000) // somebody went on with it, before anybody found the parent cut
+  nativeState(fx, 'RUNNING', 8, { ago: 90_000 })
+  writeFileSync(join(fx.brainDir, STALE_WORKING), 'p:999991:999992\n')
+  await fx.restart({ ...deadOwner, processes: commandsOf() })
+  const status = (id) => fx.node.last('runtime.sessions')?.sessions.find((s) => s.session_id === `agy-${id}`)?.status
+  await until('all of them stop', () => [RAW, child, grandchild].every((id) => status(id) && status(id) !== 'working'), SLOW)
+  assert.equal(status(taken), 'working')
+
+  // Nobody goes on with it: what was written before the parent was found cut was cut with it, once it was quiet for long enough.
+  conversation(taken, invokes(0), 0)
+  writeFileSync(join(fx.brainDir, STALE_WORKING), 'p:999991:999992\n')
+  await fx.restart({ ...deadOwner, processes: commandsOf(), deadLook: { quietMs: 8000 } })
+  await until('the parent is found cut', () => ownerMark(fx) === '8', SLOW)
+  assert.equal(status(taken), 'working')
+  await fx.node.peer.call('session.send', { session_id: SESSION, text: 'Go on' }) // the parent does not wait for that
+  await until('the last one stops too', () => status(taken) !== 'working', SLOW)
+})
+
+test('an owner from before the computer started is dead, whoever has its process numbers now', async (t) => {
+  const fx = await setupSession(t, { triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE' })
+  nativeState(fx, 'RUNNING', 6)
+  const mark = join(fx.brainDir, STALE_WORKING), before = new Date(Date.now() - 3600_000)
+  writeFileSync(mark, `p:${process.pid}:${process.pid}\n`)
+  await fx.restart({ bootedAt: () => Date.now() - 7200_000 })
+  assert.equal(fx.row()?.status, 'working', 'it is alive')
+  writeFileSync(mark, `p:${process.pid}:${process.pid}\n`)
+  utimesSync(mark, before, before)
+  await fx.restart({ bootedAt: () => Date.now() - 60_000 })
+  assert.notEqual(fx.row()?.status, 'working')
+  assert.equal(ownerMark(fx), '6')
 })
 
 test('completed wake with a live child and a stale RUNNING summary still falls back to the quiet window', async (t) => {

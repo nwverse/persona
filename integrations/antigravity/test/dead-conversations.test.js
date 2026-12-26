@@ -1,0 +1,122 @@
+import assert from 'node:assert/strict'
+import { uptime } from 'node:os'
+import { test } from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { agyProcesses, bootedAt, commandLeft, createDeadConversations } from '../lib/dead-conversations.js'
+
+const ID = 'bbbbbbbb-1111-4222-8333-444444444444'
+const QUIET = 40, BETWEEN = 25, TIMES = { quietMs: QUIET, betweenMs: BETWEEN, restMs: 40 }
+
+// Conversations, by the time since their last write, looked at for a while. oldest: how long before now the agy started that
+// runs longest, by how often it was asked (undefined: that cannot be told, null: none runs); lives: whether it still runs.
+async function look({ wrote = { a: 60_000 }, oldest = () => 500, lives = () => true, meanwhile = () => {} }) {
+  const began = Date.now(), dead = [], said = []
+  const all = new Map(Object.entries(wrote).map(([id, ago]) => [id, { id, waits: false, steps: 7, writtenAt: began - ago }]))
+  let asked = 0
+  const lookSoon = createDeadConversations({
+    suspects: () => [...all.values()].map((s) => ({ ...s })),
+    dead: (s) => { dead.push({ id: s.id, after: Date.now() - began }); all.delete(s.id) },
+    processes: async () => {
+      const ago = oldest(++asked)
+      if (ago instanceof Error) throw ago
+      return ago === undefined ? undefined : { oldest_agy: ago === null ? null : { pid: asked, at: began - ago }, commands: null }
+    },
+    lives, log: (line) => said.push(line),
+  }, TIMES)
+  lookSoon()
+  setTimeout(meanwhile, 1.5 * BETWEEN, all) // after the first look, before the second
+  await sleep(12 * BETWEEN)
+  all.clear() // it ends
+  return { dead: dead.map((d) => d.id).sort(), after: dead[0]?.after, asked, said }
+}
+
+test('a conversation whose writer is gone is dead at the second look, and what runs is asked once for it', async () => {
+  const { dead, after, asked } = await look({})
+  assert.deepEqual([dead, asked], [['a'], 1])
+  assert.ok(after >= 2 * BETWEEN - 2, `after ${after} ms`)
+})
+
+for (const [name, conditions, times = 1] of [
+  ['an agy from before its last write still runs, which is asked once', { oldest: () => 90_000 }],
+  ['an agy started so soon after its last write that a clock may have been off', { oldest: () => 55_500 }],
+  ['it cannot be told which agy runs, which is asked again', { oldest: () => undefined }, 2],
+  ['it is written to between the looks', { meanwhile: (all) => Object.assign(all.get('a'), { steps: 8, writtenAt: Date.now() }), oldest: (n) => (n === 1 ? 500 : 90_000) }],
+  ['it is taken up between the looks', { meanwhile: (all) => all.clear() }],
+  ['it was only just written to', { wrote: { a: -60_000 } }, 0],
+]) {
+  test(`it stays at work when ${name}`, async () => {
+    const { dead, asked } = await look(conditions)
+    assert.deepEqual(dead, [])
+    assert.ok(times === 2 ? asked >= 2 : asked === times, `asked ${asked} times`)
+  })
+}
+
+test('once the agy that held a verdict up has ended, it is asked again', async () => {
+  let runs = true
+  const { dead, asked } = await look({ oldest: (n) => (n === 1 ? 90_000 : 500), lives: () => runs, meanwhile: () => { runs = false } })
+  assert.deepEqual([dead, asked], [['a'], 2])
+})
+
+test('what runs is asked again when the answer is older than the quiet time, whatever waits for its second look', async () => {
+  // Others that died become quiet one after the other, so there is always one to be looked at again.
+  const wrote = Object.fromEntries([...'abcdefgh'].map((id, n) => [id, QUIET - n * BETWEEN]))
+  const { dead, asked } = await look({ wrote, oldest: (n) => (n === 1 ? null : 90_000) })
+  assert.ok(asked >= 2, `asked ${asked} times`)
+  assert.ok(!dead.includes('h'), `${dead}`)
+})
+
+test('it is dead when no agy runs at all', async () => {
+  assert.deepEqual((await look({ oldest: () => null })).dead, ['a'])
+})
+
+test('a fresh write is waited out first', async () => {
+  const { dead, after } = await look({ wrote: { a: 0 }, oldest: () => -9000 })
+  assert.deepEqual(dead, ['a'])
+  assert.ok(after >= QUIET + BETWEEN - 2, `after ${after} ms`)
+})
+
+test('two that died together are both found, and one at work beside them is left alone', async () => {
+  assert.deepEqual((await look({ wrote: { a: 60_000, b: 70_000, c: 1000 }, oldest: () => 50_000 })).dead, ['a', 'b'])
+})
+
+test('a look that fails is said, and the next one goes on', async () => {
+  const { dead, said } = await look({ oldest: (n) => (n === 1 ? new Error('no table') : null) })
+  assert.deepEqual([said.length, dead], [1, ['a']])
+})
+
+test('a command runs when something runs that started with it, and what else runs leaves it open', () => {
+  const at = Date.parse('2026-12-26T10:00:00Z'), hour = 3600_000
+  assert.equal(commandLeft([at], [], undefined), 'unknown')
+  assert.equal(commandLeft([at], [], []), 'ended')
+  assert.equal(commandLeft([at], [], [at + 900]), 'running')
+  assert.equal(commandLeft([at - hour, at], [], [at - hour, at + hour]), 'running')
+  assert.equal(commandLeft([at], [], [at - hour]), 'unknown', 'something that an earlier turn left running is not this command')
+  assert.equal(commandLeft([at], [at - hour], [at - hour]), 'ended', 'nor is a service')
+  assert.equal(commandLeft([at], [at - 3000], [at - 2900]), 'ended', 'nor one that started just before it')
+  assert.equal(commandLeft([at], [at - 3000], [at - 2900, at + 100]), 'running')
+  assert.equal(commandLeft([at], [at - 3000], [at - 2900, at - 2000]), 'running', 'a service is one process')
+  assert.equal(commandLeft([Number.NaN], [], [at]), 'unknown')
+  assert.equal(commandLeft([at], [], [], [at + 900]), 'unknown', 'what started with it may be it, and does not say so')
+  assert.equal(commandLeft([at], [], [], [at - hour]), 'ended')
+})
+
+// The scan itself is Persona's node program (server/internal/node/agentexec/agy/agyprocs).
+test('the node program is asked what runs, and nothing is claimed when it does not say', async () => {
+  const asked = []
+  const answer = (err, text) => (...call) => { asked.push(call.slice(0, 2)); call.at(-1)(err, text) }
+  const said = { oldest_agy: { pid: 7, at: 1000 }, commands: { [ID]: [2000, 3000], '': [] } }
+  const found = await agyProcesses('/bin/persona-node', '/opt/agy', answer(null, JSON.stringify(said)))
+  assert.deepEqual(asked, [['/bin/persona-node', ['node', 'agy-processes', '/opt/agy']]])
+  const host = found.oldest_agy.at - 1000 // Linux counts from the host's start
+  assert.ok(process.platform === 'linux' ? host > 0 && host < Date.now() - uptime() * 1000 + 2000 : host === 0, `host started at ${host}`)
+  assert.deepEqual(found, { oldest_agy: { pid: 7, at: host + 1000 }, commands: { [ID]: [host + 2000, host + 3000], '': [] } })
+  assert.deepEqual(await agyProcesses('n', 'agy', answer(null, '{"oldest_agy":null,"commands":null}')), { oldest_agy: null, commands: null })
+  for (const [err, text] of [[new Error('no such command'), ''], [null, ''], [null, 'usage: …']]) {
+    assert.equal(await agyProcesses('n', 'agy', answer(err, text)), undefined, `${err} ${text}`)
+  }
+})
+
+test('the computer was started before this process', () => {
+  const booted = bootedAt()
+  assert.ok(booted > 0 && booted < Date.now() - process.uptime() * 1000, `started at ${booted}`)
+})
