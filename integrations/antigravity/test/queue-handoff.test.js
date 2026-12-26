@@ -7911,13 +7911,15 @@ test('a message that Stop dropped while a model change was applied before it sta
   await call('session.modes', { model: 'other-model' }) // waits for the turn
   await call('session.send', { assistant: true, text: 'Stopped', client_msg_id: 'one' })
   const { setModel, ensureSessionLoaded } = AgyAcpClient.prototype, slow = {}
-  for (const [name, original, ms] of [['setModel', setModel, 500], ['ensureSessionLoaded', ensureSessionLoaded, 1_500]]) t.mock.method(AgyAcpClient.prototype, name, async function (...args) {
+  const slowOnce = (name, original, ms) => t.mock.method(AgyAcpClient.prototype, name, async function (...args) {
     if (!slow[name]) { slow[name] = true; await new Promise(resolve => setTimeout(resolve, ms)) }
     return original.apply(this, args)
   })
+  slowOnce('setModel', setModel, 500)
   history.reply('Opening reply')
   history.respond(0)
   await until('the change is applied, the message has left the queue', () => slow.setModel, SLOW)
+  slowOnce('ensureSessionLoaded', ensureSessionLoaded, 1_500) // now: the change loads the conversation too
   await call('session.interrupt', { interactive: true })
   await call('session.send', { assistant: true, text: 'Next', client_msg_id: 'two', mode: 'plan' })
   await until('the stopped one is being prepared', () => slow.ensureSessionLoaded, SLOW)
