@@ -162,11 +162,6 @@
       "main" : 1
     }
   },
-  "apple/Shared/ErrorReports.swift" : {
-    "directory-listing" : {
-      "main" : 1
-    }
-  },
   "apple/Shared/ExtensionSurfaceStore.swift" : {
     "file-read" : {
       "main" : 1

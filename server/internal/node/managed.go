@@ -24,6 +24,8 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
@@ -296,7 +298,7 @@ const codexHeaderBindingsEnv = "PERSONA_CODEX_HEADER_BINDINGS"
 // withCodexHeaders carries provider header values in generated environment variables. The separate bindings value
 // contains only header and variable names; codexProviderArgs turns it into Codex's env_http_headers configuration.
 func withCodexHeaders(env []string, raw string) []string {
-	headers := piHeaders(raw)
+	headers := light.Headers(raw)
 	if len(headers) == 0 {
 		return env
 	}
@@ -431,7 +433,7 @@ func agentExecutableOnDisk(bin string) string {
 			if local := os.Getenv("LOCALAPPDATA"); filepath.IsAbs(local) {
 				candidates = append(candidates, filepath.Join(local, "Programs", "OpenAI", "Codex", "bin", "codex.exe"))
 			}
-			candidates = append(candidates, bundledCodexAppCLI())
+			candidates = append(candidates, codexstart.BundledAppCLI())
 		}
 	}
 	for _, dir := range agentSystemDirs {
@@ -724,7 +726,7 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 	if agent == "codex" {
 		// The provider wrapper is another native process boundary. Resolve npm's
 		// shim too; never let cmd.exe parse the first message on this final hop.
-		exe, env, err = codexStartProgram(exe, true, env)
+		exe, env, err = codexstart.StartProgram(exe, true, env)
 		if err != nil {
 			return fmt.Errorf("%s %w", codexStartError, err)
 		}
@@ -751,7 +753,7 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 		return fmt.Errorf("personad launch %s: %w", name, err)
 	}
 	if agent == "codex" {
-		if err := codexStartCommandLine(argv); err != nil {
+		if err := codexstart.CheckCommandLine(argv); err != nil {
 			return fmt.Errorf("%s %w", codexStartError, err)
 		}
 	}

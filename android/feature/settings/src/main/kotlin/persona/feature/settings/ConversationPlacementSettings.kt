@@ -537,6 +537,7 @@ private fun knownOverallEntryLabel(entryId: UIPlacementID): Int? = when (entryId
     "core/message.forward" -> R.string.settings_layout_entry_forward
     "core/message.share-image" -> R.string.settings_layout_entry_share
     "core/message.star" -> R.string.settings_layout_entry_star
+    "core/message.react" -> persona.core.designsystem.R.string.designsystem_reaction_react
     "core/message.use-as-context" -> R.string.settings_layout_entry_use_as_context
     "core/message.edit" -> R.string.settings_layout_entry_edit
     "core/message.fork" -> R.string.settings_layout_entry_fork
@@ -913,7 +914,8 @@ private fun PlacementSettingsSection(
     }
     fun save(change: UIPlacementEdit?) = save(listOfNotNull(change))
 
-    val movable = rows.filter { it.target != null && it.choice != UIPlacementVisibility.Hidden }
+    // Bots has a place of its own on top of the Agents list: there is no order to move it in.
+    val movable = rows.filter { it.target != null && it.choice != UIPlacementVisibility.Hidden }.filterNot { it.id == SecondaryAction.DirectoryBots.id }
     fun moves(row: PlacementRow): PlacementMoves? {
         if (moveBefore == null || row !in movable) return null
         val peers = if (sharedMenu) movable else movable.filter { it.choice == row.choice }
@@ -981,7 +983,7 @@ private fun PlacementSettingsSection(
             onDismiss = { editing = null },
             multilineActions = true,
             actions = buildList {
-                val choices = picked.choices ?: if (picked.id == SecondaryAction.ConversationDirectionMark.id) {
+                val choices = picked.choices ?: if (picked.id in inlineOnlyPlacements) {
                     listOf(UIPlacementVisibility.Pinned, UIPlacementVisibility.Hidden)
                 } else UIPlacementVisibility.ALL
                 val choiceLabels = picked.choiceLabels ?: labels

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -98,10 +99,10 @@ func TestCommandGateDeletionGETAndHEADStillConfirm(t *testing.T) {
 func TestCommandGateConfirmedReadIsNotLabelledAWrite(t *testing.T) {
 	n, fh, cfg := gateReadDefaultNode(t)
 	call := larkCall{Gate: 0, Method: "GET", Path: "/links/open"}
-	if got := larkDecision(cfg, call); got != "confirm" {
+	if got := larkgate.LarkDecision(cfg, call); got != "confirm" {
 		t.Fatalf("explicit read rule = %q, want confirm", got)
 	}
-	if summary := larkSummary(cfg.Gates, []larkCall{call}); !strings.Contains(summary, "读操作") || strings.Contains(summary, "写操作") {
+	if summary := larkgate.LarkSummary(cfg.Gates, []larkCall{call}); !strings.Contains(summary, "读操作") || strings.Contains(summary, "写操作") {
 		t.Fatalf("read card summary = %q, want a read, not a write", summary)
 	}
 	decision, _, err := n.larkCheck(context.Background(), testThread, t.TempDir(), "ex GET /links/open",

@@ -663,39 +663,52 @@ body {
   overflow-wrap: anywhere;
 }
 
-.share-prose h1,
-.share-prose h2,
-.share-prose h3,
-.share-prose h4,
-.share-prose h5,
-.share-prose h6 {
-  margin: 1.45em 0 0.55em;
+/* Leave room for wide blocks even inside nested lists and quotes. */
+.share-prose :is(p, li, blockquote, h1, h2, h3, h4, h5, h6):not(:has(.md-code-block, .code-block, pre, .md-table, .md-table-wrap, table, .katex-display, img, .card-ui)) {
+  max-width: 65ch;
+}
+
+.share-prose :is(p, li, blockquote) {
+  text-wrap: pretty;
+}
+
+.share-prose :is(h1, h2, h3, h4, h5, h6) {
+  text-wrap: balance;
   font-weight: 650;
-  line-height: 1.35;
   letter-spacing: -0.012em;
   color: var(--ink);
 }
 
 .share-prose h1 {
+  margin: 1.5em 0 .45em;
+  line-height: 1.2;
   font-size: 1.375em;
 }
 
 .share-prose h2 {
+  margin: 1.4em 0 .4em;
+  line-height: 1.25;
   font-size: 1.225em;
   padding-bottom: 0.25em;
   border-bottom: 1px solid var(--line);
 }
 
 .share-prose h3 {
+  margin: 1.2em 0 .35em;
+  line-height: 1.3;
   font-size: 1.075em;
 }
 
 .share-prose h4 {
+  margin: 1.15em 0 .25em;
+  line-height: 1.35;
   font-size: 1em;
 }
 
 .share-prose h5,
 .share-prose h6 {
+  margin: 1.15em 0 .25em;
+  line-height: 1.35;
   font-size: 0.9375em;
   color: var(--ink-2);
 }

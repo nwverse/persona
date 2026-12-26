@@ -19,6 +19,7 @@ extension AppModel {
 
     /// "Answer X" on the review: back with ←, one card at a time, until that question shows.
     func walkScreen(_ ix: Interaction, to step: Int) async {
+        guard canActOnCard(ix) else { return }
         screenTrails[ix.sessionKey]?.walkTo = step
         await stepScreen(ix, by: -1)
     }
@@ -27,6 +28,7 @@ extension AppModel {
     /// be; the session's other screen cards may come again (a question gone back to keeps the id it had, and this device
     /// ended it when it answered); the card stays, greyed, until the next one comes (`waits`: one is expected).
     func answerScreen(_ ix: Interaction, _ r: Resolution, move: Int, answer: String?, waits: Bool = true) async {
+        guard canActOnCard(ix) else { return }
         let key = ix.sessionKey
         if let d = ix.screenDialog, d.steps.count > 1 {
             let now = Date.now

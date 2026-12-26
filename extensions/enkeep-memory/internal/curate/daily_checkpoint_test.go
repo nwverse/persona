@@ -9,7 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -226,8 +226,29 @@ func sumSteps(calls map[string]int, steps []string) int {
 	return n
 }
 
+func normalizeCkptVolatileTimestamps(v any) {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			switch k {
+			case "installed", "started", "finished", "updated", "at", "fetched_at", "built_at", "generated_at":
+				if s, ok := val.(string); ok && s != "" {
+					x[k] = "<ts>"
+				}
+			default:
+				normalizeCkptVolatileTimestamps(val)
+			}
+		}
+	case []any:
+		for _, elem := range x {
+			normalizeCkptVolatileTimestamps(elem)
+		}
+	}
+}
+
 // ckptFingerprint is what a finished day leaves on disk, for comparing an interrupted-and-resumed day with an
-// uninterrupted one.
+// uninterrupted one. It serializes the full store.State (including S.Types and S.ActiveDays) so no curation output
+// escapes comparison, normalizing only volatile timestamps plus the three non-output accounting fields below.
 func ckptFingerprint(t *testing.T, dir string) string {
 	t.Helper()
 	st, err := store.Open(dir)
@@ -235,22 +256,71 @@ func ckptFingerprint(t *testing.T, dir string) string {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	var lines []string
-	for id, e := range st.S.Entries {
-		exp := ""
-		if e.Export != nil {
-			exp = e.Export.Text + "|" + e.Export.Basis
-		}
-		lines = append(lines, fmt.Sprintf("%s|%s|%s|%s|%s|%d|%s|%s", id, e.Facet, e.Text, e.Status, e.Parent, e.Count, strings.Join(e.Flags, ","), exp))
+	raw, err := json.Marshal(st.S)
+	if err != nil {
+		t.Fatalf("marshal state: %v", err)
 	}
-	sort.Strings(lines)
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal state: %v", err)
+	}
+	normalizeCkptVolatileTimestamps(doc)
+	// forget_epoch is a monotonic watermark that can advance across an in-process abort+retry
+	// without changing curation outputs; extract it so assertCkptEqual verifies resumed >= reference.
+	forgetEpoch := st.S.ForgetEpoch
+	delete(doc, "forget_epoch")
+	// runs[i].{counts, tokens, report} reflect only the final resumed pass's model calls and reused
+	// counters rather than cumulative multi-attempt totals; keep run count, id, kind, period, dry_run,
+	// finished presence, notes, and refusals strictly compared.
+	if runs, ok := doc["runs"].([]any); ok {
+		for _, r := range runs {
+			if rm, ok := r.(map[string]any); ok {
+				delete(rm, "counts")
+				delete(rm, "tokens")
+				delete(rm, "report")
+			}
+		}
+	}
+	// usage records per-pass model token accounting that is rolled back before Stage 5 commit and not
+	// persisted in checkpoints, so a resumed pass legitimately omits pre-interrupt usage entries.
+	delete(doc, "usage")
+
+	canon, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("marshal canonical state: %v", err)
+	}
 	dc, err := st.DoneCount()
 	if err != nil {
 		t.Fatal(err)
 	}
-	lines = append(lines, fmt.Sprintf("digests=%d corrections=%d digs=%d rejections=%d done=%d",
-		len(st.S.Digests), len(st.S.Corrections), len(st.S.Digs), len(st.S.Rejections), dc))
-	return strings.Join(lines, "\n")
+	return fmt.Sprintf("%s\ndone=%d\nforget_epoch=%d", canon, dc, forgetEpoch)
+}
+
+func splitCkptFingerprint(t *testing.T, fp string) (stateBody string, forgetEpoch uint64) {
+	t.Helper()
+	idx := strings.LastIndex(fp, "\nforget_epoch=")
+	if idx < 0 {
+		t.Fatalf("malformed ckptFingerprint (missing forget_epoch): %q", fp)
+	}
+	ep, err := strconv.ParseUint(fp[idx+len("\nforget_epoch="):], 10, 64)
+	if err != nil {
+		t.Fatalf("parse forget_epoch from ckptFingerprint: %v", err)
+	}
+	return fp[:idx], ep
+}
+
+// assertCkptEqual checks that a resumed/recovered day produced the exact same serialized state as an
+// uninterrupted reference day and that its monotonic forget_epoch did not regress (got >= want).
+func assertCkptEqual(t *testing.T, got, want, label string) {
+	t.Helper()
+	gotBody, gotEpoch := splitCkptFingerprint(t, got)
+	wantBody, wantEpoch := splitCkptFingerprint(t, want)
+	if gotBody != wantBody {
+		t.Fatalf("%s differs from uninterrupted reference:\n--- got\n%s\n--- want\n%s", label, gotBody, wantBody)
+	}
+	if gotEpoch < wantEpoch {
+		t.Fatalf("%s regressed forget_epoch: got %d < want %d", label, gotEpoch, wantEpoch)
+	}
 }
 
 // TestDailyCheckpoint_ResumeEveryStage_ZeroDuplicateModelCalls stops a day at the end of Stage 1, after Stage 2's
@@ -360,9 +430,7 @@ func TestDailyCheckpoint_ResumeEveryStage_ZeroDuplicateModelCalls(t *testing.T) 
 			if _, err := os.Stat(DailyCheckpointDir(dir, ckptDay)); !os.IsNotExist(err) {
 				t.Fatalf("checkpoint left after the resumed day: %v", err)
 			}
-			if gotPrint := ckptFingerprint(t, dir); gotPrint != wantPrint {
-				t.Fatalf("resumed day differs from the uninterrupted one:\n--- resumed\n%s\n--- uninterrupted\n%s", gotPrint, wantPrint)
-			}
+			assertCkptEqual(t, ckptFingerprint(t, dir), wantPrint, "resumed day ("+tc.name+")")
 		})
 	}
 }

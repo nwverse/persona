@@ -12,19 +12,15 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// A runtime conversation at work whose supervision policy's wording changed for the same role (#29571): the owner's
-// message goes in on the policy the runtime runs, as a Claude process's sameRoleRevision, and the new wording goes with
-// the first message once it is idle. A changed role still waits, and a runtime that refuses the revision as busy while
-// its row says otherwise is sent the message again on the current policy.
+// Same-role wording revisions (#29571) go in on the running policy and persist once idle; a changed role waits, and a runtime refusing the revision as busy while its row says otherwise gets it on current policy.
 
 const revisionSession = "agy-21111111-2222-4333-8444-555555555555"
 
 type revisionRuntime struct {
-	t    *testing.T
-	n    *Node
-	host *fakeRuntime
-	dir  string
-
+	t             *testing.T
+	n             *Node
+	host          *fakeRuntime
+	dir           string
 	mu            sync.Mutex
 	refuseRevised string // the policy text session.send refuses as busy, "" for none
 }
@@ -110,14 +106,12 @@ func TestRuntimeSamePolicyRoleRevisionGoesInWhileWorking(t *testing.T) {
 	r := newRevisionRuntime(t)
 	policy := prompts.RenderSupervisionInstructions()
 	revised := policy + "\n\nRevised wording for the same role."
-
 	if err := r.send("Start", policy, "main"); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	if got, role := r.stored(); got != policy || role != "main" {
 		t.Fatalf("stored after start = %q / %q, want the policy and role main", got, role)
 	}
-
 	r.status("working")
 	if err := r.send("While it works", revised, "main"); err != nil {
 		t.Fatalf("same-role revision while working = %v, want delivered", err)
@@ -129,7 +123,6 @@ func TestRuntimeSamePolicyRoleRevisionGoesInWhileWorking(t *testing.T) {
 	if got, role := r.stored(); got != policy || role != "main" {
 		t.Fatalf("stored after a deferred revision = %q / %q, want the running policy kept", got, role)
 	}
-
 	// A changed role still waits for the current work, and never reaches the runtime.
 	if err := r.send("Role changed", revised, "leader"); refusalCode(err) != "busy" {
 		t.Fatalf("role change while working = %v, want busy", err)
@@ -137,7 +130,6 @@ func TestRuntimeSamePolicyRoleRevisionGoesInWhileWorking(t *testing.T) {
 	if got := len(r.sent()); got != 2 {
 		t.Fatalf("a role change while working reached the runtime: %d sends", got)
 	}
-
 	// Once idle, the first message carries the new wording, and it is stored.
 	r.status("idle")
 	if err := r.send("Once idle", revised, "main"); err != nil {
@@ -158,9 +150,7 @@ func TestRuntimeRefusingSameRoleRevisionGetsMessageOnCurrentPolicy(t *testing.T)
 	if err := r.send("Start", policy, "main"); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-
-	// The row says idle, but the runtime still works and refuses the revision as busy (nothing typed): the message
-	// goes in once more on the policy it runs.
+	// The row says idle but the runtime refuses the revision as busy: resend on the policy it runs.
 	r.status("idle")
 	r.mu.Lock()
 	r.refuseRevised = revised
@@ -175,7 +165,6 @@ func TestRuntimeRefusingSameRoleRevisionGetsMessageOnCurrentPolicy(t *testing.T)
 	if got, _ := r.stored(); got != policy {
 		t.Fatalf("stored = %q, want the running policy kept", got)
 	}
-
 	// A changed role is not retried on the old policy: the runtime's refusal stands.
 	r.status("idle")
 	r.mu.Lock()
@@ -186,5 +175,32 @@ func TestRuntimeRefusingSameRoleRevisionGetsMessageOnCurrentPolicy(t *testing.T)
 	}
 	if got := len(r.sent()); got != 4 {
 		t.Fatalf("a refused role change was sent %d times in all, want one try", got-3)
+	}
+}
+
+// #41245: empty-baseline first registration while working; registered-role changes wait (see TestRuntimeSamePolicyRoleRevisionGoesInWhileWorking).
+func TestRuntimeFirstIdentityRegistrationWhileWorking(t *testing.T) {
+	for _, role := range []string{"main", "leader"} {
+		t.Run(role, func(t *testing.T) {
+			r := newRevisionRuntime(t)
+			policy := prompts.RenderSupervisionInstructions()
+			if err := r.send("Start ordinary", "", ""); err != nil {
+				t.Fatal(err)
+			}
+			r.status("working")
+			if err := r.send("Register identity", policy, role); err != nil {
+				t.Fatalf("first %s registration while working: %v", role, err)
+			}
+			if sent := r.sent(); len(sent) != 2 || sent[1] != "" {
+				t.Fatalf("registration carried %q, want the running empty policy", sent)
+			}
+			r.status("idle")
+			if err := r.send("Settle identity", policy, role); err != nil {
+				t.Fatal(err)
+			}
+			if got, stored := r.stored(); got != policy || stored != role {
+				t.Fatalf("stored after idle = %q / %q, want %q / %q", got, stored, policy, role)
+			}
+		})
 	}
 }

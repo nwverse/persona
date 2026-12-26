@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/link"
@@ -213,8 +214,10 @@ func (h *Hub) lookupToken(ctx context.Context, tok string) (principal, bool, err
 		return principal{}, false, nil
 	}
 	if strings.HasPrefix(tok, "jx_") { // a code pairing another hub (peer_pair.go)
-		p, ok := h.peerPairPrincipal(ctx, tok)
-		return p, ok, nil
+		if fp, ok := h.peerComponent().PeerPairPrincipal(ctx, tok); ok {
+			return principal{ID: fp.ID, Name: fp.Name, Role: fp.Role, Kind: fp.Kind, PairHash: fp.PairHash, Machine: fp.Machine}, true, nil
+		}
+		return principal{}, false, nil
 	}
 	hash := hashToken(tok)
 	if strings.HasPrefix(tok, "jp_") {
@@ -450,7 +453,7 @@ func (h *Hub) tokenDeps() httpauth.TokenDeps {
 		PhonePrimary:     h.phonePrimaryView,
 		Online:           h.onlineCredentials,
 		Revoked:          h.revoked,
-		SendRevocations:  func() { h.sendRevocations(newlyReachable(nil, h.meshView())) },
+		SendRevocations:  func() { h.peerComponent().SendRevocations(federation.NewlyReachable(nil, h.topologyView())) },
 		SignedURL:        func(r *http.Request) bool { return signedURLOf(r.Context()) },
 		SignURL: func(ctx context.Context, raw string, now time.Time) (string, time.Time, error) {
 			return h.signURLForPrincipal(principalOf(ctx), requestClientOf(ctx), raw, now)
@@ -491,7 +494,7 @@ func (h *Hub) replaceDeviceToken(ctx context.Context, newID, kind, rawOld string
 		return ""
 	} else if ok {
 		h.revoked(old)
-		h.sendRevocations(newlyReachable(nil, h.meshView()))
+		h.peerComponent().SendRevocations(federation.NewlyReachable(nil, h.topologyView()))
 		h.logf("device token %s replaces %s", newID, old)
 		return old
 	}
@@ -530,7 +533,7 @@ func (h *Hub) revokeOtherLinkTokens(ctx context.Context, machine, keepID string)
 		}
 	}
 	if revokedAny {
-		h.sendRevocations(newlyReachable(nil, h.meshView()))
+		h.peerComponent().SendRevocations(federation.NewlyReachable(nil, h.topologyView()))
 	}
 }
 
@@ -622,17 +625,16 @@ func (h *Hub) revoked(id string) {
 		h.stopClientTerminalOutputs(c)
 		c.conn.CloseNow()
 	}
-	links := h.closeLinks(id) + h.closePeerLinksOf(id)
+	links := h.closeLinks(id) + h.peerComponent().ClosePeerLinksOf(id)
 	// Its extension calls, port forwards, live screens and previews (extension_calls.go).
 	links += h.dropRelayed(id)
-	if hub := h.peerForCredential(id); hub != "" { // a peer's credential: that pairing ends
+	if hub := h.peerComponent().PeerForCredential(id); hub != "" { // a peer's credential: that pairing ends
 		go func() {
 			if _, err := h.unpairPeer(context.Background(), hub, true); err != nil {
 				h.logf("mesh: unpair after revoking %s: %v", id, err)
 			}
 		}()
 	}
-	h.live.endCredential(id) // finish the end pushes while their devices are still registered
-	h.push.signedOut(id)     // nil-safe; forgets the devices this credential registered (push.go)
+	h.revokePushCredential(id) // ends Live Activities before forgetting device and Web Push routes (push_lifecycle.go)
 	h.logf("device token %s revoked (%d connections closed)", id, len(gone)+links)
 }

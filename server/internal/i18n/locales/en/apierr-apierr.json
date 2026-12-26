@@ -69,6 +69,6 @@
   "agy_auth_mode_other": "another sign-in",
   "agy_sign_in_changed": "This conversation was started while Antigravity on {machine} used {saved_sign_in}, and it now uses {current_sign_in}. Nothing was sent. Switch this conversation to the current sign-in, or continue in a new conversation.",
   "agy_sign_in_changed_here": "This conversation was started while Antigravity on this computer used {saved_sign_in}, and it now uses {current_sign_in}. Nothing was sent. Switch this conversation to the current sign-in, or continue in a new conversation.",
-  "agy_channel_required": "This Antigravity conversation on {machine} needs its configured account or channel to resume, so nothing was sent. Select its original launcher or continue in a new conversation.",
-  "agy_channel_required_here": "This Antigravity conversation needs its configured account or channel to resume, so nothing was sent. Select its original launcher or continue in a new conversation."
+  "agy_channel_required": "This Antigravity conversation on {machine} needs its configured account or channel to resume, so nothing was sent. Select its original account or channel, or continue in a new conversation.",
+  "agy_channel_required_here": "This Antigravity conversation needs its configured account or channel to resume, so nothing was sent. Select its original account or channel, or continue in a new conversation."
 }

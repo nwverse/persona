@@ -944,7 +944,7 @@ so the extension does not need to read the hub's or the manager's data directory
 | Method | Parameters | Returns | Scope |
 | --- | --- | --- | --- |
 | `kb.list` | `{kind?,tag?,limit?,offset?,since?,bodyless_only?,observed_since?,exclude_source?}` | `{items,tags,total,next_offset?,bodyless_only?}`: one kind's ranked entities; with `bodyless_only: true`, `kind` may be empty for docs and meetings or name docs/meetings/events, untitled link-only stubs are included, hidden sensitive entries are omitted before paging, `limit` defaults to 500 and may be up to 2000, and `exclude_source` optionally skips a source. In both modes `observed_since` includes entries with `updated` (event or update time) or `seen` (first discovery in the KB) at or after the cutoff. Repeat sightings can leave both unchanged. Periodically page without time filters and deduplicate by kind and ID to reconcile current state; `bodyless_only` cannot be combined with `body_state`, `tag` or `since`, and `exclude_source` is valid only with `bodyless_only` | `kb.read` |
-| `kb.recent` | `{since,until?,kinds?,limit?,offset?,by_modified?}` | `{items,total,next_offset?}`: what came in from every source, newest first (`by_modified: true` filters and sorts by `modified_at`, falling back to `updated`) | `kb.read` |
+| `kb.recent` | `{since,until?,kinds?,limit?,offset?,by_modified?,by_observed?}` | `{items,total,next_offset?}`: what came in from every source, newest first (`by_modified: true` filters and sorts by `modified_at`, falling back to `updated`; `by_observed: true` filters and sorts by `max(updated, seen)`, the first-discovery time, falling back to `updated` when an entry has no `seen`) | `kb.read` |
 | `kb.get` | `{kind,id,recent_chars?}` or `{kind:"docs",ids,include_body?}` | `{detail,documents?}` | `kb.read` |
 | `kb.day` | `{id,day}`, day is `YYYY-MM-DD` | `{day,messages,prev,next,sent_origin}`; `messages[].n` is the 1-based line number in the source file | `kb.read`; `sent.read` adds origin marks |
 | `kb.search` | `{query,messages?,limit?}` | `{hits}` | `kb.read` |
@@ -3838,7 +3838,7 @@ An extension contributes `assistant`:
 The [source handler contract](source-api-handlers.md) defines the separate typed command-to-handler mapping and its independent credential-reference and per-write grants. It does not replace this command gate or open a generic command forwarder.
 
 - `skills`: skill directories in the package (each with a `SKILL.md`). The hub brings them in `assistant.prepare` to the computer that runs the assistant (each skill's files only once per computer, after that only a digest;
-  those the node reports as "missing" are brought again next time). The assistant's check of its directories every minute compares the skills' digests as well as the CLAUDE.md, so a skill that an upgrade changes reaches that computer within a minute even when the CLAUDE.md stays the same (#4256). The node puts them in `~/.persona/plugin-skills/<name>` and copies them into the assistant directory like built-in skills; the user's own skill with the same name takes precedence; they are removed from the assistant directory when the extension is disabled or uninstalled.
+  those the node reports as "missing" are brought again next time). The assistant's check of its directories every minute compares the skills' digests as well as the CLAUDE.md, so a skill that an upgrade changes reaches that computer within a minute even when the CLAUDE.md stays the same (#4256); other computers with an open conversation in the assistant's directory are checked the same way. The node puts them in `~/.persona/plugin-skills/<name>` and copies them into the assistant directory like built-in skills; the user's own skill with the same name takes precedence; they are removed from the assistant directory when the extension is disabled or uninstalled.
   A skill named like a built-in that does not give way to extensions (`persona-office`) is not sent, with one exception: the
   official office package's skill, which the hub sends with `granted` and which then takes the place of the built-in and of a
   user's skill of that name (`docs/assistant/office.md` "From the office extension").
@@ -6588,7 +6588,7 @@ Views, components, actions, responses, placements and context all use schema-gen
   new side (`to` "end" when the length is not known yet), kept per file so showing more of a gap that came needs no request, and `expand` is not used then. `code.line_url` adds **Copy Link to
   Line** to the code viewer's line menu (https only). Commenting: a second line number on the same side picks the lines between (`start_line`, the picked lines tinted, the box under the
   last one, what is typed kept); the box sends alone (**Comment**) or as a draft of the pending review (`draft`, **Add to Review**, first once a review is under way), its ✕ closes it, and
-  **Suggest Change** (`suggestions`, new side) starts a ```suggestion block from the lines as they are. A comment's suggestion is drawn as a small diff of the lines it is on; **Resolve** /
+  **Suggest Change** (`suggestions`, new side) starts a fenced `suggestion` block from the lines as they are. A comment's suggestion is drawn as a small diff of the lines it is on; **Resolve** /
   **Reopen** send `resolve`; a resolved thread is folded to its first comment. Unit tests `ExtensionCodeReviewTests`, UI test `ExtensionCodeReviewUITests` (`showcase › snapshots › code-review-v5`; the mock answers
   `context` with made-up lines of a 90-line file).
 - UI version 6 (#827, "UI version 6"): pages, the native stream and the app's cards and sections send 6 (`pageVersion`, `ExtensionPageStream.uiVersion`, `cardVersion`), so the hub sends
@@ -6881,8 +6881,8 @@ Swift `apple/Packages/PersonaWire/Sources/PersonaWire/ExtensionWire.swift`, Kotl
 unknown contributions return `no_contribution`; every `ui` View is drawable in its slot ("UI slots", "Compatibility"); exit within 5 seconds after stdin closes. Any language can use `conformance.Program(t, path, args…)`; Go can use `conformance.Serve`.
 Connector `connector/conformance.Check` tests both handshakes for every connector (direct / protocol, identical results).
 
-Complete external-program examples are connector extensions in the marketplace (such as personal WeChat connectors): outside this repo, delivered as extension packages (`.tar.gz` plus sha256),
-installed from an extension marketplace (or with `file:` or an admin upload), speaking extension protocol 1 plus connector protocol v2 to the hub. Their guides are published in their own repositories.
+See [WeChat](../../extensions/wechat/) for a standalone connector that uses extension protocol 1 and
+connector protocol v2. The [installation guide](../installation.md) covers marketplace and local packages.
 This repo uses the neutral `examplechat` connector fixture to represent such programs (`schema/extension/examples/Manifest.examplechat.json`);
 per-capability connector checks (`CheckProgram`, synthetic production-style fixtures): [connector-protocol.md](../protocol/connector-protocol.md) ("Conformance tests").
 
@@ -6973,7 +6973,12 @@ Built-in `personad voice` ("Built-in voice extension" below) is unaffected: it i
 
 ## Telegram: from built-in extension to extension (#1704)
 
-The Telegram connector was the built-in extension `telegram` (`personad-telegram`, beside personad). Since 2026-11-05 it is extension `telegram`, outside this repo: before 0.1.2 in a private extension repository, from 0.1.3 in `extensions/telegram/` of `nwverse/persona-extensions` (#2057), installed/upgraded from that marketplace. It connects directly over TCP to Telegram data centers and cannot run in the sandbox (official-marketplace installs default to no sandbox; see "Sandbox").
+The [standalone Telegram connector](../../extensions/telegram/) replaced the bundled `personad-telegram`
+in the previous tracker’s `#1704`. The `nwverse/persona-extensions` marketplace distributes updates
+(previous tracker `#2057`). The
+[Telegram resolver](../../extensions/telegram/internal/tg/proxy.go) uses an HTTP CONNECT tunnel when the
+environment selects a proxy for a data center. Otherwise it dials the data center directly over TCP.
+Check [sandbox network restrictions](#sandbox-1856) before relying on direct connections.
 Connector id remains `telegram`, preserving login in `connector_secrets`, Inbox, knowledge base, connector switches/options under the same id; installation requires no new sign-in.
 During handoff, the registry lets the built-in yield to an installed extension with the same id (`Registry.Yields`): stop the built-in process before starting the extension, so both never connect to the same Telegram session simultaneously.
 Once the built-in is removed, hubs without the extension have no Telegram connector (the app shows only hub-listed connectors); the login row remains in the database for use when installed.
@@ -7155,7 +7160,7 @@ approved single-poller handoff.
 
 The extension uses the shared channel pipeline, not a full hub token or session polling: incoming messages call
 `channel.receive`; outbound messages and typing use `channel.send` and `channel.typing`. Its public manifest declares
-its network permissions. Source, protocol behavior and tests live in the extension repository.
+its network permissions. See the [source and protocol tests](../../extensions/wechat/internal/wechat/).
 
 ## Built-in extension: computer control (`cua`)
 

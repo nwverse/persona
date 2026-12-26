@@ -55,6 +55,76 @@ func (h taskWorkspaceHost) RunSessions(ctx context.Context, machine string, want
 	return h.s.todoRunSessions(ctx, machine, want)
 }
 
+// decisionStoryNoticeFor projects a's just-prepared round as the owner's list does (projectTodoAsk), so the card's story and the Web's keep one revision before and after the round's claim is saved.
+func (s *Service) decisionStoryNoticeFor(ctx context.Context, t Todo, a *acceptAsk) *workspace.StoryNotice {
+	round := awaitingAccept{todo: t.ID, title: t.Title, machine: a.MachineID, session: a.SessionID,
+		since: a.AskedAt, ask: *a, delivery: currentDelivery(t)}
+	if r := triageLatestReview(t.Supervision); t.Supervision.state(t) == reviewUserCheck && r != nil && r.Verdict == reviewAccepted {
+		round.review = r
+	}
+	return taskWorkspaceOf(s).DecisionStoryNotice(ctx, journeyTodo{t: s.withBrief(t)},
+		journey.PendingDecision(s.projectTodoAsk(ctx, s.location(ctx), round)), a.AskedAt, a.CostOfWaiting)
+}
+
+// prepareAskCard persists the current story before the privacy gate can permit any visual read or upload.
+func (s *Service) prepareAskCard(ctx context.Context, t Todo, a *acceptAsk) (bool, error) {
+	s.prepareDecisionTodoImages(t, a)
+	if decideAsk(a) {
+		a.Story = s.decisionStoryNoticeFor(ctx, t, a)
+		if err := s.persistPreparedStory(ctx, t, a); err != nil {
+			return false, err
+		}
+	}
+	return s.prepareVisualEvidence(ctx, t, a), nil
+}
+
+// persistPreparedStory saves a's story on its prepared initial claim or matching open retry; a failed save rolls memory back.
+func (s *Service) persistPreparedStory(ctx context.Context, t Todo, a *acceptAsk) error {
+	if s.currentStore() == nil {
+		return nil // a storeless service has no durable ledger; keep its existing in-memory behavior
+	}
+	t = s.withReviewsNow(t)
+	b := &s.accept
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cur := b.asks[t.ID]
+	target := cur
+	if cur != nil && cur.AskedAt.IsZero() {
+		target = cur.prepared
+	}
+	if target == nil || !sameDecisionState(target, a) || !decisionOpen(target, t) {
+		return db.ErrTodoStateConflict
+	}
+	previous := target.Story
+	target.Story = a.Story
+	if err := s.saveAcceptErrLocked(ctx); err != nil {
+		target.Story = previous
+		return err
+	}
+	return nil
+}
+
+// withReviewsNow is t with its reviews as they stand. Who raises a decision read t before the review that raised it, and
+// by an old park still on top there the new question would be stale (acceptAskStale). The reviews alone: a question
+// dropped here for a to-do closed or reopened meanwhile would leave its claim, which holds back later "Please verify"
+// cards. Kept, it is over for whoever reads it (acceptAskEnded, acceptAskStale).
+func (s *Service) withReviewsNow(t Todo) Todo {
+	if cur, ok := s.todoNow(t.ID); ok {
+		t.Supervision = cur.Supervision
+	}
+	return t
+}
+
+// keepPrepared keeps on the ledger's ask what prepareAskCard readied on its copy, whether or not the card went out.
+func (a *acceptAsk) keepPrepared(prepared *acceptAsk, visualUpdated bool) {
+	if visualUpdated {
+		a.VisualEvidence = prepared.VisualEvidence.Clone()
+	}
+	if decideAsk(prepared) {
+		a.Story = prepared.Story
+	}
+}
+
 type mergeTrainTiming struct {
 	QueuedAt time.Time `json:"queued_at"`
 	LeftAt   time.Time `json:"left_at,omitzero"`

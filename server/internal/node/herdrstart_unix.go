@@ -18,14 +18,6 @@ func launchHerdrServer(ctx context.Context, bin, sock string) (<-chan error, err
 	return herdr.LaunchServer(ctx, bin, sock)
 }
 
-type herdrLauncherOps = herdr.LauncherOps
-
-var herdrOps = herdr.DefaultLauncherOps()
-
-func launchHerdrServerWith(ctx context.Context, bin, sock string, ops herdrLauncherOps) (<-chan error, error) {
-	return herdr.LaunchServerWith(ctx, bin, sock, ops)
-}
-
 func lockHerdrDir(dir string) (func(), error) { return herdr.LockDir(dir) }
 
 // systemdUserManagerAvailable is also used by the agent-scope probe outside the

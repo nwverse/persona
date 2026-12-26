@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-	"path/filepath"
 
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
@@ -61,16 +60,6 @@ const dirSpace = "dir:"
 // herdrSeenLabel is the turn the app last showed of a terminal; a new one has shown none.
 const herdrSeenLabel = "herdr.seen"
 
-// layoutTries bounds one change of the layout document on conflict.
-const layoutTries = 4
-
-// hcAppTerminalEnv is the terminal identity the Herdr app gives the shells it opens.
-var hcAppTerminalEnv = map[string]string{"TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "ghostty"}
-
-// shellEnv is the node-side name for the moved implementation, used by the
-// environment tests and any node caller.
-func shellEnv(env []string) map[string]string { return herdr.ShellEnv(env) }
-
 // fromTerminal is the node-side projection with the node's agy presence probe.
 func fromTerminal(t herdrcore.Terminal) host.Agent {
 	return herdr.FromTerminal(t, agyPresenceSession)
@@ -88,21 +77,8 @@ func firstOf(s ...string) string {
 // shellProgram reports whether a foreground program's name or path identifies a shell.
 func shellProgram(name string) bool { return host.ShellProgram(name) }
 
-// hcShell: a program herdr-core runs as a terminal's shell, including Windows PowerShell names.
-func hcShell(name string) bool { return shellProgram(name) || windowsPowerShellProgram(name) }
-
 // isShell reports whether the foreground program is a shell (a login shell's name starts with "-").
 func isShell(fg *herdrcore.Foreground) bool {
-	return hcShell(fg.Name) || len(fg.Argv) > 0 && hcShell(fg.Argv[0])
+	return shellProgram(fg.Name) || windowsPowerShellProgram(fg.Name) ||
+		len(fg.Argv) > 0 && (shellProgram(fg.Argv[0]) || windowsPowerShellProgram(fg.Argv[0]))
 }
-
-// nestedHerdr reports whether the foreground is classic herdr's client.
-func nestedHerdr(fg *herdrcore.Foreground) bool {
-	if fg.Name == "herdr" {
-		return true
-	}
-	return len(fg.Argv) > 0 && filepath.Base(fg.Argv[0]) == "herdr"
-}
-
-// stripSpinner drops the glyph a busy TUI puts before its title.
-func stripSpinner(title string) string { return host.StripSpinner(title) }

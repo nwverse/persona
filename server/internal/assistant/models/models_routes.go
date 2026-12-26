@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -147,6 +148,8 @@ func (c *Component) describeModelPurpose(ctx context.Context, p ModelPurpose, pr
 				p.Status = i18n.Localize(e, l) // no main chat computer
 			} else if d, ok := c.host.Device(ctx, config.ViaMachine); ok && !d.Online {
 				p.Status = Mc(l, "status_machine_offline")
+			} else if h, native := c.nativeRunHealth(ctx, config); native && h.SignedOut(time.Now()) {
+				p.Status = Mc(l, "err_run_logged_out", i18n.Args{"launcher": config.RunLauncher, "name": cmp.Or(d.Name, config.ViaMachine)})
 			}
 		case effectiveProvider.Kind == proto.KindFallback:
 			if e != nil {
@@ -459,11 +462,16 @@ func (c *Component) ModelConfigRoutes() {
 			purposes = append(purposes, p)
 		}
 		c.addModelUsage(ctx, purposes)
-		apierr.WriteJSON(w, map[string]any{
+		sv := c.host.Settings(ctx)
+		body := map[string]any{
 			"purposes":                purposes,
 			"providers":               c.shownProviders(ctx, providers),
-			"default_permission_mode": c.host.Settings(ctx).defaultPermissionMode,
-		})
+			"default_permission_mode": sv.defaultPermissionMode,
+		}
+		if tier := sv.WirePermissionTier(); tier != "" {
+			body["permission_tier"] = tier
+		}
+		apierr.WriteJSON(w, body)
 	})
 	detail := func(ctx context.Context, w http.ResponseWriter, r *http.Request) {
 		providers := c.ModelProviders(ctx)
@@ -494,11 +502,16 @@ func (c *Component) ModelConfigRoutes() {
 			}
 			p.Inheritance = c.purposeInheritance(ctx, p, evaluated, providers)
 		}
-		apierr.WriteJSON(w, map[string]any{
+		sv := c.host.Settings(ctx)
+		body := map[string]any{
 			"purpose":                 p,
 			"providers":               c.shownProviders(ctx, providers),
-			"default_permission_mode": c.host.Settings(ctx).defaultPermissionMode,
-		})
+			"default_permission_mode": sv.defaultPermissionMode,
+		}
+		if tier := sv.WirePermissionTier(); tier != "" {
+			body["permission_tier"] = tier
+		}
+		apierr.WriteJSON(w, body)
 	}
 	c.host.Handle("GET /api/v1/model-config/purposes/{id}", func(w http.ResponseWriter, r *http.Request) {
 		ctx := c.host.WithRequestDeviceMemo(r.Context())

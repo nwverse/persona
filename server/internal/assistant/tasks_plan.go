@@ -338,7 +338,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			return "", fmt.Errorf("task %d: expect_minutes must be zero or a positive number of minutes", i+1)
 		}
 		t.DoneWhen, t.ExpectMinutes = cleanDoneWhen(t.DoneWhen), min(t.ExpectMinutes, 24*60)
-		if t.Due, err = stallpolicy.NormalizeDue(t.Due, time.Now(), s.location(ctx), readToolTime, dayLayout); err != nil {
+		if t.Due, err = stallpolicy.NormalizeDue(t.Due, time.Now(), s.location(ctx), schedule.ReadToolTime, dayLayout); err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
 		t.DueSource = "" // the hub's (plan_due.go)
@@ -437,6 +437,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		fitMachine, fitOK := s.machineByName(ctx, t.Machine)
 		if fitOK && assistantWorkspace(fitMachine, t.Cwd) {
 			return "", fmt.Errorf("task %d: %w", i+1, i18n.Err("rpc-errors.agent_assistant_workspace"))
+		}
+		if err := s.requireNodeBoundary(fitMachine, t.BoundaryConstraints); fitOK && err != nil {
+			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
 		if err := s.preflightPlacementMachineVerdict(ctx, t, t.Machine, true); err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)
@@ -967,9 +970,9 @@ func (s *Service) applyPlanPrivacy(ctx context.Context, machine, sessionID strin
 	for _, t := range tasks {
 		out.WriteString(t.Prompt + "\n" + t.Context + "\n\n")
 	}
-	space, _ := s.selfSpace(ctx, sessionID)
+	space, known := s.selfSpace(ctx, sessionID)
 	boundary := privacy.BoundaryOutside()
-	if s.custodyBoundaryInside(ctx, machine, sessionID, "", "", true) {
+	if home, ok := s.internalTodoCallerSafe(ctx, machine, sessionID, space, known); ok && s.planTargetsInternal(ctx, home, space, tasks) {
 		boundary = privacy.BoundaryInside()
 	}
 	verdict, u := s.privacyDecide(ctx, out.String(), sessionID, space, boundary)

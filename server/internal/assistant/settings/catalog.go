@@ -53,6 +53,10 @@ const (
 	// TerminalCooldownKey is the terminal-model-unavailable cooldown document (#32524); the resolved config and
 	// validation live in internal/assistant/models.
 	TerminalCooldownKey = "assistant.model_terminal_cooldown"
+	// EmptyTurnNudgeKey enables bounded tool-free follow-ups when an owner turn ends without final text.
+	EmptyTurnNudgeKey = "assistant.empty_turn_nudge"
+	// EmptyTurnNudgeMaxAttemptsKey caps those follow-ups per original owner turn.
+	EmptyTurnNudgeMaxAttemptsKey = "assistant.empty_turn_nudge_max_attempts"
 	// ReportLinesKey paces, or turns off, the one-line paraphrase of a task's progress reports (agent.triage); the
 	// document and its checks live in internal/assistant/reportline, whose Key is this same literal.
 	ReportLinesKey = "assistant.report_lines"
@@ -138,6 +142,16 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Title: "Let Agents wait for external results",
 			About: "off (the default): execution Agents keep their existing report and polling behavior. on: a verified Agent bound to its own open supervised task may call wait_until for a command watch, PR event or deployment containment; the hub checks without a model, resumes that exact session on a hit or timeout, and suppresses ordinary supervisor nudges while the wait is active. Command watches keep the existing exact-command approval rules",
 			Value: "true or false (default false)",
+		},
+		EmptyTurnNudgeKey: {
+			Title: "Automatically ask for a missing reply",
+			About: "on (the default): when a normal owner turn ends without any final text, the hub sends a short, tool-free follow-up into the same conversation asking for a summary of what was done; it never replays the original message. After the attempt budget is spent, the usual No response returned row with Retry stays available. User stops, errors, /compact notices and silent supervision finishes are never nudged. off restores the manual Retry-only behavior.",
+			Value: "true or false (default true)",
+		},
+		EmptyTurnNudgeMaxAttemptsKey: {
+			Title: "Maximum automatic follow-ups for an empty reply",
+			About: "How many short follow-ups the hub sends per original owner turn before falling back to the Retry row. 1 to 5; 2 by default. Each follow-up is tool-free and asks for a written report without repeating side effects.",
+			Value: "a whole number from 1 to 5 (default 2)",
 		},
 		"assistant.watch_stall_guard": {
 			Title: "Watch stall guard",
@@ -439,6 +453,19 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"Applies to new task starts and retries, not running agents. Switch back to sandbox to restore the default",
 			Value: "sandbox or prompt",
 		},
+		PermissionTierKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_permission_tier"),
+			About: "Persona's single four-tier global permission setting across Agents and Assistant. default (Ask per request) " +
+				"asks before editing files or running commands and confirms Assistant actions. acceptEdits (Auto accept edits) " +
+				"automatically allows file edits while still confirming commands (falling back safely to default on engines without acceptEdits) " +
+				"and keeps guided Assistant confirmations. auto (Auto) lets Agents auto-approve safe operations " +
+				"(falling back safely to default on engines without auto) and lets Assistant auto-approve low-risk internal reversible " +
+				"settings while keeping outward, irreversible, and credential confirmations. bypassPermissions (Full access) " +
+				"runs Agent file edits and commands without confirmation and enables autonomous Assistant orchestration while " +
+				"preserving all hard boundaries (passwords, login/2FA forms, physical locks, read-only tasks, guest/inbox/taint " +
+				"isolation, and anti-self-escalation). Escalating to bypassPermissions always requires explicit owner confirmation",
+			Value: "default, acceptEdits, auto, or bypassPermissions (legacy values plan, guided, model_led normalize to default; autonomous normalizes to bypassPermissions)",
+		},
 		"assistant.orchestration_policy": {
 			Title: "Task orchestration policy",
 			About: "two tiers. guided (Default) keeps step-by-step workflow instructions and strict ceremony checks. autonomous " +
@@ -572,6 +599,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Title: "Task workspace preference",
 			About: "prefer-existing (default) reuses a free task directory. prefer-new isolates writable Git tasks. Read-only tasks use their original directory. Busy Git directories use a new workspace. Explicit choices take precedence. New workspaces follow naming rules on supported computers",
 			Value: "prefer-existing or prefer-new",
+		},
+		"assistant.agent_reply_wake_default": {
+			Title: "Wake Persona after Agent replies",
+			About: "What happens after Persona (the main chat or a direction lead) sends a follow-up message to an Agent working on a task Persona supervises and the send does not choose reply_wake. immediate (default) wakes Persona as soon as the ordinary reply batch settles, as before. deferred merges replies for the same task into one wake after a fixed 600-second window, reducing model runs; a reply may arrive up to that window later. none keeps the ordinary reply out of any wake and the sender can read it later in the Agent conversation. Explicit reply_wake always wins, and completion, review, failure, blocked, question, ask, decision, needs-you, interrupted and offline outcomes still wake Persona immediately. Handoff sends stay immediate. The policy is fixed when each send is made; changing this setting does not change already-queued waits.",
+			Value: `"immediate", "deferred" or "none" (default "immediate")`,
 		},
 		"assistant.recording_audio_days": {
 			Title: "Keep recording audio",
@@ -1143,6 +1175,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"Applies from the next relay delivery",
 			Value: "true or false",
 		},
+		RelayMaxHopsKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_relay_max_hops"),
+			About: "Maximum automatic request hops between conversations after an owner message. The first reply costs no hop. Defaults to 3, or 5 under autonomous. Changes apply to the next relay. The separate round-trip and rate limits still apply.",
+			Value: fmt.Sprintf(`a whole number from 1 to %d, or "default" to follow the current policy`, relayHopCeiling),
+		},
 		"assistant.relay_queue_alert_minutes": {
 			Title: "Queue-wait timeout reminder for conversation messages",
 			About: "0 (the default): queued wake-intended conversation_send messages wait silently until delivered. " +
@@ -1503,6 +1540,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.idle_release_minutes":                "title_idle_release_minutes",
 	"assistant.done_close_minutes":                  "title_done_close_minutes",
 	"assistant.readonly_mode":                       "title_readonly_mode",
+	PermissionTierKey:                               "title_permission_tier",
 	"assistant.orchestration_policy":                "title_orchestration_policy",
 	"assistant.leader_acceptance_prompt":            "title_leader_acceptance_prompt",
 	"assistant.auto_review_focus_prompt":            "title_auto_review_focus_prompt",
@@ -1511,6 +1549,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.autopull_replenish_idle_directions":  "title_autopull_replenish_idle_directions",
 	"assistant.prioritize_owner_requests":           "title_prioritize_owner_requests",
 	"assistant.task_workspace_preference":           "title_task_workspace_preference",
+	"assistant.agent_reply_wake_default":            "title_agent_reply_wake_default",
 	modapi.OwnerWordsTriageEnabledKey:               "owner_words_triage_title",
 	"assistant.start_requested_tasks":               "title_start_requested_tasks",
 	"assistant.launcher":                            "title_launcher",
@@ -1540,6 +1579,8 @@ var CardTitleKeys = map[string]string{
 	"assistant.agent_tasks":                         "title_agent_tasks",
 	"assistant.switch_reference_handoff":            "title_switch_reference_handoff",
 	"assistant.wait_until":                          "title_wait_until",
+	EmptyTurnNudgeKey:                               "title_empty_turn_nudge",
+	EmptyTurnNudgeMaxAttemptsKey:                    "title_empty_turn_nudge_max_attempts",
 	"assistant.watch_stall_guard":                   "title_watch_stall_guard",
 	"assistant.watch_max_wait_minutes":              "title_watch_max_wait_minutes",
 	"assistant.watch_stall_after_minutes":           "title_watch_stall_after_minutes",
@@ -1580,6 +1621,7 @@ var CardTitleKeys = map[string]string{
 	ParkWatchAutoApproveKey:                         "title_park_watch_auto_approve",
 	"assistant.urgent_relay":                        "title_urgent_relay",
 	"assistant.relay_no_interrupt_owner_turn":       "title_relay_no_interrupt_owner_turn",
+	RelayMaxHopsKey:                                 "title_relay_max_hops",
 	"assistant.relay_queue_alert_minutes":           "title_relay_queue_alert_minutes",
 	"model_profiles.bindings":                       "title_model_bindings",
 	"model_profiles.tiers":                          "title_model_tiers",

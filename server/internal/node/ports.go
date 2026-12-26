@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/localport"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/machineops/local/portscan"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -148,6 +150,44 @@ type proc struct {
 	ppid int
 	tty  string
 	cmd  string
+}
+
+// procChildren is each process's children, in pid order.
+func procChildren(procs map[int]proc) map[int][]int {
+	children := map[int][]int{}
+	for pid, p := range procs {
+		if p.ppid > 0 && p.ppid != pid {
+			children[p.ppid] = append(children[p.ppid], pid)
+		}
+	}
+	for _, c := range children {
+		slices.Sort(c)
+	}
+	return children
+}
+
+// agentBelow is the nearest supported agent process below pid, breadth first; 0 when there is none.
+// It never descends through a nested classic herdr client.
+func agentBelow(procs map[int]proc, children map[int][]int, pid int) int {
+	seen := map[int]bool{pid: true}
+	queue := slices.Clone(children[pid])
+	for len(queue) > 0 {
+		p := queue[0]
+		queue = queue[1:]
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		cmd := procs[p].cmd
+		if strings.EqualFold(strings.TrimSuffix(filepath.Base(cmd), ".exe"), "herdr") {
+			continue
+		}
+		if host.AgentProgram(cmd) != "" || host.ClaudeVersionName(cmd) {
+			return p
+		}
+		queue = append(queue, children[p]...)
+	}
+	return 0
 }
 
 // kickPorts asks for a scan soon (a transcript grew: a tool call may have started a server).
@@ -538,7 +578,7 @@ func (n *Node) portDial(ctx context.Context, params json.RawMessage) (any, error
 	if err := json.Unmarshal(params, &p); err != nil || p.ID == "" || p.Port <= 0 || p.Port > 65535 {
 		return nil, errors.New("port.dial: need id and port")
 	}
-	link := p.Link && p.Port == screenPort && p.Pair != "" && n.screenLinks() != nil
+	link := p.Link && p.Port == termhost.ScreenSharingPort && p.Pair != "" && n.screenLinks() != nil
 	if link && p.Attach {
 		return n.reattachScreen(p.ID, p.Pair, false)
 	}
@@ -560,7 +600,7 @@ func (n *Node) portDial(ctx context.Context, params json.RawMessage) (any, error
 	if p.KeepAwake {
 		c = &watchedConn{Conn: c, done: awake.watch()}
 	}
-	if p.Port == screenPort && p.Pair != "" {
+	if p.Port == termhost.ScreenSharingPort && p.Pair != "" {
 		if media := n.screenMedia(); media != nil {
 			c = media.Observe(p.Pair, c)     // follow Screen Sharing's login so screen.dial can bind to it (#3954)
 			media.AskPermission(p.Pair, nil) // once it signs in: macOS asks for the helper's grant, once per version

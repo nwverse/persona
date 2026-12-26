@@ -238,6 +238,14 @@ export interface TaskSummary {
    * managers: a client then shows the phase alone.
    */
   needs?: CoreTaskNeeds;
+  /**
+   * Server-owned decision freshness group for an open owner decision: current or recheck
+   * (assistantwire.DecisionFreshness). Absent on closed or non-decision rows and from older managers; clients fall
+   * back to their local rule.
+   */
+  freshness?: string;
+  /** Stable reason code behind freshness (needs_recheck_age, source_expired, lifecycle_state, aged). */
+  freshness_reason?: string;
   /** The collaboration-role pipeline projection while that Labs switch is on; absent while it is off. */
   role_pipeline?: RolePipelineSummary;
   /** When the task was created. Absent when the stored row does not carry a creation time. */
@@ -267,6 +275,16 @@ export interface TaskSummary {
   effective_direction_id?: ConversationID;
   /** The label of effective_direction_id from the owner's direction settings; absent when no label is known. */
   effective_direction_name?: string;
+  /**
+   * The conversation that started the task, when it has one. Absent for a task started outside a conversation and
+   * from an older manager.
+   */
+  origin?: ConversationID;
+  /**
+   * The conversation supervising the task, when one is set. Absent for an unsupervised task and from an older
+   * manager.
+   */
+  supervisor?: ConversationID;
   /** Whether the task currently has an open ask awaiting the owner. */
   ask_pending?: boolean;
   /**

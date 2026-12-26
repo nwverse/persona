@@ -208,6 +208,10 @@ func (e taskTurn) of(c proto.Session, end turnClose) bool {
 	return end.Key != "" && e.Key == end.Key && e.Machine == c.MachineID && proto.SessionNamesID(c, e.Session)
 }
 
+func (e taskTurn) stands(c proto.Session, items []proto.Item) bool {
+	return taskapp.AnswerStands(e.Machine, e.Session, e.Seen, c, items)
+}
+
 func turnOpen(items []proto.Item) string { return taskapp.TurnOpenItemID(items) }
 
 func (e taskTurn) sameUnnamed(c proto.Session, items []proto.Item, end turnClose) bool {
@@ -599,10 +603,14 @@ func (s *Service) takeTurnAs(ctx context.Context, t Todo, last proto.Session, it
 	}
 	// A turn the sweep kept as seen (turnBefore) is not one taken up: that only says the sweep makes nothing of it. An
 	// end that is told for it is handled as any first one.
-	if cur, ok := b.doc.Turns[t.ID]; ok && cur.State != turnBefore && (cur.of(last, end) || cur.sameUnnamed(last, items, end) || !named && cur.sameRow(last)) {
+	cur, ok := b.doc.Turns[t.ID]
+	stands := state == turnDone && cur.stands(last, items)
+	if ok && cur.State != turnBefore && (cur.of(last, end) || cur.sameUnnamed(last, items, end) || !named && cur.sameRow(last) || stands) {
 		workChanged := !cur.Work.Equal(since)
 		changed := workChanged || cur.Rev != last.Rev
-		if named && cur.Key == "" {
+		if stands && cur.Key != end.Key {
+			cur.Key, cur.Open, cur.Receipt, changed = end.Key, fresh.Open, true, true // its receipt is out under the end before
+		} else if named && cur.Key == "" {
 			cur.Key, cur.Open, changed = end.Key, fresh.Open, true // its name, now that the transcript has it
 		}
 		if cur.RecoveredEndAt.IsZero() && end.recovered {
@@ -1488,6 +1496,9 @@ func (s *Service) recoverUnjudgedResumed(ctx context.Context, t Todo, curRaw []p
 	markRec := func() {
 		roundbind.SaveTimeFlag(&b.mu, &b.doc.ResumedRecovered, cur.ID, resumedAt, func() bool { return s.turnsLocked(ctx) }, func() { s.saveTurnsLocked(ctx) })
 	}
+	resumeOrSeen := func(todo Todo, turn taskTurn) {
+		roundbind.ResumeOrSupersede(roundbind.TurnPredatesRound(end.At, roundOpens(todo, turn.Work)...), func() bool { return s.turnSeen(ctx, todo.ID, target, end, &turn) }, markLooked, func() { s.resumeTurn(ctx, todo, turn) })
+	}
 	roundbind.DispatchRecoveredTurn(forAccept, closed, taskTurnAwaitingAnswer(items), closed && taskapp.TurnEndInterrupted(items), taskapp.ProvenStoppedRow(target),
 		matches, matches && e.State == turnInterrupted, matches && e.Silent == "" && !e.Receipt && e.Signal == nil, checkCovered, items,
 		func() { finishStoppedResumedAccept(ctx, s, cur, resumedAt, checkWork, progKind, progAt, checkCovers) }, markLooked, markRec,
@@ -1499,7 +1510,7 @@ func (s *Service) recoverUnjudgedResumed(ctx context.Context, t Todo, curRaw []p
 			}
 			roundbind.HandleMatchedRecoveredTurn(e.State == turnDone, e.State == turnInterrupted, e.deferredAction() != nil, e.JudgeFailures > 0, e.Judged != nil, e.judgedAt(), jSkip, runCur, e.At, progKind, progAt, autoDoneSkip(cur, workAt, true) == "",
 				markLooked, markRec, func() { clearSupervisionResumed(ctx, s, cur.ID, workAt, nil) }, func() { s.autoFinishTaskMode(ctx, cur, workAt, true, true, nil) },
-				func() { s.discardTurnJudgment(ctx, cur.ID, e.Work, false); e.Judged = nil }, func() { s.resumeTurn(ctx, cur, e) })
+				func() { s.discardTurnJudgment(ctx, cur.ID, e.Work, false); e.Judged = nil }, func() { resumeOrSeen(cur, e) })
 		},
 		func() int {
 			if res := s.settleTurn(ctx, target.MachineID, settleSID, cur.ID); res != settleLater || !forAccept || len(activeUnsupersededAgents(cur, supersededAgents(cur, curRaw))) <= len(agents) {
@@ -1513,7 +1524,7 @@ func (s *Service) recoverUnjudgedResumed(ctx context.Context, t Todo, curRaw []p
 			after, _ := s.todoNow(cur.ID)
 			e, known := s.turnOf(ctx, cur.ID)
 			roundbind.HandleRecoveredSettleTaken(sameResumedTodo(s, cur.ID, resumedAt), known && e.of(target, end) && e.State == turnDone && e.Judged == nil && e.JudgeFailures == 0 && e.deferredAction() == nil && !b.settling(cur.ID), forAccept,
-				func() { s.resumeTurn(ctx, after, e) }, func() { finishStoppedResumedAccept(ctx, s, after, resumedAt, checkWork, progKind, progAt, checkCovers) })
+				func() { resumeOrSeen(after, e) }, func() { finishStoppedResumedAccept(ctx, s, after, resumedAt, checkWork, progKind, progAt, checkCovers) })
 		})
 }
 func sameResumedTodo(s *Service, id string, resumedAt time.Time) bool {
@@ -2019,32 +2030,32 @@ func turnClosedEarlier(ctx context.Context, s *Service, t Todo, last proto.Sessi
 }
 
 func (s *Service) taskStartMissed(ctx context.Context, id string, nativeLoop bool, items []proto.Item, source proto.Session) bool {
-	_, ok := startMissedTurn(ctx, s, id, nativeLoop, items, source, time.Time{})
+	_, _, ok := startMissedTurn(ctx, s, id, nativeLoop, items, source, time.Time{})
 	return ok
 }
 
-func startMissedTurn(ctx context.Context, s *Service, id string, nativeLoop bool, items []proto.Item, source proto.Session, reserved time.Time) (time.Time, bool) {
+func startMissedTurn(ctx context.Context, s *Service, id string, nativeLoop bool, items []proto.Item, source proto.Session, reserved time.Time) (time.Time, Todo, bool) {
 	end, closed := turnEndForSession(source, items)
 	s.tasks.completionMu.Lock()
 	defer s.tasks.completionMu.Unlock()
 	t, ok := s.todoNow(id)
-	var resumedAt *time.Time
+	resumedAt, recoveredEndAt := (*time.Time)(nil), time.Time{}
 	if t.Supervision != nil {
 		resumedAt = t.Supervision.ResumedAt
 	}
 	if !ok || t.DoneAt != nil || closed && (roundbind.MissedTurnPredatesRound(end.At, resumedAt, roundOpens(t)...) || turnClosedEarlier(ctx, s, t, source, end)) {
-		return time.Time{}, false
+		return time.Time{}, Todo{}, false
 	}
 	keepWait := t.waitReportedInTurn(items)
 	if b := t.currentRuntimeBlock(); b != nil && b.Closeout {
 		keepWait = b.Agent.MachineID == source.MachineID && b.Agent.SessionID == source.SessionID && b.Since.Equal(source.UpdatedAt)
 	}
-	var recoveredEndAt time.Time
 	if closed && t.automaticReviewFollowsTurn(end.At) {
 		recoveredEndAt = end.At
 	}
 	s.taskWorks(codereview.WithTurnStartSource(ctx, source.MachineID, source.SessionID), t, nativeLoop, keepWait, recoveredEndAt, reserved)
-	return taskWorkAt(s, id), true
+	t, _ = s.todoNow(id)
+	return taskWorkAt(s, id), t, true
 }
 
 func (t Todo) automaticReviewFollowsTurn(endAt time.Time, excludeWaitForWork ...time.Time) bool {

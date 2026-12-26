@@ -192,6 +192,7 @@ import type { TurnStep } from "./turn-lifecycle.js";
 
 export const EMPTY_RESPONSE = "No response returned. Please try again.";
 
+/** Context blocks carried alongside the message. */
 interface PromptSource { text?: string; context?: string }
 interface ImageInput { mime: string; data: string }
 interface PromptImage { type: "image"; mimeType: string; data: string }
@@ -220,8 +221,8 @@ const DURABLE_REQUEST_CONTEXT_KINDS = [
 
 export function buildPromptBlocks({ context, text }: PromptSource, images: readonly ImageInput[]): PromptBlock[] {
   const blocks: PromptBlock[] = [];
+  const resource = (uri: string, text: string) => blocks.push({ type: "resource", resource: { uri, mimeType: "text/plain", text } });
   if (typeof context === "string" && context.trim()) {
-    const resource = (uri: string, text: string) => blocks.push({ type: "resource", resource: { uri, mimeType: "text/plain", text } });
     // Keep only durable request/provenance records in USER_REQUEST; keep ephemeral typed context
     // alongside the live snapshot in the virtual whole-file buffer.
     const remaining: string[] = [];

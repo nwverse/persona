@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -97,6 +98,43 @@ func (s Scene) matches(entries []Entry, dedup *memrecall.TurnDedup, norm func(st
 
 // Dynamic keeps a single per-turn budget across topic, entity and style lines.
 func (s Scene) Dynamic(entries []Entry, lang string, limit int, dedup *memrecall.TurnDedup, norm func(string) string, tail func(Entry) string, styles func() []string) (string, []proto.AssistantEntry) {
+	return s.DynamicWithRecall(memrecall.UnifiedRecallOutcome{}, entries, lang, limit, dedup, norm, tail, styles)
+}
+
+// ApplyTurnProvenance marks non-owner supervision, scheduled, or automated turn
+// envelopes on ownership and strips leading context blocks from query so
+// unified memory.recall runs only on substantive owner-authored turns.
+func ApplyTurnProvenance(own memrecall.SpaceOwnership, query string) (memrecall.SpaceOwnership, string) {
+	if src := prompts.DeliveredSource(query); src != nil {
+		switch src.Kind {
+		case proto.SourceSupervision:
+			own = own.WithSupervision(true)
+		case proto.SourcePatrol, proto.SourceFollowup, proto.SourceScheduledTask, proto.SourceWeeklyReview:
+			own = own.WithScheduled(true)
+		default:
+			own = own.WithAutomated(true)
+		}
+		return own, ""
+	}
+	userAuthored := prompts.UserAuthoredContext(query)
+	if !userAuthored && (prompts.AutomatedDeliverySource(query) != nil || prompts.ParseInjected(query) != nil || prompts.IsSideConversation(query)) {
+		return own.WithAutomated(true), ""
+	}
+	if blocks, end := compat.FindLeadingContextBlocks(query); len(blocks) > 0 {
+		query = strings.TrimSpace(query[end:])
+		if !userAuthored && (prompts.AutomatedDeliverySource(query) != nil || prompts.ParseInjected(query) != nil || prompts.IsSideConversation(query)) {
+			return own.WithAutomated(true), ""
+		}
+	}
+	return own, query
+}
+
+// DynamicWithRecall renders compact unified memory.recall lines and, unless
+// unified recall returned normally (suppressing legacy backfill), merges legacy
+// scene, entity and body-match entries inside one shared per-turn byte budget
+// and deduplication set. Communication-style lines remain governed solely by
+// Space == "" and remaining budget.
+func (s Scene) DynamicWithRecall(recall memrecall.UnifiedRecallOutcome, entries []Entry, lang string, limit int, dedup *memrecall.TurnDedup, norm func(string) string, tail func(Entry) string, styles func() []string) (string, []proto.AssistantEntry) {
 	d := prompts.StandingMemory{Language: lang}
 	seen := map[string]bool{}
 	add := func(raw string) bool {
@@ -110,15 +148,20 @@ func (s Scene) Dynamic(entries []Entry, lang string, limit int, dedup *memrecall
 		d.Entries = append(d.Entries, prompts.MemoryEntry{Text: line})
 		return true
 	}
+	for _, raw := range recall.Lines() {
+		add(raw)
+	}
 	var delivered []proto.AssistantEntry
-	for _, e := range s.matches(entries, dedup, norm) {
-		id := ExtensionEntryIDPrefix + e.record.ID
-		if !dedup.Has(id, norm(e.record.Text)) && add(e.Guarded(lang)+tail(e)) {
-			dedup.Add(id, norm(e.record.Text))
-			delivered = append(delivered, proto.AssistantEntry{ID: proto.AssistantEntryID(id), MemoryExtension: e.source})
+	if !recall.SuppressLegacy() {
+		for _, e := range s.matches(entries, dedup, norm) {
+			id := ExtensionEntryIDPrefix + e.record.ID
+			if !dedup.Has(id, norm(e.record.Text)) && add(e.Guarded(lang)+tail(e)) {
+				dedup.Add(id, norm(e.record.Text))
+				delivered = append(delivered, proto.AssistantEntry{ID: proto.AssistantEntryID(id), MemoryExtension: e.source})
+			}
 		}
 	}
-	if limit > 0 && s.params.Space == "" {
+	if limit > 0 && s.params.Space == "" && styles != nil {
 		for _, style := range styles() {
 			add(style)
 		}

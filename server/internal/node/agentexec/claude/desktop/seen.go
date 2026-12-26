@@ -7,9 +7,9 @@ import (
 	"sync"
 )
 
-// SeenFile is the state-directory file holding when the node found someone
+// seenFile is the state-directory file holding when the node found someone
 // attending a desktop session (ms, by transcript), kept across restarts.
-const SeenFile = "desktop-seen.json"
+const seenFile = "desktop-seen.json"
 
 // SeenStore remembers the last time a desktop session was found attended. It
 // is a process-local, file-backed monotonic book: a note only retains a session
@@ -29,22 +29,22 @@ func (s *SeenStore) load(dir string) {
 	if dir == "" {
 		return
 	}
-	if b, err := os.ReadFile(filepath.Join(dir, SeenFile)); err == nil {
+	if b, err := os.ReadFile(filepath.Join(dir, seenFile)); err == nil {
 		_ = json.Unmarshal(b, &s.seenAt)
 	}
 }
 
-// At reports when id was last seen attended (ms, 0 unknown).
-func (s *SeenStore) At(dir, id string) int64 {
+// at reports when id was last seen attended (ms, 0 unknown).
+func (s *SeenStore) at(dir, id string) int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.load(dir)
 	return s.seenAt[id]
 }
 
-// Note keeps that id was seen at; it keeps only what still matters (a session
+// note keeps that id was seen at; it keeps only what still matters (a session
 // of x whose last turn edge is after it was last brought into view).
-func (s *SeenStore) Note(dir, id string, at int64, x ClaudeDesktopIndex) {
+func (s *SeenStore) note(dir, id string, at int64, x ClaudeDesktopIndex) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.load(dir)
@@ -59,9 +59,9 @@ func (s *SeenStore) Note(dir, id string, at int64, x ClaudeDesktopIndex) {
 		return
 	}
 	b, _ := json.Marshal(s.seenAt)
-	tmp := filepath.Join(dir, "."+SeenFile+".tmp")
+	tmp := filepath.Join(dir, "."+seenFile+".tmp")
 	if os.WriteFile(tmp, b, 0o600) == nil {
-		_ = os.Rename(tmp, filepath.Join(dir, SeenFile))
+		_ = os.Rename(tmp, filepath.Join(dir, seenFile))
 	}
 }
 
@@ -72,11 +72,11 @@ func (s *SeenStore) Note(dir, id string, at int64, x ClaudeDesktopIndex) {
 // now are asked only then: on macOS the attendance probe starts processes.
 func (s *SeenStore) TurnUnread(dir, id string, x ClaudeDesktopIndex, attended func() bool, now func() int64) bool {
 	e, ok := x.Seen[id]
-	if !ok || e.TurnEdge <= max(e.Focused, s.At(dir, id)) { // no turn yet: 0
+	if !ok || e.TurnEdge <= max(e.Focused, s.at(dir, id)) { // no turn yet: 0
 		return false
 	}
-	if x.Shown(id) && attended() {
-		s.Note(dir, id, now(), x)
+	if x.shown(id) && attended() {
+		s.note(dir, id, now(), x)
 		return false
 	}
 	return true

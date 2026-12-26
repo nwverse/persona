@@ -29,7 +29,7 @@ import { NOTE_MESSAGE, planClick } from "../../lib/notification-answer";
 import { quickAnswers } from "../../lib/quick-answers";
 import { applyCompleteSessions, getState } from "../../lib/store";
 import { secretRunInput } from "../../lib/tool-detail";
-import { initI18n } from "../../i18n";
+import { initI18n, t } from "../../i18n";
 import type { Interaction, Session } from "../../lib/types";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -449,6 +449,32 @@ describe("密码卡片（secret_run）", () => {
     await flush();
     expect(calls).toEqual([]);
     expect(field().value).toBe(PW);
+  });
+
+  it("keeps Enter on the password field moving focus to Run inside the narrow panel dialog and blocks a later dialog", () => {
+    const ix = card();
+    act(() => root.render(
+      <aside data-side-panel role="dialog" aria-modal="true" aria-label="Agent">
+        <InteractionCard ix={ix} />
+      </aside>,
+    ));
+    type(PW);
+    act(() => field().focus());
+    expect(enter(field())).toBe(true);
+    expect(document.activeElement).toBe(button(t("chat-interactions.secret_run_run")));
+    expect(calls).toEqual([]);
+
+    const later = document.createElement("div");
+    later.setAttribute("role", "dialog");
+    later.setAttribute("aria-modal", "true");
+    document.body.append(later);
+    try {
+      act(() => field().focus());
+      expect(enter(field())).toBe(false);
+      expect(document.activeElement).toBe(field());
+    } finally {
+      later.remove();
+    }
   });
 
   it("env 的直接批准必须来自显示警告的卡片，并只在该请求声明 secret_run_env", async () => {

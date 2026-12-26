@@ -1510,6 +1510,21 @@ nonisolated enum SessionStatus: String, Codable, Sendable {
 /// New sources opt in to every operation; a partial capability object never grants missing permissions.
 /// `modes` alone is optional: an older hub omits it and the client keeps its agent-based fallback.
 nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
+    static let history = SessionCapabilities()
+    private init() {
+        read = true
+        modes = false
+        close = false
+        rename = false
+        model = false
+        rewind = false
+        rewindCode = false
+        editInPlace = false
+        queueSendNow = false
+        queueEdit = false
+        modelQueue = false
+    }
+
     var read = false
     var send = false
     var interrupt = false
@@ -1534,6 +1549,9 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
     /// In-place message editing (`edit_in_place`, #18238): server supports `target_item_id`, `edit_group_id`,
     /// `reuse_images_from_item_id`, and historical branch endpoints.
     var editInPlace: Bool?
+    /// The conversation rewinds to any item, stops a running turn when asked, and answers a preview (`rewind_any_point`,
+    /// `RewindPoint`). Nil from an older node or hub, and for other engines.
+    var rewindAnyPoint: Bool?
     /// The permission modes an agent that is not Claude Code's takes (#8261, `permission_modes`: Paseo's Grok, OpenCode
     /// or Codex): `default`, its own approval, and `bypassPermissions` where it has an Allow Everything
     /// (`Session.listedModes`). Nil from an older node, on any other row, or a value this app cannot read.
@@ -1562,6 +1580,7 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
         case answerQuestions = "answer_questions"
         case rewindCode = "rewind_code"
         case editInPlace = "edit_in_place"
+        case rewindAnyPoint = "rewind_any_point"
         case permissionModes = "permission_modes"
         case queueSendNow = "queue_send_now"
         case queueEdit = "queue_edit"
@@ -1589,6 +1608,7 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
         rewind = try? c.decodeIfPresent(Bool.self, forKey: .rewind)
         rewindCode = try? c.decodeIfPresent(Bool.self, forKey: .rewindCode)
         editInPlace = try? c.decodeIfPresent(Bool.self, forKey: .editInPlace)
+        rewindAnyPoint = try? c.decodeIfPresent(Bool.self, forKey: .rewindAnyPoint)
         permissionModes = try? c.decodeIfPresent([String].self, forKey: .permissionModes)
         queueSendNow = try? c.decodeIfPresent(Bool.self, forKey: .queueSendNow)
         queueEdit = try? c.decodeIfPresent(Bool.self, forKey: .queueEdit)
@@ -2242,6 +2262,8 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var canRead: Bool { !hasSource || capabilities?.read == true }
     // An Agent's own row with capabilities is one the node says what it can do (a stopped Agent: read and terminal only,
     // #4754); without them it can do everything, as before.
+    /// Local provenance, never read from the hub or encoded into a list snapshot.
+    var unlisted = false
     var isArchivedAgent: Bool { !assistant && archived == true }
     var canSend: Bool { !isArchivedAgent && (capabilities.map(\.send) ?? !hasSource) }
     var canInterrupt: Bool { capabilities.map(\.interrupt) ?? !hasSource }
@@ -2252,22 +2274,26 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var canClose: Bool { capabilities?.close ?? canTerminal }
     /// Rename it: the node's `capabilities.rename` where it says, else a terminal's (its tab and Claude's /rename).
     var canRename: Bool { capabilities?.rename ?? canTerminal }
-    /// Its model can be switched while it runs (#3119; the web's `canSwitchModel`): where the node says so
-    /// (`capabilities.model`: a runtime's session takes a pick through POST …/modes, #6294), else Claude Code in a
-    /// terminal pane, which takes `/model`. Never an assistant conversation (its own chip) or one that cannot send.
+    /// Its model can be switched (#3119; the web's `canSwitchModel`): where the node says so
+    /// (`capabilities.model`: a runtime's session takes a pick through POST …/modes, #6294), for a stopped Claude
+    /// Code terminal session whose pick is saved for next start (#28681), or for live Claude Code in a terminal pane.
+    /// Never an assistant conversation (its own chip) or an uneditable read-only session.
     var switchesModel: Bool {
-        guard !assistant, canSend else { return false }
+        guard !assistant else { return false }
+        if canEditStoppedClaudeModel { return true }
+        guard canSend else { return false }
         if let said = capabilities?.model { return said }
         return canTerminal && paneID != nil && isClaude && !isTraex
     }
     /// A model pick goes through POST …/modes rather than a typed `/model` (#6294): the node said it takes one. Such a
     /// session's menus offer its launcher's list only, never Claude Code's fixed aliases.
     var picksModelByModes: Bool { capabilities?.model == true }
-    /// `/model` typed as a message switches its model: Claude Code in a terminal pane, which reads the command itself
+    /// Whether picking a model from the menu must call `POST …/modes` instead of sending `/model <id>` as a chat message.
+    var sendsModelViaModes: Bool { picksModelByModes || canEditStoppedClaudeModel }
+    /// `/model` typed as a message switches its model: live Claude Code in a terminal pane, which reads the command itself
     /// (the web's `paneClaude && canSwitchModel`). Only such a session gets `/model` in the composer's "/" list. A
-    /// runtime's session (Paseo's Grok, #8144) would get the words as a plain message; its model menus switch it
-    /// through POST …/modes instead.
-    var takesModelCommand: Bool { switchesModel && isClaude && !hasSource && paneID != nil && canTerminal }
+    /// runtime's session (Paseo's Grok, #8144) or a stopped session uses `POST …/modes` instead.
+    var takesModelCommand: Bool { canSend && status.isLive && switchesModel && isClaude && !hasSource && paneID != nil && canTerminal }
     /// Rewind Code and Chat is offered as well (the web's `rewind_code ?? !rewind`): the node's `rewind_code` where it
     /// declares rewind (#6294); a Claude terminal, which declares nothing, keeps both choices.
     var rewindsCode: Bool { capabilities?.rewindCode ?? (capabilities?.rewind != true) }
@@ -2284,12 +2310,12 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var isStopped: Bool {
         // "interrupted" (cut off by a restart) reads as unknown here; only the node's stopped rows carry capabilities.
         guard !assistant, let c = capabilities, !c.send, status == .offline || status == .unknown else { return false }
-        return !hasSource || (sourceKind == "codex_history" && c.terminal)
+        return c.terminal && (!hasSource || sourceKind == "codex_history")
     }
     var canAttach: Bool { hasSource && capabilities?.attach == true && attached != true }
     /// Delete Chat (docs/protocol/protocol.md `DELETE /sessions`) only for one that is not running: offline, finished (seen or not) or unknown,
     /// not still starting, and not the assistant's (those archive). What the hub hides once deleted (`stillDeleted`).
-    var canDelete: Bool { !assistant && starting != true && (status == .offline || status == .done || status == .idle || status == .unknown) }
+    var canDelete: Bool { !unlisted && !assistant && starting != true && (status == .offline || status == .done || status == .idle || status == .unknown) }
     var sourceLabel: String? {
         switch sourceKind {
         case "codex_app_server": String(localized: "Codex live")
@@ -2426,9 +2452,26 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         if let declared = capabilities?.queueEdit { return declared }
         return assistant || (isClaude && !hasSource && paneID != nil)
     }
+    /// Whether this session is a stopped Claude Code terminal session whose permission mode, model,
+    /// and effort can be persisted now to take effect on its next start (#28681).
+    var stoppedClaudeModes: Bool {
+        guard isStopped, isClaude, !hasSource, canTerminal,
+              !isArchivedAgent, archived != true, deleted != true, guest != true, isSubagent != true,
+              starting != true, agentSurface != "desktop",
+              !(takeoverCapability?.isExecutable ?? false) else { return false }
+        return capabilities?.modes != false || capabilities?.model != false
+    }
+    /// Whether this stopped Claude Code terminal session can save permission mode or effort for its next start.
+    var canEditStoppedClaudeModes: Bool { stoppedClaudeModes && capabilities?.modes != false }
+    /// Whether this stopped Claude Code terminal session can save a model choice for its next start.
+    var canEditStoppedClaudeModel: Bool { stoppedClaudeModes && capabilities?.model != false }
     /// A declared modes capability wins, including a runtime such as Orca or agy; an older hub that omits it keeps the old rule.
-    /// As on the web, a non-assistant must be live, while an assistant can apply its modes to the next run even while offline.
-    var canChangeModes: Bool { canSend && (assistant || status.isLive) && (capabilities?.modes ?? (assistant || isClaude)) }
+    /// As on the web, a live non-assistant or an assistant can edit modes, and a stopped Claude terminal session persists
+    /// them for its next start (#28681).
+    var canChangeModes: Bool {
+        if canSend { return (assistant || status.isLive) && (capabilities?.modes ?? (assistant || isClaude)) }
+        return canEditStoppedClaudeModes
+    }
     /// The permission modes an agent that is not Claude Code's switches between (#8261, `capabilities.permission_modes`:
     /// Paseo's Grok, OpenCode or Codex): its own approval and Allow Everything. Only with two or more, never for a
     /// Persona conversation, nor where Claude Code's modes stand (`capabilities.modes`, or a Claude Code row from a node
@@ -2508,7 +2551,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// Resume in Terminal (#5521): whether the chat's ⋯ offers to bring it back in a terminal on its computer
     /// (`TerminalResume`); `machine` is its computer.
     func terminalResume(on machine: Machine?) -> TerminalResume {
-        guard !assistant, starting != true, status == .offline || status == .unknown else { return .hidden }
+        guard !unlisted, !assistant, starting != true, status == .offline || status == .unknown else { return .hidden }
         let agentRow = (!hasSource || sourceKind == "codex_history") && (isClaude || isCodex || isTraex)
         if agentRow && agentSurface != "desktop" && machine?.engineHosts?.isEmpty == true { return .noEngine }
         return isStopped ? .available : .hidden
@@ -2522,6 +2565,13 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         guard !isArchivedAgent, archived != true, deleted != true, guest != true, isSubagent != true else { return false }
         guard agentSurface != "desktop" else { return false }
         guard !(takeoverCapability?.isExecutable ?? false) else { return false }
+        guard let machine, machine.online, machine.trust != "pending" else { return false }
+        return terminalResume(on: machine) == .available
+    }
+    /// Whether this stopped Claude Code terminal session can save permission mode, model, or effort on `machine`
+    /// for its next start (#28681). Mirrors `canAutoResumeOnSend`'s host, trust, terminal-engine, and read-only gates.
+    func canEditStoppedModes(on machine: Machine?, managerOffline: Bool = false, readOnly: Bool = false) -> Bool {
+        guard stoppedClaudeModes, !managerOffline, !readOnly else { return false }
         guard let machine, machine.online, machine.trust != "pending" else { return false }
         return terminalResume(on: machine) == .available
     }
@@ -3538,7 +3588,7 @@ nonisolated extension Session {
     /// subagents, background tasks, workflows, queued messages, loop prompt, modes) stay intact from an earlier full
     /// row instead of being wiped when a summary list or child-list refresh lands.
     func preservingDetails(from old: Session?) -> Session {
-        guard listWaiting != nil, let old else { return self }
+        guard listWaiting != nil, let old, !old.unlisted else { return self }
         var row = self
         row.background = old.background
         row.subagents = old.subagents
@@ -3581,7 +3631,7 @@ nonisolated extension Session {
     }
 
     /// True when the row is a complete snapshot rather than a `summary=1` list summary.
-    nonisolated var isCompleteRow: Bool { listWaiting == nil }
+    nonisolated var isCompleteRow: Bool { !unlisted && listWaiting == nil }
 
     /// Projection of this row onto the wire contract consumed by `PersonaAgentSwitch`.
     nonisolated var agentSwitchFields: AgentSwitchSessionFields {
@@ -3821,11 +3871,104 @@ nonisolated enum ItemKind: String, Codable, Sendable {
     case text, thinking, toolUse = "tool_use", toolResult = "tool_result", notice, image, recap, fold
     /// Codex's duration row. Counted in the turn's usage, never drawn (#5426).
     case turnDuration = "turn_duration"
+    /// An HTML page the reply shows (`ReplyPage`, #41217).
+    case visualization
     case unknown
+
+    /// Kinds of assistant item that count as an answer (text and HTML pages, #41874).
+    /// Shared by turn building, folding, read marks, summaries, child results and actions so new answer kinds land once.
+    static let answerKinds: Set<ItemKind> = [.text, .visualization]
 
     init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
         self = ItemKind(rawValue: raw) ?? .unknown
+    }
+}
+
+/// An HTML page a reply shows (docs/protocol/protocol.md "Pages in a reply (`visualizations`)", #41217): its file on the
+/// session's computer, or the bare file name of an Orca chat's. The item never carries the page: its card reads it
+/// (`APIClient.replyPage(ref:)`). A field of an unexpected type is left unread rather than dropping the item it came with.
+nonisolated struct ReplyPage: Codable, Hashable, Sendable {
+    var path: String
+    var title: String?
+    /// "wide", or nil for a page of the usual width.
+    var mode: String?
+    /// Where the page is read, as a lazy picture's (`ImagePayload.ref`; filled in by ChatStore).
+    var ref: String?
+
+    private enum CodingKeys: String, CodingKey { case path, title, mode, ref }
+
+    init(path: String, title: String? = nil, mode: String? = nil, ref: String? = nil) {
+        self.path = path
+        self.title = title
+        self.mode = mode
+        self.ref = ref
+    }
+
+    init(from decoder: Decoder) {
+        let c = try? decoder.container(keyedBy: CodingKeys.self)
+        path = (try? c?.decode(String.self, forKey: .path)) ?? ""
+        title = try? c?.decode(String.self, forKey: .title)
+        mode = try? c?.decode(String.self, forKey: .mode)
+        ref = try? c?.decode(String.self, forKey: .ref)
+    }
+
+    var wide: Bool { mode == "wide" }
+
+    /// What the page is called: its title on one line, else its file's name; "" when it has neither.
+    var name: String {
+        let words = (title ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return words.isEmpty ? path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? "" : words
+    }
+
+    /// What the page is called on screen: its title or file name, else the localized "Page".
+    var displayName: String {
+        let label = name
+        return label.isEmpty ? String(localized: "Page [Reply Page]") : label
+    }
+
+    /// Plain-text placeholder (`[Page: <name>]`) for copy, share, forward, quote and watch.
+    var plainLabel: String { Self.label(name) }
+
+    /// Plain-text placeholder for a page with `name` (empty falls back to the localized "Page").
+    static func label(_ name: String) -> String {
+        let shown = name.isEmpty ? String(localized: "Page [Reply Page]") : name
+        return String(localized: "[Page: \(shown)]", comment: "Plain-text placeholder for an HTML page a reply shows; its title")
+    }
+
+    /// Every HTML page shown by `reply` (same role and sequence number), each on its own line (`[Page: <name>]`),
+    /// matching Android `ReplyPageCard.kt` (`pageNames`).
+    static func pageNames(for reply: Item, in items: [Item], format: (String) -> String = { Self.label($0) }) -> String {
+        items.compactMap { item -> String? in
+            guard item.kind == .visualization, item.role == reply.role, item.seq == reply.seq else { return nil }
+            return format(item.pageDisplayName)
+        }.joined(separator: "\n")
+    }
+
+    /// `words` of `reply` followed by its companion HTML pages after a blank line (Android `withPageNames`, #41602).
+    /// Leaves replies without companion pages untouched, trims only trailing whitespace when appending pages (keeping
+    /// leading indentation), and never duplicates a page-only item's own label.
+    static func withPageNames(_ words: String, reply: Item?, in items: [Item],
+                              format: (String) -> String = { Self.label($0) }) -> String {
+        guard let reply else { return words }
+        if reply.kind == .visualization {
+            let trimmed = trimTrailingWhitespace(words)
+            return trimmed.isEmpty ? format(reply.pageDisplayName) : trimmed
+        }
+        let pages = pageNames(for: reply, in: items, format: format)
+        guard !pages.isEmpty else { return words }
+        let body = trimTrailingWhitespace(words)
+        return body.isEmpty ? pages : body + "\n\n" + pages
+    }
+
+    private static func trimTrailingWhitespace(_ text: String) -> String {
+        var end = text.endIndex
+        while end > text.startIndex {
+            let prev = text.index(before: end)
+            guard text[prev].isWhitespace else { break }
+            end = prev
+        }
+        return String(text[..<end])
     }
 }
 
@@ -4337,6 +4480,8 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     var textLang: String? = nil
     /// kind == .toolResult: out-of-band declarative UI views (maps, routes, search pins) drawn in the chat, never shown to models.
     var toolViews: [ExtensionView]? = nil
+    /// kind == .visualization: the HTML page the reply shows.
+    var visualization: ReplyPage? = nil
     /// Display-only BotMux metadata; text remains the original transcript.
     var botmux: BotmuxMessage? = nil
     /// True when this item precedes the last compaction boundary (`before_compact`, #18238).
@@ -4350,6 +4495,7 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, seq, ts, role, kind, text, image, queued, from, wake, fold, task, compact, injected, source, outcome, usage, model, botmux
+        case visualization
         case withdrawn
         case modelRefusal = "model_refusal", modelSwitch = "model_switch", turnModel = "turn_model", narration, codexHeartbeatQuiet = "codex_heartbeat_quiet"
         case sourceFingerprint = "source_fingerprint", textLang = "text_lang"
@@ -4370,6 +4516,43 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     var cutText: String {
         guard fullSize != nil, let text, let r = text.range(of: "\n…（已截断", options: .backwards) else { return text ?? "" } // i18n-ignore: matches the hub's text
         return String(text[..<r.lowerBound])
+    }
+
+    /// Whether this item is an assistant answer (`ItemKind.answerKinds`: text or HTML page, #41874).
+    var isAnswer: Bool { role == "assistant" && ItemKind.answerKinds.contains(kind) }
+
+    /// Whether this item carries answer content: non-blank assistant text, or an assistant HTML page.
+    var hasAnswerContent: Bool {
+        guard isAnswer else { return false }
+        switch kind {
+        case .text: return !(text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .visualization: return true
+        default: return false
+        }
+    }
+
+    /// Display title of a visualization item (its title or file name, else the localized "Page").
+    var pageDisplayName: String {
+        visualization?.displayName ?? String(localized: "Page [Reply Page]")
+    }
+
+    /// Plain-text placeholder of a visualization item (`[Page: <name>]` in the interface language).
+    var pageLabel: String {
+        ReplyPage.label(visualization?.name ?? "")
+    }
+
+    /// Short plain summary of an answer item: trimmed words for text, display title for an HTML page.
+    var answerSummaryText: String {
+        switch kind {
+        case .visualization: return pageDisplayName
+        default: return (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    /// Non-blank text written by the same reply (`role` and `seq`) when this item is an HTML page.
+    func companionAnswerText(in items: [Item]) -> Item? {
+        guard kind == .visualization else { return nil }
+        return items.last { $0.kind == .text && $0.role == role && $0.seq == seq && $0.hasAnswerContent }
     }
 }
 
@@ -4527,6 +4710,28 @@ nonisolated func interactionRemovalMatches(_ candidate: Interaction, resolved: I
     return candidate.createdAtWire == occurrence
 }
 
+/// The external app that takes a card's answer when Persona cannot (`Interaction.answer_in`, #41220).
+/// An unrecognized value from a newer hub decodes to `.unknown(raw)` without dropping the card.
+nonisolated enum AnswerApp: Hashable, Sendable {
+    case orca
+    case unknown(String)
+
+    var rawValue: String {
+        switch self {
+        case .orca: "orca"
+        case .unknown(let raw): raw
+        }
+    }
+
+    init?(wire: String?) {
+        guard let raw = wire?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        switch raw {
+        case "orca": self = .orca
+        default: self = .unknown(raw)
+        }
+    }
+}
+
 nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var id: String
     var machineID: String
@@ -4556,6 +4761,8 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     /// Whether the hub can accept an answer before it reaches the Agent (#18270).
     var canQueueAnswer: Bool?
     var terminalOnly: Bool?
+    /// External app that alone takes this card's answer when Persona cannot (`answer_in`, #41220).
+    var answerIn: AnswerApp? = nil
     var questionSourceUnavailable: Bool?
     var answerDelivery: String?
     var plan: String?
@@ -4779,7 +4986,7 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
         case mirrorOf = "mirror_of"
         case suggestion, canCancel = "can_cancel"
         case canQueueAnswer = "can_queue_answer", answerDelivery = "answer_delivery"
-        case terminalOnly = "terminal_only", questionSourceUnavailable = "question_source_unavailable"
+        case terminalOnly = "terminal_only", answerIn = "answer_in", questionSourceUnavailable = "question_source_unavailable"
         case planThen = "plan_then"
         case machineID = "machine_id", sessionID = "session_id", sessionTitle = "session_title", taskTitle = "task_title",
              createdAt = "created_at", expiresAt = "expires_at", toolName = "tool_name", toolUseID = "tool_use_id",
@@ -4822,6 +5029,11 @@ nonisolated extension Interaction {
         canCancel = try c.decodeIfPresent(Bool.self, forKey: .canCancel)
         canQueueAnswer = try c.decodeIfPresent(Bool.self, forKey: .canQueueAnswer)
         terminalOnly = try c.decodeIfPresent(Bool.self, forKey: .terminalOnly)
+        if let rawAnswerIn = try? c.decodeIfPresent(String.self, forKey: .answerIn) {
+            answerIn = AnswerApp(wire: rawAnswerIn)
+        } else {
+            answerIn = nil
+        }
         questionSourceUnavailable = try c.decodeIfPresent(Bool.self, forKey: .questionSourceUnavailable)
         answerDelivery = try c.decodeIfPresent(String.self, forKey: .answerDelivery)
         plan = try c.decodeIfPresent(String.self, forKey: .plan)
@@ -4908,6 +5120,7 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(canCancel, forKey: .canCancel)
         try c.encodeIfPresent(canQueueAnswer, forKey: .canQueueAnswer)
         try c.encodeIfPresent(terminalOnly, forKey: .terminalOnly)
+        try c.encodeIfPresent(answerIn?.rawValue, forKey: .answerIn)
         try c.encodeIfPresent(questionSourceUnavailable, forKey: .questionSourceUnavailable)
         try c.encodeIfPresent(answerDelivery, forKey: .answerDelivery)
         try c.encodeIfPresent(plan, forKey: .plan)

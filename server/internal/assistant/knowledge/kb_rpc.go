@@ -366,6 +366,9 @@ func (s *Component) kbRecentRPC(ctx context.Context, recent assistantwire.KBRece
 	if recent.Limit == 0 {
 		recent.Limit = 50
 	}
+	if recent.ByObserved && recent.ByModified {
+		return nil, kbInvalidParams(method, "by_observed and by_modified cannot both be true")
+	}
 	e, err := s.Get(ctx)
 	if err != nil {
 		return nil, kbRPCError(err)
@@ -379,17 +382,23 @@ func (s *Component) kbRecentRPC(ctx context.Context, recent assistantwire.KBRece
 				return nil, kbRPCError(listErr)
 			}
 			for _, en := range kb.FilterVisibleSensitive(entries, hider.entryHidden) {
-				if e.EntryInRange(en, recent.ByModified, since, until) {
+				if recent.ByObserved {
+					items = append(items, en)
+				} else if e.EntryInRange(en, recent.ByModified, since, until) {
 					items = append(items, en)
 				}
 			}
 		}
-		slices.SortStableFunc(items, func(a, b kb.Entry) int {
-			if c := kb.EntryTime(b, recent.ByModified).Compare(kb.EntryTime(a, recent.ByModified)); c != 0 {
-				return c
-			}
-			return b.Updated.Compare(a.Updated)
-		})
+		if recent.ByObserved {
+			items = kb.ObservedRecentEntriesInZone(items, e.Store.Zone(), since, until)
+		} else {
+			slices.SortStableFunc(items, func(a, b kb.Entry) int {
+				if c := kb.EntryTime(b, recent.ByModified).Compare(kb.EntryTime(a, recent.ByModified)); c != 0 {
+					return c
+				}
+				return b.Updated.Compare(a.Updated)
+			})
+		}
 		total := len(items)
 		start, end, next := kb.Page(total, recent.Offset, recent.Limit)
 		return &assistantwire.KBRecentResult{Items: kb.ScrubEntryEvidence(items[start:end], hider.hidden), Total: total, NextOffset: next}, nil

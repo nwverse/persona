@@ -80,6 +80,17 @@ describe("browser-local font preference", () => {
     dispatchEvent(new StorageEvent("storage", { key: FONT_KEY }));
     expect(style()?.textContent).toBe(css);
   });
+  it("puts the adjusted local faces immediately after the webfonts before paint and at runtime", () => {
+    expect(FONT_FALLBACKS.sans).toMatch(/^Inter, "Inter Fallback", /);
+    expect(FONT_FALLBACKS.mono).toMatch(/^"JetBrains Mono", "JetBrains Mono Fallback", /);
+    localStorage.setItem(FONT_KEY, JSON.stringify({ sans: { preset: "system" }, mono: { preset: "system" } }));
+    dispatchEvent(new StorageEvent("storage", { key: FONT_KEY }));
+    const early = style()!.textContent;
+    expect(early).toContain(`--font-sans: system-ui, ${FONT_FALLBACKS.sans} !important;`);
+    expect(early).toContain(`--font-mono: ui-monospace, ${FONT_FALLBACKS.mono} !important;`);
+    applyFonts();
+    expect(style()!.textContent).toBe(early);
+  });
   it("retains CJK and symbol fallbacks and makes no font download declaration", () => {
     setFontChoice("sans", { preset: "custom", family: "Arial" });
     setFontChoice("mono", { preset: "system" });

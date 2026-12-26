@@ -132,7 +132,7 @@ func (c *Curator) RunDailyWithPriorRefusals(ctx context.Context, day string, dry
 	parent := ctx // ctx below is also ended by the pass's own suspension
 	if !dry {
 		var done func()
-		ctx, done = c.governDaily(ctx, day)
+		ctx, done = c.governDaily(ctx, day, cp)
 		defer done()
 	}
 	// The pass's model usage is kept whole, so a pass stopped before its commit still notes the calls it paid for.
@@ -271,7 +271,13 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	// Stage 1's reading (the owner, the day's units, the known entities, the contacts, the focus) is made with the
 	// lock released for every call to the knowledge base: ioCtx is this goroutine's own and never a worker's.
 	ioCtx := withStoreIO(ctx, sio)
+	s1Ctx := withStage1ReadBudget(ioCtx, day, c.stage1ReadTimeout())
+	prog := passProgressOf(ctx)
+	if prog != nil {
+		prog.EnterStage(DailyStageS1)
+	}
 	cp.begin(DailyStageS1)
+	c.logf("daily %s stage S1 start", day)
 	// Snapshot pre-pass DirtyRecordings and out-of-band mark sequences before reading recordings so
 	// commit-time clearing never drops a concurrent kb.changed event that arrives during the pass.
 	dirtySnap := c.St.SnapshotDirtyRecordingsLocked()
@@ -299,12 +305,63 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	run := &store.Run{ID: fmt.Sprintf("daily-%s-%d", day, c.now().Unix()), Kind: "daily", Period: day,
 		Started: c.now().UTC().Format(time.RFC3339), DryRun: dry, Counts: map[string]int{}}
 	run.ID = cp.setRunID(run.ID) // a resumed pass keeps the first id: the requests carrying it stay the same
-	owner := c.ownerNames(ioCtx)
+	var frozen *dailyStage1Snapshot
+	resumedS1 := false
+	frozenUnitsTotal := 0
+	frozenLanguage := ""
+	var frozenDroppedRefs []string
+	if cp != nil && cp.hasCompleted(DailyStageS1) {
+		if s, serr := cp.readStage1Snapshot(schema.DailyPrompt, schema.Ruleset); serr == nil {
+			frozen = s
+			resumedS1 = true
+		} else if !errors.Is(serr, os.ErrNotExist) {
+			// Never log the path or the error: both can contain installation details.
+			c.logf("daily %s frozen S1 snapshot unavailable; reading the day again", day)
+		}
+	}
+	var owner []string
+	if frozen != nil {
+		owner = append([]string(nil), frozen.Owner...)
+	} else {
+		var oerr error
+		owner, oerr = c.ownerNamesWithBudget(s1Ctx)
+		if oerr != nil {
+			return nil, oerr
+		}
+	}
 	if !dry {
 		c.collectBegin(day)
 	}
 	_ = c.drainBodyStateSkipCounts()
-	units, refusedSkipped, recResolutions, err := c.unitsWithStatsAndRecordingResolutions(ioCtx, day)
+	var (
+		units             []Unit
+		refusedSkipped    int
+		recResolutions    []recordingDirtyResolution
+		err               error
+		restoredDecisions []triage.Decision
+	)
+	if frozen != nil {
+		units = frozen.admittedUnits()
+		c.importCollectorCheckpoint(frozen.Collector)
+		refusedSkipped = frozen.RefusedSkipped
+		recResolutions = restoreRecordingResolutions(frozen.RecordingRes)
+		restoredDecisions = append([]triage.Decision(nil), frozen.Decisions...)
+	} else {
+		var frameRefs map[string]int
+		if cp != nil {
+			if f := cp.stage1().UnitFrame; f != nil {
+				frameRefs = f.Lines
+			}
+		}
+		allowPastEnd := func(kind, id string) bool {
+			if frameRefs == nil {
+				return false
+			}
+			_, ok := frameRefs[kind+"/"+id]
+			return ok
+		}
+		units, refusedSkipped, recResolutions, err = c.unitsWithStatsAndRecordingResolutionsAllowingPastEnd(s1Ctx, day, allowPastEnd)
+	}
 	if errors.Is(err, convsrc.ErrAway) {
 		// The assistant's computer is not connected: the day cannot be read whole now. Not done; tried again after
 		// the same wait as when the model is unavailable, instead of only at the next start.
@@ -318,16 +375,16 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	}
 	// Proportional refusal guard: if too many units were refused compared to what was read, leave the day open
 	// and fail before acquiring Done/Items so a widespread refusal never silently drops a day.
-	if refusedSkipped >= 3 && refusedSkipped > len(units) {
+	if !resumedS1 && refusedSkipped >= 3 && refusedSkipped > len(units) {
 		return nil, fmt.Errorf("daily %s: %d units refused by the platform, only %d read; day left open", day, refusedSkipped, len(units))
 	}
 	// Retry-before-skip guard: platform transient refusals share Code "bad_request" with permanent
 	// segment refusals; retry the first DailyReadRefusalRetries attempts under backoff before accepting skips.
-	if !dry && refusedSkipped > 0 && priorRefusalRetries >= 0 && priorRefusalRetries < DailyReadRefusalRetries {
+	if !resumedS1 && !dry && refusedSkipped > 0 && priorRefusalRetries >= 0 && priorRefusalRetries < DailyReadRefusalRetries {
 		return nil, fmt.Errorf("%w: daily %s had %d refused unit(s) (retry %d/%d before accepting skips)",
 			ErrDailyReadRefusedRetry, day, refusedSkipped, priorRefusalRetries+1, DailyReadRefusalRetries)
 	}
-	if cp != nil {
+	if !resumedS1 && cp != nil {
 		// A resumed pass keeps exactly the units (and lines) the first read had, so its requests are the first ones;
 		// the first read keeps that frame before any call to the model.
 		if f := cp.stage1().UnitFrame; f != nil {
@@ -386,9 +443,55 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	if err != nil {
 		return nil, err
 	}
-	defer releaseLedgers()
+	ledgerReleased := false
+	releaseLedgersOnce := func() {
+		if ledgerReleased {
+			return
+		}
+		ledgerReleased = true
+		releaseLedgers()
+		if c.CommitPhaseObserver != nil {
+			refs := c.St.TotalLedgerRefs()
+			held := true
+			if c.St.TryLock() {
+				held = false
+				c.St.Unlock()
+			}
+			c.CommitPhaseObserver("release_ledgers", fmt.Sprintf("refs=%d locked=%v", refs, held))
+		}
+	}
+	// Fallback only. The success path releases ledgers explicitly while
+	// holding St.Lock between Save and Publish (see the S5 commit below); this
+	// defer covers early returns and commit failures and reacquires the lock
+	// if the body already unlocked, because ledger release requires it.
+	defer func() {
+		if ledgerReleased {
+			return
+		}
+		if stLocked {
+			if c.CommitPhaseObserver != nil {
+				c.CommitPhaseObserver("fallback_release", "still_locked")
+			}
+			releaseLedgersOnce()
+			return
+		}
+		c.St.Lock()
+		if c.CommitPhaseObserver != nil {
+			c.CommitPhaseObserver("fallback_release", "reacquired_lock")
+		}
+		releaseLedgersOnce()
+		c.St.Unlock()
+	}()
+	if frozen != nil {
+		var recheck dailyResumeRecheck
+		units, restoredDecisions, recheck = c.recheckFrozenDailyAdmission(day, units, restoredDecisions, c.Config().triage())
+		c.logf("daily %s resumed S1 from frozen snapshot: units=%d admitted=%d removed_forgotten=%d blocked_chats=%d filtered_sender_lines=%d private_lines=%d empty_units=%d",
+			day, frozen.UnitsTotal, len(units), recheck.ForgottenUnits, recheck.BlockedChats, recheck.BlockedSenders, recheck.PrivateLines, recheck.EmptyUnits)
+	}
 	var preclean PrecleanStats
-	units, preclean = PrecleanUnits(units, c.St.S)
+	if !resumedS1 {
+		units, preclean = PrecleanUnits(units, c.St.S)
+	}
 	if preclean.BoilerplateLines > 0 {
 		run.Counts["preclean_boilerplate_lines"] = preclean.BoilerplateLines
 	}
@@ -413,118 +516,183 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		// is the resume path's copy and prevents another full project fan-out.
 		c.adoptResumeKBProjects(cp.stage1().KBProjects)
 	}
-	known := c.knownEntities(ioCtx)
-	if err := ctx.Err(); err != nil {
-		return nil, err // stopped during the entity reads; the checkpoint keeps the first read's frame
+	var known *known
+	if frozen != nil {
+		known = frozen.Known.restore()
+		if !dry {
+			// Only admitted units are in the snapshot; dropped-unit speaker checks
+			// cannot be reconstructed without reading the KB again. Contacts and
+			// source notes for the admitted set are replayed locally with the frozen owner.
+			c.replayContacts(day, units, owner)
+			c.checkSpeakers(day, units)
+			c.weakOwnerNote(units)
+		}
+	} else {
+		var kerr error
+		known, kerr = c.knownEntitiesWithBudget(s1Ctx)
+		if kerr != nil {
+			return nil, kerr
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err // stopped during the entity reads; the checkpoint keeps the first read's frame
+		}
+		if cp != nil {
+			cp.writeStage1(false, func(s1 *dailyStage1) { s1.KBProjects = c.kbProjectsCacheSnapshot() })
+		}
+		if !dry {
+			c.observeContacts(s1Ctx, day, units)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if err := stage1TrackerErr(s1Ctx); err != nil {
+				return nil, err
+			}
+			c.checkSpeakers(day, units)
+			c.weakOwnerNote(units)
+		}
 	}
-	if cp != nil {
-		cp.writeStage1(false, func(s1 *dailyStage1) { s1.KBProjects = c.kbProjectsCacheSnapshot() })
-	}
-	if !dry {
-		c.observeContacts(ioCtx, day, units)
-		c.checkSpeakers(day, units)
-		c.weakOwnerNote(units)
-	}
-	contacts, topics := c.contactSet(), c.topics(known)
-	// 1. Triage: one set of rules for every source.
+	// 1. Triage: one set of rules for every source. A frozen snapshot restores
+	// the exact decisions instead of asking the rules or the model again.
 	cfg := c.Config().triage()
-	decisions := make([]triage.Decision, len(units))
 	byRef := map[string]*Unit{}
 	for i := range units {
 		u := &units[i]
 		byRef[u.Ref] = u
-		decisions[i] = triage.Decide(triage.Chat{Entity: u.Entity, Meta: u.Meta, Lines: u.Lines, OwnerRecently: u.OwnerRecently, OwnerLast: u.OwnerLast, OwnerNames: owner,
-			Who: u.Who, Contacts: contacts, Topics: topics}, cfg)
-		decisions[i].Chat = u.Ref
 	}
-	// Contacts and topic lists are only consumed by triage.Decide.
-	contacts = nil
-	topics = nil
-	if admitSmallDay(decisions, units, cfg) {
-		run.Notes = append(run.Notes, "当天数据量小，除屏蔽、群发邮件外全部读（其他邮件仍由模型分类）")
-	}
-	live.progress(func(p *Progress) { p.Stage, p.Total = "分拣", len(decisions) })
 	funnel := store.Funnel{Chats: map[string]int{}, Tokens: map[string]int{}, Sources: map[string]int{}}
 	if cfg.Tiers {
 		funnel.Tiers, funnel.TierTokens = map[string]int{}, map[string]int{}
 	}
 	var admitted []triage.Decision
+	var decisions []triage.Decision
 	modelDown := false
 	var downErr error // the hub's answer when the model was unavailable
-	aiCalls := 0
-	for i := range decisions {
-		if decisions[i].Action == triage.AI {
-			aiCalls++
+	if frozen != nil {
+		decisions = restoredDecisions
+		admitted = append([]triage.Decision(nil), decisions...)
+		if frozen.Funnel.Chats != nil || frozen.Funnel.Sources != nil {
+			funnel = frozen.Funnel
 		}
+		funnel.Admitted = len(admitted)
+		for k, v := range frozen.TriageCounts {
+			run.Counts[k] += v
+		}
+		if frozen.RecordingByKind != nil {
+			run.RecordingByKind = store.CloneRecordingByKind(frozen.RecordingByKind)
+		}
+		c.St.S.Funnel[day] = funnel
+		c.recordAdmitted(day, admitted, dry)
+	} else {
+		contacts, topics := c.contactSet(), c.topics(known)
+		decisions = make([]triage.Decision, len(units))
+		for i := range units {
+			u := &units[i]
+			decisions[i] = triage.Decide(triage.Chat{Entity: u.Entity, Meta: u.Meta, Lines: u.Lines, OwnerRecently: u.OwnerRecently, OwnerLast: u.OwnerLast, OwnerNames: owner,
+				Who: u.Who, Contacts: contacts, Topics: topics}, cfg)
+			decisions[i].Chat = u.Ref
+		}
+		// Contacts and topic lists are only consumed by triage.Decide.
+		contacts = nil
+		topics = nil
+		if admitSmallDay(decisions, units, cfg) {
+			run.Notes = append(run.Notes, "当天数据量小，除屏蔽、群发邮件外全部读（其他邮件仍由模型分类）")
+		}
+		live.progress(func(p *Progress) { p.Stage, p.Total = "分拣", len(decisions) })
 	}
-	for i := range decisions {
+	if resumedS1 {
+		frozenUnitsTotal = frozen.UnitsTotal
+		frozenLanguage = frozen.Language
+		frozenDroppedRefs = append([]string(nil), frozen.DroppedRefs...)
+		// The admitted units, decisions, known-entity table, funnel and collector
+		// state have all been transferred or copied. Drop the rest of the frozen
+		// payload before the model-facing Stage 2 work.
+		frozen = nil
+		restoredDecisions = nil
+	}
+	if !resumedS1 {
+		aiCalls := 0
+		for i := range decisions {
+			if decisions[i].Action == triage.AI {
+				aiCalls++
+			}
+		}
+		for i := range decisions {
+			if err := ctx.Err(); err != nil {
+				return nil, err // stopped: the triage asked so far is in the checkpoint
+			}
+			d := &decisions[i]
+			u := byRef[d.Chat]
+			if d.Action == triage.AI {
+				live.progress(func(p *Progress) { p.Done, p.Unit = i+1, u.Meta.Name })
+				c.aiTriage(ioCtx, lockFree(m), u, d, owner, run, &modelDown, &downErr, aiCalls >= 2)
+			}
+			funnel.Chats[d.Rule+"→"+d.Action]++
+			funnel.Tokens[d.Action] += d.Tokens
+			funnel.Sources[sourceOf(u)]++
+			admittedUnit := d.Action == triage.Include || d.Action == triage.Window
+			if isRecordingUnit(u) {
+				recSt, recKind := recordingKindStatsFor(run, u)
+				if recSt != nil {
+					recSt.Scanned++
+					if funnel.RecordingKinds == nil {
+						funnel.RecordingKinds = map[string]int{}
+					}
+					funnel.RecordingKinds[recKind]++
+					run.Counts["recording_scanned:"+recKind]++
+					if admittedUnit {
+						recSt.Admitted++
+						run.Counts["recording_admitted:"+recKind]++
+					}
+				}
+				if !admittedUnit && (d.Action == triage.Drop || (!modelDown && (d.Action != triage.DigestOnly || m != nil))) {
+					if recID := recordingIDOfUnit(u); recID != "" {
+						skipCur := formatRecordingNonContentCursor("triage", u.EntryUpdated)
+						recResolutions = append(recResolutions, recordingDirtyResolution{
+							id:         recID,
+							reason:     "triage_skipped",
+							cursor:     skipCur,
+							clearDirty: true,
+						})
+					}
+				}
+			}
+			if admittedUnit {
+				admitted = append(admitted, *d)
+				if cfg.Tiers {
+					funnel.Tiers[d.Tier]++
+					funnel.TierTokens[d.Tier] += d.Tokens
+				}
+			} else if cfg.Tiers && d.Rule == triage.RNoise {
+				funnel.Tiers["noise"]++
+				funnel.TierTokens["noise"] += tokensOf(u)
+			}
+			run.Counts["triage_"+d.Action]++
+		}
+		funnel.Admitted = len(admitted)
+		c.St.S.Funnel[day] = funnel
+		c.recordAdmitted(day, admitted, dry)
+		triage.Order(admitted)
+		if n := c.focusFirst(s1Ctx, admitted, byRef); n > 0 {
+			run.Counts["focus_first"] = n // first-run replay: units about the user's focus (first-run question 3) first
+		}
 		if err := ctx.Err(); err != nil {
-			return nil, err // stopped: the triage asked so far is in the checkpoint
+			return nil, err
 		}
-		d := &decisions[i]
-		u := byRef[d.Chat]
-		if d.Action == triage.AI {
-			live.progress(func(p *Progress) { p.Done, p.Unit = i+1, u.Meta.Name })
-			c.aiTriage(ioCtx, lockFree(m), u, d, owner, run, &modelDown, &downErr, aiCalls >= 2)
+		if err := stage1TrackerErr(s1Ctx); err != nil {
+			return nil, err
 		}
-		funnel.Chats[d.Rule+"→"+d.Action]++
-		funnel.Tokens[d.Action] += d.Tokens
-		funnel.Sources[sourceOf(u)]++
-		admittedUnit := d.Action == triage.Include || d.Action == triage.Window
-		if isRecordingUnit(u) {
-			recSt, recKind := recordingKindStatsFor(run, u)
-			if recSt != nil {
-				recSt.Scanned++
-				if funnel.RecordingKinds == nil {
-					funnel.RecordingKinds = map[string]int{}
-				}
-				funnel.RecordingKinds[recKind]++
-				run.Counts["recording_scanned:"+recKind]++
-				if admittedUnit {
-					recSt.Admitted++
-					run.Counts["recording_admitted:"+recKind]++
-				}
-			}
-			if !admittedUnit && (d.Action == triage.Drop || (!modelDown && (d.Action != triage.DigestOnly || m != nil))) {
-				if recID := recordingIDOfUnit(u); recID != "" {
-					skipCur := formatRecordingNonContentCursor("triage", u.EntryUpdated)
-					recResolutions = append(recResolutions, recordingDirtyResolution{
-						id:         recID,
-						reason:     "triage_skipped",
-						cursor:     skipCur,
-						clearDirty: true,
-					})
-				}
-			}
-		}
-		if admittedUnit {
-			admitted = append(admitted, *d)
-			if cfg.Tiers {
-				funnel.Tiers[d.Tier]++
-				funnel.TierTokens[d.Tier] += d.Tokens
-			}
-		} else if cfg.Tiers && d.Rule == triage.RNoise {
-			funnel.Tiers["noise"]++
-			funnel.TierTokens["noise"] += tokensOf(u)
-		}
-		run.Counts["triage_"+d.Action]++
-	}
-	funnel.Admitted = len(admitted)
-	c.St.S.Funnel[day] = funnel
-	c.recordAdmitted(day, admitted, dry)
-	triage.Order(admitted)
-	if n := c.focusFirst(ioCtx, admitted, byRef); n > 0 {
-		run.Counts["focus_first"] = n // first-run replay: units about the user's focus (first-run question 3) first
 	}
 	live.progress(func(p *Progress) {
 		p.Stage, p.Done, p.Total, p.Unit, p.Refused = "摘要", 0, len(admitted), "", countRefusalsOnly(run.Refusals)
 	})
 
 	tTriage := time.Now()
-	if refusedSkipped > 0 {
-		c.logf("daily %s stage read+triage done: units=%d admitted=%d refused_skipped=%d elapsed=%.1fs", day, len(units), len(admitted), refusedSkipped, tTriage.Sub(t0).Seconds())
-	} else {
-		c.logf("daily %s stage read+triage done: units=%d admitted=%d elapsed=%.1fs", day, len(units), len(admitted), tTriage.Sub(t0).Seconds())
+	if !resumedS1 {
+		if refusedSkipped > 0 {
+			c.logf("daily %s stage read+triage done: units=%d admitted=%d refused_skipped=%d elapsed=%.1fs", day, len(units), len(admitted), refusedSkipped, tTriage.Sub(t0).Seconds())
+		} else {
+			c.logf("daily %s stage read+triage done: units=%d admitted=%d elapsed=%.1fs", day, len(units), len(admitted), tTriage.Sub(t0).Seconds())
+		}
 	}
 	// 2. Digest every admitted unit, most valuable first. With Workers > 1 the calls are made concurrently first;
 	// the answers are then taken in this same order, so everything the answers change stays single-threaded.
@@ -564,10 +732,17 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		c.beginDailyClaimsReread(day, schema.DailyPrompt, schema.Ruleset, run.ID)
 		defer c.releaseClaimsReread()
 		if m != nil && !modelDown {
-			c.forgetDroppedUnitsClaimsReread(day, decisions)
+			if resumedS1 {
+				c.forgetDroppedUnitsClaimsReread(day, droppedDecisionRefs(frozenDroppedRefs))
+			} else {
+				c.forgetDroppedUnitsClaimsReread(day, decisions)
+			}
 		}
 	}
 	stageLang := c.language()
+	if frozenLanguage != "" {
+		stageLang = frozenLanguage
+	}
 	if m != nil && !modelDown && stageLedger == nil {
 		ld := c.ledgerDigest()
 		if saved := cp.stage1(); saved.Complete && saved.StageLedger != nil {
@@ -584,29 +759,119 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		}
 	}
 	if m != nil && !modelDown && c.Workers > 1 {
-		pw = c.newPrefetchWindow(ctx, day, metered, admitted, byRef, b, owner, known, sharedRecordingLexicon, stageLedger, priorDone, c.prefetchOpts)
+		prefetchOpts := c.prefetchOpts
+		prefetchOpts.lang = stageLang
+		pw = c.newPrefetchWindow(ctx, day, metered, admitted, byRef, b, owner, known, sharedRecordingLexicon, stageLedger, priorDone, prefetchOpts)
 		m = pw
 		defer closePrefetch()
 	}
 	partSeq := 0
 	// Stage 1 is done: what Stage 2's requests are built from is kept, so a resumed pass asks the same.
-	cp.writeStage1(true, func(s1 *dailyStage1) {
-		s1.Units, s1.Admitted, s1.Refused = len(units), len(admitted), refusedSkipped
-		s1.StageLedger, s1.RecordingLexicon = stageLedger, sharedRecordingLexicon
-	})
+	unitsTotal := len(units)
+	if resumedS1 {
+		unitsTotal = frozenUnitsTotal
+	} else {
+		cp.writeStage1(true, func(s1 *dailyStage1) {
+			s1.Units, s1.Admitted, s1.Refused = len(units), len(admitted), refusedSkipped
+			s1.StageLedger, s1.RecordingLexicon = stageLedger, sharedRecordingLexicon
+		})
+		snap := dailyStage1Snapshot{
+			PromptVersion:   schema.DailyPrompt,
+			Ruleset:         schema.Ruleset,
+			Owner:           append([]string(nil), owner...),
+			Language:        stageLang,
+			UnitsTotal:      len(units),
+			AdmittedTotal:   len(admitted),
+			RefusedSkipped:  refusedSkipped,
+			Units:           make([]dailyFrozenUnit, 0, len(admitted)),
+			Decisions:       append([]triage.Decision(nil), admitted...),
+			Known:           snapshotKnownFrom(known),
+			Funnel:          funnel,
+			TriageCounts:    snapshotTriageCounts(run.Counts),
+			Collector:       c.exportCollectorCheckpoint(),
+			RecordingByKind: store.CloneRecordingByKind(run.RecordingByKind),
+			DroppedRefs:     droppedTriageRefs(decisions),
+			RecordingRes:    snapshotRecordingResolutions(recResolutions),
+		}
+		for _, d := range admitted {
+			if u := byRef[d.Chat]; u != nil {
+				snap.Units = append(snap.Units, freezeDailyUnit(*u))
+			}
+		}
+		if len(snap.Units) == len(snap.Decisions) {
+			if serr := cp.writeStage1Snapshot(snap); serr != nil {
+				// No path, content or underlying error is logged.
+				c.logf("daily %s frozen S1 snapshot not written; a later resume will read the day again", day)
+			}
+		}
+	}
 	cp.setRecordingByKind(run.RecordingByKind)
 	cp.complete(DailyStageS1)
 	if c.DailyStageHook != nil && !dry {
 		c.DailyStageHook(DailyStageS1)
 	}
-	cp.begin(DailyStageS2)
+	if cp.hasCompleted(DailyStageS2) {
+		cp.beginS2Replay()
+		if prog != nil {
+			prog.EnterStage(DailyStageS2Replay)
+		}
+	} else {
+		cp.begin(DailyStageS2)
+		if prog != nil {
+			prog.EnterStage(DailyStageS2)
+		}
+	}
+	s2HighDone, s2HighTotal := cp.s2HighWater()
+	tS2 := time.Now()
+	nAdmitted := len(admitted)
+	if prog != nil {
+		prog.NoteUnits(0, nAdmitted)
+	}
+	c.logf("daily %s stage S2 start: admitted=%d replay=%t", day, nAdmitted, cp.hasCompleted(DailyStageS2) || s2HighDone > 0)
+	var recIdx *soleRecordingIndex
 	if !dry {
 		c.St.StartDoneJournal()
 		defer c.St.StopDoneJournal()
 	}
+	// Stance inputs are capped copies of the same units. A sequential pass is
+	// about to release each unit's lines, so it builds them now. A prefetch
+	// window still owns its bounded unit references and keeps the bodies until
+	// it closes; that path builds them after close, immediately before the
+	// Stage 2 slices are released.
+	stanceMode := c.Config().StanceLayerMode()
+	stanceV2Mode := c.Config().EffectiveStanceV2Mode()
+	var stanceUnits []stance.Unit
+	var stanceV2Units []stancev2.Unit
+	buildStanceInputs := func() {
+		if dry || c.Model == nil || modelDown {
+			return
+		}
+		if stanceMode == StanceLayerShadow || stanceMode == StanceLayerOn {
+			stanceUnits = buildStanceUnitsFromAdmitted(day, admitted, byRef, c.dailyStanceMaxUnits(), cfg.Private)
+		}
+		if stanceV2Mode == StanceV2Shadow || stanceV2Mode == StanceV2On {
+			stanceV2Units = buildStanceV2UnitsFromAdmitted(day, admitted, byRef, c.dailyStanceV2MaxUnits(), cfg.Private)
+		}
+	}
+	stanceInputsBuilt := false
+	if pw == nil {
+		buildStanceInputs()
+		stanceInputsBuilt = true
+	}
 	// Stage 2 no longer writes state.json as it goes: each finished unit is a line of the checkpoint, its answer is
 	// in raw/, and the state is written once, at the commit.
-	unitsDone := 0
+	refOccurrences := make(map[string]int, len(admitted))
+	var passRecRefs map[string]struct{}
+	for _, d := range admitted {
+		refOccurrences[d.Chat]++
+		if u := byRef[d.Chat]; isRecordingUnit(u) {
+			if passRecRefs == nil {
+				passRecRefs = map[string]struct{}{}
+			}
+			passRecRefs[u.Ref] = struct{}{}
+		}
+	}
+	s2RecCtx := withStage1ReadBudget(ioCtx, day, c.stage1ReadTimeout())
 	for ui, d := range admitted {
 		if err := ctx.Err(); err != nil {
 			closePrefetch()
@@ -628,7 +893,12 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		live.progress(func(p *Progress) { p.Done, p.Unit = p.Done+1, u.Meta.Name })
 		var recTrack *recordingDigestTrack
 		if isRecordingUnit(u) {
-			recTrack = c.beginRecordingDigest(ioCtx, u) // its knowledge-base read releases the store's lock
+			var rerr error
+			recTrack, rerr = c.beginRecordingDigest(s2RecCtx, &recIdx, passRecRefs, u, !dry) // its knowledge-base read releases the store's lock
+			if rerr != nil {
+				closePrefetch()
+				return nil, rerr
+			}
 		}
 		digestedBefore := run.Counts["digested"] + run.Counts["digest_replayed"]
 		skippedBefore := countDailySkipped(run.Refusals)
@@ -650,7 +920,7 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 				}
 				wpSkippedBefore := countDailySkipped(run.Refusals)
 				err = c.batch("daily", u, wp.d, wp.part, wp.depth, run, func(d triage.Decision, part string) error {
-					return c.digestWithTrackLexiconAndKey(ctx, lockFree(m), b, u, d, part, owner, known, run, recTrack, sharedRecordingLexicon, stageLedger, wp.matchedKey, wp.missingRaw, wp.unparsedRaw, &cachedParts, len(admitted) >= 2)
+					return c.digestWithTrackLexiconAndKey(ctx, lockFree(m), b, u, d, part, owner, known, run, recTrack, sharedRecordingLexicon, stageLedger, wp.matchedKey, stageLang, wp.missingRaw, wp.unparsedRaw, &cachedParts, len(admitted) >= 2)
 				})
 				if pw != nil {
 					pw.Advance(partSeq)
@@ -722,13 +992,25 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 			pw.noteUnitProgress(ui + 1)
 		}
 		live.progress(func(p *Progress) { p.Refused = countRefusalsOnly(run.Refusals) })
+		if prog != nil {
+			prog.NoteUnits(ui+1, len(admitted))
+		}
 		if !dry {
-			unitsDone++
+			displayDone := max(s2HighDone, ui+1)
+			displayTotal := max(s2HighTotal, len(admitted))
+			if ui+1 <= s2HighDone {
+				cp.noteReplayedUnits(ui + 1)
+			}
 			cp.setRecordingByKind(run.RecordingByKind)
 			cp.unitDone(u.Ref, c.St.TakeDoneJournal()) // the unit's raw/ keys, for the audit and a forget
-			cp.progress(unitsDone, len(admitted))
+			cp.progress(displayDone, displayTotal)
+			if pw == nil && refOccurrences[d.Chat] == 1 {
+				// No prefetch goroutine can still read this unit, and no second
+				// occurrence shares its pointer: release its body now.
+				u.Lines = nil
+			}
 			if c.DailyUnitHook != nil {
-				c.DailyUnitHook(unitsDone)
+				c.DailyUnitHook(displayDone)
 			}
 			if c.BackgroundPaused() {
 				// pause_background stops here and keeps what was read in the state, as before: the pause is the
@@ -754,6 +1036,11 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	if m != nil && !dry {
 		c.clearPause()
 	}
+	if !stanceInputsBuilt {
+		closePrefetch() // idempotent; guarantees no background reader remains
+		buildStanceInputs()
+		stanceInputsBuilt = true
+	}
 	if n := run.Counts["digest_raw_missing"]; n > 0 {
 		run.Notes = append(run.Notes, fmt.Sprintf("强制重跑有 %d 个已记录块缺失原始答复，已按未读重新送模型", n))
 		c.logf("daily %s forced rerun: %d done part(s) missing raw answer, re-sent to model", day, n)
@@ -771,28 +1058,30 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	// so excess bodies are never retained across Stage 3/4) BEFORE releasing
 	// Stage 2 slices. Blocked chats/senders, privacy keywords, bulk mail, noise,
 	// and non-intersect units are strictly excluded.
-	var stanceUnits []stance.Unit
-	stanceMode := c.Config().StanceLayerMode()
-	if !dry && c.Model != nil && !modelDown && (stanceMode == StanceLayerShadow || stanceMode == StanceLayerOn) {
-		stanceUnits = buildStanceUnitsFromAdmitted(day, admitted, byRef, c.dailyStanceMaxUnits(), cfg.Private)
+	if !dry {
+		cp.progress(max(s2HighDone, len(admitted)), max(s2HighTotal, len(admitted)))
 	}
 	cp.writeStage1(true, func(s1 *dailyStage1) { s1.StanceUnits, s1.StanceUnitsSet = stanceUnits, true })
-	var stanceV2Units []stancev2.Unit
-	stanceV2Mode := c.Config().EffectiveStanceV2Mode()
-	if !dry && c.Model != nil && !modelDown && (stanceV2Mode == StanceV2Shadow || stanceV2Mode == StanceV2On) {
-		stanceV2Units = buildStanceV2UnitsFromAdmitted(day, admitted, byRef, c.dailyStanceV2MaxUnits(), cfg.Private)
+	// The prefetch window is closed, so no background reader can still use the
+	// units' bodies. They are not needed by Stages 3-6.
+	for _, d := range admitted {
+		if u := byRef[d.Chat]; u != nil {
+			u.Lines = nil
+		}
 	}
 	// Release digest-only sidecars (Items + Done), Stage 1/2 lookup tables, and the key-only forced-rerun index
 	// immediately after Stage 2 digestion so their heap never overlaps with Stage 3 streaming consolidation,
 	// Stage 4 exits, or the post-commit stance pass.
 	priorDone = nil
+	recIdx = nil
 	stageLedger = nil
 	sharedRecordingLexicon = nil
 	b = nil
 	known = nil
 	owner = nil
 	cfg = triage.Config{}
-	nUnits := len(units)
+	nUnits := unitsTotal
+	docObserved := docObservations(units) // recorded at the commit: what this pass read of the documents and meetings
 	units = nil
 	byRef = nil
 	admitted = nil
@@ -804,6 +1093,8 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	dropDone()
 	cp.setRecordingByKind(run.RecordingByKind)
 	cp.complete(DailyStageS2)
+	c.logf("daily %s stage S2 done: units=%d/%d replayed=%d real=%d elapsed=%.1fs",
+		day, nAdmitted, nAdmitted, run.Counts["digest_replayed"], run.Counts["digested"], time.Since(tS2).Seconds())
 	if c.DailyStageHook != nil && !dry {
 		c.DailyStageHook(DailyStageS2)
 	}
@@ -934,6 +1225,9 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		// Commit source cursors and ActiveDays only after the whole day completed. In particular, the model-down return
 		// above leaves them untouched so a retry rereads everything the model could not summarize.
 		c.collectEnd(day, nUnits)
+		if m != nil && !modelDown && dayRead(metered, run) {
+			c.commitDocObserved(day, docObserved)
+		}
 	}
 	if metered != nil {
 		run.Counts["model_calls"] = metered.Calls
@@ -1031,7 +1325,16 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		return nil
 	}
 	if err == nil {
-		committed, err = c.commitTwoPhaseLocked(commitState, drainSeq)
+		// Ledger leases are released between Save and Publish while St.Lock
+		// is held: refs reach zero, pending served entries dehydrate, and the
+		// published projection is slim. The deferred release is only a fallback.
+		beforePublish := func() {
+			if c.CommitPhaseObserver != nil {
+				c.CommitPhaseObserver("save_done", "")
+			}
+			releaseLedgersOnce()
+		}
+		committed, err = c.commitTwoPhaseLockedWithHook(commitState, drainSeq, beforePublish)
 		if committed && err != nil {
 			c.logf("daily %s commit: state written, then: %v", day, err)
 			err = nil
@@ -1054,6 +1357,13 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	stage1 = nil
 	if err == nil {
 		cp.complete(DailyStageS5)
+		// The Done overlay flush inside releaseCommitDone succeeded; drop the
+		// in-memory offset index now so it is not pinned for the rest of the
+		// process. The next point query rebuilds it from the unchanged file.
+		c.St.InvalidateDoneIndex()
+		// After the commit the remaining stance pass needs stage1-triage.json,
+		// never the frozen read payload. Remove it now rather than waiting for S6.
+		cp.removeStage1Snapshot()
 	} else {
 		stanceUnits = nil
 		committed = false
@@ -1063,16 +1373,29 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		c.txf.reset()
 		c.St.AbortTxn()
 	}
+	// Idempotent fallback for the early-error paths: release ledger leases
+	// while the lock is still held (the success path already released before
+	// Publish). This keeps the acquire/release lock contract in every branch.
+	releaseLedgersOnce()
 	// Flush the event batch and release c.St.Lock() BEFORE memguard.Reclaim so
 	// transient batch/persistence buffers are collectible, serving readers are not
 	// stalled by GC/FreeOSMemory, and memguard headroom converges before stance runs.
 	_ = c.St.EndEventBatch()
 	c.St.Unlock()
 	stLocked = false
-	memguard.Reclaim("daily")
+	if c.CommitPhaseObserver != nil {
+		c.CommitPhaseObserver("unlocked", "")
+	}
+	// Post-commit convergence must not be swallowed by the ordinary reclaim
+	// cooldown; this critical phase also applies the tighter down-hysteresis.
+	memguard.ReclaimCritical("daily:post_commit")
+	if c.CommitPhaseObserver != nil {
+		c.CommitPhaseObserver("post_commit_reclaim", "")
+	}
 	if err != nil {
 		return run, err
 	}
+	c.logPostStageMemory(day, "S5")
 	if c.DailyStageHook != nil {
 		c.DailyStageHook(DailyStageS5)
 	}
@@ -1146,6 +1469,7 @@ func (c *Curator) dailyStancePhase(ctx context.Context, day string, stanceUnits 
 		return
 	}
 	cp.complete(DailyStageS6)
+	c.logPostStageMemory(day, "S6")
 	cp.finish()
 }
 
@@ -1295,6 +1619,11 @@ type known struct {
 }
 
 func (c *Curator) knownEntities(ctx context.Context) *known {
+	k, _ := c.knownEntitiesWithBudget(ctx)
+	return k
+}
+
+func (c *Curator) knownEntitiesWithBudget(ctx context.Context) (*known, error) {
 	k7 := entry.On(c.St.S.Switches, entry.K7WorldFacts)
 	k7group := entry.On(c.St.S.Switches, entry.K7GroupByProject)
 	var contacts []string
@@ -1304,12 +1633,17 @@ func (c *Curator) knownEntities(ctx context.Context) *known {
 		}
 	}
 	slices.Sort(contacts)
-	return c.fetchKnownEntities(ctx, k7, k7group, contacts)
+	return c.fetchKnownEntitiesWithBudget(ctx, k7, k7group, contacts)
 }
 
 // fetchKnownEntities populates a known-entity table via KB RPCs without reading c.St.S,
 // so callers can invoke it lock-free before acquiring a short store lock.
 func (c *Curator) fetchKnownEntities(ctx context.Context, k7, k7group bool, contacts []string) *known {
+	k, _ := c.fetchKnownEntitiesWithBudget(ctx, k7, k7group, contacts)
+	return k
+}
+
+func (c *Curator) fetchKnownEntitiesWithBudget(ctx context.Context, k7, k7group bool, contacts []string) (*known, error) {
 	k := &known{
 		people:   map[string]string{},
 		projects: map[string]string{},
@@ -1329,23 +1663,34 @@ func (c *Curator) fetchKnownEntities(ctx context.Context, k7, k7group bool, cont
 		// carry the aliases this table needs. A cold cache still resolves missing or changed projects with
 		// bounded concurrency, while a warm cache and a resumed pass issue no per-project Gets.
 		if ctx.Err() != nil {
-			return k
+			return k, ctx.Err()
 		}
-		if es, err := c.src(ctx).List(ctx, "people"); err == nil {
+		es, listErr := c.src(ctx).List(ctx, "people")
+		if ctx.Err() != nil {
+			return k, ctx.Err()
+		}
+		if errors.Is(listErr, ErrDailyStage1ReadTimeout) {
+			return k, listErr
+		}
+		if listErr == nil {
 			for _, e := range es {
 				if ctx.Err() != nil {
-					return k
+					return k, ctx.Err()
 				}
 				k.people[e.ID] = e.Name
 				index(e.Name, "people/"+e.ID)
 			}
 		}
 		if ctx.Err() != nil {
-			return k
+			return k, ctx.Err()
 		}
-		for i, p := range c.kbProjects(ctx) {
+		projects, perr := c.kbProjectsWithBudget(ctx)
+		if perr != nil {
+			return k, perr
+		}
+		for i, p := range projects {
 			if i%32 == 0 && ctx.Err() != nil {
-				return k
+				return k, ctx.Err()
 			}
 			if p.ID == "" {
 				continue
@@ -1380,7 +1725,13 @@ func (c *Curator) fetchKnownEntities(ctx context.Context, k7, k7group bool, cont
 	if c.Src != nil && ctx.Err() == nil {
 		k.weak = c.speakerOwner(ctx).Weak
 	}
-	return k
+	if ctx.Err() != nil {
+		return k, ctx.Err()
+	}
+	if err := stage1TrackerErr(ctx); err != nil {
+		return k, err
+	}
+	return k, nil
 }
 
 // digestRequest builds the daily call for one unit and its ledger key. It is the one place the request is made:
@@ -1392,7 +1743,7 @@ func (c *Curator) digestRequest(b *graph.Builder, u *Unit, d triage.Decision, ow
 }
 
 func (c *Curator) digestRequestWithLexicon(b *graph.Builder, u *Unit, d triage.Decision, owner []string, k *known, sharedLexicon *string) (model.Request, string) {
-	return c.digestRequestWithLexiconAndLedger(b, u, d, owner, k, sharedLexicon, nil)
+	return c.digestRequestWithLexiconAndLedger(b, u, d, owner, k, sharedLexicon, nil, "")
 }
 
 // digestReqSnapshot captures the state-derived inputs needed to construct one daily model request
@@ -1407,7 +1758,7 @@ type digestReqSnapshot struct {
 	lexicon    string
 }
 
-func (c *Curator) digestRequestWithLexiconAndLedger(b *graph.Builder, u *Unit, d triage.Decision, owner []string, k *known, sharedLexicon, sharedLedger *string) (model.Request, string) {
+func (c *Curator) digestRequestWithLexiconAndLedger(b *graph.Builder, u *Unit, d triage.Decision, owner []string, k *known, sharedLexicon, sharedLedger *string, stageLang string) (model.Request, string) {
 	// Reuse the mtime+size-cached digest: every part of every admitted unit used to re-read and
 	// re-unmarshal ledger-state.json here, hundreds of times per daily pass.
 	// Stage 2 passes a pre-Stage-2 digest snapshot so earlier units (or concurrent fast passes)
@@ -1433,9 +1784,13 @@ func (c *Curator) digestRequestWithLexiconAndLedger(b *graph.Builder, u *Unit, d
 		regTypes = b.Reg.Types
 		regPreds = b.Reg.List()
 	}
+	lang := stageLang
+	if lang == "" {
+		lang = c.language()
+	}
 	return buildDigestRequest(digestReqSnapshot{
 		cfg:        c.Config(),
-		lang:       c.language(),
+		lang:       lang,
 		regTypes:   regTypes,
 		regPreds:   regPreds,
 		provenance: unitProvenance(u, c.state()),
@@ -1860,10 +2215,10 @@ func (c *Curator) digestWithTrack(ctx context.Context, m model.Model, b *graph.B
 }
 
 func (c *Curator) digestWithTrackAndLexicon(ctx context.Context, m model.Model, b *graph.Builder, u *Unit, d triage.Decision, part string, owner []string, k *known, run *store.Run, recTrack *recordingDigestTrack, sharedLexicon *string) error {
-	return c.digestWithTrackLexiconAndKey(ctx, m, b, u, d, part, owner, k, run, recTrack, sharedLexicon, nil, "", false, false, nil, false)
+	return c.digestWithTrackLexiconAndKey(ctx, m, b, u, d, part, owner, k, run, recTrack, sharedLexicon, nil, "", "", false, false, nil, false)
 }
 
-func (c *Curator) digestWithTrackLexiconAndKey(ctx context.Context, m model.Model, b *graph.Builder, u *Unit, d triage.Decision, part string, owner []string, k *known, run *store.Run, recTrack *recordingDigestTrack, sharedLexicon, sharedLedger *string, matchedKey string, missingAlreadyCounted, unparsedAlreadyCounted bool, cachedOut *[]dailyCachedPart, multipleUnits bool) error {
+func (c *Curator) digestWithTrackLexiconAndKey(ctx context.Context, m model.Model, b *graph.Builder, u *Unit, d triage.Decision, part string, owner []string, k *known, run *store.Run, recTrack *recordingDigestTrack, sharedLexicon, sharedLedger *string, matchedKey, stageLang string, missingAlreadyCounted, unparsedAlreadyCounted bool, cachedOut *[]dailyCachedPart, multipleUnits bool) error {
 	countedMissing := missingAlreadyCounted
 	countedUnparsed := unparsedAlreadyCounted
 	if matchedKey != "" {
@@ -1889,7 +2244,7 @@ func (c *Curator) digestWithTrackLexiconAndKey(ctx context.Context, m model.Mode
 			}
 		}
 	}
-	req, key := c.digestRequestWithLexiconAndLedger(b, u, d, owner, k, sharedLexicon, sharedLedger)
+	req, key := c.digestRequestWithLexiconAndLedger(b, u, d, owner, k, sharedLexicon, sharedLedger, stageLang)
 	req.CacheSystem = model.BatchCache("daily", multipleUnits)
 	cached, doneOK, doneErr := c.St.DoneGet(key)
 	if doneErr != nil {
@@ -2080,7 +2435,7 @@ func (c *Curator) ingestWithTrack(b *graph.Builder, u *Unit, d triage.Decision, 
 
 	standaloneRec := false
 	if recTrack == nil && isRecordingUnit(u) {
-		recTrack = c.beginRecordingDigest(context.Background(), u)
+		recTrack, _ = c.beginRecordingDigest(context.Background(), nil, nil, u, false)
 		standaloneRec = true
 	}
 	prevEntries := snapshotEntries(c.St.S)
@@ -3652,9 +4007,15 @@ func isRecordingUnit(u *Unit) bool {
 	return speaker.IsAllDayRecording(speakerUnit(u))
 }
 
-func (c *Curator) beginRecordingDigest(ctx context.Context, u *Unit) *recordingDigestTrack {
+func (c *Curator) beginRecordingDigest(ctx context.Context, recIdx **soleRecordingIndex, targetRefs map[string]struct{}, u *Unit, checkPause bool) (*recordingDigestTrack, error) {
 	recID := strings.TrimPrefix(u.Ref, "recordings/")
-	ver := c.recordingVersion(ctx, u, recID)
+	ver, verr := c.recordingVersion(ctx, u, recID)
+	if verr != nil {
+		return nil, verr
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	unit := *u
 	if unit.Entity == "" {
 		unit.Entity = "recordings"
@@ -3675,7 +4036,10 @@ func (c *Curator) beginRecordingDigest(ctx context.Context, u *Unit) *recordingD
 	if c.St != nil && c.St.S != nil {
 		hasPriorDone, _ = c.St.DoneHasChat(u.Ref, "daily")
 	}
-	prior := c.soleRecordingCandidates(u.Ref, ver, upgraded || dirty, hasPriorDone)
+	prior, err := c.soleRecordingCandidates(ctx, recIdx, targetRefs, checkPause, u.Ref, ver, upgraded || dirty, hasPriorDone)
+	if err != nil {
+		return nil, err
+	}
 	return &recordingDigestTrack{
 		ref:         u.Ref,
 		recID:       recID,
@@ -3683,10 +4047,10 @@ func (c *Curator) beginRecordingDigest(ctx context.Context, u *Unit) *recordingD
 		ver:         ver,
 		prior:       prior,
 		observedIDs: map[string]bool{},
-	}
+	}, nil
 }
 
-func (c *Curator) recordingVersion(ctx context.Context, u *Unit, recID string) recordingVersionInfo {
+func (c *Curator) recordingVersion(ctx context.Context, u *Unit, recID string) (recordingVersionInfo, error) {
 	var ver recordingVersionInfo
 	if u != nil {
 		if s := strings.TrimSpace(u.CurrRev); s != "" {
@@ -3702,7 +4066,14 @@ func (c *Curator) recordingVersion(ctx context.Context, u *Unit, recID string) r
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		if detail, err := c.src(ctx).Get(ctx, "recordings", recID); err == nil {
+		detail, gerr := c.src(ctx).Get(ctx, "recordings", recID)
+		if ctx.Err() != nil {
+			return ver, ctx.Err()
+		}
+		if errors.Is(gerr, ErrDailyStage1ReadTimeout) {
+			return ver, gerr
+		}
+		if gerr == nil {
 			sig, mv := RecordingVersionSig(detail)
 			if ver.MinutesVersion == 0 && mv > 0 {
 				ver.MinutesVersion = mv
@@ -3724,7 +4095,7 @@ func (c *Curator) recordingVersion(ctx context.Context, u *Unit, recID string) r
 	if ver.MinutesVersion == 0 && ver.SourceRev != "" {
 		ver.MinutesVersion = parseMinutesVersionFromRev(ver.SourceRev)
 	}
-	return ver
+	return ver, nil
 }
 
 func parseMinutesVersionFromRev(rev string) int {
@@ -3739,67 +4110,185 @@ func parseMinutesVersionFromRev(rev string) int {
 	return n
 }
 
-// soleRecordingCandidates returns pre-existing live world/people Candidate entries backed solely by older versions
-// of recRef. Multi-source, Stable, Pinned, Seed, or user-owned entries are never eligible for auto-retirement.
-func (c *Curator) soleRecordingCandidates(recRef string, ver recordingVersionInfo, dirty, hasPriorDone bool) []*entry.Entry {
-	if c == nil || c.St == nil || c.St.S == nil {
-		return nil
+type soleRecIndexedEntry struct {
+	id     string
+	isCold bool
+	ev     []entry.Evidence
+}
+
+// soleRecordingIndex maps a single-source recording ref to pre-existing live
+// world/people Candidate entries backed solely by that ref. Built lazily at
+// most once per daily pass so recording units never trigger O(recordings) cold
+// scans.
+type soleRecordingIndex struct {
+	byRef map[string][]soleRecIndexedEntry
+}
+
+func soleRecordingEvidenceRef(e *entry.Entry, evList []entry.Evidence) (string, bool) {
+	if e == nil || e.Deleted || e.Status != entry.Candidate {
+		return "", false
 	}
-	matches := func(e *entry.Entry) bool {
-		if e == nil || e.Deleted || e.Status != entry.Candidate {
+	if e.Facet != entry.World && e.Facet != entry.People {
+		return "", false
+	}
+	if entry.IsTrueUserOwned(e) || e.Pinned || e.Origin == entry.Seed || len(evList) == 0 {
+		return "", false
+	}
+	ref := evList[0].Ref
+	if ref == "" {
+		return "", false
+	}
+	for _, ev := range evList[1:] {
+		if ev.Ref != ref {
+			return "", false
+		}
+	}
+	return ref, true
+}
+
+func soleRecordingEvidenceMatches(evList []entry.Evidence, recRef string, ver recordingVersionInfo, dirty, hasPriorDone bool) bool {
+	if len(evList) == 0 {
+		return false
+	}
+	for _, ev := range evList {
+		if ev.Ref != recRef {
 			return false
 		}
-		if e.Facet != entry.World && e.Facet != entry.People {
-			return false
-		}
-		evList := c.St.S.EntryEvidence(e)
-		if entry.IsTrueUserOwned(e) || e.Pinned || e.Origin == entry.Seed || len(evList) == 0 {
-			return false
-		}
-		for _, ev := range evList {
-			if ev.Ref != recRef {
+		switch {
+		case ver.MinutesVersion > 0:
+			if ev.MinutesVersion > ver.MinutesVersion {
+				return false
+			} else if ev.MinutesVersion == ver.MinutesVersion &&
+				(ver.SourceRev == "" || ev.SourceRev == "" || ev.SourceRev == ver.SourceRev) {
 				return false
 			}
-			switch {
-			case ver.MinutesVersion > 0:
-				if ev.MinutesVersion > ver.MinutesVersion {
-					return false
-				} else if ev.MinutesVersion == ver.MinutesVersion &&
-					(ver.SourceRev == "" || ev.SourceRev == "" || ev.SourceRev == ver.SourceRev) {
-					return false
-				}
-			case ver.SourceRev != "":
-				if ev.SourceRev == ver.SourceRev {
-					return false
-				}
-			case dirty || hasPriorDone:
-				// Recording flagged dirty or previously digested with different content.
-			default:
+		case ver.SourceRev != "":
+			if ev.SourceRev == ver.SourceRev {
 				return false
 			}
+		case dirty || hasPriorDone:
+			// Recording flagged dirty or previously digested with different content.
+		default:
+			return false
 		}
-		return true
 	}
+	return true
+}
+
+func (c *Curator) buildSoleRecordingIndex(ctx context.Context, checkPause bool, targetRefs map[string]struct{}) (*soleRecordingIndex, error) {
+	if err := c.dailyLoopCheckNow(ctx, checkPause); err != nil {
+		return nil, err
+	}
+	idx := &soleRecordingIndex{byRef: map[string][]soleRecIndexedEntry{}}
+	if len(targetRefs) == 0 {
+		return idx, nil
+	}
+	steps := 0
 	if c.St.HasColdTier() && !c.St.ColdLoaded() {
-		coldHits := map[string]bool{}
-		_ = c.St.S.StreamColdEntries(true, func(e *entry.Entry) error {
-			if matches(e) {
-				coldHits[e.ID] = true
+		if err := c.St.S.StreamColdEntries(true, func(e *entry.Entry) error {
+			if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+				return err
+			}
+			if e == nil || e.Deleted || e.Status != entry.Candidate || (e.Facet != entry.World && e.Facet != entry.People) {
+				return nil
+			}
+			evList := c.St.S.EntryEvidence(e)
+			if ref, ok := soleRecordingEvidenceRef(e, evList); ok {
+				if _, want := targetRefs[ref]; want {
+					idx.byRef[ref] = append(idx.byRef[ref], soleRecIndexedEntry{id: e.ID, isCold: true, ev: evList})
+				}
 			}
 			return nil
-		})
-		if len(coldHits) > 0 {
-			_, _ = c.St.FaultInBatch(coldHits)
+		}); err != nil {
+			return nil, err
 		}
 	}
-	var out []*entry.Entry
 	for _, id := range sortedKeys(c.St.S.Entries) {
+		if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+			return nil, err
+		}
 		e := c.St.S.Entries[id]
-		if matches(e) {
+		if e == nil || e.Deleted || e.Status != entry.Candidate || (e.Facet != entry.World && e.Facet != entry.People) {
+			continue
+		}
+		evList := c.St.S.EntryEvidence(e)
+		if ref, ok := soleRecordingEvidenceRef(e, evList); ok {
+			if _, want := targetRefs[ref]; want {
+				idx.byRef[ref] = append(idx.byRef[ref], soleRecIndexedEntry{id: e.ID, isCold: false})
+			}
+		}
+	}
+	for ref := range idx.byRef {
+		slices.SortFunc(idx.byRef[ref], func(a, b soleRecIndexedEntry) int {
+			return strings.Compare(a.id, b.id)
+		})
+	}
+	return idx, c.dailyLoopCheckNow(ctx, checkPause)
+}
+
+// soleRecordingCandidates returns pre-existing live world/people Candidate entries backed solely by older versions
+// of recRef. Multi-source, Stable, Pinned, Seed, or user-owned entries are never eligible for auto-retirement.
+func (c *Curator) soleRecordingCandidates(ctx context.Context, idxPtr **soleRecordingIndex, targetRefs map[string]struct{}, checkPause bool, recRef string, ver recordingVersionInfo, dirty, hasPriorDone bool) ([]*entry.Entry, error) {
+	if c == nil || c.St == nil || c.St.S == nil {
+		return nil, nil
+	}
+	// Early gate: when there is no version signal and neither dirty nor prior Done,
+	// the matcher can never match any entry, so avoid scanning altogether.
+	if ver.MinutesVersion == 0 && ver.SourceRev == "" && !dirty && !hasPriorDone {
+		return nil, nil
+	}
+	var idx *soleRecordingIndex
+	if idxPtr != nil {
+		idx = *idxPtr
+	}
+	if idx == nil {
+		refs := targetRefs
+		if len(refs) == 0 {
+			refs = map[string]struct{}{recRef: {}}
+		}
+		var err error
+		idx, err = c.buildSoleRecordingIndex(ctx, checkPause, refs)
+		if err != nil {
+			return nil, err
+		}
+		if idxPtr != nil {
+			*idxPtr = idx
+		}
+	}
+	items := idx.byRef[recRef]
+	if len(items) == 0 {
+		return nil, nil
+	}
+	var coldHits map[string]bool
+	for _, it := range items {
+		if it.isCold && c.St.S.Entries[it.id] == nil && soleRecordingEvidenceMatches(it.ev, recRef, ver, dirty, hasPriorDone) {
+			if coldHits == nil {
+				coldHits = map[string]bool{}
+			}
+			coldHits[it.id] = true
+		}
+	}
+	if len(coldHits) > 0 {
+		_, _ = c.St.FaultInBatch(coldHits)
+	}
+	var out []*entry.Entry
+	seen := make(map[string]struct{}, len(items))
+	for _, it := range items {
+		if _, dup := seen[it.id]; dup {
+			continue
+		}
+		seen[it.id] = struct{}{}
+		e := c.St.S.Entries[it.id]
+		if e == nil {
+			continue
+		}
+		evList := c.St.S.EntryEvidence(e)
+		if ref, ok := soleRecordingEvidenceRef(e, evList); ok && ref == recRef &&
+			soleRecordingEvidenceMatches(evList, recRef, ver, dirty, hasPriorDone) {
 			out = append(out, e)
 		}
 	}
-	return out
+	return out, nil
 }
 
 func (c *Curator) stampAndTrackRecordingEntries(tr *recordingDigestTrack, touched map[string]bool, runID string) {

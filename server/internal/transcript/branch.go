@@ -788,7 +788,7 @@ func (t *Tail) Settle(meta *Meta) bool {
 	meta.TurnOpen, meta.TurnClosed = replay.TurnOpen, replay.TurnClosed
 	meta.turnEndedAt, meta.turnEndSeq, meta.turnEndLine = replay.turnEndedAt, replay.turnEndSeq, replay.turnEndLine
 	meta.localTurn, meta.beforeLocal = replay.localTurn, replay.beforeLocal
-	meta.LastTurnWake, meta.ModelFallback = replay.LastTurnWake, replay.ModelFallback
+	meta.LastTurnWake, meta.ModelFallback, meta.QuietEnd = replay.LastTurnWake, replay.ModelFallback, replay.QuietEnd
 	meta.turnWorked, meta.turnProgress, meta.turnSucceeded = replay.turnWorked, replay.turnProgress, replay.turnSucceeded
 	meta.turnErrorCounted, meta.upstreamStreakReset = replay.turnErrorCounted, replay.upstreamStreakReset
 	meta.UpstreamErrorStreak, meta.upstreamErrorLines = replay.UpstreamErrorStreak, replay.upstreamErrorLines
@@ -979,6 +979,9 @@ func (f *File) branchToken() string {
 	}
 	token := ""
 	roots := len(f.tree.roots)
+	if f.wasReset() {
+		roots++
+	}
 	for from := range f.tree.cuts {
 		if !f.tree.roots[from] {
 			roots++ // its lines are not read yet: the token does not move when they are

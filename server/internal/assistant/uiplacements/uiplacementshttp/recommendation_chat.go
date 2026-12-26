@@ -226,6 +226,7 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 				web("core/message.rewind-fork", hidden),
 				// "+ Add to outline" (#38708): opt-in, so an upgrade shows nothing new until the owner places it.
 				web("core/message.add-to-outline", hidden),
+				hostedPlacement("core/message.react", hidden, "web", "android"),
 				hostedPlacement("core/message.delete", more, "web", "android", "ios"),
 				hostedPlacement("core/message.select-messages", hidden, "android", "ios"),
 				hostedPlacement("core/message.export-image", hidden, "android"),
@@ -365,7 +366,7 @@ func presentationRecommendation(public assistantwire.UIPlacementRecommendation, 
 		}
 		rec.EntryChoices = append(rec.EntryChoices, choice)
 	}
-	sidebarVariants := []assistantwire.UIPlacementVariantID{"three-column", "default", "compact"}
+	sidebarVariants := []assistantwire.UIPlacementVariantID{"default", "compact", "three-column"}
 	for _, scope := range []assistantwire.UIPlacementScope{"web:regular", "web:compact"} {
 		rec.VariantChoices = append(rec.VariantChoices, assistantwire.UIPlacementVariantChoices{
 			Scope:    scope,
@@ -424,6 +425,14 @@ func presentationRecommendation(public assistantwire.UIPlacementRecommendation, 
 		} else {
 			rec.Baseline = append(rec.Baseline, composer, footer, sidebarHeader, sidebarFooter)
 		}
+	}
+	harmonySidebarVariants := []assistantwire.UIPlacementVariantID{"default", "three-column"}
+	for _, scope := range []assistantwire.UIPlacementScope{"harmony:compact", "harmony:regular"} {
+		rec.VariantChoices = append(rec.VariantChoices, assistantwire.UIPlacementVariantChoices{
+			Scope:    scope,
+			RegionID: "core/navigation.sidebar-conversations",
+			Variants: harmonySidebarVariants,
+		})
 	}
 	for _, scope := range []assistantwire.UIPlacementScope{
 		"android:compact", "android:regular", "harmony:compact", "harmony:regular", "ios:compact", "ios:regular",

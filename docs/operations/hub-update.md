@@ -164,14 +164,14 @@ The [deployment script](../../scripts/deploy/deploy.sh) writes the local deploym
 
 ### Runner nodes and Hub self-update
 
-During a blue-green Hub switch, sessions on a remote resident node (`node_update: true`)
-that explicitly announces the optional `node_runner_v1` capability do not block Hub self-update,
-including when automatic node updates are enabled. A deploying computer still blocks. Local
-nodes, ephemeral nodes, missing capabilities and non-slot restarts keep their existing policy.
-This does not authorize a node hot update: that separately requires `node_hot_update_v1`.
-There is no protocol-floor change; older hubs ignore the optional capability and newer hubs
-keep the conservative behavior for older nodes.
+The [Hub restart check](../../server/internal/hub/updateprogram/switch_idle.go) skips sessions on remote nodes
+that advertise `session_host_v1` with a positive protocol version. The sessions survive a Hub restart even if
+the node cannot update itself. Older nodes advertising `node_runner_v1` get that exemption only for a remote
+resident node (`node_update: true`) during a blue-green switch. A Hub-only slot switch has additional exemptions
+for remote resident nodes and terminals hosted by herdr, Herdr App or Orca.
 
+A planned Edge switch checks native activity separately. Updating the node binary itself follows the
+[node handover rules](node-update.md#hot-update).
 
 ## Automatic private Hub releases
 
@@ -412,7 +412,11 @@ Ordinary automatic/manual updates wait for the shared Hub idle check before back
 working turns, conversations awaiting blocking user input, and active redeploys can hold the update.
 Non-waiting `ask_user` cards and persistent exact owner-action proposal cards alone do not hold it;
 running turns, blocked terminals and other approvals still do.
+A computer whose terminal app is not running, or not installed, has no terminals to wait for; one whose terminal app
+runs but cannot be asked (no answer, no permission, a truncated reply) has not confirmed that it is idle and holds the update.
 A manual attempt stops waiting after two hours; it does not force a restart at that deadline.
+When only computers were in the way at that deadline, the message names the computer and the reason instead of saying
+the assistant and Agents were busy.
 Choosing **Update now** explicitly bypasses this Hub wait and can interrupt local or connection-owned
 conversations. Independent remote resident-node conversations can survive a Hub reconnection.
 The idle check is not a lock against new turns: a turn starting during the subsequent backup/switch
@@ -1078,6 +1082,7 @@ The binary gets three more `-X` variables (`cmd/personad`):
   only its own edition's manifest and refuses one of the other edition, so a core-only hub never installs the full
   build and a full hub never the core-only one ([core-install.md](core-install.md), "Updates stay core-only").
 - `ancestors`: all commits reachable from this commit (`git rev-list <commit>`), the first 6 bytes of each, sorted, then base64 ("no regression").
+- `supersedes`: optional list of `{"version", "commit"}` stable release pins this candidate was verified to continue across an off-main release branch (#41294). `ancestors` stays faithful to `git rev-list` and is never edited; this field only lets a hub accept a strictly newer stable release whose exact running pin commit is attested here. `personad release manifest` writes it from the explicit, repeatable `--supersedes <version>=<full-commit>` flag (the release owner supplies the verified tag peel; normal releases omit it), and `release verify` checks the list. The same explicit list is the only opt-in exception for `release check-next` (`--version` and `--supersedes`); with no list, check-next keeps the strict ancestor gate unchanged. `scripts/release/publish.sh` and `core_edition.sh` forward the list from the release plan's `supersedes` array or `PERSONA_RELEASE_SUPERSEDES`; both default to empty and never guess pins. See "No regression" below for the checks and the fail-closed cases. Older hubs ignore the field.
 - `programs`: programs published together with personad that the hub runs alongside (`update.ProgramNames`:
   `persona-hub` and `persona-manager`, [../server/server.md](../server/server.md) ("Programs")):
   `{"persona-manager": {"linux-amd64": {name, size, sha256, binary_sha256}, …}}`. Old hubs ignore this field
@@ -1155,6 +1160,12 @@ Comparing only build numbers can go backwards: a directly deployed hub runs comm
   the chance that a commit not in the list happens to collide with some prefix is about 10^-10 at ten thousand commits.
 - **Cannot confirm counts as not satisfied**: the binary has no recorded commit (old deploy scripts), it has uncommitted changes (`-dirty`), the commit is too short, the manifest has no `ancestors` (old `publish.sh`), or it cannot be read.
   A direct deploy from a PR branch that is later squash-merged into `main` cannot be confirmed either (the merge produces a different commit): the next deploy from `main` or a manual update fixes it.
+- **Off-main stable release pins (#41294)**: a formal stable train can be peeled from a release branch whose pin commit is not an ancestor of the next train (the v0.25.0 pin `6db17b5` is absent from the v0.26.0 `ancestors` even though the equivalent product change is present). Git reachability must stay faithful, so the publisher names the continued pins in `supersedes`. `update.Build.Hold` accepts the upgrade only when all of these hold:
+  - the running build is an official `release` build with a stable `X.Y.Z` version and a full clean commit, and the candidate is a stable-channel (`release` or absent) manifest;
+  - the candidate version is strictly greater and its build number is larger (a downgrade or same-version republish is not accepted);
+  - every `supersedes` entry has a stable version older than the candidate and a full 40-hex commit, with no duplicate version or commit;
+  - one entry is exactly the running commit and its version is the running release prefix (case-insensitive hex).
+  `update.Build.Hold` performs this check together with the ancestry list. Beta or prerelease channels, development/`master`/direct-deploy versions, unknown or dirty builds, missing or corrupt `ancestors`, malformed or mismatched `supersedes`, and unrelated commits all keep `latest.held`. The field is advisory to older hubs, which ignore it; published release assets are not rewritten. Manual **Update Hub** remains available as before.
 - **When not satisfied**:
   - It is not installed automatically. The App still says a new version is available, also when automatic updates are on; Settings › hub shows the reason (`latest.held`), and manual **Update Hub** can still be tapped;
   - The update history gets one "not installed automatically" entry per new version (`result: held`) with the reason, e.g. "新版本（提交 b2b2b2b2）不包含这个 hub 正在运行的提交 d4d4d4d4" ("the new version (commit b2b2b2b2) does not contain commit d4d4d4d4 that this hub is running"; text emitted by the hub).
@@ -1795,5 +1806,5 @@ The private publication and Hub-only session policies are described in "Automati
 
 ### Runner handover during node updates
 
-The optional hot-update node contract is described in [node-update.md](node-update.md)
-("Capability-gated Runner handover"). It does not enable fleet-wide idle bypass for legacy nodes.
+See [session host handover](node-update.md#session-host-handover) for current nodes and
+[capability-gated Runner handover](node-update.md#capability-gated-runner-handover) for older nodes.

@@ -930,6 +930,18 @@ internal class AssistantSettingsState(
         )
     }
 
+    suspend fun setAgentReplyWakeDefault(mode: String): Boolean {
+        val config = state.value.config ?: return false
+        val was = config.agentReplyWakeDefault ?: return false
+        if (was == mode || mode !in AssistantGovernanceBounds.REPLY_WAKE_DEFAULTS) return false
+        return updateGovernanceConfig(
+            optimistic = { it.copy(agentReplyWakeDefault = mode) },
+            rollback = { it.copy(agentReplyWakeDefault = was) },
+            update = AssistantConfigUpdate(agentReplyWakeDefault = mode),
+            verify = { it.agentReplyWakeDefault == null || it.agentReplyWakeDefault == mode },
+        )
+    }
+
     suspend fun setTaskLessons(on: Boolean, expectedOwner: String? = null): Boolean {
         val config = state.value.config ?: return false
         val was = config.taskLessons ?: return false

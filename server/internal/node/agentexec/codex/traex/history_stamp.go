@@ -16,12 +16,9 @@ var historyRevisions = struct {
 	byDB map[string]historyRevisionCache
 }{byDB: map[string]historyRevisionCache{}}
 
-// QuerySQLite reads rows from a SQLite database into into.
-type QuerySQLite func(ctx context.Context, db, query string, into any) error
-
 // HistoryStamp reads all threads' small projection markers once per DB/WAL change, including changes to active turn
 // state. A missing revision or failed read keeps the whole database stamp so older schemas still refresh their history.
-func HistoryStamp(db, thread, stamp string, query QuerySQLite) string {
+func HistoryStamp(db, thread, stamp string, query func(ctx context.Context, db, query string, into any) error) string {
 	historyRevisions.Lock()
 	defer historyRevisions.Unlock()
 	c, ok := historyRevisions.byDB[db]

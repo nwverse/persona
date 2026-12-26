@@ -23,6 +23,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 
+/** Where an execution permission row is shown; blocked copy follows the surface the owner is reading. */
+enum class ExecutionPermissionSurface { Plan, Decision }
+
 /**
  * Shared Agent permission UX copy and confirmation box used across Chat decisions, Tasks kernel detail,
  * batch plan previews, and Settings. Uses only [Tokens] and [PersonaTheme] design values.
@@ -79,13 +82,95 @@ object AgentPermissionCopy {
         }
     }
 
-    fun blockedReasonText(reason: String?, res: Resources): String? {
+    fun blockedReasonText(
+        reason: String?,
+        res: Resources,
+        unverifiedCause: String? = null,
+        machine: String? = null,
+        launcher: String? = null,
+        surface: ExecutionPermissionSurface = ExecutionPermissionSurface.Plan,
+    ): String? {
         val raw = reason?.trim()?.takeIf(String::isNotEmpty) ?: return null
         return when (raw) {
             "readonly" -> res.getString(R.string.designsystem_perm_reason_readonly)
             "unsupported" -> res.getString(R.string.designsystem_perm_reason_unsupported)
             "blocked_dependency" -> res.getString(R.string.designsystem_perm_reason_blocked_dependency)
+            "unverified" -> unverifiedReasonText(unverifiedCause, machine, launcher, res, surface)
             else -> res.getString(R.string.designsystem_perm_reason_generic, raw)
+        }
+    }
+
+    /** Plain owner-facing reason why an unverified row could not be checked, by the hub's unverified cause. */
+    fun unverifiedReasonText(
+        cause: String?,
+        machine: String?,
+        launcher: String?,
+        res: Resources,
+        surface: ExecutionPermissionSurface = ExecutionPermissionSurface.Plan,
+    ): String {
+        val machineName = machine?.trim()?.takeIf(String::isNotEmpty)
+        val launcherName = launcher?.trim()?.takeIf(String::isNotEmpty)
+        return when (cause?.trim()) {
+            "agent_unknown" -> if (launcherName != null) {
+                res.getString(R.string.designsystem_perm_reason_unverified_agent_unknown, launcherName)
+            } else {
+                res.getString(R.string.designsystem_perm_reason_unverified_agent_unknown_any)
+            }
+            "agent_settings" -> res.getString(R.string.designsystem_perm_reason_unverified_agent_settings)
+            "computer_offline" -> if (machineName != null) {
+                res.getString(R.string.designsystem_perm_reason_unverified_offline, machineName)
+            } else {
+                res.getString(R.string.designsystem_perm_reason_unverified)
+            }
+            "target_unresolved" -> res.getString(R.string.designsystem_perm_reason_unverified_target)
+            "card_outdated" -> res.getString(R.string.designsystem_perm_reason_unverified_card_outdated)
+            else -> when {
+                surface == ExecutionPermissionSurface.Decision ->
+                    res.getString(R.string.designsystem_perm_reason_unverified_refresh)
+                machineName != null ->
+                    res.getString(R.string.designsystem_perm_reason_unverified_machine, machineName)
+                else -> res.getString(R.string.designsystem_perm_reason_unverified)
+            }
+        }
+    }
+
+    /** Plain owner-facing explanation for a row the owner may confirm even though it could not be verified. */
+    fun unverifiedConfirmableReasonText(machine: String?, res: Resources): String {
+        val machineName = machine?.trim()?.takeIf(String::isNotEmpty)
+        return if (machineName != null) {
+            res.getString(R.string.designsystem_perm_reason_unverified_machine, machineName)
+        } else {
+            res.getString(R.string.designsystem_perm_reason_unverified)
+        }
+    }
+
+    /** Plain owner-facing next step when an unverified row cannot be confirmed as it stands; null when a card has none. */
+    fun unverifiedNextText(
+        cause: String?,
+        res: Resources,
+        surface: ExecutionPermissionSurface = ExecutionPermissionSurface.Plan,
+    ): String? = when (cause?.trim()) {
+        "agent_unknown" -> if (surface == ExecutionPermissionSurface.Decision) {
+            res.getString(R.string.designsystem_perm_reason_unverified_next_agent_unknown_decision)
+        } else {
+            res.getString(R.string.designsystem_perm_reason_unverified_next_agent_unknown)
+        }
+        "agent_settings" -> res.getString(R.string.designsystem_perm_reason_unverified_next_agent_settings)
+        "computer_offline" -> if (surface == ExecutionPermissionSurface.Decision) {
+            res.getString(R.string.designsystem_perm_reason_unverified_next_offline_decision)
+        } else {
+            res.getString(R.string.designsystem_perm_reason_unverified_next_offline)
+        }
+        "target_unresolved" -> if (surface == ExecutionPermissionSurface.Decision) {
+            res.getString(R.string.designsystem_perm_reason_unverified_next_target_decision)
+        } else {
+            res.getString(R.string.designsystem_perm_reason_unverified_next_target)
+        }
+        "card_outdated" -> res.getString(R.string.designsystem_perm_reason_unverified_next_card_outdated)
+        else -> if (surface == ExecutionPermissionSurface.Decision) {
+            null
+        } else {
+            res.getString(R.string.designsystem_perm_reason_unverified_next_target)
         }
     }
 
@@ -125,13 +210,92 @@ object AgentPermissionCopy {
     }
 
     @Composable
-    fun blockedReasonText(reason: String?): String? {
+    fun blockedReasonText(
+        reason: String?,
+        unverifiedCause: String? = null,
+        machine: String? = null,
+        launcher: String? = null,
+        surface: ExecutionPermissionSurface = ExecutionPermissionSurface.Plan,
+    ): String? {
         val raw = reason?.trim()?.takeIf(String::isNotEmpty) ?: return null
         return when (raw) {
             "readonly" -> stringResource(R.string.designsystem_perm_reason_readonly)
             "unsupported" -> stringResource(R.string.designsystem_perm_reason_unsupported)
             "blocked_dependency" -> stringResource(R.string.designsystem_perm_reason_blocked_dependency)
+            "unverified" -> unverifiedReasonText(unverifiedCause, machine, launcher, surface)
             else -> stringResource(R.string.designsystem_perm_reason_generic, raw)
+        }
+    }
+
+    @Composable
+    fun unverifiedReasonText(
+        cause: String?,
+        machine: String?,
+        launcher: String?,
+        surface: ExecutionPermissionSurface = ExecutionPermissionSurface.Plan,
+    ): String {
+        val machineName = machine?.trim()?.takeIf(String::isNotEmpty)
+        val launcherName = launcher?.trim()?.takeIf(String::isNotEmpty)
+        return when (cause?.trim()) {
+            "agent_unknown" -> if (launcherName != null) {
+                stringResource(R.string.designsystem_perm_reason_unverified_agent_unknown, launcherName)
+            } else {
+                stringResource(R.string.designsystem_perm_reason_unverified_agent_unknown_any)
+            }
+            "agent_settings" -> stringResource(R.string.designsystem_perm_reason_unverified_agent_settings)
+            "computer_offline" -> if (machineName != null) {
+                stringResource(R.string.designsystem_perm_reason_unverified_offline, machineName)
+            } else {
+                stringResource(R.string.designsystem_perm_reason_unverified)
+            }
+            "target_unresolved" -> stringResource(R.string.designsystem_perm_reason_unverified_target)
+            "card_outdated" -> stringResource(R.string.designsystem_perm_reason_unverified_card_outdated)
+            else -> when {
+                surface == ExecutionPermissionSurface.Decision ->
+                    stringResource(R.string.designsystem_perm_reason_unverified_refresh)
+                machineName != null ->
+                    stringResource(R.string.designsystem_perm_reason_unverified_machine, machineName)
+                else -> stringResource(R.string.designsystem_perm_reason_unverified)
+            }
+        }
+    }
+
+    @Composable
+    fun unverifiedConfirmableReasonText(machine: String?): String {
+        val machineName = machine?.trim()?.takeIf(String::isNotEmpty)
+        return if (machineName != null) {
+            stringResource(R.string.designsystem_perm_reason_unverified_machine, machineName)
+        } else {
+            stringResource(R.string.designsystem_perm_reason_unverified)
+        }
+    }
+
+    @Composable
+    fun unverifiedNextText(
+        cause: String?,
+        surface: ExecutionPermissionSurface = ExecutionPermissionSurface.Plan,
+    ): String? = when (cause?.trim()) {
+        "agent_unknown" -> if (surface == ExecutionPermissionSurface.Decision) {
+            stringResource(R.string.designsystem_perm_reason_unverified_next_agent_unknown_decision)
+        } else {
+            stringResource(R.string.designsystem_perm_reason_unverified_next_agent_unknown)
+        }
+        "agent_settings" -> stringResource(R.string.designsystem_perm_reason_unverified_next_agent_settings)
+        "computer_offline" -> if (surface == ExecutionPermissionSurface.Decision) {
+            stringResource(R.string.designsystem_perm_reason_unverified_next_offline_decision)
+        } else {
+            stringResource(R.string.designsystem_perm_reason_unverified_next_offline)
+        }
+        "target_unresolved" -> if (surface == ExecutionPermissionSurface.Decision) {
+            stringResource(R.string.designsystem_perm_reason_unverified_next_target_decision)
+        } else {
+            stringResource(R.string.designsystem_perm_reason_unverified_next_target)
+        }
+        "card_outdated" -> stringResource(R.string.designsystem_perm_reason_unverified_next_card_outdated)
+        else -> if (surface == ExecutionPermissionSurface.Decision) {
+            null
+        } else {
+            stringResource(R.string.designsystem_perm_reason_unverified_next_target)
         }
     }
 }
@@ -147,18 +311,56 @@ data class ExecutionPermissionChoice(
     val reason: String?,
     val overrideMode: String?,
     val revision: String?,
+    /** Permission mode requested by the plan row; the mode an owner confirmation starts with. */
+    val requestedMode: String = "",
+    /** Display name of the target computer, when known, for plain unverified explanations. */
+    val machineName: String? = null,
+    /** Launcher or runtime name, when known, for plain unverified explanations. */
+    val launcher: String? = null,
+    /** The hub's unverified cause code, rendered only through plain owner-facing copy. */
+    val unverifiedCause: String? = null,
+    /** True only for a non-blank revision of a row the hub explicitly marked owner_confirmable. */
+    val ownerConfirmable: Boolean = false,
+    /** True when the owner confirmed this row on the current preview revision. */
+    val ownerConfirmed: Boolean = false,
+    /** Where this row is shown, choosing the plain next-step copy that fits its surface. */
+    val surface: ExecutionPermissionSurface = ExecutionPermissionSurface.Plan,
 ) {
+    /** True only for an unverified row marked owner-confirmable that names a requested mode to start with. */
+    val isOwnerConfirmableRow: Boolean
+        get() = reason?.trim() == "unverified" && ownerConfirmable && requestedMode.isNotBlank()
+
+    /** True only when an owner-confirmable row with a requested mode was confirmed by the owner. */
+    val isOwnerConfirmedRow: Boolean
+        get() = isOwnerConfirmableRow && ownerConfirmed
+
     val selectedMode: String
-        get() = overrideMode?.takeIf(String::isNotBlank) ?: effectiveMode.ifBlank { "default" }
+        get() {
+            overrideMode?.takeIf(String::isNotBlank)?.let { return it }
+            if (isOwnerConfirmedRow) {
+                return requestedMode.takeIf(String::isNotBlank) ?: effectiveMode.ifBlank { "default" }
+            }
+            return effectiveMode.ifBlank { "default" }
+        }
 
     val canFallbackToDefault: Boolean
         get() = reason == "unsupported" && allowedModes == listOf("default")
 
+    /** A confirmed owner row is ready at its requested mode; every other blocking reason stays blocked. */
     val isBlocked: Boolean
-        get() = !reason.isNullOrBlank() && !(canFallbackToDefault && overrideMode == "default")
+        get() = !reason.isNullOrBlank() && !(canFallbackToDefault && overrideMode == "default") &&
+            !isOwnerConfirmedRow
 
     val isAdjusted: Boolean
-        get() = !overrideMode.isNullOrBlank() && overrideMode != effectiveMode
+        get() {
+            val override = overrideMode?.takeIf(String::isNotBlank) ?: return false
+            val base = if (isOwnerConfirmedRow) {
+                requestedMode.takeIf(String::isNotBlank) ?: effectiveMode.ifBlank { "default" }
+            } else {
+                effectiveMode
+            }
+            return override != base
+        }
 
     val canAdjust: Boolean
         get() = allowedModes.distinct().size > 1
@@ -176,7 +378,7 @@ fun formatExecutionRuntimeLine(
     machineName?.trim()?.takeIf(String::isNotEmpty),
     host?.trim()?.takeIf(String::isNotEmpty),
     (agent?.trim()?.takeIf(String::isNotEmpty) ?: launcher?.trim()?.takeIf(String::isNotEmpty)),
-).distinct().joinToString(" · ").ifBlank { null }
+).distinct().joinToString(" \u00b7 ").ifBlank { null }
 
 /**
  * Inline confirmation box detailing the resolved role, runtime, workspace, permission mode, source,
@@ -190,6 +392,8 @@ fun ExecutionPermissionBox(
     onSelectMode: (String?) -> Unit,
     modifier: Modifier = Modifier,
     testTagPrefix: String = "execution-permission",
+    onConfirm: (() -> Unit)? = null,
+    onCancel: (() -> Unit)? = null,
 ) {
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
@@ -289,14 +493,82 @@ fun ExecutionPermissionBox(
                     }
                 }
             }
-            if (choice.isBlocked) {
-                AgentPermissionCopy.blockedReasonText(choice.reason)?.let { reason ->
+            val unverified = choice.reason?.trim() == "unverified"
+            val confirmable = choice.isOwnerConfirmableRow
+            val confirmed = choice.isOwnerConfirmedRow
+            if (confirmed) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
+                ) {
+                    Text(
+                        stringResource(
+                            R.string.designsystem_perm_confirmed,
+                            AgentPermissionCopy.modeLabel(choice.requestedMode.ifBlank { choice.selectedMode }),
+                        ),
+                        modifier = Modifier.weight(1f).testTag("$testTagPrefix-confirmed"),
+                        style = type.caption,
+                        color = palette.ink2,
+                    )
+                    if (onCancel != null) {
+                        JButton(
+                            text = stringResource(R.string.designsystem_perm_confirm_undo),
+                            onClick = onCancel,
+                            kind = JButtonKind.Quiet,
+                            size = JButtonSize.Small,
+                            enabled = enabled,
+                            modifier = Modifier.testTag("$testTagPrefix-confirm-undo"),
+                        )
+                    }
+                }
+            } else if (choice.isBlocked) {
+                val blockedText = if (confirmable) {
+                    AgentPermissionCopy.unverifiedConfirmableReasonText(choice.machineName)
+                } else {
+                    AgentPermissionCopy.blockedReasonText(
+                        choice.reason,
+                        choice.unverifiedCause,
+                        choice.machineName,
+                        choice.launcher,
+                        choice.surface,
+                    )
+                }
+                blockedText?.let { reason ->
                     Text(
                         reason,
                         modifier = Modifier.testTag("$testTagPrefix-blocked"),
                         style = type.caption,
                         color = palette.danger.text,
                     )
+                }
+                if (unverified) {
+                    if (confirmable && onConfirm != null) {
+                        Text(
+                            stringResource(R.string.designsystem_perm_confirm_hint),
+                            modifier = Modifier.testTag("$testTagPrefix-confirm-hint"),
+                            style = type.caption,
+                            color = palette.ink2,
+                        )
+                        val mode = AgentPermissionCopy.modeLabel(choice.requestedMode.ifBlank { choice.selectedMode })
+                        JButton(
+                            text = stringResource(R.string.designsystem_perm_confirm_action, mode),
+                            onClick = onConfirm,
+                            enabled = enabled,
+                            kind = JButtonKind.Secondary,
+                            size = JButtonSize.Small,
+                            modifier = Modifier.testTag("$testTagPrefix-confirm"),
+                        )
+                    } else {
+                        AgentPermissionCopy.unverifiedNextText(choice.unverifiedCause, choice.surface)?.let { next ->
+                            Text(
+                                next,
+                                modifier = Modifier.testTag("$testTagPrefix-next"),
+                                style = type.caption,
+                                color = palette.ink3,
+                            )
+                        }
+                    }
                 }
                 if (choice.canFallbackToDefault) {
                     JButton(

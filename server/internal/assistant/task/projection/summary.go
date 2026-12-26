@@ -17,6 +17,19 @@ import (
 func Summary(manager assistantwire.TaskManagerID, facts *todoview.Facts, view assistantwire.TodoSummary,
 	wait *assistantwire.TodoWait, gate bool,
 ) assistantwire.TaskSummary {
+	return summary(manager, facts, view, wait, gate, time.Time{})
+}
+
+// SummaryAt is Summary with the decision freshness group worked out at now on the summary wire.
+func SummaryAt(manager assistantwire.TaskManagerID, facts *todoview.Facts, view assistantwire.TodoSummary,
+	wait *assistantwire.TodoWait, gate bool, now time.Time,
+) assistantwire.TaskSummary {
+	return summary(manager, facts, view, wait, gate, now)
+}
+
+func summary(manager assistantwire.TaskManagerID, facts *todoview.Facts, view assistantwire.TodoSummary,
+	wait *assistantwire.TodoWait, gate bool, now time.Time,
+) assistantwire.TaskSummary {
 	phase := phaseOf(facts, view)
 	task := assistantwire.TaskSummary{
 		ID: assistantwire.TaskID(facts.ID), Manager: manager, Title: assistantwire.TaskTitle(facts.Title),
@@ -26,6 +39,8 @@ func Summary(manager assistantwire.TaskManagerID, facts *todoview.Facts, view as
 		SeenAt: utcPtr(facts.SeenAt), PartOf: assistantwire.TaskID(facts.PartOf),
 		EffectiveDirectionID:   wireids.ConversationID(facts.EffectiveDirectionID),
 		EffectiveDirectionName: facts.EffectiveDirectionName,
+		Origin:                 wireids.ConversationID(facts.Origin),
+		Supervisor:             supervisorOf(facts),
 		AskPending:             facts.Ask != nil,
 		Quiet:                  facts.Quiet,
 		Priority:               priorityOf(facts.Priority),
@@ -47,7 +62,20 @@ func Summary(manager assistantwire.TaskManagerID, facts *todoview.Facts, view as
 	case assistantwire.CoreTaskPhaseNeedsYou:
 		task.Needs = needsOf(view)
 	}
+	if !now.IsZero() {
+		if group, reason, ok := todoview.DecisionFreshnessAt(facts, now); ok {
+			task.Freshness, task.FreshnessReason = string(group), reason
+		}
+	}
 	return task
+}
+
+// supervisorOf reports the conversation supervising the task, or the empty id when none does.
+func supervisorOf(facts *todoview.Facts) wireids.ConversationID {
+	if facts.Supervision == nil {
+		return ""
+	}
+	return wireids.ConversationID(facts.Supervision.Supervisor)
 }
 
 // WithoutEffectiveDirections returns summary with the board-resolved direction pair removed. The Core list route

@@ -113,10 +113,10 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 		// the one pushed, timed from this start. One nothing takes up is pushed below, as a usage limit (doneAlert).
 		return
 	}
-	if ok && !sess.Assistant && sess.Status != proto.StatusWorking {
+	if ok && !sess.Assistant && sess.Status != proto.StatusWorking && !sess.QuietEnd() { // a turn with nothing to say came to nothing
 		s.kbAgentDone(machine, sess)
 	}
-	start, seen := s.turnsBook().StartOf(machine+"/"+id), sess.Archived || agentState(sess, s.seenAt(machine, id)) == proto.StateIdle
+	start, seen := s.turnsBook().StartOf(machine+"/"+id), sess.Archived || sess.QuietEnd() || agentState(sess, s.seenAt(machine, id)) == proto.StateIdle
 	if ok && !donealert.CompletionChild(sess) {
 		receiptSuppressed := s.muted(machine, id) || seen || s.quietSession(machine, id) || s.meetingHooks().JustMeNow(machine, id) ||
 			s.isInboxAgent(id) || s.channelAnsweredPush(id) || s.isAside(context.Background(), id) || chatBridgeFinish(sess) ||
@@ -213,7 +213,7 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	if assistantwire.SupervisedFinish(sess, !end.hold.At.IsZero()) {
 		return
 	}
-	if s.quietBackgroundReply(machine, sess) {
+	if s.conversationAttention().SilentReaction(context.Background(), machine, sess) || s.quietBackgroundReply(machine, sess) {
 		return
 	}
 	if s.fleet.stopSigs.FinishedDuplicate(machine, sess) {

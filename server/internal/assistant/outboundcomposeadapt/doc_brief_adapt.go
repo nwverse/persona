@@ -24,12 +24,6 @@ const (
 	docMaxPreSendWarnings  = 8
 )
 
-// docBriefModeHost is an optional narrow capability satisfied by assistant's outboundComposeHost
-// without expanding outboundcomposeadapt.Host's locked 4-method surface.
-type docBriefModeHost interface {
-	DocBriefMode(ctx context.Context) outboundcompose.Mode
-}
-
 // DocBriefRequest is an immutable input for Component.PrepareControlledDoc / RunProposalDecisionBrief
 // with zero exported struct fields.
 type DocBriefRequest struct {
@@ -306,13 +300,10 @@ func (c *Component) DocWriteLedger() *DocWriteLedger {
 }
 
 func (c *Component) docBriefMode(ctx context.Context) outboundcompose.Mode {
-	if c == nil || c.host == nil {
+	if c == nil || c.docPolicy == nil {
 		return outboundcompose.ModeOff
 	}
-	if h, ok := c.host.(docBriefModeHost); ok {
-		return outboundcompose.NormalizeMode(h.DocBriefMode(ctx))
-	}
-	return outboundcompose.ModeOff
+	return outboundcompose.NormalizeMode(c.docPolicy.DocBriefMode(ctx))
 }
 
 // RecordNodeDocWrite extracts `/open-apis/docx/...` and `/open-apis/doc/...` write operations from

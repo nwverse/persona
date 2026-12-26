@@ -26,6 +26,8 @@ type scriptScope struct {
 	Owner       string
 	Consumer    string
 	AllowManual bool
+	// Omit the zero value so existing reviewed bytes and grants remain valid.
+	EventSource string `json:",omitempty"`
 	Program     proto.ScheduledScript
 }
 
@@ -36,6 +38,9 @@ func (s scriptScope) valid() bool {
 		}
 	}
 	if s.Manager == "" || s.TaskID == "" || s.Definition == "" || s.Generation == 0 || !s.Program.Valid() {
+		return false
+	}
+	if s.EventSource != "" && (s.Program.Output != proto.ScriptJSON || !proto.ValidScriptEventSource(s.EventSource)) {
 		return false
 	}
 	if s.Program.Output == proto.ScriptExitOnly {

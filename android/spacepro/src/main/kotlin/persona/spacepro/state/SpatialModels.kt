@@ -474,6 +474,7 @@ enum class SpatialTerminalControlState {
     Unknown,
     Starting,
     Active,
+    Fitted,
     Busy,
     TakenOver,
     Unsupported,
@@ -491,6 +492,8 @@ data class TerminalSnapshot(
     val cursorCol: Int? = null,
     val controlState: SpatialTerminalControlState = SpatialTerminalControlState.Unknown,
     val controlError: String? = null,
+    // P2-03(R25): Unwrapped logical lines for clipboard export so visual wrapping never splits URL credentials.
+    val copyLines: List<String>? = null,
 )
 
 sealed interface PairingStatus {
@@ -1363,6 +1366,9 @@ data class SpatialUiState(
     val pairingTokenInput: String = "",
     val pairingStatus: PairingStatus = PairingStatus.Idle,
     val pendingPairLinkConfirmation: String? = null,
+    val pendingPairLinkResetsRoster: Boolean = false,
+    val pendingPairLinkRetriesSave: Boolean = false,
+    val pendingPairLinkPromptEpoch: Long = 0L,
     val bannerNotice: String? = null,
     val approvalReceipt: SpatialApprovalReceipt? = null,
     val overviewWindowOpen: Boolean = false,

@@ -15,13 +15,14 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/healthtell"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/collabwire"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/extension/hostmodule"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/recordinghost"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 type LocalBus interface {
@@ -42,7 +43,7 @@ type SecretFill interface {
 
 type Recording interface {
 	ServeSocket(http.ResponseWriter, *http.Request)
-	RecordingCapture() recordinghost.Capture
+	RecordingCapture() recordingwire.Capture
 }
 
 type Assistant interface {
@@ -84,7 +85,8 @@ func (peers *Peers) NewExtensions(opts extmgr.Options, bus LocalBus, assistant A
 	opts.DispatchCollabTurn = assistant.DispatchCollabTurn
 	opts.Ask, opts.AskPrepared = assistant.AskCard, assistant.AskPreparedCard
 	opts.SecretFillReady, opts.ApproveSecretFill = assistant.SecretFillReady, assistant.ApproveSecretFill
-	opts.AssistantSocket, opts.RecordingCapture = assistant.ServeSocket, assistant.RecordingCapture
+	opts.AssistantSocket = assistant.ServeSocket
+	opts.RecordingCapture = func() any { return assistant.RecordingCapture() }
 	if bridge, ok := assistant.(interface{ RecordingBridge() any }); ok {
 		opts.RecordingBridge = bridge.RecordingBridge
 	}
@@ -97,6 +99,15 @@ func (peers *Peers) NewExtensions(opts extmgr.Options, bus LocalBus, assistant A
 		if store, ok := opts.Store.(healthhost.OwnershipStore); ok {
 			opts.ClaimedModule = healthhost.ClaimedModule(store)
 		}
+	}
+	var healthManager *extmgr.Manager
+	if opts.ClaimedModule != nil {
+		managerID := opts.ManagerID
+		if managerID == "" {
+			managerID = assistantwire.AssistantID
+		}
+		healthSource := &healthMigrationManagerForwarder{current: &healthManager}
+		opts.ClaimMigration = newHealthClaimMigrationService(managerID, opts.Store, healthSource)
 	}
 	// The Health builtin-space policy is composed here; extmgr itself stays domain-neutral. The Manager is created
 	// after the closures, so the policy binds to the live Manager through this forwarder.
@@ -122,7 +133,8 @@ func (peers *Peers) NewExtensions(opts extmgr.Options, bus LocalBus, assistant A
 		}
 		return healthSpace.Admit(ctx, extensionID, toolID, call, binding)
 	}
-	host := extmgr.New(opts)
+	healthManager = extmgr.New(opts)
+	host := healthManager
 	healthSpace = healthtell.NewSpacePolicy(host)
 	peers.host.Store(&generation{host, host.Run})
 	return host

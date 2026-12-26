@@ -140,6 +140,9 @@ func TestIrreversibleAskTodoClosedByItsAskerTakesConfirmation(t *testing.T) {
 	if e.todoOpen(id) {
 		t.Fatal("still open though allowed")
 	}
+	if w := e.mustApp(http.MethodGet, "/api/v1/todos/"+id, ""); strings.Contains(w.Body.String(), `"done_by":"asker_closed"`) {
+		t.Fatalf("owner-confirmed close was recorded as asker_closed: %s", w.Body)
+	}
 	time.Sleep(100 * time.Millisecond) // sleep-ok: a dropped notice dispatched in the background would have gone by now
 	if got := e.hub.told("c1x1x1"); len(got) != 0 {
 		t.Fatalf("the asker was told %q", got)
@@ -294,4 +297,100 @@ func TestAskTodoDecisionAfterTheAskerCloseStillGoes(t *testing.T) {
 	waitFor(t, "the owner's late answer in the conversation", func() bool {
 		return strings.Contains(strings.Join(e.hub.told("c1x1x1"), "\n"), "Merge")
 	})
+}
+
+const askOutwardArgs = `{"why_owner":"visible_to_others","prior_decision":"none","new_context":"an ad-group reply is ready","questions":[{"question":"Reply to the ad group?","header":"Reply","recommend":"Reply","options":[{"label":"Reply","description":"send the draft"},{"label":"Wait","description":"hold it"}]}]}`
+
+// An outward question is soft-protected: its asker may retire it directly only after 24h with a non-empty evidence
+// reason; closing executes no outward action, writes done_by=asker_closed and keeps the reason, and never asks the
+// owner on the phone for a 15-minute permission card.
+func TestOutwardAskTodoDirectCloseNeedsReasonAndAge(t *testing.T) {
+	e := newAskerEnv(t)
+	id := e.askTodoOf(askOutwardArgs)
+	call := func(reason string) (string, bool) {
+		args := `{"id":"` + id + `"}`
+		if reason != "" {
+			args = `{"id":"` + id + `","reason":"` + reason + `"}`
+		}
+		res := e.s.Tool(context.Background(), assistant.ToolCall{Name: "todo_complete", MachineID: "server", SessionID: "c1x1x1", Arguments: json.RawMessage(args)})
+		text := ""
+		if len(res.Content) > 0 {
+			text = res.Content[0].Text
+		}
+		return text, res.IsError
+	}
+	if text, isErr := call(""); !isErr || !strings.Contains(text, "reason") {
+		t.Fatalf("outward close without reason = %q (error=%v), want a reason error", text, isErr)
+	}
+	// Under 24h the cardless direct close is not allowed, but the close falls back to the old owner card instead
+	// of failing: a genuine close (for example, the owner answered in the chat) must still be possible.
+	declined := false
+	testkit.Go(t, func() {
+		card := e.hub.nextCard(t)
+		if card.ToolName != "todo_complete" || card.DecisionClass != proto.DecisionIrreversible {
+			t.Errorf("under-24h outward close card = %+v, want irreversible todo_complete card", card)
+		}
+		raw, _ := json.Marshal(proto.Resolution{Allow: &declined})
+		if _, err := e.s.Action(context.Background(), assistant.Action{Op: "answer", InteractionID: card.ID, Answer: raw}); err != nil {
+			t.Errorf("answer card: %v", err)
+		}
+	})
+	if text, isErr := call("checked the ad group, already handled"); isErr || !strings.Contains(text, "declined") {
+		t.Fatalf("outward close under 24h = %q (error=%v), want owner card / declined", text, isErr)
+	}
+	if !e.todoOpen(id) {
+		t.Fatal("the rejected outward close changed the to-do")
+	}
+	if len(e.hub.told("c1x1x1")) != 0 {
+		t.Fatalf("the rejected outward close told the asker %q", e.hub.told("c1x1x1"))
+	}
+}
+
+// An asker close persists the asker actor and the verified reason; it is not a user decision.
+func TestAskTodoAskerClosePersistsActorAndReason(t *testing.T) {
+	e := newAskerDBEnv(t)
+	id := e.askTodoOf(askTodoArgs)
+	res := e.s.Tool(context.Background(), assistant.ToolCall{Name: "todo_complete", MachineID: "server", SessionID: "c1x1x1",
+		Arguments: json.RawMessage(`{"id":"` + id + `","reason":"user answered in this chat"}`)})
+	if res.IsError || !strings.Contains(res.Content[0].Text, "Completed: ") {
+		t.Fatalf("asker close with reason: %+v", res)
+	}
+	w := e.mustApp(http.MethodGet, "/api/v1/todos/"+id, "")
+	var body struct {
+		Todo struct {
+			DoneAt     *time.Time `json:"done_at"`
+			DoneBy     string     `json:"done_by"`
+			DoneReason string     `json:"done_reason"`
+		} `json:"todo"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode todo: %v (%s)", err, w.Body)
+	}
+	if body.Todo.DoneAt == nil || body.Todo.DoneBy != "asker_closed" || body.Todo.DoneReason != "user answered in this chat" {
+		t.Fatalf("closed ask = %+v, want done_by asker_closed with reason", body.Todo)
+	}
+}
+
+// The asking conversation can find its question to-dos through todo_list(conversation_id) and read
+// their conversation/source/protection metadata through todo_get.
+func TestAskTodoVisibleInTodoListAndTodoGetForAsker(t *testing.T) {
+	e := newAskerEnv(t)
+	id := e.askTodoOf(askTodoArgs)
+	call := func(name, args string) string {
+		e.t.Helper()
+		res := e.s.Tool(context.Background(), assistant.ToolCall{Name: name, MachineID: "server", SessionID: "c1x1x1", Arguments: json.RawMessage(args)})
+		if res.IsError || len(res.Content) == 0 {
+			e.t.Fatalf("%s failed: %+v", name, res)
+		}
+		return res.Content[0].Text
+	}
+	if list := call("todo_list", `{"conversation_id":"c1x1x1"}`); !strings.Contains(list, id) {
+		t.Fatalf("todo_list(conversation_id) = %q, want ask todo %s", list, id)
+	}
+	got := call("todo_get", `{"id":"`+id+`"}`)
+	for _, want := range []string{"ask conversation: c1x1x1", "ask source:"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("todo_get ask metadata missing %q:\n%s", want, got)
+		}
+	}
 }

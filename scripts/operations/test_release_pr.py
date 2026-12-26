@@ -198,6 +198,25 @@ class ReleasePRTests(unittest.TestCase):
                     self.assertFalse(release.feature_subject(subject))
                     self.assertEqual(release.stable_version("v0.9.1", [subject]), "0.9.2")
 
+    def test_schedule_version_accepts_a_non_ancestor_release_pin(self):
+        # The scheduler supplies the peeled stable tag or beta-manifest commit.
+        # Version selection compares source identity and subjects only; Git
+        # reachability belongs to candidate selection and must not be assumed here.
+        with patch.object(release, "tags", return_value={}):
+            self.assertEqual(
+                release.schedule_version(
+                    "nwverse/persona", "release", "v0.9.1", COMMIT, OTHER,
+                    ["feat: a main-only feature"],
+                ),
+                "0.10.0",
+            )
+            self.assertEqual(
+                release.schedule_version(
+                    "nwverse/persona", "beta", "v0.9.1", COMMIT, OTHER, [],
+                ),
+                "0.9.1-beta.1",
+            )
+
 
     def test_scheduled_bridge_tracks_client_floors_and_each_database_minimum(self):
         policy = dict(release.BOOTSTRAP_POLICY, recommended_bridge="v0.9.1")
@@ -663,6 +682,39 @@ class ReleasePRTests(unittest.TestCase):
                 with self.subTest(drift=drift), patch.object(release, "stable_baseline", return_value=drift), \
                         self.assertRaises(release.ReleaseError):
                     release.check_baseline(plan)
+
+    def test_publication_plan_preserves_supersedes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plan.json"
+            descriptor = {
+                "version": "0.9.2", "channel": "release", "commit": COMMIT, "bridge": "self",
+                "supersedes": ["0.9.1=" + OTHER],
+            }
+            with patch.object(release, "stable_baseline", return_value=("v0.9.1", OTHER, b"previous")), \
+                    patch.object(release, "snapshot", return_value=b"candidate"):
+                plan = release.publication_plan(path, "example/project", descriptor,
+                                                202612151200, 7, OTHER, "c" * 40)
+            self.assertEqual(plan["supersedes"], ["0.9.1=" + OTHER])
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["supersedes"], ["0.9.1=" + OTHER])
+            # A leading v is accepted and preserved verbatim.
+            descriptor["supersedes"] = ["v0.9.1=" + OTHER]
+            with patch.object(release, "stable_baseline", return_value=("v0.9.1", OTHER, b"previous")), \
+                    patch.object(release, "snapshot", return_value=b"candidate"):
+                release.publication_plan(path, "example/project", descriptor,
+                                         202612151200, 7, OTHER, "c" * 40)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["supersedes"], ["v0.9.1=" + OTHER])
+
+    def test_publication_plan_rejects_invalid_supersedes(self):
+        for value, channel, version in [
+            (["0.9.2=" + OTHER], "release", "0.9.2"),  # not older
+            (["0.9.1=short"], "release", "0.9.2"),    # bad commit
+            ("0.9.1=" + OTHER, "release", "0.9.2"),  # not a list
+            (["0.9.1=" + OTHER], "beta", "0.9.2-beta.1"),
+        ]:
+            with self.assertRaises(release.ReleaseError):
+                release.validate_supersedes(value, channel, version)
+        self.assertEqual(release.validate_supersedes([], "release", "0.9.2"), [])
+        self.assertEqual(release.validate_supersedes(None, "release", "0.9.2"), [])
 
     def test_restore_signed_manifest_reuses_notes_and_rejects_swapped_policy_or_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:

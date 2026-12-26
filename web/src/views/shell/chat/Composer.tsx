@@ -32,6 +32,7 @@ import { lazyPage } from "../../../lib/lazy-page";
 import { onDemand } from "../../../lib/on-demand";
 import { enterSends, hasFinePointer, PHONE, useMedia } from "../../../lib/viewport";
 import { focusTaken } from "../../../lib/dock-focus";
+import { overlayAbove } from "../../../lib/overlay-open";
 import { useComposition } from "../../../lib/ime";
 import { COMPACT_COMPOSER, COMPOSER_LINES, lineCount, offersExpand } from "../../chat/composer-grow";
 import type { FollowUpDeliveryMode, FollowUpOverride } from "../../chat/follow-up-delivery";
@@ -40,7 +41,7 @@ import { FollowUpModeToggle, type FollowUpModeToggleProps } from "../../chat/Fol
 import { INPUT_MAX } from "../../chat/dock";
 import { ComposerStagedArea } from "../../chat/ComposerStagedArea";
 import { imageLimitsFor, MAX_PICTURE_SOURCE, pictureBudget, pictureRoom } from "../../../lib/image-limits";
-import { filesBusy, getComposerFiles, readyFiles, removeFile, restoreFiles, splitFileTags, takeReadyFiles, useComposerFiles, withFiles } from "../../../lib/composer-file-drafts";
+import { filesBusy, getComposerFiles, isComposerFileBusy, readyFiles, removeFile, restoreFiles, splitFileTags, takeReadyFiles, useComposerFiles, withFiles } from "../../../lib/composer-file-drafts";
 import {
   attachmentPictures,
   canMarkUp,
@@ -315,7 +316,7 @@ function ComposerBody({
   const quotes = useQuotes(draftKey).list;
   // files picked for this conversation (lib/composer-files.ts, #8361): tiles above the input, uploading or there
   const files = useComposerFiles(draftKey);
-  const uploading = files.some((f) => f.state === "waiting" || f.state === "uploading");
+  const uploading = files.some(isComposerFileBusy);
   const filesReady = files.some((f) => f.file);
   const pastedBlocks = useComposerPasted(editingPrompt ? null : draftKey);
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
@@ -1075,7 +1076,7 @@ function ComposerBody({
     offered: Boolean(onEditLastMessage),
     busy: Boolean(working || needsYou || disabled || blocked || loadingDraft),
     holds: Boolean(draft || pastedBlocks.length || hasAttachments || contexts.length || quotes.length),
-    menu: Boolean(slashOpen || mOpen || history.searching || imageExpanded || document.querySelector("[role=dialog],[role=menu]")),
+    menu: Boolean(slashOpen || mOpen || history.searching || imageExpanded || overlayAbove(box.current)),
   });
 
   const replaceAtCaret = (insert: InlineDocument, at: MentionToken | null, space = false) => {
@@ -1844,14 +1845,14 @@ function ComposerBody({
                 return;
               }
             }
-            if (e.key === "Escape" && imageExpanded && !innerOverlay && !document.querySelector("[role=dialog],[role=menu]")) {
+            if (e.key === "Escape" && imageExpanded && !innerOverlay && !overlayAbove(box.current)) {
               if (!stageHandle.current) {
                 stop();
                 closeImagePreview();
               }
               return;
             }
-            if (e.key === "Escape" && !innerOverlay && !dictating && !document.querySelector("[role=dialog],[role=menu]") && history.dismissOnEscape(e)) return;
+            if (e.key === "Escape" && !innerOverlay && !dictating && !overlayAbove(box.current) && history.dismissOnEscape(e)) return;
             if (e.key === "Escape" && onEditLastMessage && escapeCountsForEdit(e, editBox())) {
               stop();
               const now = performance.now();
@@ -1959,7 +1960,7 @@ function ComposerBody({
             ))}
           </div>
         )}
-        <div data-composer-toolbar data-dictating={dictating || undefined} className={cx("flex min-w-0 flex-nowrap items-center gap-1 [@media(pointer:coarse)]:gap-2", dictating && "[&>*:not([data-dictation-control])]:!hidden")}>
+        <div data-composer-toolbar data-dictating={dictating || undefined} className={cx("flex min-w-0 flex-nowrap items-center", dictating && "[&>*:not([data-dictation-control])]:!hidden")}>
           <input
             ref={fileInput}
             type="file"

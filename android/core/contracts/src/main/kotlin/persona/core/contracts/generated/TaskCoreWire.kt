@@ -377,6 +377,16 @@ data class TaskSummary(
      */
     val needs: CoreTaskNeeds? = null,
     /**
+     * Server-owned decision freshness group for an open owner decision: current or recheck
+     * (assistantwire.DecisionFreshness). Absent on closed or non-decision rows and from older managers; clients fall
+     * back to their local rule.
+     */
+    val freshness: String? = null,
+    /**
+     * Stable reason code behind freshness (needs_recheck_age, source_expired, lifecycle_state, aged).
+     */
+    @SerialName("freshness_reason") val freshnessReason: String? = null,
+    /**
      * The collaboration-role pipeline projection while that Labs switch is on; absent while it is off.
      */
     @SerialName("role_pipeline") val rolePipeline: RolePipelineSummary? = null,
@@ -419,6 +429,16 @@ data class TaskSummary(
      * The label of effective_direction_id from the owner's direction settings; absent when no label is known.
      */
     @SerialName("effective_direction_name") val effectiveDirectionName: String? = null,
+    /**
+     * The conversation that started the task, when it has one. Absent for a task started outside a conversation and
+     * from an older manager.
+     */
+    val origin: ConversationID? = null,
+    /**
+     * The conversation supervising the task, when one is set. Absent for an unsupervised task and from an older
+     * manager.
+     */
+    val supervisor: ConversationID? = null,
     /**
      * Whether the task currently has an open ask awaiting the owner.
      */

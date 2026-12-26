@@ -86,7 +86,6 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     "configuration-kb-topic-tree-topic_tree",
     "configuration-assistant-health-strength-atlas-health_strength_atlas",
     "configuration-terminal-local-output-local_output",
-    "configuration-sidebar-derived-nav-derived_nav",
     "health-main-chat-lab",
   ]],
   ["devices", { category: "devices" }, ["devices", "browser-extension"]],

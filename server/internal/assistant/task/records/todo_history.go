@@ -16,6 +16,20 @@ type TodoReader interface {
 
 var _ TodoReader = (*db.DB)(nil)
 
+type headerOnlyCtxKey struct{}
+
+// WithHeaderOnly marks a read context so cold closed rows use only their in-memory
+// headers and skip TodoDetailsByID database lookups.
+func WithHeaderOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, headerOnlyCtxKey{}, true)
+}
+
+// HeaderOnly reports whether ctx skips cold closed TodoDetailsByID hydration.
+func HeaderOnly(ctx context.Context) bool {
+	on, _ := ctx.Value(headerOnlyCtxKey{}).(bool)
+	return on
+}
+
 // TodoHistory keeps only the identifiers of closed rows whose details are
 // absent from the book. The book lock protects membership, never database I/O.
 type TodoHistory[T any] struct {
@@ -92,6 +106,9 @@ func (h *TodoHistory[T]) VisitHandoffs(fn func(parentID string, v *T)) {
 
 func (h *TodoHistory[T]) Cold(id string) bool { return h != nil && h.cold[id] }
 
+// HasCold reports whether any closed row currently relies on cold detail hydration.
+func (h *TodoHistory[T]) HasCold() bool { return h != nil && len(h.cold) > 0 }
+
 // RowWritten also covers metadata-only writes that did not need the old
 // ledger. Keep it retrievable but never restore notes over a committed edit.
 func (h *TodoHistory[T]) RowWritten(id string, hasLedger bool) {
@@ -134,7 +151,7 @@ func (h *TodoHistory[T]) load(ctx context.Context, reader TodoReader, ids []stri
 // BatchLocked preselects only cold candidates. On return the caller holds
 // the same read lock, and must apply the result to current rows only.
 func (h *TodoHistory[T]) BatchLocked(ctx context.Context, mu *sync.RWMutex, selected map[string]bool, keep func(string) bool, tx ...TodoReader) (map[string]*todoDetail[T], error) {
-	if h == nil || len(h.cold) == 0 {
+	if h == nil || len(h.cold) == 0 || HeaderOnly(ctx) {
 		return nil, nil
 	}
 	scan := h.cold

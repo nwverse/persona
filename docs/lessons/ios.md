@@ -620,6 +620,17 @@ after `/assistant/directions/tree` replaced the tree entry and intermittently re
 Merge newly announced fallback rows with the held tree rows, and let the tree win per direction. Test the inverted order
 with a gated FakeHub response: a fixed sleep makes this race look random and misses the actual state transition.
 
+## A message's words do not say whether it arrived (2026-12-25, #41383)
+
+The outbox took a line with the same words for a message's own copy. That lost messages: one written offline, one whose
+request failed after an older line had taken its bubble, one sent in the first seconds of an outage. Only the hub's receipt
+says what became of an id, and "no answer" is not "no such id". Retry read a failed check (`try?` gave nil) as "never seen",
+took a new id, and the message arrived twice. Keep the id until the hub has answered.
+
+Three reviews each found another such case. What found the rest was a table: what became of the request, by where the message
+was then or what the person did next, one test case per cell, against a fake hub that counts what it typed
+(`EchoedSendFailureTests.everyEndOfASend`). Write that table before the fix.
+
 ## State keyed by the hub's address must wait for the request's route (#25125)
 
 `HubLinks.api` starts from the paired address (`fallback`) until the socket is up, and sets `requestRoute`, which waits
@@ -3971,3 +3982,11 @@ says Not Turned On, and the main screen shows no outage notice (`PushHealth.stat
 device has registered (`PushRegistrar.refreshRoute` waits for an APNs token and no registration on its way): a
 never-asked device has none, and the read records a missing route that shows as an outage the moment the user allows.
 The first Allow also forgets a missing route read before, which an older version's Settings page wrote.
+
+## A page without its doctype first is as tall as its window (#41217)
+
+WebKit lays a document out in quirks mode when anything stands before its doctype, such as the policy's `<meta>` that the HTML
+cards' sandbox puts first. Its body then fills the window: a page of 310 px in a web view of 640 measures 640, and the card had an
+empty half. A table's text also falls back to 16 px. `SandboxedHTMLView(standards: true)` puts a doctype before the policy; the
+height is then the root element's, which has the body's margins in it. A web view's process can also take seconds to start (18 on
+a hosted simulator): count what a page should do in time from `onStart`, not from when the view is made.

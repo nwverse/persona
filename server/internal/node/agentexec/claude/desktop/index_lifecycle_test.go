@@ -34,7 +34,7 @@ func TestClaudeDesktopIndexFollowsChanges(t *testing.T) {
 	third := t.TempDir()
 	const id = "eeeeeeee-0000-4000-8000-000000000001"
 	present := map[string]bool{id: true}
-	hidden := func() bool { return ReadIndexDirs([]string{third}).Hidden(id, present) }
+	hidden := func() bool { return readIndexDirs([]string{third}).Hidden(id, present) }
 	p := writeIndexEntryFixture(t, third, "s", id, false, nil, "")
 	if hidden() {
 		t.Fatal("an unarchived session is hidden")
@@ -67,7 +67,7 @@ func TestClaudeDesktopWindowsIndexLocations(t *testing.T) {
 	writeIndexEntryFixture(t, local, current, current, false, []string{prior}, `,"cwd":`+string(extra)+`,"originCwd":`+string(origin))
 	writeIndexEntryFixture(t, roaming, archived, archived, true, nil, "")
 	writeIndexEntryFixture(t, store, packaged, packaged, false, nil, "")
-	x := ReadIndexDirs(ClaudeDataDirs(home, "windows", "", ""))
+	x := readIndexDirs(claudeDesktopDataDirs(home, "windows", "", ""))
 	if !x.Listed(current) || !x.Listed(packaged) || x.Listed(archived) || !x.Hidden(archived, nil) {
 		t.Fatalf("desktop visibility = %v", x.Visible)
 	}
@@ -91,7 +91,7 @@ func TestDeletedDesktopTranscriptStillOnDisk(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(filepath.Dir(entry), "deleted_"+id), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	index := ReadIndexDirs([]string{dir})
+	index := readIndexDirs([]string{dir})
 	st, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
@@ -113,7 +113,7 @@ func TestDeletedExplicitDesktopWithoutTranscript(t *testing.T) {
 	// Observe assocLocal -> assocTranscript before the entry is removed, alongside an unrelated active entry.
 	assocEntry := writeIndexEntryFixture(t, dir, assocLocal, assocTranscript, false, nil, "")
 	writeIndexEntryFixture(t, dir, "active", activeID, false, nil, "")
-	_ = ReadIndexDirs([]string{dir})
+	_ = readIndexDirs([]string{dir})
 
 	// Delete assocLocal (local-only tombstone) and explicitID (direct tombstone), leaving no transcript files.
 	if err := os.Remove(assocEntry); err != nil {
@@ -126,7 +126,7 @@ func TestDeletedExplicitDesktopWithoutTranscript(t *testing.T) {
 		}
 	}
 
-	idx := ReadIndexDirs([]string{dir})
+	idx := readIndexDirs([]string{dir})
 	if !idx.DeletedExplicit(explicitID, false, false) ||
 		idx.DeletedExplicit(explicitID, true, false) ||
 		idx.DeletedExplicit(explicitID, false, true) {
@@ -142,5 +142,26 @@ func TestDeletedExplicitDesktopWithoutTranscript(t *testing.T) {
 	}
 	if idx.DeletedExplicit(activeID, false, false) {
 		t.Fatal("an active index entry naming the transcript must not be treated as deleted")
+	}
+}
+
+// The index keeps an unarchived session's local id, only in the app's own form (it goes into a link).
+func TestTheIndexKeepsTheAppsOwnID(t *testing.T) {
+	const (
+		desktopLocal = "eeeeeeee-0000-4000-8000-000000000001"
+		sidA         = "11111111-1111-4111-8111-111111111111"
+		sidB         = "22222222-2222-4222-8222-222222222222"
+	)
+	first, third := t.TempDir(), t.TempDir()
+	restore := OverrideDirsForTest(func(string) []string { return []string{first, third} })
+	t.Cleanup(restore)
+	writeIndexEntryFixture(t, first, desktopLocal, sidA, false, nil, "")
+	writeIndexEntryFixture(t, third, "ffffffff-0000-4000-8000-000000000002", sidB, false, nil, `,"sessionId":"local_x y"`)
+	x := ReadIndex(t.TempDir())
+	if got := x.About[sidA].Local; got != "local_"+desktopLocal {
+		t.Errorf("local id %q", got)
+	}
+	if got := x.About[sidB].Local; got != "" {
+		t.Errorf("a malformed id kept: %q", got)
 	}
 }

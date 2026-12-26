@@ -122,6 +122,7 @@ class FakeAcpClient extends EventEmitter {
   }
   async resumeSession(params) {
     this.calls.push(['resumeSession', params])
+    await this.onResume?.(params)
     this.loadedSessions.add(params.sessionId)
     return { configOptions: [
       { id: 'mode', category: 'mode', currentValue: 'build', options: [{ value: 'build' }, { value: 'plan' }] },
@@ -170,7 +171,7 @@ function createTestCompanion(options) {
   return createOpencodeCompanion({ ...options, assistantAcpFactory: () => {
     const child = new FakeAcpClient()
     child.calls = parent.calls
-    for (const key of ['nextId', 'onPrompt', 'onNewSession', 'failModeSet', 'configModels']) {
+    for (const key of ['nextId', 'onPrompt', 'onNewSession', 'onResume', 'failModeSet', 'configModels']) {
       Object.defineProperty(child, key, { get: () => parent[key], set: (value) => { parent[key] = value } })
     }
     child.newSession = async (params) => {
@@ -357,10 +358,11 @@ test('companion assistant mode wires HTTP MCP end-to-end, hides context, enforce
   const db = fakeV1Db()
   const acp = new FakeAcpClient()
   let mcpEndpoint
-  acp.onNewSession = async ({ mcpServers }) => {
+  acp.onResume = async ({ mcpServers }) => {
     mcpEndpoint = mcpServers[0]
+    if (!mcpEndpoint.url) return // a program that does not say it has listed the tools
     const hdrs = Object.fromEntries(mcpEndpoint.headers.map((h) => [h.name, h.value]))
-    // Simulate opencode acp connecting to our HTTP MCP server during session/new (before session.start returns).
+    // Simulate opencode acp connecting to our HTTP MCP server while it loads the session (before session.start returns).
     const listRes = await fetch(mcpEndpoint.url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...hdrs },
@@ -1525,7 +1527,7 @@ test('assistant pre-prompt interrupt/close guards: ensureGateRules, mcpProxy.all
     releaseAlloc()
     await s.tail.catch(() => {})
     assert.equal(pausedRouteReleased, 1, 'allocated mcpRoute must be released when session closed during allocate')
-    assert.equal(acp.calls.filter((c) => c[0] === 'resumeSession').length, 0)
+    assert.equal(acp.calls.filter((c) => c[0] === 'resumeSession' && c[1].mcpServers[0].url).length, 0)
     assert.equal(acp.calls.filter((c) => c[0] === 'prompt').length, 0)
   }
 
@@ -2279,6 +2281,44 @@ test('companion surfaces OpenCode 2.x background shells on live ACP sessions and
   assert.equal(offRow.background, undefined, 'offline disk rows must not claim running background tasks')
   assert.equal(offRow.background_ended[0].id, 'sh_off_done')
   assert.equal(offRow.background_ended[0].status, 'completed')
+})
+
+test('a database that OpenCode makes with its first conversation is read at once, one that cannot be opened after a minute', async (t) => {
+  const n = await startFakeNode(t), db = new DatabaseSync(':memory:'), logs = []
+  let clock = Date.now(), failure = 'opencode database not found: /synthetic/opencode.db', tried = 0
+  const companion = createTestCompanion({
+    socketPath: n.path, retryMs: 20, pushDelayMs: 5, home: '/home/u', now: () => clock, log: (line) => logs.push(line), acp: new FakeAcpClient(), discoverModels: async () => [],
+    openDb: async () => { tried++; if (failure) throw new Error(failure); return { all: (sql, ...p) => db.prepare(sql).all(...p), close() {} } },
+    probePtyPipes: async () => ({ available: false, complete: false, liveDaemons: 0, pipes: new Map() }),
+  })
+  t.after(() => companion.stop())
+  await companion.start()
+  await n.ready
+  const { session: { session_id: id } } = await n.peer.call('session.start', { cwd: '/w/live' })
+  const running = async () => {
+    const before = n.all('runtime.sessions').length
+    await companion.runtime.pushNow()
+    await until('the list', () => n.all('runtime.sessions').length > before)
+    return n.last('runtime.sessions').sessions.find((r) => r.session_id === id).background?.map((b) => b.id)
+  }
+  for (let i = 0; i < 3; i++) assert.equal(await running(), undefined)
+  assert.equal(logs.filter((line) => /not found/.test(line)).length, 1, 'said once')
+
+  db.exec(`create table session_v2 (id text primary key, parent_id text, directory text not null, title text, model text, revert text, time_created integer not null, time_updated integer not null, time_archived integer);
+    create table session_message (id text primary key, session_id text not null, seq integer not null, type text not null, data text not null, time_updated integer not null);
+    create table job (notification_id text primary key, id text not null, session_id text not null, child_session_id text, kind text not null, title text, status text not null, output text, error text, recovery text not null,
+      time_created integer not null, time_updated integer not null)`)
+  db.prepare('insert into job (notification_id, id, session_id, kind, status, recovery, time_created, time_updated) values (?,?,?,?,?,?,?,?)').run('n1', 'sh_1', id, 'shell', 'running', '{}', clock, clock)
+  failure = 'unable to open database file'
+  await running()
+  const before = tried
+  assert.equal(await running(), undefined)
+  assert.equal(tried, before, 'one that cannot be opened is left alone for a while')
+  clock += 60_000
+  failure = 'opencode database not found: /synthetic/opencode.db'
+  assert.equal(await running(), undefined)
+  failure = ''
+  assert.deepEqual(await running(), ['sh_1'])
 })
 
 test('companion reconciles stale background shells on ACP exit, restart, and dead PIDs while preserving live long-running shells', async (t) => {

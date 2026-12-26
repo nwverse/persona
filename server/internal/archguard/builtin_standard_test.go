@@ -48,7 +48,6 @@ func TestBuiltinStandardRegistrations(t *testing.T) {
 		"internal/modules/all/proposal_brief.go outboundcomposeadapt.RegisterModeBridgeTarget": 1,
 		"internal/modules/all/proposal_brief.go outboundhook.RegisterAnnotationHints":          1,
 		"internal/modules/all/provide.go kernel.Provide":                                       1,
-		"internal/modules/all/recording.go recordinghost.Provide":                              1,
 		"internal/extmgr/standard_builtin.go addStandardBuiltin":                               1,
 		"internal/extmgr/standard_builtin.go AddStandardBuiltin":                               1,
 		"internal/extmgr/extensions.go AddBuiltinTranslated":                                   3,

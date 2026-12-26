@@ -122,19 +122,30 @@ internal class MessageMenuState {
     var fromFooter by mutableStateOf(false)
         private set
 
+    var reactionsOnly by mutableStateOf(false)
+        private set
+
+    fun openReactions(target: MessageTarget) {
+        open(target, fromFooter = true)
+        reactionsOnly = true
+    }
+
     fun open(target: MessageTarget, fromFooter: Boolean = false) {
+        reactionsOnly = false
         this.fromFooter = fromFooter
         this.target = target
         pointerAnchor = null
     }
 
     fun openAt(target: MessageTarget, anchor: Offset) {
+        reactionsOnly = false
         fromFooter = false
         this.target = target
         pointerAnchor = anchor
     }
 
     fun close() {
+        reactionsOnly = false
         target = null
         pointerAnchor = null
     }
@@ -273,6 +284,7 @@ internal fun MessageMenuSheet(
     val separateCode = layout.separatesCodeRewind()
     val dontSend = PersonaTheme.style == AppStyle.Glass
 
+    fun withPages(words: String, at: MessageTarget) = rowActions?.withPages(words, at, resources) ?: words
     fun actionRows(at: MessageTarget): List<Pair<MessageAction, JAction>> {
         val eligibility = eligibilityOf?.invoke(at)
         val replyUsage = usage[at.id]
@@ -309,7 +321,7 @@ internal fun MessageMenuSheet(
             when (action) {
                 MessageAction.Copy -> {
                     val copyText = if (translationState?.visible == true) translationState.copiedText() else at.text
-                    copy(sanitizeMessageCopyOrShareText(copyText), null)
+                    copy(sanitizeMessageCopyOrShareText(withPages(copyText, at)), null)
                 }
                 MessageAction.Translate -> if (starItem != null) {
                     translationHost?.toggle(starItem, at, rowActions?.fullText)
@@ -318,13 +330,14 @@ internal fun MessageMenuSheet(
                 MessageAction.SelectMessages -> onSelectMessages?.invoke(at)
                 MessageAction.Quote -> onQuote(at)
                 MessageAction.Share -> {
-                    if (pictures != null) { sharing = messagePicture(at, pictures) }
-                    else if (!shareText(context, at.text)) { onNotice(resources.getString(R.string.chat_menu_no_share)) }
+                    val words = withPages(at.text, at)
+                    if (pictures != null) { sharing = messagePicture(at, pictures, sharedText = words) }
+                    else if (!shareText(context, words)) { onNotice(resources.getString(R.string.chat_menu_no_share)) }
                 }
                 MessageAction.Star -> onStar?.invoke(at, false)
                 MessageAction.Unstar -> onStar?.invoke(at, true)
                 MessageAction.Forward -> onForward?.invoke(at)
-                MessageAction.Context -> onContext(at.text)
+                MessageAction.Context -> onContext(withPages(at.text, at))
                 MessageAction.Edit -> if (at.pending != null && onEditPending != null) onEditPending(at)
                     else onEditTarget?.invoke(at) ?: onEdit(at.editText)
                 MessageAction.EditAsNew -> onEdit(at.editText)
@@ -340,15 +353,19 @@ internal fun MessageMenuSheet(
     val latestRows by rememberUpdatedState<(MessageTarget) -> List<Pair<MessageAction, JAction>>> { actionRows(it) }
     val rowProvider = remember(menu) { { at: MessageTarget -> latestRows(at) } }
     SideEffect { menu.actionRows = rowProvider }
-    val resolvedActions = target?.let { at ->
+    val resolvedActions = target?.takeUnless { menu.reactionsOnly }?.let { at ->
         val native = actionRows(at).filter { (action, _) -> layout.inMessageMenu(action, menu.fromFooter) }
         // Modules keep their own availability and ordering at the end of the native menu.
         val moduleActions = ConversationMenuSlots.messageActions(at.canonicalId, at.text)
         layout.order(native) { it.first.placement.id }.map { it.second } + moduleActions.asMenuActions(menu::close)
     }.orEmpty()
     if (target != null) {
-        if (resolvedActions.isNotEmpty()) MessageMenuOverlay(menu.pointerAnchor, resolvedActions, onDismiss = menu::close)
-        else SideEffect { menu.close() }
+        val showPicker = menu.reactionsOnly || !menu.fromFooter ||
+            layout.choice(MessageFooterAction.React) != UIPlacementVisibility.Pinned
+        val reactions = if (showPicker) reactionsFor(target)?.takeIf { it.view.writable } else null
+        if (resolvedActions.isNotEmpty() || reactions != null) {
+            MessageMenuOverlay(menu.pointerAnchor, resolvedActions, reactions = reactions, onDismiss = menu::close)
+        } else SideEffect { menu.close() }
     }
     usageOpen?.let { view ->
         persona.core.designsystem.JSheet(onDismiss = { usageOpen = null }, scrollable = true) { ReplyUsageDetails(view.lines) }
@@ -388,9 +405,9 @@ internal fun MessageMenuSheet(
     sharing?.let { MessageSharePage(it, onDismiss = { sharing = null }) }
 }
 
-/** The message [target] as its picture says it, from [source]'s conversation. */
-internal fun messagePicture(target: MessageTarget, source: ShareCardSource): MessagePicture =
-    MessagePicture(target.text, target.user, source.source, persona.core.contracts.parseTime(target.time), source.agent, source.mark)
+/** The message [target] as its picture says it, from [source]'s conversation; [sharedText] is what Share Text sends. */
+internal fun messagePicture(target: MessageTarget, source: ShareCardSource, sharedText: String = target.text): MessagePicture =
+    MessagePicture(target.text, target.user, source.source, persona.core.contracts.parseTime(target.time), source.agent, source.mark, sharedText)
 
 internal enum class MessageAction(@StringRes val label: Int, val placement: PlacementAction) {
     Copy(R.string.chat_menu_copy, MessageFooterAction.Copy),

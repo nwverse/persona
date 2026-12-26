@@ -75,7 +75,7 @@ func AssistantModelSource(isMain, strict bool, origin string) modelhttp.Source {
 	role := "main"
 	switch {
 	case isMain:
-	case origin == OriginInbox:
+	case origin == originInbox:
 		role = "background"
 	case strict:
 		role = "routine"
@@ -85,12 +85,15 @@ func AssistantModelSource(isMain, strict bool, origin string) modelhttp.Source {
 	return modelhttp.Source{Role: role}
 }
 
-// OriginInbox is the inbox origin class whose tools differ from ordinary chat.
-const OriginInbox = "inbox"
+// originInbox is the inbox origin class whose tools differ from ordinary chat.
+const originInbox = "inbox"
+
+// OriginInbox is the inbox origin class used by assistant-package callers.
+const OriginInbox = originInbox
 
 // AssistantOriginToolPolicy is the only origin distinction that changes a process's built-in tools.
 func AssistantOriginToolPolicy(origin string) string {
-	if origin == OriginInbox {
+	if origin == originInbox {
 		return origin
 	}
 	return ""
@@ -194,6 +197,3 @@ func CodexBareKey(key string) bool {
 
 func envValue(env []string, k string) string { return modelhttp.CodexEnvValue(env, k) }
 func envNames(env []string) []string         { return modelhttp.CodexEnvNames(env) }
-
-// TomlString JSON-quotes a string for TOML inline tables.
-func TomlString(s string) string { return modelhttp.CodexTomlString(s) }

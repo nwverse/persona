@@ -122,3 +122,50 @@ func TestExpiredQuestionDeadline(t *testing.T) {
 		})
 	}
 }
+
+func TestDecisionDeadline(t *testing.T) {
+	at := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+	before, after := at.Add(-time.Hour), at.Add(time.Hour)
+	for _, tc := range []struct {
+		name                      string
+		deadline, due             time.Time
+		takes, ownerOnly, blocked bool
+		want                      time.Time
+		wantDefault               string
+	}{
+		{name: "none"},
+		{name: "none, owner only", ownerOnly: true, wantDefault: askround.DefaultNever},
+		{name: "taken at the deadline", deadline: at, takes: true, ownerOnly: true, want: at, wantDefault: askround.DefaultTaken},
+		{name: "cannot be taken", deadline: at, want: at, wantDefault: askround.DefaultNever},
+		{name: "default failed at the deadline", deadline: at, due: at, takes: true, want: at, wantDefault: askround.DefaultNever},
+		{name: "reminded after it", deadline: at, due: after, want: at, wantDefault: askround.DefaultNever},
+		{name: "handled before it", deadline: at, due: before, takes: true, wantDefault: askround.DefaultNever},
+		{name: "answer blocked", deadline: at, takes: true, blocked: true, wantDefault: askround.DefaultNever},
+	} {
+		if got, def := askround.DecisionDeadline(tc.deadline, tc.due, tc.takes, tc.ownerOnly, tc.blocked); !got.Equal(tc.want) || def != tc.wantDefault {
+			t.Errorf("%s: %v %q, want %v %q", tc.name, got, def, tc.want, tc.wantDefault)
+		}
+	}
+}
+
+// The deadline never runs past the card's own: a Claude Code hook card goes back to the terminal when it expires, so
+// the question goes on a minute before that. A card with no real time it was asked has no deadline.
+func TestQuestionDeadline(t *testing.T) {
+	asked := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	ix := proto.Interaction{CreatedAt: asked, ExpiresAt: asked.Add(30 * time.Minute)}
+	if at, ok := askround.QuestionDeadline(ix, 30*time.Minute); !ok || !at.Equal(asked.Add(29*time.Minute)) {
+		t.Fatalf("capped deadline = %v %v", at, ok)
+	}
+	if at, ok := askround.QuestionDeadline(ix, 10*time.Minute); !ok || !at.Equal(asked.Add(10*time.Minute)) {
+		t.Fatalf("deadline = %v %v", at, ok)
+	}
+	ix.ExpiresAt = time.Time{}
+	if at, ok := askround.QuestionDeadline(ix, time.Hour); !ok || !at.Equal(asked.Add(time.Hour)) {
+		t.Fatalf("deadline without expiry = %v %v", at, ok)
+	}
+	for _, zero := range []time.Time{{}, time.Unix(0, 0).UTC()} {
+		if _, ok := askround.QuestionDeadline(proto.Interaction{CreatedAt: zero}, time.Minute); ok {
+			t.Fatalf("a card asked at %v has a deadline", zero)
+		}
+	}
+}

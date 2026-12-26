@@ -316,11 +316,11 @@ func (n *Node) prepareClaudeRunner(parent context.Context, id, launcher, cwd, se
 	}
 	b := n.cacheWarmPool()
 	process.onCacheTrip = func() {
-		if b.tripCacheWarm(route, stamp) {
-			n.logf("cache_proxy launcher=%s circuit=tripped cooldown=%s", launcher, cacheWarmCooldown)
+		if b.breaker.Trip(route, stamp) {
+			n.logf("cache_proxy launcher=%s circuit=tripped cooldown=%s", launcher, nodeassistant.CacheWarmCooldown)
 		}
 	}
-	upper, lower := addNoProxy(cacheProxyLoopbackNoProxy, func(k string) string { return resources.ProxyEnv[k] })
+	upper, lower := addNoProxy(nodeassistant.CacheProxyLoopbackNoProxy, func(k string) string { return resources.ProxyEnv[k] })
 	return process, nodeassistant.NewW123RunnerCache(w123RunnerCacheTransport{p: process}, process.endpoints().CacheBase), upper, lower, nil
 }
 
@@ -631,6 +631,7 @@ func (claudeRunner) restore(ctx context.Context, n *Node, entry sessionhost.Host
 		busy: rec.Busy, finalMessage: rec.FinalMessage, context: rec.Context, tasks: slices.Clone(rec.Tasks), tasksObserved: rec.TasksObserved,
 		claudeVersion: rec.ClaudeVersion, replyModel: rec.ReplyModel, initSeen: rec.InitSeen, lifecycle: rec.Lifecycle,
 		pidStart: meta.ChildStartTime}
+	p.runnerAdopted.Store(true) // reattached to a CLI the previous Node generation started (#41396)
 	if p.born.IsZero() {
 		p.born = time.Now()
 	}
@@ -641,7 +642,7 @@ func (claudeRunner) restore(ctx context.Context, n *Node, entry sessionhost.Host
 	if cacheProxy != nil && !rec.Visitor {
 		n.cacheWarmPool().put(id, cacheProxy, rec.Launcher, rec.Model, n.executionFingerprint(rec.Launcher, modelExecution{}))
 	}
-	go watchAssistantStderr(log.New(io.Discard, "", 0), p, runner.stderr)
+	go nodeassistant.WatchStderr(w123StartProc{p}, log.New(io.Discard, "", 0), runner.stderr)
 	go n.readAssistant(p, runner.stdout)
 	go n.watchClaudeExit(p, cmd, cacheProxy, func() {}, func() {}, releaseGates)
 	return p, nil

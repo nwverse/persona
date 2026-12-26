@@ -21,6 +21,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/donealert"
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -31,7 +32,6 @@ import (
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -41,7 +41,7 @@ func TestBusHelloNamesRecordingDay(t *testing.T) {
 	p, _ := b.client.HelloParams().(map[string]any)
 	caps, _ := p["capabilities"].([]string)
 	// The recording module's capabilities, only when the build has it (persona_without_recording leaves them out).
-	if on := recordinghost.InBuild(moduleswitch.Set{}); slices.Contains(caps, assistantwire.CapabilityRecordingDay) != on ||
+	if on := meetingbook.RecordingInBuild(moduleswitch.Set{}); slices.Contains(caps, assistantwire.CapabilityRecordingDay) != on ||
 		slices.Contains(caps, assistantwire.CapabilityMeetingAttendance) != on {
 		t.Fatalf("capabilities %v (module in the build: %v)", caps, on)
 	}
@@ -1017,38 +1017,25 @@ func TestMeetingRoomRowSaysItsOrigin(t *testing.T) {
 	}
 }
 
-// The recording module follows build and runtime switches: routes, capabilities, room tools and audio socket.
+// Recording follows build and runtime switches: routes, capabilities, room tools and audio socket.
 func TestRecordingFollowsItsModule(t *testing.T) {
-	if s := New(Options{}); s.rec != nil {
-		t.Fatal("unset writer constructed the legacy recording Layer")
-	}
 	for _, c := range []struct {
 		name string
 		off  []string
 		on   bool
-	}{{"build", nil, recordinghost.InBuild(moduleswitch.Set{})}, {"switched off", []string{recordinghost.ModuleID}, false}} {
+	}{{"build", nil, meetingbook.RecordingInBuild(moduleswitch.Set{})}, {"switched off", []string{"recording"}, false}} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFakeHub()
 			s := withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t), ModulesOff: c.off, Store: func() Store { return &memStore{} }}))
-			if s.recordingOn() != c.on {
-				t.Fatalf("recording layer %v, want %v", s.recordingOn(), c.on)
+			if s.recordingModuleOn() != c.on {
+				t.Fatalf("recording module on = %v, want %v", s.recordingModuleOn(), c.on)
 			}
-			for _, r := range []struct{ method, path string }{{"GET", "/api/v1/recordings"}, {"PUT", "/api/v1/recordings/" + meetingRec},
-				{"GET", "/api/v1/recordings/" + meetingRec + "/live"}, {"POST", "/api/v1/recordings/" + meetingRec + "/minutes"}} {
-				w := httptest.NewRecorder()
-				s.ServeHTTP(w, httptest.NewRequest(r.method, r.path, strings.NewReader("{}")))
-				if (w.Code == http.StatusNotFound && strings.Contains(w.Body.String(), "404 page not found")) == c.on {
-					t.Errorf("%s %s: %d %s (module on: %v)", r.method, r.path, w.Code, w.Body, c.on)
-				}
-			}
+			// In Wave C7 candidate mode, routes are served by the recording extension process; without a running
+			// candidate process the audio socket fails closed (503) when enabled and 404 when disabled.
 			w := httptest.NewRecorder()
 			s.ServeSocket(w, httptest.NewRequest("GET", "/api/v1/recordings/"+meetingRec+"/audio", nil))
 			if (w.Code == http.StatusNotFound) == c.on {
 				t.Errorf("the audio socket: %d (module on: %v)", w.Code, c.on)
-			}
-			caps := withRecording(slices.Clone(recordingCapabilities), s)
-			if (len(caps) == len(recordingCapabilities)) != c.on || !c.on && len(caps) != 0 {
-				t.Errorf("capabilities %v (module on: %v)", caps, c.on)
 			}
 			if (len(s.meetingRoomTools()) > 0) != c.on || (len(s.meetingRoomToolNames()) > 0) != c.on {
 				t.Errorf("room tools %v (module on: %v)", s.meetingRoomToolNames(), c.on)

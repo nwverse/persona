@@ -10,6 +10,7 @@ import (
 	classicherdr "github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	herdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -279,7 +280,9 @@ func (d resumeBuildDeps) PaneShell() string                  { return herdrPaneS
 func (d resumeBuildDeps) PSPane(shells ...string) bool       { return powerShellPane(shells...) }
 
 func (d resumeBuildDeps) ValidModes(mode, effort string) error { return validModes(mode, effort) }
-func (d resumeBuildDeps) ModeFlags(mode, effort string) string { return modeFlags(mode, effort) }
+func (d resumeBuildDeps) ModeFlags(mode, effort string) string {
+	return modelpool.ModeFlags(mode, effort)
+}
 func (d resumeBuildDeps) PlanThenFlags(mode, then string) string {
 	return planThenFlags(mode, then)
 }

@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -185,18 +186,25 @@ func evictMemoSetting(ctx context.Context, key string) {
 }
 
 func (c *Component) discoveredOptIn(ctx context.Context) discoveredOptInStore {
+	cfg, _ := c.discoveredOptInKnown(ctx)
+	return cfg
+}
+
+// discoveredOptInKnown is discoveredOptIn with whether the setting was read: nothing opted in and an unread setting look
+// the same otherwise.
+func (c *Component) discoveredOptInKnown(ctx context.Context) (discoveredOptInStore, bool) {
 	st := c.host.Store()
 	if st == nil {
-		return defaultDiscoveredOptInStore()
+		return defaultDiscoveredOptInStore(), true
 	}
 	var cfg discoveredOptInStore
 	found, err := MemoSetting(ctx, st, discoveredOptInKey, &cfg)
 	if err != nil {
 		c.host.Logf("execution: read %s: %v", discoveredOptInKey, err)
-		return defaultDiscoveredOptInStore()
+		return defaultDiscoveredOptInStore(), false
 	}
 	if found && (cfg.Version >= discoveredOptInVersion || cfg.Initialized) {
-		return normalizeDiscoveredStore(cfg)
+		return normalizeDiscoveredStore(cfg), true
 	}
 	return c.seedGrandfatheredDiscovered(ctx)
 }
@@ -204,10 +212,10 @@ func (c *Component) discoveredOptIn(ctx context.Context) discoveredOptInStore {
 // seedGrandfatheredDiscovered initializes execution.discovered_opt_in exactly once when the key is absent or
 // uninitialized. Only external launchers actively referenced by model_config.*, model_config.overrides.v1.task.*, or
 // model_profiles are grandfathered with auto_grandfathered=true.
-func (c *Component) seedGrandfatheredDiscovered(ctx context.Context) discoveredOptInStore {
+func (c *Component) seedGrandfatheredDiscovered(ctx context.Context) (discoveredOptInStore, bool) {
 	st := c.host.Store()
 	if st == nil {
-		return defaultDiscoveredOptInStore()
+		return defaultDiscoveredOptInStore(), true
 	}
 	c.models.discoveredMu.Lock()
 	defer c.models.discoveredMu.Unlock()
@@ -216,18 +224,22 @@ func (c *Component) seedGrandfatheredDiscovered(ctx context.Context) discoveredO
 	found, err := st.Setting(ctx, discoveredOptInKey, &existing)
 	if err != nil {
 		c.host.Logf("execution: read %s for seed: %v", discoveredOptInKey, err)
-		return defaultDiscoveredOptInStore()
+		return defaultDiscoveredOptInStore(), false
 	}
 	if found && (existing.Version >= discoveredOptInVersion || existing.Initialized) {
-		return normalizeDiscoveredStore(existing)
+		return normalizeDiscoveredStore(existing), true
 	}
 
-	refs := c.discoveredActiveReferences(ctx)
+	refs, refsKnown := c.discoveredReferencesKnown(ctx)
+	stored, managedKnown := c.StoredLaunchersKnown(ctx)
 	managed := map[string]bool{}
-	for _, m := range c.StoredLaunchers(ctx) {
+	for _, m := range stored {
 		managed[m.Name] = true
 	}
-	seenByMachine := c.discoveredSeenSnapshot(ctx)
+	seenByMachine, seenKnown := c.discoveredSeenKnown(ctx)
+	if !refsKnown || !managedKnown || !seenKnown {
+		return defaultDiscoveredOptInStore(), false // seeded once and for all: not from half of it
+	}
 
 	now := time.Now().UTC()
 	entries := []discoveredOptInEntry{}
@@ -293,13 +305,20 @@ func (c *Component) seedGrandfatheredDiscovered(ctx context.Context) discoveredO
 	}
 	if err := st.PutSetting(ctx, discoveredOptInKey, out); err != nil {
 		c.host.Logf("execution: write seeded %s: %v", discoveredOptInKey, err)
+		return out, false // as when the request was cancelled, and what it was made from may not have been read either
 	}
 	evictMemoSetting(ctx, discoveredOptInKey)
-	return out
+	return out, true
 }
 
 // discoveredSeenSnapshot reads every computer's last-seen launcher list without triggering live node scans.
 func (c *Component) discoveredSeenSnapshot(ctx context.Context) map[string][]proto.Launcher {
+	seen, _ := c.discoveredSeenKnown(ctx)
+	return seen
+}
+
+// discoveredSeenKnown is discoveredSeenSnapshot with whether the stored lists were read, when it takes them.
+func (c *Component) discoveredSeenKnown(ctx context.Context) (map[string][]proto.Launcher, bool) {
 	out := map[string][]proto.Launcher{}
 	c.models.ZshrcMu.Lock()
 	for mid, list := range c.models.Zshrc {
@@ -307,23 +326,52 @@ func (c *Component) discoveredSeenSnapshot(ctx context.Context) map[string][]pro
 	}
 	c.models.ZshrcMu.Unlock()
 	if len(out) > 0 {
-		return out
+		return out, true
 	}
 	if st := c.host.Store(); st != nil {
 		var persisted map[string][]proto.Launcher
-		if found, err := st.Setting(ctx, LaunchersZshrcKey, &persisted); err == nil && found {
-			for mid, list := range persisted {
-				out[mid] = slices.Clone(list)
-			}
+		if _, err := st.Setting(ctx, LaunchersZshrcKey, &persisted); err != nil {
+			return out, false
+		}
+		for mid, list := range persisted {
+			out[mid] = slices.Clone(list)
 		}
 	}
-	return out
+	return out, true
+}
+
+// discoveredRules are what says whether a launcher is allowed on a computer, for what removes data of those that are not.
+type discoveredRules struct {
+	managed map[string]bool
+	hidden  []string
+	optIn   discoveredOptInStore
+	seen    map[string][]proto.Launcher
+}
+
+// readDiscoveredRules reports false when a setting could not be read, as when the request was cancelled. It would read as
+// empty, every launcher it allows as disallowed: nothing may be removed then. The hidden launchers are the exception, for
+// an unread list of them only allows more.
+func (c *Component) readDiscoveredRules(ctx context.Context) (discoveredRules, bool) {
+	managed, managedKnown := c.StoredLaunchersKnown(ctx)
+	optIn, optInKnown := c.discoveredOptInKnown(ctx)
+	seen, seenKnown := c.discoveredSeenKnown(ctx)
+	rules := discoveredRules{managed: map[string]bool{}, hidden: c.HiddenLaunchers(ctx), optIn: optIn, seen: seen}
+	for _, m := range managed {
+		rules.managed[m.Name] = true
+	}
+	return rules, managedKnown && optInKnown && seenKnown
 }
 
 // discoveredActiveReferences scans active model_config.*, model_config.overrides.v1.task.* and model_profiles and
 // returns launcher name -> sorted reference labels.
 func (s *Component) discoveredActiveReferences(ctx context.Context) map[string][]string {
-	refs := map[string][]string{}
+	refs, _ := s.discoveredReferencesKnown(ctx)
+	return refs
+}
+
+// discoveredReferencesKnown is discoveredActiveReferences with whether all the settings it takes them from were read.
+func (s *Component) discoveredReferencesKnown(ctx context.Context) (map[string][]string, bool) {
+	refs, known := map[string][]string{}, true
 	addRef := func(launcher, ref string) {
 		launcher = strings.TrimSpace(launcher)
 		if launcher == "" || ref == "" {
@@ -341,7 +389,9 @@ func (s *Component) discoveredActiveReferences(ctx context.Context) map[string][
 
 	st := s.host.Store()
 	if pstore, ok := st.(SettingsPrefixStore); ok && st != nil {
-		if raw, err := pstore.SettingsPrefix(ctx, ModelKeyPrefix); err == nil {
+		if raw, err := pstore.SettingsPrefix(ctx, ModelKeyPrefix); err != nil {
+			known = false
+		} else {
 			for _, key := range slices.Sorted(maps.Keys(raw)) {
 				id, ok := modelRecordKeyID(key)
 				if !ok || key != ModelRecordKey(id) {
@@ -360,18 +410,20 @@ func (s *Component) discoveredActiveReferences(ctx context.Context) map[string][
 		}
 	} else if st != nil {
 		for _, id := range ModelConfigIDs {
-			if rec, err := s.ModelRecord(ctx, id); err == nil {
-				addBinding(rec.Binding, "model_config:"+id)
-			}
+			rec, err := s.ModelRecord(ctx, id)
+			addBinding(rec.Binding, "model_config:"+id)
+			known = known && err == nil
 		}
 		for _, tv := range s.host.TaskViews(ctx) {
-			if rec, err := s.ModelRecord(ctx, "task."+tv.ID); err == nil {
-				addBinding(rec.Binding, "task:"+tv.ID)
-			}
+			rec, err := s.ModelRecord(ctx, "task."+tv.ID)
+			addBinding(rec.Binding, "task:"+tv.ID)
+			known = known && err == nil
 		}
 	}
 
-	if ps, _, err := s.ReadModelProfiles(ctx); err == nil {
+	if ps, _, err := s.ReadModelProfiles(ctx); err != nil {
+		known = false
+	} else {
 		for _, p := range ps.Profiles {
 			pname := cmp.Or(strings.TrimSpace(p.ID), strings.TrimSpace(p.Name))
 			for _, pid := range slices.Sorted(maps.Keys(p.Purposes)) {
@@ -396,14 +448,14 @@ func (s *Component) discoveredActiveReferences(ctx context.Context) map[string][
 		}
 	}
 
-	if launcher, ok := s.host.SavedLauncher(ctx); ok && strings.TrimSpace(launcher) != "" {
-		addRef(launcher, "assistant.settings")
-	}
+	launcher, saved := s.host.SavedLauncher(ctx)
+	addRef(launcher, "assistant.settings")
+	known = known && saved // false only while the settings cannot be read
 
 	for name := range refs {
 		sort.Strings(refs[name])
 	}
-	return refs
+	return refs, known
 }
 
 func (c *Component) matchDiscoveredEntry(machine string, l proto.Launcher, cfg discoveredOptInStore) (discoveredOptInEntry, bool) {
@@ -507,21 +559,20 @@ func (c *Component) IsDiscoveredAllowed(ctx context.Context, machine string, l p
 }
 
 // pruneDisallowedHealthRecords removes legacy or stale health records whose launchers are discovered external tools
-// that are not currently opted in. It reads settings before taking s.health.mu to avoid lock inversion.
+// that are not currently opted in, or are hidden: the scheduled checks skip those too (IsDiscoveredAllowed), so none
+// would clear a failure again. It reads settings before taking s.health.mu to avoid lock inversion. When one cannot be read
+// nothing is removed; every read of the records tries again.
 func (c *Component) pruneDisallowedHealthRecords(ctx context.Context, machineFilter string) int {
 	if c.discoveredAllowAll {
 		return 0
 	}
-	managed := map[string]bool{}
-	for _, m := range c.StoredLaunchers(ctx) {
-		managed[m.Name] = true
+	rules, known := c.readDiscoveredRules(ctx)
+	if !known {
+		return 0
 	}
-	hidden := c.HiddenLaunchers(ctx)
-	cfg := c.discoveredOptIn(ctx)
-	seen := c.discoveredSeenSnapshot(ctx)
 
 	findSeen := func(machine, name, agent string) proto.Launcher {
-		for _, l := range seen[machine] {
+		for _, l := range rules.seen[machine] {
 			if l.Name == name {
 				return l
 			}
@@ -541,11 +592,11 @@ func (c *Component) pruneDisallowedHealthRecords(ctx context.Context, machineFil
 		if machineFilter != "" && machineFilter != "*" && r.Machine != machineFilter && !c.host.SameMachine(r.Machine, machineFilter) {
 			continue
 		}
-		if managed[r.Launcher] {
+		if rules.managed[r.Launcher] {
 			continue
 		}
 		l := findSeen(r.Machine, r.Launcher, r.Agent)
-		if !c.isDiscoveredAllowedWith(r.Machine, l, hidden, cfg) {
+		if !c.isDiscoveredAllowedWith(r.Machine, l, rules.hidden, rules.optIn) {
 			delete(b.Recs, key)
 			delete(b.RecheckAt, key)
 			removed++
@@ -692,6 +743,9 @@ func (c *Component) DiscoveredToolsView(ctx context.Context, machineFilter strin
 
 var errInvalidDiscoveredRequest = errors.New("invalid discovered opt-in request")
 
+// errOptInUnread: a tool was switched while the settings could not be read. Nothing was changed.
+var errOptInUnread = i18n.Err("assistant-execution.err_opt_in_unread")
+
 // updateDiscoveredOptIn applies PUT /api/v1/execution/discovered idempotently, invalidates the launcher list cache,
 // and prunes health records for newly disabled external tools.
 func (c *Component) updateDiscoveredOptIn(ctx context.Context, req putDiscoveredRequest) (proto.DiscoveredToolsResponse, error) {
@@ -768,8 +822,11 @@ func (c *Component) updateDiscoveredOptIn(ctx context.Context, req putDiscovered
 				return proto.DiscoveredToolsResponse{}, fmt.Errorf("%w: each update needs machine and source or launcher", errInvalidDiscoveredRequest)
 			}
 		}
-		// Ensure initial grandfathering runs before mutating a single entry so unrelated active bindings stay intact.
-		_ = c.discoveredOptIn(ctx)
+		// Ensure initial grandfathering runs before mutating a single entry so unrelated active bindings stay intact. Saving
+		// this entry ends it for good, so a list that could not be made up yet is not begun with it.
+		if _, known := c.discoveredOptInKnown(ctx); !known {
+			return proto.DiscoveredToolsResponse{}, errOptInUnread
+		}
 
 		c.models.discoveredMu.Lock()
 		var cur discoveredOptInStore
@@ -803,12 +860,53 @@ func (c *Component) updateDiscoveredOptIn(ctx context.Context, req putDiscovered
 	evictMemoSetting(ctx, discoveredOptInKey)
 	c.InvalidateLauncherListCache(invalidateMachine)
 	c.pruneDisallowedHealthRecords(ctx, invalidateMachine)
+	c.pruneDisallowedModelPicks(ctx, invalidateMachine)
 	c.host.ProfileChanged(ctx)
 	c.pushCursorHistory(ctx, invalidateMachine) // the computers' Cursor CLI history follows the opt-in
 
 	resp := c.DiscoveredToolsView(ctx, "")
 	resp.OK = true
 	return resp, nil
+}
+
+// pruneDisallowedModelPicks clears persisted conversation picks (and direction pins) pointing to discovered external
+// launchers that are no longer opted in, so disabling a discovered launcher does not leave conversations stuck on
+// launcher_missing. Only launchers seen in the machine's inventory as disallowed discovered tools are pruned; managed
+// and core launchers are untouched, and so are hidden ones that are opted in: hiding only takes a launcher out of the
+// pickers, a conversation that runs it goes on (WithUnhidden). When a setting cannot be read nothing is cleared, and
+// nothing makes up for it but the next switch on the computer: until then such a conversation keeps its pick and is as a
+// rule refused as launcher_missing. Choosing another model ends that.
+func (c *Component) pruneDisallowedModelPicks(ctx context.Context, machineFilter string) int {
+	if c.discoveredAllowAll {
+		return 0
+	}
+	rules, known := c.readDiscoveredRules(ctx)
+	if !known {
+		c.host.Logf("execution: what is allowed could not be read; conversations keep their picks of switched-off tools")
+		return 0
+	}
+	if len(rules.seen) == 0 {
+		return 0
+	}
+	return c.pruneRemovedLauncherPicks(ctx, func(machine, launcher string) bool {
+		if rules.managed[launcher] {
+			return false
+		}
+		if machineFilter != "" && machineFilter != "*" && machine != machineFilter && !c.host.SameMachine(machine, machineFilter) {
+			return false
+		}
+		for mid, list := range rules.seen {
+			if mid != machine && !c.host.SameMachine(mid, machine) {
+				continue
+			}
+			for _, l := range list {
+				if l.Name == launcher {
+					return !c.isDiscoveredAllowedWith(machine, l, nil, rules.optIn)
+				}
+			}
+		}
+		return false
+	})
 }
 
 func applyDiscoveredUpdate(entries []discoveredOptInEntry, u discoveredOptInUpdate, now time.Time) []discoveredOptInEntry {

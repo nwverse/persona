@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -107,7 +108,7 @@ func (s *Service) startTaskSuccessor(ctx context.Context, t Todo, last proto.Ses
 	}
 	prompt = s.withRoleInstruction(sctx, agent, prompt, pick)
 	params := map[string]any{"cwd": last.Cwd, "tab_name": t.Title, "prompt": prompt}
-	if bc := s.sessionBoundaryConstraints(sctx, last.MachineID, last.SessionID); bc.Active() {
+	if bc := proto.MergeBoundaryConstraints(s.sessionBoundaryConstraints(sctx, last.MachineID, last.SessionID), s.todoBoundaryConstraints(t.ID, confirmed)); bc.Active() {
 		resolved.BoundaryConstraints, params[proto.ParamBoundaryConstraints] = bc, bc
 	}
 	if confirmed == nil && (pick == nil || last.PermissionMode == "" && resolved.Capability == "full" && resolved.Sources.Capability == "launcher_default") {
@@ -120,11 +121,11 @@ func (s *Service) startTaskSuccessor(ctx context.Context, t Todo, last proto.Ses
 		}
 	}
 	sup := supervisorOf(t)
-	c, err := s.startResolved(sctx, resolved, params, launchCustodyMeta{
+	c, err := s.startResolved(agentdelivery.ForSuccessor(sctx), resolved, params, launchCustodyMeta{
 		ParentKind: db.CustodyParentConversation, ParentSession: sup, Origin: "task_successor", TodoID: t.ID, confirmed: confirmed,
 	})
 	if err != nil {
-		if sendUnknown(err) {
+		if agentdelivery.StartUnsure(sctx, err, sendUnknown(err)) {
 			return proto.Session{}, &uncertainTaskStart{Message: i18n.Message{
 				Key: "assistant-tasks.route_start_unconfirmed", Args: i18n.Args{"reason": err},
 			}, cause: err}

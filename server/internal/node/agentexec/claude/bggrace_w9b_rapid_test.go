@@ -25,8 +25,8 @@ func TestRapidBgPaneGraceWindow(t *testing.T) {
 		if !ObservePaneGrace(m, pid, start, base, grace, forget) {
 			t.Fatal("the first sight of a process must count as inside grace")
 		}
-		if m[pid].First() != base {
-			t.Fatalf("first sight recorded as %v, want %v", m[pid].First(), base)
+		if m[pid].first != base {
+			t.Fatalf("first sight recorded as %v, want %v", m[pid].first, base)
 		}
 
 		elapsedMS := int64(0)
@@ -40,7 +40,7 @@ func TestRapidBgPaneGraceWindow(t *testing.T) {
 				t.Fatalf("step %d elapsed=%s grace=%s: verdict %v, want %v",
 					i, time.Duration(elapsedMS)*time.Millisecond, grace, got, want)
 			}
-			if m[pid].First() != base {
+			if m[pid].first != base {
 				t.Fatal("a repeated sight with the same start token must not restart the grace clock")
 			}
 		}
@@ -66,7 +66,7 @@ func TestRapidBgPaneGraceStartChangeRestarts(t *testing.T) {
 		if !ObservePaneGrace(m, pid, "start-b", restart, grace, time.Hour) {
 			t.Fatal("a changed start token must restart the grace window")
 		}
-		if m[pid].Start() != "start-b" || m[pid].First() != restart {
+		if m[pid].start != "start-b" || m[pid].first != restart {
 			t.Fatalf("reused pid entry = %+v, want start-b/first=%v", m[pid], restart)
 		}
 	})
@@ -107,16 +107,16 @@ func TestRapidBgStatusMapping(t *testing.T) {
 			"waiting": proto.StatusBlocked,
 		}
 		for raw, want := range cases {
-			got, ok := mapStatus(raw)
-			if !ok || got != want {
-				t.Fatalf("mapStatus(%q) = (%q,%v), want (%q,true)", raw, got, ok, want)
+			got := MapBgStatus(raw)
+			if got != want {
+				t.Fatalf("MapBgStatus(%q) = %q, want %q", raw, got, want)
 			}
 		}
 		// Any unknown raw status is unmapped so the caller applies StatusUnknown.
 		raw := rapid.StringMatching(`[a-z]{1,8}`).Draw(t, "raw")
-		if _, ok := mapStatus(raw); ok {
+		if got := MapBgStatus(raw); got != "" {
 			if _, known := cases[raw]; !known {
-				t.Fatalf("unexpected mapping for unknown status %q", raw)
+				t.Fatalf("unexpected mapping for unknown status %q: %q", raw, got)
 			}
 		}
 	})

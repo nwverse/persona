@@ -1,6 +1,7 @@
 // The web build's third-party notices cover every package it can ship: a new dependency fails here, as it fails the
 // build, until its license is accepted, its choice of license made, or its missing license file acknowledged
 // (third-party-licenses.ts).
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { CHOSEN, licenseTexts, NO_LICENSE_FILE, notices, shippedPackages, sourceUrl, UNDECLARED, uncovered, withoutEmails } from "./third-party-licenses";
 
@@ -34,6 +35,13 @@ describe("third-party licenses of the web build", () => {
     for (const [name, license] of Object.entries(CHOSEN)) expect(text).toMatch(new RegExp(`\\n${name} \\S+\\nLicense: ${license} \\(offered: `));
     expect(text).not.toMatch(/^Source: (?!https:\/\/)/m);
     expect(text.match(/[\w.%+-]+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}/g)).toBeNull();
+  });
+
+  it("ships one complete Inter license covering both normal and italic", () => {
+    const text = notices(packages);
+    const license = readFileSync("src/ui/font-assets/inter-OFL.txt", "utf8").trimEnd();
+    expect(text).toContain("Inter (Fontsource 5.3.0 Latin variable subset, normal and italic)\nLicense: OFL-1.1");
+    expect(text.split(license)).toHaveLength(2);
   });
 
   it("leaves out email addresses and keeps the rest of the line", () => {

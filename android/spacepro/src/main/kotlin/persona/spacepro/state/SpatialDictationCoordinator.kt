@@ -788,7 +788,7 @@ internal class SpatialDictationCoordinator(
         }
     }
 
-    fun startVoiceListening(context: Context) {
+    fun startVoiceListening(context: Context, canStartLocked: (() -> Boolean)? = null) {
         val hubGen = currentHubGen()
         var priorCutoff = 0L
         var mintedToken = 0L
@@ -796,6 +796,9 @@ internal class SpatialDictationCoordinator(
         // Atomically verify no inline dictation is active and claim Orb ownership in one critical section
         // so Voice Orb activation can never cancel or overwrite an intervening inline dictation start.
         val staged = runIfCurrentHubGen(hubGen) {
+            if (canStartLocked != null && !canStartLocked()) {
+                return@runIfCurrentHubGen
+            }
             synchronized(dictationLock) {
                 if ((activeCaptureIsInline && activeDictationToken != 0L) ||
                     state.value.activeDictationSessionKey != null
@@ -852,16 +855,29 @@ internal class SpatialDictationCoordinator(
     }
 
     fun stopVoiceListening(autoSend: Boolean = false) {
-        val orbToken = synchronized(dictationLock) {
+        val orbToken: Long
+        val cancelUnstarted: Boolean
+        synchronized(dictationLock) {
             if (activeCaptureIsInline ||
                 activeDictationSessionKeyLocked != null ||
                 state.value.activeDictationSessionKey != null
             ) {
                 return
             }
-            activeDictationToken.takeIf { it > 0L } ?: return
+            orbToken = activeDictationToken.takeIf { it > 0L } ?: return
+            val established = state.value.voiceState.isListening ||
+                state.value.voiceState.status == VoiceCaptureStatus.Processing
+            cancelUnstarted = !established
+            if (cancelUnstarted) {
+                activeDictationToken = 0L
+                activePermissionRequestId = 0L
+            }
         }
-        voiceEngine.stop(autoSend = autoSend, expectedToken = orbToken)
+        if (cancelUnstarted) {
+            voiceEngine.cancelIfToken(orbToken, clearFinalTranscript = true)
+        } else {
+            voiceEngine.stop(autoSend = autoSend, expectedToken = orbToken)
+        }
     }
 
     fun toggleVoiceListening(context: Context) {

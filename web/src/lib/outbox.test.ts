@@ -40,7 +40,13 @@ vi.mock("../ui/atoms", async (actual) => ({ ...(await actual<typeof import("../u
 
 import { acceptOutgoing, arrived, canRecoverEdgeAuthToDraft, checkOutbox, conversationSwitching, degradePendingToUnconfirmed, entryReason, FAILED_RETENTION_MS, failureText, forgetOutgoing, askPersona, discardOutbox, inSendOrder, isFastSettleCommand, keepFailed, keepOutgoing, notePendingHandoff, noteSent, noteWritten, outboxMessage, outboxWhileLoading, placeFailed, pruneOutboxBefore, queueToSession, registerOutboxRecheck, resetOutboxClaimsForTests, resetRestoredForTests, restoreOutbox, retryCompactionWaiters, retryOutbox, retryOutboxEntry, sendToSession, waitsForCompaction, settle, settleOutbox, SENT_GRACE_MS, startOutboxRechecks, type OutboxEntry } from "./outbox";
 import { normalizeWords } from "./echo";
-import { resendOutbox } from "./outbox-receipts";
+import {
+  IN_DOUBT_AUTO_CHECK_MAX_AGE_MS,
+  IN_DOUBT_BACKOFF_BASE_MS,
+  IN_DOUBT_MAX_AUTO_CHECKS,
+  inDoubtBackoffMs,
+  resendOutbox,
+} from "./outbox-receipts";
 import { askPersona as askPersonaLoaded, askPersonaOfWithContext } from "./ask-persona";
 import { beginMessageSend, messageFeedback, resetMessageFeedback } from "./message-send";
 import type { ChatLine } from "./turns";
@@ -415,6 +421,67 @@ describe("sending from another page", () => {
     }
   });
 
+  it("drops stale launcher/model on Retry once the user switches models on a hub with assistant_model_pick", async () => {
+    const st = getState() as unknown as { features: string[]; sessions: Record<string, Array<Record<string, unknown>>> };
+    const prevFeatures = st.features;
+    const prevSessions = st.sessions;
+    st.features = ["assistant_model_pick"];
+    st.sessions = { m: [{ session_id: "s", machine_id: "m", assistant: true, launcher: "removed-gw", model_pick: { launcher: "new-gw", model: "model-b" } }] };
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ ok: true }));
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      keepFailed("m", "s", { id: "stale-1", text: "still need migration?", images: [], at: Date.now(), launcher: "removed-gw", model: "old-model" },
+        new ApiError(409, "launcher missing", { code: "launcher_missing", delivered: "none", launcher: "removed-gw" }));
+      expect(await retryOutbox("m", "s", "stale-1")).toBe(true);
+      const body = JSON.parse(fetcher.mock.calls[0][1].body);
+      expect(body.text).toBe("still need migration?");
+      expect(body).not.toHaveProperty("launcher");
+      expect(body).not.toHaveProperty("model");
+      expect(body.client_msg_id).not.toBe("stale-1");
+    } finally {
+      st.features = prevFeatures;
+      st.sessions = prevSessions;
+    }
+  });
+
+  it("uses the updated page-local pick (or drops stale launcher_missing) on Retry on legacy hubs", async () => {
+    const key = "m/s";
+    const st = getState() as { features: string[] };
+    const prevFeatures = st.features;
+    st.features = [];
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(response({ code: "launcher_missing", error: "missing", delivered: "none" }, 409))
+      .mockResolvedValueOnce(response({ ok: true }))
+      .mockResolvedValueOnce(response({ code: "launcher_missing", error: "missing", delivered: "none" }, 409))
+      .mockResolvedValueOnce(response({ ok: true }));
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      pickLauncher(key, "removed-gw");
+      pickModel(key, "old-model");
+      expect(await sendToSession("m", "s", { text: "first try" }, { launcher: pickedLauncher(key), model: pickedModel(key) })).toBe(false);
+      const failed1 = outbox()[key].find((e) => e.text === "first try")!;
+
+      // User switches to another launcher/model before clicking Retry.
+      pickLauncher(key, "active-gw");
+      pickModel(key, "new-model");
+      expect(await retryOutbox("m", "s", failed1.id)).toBe(true);
+      expect(JSON.parse(fetcher.mock.calls[1][1].body)).toMatchObject({ text: "first try", launcher: "active-gw", model: "new-model" });
+
+      // If the user instead returns to Default after launcher_missing, Retry omits the deleted launcher.
+      expect(await sendToSession("m", "s", { text: "second try" }, { launcher: "removed-gw", model: "old-model" })).toBe(false);
+      const failed2 = outbox()[key].find((e) => e.text === "second try")!;
+      pickLauncher(key, undefined);
+      expect(await retryOutbox("m", "s", failed2.id)).toBe(true);
+      const retried2 = JSON.parse(fetcher.mock.calls[3][1].body);
+      expect(retried2).toMatchObject({ text: "second try" });
+      expect(retried2).not.toHaveProperty("launcher");
+      expect(retried2).not.toHaveProperty("model");
+    } finally {
+      pickLauncher(key, undefined);
+      st.features = prevFeatures;
+    }
+  });
+
   it("checks an uncertain send under its original id instead of posting another message", async () => {
     const fetcher = vi.fn().mockResolvedValueOnce(response({ error: "timeout", delivered: "unknown" }, 504));
     vi.stubGlobal("fetch", fetcher);
@@ -708,8 +775,8 @@ describe("automatic delivery checks", () => {
   const page = Object.assign(new EventTarget(), { visibilityState: "hidden" });
   const browser = new EventTarget();
   const hubHello = () => storeEvents.hub.get("hello")?.forEach((listener) => listener());
-  const sendInDoubt = (sid: string, id: string) =>
-    keepFailed("m", sid, { id, text: "An uncertain message", images: [], at: 1000 }, new ApiError(502, "Delivery unknown", { delivered: "unknown" }));
+  const sendInDoubt = (sid: string, id: string, at = Date.now()) =>
+    keepFailed("m", sid, { id, text: "An uncertain message", images: [], at }, new ApiError(502, "Delivery unknown", { delivered: "unknown" }));
   const receipt = (sid: string, id: string, state: string) =>
     response({ id, kind: "message", target: { path: `/api/v1/sessions/m/${sid}/messages` }, state });
   let stop: () => void;
@@ -1062,19 +1129,194 @@ describe("automatic delivery checks", () => {
     expect(outbox()["m/a"].map((e) => e.id)).toEqual([second]);
   });
 
-  it("tries an inconclusive receipt again on a later recovery", async () => {
+  it("tries an inconclusive receipt again on a later recovery after backoff", async () => {
     sendInDoubt("a", "first");
     const fetcher = vi.fn((_input: string, _init: RequestInit) => Promise.resolve(receipt("a", "first", "done")))
       .mockResolvedValueOnce(receipt("a", "first", "pending"));
     vi.stubGlobal("fetch", fetcher);
     hubHello();
     await vi.advanceTimersByTimeAsync(250);
-    expect(outbox()["m/a"][0]).toMatchObject({ inDoubt: true, checkFailed: true });
+    expect(outbox()["m/a"][0]).toMatchObject({ inDoubt: true, checkFailed: true, autoCheckCount: 1 });
 
+    // Inside the backoff window, another recovery signal does not re-poll.
+    hubHello();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(IN_DOUBT_BACKOFF_BASE_MS);
     hubHello();
     await vi.advanceTimersByTimeAsync(250);
     expect(outbox()["m/a"][0]).toMatchObject({ state: "failed", inDoubt: true, delivered: true, checkFailed: true });
+    expect(outbox()["m/a"][0].autoCheckCount).toBeUndefined();
+    expect(outbox()["m/a"][0].autoCheckStopped).toBeUndefined();
     expect(fetcher.mock.calls.map(([, init]) => init.method ?? "GET")).toEqual(["GET", "GET"]);
+  });
+
+  it("stops automatic polling immediately when the hub reports a terminal unknown or op_timed_out receipt, while keeping manual Check and Resend", async () => {
+    const stored = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      get length() { return stored.size; },
+      key: (i: number) => [...stored.keys()][i] ?? null,
+      getItem: (key: string) => key.startsWith("outbox-msg:") ? stored.get(key) ?? null : "test",
+      setItem: (key: string, value: string) => stored.set(key, value),
+      removeItem: (key: string) => stored.delete(key),
+    });
+    const at = Date.now();
+    doubt(first, "Preserved user draft", at);
+    const timeoutBody = btoa(JSON.stringify({ code: "op_timed_out", delivered: "unknown", error: "operation timed out" }));
+    const terminalReceipt = stamped(first, "unknown", "2026-12-25T10:00:00Z", {
+      terminal: true,
+      result: { status: 504, body: timeoutBody, content_type: "application/json" },
+    });
+    const posts: string[] = [];
+    const fetcher = vi.fn((path: string, init: RequestInit = {}) => {
+      if (init.method === "POST") {
+        posts.push(JSON.parse(String(init.body)).client_msg_id);
+        return Promise.resolve(response({ ok: true }));
+      }
+      if (path.endsWith(`/ops/${first}`)) return Promise.resolve(terminalReceipt);
+      return Promise.resolve(response(null, 404));
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    hubHello();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(outbox()["m/a"][0]).toMatchObject({
+      id: first,
+      text: "Preserved user draft",
+      state: "failed",
+      inDoubt: true,
+      checkFailed: true,
+      autoCheckStopped: true,
+    });
+
+    // Repeated recovery signals across hours do not poll again.
+    for (let i = 0; i < 10; i++) {
+      await vi.advanceTimersByTimeAsync(60_000);
+      hubHello();
+      browser.dispatchEvent(new Event("online"));
+      page.visibilityState = "visible";
+      browser.dispatchEvent(new Event("focus"));
+      await vi.advanceTimersByTimeAsync(250);
+    }
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    // Reloading into a new page instance preserves autoCheckStopped and does not restart polling.
+    const saved = JSON.parse(stored.get(`outbox-msg:m/a/${first}`) ?? "null") as { autoCheckStopped?: boolean };
+    expect(saved?.autoCheckStopped).toBe(true);
+    getState().outbox = {};
+    resetRestoredForTests();
+    restoreOutbox("m", "a");
+    hubHello();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(outbox()["m/a"][0]).toMatchObject({
+      id: first,
+      text: "Preserved user draft",
+      inDoubt: true,
+      checkFailed: true,
+      autoCheckStopped: true,
+    });
+
+    // Manual Check still works on demand.
+    expect(await checkOutbox("m", "a", first)).toBe("unknown");
+    expect(fetcher).toHaveBeenCalledTimes(2);
+
+    // When the hub is temporarily unavailable on recheck, explicit Resend does not duplicate-send blindly.
+    fetcher.mockResolvedValueOnce(response({ error: "unavailable" }, 503));
+    const onUnavailable = vi.fn();
+    expect(await resendOutbox("m", "a", first, onUnavailable)).toBe(false);
+    expect(onUnavailable).toHaveBeenCalledWith("unavailable");
+    expect(posts).toHaveLength(0);
+
+    // Explicit manual Resend checks once, sees terminal unknown, and then sends with a fresh op ID while preserving text.
+    const resent = resendOutbox("m", "a", first);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await resent).toBe(true);
+    expect(posts).toHaveLength(1);
+    expect(posts[0]).not.toBe(first);
+    expect(outbox()["m/a"][0]).toMatchObject({
+      id: posts[0],
+      text: "Preserved user draft",
+      state: "sent",
+    });
+  });
+
+  it("applies exponential backoff and stops after IN_DOUBT_MAX_AUTO_CHECKS against an older hub that keeps returning pending", async () => {
+    const at = Date.now();
+    doubt(first, "Draft waiting on legacy hub", at);
+    const fetcher = receipts({ [first]: stamped(first, "pending", "2026-12-25T10:00:00Z") });
+
+    // Attempt 1 fires immediately after debounce.
+    hubHello();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(outbox()["m/a"][0]).toMatchObject({ autoCheckCount: 1 });
+
+    // Walk through attempts 2..IN_DOUBT_MAX_AUTO_CHECKS, verifying early signals are throttled.
+    for (let attempt = 2; attempt <= IN_DOUBT_MAX_AUTO_CHECKS; attempt++) {
+      const wait = inDoubtBackoffMs(attempt - 1);
+      await vi.advanceTimersByTimeAsync(wait - 500);
+      hubHello();
+      await vi.advanceTimersByTimeAsync(250);
+      expect(fetcher).toHaveBeenCalledTimes(attempt - 1);
+
+      await vi.advanceTimersByTimeAsync(250);
+      hubHello();
+      await vi.advanceTimersByTimeAsync(250);
+      expect(fetcher).toHaveBeenCalledTimes(attempt);
+    }
+
+    expect(outbox()["m/a"][0]).toMatchObject({
+      id: first,
+      text: "Draft waiting on legacy hub",
+      inDoubt: true,
+      checkFailed: true,
+      autoCheckCount: IN_DOUBT_MAX_AUTO_CHECKS,
+      autoCheckStopped: true,
+    });
+
+    // Simulate 12 hours of per-minute reconnect/focus signals: zero further polls.
+    for (let minute = 0; minute < 720; minute += 60) {
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      hubHello();
+      await vi.advanceTimersByTimeAsync(250);
+    }
+    expect(fetcher).toHaveBeenCalledTimes(IN_DOUBT_MAX_AUTO_CHECKS);
+  });
+
+  it("gives an aged unchecked inDoubt entry one final check and stops without the 20-step pending loop when still inconclusive", async () => {
+    const oldAt = Date.now() - IN_DOUBT_AUTO_CHECK_MAX_AGE_MS - 60_000;
+    const stored = new Map([
+      [`outbox-msg:m/a/${first}`, JSON.stringify({ id: first, text: "Old restored draft", at: oldAt, state: "failed", inDoubt: true, unconfirmedEcho: true, images: 0 })],
+    ]);
+    vi.stubGlobal("localStorage", {
+      get length() { return stored.size; },
+      key: (i: number) => [...stored.keys()][i] ?? null,
+      getItem: (key: string) => key.startsWith("outbox-msg:") ? stored.get(key) ?? null : "test",
+      setItem: (key: string, value: string) => stored.set(key, value),
+      removeItem: (key: string) => stored.delete(key),
+    });
+    const fetcher = receipts({ [first]: stamped(first, "pending", "2026-12-25T09:00:00Z") });
+    page.visibilityState = "visible";
+    resetRestoredForTests();
+    restoreOutbox("m", "a");
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    // Exactly one GET (no 20x PENDING_ASKS burst) and immediately converged to autoCheckStopped.
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(outbox()["m/a"][0]).toMatchObject({
+      id: first,
+      text: "Old restored draft",
+      inDoubt: true,
+      checkFailed: true,
+      autoCheckStopped: true,
+    });
+
+    hubHello();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
 });
 

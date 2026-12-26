@@ -17,6 +17,10 @@ nonisolated enum NotificationActions {
     static let decideCategory = "TODO_DECIDE"
     static let takeRecommendation = "TODO_TAKE_RECOMMENDATION"
 
+    /// An interaction that needs in-app review or is read-only (`fields`, `secret_handoff`, `terminal_only`, #41220):
+    /// no buttons on the notification, a tap opens the session.
+    static let inputCategory = "INTERACTION_INPUT"
+
     static func category(_ kind: InteractionKind) -> String { "INTERACTION_" + kind.rawValue.uppercased() }
 
     static var categories: Set<UNNotificationCategory> {
@@ -45,6 +49,8 @@ nonisolated enum NotificationActions {
         let screen = UNNotificationCategory(identifier: category(.screen), actions: [], intentIdentifiers: [], options: [])
         // An MCP form or link (#2433) is filled in or opened in the app: no buttons either, a tap opens its conversation.
         let elicitation = UNNotificationCategory(identifier: category(.elicitation), actions: [], intentIdentifiers: [], options: [])
+        // A card requiring in-app input or read-only (`terminal_only`, #41220): no buttons, a tap opens the session.
+        let input = UNNotificationCategory(identifier: inputCategory, actions: [], intentIdentifiers: [], options: [])
         // A message is an instruction to the agent: unlocked, like approving a plan.
         let done = UNNotificationCategory(
             identifier: doneCategory,
@@ -63,7 +69,7 @@ nonisolated enum NotificationActions {
             ],
             intentIdentifiers: [], options: [])
         // Pairing receipts (#4199): Not you? Revoke, It's Mine / Not Mine (PairReceiptActions).
-        var all = Set([permission, plan, question, screen, elicitation, done, decide, WaterReminderActions.notificationCategory] + PairReceiptActions.categories)
+        var all = Set([permission, plan, question, screen, elicitation, input, done, decide, WaterReminderActions.notificationCategory] + PairReceiptActions.categories)
         #if os(iOS)
         // A calendar meeting's reminder (#8731 G2): Start (MeetingReminders).
         all.insert(MeetingReminders.notificationCategory)
@@ -86,13 +92,15 @@ nonisolated enum NotificationActions {
         }
     }
 
-    /// Whether a button may settle the displayed occurrence: not one its task's supervisor holds, not a same-ID
-    /// replacement the app already knows about, and never a silent Allow for cards requiring interactive input or
-    /// sender selection. An unknown card is left to the hub, with the occurrence header when present.
+    /// Whether a button may settle the displayed occurrence: not one its task's supervisor holds, not one marked
+    /// read-only (`terminal_only` / `question_source_unavailable`, #41220), not a same-ID replacement the app already
+    /// knows about, and never a silent Allow for cards requiring interactive input or sender selection. An unknown card
+    /// is left to the hub, with the occurrence header when present.
     static func answerable(_ id: String, occurrence: String? = nil, action: String? = nil, among cards: some Sequence<Interaction>) -> Bool {
         for card in cards where card.id == id {
             if let occurrence, card.createdAtWire != occurrence { return false }
             if !card.answerableHere { return false }
+            if card.codexSourceBlock != nil { return false }
             if action == allow, card.requiresInput { return false }
         }
         return true

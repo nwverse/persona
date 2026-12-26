@@ -671,7 +671,7 @@ struct ChatsView: View {
         ToolbarItem(placement: .topBarLeading) { AgentsListMenu(actions: menuActions) }
         if showsPersonalEntry {
             ToolbarItem(placement: .topBarTrailing) {
-                Button { openFromList(PersonalAgentsRoute()) } label: { Label("Personal Agents", systemImage: Theme.Icon.personalAgents) }
+                Button { openFromList(PersonalAgentsRoute()) } label: { Label("Bots", systemImage: Theme.Icon.personalAgents) }
                     .accessibilityIdentifier("agents.personal")
             }
         }
@@ -845,9 +845,17 @@ struct ChatsView: View {
     }
 
     private func agentsList(rows: AnyView?) -> AgentsList {
-        AgentsList(path: listPushPath, spaceAt: $spaceAt, query: $query, searching: $searching,
-                   searchedBeforePush: $searchedBeforePush, showNew: newSession, menuActions: menuActions, ownsTop: ownsTop,
-                   showsPersonalEntry: showsPersonalEntry, personalCount: personalCount, beginSearch: beginSearch, sidebarRows: rows)
+        #if os(iOS)
+        let refreshPersonal: (() async -> Void)? = { [personalEntry, model] in
+            if let api = model.api { await personalEntry.refresh(api) }
+        }
+        #else
+        let refreshPersonal: (() async -> Void)? = nil
+        #endif
+        return AgentsList(path: listPushPath, spaceAt: $spaceAt, query: $query, searching: $searching,
+                          searchedBeforePush: $searchedBeforePush, showNew: newSession, menuActions: menuActions, ownsTop: ownsTop,
+                          showsPersonalEntry: showsPersonalEntry, personalCount: personalCount,
+                          refreshPersonalEntry: refreshPersonal, beginSearch: beginSearch, sidebarRows: rows)
     }
 
     /// The chat asked for from outside the list (a notification, a launch onto it): open, and the request taken.
@@ -984,7 +992,7 @@ struct ChatsView: View {
         AppModel.rememberChat(nil)
         spaceAt = [:]
         if rootsMode, let unified {
-            // Personal Agents is the root (#8359), the conversation pushed on it: its ‹ goes back to that list.
+            // The Bots page is the root (#8359), the conversation pushed on it: its ‹ goes back to that list.
             unified.select(.page(AnyHashable(PersonalAgentsRoute())), path: $path)
             var t = Transaction()
             t.disablesAnimations = true
@@ -1035,9 +1043,10 @@ private struct AgentsList: View {
     var showsPersonalEntry: Bool
     /// How many personal agent conversations there are, for their group's heading (nil while unknown).
     var personalCount: Int?
+    var refreshPersonalEntry: (() async -> Void)? = nil
     var beginSearch: () -> Void
     /// The Sidebar layout (#6332): the Persona sidebar's rows (the pages, Persona's chats), held above the Agents, which
-    /// get a heading of their own with the list's ⋯, Personal Agents and New Session (`UnifiedSidebarColumn`).
+    /// get a heading of their own with the list's ⋯, Bots and New Session (`UnifiedSidebarColumn`).
     var sidebarRows: AnyView? = nil
     @Environment(\.unifiedSidebar) private var unified
     /// The split it is in (the Sidebar layout on a phone: the drawer's, `SplitDetail.drawer`).
@@ -1752,6 +1761,7 @@ private struct AgentsList: View {
         .refreshable {
             releaseSeenRows()
             if showingHighlights { await highlights.refresh(force: true) }
+            if let refreshPersonalEntry { await refreshPersonalEntry() }
             await model.sessionLists.reload()
             await model.refresh()
         }
@@ -2186,17 +2196,21 @@ private struct AgentsList: View {
             // A card of its own on the page, as the agents' cards. The capsules: several groups of hubs,
             // the card says whose (one group: as it always was, no machine); State Cards: as the
             // grouped list's card says, the machine and the agent.
+            let cardSession = session(ix.sessionKey)
             InteractionPreviewCard(interaction: ix, machine: capsules && !model.isMultiHub ? nil : machine(ix.machineRef)?.title,
-                                   agentLabel: capsules ? "Claude" : session(ix.sessionKey)?.agentLabel ?? "Claude",
-                                   inCell: false, sessionTitleOverride: titleOverride) { openCard(ix) }
+                                   agentLabel: capsules ? "Claude" : cardSession?.agentLabel ?? "Claude",
+                                   inCell: false, sessionTitleOverride: titleOverride,
+                                   blocked: ix.answerBlock(session: cardSession)) { openCard(ix) }
                 .listRowInsets(Self.capsuleInsets)
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
                 .accessibilityIdentifier("agents.interaction")
         } else {
+            let cardSession = session(ix.sessionKey)
             InteractionPreviewCard(interaction: ix, machine: machine(ix.machineRef)?.title,
-                                   agentLabel: session(ix.sessionKey)?.agentLabel ?? "Claude", inCell: true,
-                                   sessionTitleOverride: titleOverride) { openCard(ix) }
+                                   agentLabel: cardSession?.agentLabel ?? "Claude", inCell: true,
+                                   sessionTitleOverride: titleOverride,
+                                   blocked: ix.answerBlock(session: cardSession)) { openCard(ix) }
                 .alignmentGuide(.listRowSeparatorLeading) { _ in 0 } // rows of different shapes: one line
                 .accessibilityIdentifier("agents.interaction")
         }
@@ -2207,10 +2221,12 @@ private struct AgentsList: View {
     @ViewBuilder private func stackedCards(_ cards: [Interaction], dividers: Bool) -> some View {
         ForEach(Array(cards.enumerated()), id: \.element.uid) { i, ix in
             if i > 0 && dividers { Divider().padding(.vertical, Theme.Space.s) }
+            let cardSession = session(ix.sessionKey)
             InteractionPreviewCard(interaction: ix, machine: capsules && !model.isMultiHub ? nil : machine(ix.machineRef)?.title,
-                                   agentLabel: capsules ? "Claude" : session(ix.sessionKey)?.agentLabel ?? "Claude",
+                                   agentLabel: capsules ? "Claude" : cardSession?.agentLabel ?? "Claude",
                                    inCell: true, showsPlace: i == 0,
-                                   sessionTitleOverride: interactionSessionTitleOverride(for: ix)) { openCard(ix) }
+                                   sessionTitleOverride: interactionSessionTitleOverride(for: ix),
+                                   blocked: ix.answerBlock(session: cardSession)) { openCard(ix) }
                 .padding(.top, i > 0 && !dividers ? Theme.Space.m : 0)
                 .accessibilityIdentifier("agents.interaction")
         }
@@ -2292,7 +2308,7 @@ private struct AgentsList: View {
 
     #if os(iOS)
     /// The Sidebar layout's Agents heading (#6332), as the web sidebar's: the name, then the list's ⋯ (grouping, sort,
-    /// display, fold all), Personal Agents and New Session, which the Agents page has in its bar.
+    /// display, fold all), Bots and New Session, which the Agents page has in its bar.
     private var unifiedAgentsHeading: some View {
         HStack(spacing: Theme.Space.xs) {
             // The name in the Persona rows' heading box (`SidebarHeadingBox`, #10551): the row is as tall as Pages' and
@@ -2314,7 +2330,7 @@ private struct AgentsList: View {
                         .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Personal Agents")
+                .accessibilityLabel("Bots")
                 .accessibilityIdentifier("agents.personal")
             }
             if directoryLayout.shows(.newAgent) {

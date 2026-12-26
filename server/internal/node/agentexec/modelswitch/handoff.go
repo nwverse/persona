@@ -56,28 +56,16 @@ const (
 	handoffLineOverhead  = 40
 )
 
-// Exported cap constants for the root shim and white-box tests.
+// Exported cap constants consumed by root handoff tests.
 const (
 	HandoffHardCap       = handoffHardCap
 	HandoffDigestLineCap = handoffDigestLineCap
 	HandoffCommandCap    = handoffCommandCap
-	HandoffPathCap       = handoffPathCap
-	HandoffHintCap       = handoffHintCap
-	HandoffNameCap       = handoffNameCap
-	HandoffFilesCap      = handoffFilesCap
-	HandoffCommandsCap   = handoffCommandsCap
-	HandoffHintsPerCall  = handoffHintsPerCall
-	HandoffIndexOverhead = handoffIndexOverhead
-	HandoffLineOverhead  = handoffLineOverhead
 )
 
-// Exported record aliases (unexported concrete types keep the package's
-// app-exported-record count at zero).
+// HandoffNote is the exported record alias (unexported concrete type keeps the
+// package's app-exported-record count at zero).
 type HandoffNote = handoffNote
-type HandoffTurn = handoffTurn
-type HandoffLine = handoffLine
-type HandoffWork = handoffWork
-type HandoffLimits = handoffLimits
 
 // handoffLevels: cindy's bounds with 4, 3, 2 and 1 verbatim turns, then harder clips with one. The last level fits
 // whatever the transcripts hold: its every part has a fixed bound, and one transcript path (at most PATH_MAX) leaves

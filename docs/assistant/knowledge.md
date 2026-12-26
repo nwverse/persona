@@ -101,18 +101,18 @@ Transcribed text from phone recordings (and watch recordings relayed through the
   A recording with minutes is **trimmed** instead (#3780): past a finite `recording_text_days` its directory keeps only `meta.json` (with `trimmed_at`), `minutes.json`, `minutes.md`, a meeting's `meeting.json` (its private mark and its room, which the manager deletes then; never searched, [meeting-minutes.md](meeting-minutes.md) "Upload fields") and the photos the minutes cite (their files in `attachments/`, their entries in `photos.json` and `photos.md`; [meeting-minutes.md](meeting-minutes.md) "Phase 3: photos"), and everything else (`segments.json`, `transcript.md`, `summary.md`, `live.json`, the other photos, a pending undo journal, which is restored first) is deleted; its index row stays. It is deleted like any other once it started before assistant setting `minutes_days` (forever by default: unset or `0`; otherwise 1–3650 days, never below `recording_text_days`, forever while the text is). With forever, retention never deletes these minutes; the user can still delete the recording and its minutes together. A trimmed recording is still listed, read and searched by its minutes; it takes no upload (`expired`), gets no summary and no new minutes, and its attendance is off. Tombstones keep the `recording_audio_days` window: the phone never uploads anything older (`server/internal/kb/recordings_keep.go`, `PruneRecordings`).
 - `kb_list` / `kb_get` / `kb_search` and the app's Knowledge page gain the `recordings` category; `kb_get` includes summary, bookmarks and any transcription still retained (up to 12k characters). Recording content cannot be edited via `kb_update` (the phone is authoritative); only tags can change.
 - A recording that is a meeting (`kind: meeting`, overlapping a calendar item, or minutes asked for) also gets structured minutes besides the short summary ([meeting-minutes.md](./meeting-minutes.md)): `minutes.json` and `minutes.md` in the same directory, from chunked calls to the Meeting minutes model (`meeting.minutes`, which follows Information processing until it is set apart; `kb.compress` before #7980, [model-config.md](model-config.md) "Meeting minutes and the in-meeting conversation (#7980)"), removed with the recording and kept past its transcript until `minutes_days` (above), returned as `detail.minutes`. `kb_get` prints them before the transcript, followed by where each action item stands (a suggestion, or its to-do open, done, cancelled or deleted); `kb_search` and the app search find them, and `kb_search kind=recordings` searches the recordings alone (finding a meeting by its title, the phone's calendar title or the matched calendar item's name). `kb_list` shows the start time of meetings and events as it does for recordings, and `kb_get` on a meeting or event lists the recordings matched to it.
-- An all-day recording (`kind: day`, #4741, [day-recap.md](day-recap.md)) grows by appends (`POST /api/v1/recordings/{id}/segments`) and gets a daily recap instead of a summary or minutes: `recap_notes.json` (notes per hour of its clock, which go with the transcript), `recap.json` and `recap.md` (kept past the transcript like minutes), written by the knowledge base's own recap lane, pushed once a day and told to the evening routine; `kb_get` prints the recap and where its suggested to-dos stand before the transcript (`server/internal/modules/recording/writers/day_recap.go`, `server/internal/modules/recording/kb_day.go`).
+- An all-day recording (`kind: day`, #4741, [day-recap.md](day-recap.md)) grows by appends (`POST /api/v1/recordings/{id}/segments`) and gets a daily recap instead of a summary or minutes: `recap_notes.json` (notes per hour of its clock, which go with the transcript), `recap.json` and `recap.md` (kept past the transcript like minutes), written by the recording extension (`extensions/recording/internal/recording/summarywriter/day_recap.go`), pushed once a day and told to the evening routine; `kb_get` prints the recap and where its suggested to-dos stand before the transcript.
 
 ### Recordings without the recording module
 
-The recording module (`docs/architecture/core-and-modules.md` "Recording") can be switched off or left out of a build.
+The recording extension (`docs/architecture/core-and-modules.md` "Recording") can be switched off, uninstalled, or left out of a build.
 What it wrote earlier stays the user's: stored recordings are still listed, opened (`GET /api/v1/kb/recordings/{id}`,
 `kb_get`: transcript, minutes, day recap, photo texts) and found by search, and their files are not touched. Their
 tags, pinned facts and projects can still be edited, they can still be deleted (`DELETE /api/v1/kb/recordings/{id}`,
 "App API" below), and retention (`recording_text_days`, `recording_audio_days`, `minutes_days`) keeps its schedule. What stops is everything that
 makes new data: uploads, appends, transcription, minutes, titles, recaps and summaries. The writers of a
-recording's minutes, recap, title, photos, audio and hub transcript are the module's code
-(`server/internal/modules/recording/writers`); the knowledge base keeps the readers, delete, retention with the trim
+recording's minutes, recap, title, photos, audio and hub transcript live in the recording extension
+(`extensions/recording/`); the knowledge base keeps the readers, delete, retention with the trim
 and the recovery.
 
 Stored photos are read through the same routes with or without the module: `GET /api/v1/recordings/{id}/photos` lists
@@ -1015,6 +1015,18 @@ What the source does not send (tags, projects, first seen) is kept, the item is 
 — the owner's or an earlier run's — is never overwritten. A note the import writes is locked (`locked_fields: note`),
 so item tagging does not replace it; `kb_update` still can.
 
+Legacy item metadata reconciliation runs once on startup in the archive lane. For stored `docs`, `meetings` and
+`events` records it streams each file to fill a missing `body_state: complete` only when non-blank stored content
+proves a body is present and no explicit state (such as `truncated` or `denied_permission`) exists, and adds the
+`authored` signal in canonical signal order when the store's owner writer (`writer.by: "user"`), the `user` source, or
+connector personal document sources (`drive`/`wiki`) prove ownership. When `authored` is added to an unlocked item,
+its stale `tagged_at` is cleared so tagging re-evaluates with owner evidence; locked items, existing signals, locked
+fields, provenance, content and newer source metadata are preserved, each write rereads the current file under the
+metadata lock and drops the in-process item metadata cache entry. A record that cannot be read or written is reported
+and leaves the completion marker `/.item-metadata-reconciled` unwritten, so the next start retries without duplicating
+writes. The versioned marker `.item-metadata-reconciled` at the knowledge data directory root ensures a successful pass
+is not scanned again on later starts, while a newer marker version reruns it once.
+
 Scheduling and failures: `interval_minutes` (default 60) is the least time between two runs. A missing or failing
 `lark-cli` (not installed, not signed in, no permission, timeout) is logged and the round goes on; nothing else waits
 for it. A minute whose detail cannot be read is stored without a note and retried next run. Read-only mode skips the
@@ -1718,7 +1730,7 @@ A person's summary.md (`WritePersonSummary`) is written from what is known: the 
 An extension that curates (a daily and weekly pass: triage, sourced summaries, deterministic checks, proposals for review, merges and splits) runs **on top of** the built-in pipeline, not instead of it:
 
 - **Raw data stays with the built-in pipeline.** Archiving, the per-day message files, compression (`compress`), documents / meetings / events (`items`), project evolution and timelines (`project_commit`), deduplication (`dedupe`) keep running every round, installed extension or not.
-  Every source (Lark, mail, WeChat, iMessage, GitHub, calendar, documents, recordings…) lands in the same entities, so an extension reads all of them the same way: `kb.recent {since, until}` is one feed of what came in across kinds and sources (chats carry `source`), `kb.day` a chat's text with line numbers, `kb.get` anything else.
+  Every source (Lark, mail, WeChat, iMessage, GitHub, calendar, documents, recordings…) lands in the same entities, so an extension reads all of them the same way: `kb.recent {since, until}` is one feed of what came in across kinds and sources (chats carry `source`), `kb.day` a chat's text with line numbers, `kb.get` anything else. `by_observed: true` filters and orders by first-discovery time (`max(updated, seen)`) to catch documents stored after their own date; it cannot be combined with `by_modified`.
   Extensions never write raw messages.
 - **Extension results go in through `kb.update`** (summaries, notes, goals, tags, pinned facts, links and their removal, aliases, timeline lines with `source`, merges), with evidence pointing at the day file and line they rest on.
 - **The pipeline yields per field, by holder, not by a global switch.** A summary the extension holds is not rewritten by compression; held links are not restored; deduplication skips protected projects. Everything the extension doesn't hold keeps being maintained.

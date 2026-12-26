@@ -5,11 +5,11 @@
 // dock and the tasks' questions are in TaskRows.tsx, which only lazy parts load: the chat reaches this file from the
 // first screen, so nothing here may import it.
 import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, Component, type ErrorInfo, type ReactNode } from "react";
-import { isOpenPipelineState, rolePipelineEffectiveState } from "./role-pipeline-open";
-import { assistantEntries, entryStatus, isRunningItemActive } from "../../lib/assistant-entries";
+import { rolePipelineInConversation, rolePipelineVisibleInDock } from "./role-pipeline-open";
+import { assistantEntries, conversationHandedOutIds, entryStatus, isRunningItemActive } from "../../lib/assistant-entries";
 import { withTrayFinished, withTrayRunning } from "../../lib/conversation-tray";
 import { tellHubOfKeptRestores } from "../../lib/todo-restore";
-import { taskInConversation, type TaskCardMetadata } from "../../lib/task-cards";
+import type { TaskCardMetadata } from "../../lib/task-cards";
 import { directUserInteraction, directUserWaiting, projectDirectWaiting, takeDirectWaitingRequest } from "../../lib/direct-waiting";
 import { useRestoredTodos } from "../../lib/todo-restore";
 import { parkedTaskRoots } from "../../lib/parked-task-roots";
@@ -278,8 +278,10 @@ export function PlanCard({ plan }: { plan: TaskPlan }) {
 export const FeedLineView = memo(function FeedLineView({ item, simplified = false }: { item: FeedItem; simplified?: boolean }) {
   const plan = useFeed((s) => (item.kind === "plan" && item.ref ? s.plans[item.ref] : undefined));
   const isLater = useFeed((s) => !!s.later[item.id]);
-  const title = useStore((s) => s.todos.find((todo) => todo.id === item.ref)?.title) ?? t("assistant-tasks.task_fallback");
-  const known = useStore((s) => s.todos.some((t) => t.id === item.ref));
+  const emptyNudgeExhausted = item.kind === "notice" && item.body?.empty_nudge_exhausted === true;
+  // An exhaustion notice may carry the conversation owner id in ref for older web readers; it is not a to-do id.
+  const title = useStore((s) => (emptyNudgeExhausted ? undefined : s.todos.find((todo) => todo.id === item.ref)?.title)) ?? t("assistant-tasks.task_fallback");
+  const known = useStore((s) => !emptyNudgeExhausted && s.todos.some((todo) => todo.id === item.ref));
   // the computer of the Agent a message started for its task (#4754): from the hub's line, else (a hub before it said) the to-do's
   const newAgent = item.kind === "routed" ? field(item, "new_agent") : undefined;
   const newAgentMachine = useStore((s) => (newAgent ? s.todos.find((x) => x.id === item.ref)?.agents?.find((a) => a.session_id === newAgent)?.machine_id : undefined));
@@ -738,16 +740,11 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   }, [missingFinished]);
   const directWaiting = main === conversation;
   const rolesOn = useStore((s) => s.assistant?.collaboration_roles === true);
-  const hasOpenPipeline = useStore((s) =>
-    s.assistant?.collaboration_roles === true &&
-    s.todos.some((todo) => {
-      const state = rolePipelineEffectiveState(todo.role_pipeline);
-      if (!todo.role_pipeline || !isOpenPipelineState(state)) return false;
-      if (todo.done_at && state !== "failed") return false;
-      if (manager && !sameManager(todo.manager, manager)) return false;
-      return taskInConversation(todo, conversation, directWaiting);
-    }),
-  );
+  const handedOut = useMemo(() => conversationHandedOutIds(conversation, metadata, feed, plans), [conversation, metadata, feed, plans]);
+  const hasOpenPipeline = useMemo(() => rolesOn && todos.some((todo) => {
+    if (manager && !sameManager(todo.manager, manager)) return false;
+    return rolePipelineVisibleInDock(todo) && rolePipelineInConversation(todo, conversation, directWaiting, handedOut);
+  }), [rolesOn, todos, manager, conversation, directWaiting, handedOut]);
   const [pipelineMounted, setPipelineMounted] = useState(false);
   useEffect(() => {
     if (rolesOn && hasOpenPipeline) setPipelineMounted(true);

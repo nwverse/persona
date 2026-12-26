@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -100,7 +101,7 @@ func TestRuntimeAwayKeepsItsClaudeConversations(t *testing.T) {
 	waitFor(t, "away again", func() bool { return runtimeGone(n, "paseo") && listed(t, n)[claudeID].Status == proto.StatusOffline })
 	n.runtimes.mu.Lock()
 	a := n.runtimes.away["paseo"]
-	a.Gone = time.Now().Add(-unlistedKeep - time.Second)
+	a.Gone = time.Now().Add(-runtimereg.UnlistedKeep - time.Second)
 	n.runtimes.away["paseo"] = a
 	n.runtimes.mu.Unlock()
 	freshOffline()

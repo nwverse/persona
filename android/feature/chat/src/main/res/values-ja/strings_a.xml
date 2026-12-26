@@ -114,7 +114,7 @@
     <string name="chat_answered_labeled">%1$s：%2$s</string>
     <string name="chat_answered_mode_accept_edits">編集を自動承認</string>
     <string name="chat_answered_mode_bypass">フルアクセス</string>
-    <string name="chat_answered_mode_default">デフォルト権限</string>
+    <string name="chat_answered_mode_default">リクエストごとに確認</string>
     <string name="chat_context_ai_edit">AIで修正</string>
     <string name="chat_context_linked">コンテキスト</string>
     <string name="chat_context_web_selection">Webページの選択範囲</string>
@@ -281,7 +281,7 @@
     <string name="chat_tasks_permission_plan">計画モード</string>
     <string name="chat_tasks_permission_auto">自動レビュー</string>
     <string name="chat_tasks_permission_bypass">フルアクセス</string>
-    <string name="chat_tasks_permission_default">デフォルト権限</string>
+    <string name="chat_tasks_permission_default">リクエストごとに確認</string>
     <plurals name="chat_tasks_plan_started">
         <item quantity="other">✓ %1$d件のタスクを開始</item>
     </plurals>

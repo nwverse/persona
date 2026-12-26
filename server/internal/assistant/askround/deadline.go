@@ -44,6 +44,25 @@ func ExpiredQuestionDeadline(a AskTodo) (time.Time, string) {
 	}
 }
 
+// DecisionDeadline is the deadline a decision's to-do shows and what happens at it. Takes: its recommendation can still
+// be taken by default. OwnerOnly: only the owner can decide it. Blocked: its answer is recorded but did not reach the
+// agent, so it has no default and no deadline (#25490).
+func DecisionDeadline(deadline, due time.Time, takes, ownerOnly, blocked bool) (time.Time, string) {
+	switch {
+	case takes && !deadline.IsZero() && due.IsZero() && !blocked:
+		return deadline, DefaultTaken
+	case !ownerOnly && deadline.IsZero():
+		return time.Time{}, ""
+	case blocked || !due.IsZero() && due.Before(deadline):
+		// Handled before its deadline (the owner answered, asked for the background): nothing more happens at it. By the
+		// record, not the clock, so the list stays the same bytes while nothing changes.
+		return time.Time{}, DefaultNever
+	}
+	// It cannot be undone, others will see it, or its default failed at the deadline: the decision still waits past it
+	// and its row says by how long (#18758).
+	return deadline, DefaultNever
+}
+
 // Deadline is a question's deadline and each question's recommended option in question order.
 type Deadline = askroundwire.Deadline
 
@@ -247,4 +266,23 @@ func MarkRecommended(l i18n.Lang, loc *time.Location, qs []proto.Question, d Dea
 			break
 		}
 	}
+}
+
+// QuestionTimeoutLead is how long before its card's own expiry a question is answered at the latest: more than one
+// check apart (expireLoop, every 30 seconds), so the card does not expire first.
+const QuestionTimeoutLead = time.Minute
+
+// QuestionDeadline is when question ix, given timeout, is answered: timeout after it was asked, or QuestionTimeoutLead
+// before its card expires when that is sooner. false for a card with no real time it was asked.
+func QuestionDeadline(ix proto.Interaction, timeout time.Duration) (time.Time, bool) {
+	if ix.CreatedAt.Unix() <= 0 {
+		return time.Time{}, false // a zero or epoch time is not when it was asked: never overdue by it
+	}
+	at := ix.CreatedAt.Add(timeout)
+	if !ix.ExpiresAt.IsZero() {
+		if last := ix.ExpiresAt.Add(-QuestionTimeoutLead); last.Before(at) {
+			at = last
+		}
+	}
+	return at, true
 }

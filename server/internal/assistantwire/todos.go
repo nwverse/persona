@@ -194,8 +194,8 @@ type TodoLinkResult struct {
 	Title string `json:"title,omitempty"`
 }
 
-// TodoSpaceRenamed is todos.space_renamed's params: the hub renamed a workspace (PATCH …/spaces/{wid}); a todo linked
-// to it by its name follows.
+// TodoSpaceRenamed is todos.space_renamed's params: a workspace has another name, given in Persona (POST
+// …/spaces/{wid}/rename) or at its computer, as the hub saw in its list; a todo linked to it by its name follows.
 type TodoSpaceRenamed struct {
 	MachineID string `json:"machine_id"`
 	Old       string `json:"old"`

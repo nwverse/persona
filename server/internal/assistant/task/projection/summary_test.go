@@ -410,6 +410,7 @@ func TestSummaryProjectsAdditiveFields(t *testing.T) {
 	facts := todoview.Facts{
 		ID: "todo_x", Title: "Ship it", CreatedAt: created, DoneAt: &done, CancelledAt: &cancelled, DueAt: &due,
 		Project: "proj-backend", EffectiveDirectionID: "dir_growth", EffectiveDirectionName: "Growth",
+		Origin: "conv-main", Supervision: &todoview.Supervision{Supervisor: "dir_growth", State: "working"},
 		Ask: &todoview.Ask{Question: "Approve?"}, Quiet: true, Priority: "high",
 	}
 	got := Summary("assistant", &facts, assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou}, nil, false)
@@ -421,6 +422,9 @@ func TestSummaryProjectsAdditiveFields(t *testing.T) {
 	}
 	if got.Project != "proj-backend" || got.EffectiveDirectionID != wireids.ConversationID("dir_growth") || got.EffectiveDirectionName != "Growth" {
 		t.Errorf("labels = project %q dir %q (%T) name %q", got.Project, got.EffectiveDirectionID, got.EffectiveDirectionID, got.EffectiveDirectionName)
+	}
+	if got.Origin != wireids.ConversationID("conv-main") || got.Supervisor != wireids.ConversationID("dir_growth") {
+		t.Errorf("attribution = origin %q supervisor %q", got.Origin, got.Supervisor)
 	}
 	if !got.AskPending {
 		t.Error("ask_pending = false, want true when facts carry an open ask")
@@ -444,7 +448,8 @@ func TestSummaryProjectsAdditiveFields(t *testing.T) {
 		"created_at": "2026-12-01T08:00:00Z", "done_at": done.Format(time.RFC3339),
 		"cancelled_at": cancelled.Format(time.RFC3339), "due_at": due.Format(time.RFC3339),
 		"project": "proj-backend", "effective_direction_id": "dir_growth",
-		"effective_direction_name": "Growth", "ask_pending": true, "quiet": true, "priority": "high",
+		"effective_direction_name": "Growth", "origin": "conv-main", "supervisor": "dir_growth",
+		"ask_pending": true, "quiet": true, "priority": "high",
 	} {
 		if wire[key] != want {
 			t.Errorf("wire[%q] = %v, want %v", key, wire[key], want)
@@ -459,7 +464,7 @@ func TestSummaryOmitsEmptyAdditiveFields(t *testing.T) {
 	if !got.CreatedAt.IsZero() || !got.DoneAt.IsZero() || !got.CancelledAt.IsZero() || !got.DueAt.IsZero() {
 		t.Fatalf("optional times should be zero: %+v", got)
 	}
-	if got.Project != "" || got.EffectiveDirectionID != "" || got.EffectiveDirectionName != "" || got.AskPending || got.Quiet || got.Priority != "" {
+	if got.Project != "" || got.EffectiveDirectionID != "" || got.EffectiveDirectionName != "" || got.Origin != "" || got.Supervisor != "" || got.AskPending || got.Quiet || got.Priority != "" {
 		t.Fatalf("optional scalars should be empty: %+v", got)
 	}
 	raw, err := json.Marshal(got)
@@ -470,10 +475,29 @@ func TestSummaryOmitsEmptyAdditiveFields(t *testing.T) {
 	if err := json.Unmarshal(raw, &wire); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"created_at", "done_at", "cancelled_at", "due_at", "project", "effective_direction_id", "effective_direction_name", "ask_pending", "quiet", "priority"} {
+	for _, key := range []string{"created_at", "done_at", "cancelled_at", "due_at", "project", "effective_direction_id", "effective_direction_name", "origin", "supervisor", "ask_pending", "quiet", "priority"} {
 		if _, ok := wire[key]; ok {
 			t.Errorf("wire should omit %q, got %v", key, wire[key])
 		}
+	}
+}
+
+// Origin and supervisor carry the task's conversation attribution on the narrow summary, so a conversation
+// outside the main chat or a direction can still place its pipelines without a detail read. A task without either
+// keeps both fields absent, and WithoutEffectiveDirections leaves them as attribution rather than direction labels.
+func TestSummaryProjectsConversationAttribution(t *testing.T) {
+	directed := todoview.Facts{ID: "todo_a", Title: "Draft", Origin: "conv-side", EffectiveDirectionID: "dir-a"}
+	got := Summary("assistant", &directed, assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseWorking}, nil, false)
+	if got.Origin != wireids.ConversationID("conv-side") || got.Supervisor != "" {
+		t.Errorf("origin/supervisor = %q/%q, want conv-side/empty", got.Origin, got.Supervisor)
+	}
+	if got.EffectiveDirectionID != wireids.ConversationID("dir-a") {
+		t.Errorf("effective_direction_id = %q, want dir-a", got.EffectiveDirectionID)
+	}
+	supervised := todoview.Facts{ID: "todo_b", Title: "Review", Supervision: &todoview.Supervision{Supervisor: "conv-lead", State: "working"}}
+	got = Summary("assistant", &supervised, assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseWorking}, nil, false)
+	if got.Supervisor != wireids.ConversationID("conv-lead") || got.Origin != "" {
+		t.Errorf("origin/supervisor = %q/%q, want empty/conv-lead", got.Origin, got.Supervisor)
 	}
 }
 
@@ -768,5 +792,43 @@ func TestFingerprintCoversAdditiveFields(t *testing.T) {
 	}
 	if Fingerprint(base) != Fingerprint(base) {
 		t.Error("fingerprint is not deterministic")
+	}
+}
+
+func TestSummaryAtCarriesDecisionFreshness(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	asked := func(age time.Duration) todoview.Facts {
+		return todoview.Facts{ID: "todo_ask_fresh", LifecycleState: assistantwire.OverviewLifecycleNeedsRecheck,
+			Ask: &todoview.Ask{AskedAt: now.Add(-age)}}
+	}
+	view := assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou}
+	for _, tc := range []struct {
+		name       string
+		facts      todoview.Facts
+		wantGroup  string
+		wantReason string
+	}{
+		{"fresh decision is current", todoview.Facts{ID: "todo_ask_fresh", LifecycleState: assistantwire.OverviewLifecycleActive, Ask: &todoview.Ask{AskedAt: now.Add(-2 * time.Hour)}}, "current", ""},
+		{"needs_recheck inside 48h stays current", asked(30 * time.Hour), "current", ""},
+		{"needs_recheck past 48h is recheck", asked(49 * time.Hour), "recheck", "needs_recheck_age"},
+		{"week-old decision is recheck", todoview.Facts{ID: "todo_ask_old", LifecycleState: assistantwire.OverviewLifecycleActive, Ask: &todoview.Ask{AskedAt: now.Add(-8 * 24 * time.Hour)}}, "recheck", "aged"},
+		{"non-decision has no freshness", todoview.Facts{ID: "todo_plain", LifecycleState: assistantwire.OverviewLifecycleActive}, "", ""},
+		{"closed decision has no freshness", todoview.Facts{ID: "todo_ask_done", LifecycleState: assistantwire.OverviewLifecycleNeedsRecheck, DoneAt: &now, Ask: &todoview.Ask{AskedAt: now.Add(-72 * time.Hour)}}, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := SummaryAt("assistant", &tc.facts, view, nil, false, now)
+			if task.Freshness != tc.wantGroup || task.FreshnessReason != tc.wantReason {
+				t.Fatalf("freshness = %q/%q, want %q/%q", task.Freshness, task.FreshnessReason, tc.wantGroup, tc.wantReason)
+			}
+		})
+	}
+}
+
+func TestNextChangeBoundaryUsesFreshness(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	facts := todoview.Facts{ID: "todo_ask_age", LifecycleState: assistantwire.OverviewLifecycleNeedsRecheck,
+		Ask: &todoview.Ask{AskedAt: now.Add(-47 * time.Hour)}}
+	if got, want := todoview.NextChangeBoundary(now.Add(3*time.Hour), &facts, now), now.Add(time.Hour); !got.Equal(want) {
+		t.Fatalf("NextChangeBoundary = %v, want freshness boundary %v", got, want)
 	}
 }

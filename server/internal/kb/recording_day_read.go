@@ -82,3 +82,14 @@ func (e *Engine) EntryInRange(en Entry, byModified bool, since, until time.Time)
 	at := EntryTime(en, byModified)
 	return !at.Before(since) && (until.IsZero() || at.Before(until))
 }
+
+// EntryInObservedRange matches entries whose observed time (EntryObservedAt)
+// falls in [since, until). Entries with a civil RecordingDate and no first-seen
+// timestamp keep the civil-date archive day fallback of EntryInRange.
+func (e *Engine) EntryInObservedRange(en Entry, since, until time.Time) bool {
+	var zone *time.Location
+	if e != nil && e.Store != nil {
+		zone = e.Store.Zone()
+	}
+	return entryInObservedRangeInZone(en, zone, since, until)
+}

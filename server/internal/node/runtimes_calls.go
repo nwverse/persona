@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -542,6 +543,7 @@ func runtimeModesUnsupported(ctx context.Context) error {
 }
 
 type runtimeCallParams struct {
+	RuntimeReadTurn   string                    `json:"runtime_read_turn"`
 	MessageSource     *proto.MessageSource      `json:"message_source"`
 	A2AWakeOnSend     bool                      `json:"a2a_wake_on_send"`
 	Force             bool                      `json:"force"`
@@ -797,7 +799,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		explicit := opts.CompactIfFull && opts.RequireIdleCompact && h.agent() == agyAgent && !n.runtimeAssistant(p.SessionID)
 		var compactGeneration string
 		var said json.RawMessage // what the runtime answered: it may say the message only queued behind the turn
-		syntheticSegment := isSyntheticSegmentMsgID(opts.ClientMsgID)
+		syntheticSegment := nodeassistant.IsSyntheticSegmentMsgID(opts.ClientMsgID)
 		sendCloseGen := h.closeGenOf(p.SessionID)
 		err := n.execution().Deliveries().OnceReplacing(opts.ClientMsgID, previous, func() error {
 			release, err := n.inputTurn(ctx, p.SessionID)
@@ -1072,11 +1074,9 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		}
 		return nativeArchiveResult{Native: nativeArchiveDone, Via: "runtime"}, nil, true
 	case "session.seen":
-		// Only a runtime with an unread mark of its own is told (caps.seen); for any other there is nothing to clear.
-		if !caps.Seen || strings.Contains(p.SessionID, subagentSep) {
-			return okResult(nil), nil, true
+		if caps.Seen && !strings.Contains(p.SessionID, subagentSep) {
+			err = runtimeextras.SendSeen(proto.NewRuntimeSeen(p.SessionID, p.RuntimeReadTurn), h.row, call)
 		}
-		_, err := call("session.seen", map[string]any{"session_id": p.SessionID})
 		return okResult(err), err, true
 	case "session.rename":
 		if p.Title == nil {
@@ -1274,7 +1274,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				h.clearPendingPlanMode(p.SessionID)
 			}
 			var degraded bool
-			effectiveMode, degraded = runtimeextras.RuntimeEffectiveMode(p.PermissionMode, resMode, isInbox, isGuest, permissionModes)
+			effectiveMode, degraded = runtimeextras.RuntimeEffectiveMode(p.PermissionMode, resMode, isInbox, isGuest, proto.PermissionModes)
 			n.setAutoDegraded(p.SessionID, degraded)
 			if n.state != nil {
 				n.state.update(p.SessionID, func(st *sessionState) bool {
@@ -1538,8 +1538,8 @@ func (n *Node) callRuntimeSessionItems(ctx context.Context, h *runtimeConn, labe
 	}
 	curDctx := runtimeextras.RuntimeDispatchFrom(runtimeextras.PreserveRuntimeDispatchCtx(ctx, dctx, expectGen))
 	scopeKey := n.runtimeTrackKey(h, expectGen, p.SessionID)
-	backfill := isRuntimeBackfillItems(p)
-	if !backfill && !isRuntimeGenerationProbe(p) {
+	backfill := runtimereg.IsBackfillItems(p.AfterSeq, p.Limit, p.Turns, p.BeforeSeq, p.ThroughSeq, p.FoldWork, p.UserInputs, p.StrictRead)
+	if !backfill && !runtimereg.IsGenerationProbe(p.AfterSeq, p.Limit, p.Turns, p.BeforeSeq, p.ThroughSeq) {
 		defer n.enterRuntimeForeground(h)()
 	}
 	stillValid := func(c context.Context) error {

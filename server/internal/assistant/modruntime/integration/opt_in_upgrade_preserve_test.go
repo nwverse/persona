@@ -9,16 +9,16 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 )
 
 func TestOptInUpgradePreservesRecordingAndHealthLifecycle(t *testing.T) {
-	if !recordinghost.InBuild(moduleswitch.Set{}) || !healthhost.InBuild(moduleswitch.Set{}) {
+	if !meetingbook.RecordingInBuild(moduleswitch.Set{}) || !healthhost.InBuild(moduleswitch.Set{}) {
 		t.Skip("recording and health modules must both be compiled in")
 	}
 	ctx := t.Context()

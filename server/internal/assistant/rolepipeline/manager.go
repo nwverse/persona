@@ -253,6 +253,7 @@ func planStageFrom(ctx context.Context, h ManagerHost, todoID string, p *assista
 		return h.ResolvedLaunchFor(machine, session)
 	}, h.ObservedMode)
 	cwd := d.Workdir
+	d.ReadonlyElsewhere = stage.ReadOnly
 	resolved, pick, err := h.ResolveLaunch(ctx, todoID, d, worker)
 	if err != nil {
 		return nil, err
@@ -281,6 +282,9 @@ func planStageFrom(ctx context.Context, h ManagerHost, todoID string, p *assista
 	}
 	existing := active && compatible && !NeedsHandoff(p, prev, launch)
 	target := assistantwire.RolePipelineStageSession{StageIndex: stageIndex, MachineID: prev.MachineID, Cwd: cwd, Agent: launch.Runtime, Launcher: launch.Launcher, Model: launch.Model, Effort: launch.Effort, Channel: launch.Channel, ReadOnly: launch.ReadOnly, Worktree: launch.Worktree}
+	if other := resolved.ReadonlyFallback; other != nil && other.Reason == assistantwire.ReadonlyFallbackOutsideRole {
+		target.InsteadOf, target.Used = other.Preferred, other.Actual
+	}
 	previous := prev.SessionID
 	if !active {
 		previous = ""
@@ -296,7 +300,12 @@ func planStageFrom(ctx context.Context, h ManagerHost, todoID string, p *assista
 // BlockStage records a bounded blocked receipt when a stage cannot be dispatched at all.
 func BlockStage(ctx context.Context, h ManagerHost, todoID string, p *assistantwire.RolePipeline, stageIndex int, err error) error {
 	h.Logf("task %s: stage %d handoff: %v", todoID, stageIndex+1, err)
-	_, _, saveErr := h.ApplyReceipt(ctx, todoID, assistantwire.RolePipelineReceipt{StageIndex: stageIndex, Kind: assistantwire.RoleReceiptBlocked, Summary: textfmt.Clip(textfmt.OneLine(err.Error()), 300)}, p.Revision, time.Now())
+	in := assistantwire.RolePipelineReceipt{StageIndex: stageIndex, Kind: assistantwire.RoleReceiptBlocked, Summary: textfmt.Clip(textfmt.OneLine(err.Error()), 300)}
+	var none *assistantwire.NoReadonlyAgentError
+	if errors.As(err, &none) {
+		in.NotStarted = assistantwire.RolePipelineNoReadonlyAgent
+	}
+	_, _, saveErr := h.ApplyReceipt(ctx, todoID, in, p.Revision, time.Now())
 	return saveErr
 }
 
@@ -411,6 +420,7 @@ func replayStageStart(ctx context.Context, h ManagerHost, p *assistantwire.RoleP
 		// Preparation already saved the isolated checkout.
 		plan.Target.Cwd, plan.Launch.Worktree = op.Target.Cwd, false
 	}
+	plan.Target.InsteadOf, plan.Target.Used = op.Target.InsteadOf, op.Target.Used // names for people, not the launch
 	if plan.Existing || plan.Previous != op.Previous || plan.Target != op.Target || string(plan.Resolved.Machine) != string(op.Target.MachineID) {
 		return ErrConflict
 	}
@@ -436,8 +446,13 @@ func HandoffStageWithKey(ctx context.Context, h ManagerHost, todoID string, p *a
 			}
 		}
 		if !sameStageRound(p, latest) || !delivering(latest) || latest.Current != stageIndex ||
-			PersonalStage(latest) || len(latest.Stages[stageIndex].ParallelRoles) > 0 ||
-			factsBlockAuto(taskFactsOf(h.Delivery(todoID), ctx)) {
+			PersonalStage(latest) || len(latest.Stages[stageIndex].ParallelRoles) > 0 {
+			return ErrConflict
+		}
+		// The task's facts stop the handoff; a task that cannot be read is decided below, once the recovery, delivery and
+		// session checks have had their say.
+		facts := taskFactsOf(h.Delivery(todoID), ctx)
+		if !facts.ReadFailed && factsBlockAuto(facts) {
 			return ErrConflict
 		}
 		if key != "" || pendingHotSwapKey(p, stageIndex) != "" {
@@ -474,6 +489,19 @@ func HandoffStageWithKey(ctx context.Context, h ManagerHost, todoID string, p *a
 				}
 				return nil
 			}
+		}
+		// A task that cannot be read blocks the stage for the owner, as the dispatch plan's own failed read did before
+		// the facts check: no periodic pass retries a handoff, so returning quietly would leave the pipeline waiting with
+		// nothing started. A keyed recovery instead reports the read to the owner who asked for it and stays pending, so
+		// a passing read does not leave it stale behind a blocked stage.
+		if facts.ReadFailed {
+			err := localizedErr(ErrTaskFactsUnavailable, h.Lang(ctx), "assistant-role_pipeline.err_projection_unavailable")
+			if key == "" {
+				if saveErr := BlockStage(ctx, h, todoID, latest, stageIndex, err); saveErr != nil {
+					h.Logf("task %s: stage %d blocked receipt: %v", todoID, stageIndex+1, saveErr)
+				}
+			}
+			return err
 		}
 		now := time.Now()
 		plan, err := PlanStageDispatch(ctx, h, todoID, latest, stageIndex, now)
