@@ -21,6 +21,10 @@ func (c testReleasedCatalog) ReleasedForHost(host assistantwire.UIPlacementHost)
 	return c[host]
 }
 
+func (c testReleasedCatalog) OrderGroups() map[assistantwire.UIPlacementRegionID][][]assistantwire.UIPlacementID {
+	return nil
+}
+
 func TestResolvedReadHTTPValidationAndLiveEdits(t *testing.T) {
 	store := &platformtest.MemStore{}
 	limit3 := 3
@@ -1264,6 +1268,212 @@ func TestResolvedAndroidBotsDefault(t *testing.T) {
 			got := findBots(t, state.Resolved, scope)
 			if got.Visibility != assistantwire.UIPlacementVisibilityHidden || got.Source != assistantwire.UIPlacementResolvedSourceReleased {
 				t.Fatalf("scope=%s directory-bots = %+v, want hidden/released", scope, got)
+			}
+		}
+	})
+}
+
+func TestResolvedRealCatalogOrderGroups(t *testing.T) {
+	realSource := uiplacementscatalog.DefaultReleasedSource()
+	owner := assistantwire.UIPlacementOwnerRef{
+		Kind:      assistantwire.UIPlacementOwnerKindHubPublic,
+		HubScope:  "home-hub",
+		ManagerID: "carrier",
+	}
+
+	getHostState := func(t *testing.T, layout assistantwire.UIPlacementLayout, host assistantwire.UIPlacementHost) assistantwire.UIPlacementState {
+		t.Helper()
+		if layout.Baseline == nil {
+			layout.Baseline = []assistantwire.UIPlacementBucket{}
+		}
+		if layout.Overrides == nil {
+			layout.Overrides = []assistantwire.UIPlacementBucket{}
+		}
+		raw, err := json.Marshal(layout)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := &platformtest.MemStore{}
+		if _, err := store.UpdateSetting(context.Background(), settingKey(owner), func(json.RawMessage) (json.RawMessage, error) {
+			return raw, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		mux := http.NewServeMux()
+		Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {}, nil, WithReleasedCatalog(realSource))
+		path := assistantwire.UIPlacementsPath + "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1&resolved=" + string(host)
+		return response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet, path, "home-hub", "full", nil), http.StatusOK)
+	}
+
+	findBucket := func(t *testing.T, buckets []assistantwire.UIPlacementResolvedBucket, scope assistantwire.UIPlacementScope, region assistantwire.UIPlacementRegionID) assistantwire.UIPlacementResolvedBucket {
+		t.Helper()
+		for _, b := range buckets {
+			if b.Scope == scope && b.RegionID == region && b.Mount == "" {
+				return b
+			}
+		}
+		t.Fatalf("missing resolved bucket %s/%s", scope, region)
+		return assistantwire.UIPlacementResolvedBucket{}
+	}
+
+	entryIDs := func(bucket assistantwire.UIPlacementResolvedBucket) []assistantwire.UIPlacementID {
+		out := make([]assistantwire.UIPlacementID, 0, len(bucket.Entries))
+		for _, e := range bucket.Entries {
+			out = append(out, e.ID)
+		}
+		return out
+	}
+
+	t.Run("sidebar_conversations_sparse_cross_scope_p2", func(t *testing.T) {
+		region := assistantwire.UIPlacementRegionID("core/navigation.sidebar-conversations")
+		state := getHostState(t, assistantwire.UIPlacementLayout{
+			Owner:    owner,
+			Revision: "r-sidebar-p2",
+			Baseline: []assistantwire.UIPlacementBucket{
+				{
+					Scope:    "global",
+					RegionID: region,
+					Entries: []assistantwire.UIPlacementEntry{
+						{
+							ID:         "core/navigation.conversation-pinned-section",
+							Binding:    &assistantwire.UIPlacementBinding{Hosts: []string{"web"}},
+							Visibility: assistantwire.UIPlacementVisibilityPinned,
+						},
+					},
+				},
+				{
+					Scope:    "web:regular",
+					RegionID: region,
+					Entries: []assistantwire.UIPlacementEntry{
+						{
+							ID:         "core/navigation.conversation-display",
+							Binding:    &assistantwire.UIPlacementBinding{Hosts: []string{"web"}},
+							Visibility: assistantwire.UIPlacementVisibilityPinned,
+						},
+					},
+				},
+			},
+		}, assistantwire.UIPlacementHostWeb)
+
+		got := findBucket(t, state.Resolved, "web:regular", region)
+		wantReleased := findBucket(t, uiplacementscatalog.ReleasedForHost(assistantwire.UIPlacementHostWeb), "web:regular", region)
+		if !slices.Equal(entryIDs(got), entryIDs(wantReleased)) {
+			t.Fatalf("web:regular sidebar-conversations order = %v, want released order %v", entryIDs(got), entryIDs(wantReleased))
+		}
+		if got.Entries[0].ID != "core/navigation.conversation-display" || got.Entries[0].Source != assistantwire.UIPlacementResolvedSourceAdopted {
+			t.Fatalf("entries[0] = %+v, want conversation-display/adopted before unadopted conversation-create", got.Entries[0])
+		}
+		if got.Entries[1].ID != "core/navigation.conversation-create" || got.Entries[1].Source != assistantwire.UIPlacementResolvedSourceReleased {
+			t.Fatalf("entries[1] = %+v, want conversation-create/released", got.Entries[1])
+		}
+		if got.Entries[5].ID != "core/navigation.conversation-pinned-section" || got.Entries[5].Source != assistantwire.UIPlacementResolvedSourceAdopted {
+			t.Fatalf("entries[5] = %+v, want conversation-pinned-section/adopted", got.Entries[5])
+		}
+	})
+
+	t.Run("sidebar_hover_card_details_group_isolated_from_preview_and_chips", func(t *testing.T) {
+		region := assistantwire.UIPlacementRegionID("core/navigation.sidebar-hover-card")
+		state := getHostState(t, assistantwire.UIPlacementLayout{
+			Owner:    owner,
+			Revision: "r-hover-card",
+			Baseline: []assistantwire.UIPlacementBucket{
+				{
+					Scope:    "global",
+					RegionID: region,
+					Entries: []assistantwire.UIPlacementEntry{
+						{
+							ID:         "core/navigation.hover-todo",
+							Binding:    &assistantwire.UIPlacementBinding{Hosts: []string{"web"}},
+							Visibility: assistantwire.UIPlacementVisibilityPinned,
+						},
+					},
+				},
+				{
+					Scope:    "web:regular",
+					RegionID: region,
+					Entries: []assistantwire.UIPlacementEntry{
+						{
+							ID:         "core/navigation.hover-preview",
+							Binding:    &assistantwire.UIPlacementBinding{Hosts: []string{"web"}},
+							Visibility: assistantwire.UIPlacementVisibilityPinned,
+						},
+					},
+				},
+			},
+			Overrides: []assistantwire.UIPlacementBucket{
+				{
+					Scope:    "web:regular",
+					RegionID: region,
+					Order:    []assistantwire.UIPlacementID{"core/navigation.hover-todo", "core/navigation.hover-preview"},
+				},
+			},
+		}, assistantwire.UIPlacementHostWeb)
+
+		got := findBucket(t, state.Resolved, "web:regular", region)
+		wantReleased := findBucket(t, uiplacementscatalog.ReleasedForHost(assistantwire.UIPlacementHostWeb), "web:regular", region)
+		if !slices.Equal(entryIDs(got), entryIDs(wantReleased)) {
+			t.Fatalf("web:regular sidebar-hover-card order = %v, want released order %v", entryIDs(got), entryIDs(wantReleased))
+		}
+		if got.Entries[0].ID != "core/navigation.hover-preview" || got.Entries[0].Source != assistantwire.UIPlacementResolvedSourceAdopted {
+			t.Fatalf("entries[0] = %+v, want hover-preview/adopted fixed at slot 0", got.Entries[0])
+		}
+		if got.Entries[7].ID != "core/navigation.hover-todo" || got.Entries[7].Source != assistantwire.UIPlacementResolvedSourceAdopted {
+			t.Fatalf("entries[7] = %+v, want hover-todo/adopted at slot 7", got.Entries[7])
+		}
+	})
+
+	t.Run("message_process_blocks_background_activity_fixed_across_hosts", func(t *testing.T) {
+		region := uiplacementscatalog.MessageProcessBlocks
+		layout := assistantwire.UIPlacementLayout{
+			Owner:    owner,
+			Revision: "r-process-blocks",
+			Baseline: []assistantwire.UIPlacementBucket{
+				{
+					Scope:    "global",
+					RegionID: region,
+					Entries: []assistantwire.UIPlacementEntry{
+						{
+							ID:         "core/message.work-steps",
+							Binding:    &assistantwire.UIPlacementBinding{Hosts: []string{"web", "ios"}},
+							Visibility: assistantwire.UIPlacementVisibilityPinned,
+						},
+						{
+							ID:         "core/message.answer-body",
+							Binding:    &assistantwire.UIPlacementBinding{Hosts: []string{"web", "ios", "macos"}},
+							Visibility: assistantwire.UIPlacementVisibilityPinned,
+						},
+					},
+				},
+				{
+					Scope:    "regular",
+					RegionID: region,
+					Entries: []assistantwire.UIPlacementEntry{
+						{
+							ID:         uiplacementscatalog.MessageBackgroundActivity,
+							Binding:    &assistantwire.UIPlacementBinding{Hosts: []string{"web", "ios", "macos"}},
+							Visibility: assistantwire.UIPlacementVisibilityHidden,
+						},
+					},
+				},
+			},
+		}
+
+		for _, tc := range []struct {
+			host  assistantwire.UIPlacementHost
+			scope assistantwire.UIPlacementScope
+		}{
+			{assistantwire.UIPlacementHostWeb, "web:regular"},
+			{assistantwire.UIPlacementHostIos, "ios:regular"},
+			{assistantwire.UIPlacementHostMacos, "macos:regular"},
+		} {
+			state := getHostState(t, layout, tc.host)
+			got := findBucket(t, state.Resolved, tc.scope, region)
+			wantReleased := findBucket(t, uiplacementscatalog.ReleasedForHost(tc.host), tc.scope, region)
+			if !slices.Equal(entryIDs(got), entryIDs(wantReleased)) {
+				t.Fatalf("%s message.process-blocks order = %v, want released order %v", tc.scope, entryIDs(got), entryIDs(wantReleased))
+			}
+			if got.Entries[0].ID != uiplacementscatalog.MessageBackgroundActivity || got.Entries[0].Source != assistantwire.UIPlacementResolvedSourceAdopted {
+				t.Fatalf("%s entries[0] = %+v, want background-activity/adopted fixed at slot 0", tc.scope, got.Entries[0])
 			}
 		}
 	})

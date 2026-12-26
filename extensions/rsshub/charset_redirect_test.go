@@ -336,3 +336,116 @@ func TestFeedAddressRejectsDotSuffixSandboxHost(t *testing.T) {
 		}
 	}
 }
+
+// redirectTestClient builds the same policy client the extension serves.
+func redirectTestClient(t *testing.T) *http.Client {
+	t.Helper()
+	c := newClient(func(string) (string, bool) { return "", false })
+	if c.CheckRedirect == nil {
+		t.Fatal("client has no CheckRedirect policy")
+	}
+	return c
+}
+
+func redirectRequest(method, raw string) *http.Request {
+	u, err := url.Parse(raw)
+	if err != nil {
+		panic(err)
+	}
+	return &http.Request{Method: method, URL: u, Header: http.Header{}}
+}
+
+// TestCheckRedirectBlocksHTTPDowngradeAfterHTTPSHop covers the http -> https -> http
+// chain, where only the final hop is plaintext but an earlier hop was TLS.
+func TestCheckRedirectBlocksHTTPDowngradeAfterHTTPSHop(t *testing.T) {
+	c := redirectTestClient(t)
+	via := []*http.Request{
+		redirectRequest(http.MethodGet, "http://example.com/feed"),
+		redirectRequest(http.MethodGet, "https://example.com/feed"),
+	}
+	req := redirectRequest(http.MethodGet, "http://download.example.com/file")
+	err := c.CheckRedirect(req, via)
+	if err == nil {
+		t.Fatal("http -> https -> http downgrade was followed")
+	}
+	if !strings.Contains(err.Error(), "https") {
+		t.Fatalf("downgrade error = %q, want the https wording", err.Error())
+	}
+}
+
+// TestCheckRedirectRejectsUserInfo verifies credentials embedded in the target URL
+// never travel through a redirect.
+func TestCheckRedirectRejectsUserInfo(t *testing.T) {
+	c := redirectTestClient(t)
+	first := redirectRequest(http.MethodGet, "https://example.com/feed")
+	for _, target := range []string{
+		"https://user:secret@example.org/feed",
+		"http://user@example.org/feed",
+	} {
+		req := redirectRequest(http.MethodGet, target)
+		err := c.CheckRedirect(req, []*http.Request{first})
+		if err == nil {
+			t.Fatalf("userinfo target %s was followed", target)
+		}
+		if !strings.Contains(err.Error(), "跳转") {
+			t.Fatalf("userinfo error %q is not a redirect message", err.Error())
+		}
+	}
+}
+
+// TestCheckRedirectRejectsWriteMethodReplay ensures POST/PUT/PATCH/DELETE are not
+// replayed, including the POST -> GET rewrite a 301/302 would perform.
+func TestCheckRedirectRejectsWriteMethodReplay(t *testing.T) {
+	c := redirectTestClient(t)
+	for _, initial := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+		first := redirectRequest(initial, "https://example.com/feed")
+		for _, nextMethod := range []string{initial, http.MethodGet} {
+			req := redirectRequest(nextMethod, "https://example.com/feed")
+			err := c.CheckRedirect(req, []*http.Request{first})
+			if err == nil {
+				t.Fatalf("%s -> %s write redirect was followed", initial, nextMethod)
+			}
+		}
+	}
+}
+
+// TestCheckRedirectRejectsEmptyVia verifies a missing predecessor chain fails closed
+// without indexing via[0] (the old implementation panicked).
+func TestCheckRedirectRejectsEmptyVia(t *testing.T) {
+	c := redirectTestClient(t)
+	req := redirectRequest(http.MethodGet, "https://example.com/feed")
+	err := c.CheckRedirect(req, nil)
+	if err == nil {
+		t.Fatal("empty redirect chain was followed")
+	}
+	if !strings.Contains(err.Error(), "跳转") {
+		t.Fatalf("empty-via error %q is not a redirect message", err.Error())
+	}
+}
+
+// TestCheckRedirectKeepsChineseWording pins the messages the page explains() maps.
+func TestCheckRedirectKeepsChineseWording(t *testing.T) {
+	c := redirectTestClient(t)
+
+	// Hop limit: redirectMost is 5, so five predecessors are already too many.
+	via := make([]*http.Request, redirectMost)
+	for i := range via {
+		via[i] = redirectRequest(http.MethodGet, "https://example.com/feed")
+	}
+	if err := c.CheckRedirect(redirectRequest(http.MethodGet, "https://example.com/next"), via); err == nil ||
+		!strings.Contains(err.Error(), "跳转太多次") {
+		t.Fatalf("too-many error = %v, want 跳转太多次", err)
+	}
+
+	first := redirectRequest(http.MethodGet, "https://example.com/feed")
+	if err := c.CheckRedirect(redirectRequest(http.MethodGet, "ftp://example.com/x"), []*http.Request{first}); err == nil ||
+		!strings.Contains(err.Error(), "不是 http(s)") {
+		t.Fatalf("scheme error = %v, want 不是 http(s)", err)
+	}
+
+	httpsFirst := redirectRequest(http.MethodGet, "https://example.com/feed")
+	if err := c.CheckRedirect(redirectRequest(http.MethodGet, "http://example.org/x"), []*http.Request{httpsFirst}); err == nil ||
+		!strings.Contains(err.Error(), "从 https 跳转到了 http") {
+		t.Fatalf("downgrade error = %v, want the downgrade wording", err)
+	}
+}
