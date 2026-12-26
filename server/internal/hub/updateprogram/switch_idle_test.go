@@ -141,3 +141,50 @@ func TestPlannedSwitchRequiresAdvertisedIdleProbe(t *testing.T) {
 		t.Errorf("legacy readiness refusal=%v", err)
 	}
 }
+
+// The manager keeps relayed messages and delivers them after a restart, so the ones shown in a row hold no switch back
+// (#42059). The runtime's own queue still does, with or without relayed messages behind it.
+func TestPlannedSwitchIgnoresOnlyRelayedQueue(t *testing.T) {
+	const kept, typed = "from another conversation", "typed ahead"
+	idle := func(queued []string, relayed uint16) proto.Session {
+		return proto.Session{SessionID: "s", Status: proto.StatusDone, State: proto.StateIdle, Queued: queued, QueuedRelayed: relayed}
+	}
+	with := func(change func(*proto.Session)) proto.Session {
+		s := idle([]string{kept}, 1)
+		change(&s)
+		return s
+	}
+	for _, tc := range []struct {
+		name string
+		row  proto.Session
+		busy bool
+	}{
+		{"one relayed", idle([]string{kept}, 1), false},
+		{"several relayed", idle([]string{kept, kept}, 2), false},
+		{"archived", with(func(s *proto.Session) { s.Archived = true }), false},
+		{"offline", with(func(s *proto.Session) { s.Status, s.State = proto.StatusOffline, proto.StateOffline }), false},
+		{"own input", idle([]string{typed}, 0), true},
+		{"own input before relayed", idle([]string{typed, kept}, 1), true},
+		{"count beyond the queue", idle([]string{kept}, 2), false},
+		{"turn running", with(func(s *proto.Session) { s.Status, s.State = proto.StatusWorking, proto.StateWorking }), true},
+		{"background work", with(func(s *proto.Session) { s.BackgroundWorking = true }), true},
+		{"card", with(func(s *proto.Session) { s.State, s.PendingInteractions = proto.StateNeedsYou, 1 }), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := []proto.Session{tc.row}
+			queued := len(tc.row.Queued)
+			peer := &switchProbePeer{check: func(map[string]string) map[string]any { return nil }}
+			source := NewIdleSource(peer, time.Time{}, idleNodeInfo(), "owner", "box", rows, nil, true, true)
+			if busy := source.refusal == "session_busy_or_unknown"; busy != tc.busy {
+				t.Errorf("idle check refusal %q, want busy=%t", source.refusal, tc.busy)
+			}
+			listed := AppendSwitchBlockers(nil, "box", "Box", rows, nil, func(proto.Session) string { return "title" })
+			if (len(listed) != 0) != tc.busy {
+				t.Errorf("busy list %+v, want busy=%t", listed, tc.busy)
+			}
+			if len(rows[0].Queued) != queued || rows[0].QueuedRelayed != tc.row.QueuedRelayed {
+				t.Errorf("the check changed the kept row: %+v", rows[0])
+			}
+		})
+	}
+}
