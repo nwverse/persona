@@ -66,7 +66,7 @@ import { hasImageDraft } from "../../../lib/composer-images-index";
 import { addComposerPasted, getComposerPasted, getComposerPastedKeys, moveComposerPasted, removeComposerPasted, takeComposerPasted, useComposerPasted, type PastedBlock } from "../../../lib/composer-pasted";
 import { activateComposer, addContext, flushContexts, getContexts, moveContexts, newContext, registerComposer, removeContext, useContexts, withContexts, type ContextRef, type ComposerHandle } from "../../../lib/links";
 import { addQuote, flushQuotePayloads, getQuotes, hasDraftListener, linkTextKeepsDraft, moveQuotes, onDraftEvent, onStoredDraftChange, parseQuotes, removeQuote, replaceNeedsConfirm, restoreQuotes, sendDraft, setQuotes, splitQuotes, storeDraft, storedPageDraft, useQuotes, withQuoteBlock, type CommentImagePicker, type DraftEvent } from "../../../lib/drafts";
-import { mentionAt, type MentionToken } from "../../../lib/mentions";
+import { mentionAt, slashSkillAt, type MentionToken } from "../../../lib/mentions";
 import { skillContext, skillDraft, splitSkillDraft } from "../../../lib/skill-mentions";
 import { contextXML } from "../../../lib/context-xml";
 import {
@@ -144,7 +144,7 @@ const ENTRY_DRAG_TYPE = "application/x-persona-file";
 export { AGENT_COMMANDS };
 
 function parseSlash(draft: string) {
-  const m = /^\/(\S*)$/.exec(draft);
+  const m = /^\/([^\s/]*)$/.exec(draft);
   return m ? m[1].toLowerCase() : null;
 }
 
@@ -996,23 +996,31 @@ function ComposerBody({
     [pinnedPromptEntries, activeManager, privateGeneration, savedPromptCatalog],
   );
   const allCommands = useMemo(() => [...commands, ...savedPrompts, ...promptCommands(quickPrompts)], [commands, savedPrompts, quickPrompts]);
-  const query = dismissed || hasInline || recall ? null : parseSlash(draft);
+  const leadingSlashQuery = dismissed || hasInline || recall ? null : parseSlash(draft);
+  const inlineSlashToken = leadingSlashQuery === null && Boolean(mention?.skills) && focused && !dismissed && shownKey.current === draftKey && !recall && caret >= 0 && caret <= draft.length
+    ? slashSkillAt(draft, caret)
+    : null;
+  const slashToken: MentionToken | null = leadingSlashQuery !== null
+    ? { start: 0, end: draft.length, query: leadingSlashQuery }
+    : inlineSlashToken;
+  const query = leadingSlashQuery ?? (inlineSlashToken ? inlineSlashToken.query.toLowerCase() : null);
+  const commandSlash = leadingSlashQuery !== null;
   // A /loop draft gets a line under the box saying what it will do (only where the menu offers /loop: Claude agents).
   const loop = commands.some((c) => c.text === LOOP_TEXT) ? loopHint(draft) : null;
   // Keep bare "/" focused on commands; a non-empty "/<keyword>" also matches against the active skill catalog.
   const slashSkillActive = Boolean(mention?.skills) && hasSlashSkillQuery(query);
   // A menu already open stays through a composition; none opens in the middle of one (it would cover the candidates).
   const menusShown = useRef({ slash: false, at: false });
-  const slashOpen = !disabled && query !== null && (allCommands.length > 0 || slashSkillActive) && (!ime.composing || menusShown.current.slash);
+  const slashOpen = !disabled && !previewing && query !== null && ((commandSlash && allCommands.length > 0) || slashSkillActive) && (!ime.composing || menusShown.current.slash);
   const closeSlash = useCallback(() => setDismissed(true), []);
   const [heldSlashRow, setHeldSlashRow] = useState<{ query: string; row: Command }>();
   const rows = useMemo(() => {
-    const ranked = slashOpen ? rankCommands(allCommands, query) : [];
+    const ranked = slashOpen && commandSlash ? rankCommands(allCommands, query) : [];
     if (heldSlashRow?.query === query && ranked.length === SLASH_LIMIT && allCommands.includes(heldSlashRow.row) && !ranked.includes(heldSlashRow.row)) {
       ranked[SLASH_LIMIT - 1] = heldSlashRow.row;
     }
     return ranked;
-  }, [slashOpen, query, allCommands, heldSlashRow]);
+  }, [slashOpen, commandSlash, query, allCommands, heldSlashRow]);
   useEffect(() => { setActive(0); setHeldSlashRow(undefined); }, [query, draftKey]);
   const [previousSlash, setPreviousSlash] = useState({ query, rows, quickPrompts });
   if (rows !== previousSlash.rows) {
@@ -1082,7 +1090,7 @@ function ComposerBody({
   const replaceAtCaret = (insert: InlineDocument, at: MentionToken | null, space = false) => {
     if (ime.tracker.current.active) return;
     const [from, to] = at ? [at.start, at.end] : input.current?.selection() ?? [draft.length, draft.length];
-    const lead = space && (!at || typeof insert[0] !== "string" && insert[0]?.kind === "file") && from > 0 && !/\s/.test(draft[from - 1]) ? " " : "";
+    const lead = space && (!at || (typeof insert[0] !== "string" && (insert[0]?.kind === "file" || insert[0]?.kind === "skill"))) && from > 0 && !/\s/.test(draft[from - 1]) ? " " : "";
     const end = space && draft[to] === " " ? to + 1 : to;
     const addition = joinInline([lead], insert, space ? [" "] : []);
     input.current?.replaceRange([from, end], addition);
@@ -1514,8 +1522,8 @@ function ComposerBody({
   const pick = (c: Command | MentionRow) => {
     if ("kind" in c) {
       setDismissed(true);
-      // The lone /word is the same kind of query as @word.
-      pickRow(c, { start: 0, end: draft.length, query: "" });
+      // Replace the active /word token (leading or inline at caret), preserving surrounding prose and chips.
+      pickRow(c, slashToken ?? { start: 0, end: draft.length, query: "" });
       return;
     }
     setDismissed(true);
@@ -1742,14 +1750,19 @@ function ComposerBody({
           }}
           onBlur={(e) => {
             const next = e.relatedTarget as Element | null;
-            if (next && box.current?.contains(next) && next.closest('[data-composer-panel="at"]')) return;
+            if (next && box.current?.contains(next) && next.closest('[data-composer-panel="at"], [data-slash-palette]')) return;
             lastEscape.current = null;
             ime.onBlur();
             setFocused(false);
             onFocusChange?.(false);
           }}
           onChange={(next, selection) => {
-            if (parseSlash(editorText(next)) !== query) setActive(0);
+            const nextText = editorText(next);
+            const nextHasInline = next.some((part) => typeof part !== "string");
+            const nextCaret = selection[0] === selection[1] ? selection[0] : -1;
+            const nextLeading = nextHasInline ? null : parseSlash(nextText);
+            const nextQuery = nextLeading ?? (mention?.skills && nextCaret >= 0 && nextCaret <= nextText.length ? slashSkillAt(nextText, nextCaret)?.query.toLowerCase() ?? null : null);
+            if (nextQuery !== query) setActive(0);
             changeDocument(next);
             setDismissed(false);
             trackCaret(selection);
