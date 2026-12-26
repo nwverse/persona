@@ -10,12 +10,23 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+
+from test_persona_script_identity import FORMER_PREFIX, environment, identity
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/, for host_bash
 import host_bash  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts/deploy/hub-systemd.sh'
+
+
+def hub_environment(home: Path, root: Path, **extra) -> dict:
+    """The whole environment hub-systemd.sh runs with: this fixture's directories, its commands in fakebin/ first on PATH,
+    and nothing of the caller's but PATH. The script runs the program of the state root it finds, so a PERSONA_HOME or
+    _PERSONA_HUB_UNIT passed on from a machine with Persona installed would switch that machine's hub."""
+    return environment(home, **{'XDG_CONFIG_HOME': str(home / '.config'), 'PATH': f'{home / "fakebin"}:{os.environ["PATH"]}',
+                                'PERSONA_HOME': str(root), **extra})
 
 
 @unittest.skipUnless(host_bash.available() and os.name == 'posix', 'needs bash on a Unix')
@@ -43,13 +54,8 @@ class HubSwitchOnDeploy(unittest.TestCase):
         p.chmod(0o755)
 
     def run_script(self, **extra) -> subprocess.CompletedProcess:
-        env = {**os.environ, 'HOME': str(self.home), 'XDG_CONFIG_HOME': str(self.home / '.config'),
-               'PATH': f'{self.fake}:{os.environ["PATH"]}', '_PERSONA_STATE_DIR': str(self.root)}
-        env.pop('PERSONA_HUB_SOCKET', None)
-        env.pop('PERSONA_HUB_EDGE', None)
-        env.pop('PERSONA_DEPLOY_ALLOW_CLIENT_INCOMPAT', None)
-        env.update(extra)
-        return subprocess.run([host_bash.bash(), str(SCRIPT)], capture_output=True, text=True, env=env)
+        return subprocess.run([host_bash.bash(), str(SCRIPT)], capture_output=True, text=True,
+                              env=hub_environment(self.home, self.root, **extra))
 
     def unit(self) -> str:
         return (self.home / '.config/systemd/user/personad.service').read_text()
@@ -61,7 +67,6 @@ class HubSwitchOnDeploy(unittest.TestCase):
         self.assertEqual(self.run_script().returncode, 0)
         self.assertIn('Environment="PERSONA_HUB_EDGE=0"', self.unit(), 'a deploy without it dropped the setting')
         self.assertEqual(self.run_script(PERSONA_HUB_EDGE='1').returncode, 0)
-        from test_persona_script_identity import identity
         unit = self.home / '.config/systemd/user/personad.service'
         effective = identity._unit_environment(unit, str(self.home), ('PERSONA_HUB_EDGE', 'JARVIS_HUB_EDGE'))
         self.assertEqual(identity.env_value('HUB_EDGE', effective), '1')
@@ -79,6 +84,42 @@ class HubSwitchOnDeploy(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         calls = self.calls()
         self.assertFalse(any('hub switch' in c for c in calls), calls)
+
+    def test_inherited_persona_variables_do_not_reach_the_script(self):
+        """Run from a shell of a machine with Persona installed, the script still runs this test's program and writes this
+        test's units. The caller's environment is replaced by decoys, so a leak reaches the decoy and nothing else."""
+        decoy = self.home / 'decoy'
+        called = decoy / 'called'
+        executable(decoy / 'bin/personad', f'#!/bin/sh\necho "$*" >> "{called}"\nexit 0\n')
+        (decoy / 'hub.json').write_text('{"listen": ":18999"}')
+        before = sorted(decoy.rglob('*'))
+        cases = {
+            'current prefix': {'PERSONA_HOME': str(decoy)},
+            'former prefix': {FORMER_PREFIX + 'HOME': str(decoy)},
+            # What persona_identity.py --shell exports: with the unit set, the script resolves nothing itself.
+            'resolved': {'PERSONA_HOME': str(decoy), '_PERSONA_STATE_DIR': str(decoy), '_PERSONA_HUB_UNIT': 'decoy',
+                         '_PERSONA_HUB_BIN': str(decoy / 'bin/personad'), '_PERSONA_LEGACY_HOME_KEY': FORMER_PREFIX + 'HOME',
+                         '_PERSONA_LEGACY_EDGE_KEY': FORMER_PREFIX + 'HUB_EDGE'},
+            'hub settings': {'PERSONA_HUB_SOCKET': '0', 'PERSONA_HUB_EDGE': '0'},
+            'former hub settings': {FORMER_PREFIX + 'HUB_SOCKET': '0', FORMER_PREFIX + 'HUB_EDGE': '0'},
+            'config directory': {'XDG_CONFIG_HOME': str(decoy / 'config')},
+        }
+        for name, inherited in cases.items():
+            with self.subTest(name), mock.patch.dict(os.environ, {'PATH': os.environ['PATH'], **inherited}, clear=True):
+                called.unlink(missing_ok=True)
+                shutil.rmtree(self.home / '.config', ignore_errors=True)
+                self.calls()
+                self.first_deploy()
+                self.personad(0)
+                r = self.run_script()
+                self.assertFalse(called.exists(), 'the program of the inherited environment was run')
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(f'personad hub switch --binary {self.root}/bin/personad --timeout 8m', self.calls())
+                self.assertEqual(sorted(decoy.rglob('*')), before)
+                self.assertIn(f'ExecStart="{self.root}/bin/personad" hub', self.unit())
+                self.assertNotIn('HUB_EDGE', self.unit())
+                self.assertEqual(sorted(p.name for p in (self.home / '.config/systemd/user').iterdir()),
+                                 ['personad.service', 'personad.socket'])
 
     def test_switches_when_the_units_are_unchanged(self):
         self.first_deploy()
@@ -233,12 +274,8 @@ class HubProgramKeptOnDeploy(unittest.TestCase):
         executable(self.root / 'bin' / (name + '.prev'), f'#!/bin/sh\n# old {name}\n')
 
     def run_script(self, **extra) -> subprocess.CompletedProcess:
-        env = {**os.environ, 'HOME': str(self.home), 'XDG_CONFIG_HOME': str(self.home / '.config'),
-               'PATH': f'{self.fake}:{os.environ["PATH"]}', 'PERSONA_HOME': str(self.root)}
-        for key in ('PERSONA_HUB_SOCKET', 'PERSONA_HUB_EDGE', 'PERSONA_DEPLOY_ALLOW_CLIENT_INCOMPAT', '_PERSONA_STATE_DIR', '_PERSONA_HUB_UNIT'):
-            env.pop(key, None)
-        env.update(extra)
-        return subprocess.run([host_bash.bash(), str(SCRIPT)], capture_output=True, text=True, env=env)
+        return subprocess.run([host_bash.bash(), str(SCRIPT)], capture_output=True, text=True,
+                              env=hub_environment(self.home, self.root, **extra))
 
     def calls(self) -> list:
         p = self.home / 'calls'
@@ -406,7 +443,6 @@ class HubProgramKeptOnDeploy(unittest.TestCase):
     def test_a_failed_switch_puts_back_through_a_link(self):
         # An install under the former name keeps personad as a link to that file: the old build goes back into the
         # file, and the link stays.
-        from test_persona_script_identity import identity
         former = identity.BINARY_NAMES['hub'][1]
         self.switched_unit()
         for name in ('personad', 'persona-hub', 'persona-manager'):
@@ -443,11 +479,7 @@ class HubProgramFormsKept(unittest.TestCase):
                 service.parent.mkdir(parents=True)
                 service.write_text('[Unit]\nDescription=Persona hub (persona-hub)\n\n[Service]\n' + start.replace('<root>', str(root))
                                    + '\nRestart=always\n')
-                env = {**os.environ, 'HOME': str(home), 'XDG_CONFIG_HOME': str(home / '.config'),
-                       'PATH': f'{home / "fakebin"}:{os.environ["PATH"]}', 'PERSONA_HOME': str(root)}
-                for key in ('PERSONA_HUB_SOCKET', 'PERSONA_HUB_EDGE', '_PERSONA_STATE_DIR', '_PERSONA_HUB_UNIT'):
-                    env.pop(key, None)
-                r = subprocess.run([host_bash.bash(), str(SCRIPT)], capture_output=True, text=True, env=env)
+                r = subprocess.run([host_bash.bash(), str(SCRIPT)], capture_output=True, text=True, env=hub_environment(home, root))
                 self.assertEqual(r.returncode, 0, r.stderr)
                 files = [service] + sorted((service.parent / 'personad.service.d').glob('*.conf'))
                 starts = [line for f in files for line in f.read_text().splitlines() if line.strip().startswith('ExecStart')]
@@ -462,7 +494,7 @@ class UnitProgramReader(unittest.TestCase):
 
     def read(self, home: Path, unit: Path, **extra) -> subprocess.CompletedProcess:
         return subprocess.run([host_bash.bash(), str(SCRIPT), '--unit-program', str(unit)], capture_output=True, text=True,
-                              env={**os.environ, 'HOME': str(home), **extra})
+                              env=hub_environment(home, home / '.persona', **extra))
 
     def test_the_table(self):
         cases = json.loads((ROOT / 'server/internal/hub/updateprogram/testdata/exec_start.json').read_text())
@@ -517,8 +549,8 @@ class HubProgramOnAMac(unittest.TestCase):
             executable(tools / 'launchctl', '#!/bin/sh\necho "launchctl $*" >> "$HOME/calls"\n')
             for tool in ('python3', 'dirname', 'id', 'cp', 'mv', 'cat', 'sh'):
                 os.symlink(shutil.which(tool), tools / tool)
-            env = {'HOME': str(home), 'PATH': str(tools), 'PERSONA_HOME': str(root)}
-            r = subprocess.run([host_bash.bash_path(), str(SCRIPT)], capture_output=True, text=True, env=env)
+            r = subprocess.run([host_bash.bash_path(), str(SCRIPT)], capture_output=True, text=True,
+                               env=hub_environment(home, root, PATH=str(tools)))
             calls = (home / 'calls').read_text().splitlines() if (home / 'calls').exists() else []
             return r, [c.replace(str(root), '<root>') for c in calls], os.getuid()
 

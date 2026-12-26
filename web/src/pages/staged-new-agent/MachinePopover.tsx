@@ -9,6 +9,7 @@ import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { AnchoredPopover } from "./AnchoredPopover";
 import { AGENTS_LAUNCH_MACHINE } from "./launch-bar-layout";
+import { foundNowhere } from "./useAutoComputer";
 
 export type MachineChipOption = Machine & {
   isAutoChoice?: boolean;
@@ -223,8 +224,7 @@ export function MachineRecommendationStrip({
   if (dispatchState.status !== "ready" || !dispatchData) return null;
 
   if (!autoTargetId) {
-    const why = dispatchData.recommendations.map((r) => r.exclusions?.map((x) => x.key) ?? []).filter((keys) => !keys.includes("offline"));
-    const notFound = Boolean(engine) && why.length > 0 && why.every((keys) => keys.includes("launcher_missing"));
+    const notFound = Boolean(engine) && foundNowhere(dispatchData.recommendations);
     return (
       <div
         data-testid="new-agent-machine-recommendation"

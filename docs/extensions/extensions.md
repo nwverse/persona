@@ -909,7 +909,7 @@ Scopes cover what an extension calls with its token. The owner's own answers tha
 - **Owner-only cards** (#19438): some cards are the owner's alone to allow, approve or fill in, and an extension's token may only decline or dismiss them
   (`allow: false`, `approve: false`, an elicitation's `decline` / `cancel`, a question's `cancel`, `dismiss`; with at most a `message` or `feedback`).
   They are the cards the assistant may not allow either (`userApproval`: a permission or plan card that sends, replies or comments in the owner's name, spends money or deletes;
-  `userScreen`: a terminal dialog that does, trusts a folder or accepts Bypass Permissions mode, or one Persona cannot read),
+  `ownercard.Screen`: a terminal dialog that does, trusts a folder or accepts Bypass Permissions mode, or one Persona cannot read),
   form and secret cards (`fields`, `secret`, an MCP elicitation), owner action proposals (`owner_proposal`, `approval_batch_id`), cards whose `decision_class` is `money`,
   `irreversible` or `in_person`, a question whose asker said it cannot be undone (`reversible: false`), and an extension page's own confirmation
   (`confirm` on an action: a card with no computer or directory).
@@ -3344,7 +3344,7 @@ A catalog mirror provides no repository-relative package files. For a git market
 
 ## Auto-upgrade
 
-For extensions installed from an extension marketplace (source `market:<marketplace id>/<extension id>`), the hub upgrades them itself when the marketplace has a new version (#1699). Built-in ones, ones in manager.json, and ones installed from elsewhere
+For extensions installed from an extension marketplace (source `market:<marketplace id>/<extension id>`), the hub upgrades them itself when the marketplace has a new version (#1699). A built-in that opted in moves to its official marketplace package the same way ("Built-ins moving to the marketplace" below). Other built-in ones, ones in manager.json, and ones installed from elsewhere
 (`dir:`, `file:`, `https://…`, `remote:`) never take part, and neither does an attached extension whatever its origin ("Attached extensions"). Code is in `server/internal/extmgr/extension_autoupgrade.go`.
 
 - **Reading marketplaces**: once a minute the hub checks which marketplaces are due: last read 6 hours ago (plus a random 0–30 minutes per marketplace to spread them out); failed reads back off 15 minutes, 30 minutes… doubling, up to 6 hours.
@@ -3377,6 +3377,28 @@ For extensions installed from an extension marketplace (source `market:<marketpl
 - **Telling the user**: success, rollback, waiting for confirmation and install failure are all recorded on the extension (`ExtensionView.upgrade_note`); online apps receive `{"type": "extension_upgrade", "extension", "note"}`;
   the first three also send a quiet push (`thread-id` `plugin_upgrade`, `interruption-level` `passive`, with both `plugin_upgrade: {plugin, kind, version}` and `extension_upgrade: {extension, kind, version}`).
 - **Where it is stored**: the hub setting `plugin_upgrades` (master switch, extensions switched off, skipped versions, versions already announced, each extension's last result); no new table.
+
+### Built-ins moving to the marketplace
+
+A built-in that opted in (`StandardExtension.AutoHandoff`) is replaced by its official marketplace package without asking when it has a saved installation, is on, and the package asks for no more than the owner approved.
+Nothing is installed silently and no permission is added: anything else leaves the built-in as it is. `ExtensionView.market_handoff` says where each built-in stands (#38391). It is omitted for an extension that is not built in, so also once the package took over.
+
+With a marketplace version on offer it is that version's `upgrade.state`. Without one it is one of:
+
+| `market_handoff` | Why it stays built in |
+| --- | --- |
+| `needs_permission` | A newer build of the built-in itself asks for more than the owner approved, even under the same version. It keeps running on the older approval; `pending_permissions` lists what it asks for. `personad extension upgrade <id> --approve-builtin` or the app approves it, and the move follows by itself |
+| `disabled` | It is switched off. It moves after it is switched on |
+| `not_saved` | It runs as compiled in, or was uninstalled: there is no saved installation to continue. The owner's first change saves one |
+| `module_off` | The module it belongs to is switched off. No list shows the extension, so only `GET …/-/upgrades` reports it |
+| `hub_json` | The voice extension taken over from an entry written in `hub.json`: its settings are changed there only |
+| `manual` | It moves only when the owner installs the official package |
+| `builtin_only` | No marketplace package may take its place |
+| `not_offered` | The official marketplace is not registered, has not been read, or does not list it |
+| `incompatible` | The marketplace lists a package that cannot take this built-in's place |
+| `blocked` | Its saved installation cannot be verified: an identity conflict, a failed migration, or a row that changed |
+
+A client shows an unknown value as "built in". Code: `server/internal/extmgr/extension_autohandoff_rules.go` (`autoHandoffHold`, the same rule that decides the move).
 
 ### Backup before an upgrade
 
@@ -3439,7 +3461,7 @@ selection, identity-revision and lease checks, and their callbacks are accepted 
 `market` (the id of the marketplace it upgrades from, also after that marketplace is removed; older hubs omit it),
 `upgrade` (when there is a new version: `{id, name, market, from, to, state, added_permissions?, detail?, rename_from?, rename_to?, moved_from?}`; `id` is the installed extension, and for a version that changes the ID `rename_to` is the ID its market lists it under, which the apps open and `personad extension upgrades` prints in its `install market:<market>/<id>` hint (#2511); for one offered from the official marketplace after the source dropped it, `moved_from` is the source marketplace and `market` the official one (#36381),
 where `state` is `available` installs at the next check / `waiting_idle` waiting for idle / `needs_permission` waiting for you to confirm / `off` switch is off, or the extension is disabled / `skipped` was rolled back / `failed` did not install / `incompatible` cannot be installed),
-and `upgrade_note` (`{kind: upgraded | rolled_back | needs_permission | failed, from, to, detail?, at}`).
+and `upgrade_note` (`{kind: upgraded | rolled_back | needs_permission | failed, from, to, detail?, at}`). A built-in also has `market_handoff` ("Built-ins moving to the marketplace" above).
 
 Automatic upgrades consider the selected release first. When it is already installed or older than the installed version, a newer release that needs an updated hub can appear as `incompatible` with a localized reason.
 
@@ -3447,7 +3469,7 @@ Automatic upgrades consider the selected release first. When it is already insta
 
 | Endpoint | What it does |
 | --- | --- |
-| `GET /api/v1/extensions/-/upgrades` | `{auto (master switch), upgrades: [the upgrade above], off (extensions switched off individually), last (extension → upgrade_note)}` |
+| `GET /api/v1/extensions/-/upgrades` | `{auto (master switch), upgrades: [the upgrade above], off (extensions switched off individually), last (extension → upgrade_note), market_handoffs (built-in → `market_handoff`, including those whose module is off)}` |
 | `PUT /api/v1/extensions/-/upgrades` `{auto}` | Master switch; returns the same as above |
 | `PUT /api/v1/extensions/{id}/-/auto-upgrade` `{auto}` | This extension's switch; one not installed from a marketplace returns 400 `not_from_market`; returns the details |
 
@@ -6228,7 +6250,7 @@ Extensions with an `error_reports` contribution (and the permission `error_repor
 - **Off unless an extension takes them**: reporting is on only while an enabled, running extension has an `error_reports` contribution switched on. The manager then adds `error_reports` to `features` (the WebSocket `hello`, `GET /api/v1/health`); the hub, the manager and the apps collect and send only while it is there. An extension whose required secret is missing doesn't start, so it turns nothing on.
 - **What goes in**: the apps send `POST /api/v1/error-reports` ([protocol.md](../protocol/protocol.md)); the hub's handlers' panics (answered with 500) and its log's error lines go to the manager over the bus (`extensions.error_reports`); the manager's process reports its own log's error lines; each computer's node sends its log's error lines to its manager (`node.error_reports`, source `node`, at most 30 a minute per node), which takes only source `node` from it and hides that computer's name too. A line is an error line by its request status when it is a request (a 5xx); by its level when it states one (a leading `INFO` / `WARN` / `ERROR` … as `log/slog` writes it, or a logfmt line's own `level=` field, first or after `time=`, or the level word an extension program's own line starts with), and then only at `ERROR`, `FATAL`, `PANIC` or `CRITICAL`; otherwise by its words (`panic`, `error`, `failed` and the like), where a count of exactly zero (`0 failed`, `failed=0`, `error=0`) does not count but any other does (`1.0 failed`, `failed=0.5`). The message drops the logger's time stamp and a bracketed process tag before it (the hub slot's `[slot a]`), and keeps a component name (`assistant:`). A log line's request id (the `[e66e2838]` a request log line starts with) and a duration in parentheses leave its message for the tags `request_id` and `duration`, so a backend that groups by the message rather than by the fingerprint sees one problem (#36797).
 - **Format**: `ErrorReport` in `schema/extension/protocol.schema.json`: `id` (the sender's, for dedupe), `source`, `kind` (`exception` / `crash` / `anr` / `panic` / `log`), `level` (`fatal` / `error` / `warning`), `time`, `release` / `build` / `commit`, `os` / `os_version` / `device_model` (the model only), `message`, `exceptions` (`type`, `value`, `frames`, innermost last; a native frame may carry its instruction `address`), `breadcrumbs`, `tags`, `previous_launch`, `images` (native crashes: each binary image the frames run through, with its file `name`, build `uuid`, load `address`, `size` and `arch`, so an extension can hand a tracker what it needs to symbolicate the stack with the app's debug symbols, #34818). The manager adds `fingerprint`, `count` and `received_at`. Longer fields are cut: message 1 KB, 5 exceptions of 64 frames, 30 breadcrumbs of 200 characters, 16 tags.
-- **Scrubbing** (`server/internal/errreport`, applied to every string before an extension sees it; clients don't put user content in reports to begin with): quoted spans in messages become `"<redacted>"` (also when they span lines; single quotes only within one line); a breadcrumb keeps its `level` only if it is `debug` / `info` / `warning` / `error` / `fatal`, and its `time` only as an RFC 3339 time (in UTC); named secrets (`token=`, `password`, `Authorization`, `Bearer …`), known key prefixes, JWTs and long hex / base64 become `<redacted>`; home directories become `~` (no user names); e-mail addresses `<email>`; IPv4 / IPv6 `<ip>`; URLs keep scheme and path only (`https://<host>/api/v1/inbox`); the hub machine's host name and user name, every computer's name, id, SSH host, host name and user name, and the sending device's name become `<machine>` (a name is never looked for inside a placeholder scrubbing already wrote, so a computer called "Mac" leaves `<machine>` whole), except the generic device names "iPhone" and "iPad" (what iOS and iPadOS tell an app its device is called), which name no one; a `device_model` that is a hardware model identifier (`iPhone17,1`, `Mac15,3`) is kept as it is. Addresses and image UUIDs are not text: they are kept only in their exact form (`0x` and lowercase hexadecimal; a lowercase 8-4-4-4-12 UUID) and dropped otherwise, an image without both is dropped, an image's name keeps its file name only and is scrubbed as text, and at most 128 images are kept.
+- **Scrubbing** (`server/internal/errreport`, applied to every string before an extension sees it, except the `release` of the hub, the manager and the nodes when it has the shape of a version Persona's builds make; clients don't put user content in reports to begin with): quoted spans in messages become `"<redacted>"` (also when they span lines; single quotes only within one line); a breadcrumb keeps its `level` only if it is `debug` / `info` / `warning` / `error` / `fatal`, and its `time` only as an RFC 3339 time (in UTC); named secrets (`token=`, `password`, `Authorization`, `Bearer …`), known key prefixes, JWTs and long hex / base64 become `<redacted>`; home directories become `~` (no user names); e-mail addresses `<email>`; IPv4 / IPv6 `<ip>`; URLs keep scheme and path only (`https://<host>/api/v1/inbox`); the hub machine's host name and user name, every computer's name, id, SSH host, host name and user name, and the sending device's name become `<machine>` (a name is never looked for inside a placeholder scrubbing already wrote, so a computer called "Mac" leaves `<machine>` whole), except the generic device names "iPhone" and "iPad" (what iOS and iPadOS tell an app its device is called), which name no one; a `device_model` that is a hardware model identifier (`iPhone17,1`, `Mac15,3`) is kept as it is. Addresses and image UUIDs are not text: they are kept only in their exact form (`0x` and lowercase hexadecimal; a lowercase 8-4-4-4-12 UUID) and dropped otherwise, an image without both is dropped, an image's name keeps its file name only and is scrubbed as text, and at most 128 images are kept.
 - **Dedupe and limits**: the same `id` within 24 hours is dropped (a retry); the same fingerprint within 10 minutes is folded, and the next one after that carries `count`; at most 30 reports a minute per device, 60 from the hub and the manager, 300 overall.
 - **Delivery**: notifications `error_reports.deliver {contribution, reports}` (`ErrorReportsDeliver`), at most 20 reports or every 2 seconds, one per contribution with the sources it takes. Nothing is persisted for redelivery: a report lost while the extension restarts is lost.
 

@@ -40,6 +40,7 @@ func seedSpaceDomainApp(t *testing.T, entries map[string]*entry.Entry) *app {
 	t.Cleanup(a.Close)
 	a.dataDir = dir
 	a.c = c
+	a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
 	return a
 }
 

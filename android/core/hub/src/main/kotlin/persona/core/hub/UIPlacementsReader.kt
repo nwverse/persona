@@ -1,6 +1,7 @@
 package persona.core.hub
 
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -31,7 +32,10 @@ import persona.core.contracts.UIPlacementEditResult
 import persona.core.contracts.UIPlacementEditor
 import persona.core.contracts.UIPlacementEditorState
 import persona.core.contracts.UIPlacementEntryPresentationFeature
+import persona.core.contracts.UIPlacementResolvedFeature
 import persona.core.contracts.UIPlacementSnapshot
+import persona.core.contracts.UIPlacementTimelineFeature
+import persona.core.contracts.UIPlacementTimelineV2Feature
 import persona.core.contracts.UIPlacementsChangedEvent
 import persona.core.contracts.UIPlacementsFeature
 import persona.core.contracts.api.AssistantManagerChoice
@@ -149,12 +153,17 @@ class UIPlacementsReader internal constructor(
 
     override suspend fun edit(preview: UIPlacementSnapshot, change: UIPlacementEdit): UIPlacementEditResult {
         val session = active.value ?: return UIPlacementEditResult.Unavailable
-        // An edit survives closing Settings. A socket or assistant change retires its request and response.
+        // An edit survives closing Settings. A socket or assistant change retires its request and response, but once
+        // the write returns a receipt (valid -> Saved, invalid -> Failed) that outcome stands.
+        val receiptOutcome = AtomicReference<UIPlacementEditResult?>(null)
+        val job = session.scope.async {
+            session.save(preview, change) { receiptOutcome.set(it) }
+        }
         return try {
-            session.scope.async { session.save(preview, change) }.await()
+            job.await()
         } catch (_: CancellationException) {
             currentCoroutineContext().ensureActive()
-            UIPlacementEditResult.Unavailable
+            receiptOutcome.get() ?: UIPlacementEditResult.Unavailable
         }
     }
 
@@ -210,7 +219,11 @@ class UIPlacementsReader internal constructor(
             readLatest()
         }
 
-        suspend fun save(preview: UIPlacementSnapshot, change: UIPlacementEdit): UIPlacementEditResult = requests.withLock {
+        suspend fun save(
+            preview: UIPlacementSnapshot,
+            change: UIPlacementEdit,
+            onReceiptOutcome: (UIPlacementEditResult) -> Unit = {},
+        ): UIPlacementEditResult = requests.withLock {
             val shown = state.value
             if (!current || shown.access != UIPlacementAccess.Ready) return@withLock UIPlacementEditResult.Unavailable
             if (shown.snapshot !== preview) return@withLock UIPlacementEditResult.Conflict
@@ -219,34 +232,62 @@ class UIPlacementsReader internal constructor(
             editor.value = shown.copy(access = UIPlacementAccess.Saving)
             val result = try {
                 val receipt = write(socket, owner, patch)
-                // Keep the receipt as an immediate preview while the authoritative GET for the same owner and view
-                // runs. An absent undo marker (older Hub or consumed/stale undo) decodes to null and clears it.
-                val acceptedSnapshot = preview.copy(
-                    layout = receipt.layout,
-                    protectedUndo = receipt.protectedUndo,
-                )
-                if (acceptPreview(acceptedSnapshot)) UIPlacementEditResult.Saved else UIPlacementEditResult.Failed
+                val validReceipt = receipt.layout.owner == owner && receipt.layout.revision.raw.isNotBlank()
+                if (!validReceipt) {
+                    onReceiptOutcome(UIPlacementEditResult.Failed)
+                    UIPlacementEditResult.Failed
+                } else {
+                    onReceiptOutcome(UIPlacementEditResult.Saved)
+                    // Keep the receipt as an immediate preview while the authoritative GET for the same owner and view
+                    // runs, only while this session is still current (never install or cache a retired session's data).
+                    // Clear server-computed effective/resolved so the preview recomputes from updated layout + released defaults.
+                    if (current) {
+                        val acceptedSnapshot = preview.copy(
+                            layout = receipt.layout,
+                            protectedUndo = receipt.protectedUndo,
+                            effective = null,
+                            resolved = null,
+                        )
+                        acceptPreview(acceptedSnapshot)
+                    }
+                    UIPlacementEditResult.Saved
+                }
             } catch (failure: IOException) {
                 (failure as? HubFailure).layoutEditResult()
             } catch (_: SerializationException) {
                 UIPlacementEditResult.Failed
             }
-            if (!current) return@withLock UIPlacementEditResult.Unavailable
+            if (result == UIPlacementEditResult.Saved) {
+                if (current) {
+                    // PATCH receipts omit server-resolved layout fields. Always reread the same owner and view once
+                    // after a successful write without waiting on WebSocket invalidations. If the connection switches
+                    // during reread, the commit already succeeded so the result stays Saved.
+                    try {
+                        readLatest()
+                    } catch (cancelled: CancellationException) {
+                        if (current) throw cancelled
+                    }
+                }
+                return@withLock UIPlacementEditResult.Saved
+            }
+            if (!current) return@withLock if (result == UIPlacementEditResult.Failed) result else UIPlacementEditResult.Unavailable
             when (result) {
-                // PATCH receipts omit server-resolved layout fields. Always reread the same owner and view once after
-                // a successful write without waiting on WebSocket invalidations.
-                UIPlacementEditResult.Saved -> readLatest()
                 UIPlacementEditResult.Unavailable -> unavailable()
                 // The edit may have raced another writer or lost its receipt. Re-read once and leave the choice to the user.
                 UIPlacementEditResult.Conflict, UIPlacementEditResult.Failed -> readLatest()
+                UIPlacementEditResult.Saved -> Unit
             }
-            if (!current) return@withLock UIPlacementEditResult.Unavailable
+            if (!current) return@withLock if (result == UIPlacementEditResult.Failed) result else UIPlacementEditResult.Unavailable
             result
         }
 
         private suspend fun readLatest() {
             val loaded = try {
-                read(socket, owner)?.copy(entryPresentation = socket.entryPresentation(owner))
+                read(socket, owner)?.copy(
+                    entryPresentation = socket.entryPresentation(owner),
+                    resolvedSupported = socket.resolvedSupported(owner),
+                    timelineV2 = socket.timelineV2(owner),
+                )
             } catch (failure: IOException) {
                 if ((failure as? HubFailure)?.status == 404 && current) {
                     authoritative = false
@@ -301,6 +342,18 @@ private fun HubFailure?.layoutEditResult(): UIPlacementEditResult {
 private fun SocketHello.entryPresentation(owner: UIPlacementOwnerRef) =
     owner.kind == UIPlacementOwnerKind.HubPublic && UIPlacementsFeature in hello.features && UIPlacementEntryPresentationFeature in hello.features
 
+/** `resolved=android` is only valid on public GET alongside `view=ui_placements_entry_presentation_v1`. */
+private fun SocketHello.resolvedSupported(owner: UIPlacementOwnerRef) =
+    entryPresentation(owner) && UIPlacementResolvedFeature in hello.features
+
+private fun SocketHello.timelineNegotiated(owner: UIPlacementOwnerRef) =
+    owner.kind == UIPlacementOwnerKind.HubPublic && UIPlacementsFeature in hello.features &&
+        (UIPlacementTimelineFeature in hello.features || UIPlacementTimelineV2Feature in hello.features)
+
+private fun SocketHello.timelineV2(owner: UIPlacementOwnerRef) =
+    owner.kind == UIPlacementOwnerKind.HubPublic && UIPlacementsFeature in hello.features &&
+        UIPlacementTimelineV2Feature in hello.features
+
 private fun UIPlacementPatch.requiresEntryPresentation() = operations.any { operation ->
     when (operation) {
         is UIPlacementSetSlot, is UIPlacementSetEntryVariant -> true
@@ -323,9 +376,15 @@ private suspend inline fun <reified T> OkHttpHubConnection.placementRequest(
     val path = if (owner.kind == UIPlacementOwnerKind.AssistantPrivate) {
         HttpUrl.Builder().scheme("https").host("example.com").addPathSegments("api/v1/managers")
             .addPathSegment(owner.managerId.raw).addPathSegments("navigation/placements").build().encodedPath
-    } else if (socket.entryPresentation(owner)) {
-        "/api/v1/navigation/placements?view=$UIPlacementEntryPresentationFeature"
-    } else "/api/v1/navigation/placements"
+    } else {
+        val params = buildList {
+            if (socket.entryPresentation(owner)) add("view=$UIPlacementEntryPresentationFeature")
+            if (patch == null && socket.resolvedSupported(owner)) add("resolved=android")
+            if (socket.timelineNegotiated(owner)) add("timeline=1")
+        }
+        if (params.isEmpty()) "/api/v1/navigation/placements"
+        else "/api/v1/navigation/placements?${params.joinToString("&")}"
+    }
     request(
         path,
         method = if (patch == null) "GET" else "PATCH",

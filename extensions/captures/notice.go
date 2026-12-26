@@ -1,0 +1,75 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/nwverse/persona/sdk/go/ext"
+	"github.com/nwverse/persona/sdk/go/wire"
+)
+
+const (
+	// maxNoticeAttempts is how often one notice is tried before it is dropped; the capture itself stays sorted.
+	maxNoticeAttempts = 5
+	noticeWait        = 30 * time.Second
+
+	capabilityNotifyOccurrences = "notify_occurrences"
+)
+
+// errNoticeUnavailable means the hub cannot promise to accept one notice once, so nothing was sent. The notice waits.
+var errNoticeUnavailable = errors.New("the hub does not deduplicate notifications")
+
+// SortedNotifier tells the owner that a capture was sorted. It may be asked again for the same capture after a lost
+// reply, so an implementation must make the repeat harmless.
+type SortedNotifier interface {
+	NotifySorted(ctx context.Context, capture Capture) error
+}
+
+type runtimeInfoReader interface {
+	RuntimeInfo(context.Context) (wire.HubInfo, error)
+}
+
+type notifyClient interface {
+	SendNotify(context.Context, ext.NotifyRequest) (ext.NotifyResult, error)
+}
+
+// hubNotifier sends through the owner's notification settings. The occurrence key belongs to the capture, so the hub
+// accepts it once however often it is sent.
+type hubNotifier struct {
+	hub    runtimeInfoReader
+	client notifyClient
+}
+
+func (n *hubNotifier) NotifySorted(ctx context.Context, capture Capture) error {
+	ctx, cancel := context.WithTimeout(ctx, noticeWait)
+	defer cancel()
+	info, err := n.hub.RuntimeInfo(ctx)
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(info.Capabilities, capabilityNotifyOccurrences) {
+		return errNoticeUnavailable
+	}
+	title, body := noticeText(capture, info.Locale)
+	// Muted, held and duplicate answers are final too: the owner's settings decided.
+	_, err = n.client.SendNotify(ctx, ext.NotifyRequest{
+		OccurrenceKey: wire.NotifyOccurrenceKey("sorted:" + string(capture.ID)),
+		Title:         title,
+		Body:          body,
+		PushLevel:     ext.PushLevelP2,
+	})
+	return err
+}
+
+// noticeText names a capture only when it may be named outside the owner's list; otherwise it is only counted.
+func noticeText(capture Capture, locale string) (title, body string) {
+	words := wordsFor(locale)
+	name, ok := capture.SafeTitle()
+	if !ok {
+		return words.text("title"), words.count("brief_count", 1)
+	}
+	track, _ := capture.SafeTrack()
+	return words.text("title"), filedLine(words, BriefEntry{Title: name, Track: track})
+}

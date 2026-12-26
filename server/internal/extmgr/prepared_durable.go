@@ -385,7 +385,7 @@ func (h *Manager) executeDurableSetting(ctx context.Context, d approval.Durable,
 		}
 	}
 	out, err := fresh.apply(ctx, r.Values)
-	if err == nil && a.Key == "extension."+iphoneExtensionID && !h.iphoneSomeAllowed() {
+	if err == nil && a.Key == "extension."+iphoneExtensionID && h.iphoneNeedsSetup() {
 		out += "\n" + iphoneSetupHint
 	}
 	return out, err

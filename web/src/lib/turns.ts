@@ -1738,6 +1738,11 @@ export function buildBlocks(items: readonly Item[], background = false, wide = f
 /** The notice of a switch of the model (Item.model_switch, #26534). */
 export const isModelSwitch = (it: Item): boolean => it.kind === "notice" && typeof it.model_switch === "string";
 
+/** Whether a line is known to draw nothing: a switch of the model or a refusal that a divider or the next reply's label
+ *  says already. The chat gives it no place. */
+export const isSaidOnDivider = (line: ChatLine): boolean =>
+  line.kind === "notice" && line.onDivider === true && (typeof line.item.model_switch === "string" || Boolean(line.item.model_refusal));
+
 /** The transcript's "Interrupted" notice: a line of its own after the exchange it stopped. */
 export function isInterruptNotice(it: Item): boolean {
   // The hub may already have localized the canonical transcript marker.

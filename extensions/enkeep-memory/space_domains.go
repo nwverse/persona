@@ -8,9 +8,10 @@ import (
 
 // observeSpaceDomain records a Hub-resolved (space, domain) pair observed on a
 // live memory.entries, memory.recall, or memory.tension_brief request. When a
-// space's domain is newly observed or changed, recall projections are cleared
-// so the updated domain takes effect on the very next turn (and the current
-// request immediately consumes the updated map).
+// space's domain is newly observed or changed, derived recall privacy cache is
+// cleared and any already-warm recall hot index is refreshed asynchronously in
+// the background so live requests immediately apply the updated domain without
+// blocking or returning not_ready.
 func (a *app) observeSpaceDomain(space, domain string) bool {
 	if a == nil {
 		return false
@@ -30,8 +31,10 @@ func (a *app) observeSpaceDomain(space, domain string) bool {
 	}
 	a.spaceDomains[sp] = dom
 	a.spaceDomainsMu.Unlock()
-	a.recallIndex.Store(nil)
 	a.recallDerived.Store(nil)
+	if a.recallIndex.Load() != nil {
+		a.scheduleRecallIndexBuild()
+	}
 	return true
 }
 
@@ -76,8 +79,10 @@ func (a *app) mergeSpaceDomainsFromSidecar(sc *wirePlacesSidecar) bool {
 	}
 	a.spaceDomainsMu.Unlock()
 	if changed {
-		a.recallIndex.Store(nil)
 		a.recallDerived.Store(nil)
+		if a.recallIndex.Load() != nil {
+			a.scheduleRecallIndexBuild()
+		}
 	}
 	return changed
 }

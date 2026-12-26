@@ -241,11 +241,24 @@ type app struct {
 	exitQuarantineDir string
 	exitQuarantine    *entry.ExitQuarantineLoader
 	// recallIndex is the bounded value-free hot projection backing memory.recall.
-	// It is rebuilt after Publish and swapped atomically; nil before the first build.
+	// It is built exclusively on a single-flight background worker (started
+	// proactively on startup/Publish) and swapped atomically; nil before the first build.
 	recallIndex           atomic.Pointer[memsrc.RecallIndex]
 	recallIndexSnapSeq    uint64 // guarded by memCacheMu; monotonic snapshot seq of stored recallIndex
 	recallIndexDeltaGen   uint64 // guarded by memCacheMu; monotonic LiveDelta gen of stored recallIndex
 	recallIndexBuildGen   uint64 // guarded by memCacheMu; monotonic memCache.gen captured before build
+	recallBuildMu         sync.Mutex
+	recallBuildClosed     bool
+	recallBuildRunning    bool
+	recallBuildPending    bool
+	recallBuildHasVer     bool
+	recallBuildSnapSeq    uint64
+	recallBuildDeltaGen   uint64
+	recallBuildMemGen     uint64
+	recallBuildSpaceFP    string
+	recallBuildCancel     context.CancelFunc // cancels active background builder on Close
+	recallBuildDone       chan struct{}      // closed when the active background builder exits
+	recallBuildFallback   *store.State       // optional state for publish callers when Live snapshot is absent
 	recallDerived         atomic.Pointer[recallSnapshotDerived]
 	recallRestoredToolMu  sync.Mutex
 	recallRestoredToolIDs []string // bounded FIFO of recently restored/confirmed entry IDs for tool_error before index rebuild
@@ -267,6 +280,8 @@ type app struct {
 	onAfterClaimsSnapshot      func()
 	onBeforeStoreRecallIndex   func()
 	onBeforeStoreRecallDerived func()
+	onRecallIndexBuildStart    func()
+	onRecallIndexBuildStartCtx func(context.Context)
 	convergeAfterStartupFn     func()
 	stateSplitMigrateOpts      func() store.SplitMigrateOptions
 	// Async first-time split migration lifecycle: decoupled from init() readiness so cold starts never
@@ -488,6 +503,11 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	// the first publish, once initialize is about to return and the hub has attached the child process; a slow
 	// cold start must not send a redundant memory.changed before that handshake completes.
 	a.memoryNotify.enable(hub)
+	// Proactively build the unified recall hot projection in the background at
+	// startup instead of waiting for the first memory.recall RPC or the debounced
+	// publish refresh worker. Started after memoryNotify.enable so a fast initial
+	// build cannot drop its readiness notification.
+	a.scheduleRecallIndexBuild()
 	if !deferSplitMigration {
 		memguard.Reclaim("startup")
 	}
@@ -693,6 +713,16 @@ func (a *app) Close() {
 		a.notifyPubWaitersLocked()
 		a.pubMu.Unlock()
 
+		a.recallBuildMu.Lock()
+		a.recallBuildClosed = true
+		a.recallBuildPending = false
+		cancelRecallBuild := a.recallBuildCancel
+		a.recallBuildCancel = nil
+		a.recallBuildMu.Unlock()
+		if cancelRecallBuild != nil {
+			cancelRecallBuild()
+		}
+
 		a.forgetMu.Lock()
 		if a.forgetTimer != nil {
 			a.forgetTimer.Stop()
@@ -752,6 +782,7 @@ func (a *app) Close() {
 			a.splitMigWG.Wait()
 			a.histWG.Wait()
 			a.pubWG.Wait()
+			a.waitRecallIndexBuild()
 			a.warmWG.Wait()
 			a.fastWG.Wait()
 			a.forgetWG.Wait()

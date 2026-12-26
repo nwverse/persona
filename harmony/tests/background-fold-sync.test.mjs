@@ -26,7 +26,7 @@ registerHooks({
     if (specifier === '../core/SessionSnapshot' || context.parentURL?.endsWith('/SessionSnapshot.ts') && specifier === './TranscriptCache' || context.parentURL?.endsWith('/BotmuxSettings.ts') && (specifier === './BotmuxPresentation' || specifier === './UnreadQuietRules') || context.parentURL?.endsWith('/WithdrawnMessages.ts') && specifier === './WireCompatibility')
       return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
     if (context.parentURL?.endsWith('/ClientModel.ets')) {
-      if (['./Wire', './ClientBootstrap', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore', './HubRepository', './MutationStore', './TaskRouteCompat', './Compatibility', './InteractionDecision', '../core/RequestSource', '../core/ClientLocale', '../core/Domain', '../core/AgentEvents', '../core/ConversationPlan', '../core/ScopePolicy', '../core/StorageOwnership', '../core/MessageContent', '../core/MessageImageGallery', '../core/TranscriptCache', '../core/FeedCacheSync', '../core/BackgroundActivity', '../core/ChatSendFeedback', '../core/DictationLanguage', '../core/HubDictationWire', '../core/UnreadQuietRules', './AgentAttention', './SessionArchive', './SessionRelations', '../core/WorkPresentation', '../core/HubModules', '../core/HubCompat', '../core/XiaoYiActions', '../core/NextSuggestions', '../core/RewindEdit', '../core/CardReplyPlace', '../core/SideRequest', '../core/WithdrawnMessages', '../core/InterjectionPlacement', '../core/CountsView', '../core/NotificationSettings', '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation', '../core/IntegrationsV2', '../core/LabsSettings', '../core/MultiComputerLaunch', '../core/ClaudeTakeover', '../core/MeshPairing', '../core/HubRoutePreferences', '../core/AssistantWatches', '../core/SupervisionFleet', '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue', '../core/TurnChanges', '../core/BotmuxSettings', '../core/ConversationOrder', '../core/ConversationPins', '../core/FollowUpDelivery', '../core/PendingWriteSummary', '../core/ConversationPlacements'].includes(specifier)) {
+      if (['./Wire', './ClientBootstrap', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore', './HubRepository', './MutationStore', './TaskRouteCompat', './Compatibility', './InteractionDecision', '../core/RequestSource', '../core/ClientLocale', '../core/Domain', '../core/AgentEvents', '../core/ConversationPlan', '../core/ScopePolicy', '../core/StorageOwnership', '../core/MessageContent', '../core/MessageImageGallery', '../core/TranscriptCache', '../core/FeedCacheSync', '../core/BackgroundActivity', '../core/ChatSendFeedback', '../core/DictationLanguage', '../core/HubDictationWire', '../core/UnreadQuietRules', './AgentAttention', './SessionArchive', './SessionRelations', '../core/WorkPresentation', '../core/HubModules', '../core/HubCompat', '../core/XiaoYiActions', '../core/NextSuggestions', '../core/RewindEdit', '../core/CardReplyPlace', '../core/SideRequest', '../core/WithdrawnMessages', '../core/InterjectionPlacement', '../core/CountsView', '../core/NotificationSettings', '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation', '../core/IntegrationsV2', '../core/LabsSettings', '../core/MultiComputerLaunch', '../core/ClaudeTakeover', '../core/MeshPairing', '../core/HubRoutePreferences', '../core/AssistantWatches', '../core/SupervisionFleet', '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue', '../core/TurnChanges', '../core/BotmuxSettings', '../core/ConversationOrder', '../core/ConversationPins', '../core/FollowUpDelivery', '../core/PendingWriteSummary', '../core/ConversationPlacements', '../core/TimelinePolicy', '../core/UIPlacementsLegacyCompat'].includes(specifier)) {
         const base = new URL(specifier, context.parentURL);
         return { url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true };
       }
@@ -52,7 +52,7 @@ registerHooks({
     // The real placement projection chain uses extensionless relative imports from .ts files; resolve
     // only that narrow chain so native/platform modules stay behind the boundary stub.
     if (context.parentURL?.endsWith('.ts') && specifier.startsWith('.') &&
-      (context.parentURL.includes('/core/ConversationPlacements.ts') || context.parentURL.includes('/core/UIPlacementProjection.ts')))
+      (context.parentURL.includes('/core/ConversationPlacements.ts') || context.parentURL.includes('/core/UIPlacementProjection.ts') || context.parentURL.includes('/core/UIPlacementResolve.ts') || context.parentURL.includes('/core/TimelinePolicy.ts') || context.parentURL.includes('/core/UIPlacementsLegacyCompat.ts')))
       return resolveArkTSImport(specifier, context.parentURL);
     if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.')) {
       return resolveArkTSImport(specifier, context.parentURL);
@@ -246,6 +246,79 @@ test('remote main_background_folded divergence from the cached leaf refreshes pl
     model.mainBackgroundFolded = false;
     model.acceptAssistantSettings({ main_background_folded: true }, false, false);
     assert.equal(refreshes, 0);
+  } finally {
+    stopClientTimers(model);
+  }
+});
+
+test('read-only timeline scope gates main and direction conversations, excludes drawer/full-log/agents, and reloads on adoption change', () => {
+  const model = new ClientModel();
+  try {
+    model.profile.id = 'hub-profile';
+    model.profile.manager = 'default-mgr';
+    model.rosterDefaultId = 'default-mgr';
+    model.features = ['assistant_timeline_v1'];
+    model.managers = [
+      ResourceRow.from({ id: 'default-mgr', online: true }, 'manager'),
+      ResourceRow.from({ id: 'legacy-mgr', online: true }, 'manager'),
+    ];
+    model.mainId = 'conv-main';
+    model.mainMachineId = 'm1';
+    model.sidebarConfig = JSON.stringify({ main: 'conv-main', main_machine_id: 'm1', leaders: ['conv-dir'] });
+
+    const effectiveTimeline = [{
+      scope: 'harmony:compact',
+      initial_disclosure: 'collapsed',
+      grouping: 'adjacent',
+      style: 'compact',
+      entries: [{ class_id: 'patrol_followup', position: 'inside' }],
+    }];
+    const timelineRead = (adopted, timelineV2 = true) => ({
+      ...placementRead('hidden'),
+      layout: {
+        ...placementRead('hidden').layout,
+        timeline: { adopted, baseline: [], overrides: [] },
+      },
+      effectiveTimeline,
+      timelineV2,
+    });
+
+    const mainRow = ResourceRow.from({ id: 'conv-main', session_id: 'conv-main', machine_id: 'm1' }, 'conversation');
+    const dirRow = ResourceRow.from({ id: 'conv-dir', session_id: 'conv-dir', machine_id: 'm1' }, 'conversation');
+    const otherConv = ResourceRow.from({ id: 'conv-other', session_id: 'conv-other', machine_id: 'm1' }, 'conversation');
+    const agentRow = ResourceRow.from({ id: 's1', session_id: 's1', machine_id: 'm1' }, 'session');
+    const foreignMain = ResourceRow.from({ id: 'conv-main', session_id: 'conv-main', machine_id: 'm1', manager: 'legacy-mgr' }, 'conversation');
+
+    // Unadopted: returns undefined everywhere -> legacy behavior unchanged.
+    model.publicPlacementRead = timelineRead(false, true);
+    assert.equal(model.transcriptTimelineQueryFor(mainRow), undefined);
+    assert.equal(model.transcriptTimelineQueryFor(dirRow), undefined);
+
+    // Adopted + v2 + capable default manager: active for main & direction only.
+    model.publicPlacementRead = timelineRead(true, true);
+    assert.equal(model.transcriptTimelineQueryFor(mainRow)?.foldClasses, 'patrol_followup');
+    assert.equal(model.transcriptTimelineQueryFor(dirRow)?.foldClasses, 'patrol_followup');
+    // Excluded scopes: full log, notification drawer, ordinary conversation, agent session, non-default manager lacking capability.
+    assert.equal(model.transcriptTimelineQueryFor(mainRow, true, false), undefined);
+    assert.equal(model.transcriptTimelineQueryFor(mainRow, false, true), undefined);
+    assert.equal(model.transcriptTimelineQueryFor(otherConv), undefined);
+    assert.equal(model.transcriptTimelineQueryFor(agentRow), undefined);
+    assert.equal(model.transcriptTimelineQueryFor(foreignMain), undefined);
+
+    // Transitioning an open main conversation from unadopted to adopted updates mode and reloads once.
+    model.publicPlacementRead = timelineRead(false, true);
+    model.selected = mainRow;
+    model.transcriptKey = model.target(mainRow);
+    const modes = [];
+    let reloads = 0;
+    model.transcript = { setBackgroundFoldMode(enabled, timeline) { modes.push([enabled, timeline?.foldClasses]); } };
+    model.loadChat = async () => { reloads += 1; };
+    model.syncTranscriptBackgroundFold();
+    assert.equal(reloads, 0);
+    model.publicPlacementRead = timelineRead(true, true);
+    model.syncTranscriptBackgroundFold();
+    assert.equal(reloads, 1);
+    assert.deepEqual(modes, [[true, undefined], [true, 'patrol_followup']]);
   } finally {
     stopClientTimers(model);
   }

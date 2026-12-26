@@ -17,7 +17,7 @@ import { PHONE, useMedia } from "../../lib/viewport";
 import { CodingAgentAvatar } from "../../ui/CodingAgentAvatar";
 import { Button, IconButton, Loading, useNow } from "../../ui/atoms";
 import { SearchField } from "../../ui/SearchField";
-import { Empty } from "../assistant/parts";
+import { Empty } from "../assistant/empty";
 import { t } from "../../i18n";
 import {
   AGENTS_HISTORY_FILTER,

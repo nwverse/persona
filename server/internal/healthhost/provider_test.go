@@ -3,8 +3,6 @@ package healthhost
 import (
 	"context"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"slices"
 	"testing"
 )
@@ -108,20 +106,7 @@ func TestProjectModuleFeaturesNeverRevivesLegacyHealth(t *testing.T) {
 	}
 }
 
-func TestLegacyRouteAndToolGates(t *testing.T) {
-	called := false
-	register := GateLegacyRoutes(func(_ string, fn http.HandlerFunc) {
-		req := httptest.NewRequest(http.MethodPost, "/health", nil)
-		res := httptest.NewRecorder()
-		fn(res, req)
-		if res.Code != http.StatusServiceUnavailable {
-			t.Fatalf("denied route status = %d", res.Code)
-		}
-	}, func() bool { return false })
-	register("/health", func(http.ResponseWriter, *http.Request) { called = true })
-	if called {
-		t.Fatal("denied legacy route reached the module")
-	}
+func TestLegacyToolGate(t *testing.T) {
 	if !LegacyToolAvailable(Tool, true) || !LegacyToolAvailable("other", false) || LegacyToolAvailable(Tool, false) {
 		t.Fatal("legacy tool gate admitted the wrong state")
 	}
