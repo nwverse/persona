@@ -1852,10 +1852,8 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
       storedKey === resumeSettingsFingerprintV1(rawId, entry);
   }
   function hasActiveWriteAuthority(rawId, params) {
-    // Only an actually enabled/blocked/sandboxed policy is authority the journal cannot keep.
-    // `assistant_write_boundary:false` is the normal disabled state; its generation is just a
-    // policy version and must not veto recovery (the Node permission layer still enforces the
-    // current policy on every write tool call).
+    // A disabled policy's generation alone cannot block recovery. The node
+    // checks the current policy on every write.
     return params.assistant_write_boundary === true || params.assistant_write_blocked === true ||
       params.assistant_sandbox !== undefined || params.assistant_write_profile !== undefined || !!assistantWriteProfiles.get(rawId)?.profile ||
       params.enforce_readonly === true || params.readonly_sandbox !== undefined || isReadonlySession(rawId);
@@ -1890,14 +1888,10 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     if (isInboxSession(rawId) || isGuestSession(rawId)) return;
     // A per-turn orchestrator override is not persisted or re-derivable: distinct review marker.
     if (Object.keys(params).some(k => RESUME_HARD_REVIEW_PARAM_KEYS.has(k))) return RESUME_REVIEW_ORCH_KEY;
-    // Keep enqueue classification conservative (#31491): the live `context` snapshot and versioned
-    // write authority are not journaled, so an entry carrying them is marked for review. Send Now
-    // may clear that marker only on the owner's explicit action and when the Node's persisted
-    // write-boundary record proves the policy is off (see historicalWriteOff in sendNow).
+    // Context and policy generations are absent from the journal. Require
+    // explicit review even for a disabled profile (#31491).
     if (params.context !== undefined || params.assistant_write_generation !== undefined ||
-        params.assistant_sandbox !== undefined || params.assistant_write_profile !== undefined || params.assistant_write_blocked === true ||
-        params.assistant_write_boundary === true || assistantWriteProfiles.get(rawId)?.profile ||
-        params.enforce_readonly === true || params.readonly_sandbox !== undefined || isReadonlySession(rawId)) {
+        hasActiveWriteAuthority(rawId, params)) {
       return RESUME_REVIEW_KEY;
     }
     // `env`/channel are accepted but never fingerprinted or journaled: env carries no credentials
@@ -6229,7 +6223,7 @@ function editQueue({ session_id, keep, expected_queue, expected_unconfirmed }) {
   return { queue, ...(images.some(Boolean) ? { images } : {}) };
 }
 async function sendNow(params) {
-  const { session_id, stop_background, assistant_write_boundary: writeBoundary, assistant_write_generation: writeGeneration, assistant_sandbox: writeSandbox, assistant_write_profile: writeProfile, assistant_write_blocked: writeBlocked, _afterStuckRecovery: afterStuckRecovery } = params;
+  const { session_id, stop_background, assistant_write_boundary: writeBoundary, _afterStuckRecovery: afterStuckRecovery } = params;
   const rawId = ownedId(session_id), pid = toPersonaId(rawId), runner = activeTurns.get(pid);
   if (stop_background) return runner?.waiting && cancelPrompt(rawId, runner.turn); // Stop them and send: head goes next
   // On the idle/recovery path a direct Send Now may arrive before the session list restored this
@@ -6244,13 +6238,12 @@ async function sendNow(params) {
     if (hasLiveWork(pid) || isNativeBusy(rawId)) {
       throw queueRejected(pid, "send_now", "live_work", queuedPromptBusy("agy_prompt_busy"), "agy_prompt_busy");
     }
-    // Node-injected current verified profile (positive generation; omitted for seed/unverified
-    // snapshots). Fresh off/enforce both clear stale markers; execution still gates when active.
-    // Missing field => older Node: fall back to the persisted-record proof (#34785).
+    // A verified node profile supersedes stale markers. Older nodes need proof
+    // that writes are unrestricted (#34785). Active profiles still gate writes.
     const nodeProfilePresent = writeBoundary !== undefined;
     let freshVerifiedAuthority = false;
     if (nodeProfilePresent) {
-      const update = assistantWriteProfile({ assistant_write_boundary: writeBoundary, assistant_write_generation: writeGeneration, assistant_sandbox: writeSandbox, assistant_write_profile: writeProfile, assistant_write_blocked: writeBlocked }, isAssistant(rawId) && !isInboxSession(rawId) && !isGuestSession(rawId));
+      const update = assistantWriteProfile(params, isAssistant(rawId) && !isInboxSession(rawId) && !isGuestSession(rawId));
       if (update) {
         rememberAssistantWriteProfile(rawId, update);
         freshVerifiedAuthority = Number.isSafeInteger(update.generation) && update.generation > 0;
@@ -6274,9 +6267,7 @@ async function sendNow(params) {
       // The journal stores only text/images/id/key. Rebuild the session-scoped params.
       const next = prepareEntry(rawId, pid, { ...entry.params });
       if (Object.keys(next.params).some(k => RESUME_HARD_REVIEW_PARAM_KEYS.has(k))) throw changed("protected_params");
-      // An in-memory protected write profile is authority the snapshot cannot preserve. A fresh
-      // verified profile injected on this very Send Now is the current authority itself, so it
-      // supersedes that check; execution still gates writes when the injected profile is active.
+      // A saved queue cannot prove write authority. Only a fresh profile can replace it.
       if (!freshVerifiedAuthority && hasActiveWriteAuthority(rawId, next.params)) throw changed("write_authority");
       // Persistent-settings fingerprint excludes the non-journaled env/context dimensions. Accepts
       // both the original six-element (#31491) and #34537 seven-element encodings.
@@ -6318,7 +6309,7 @@ async function sendNow(params) {
     return startQueue(rawId, pid, first);
   }
   if (writeBoundary !== undefined) {
-    rememberAssistantWriteProfile(rawId, assistantWriteProfile({ assistant_write_boundary: writeBoundary, assistant_write_generation: writeGeneration, assistant_sandbox: writeSandbox, assistant_write_profile: writeProfile, assistant_write_blocked: writeBlocked }, isAssistant(rawId) && !isInboxSession(rawId) && !isGuestSession(rawId)));
+    rememberAssistantWriteProfile(rawId, assistantWriteProfile(params, isAssistant(rawId) && !isInboxSession(rawId) && !isGuestSession(rawId)));
   }
   if (runner.acp && detectStuckIdleSession(rawId, runner.acp)) {
     const recovered = await recoverStuckIdleSession(rawId, "send_now", { acp: runner.acp });
