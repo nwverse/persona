@@ -120,7 +120,7 @@ func TestQueueFIFOStrictOrderingWithTransientRetry(t *testing.T) {
 		}
 		mu.Unlock()
 		return db.FastSendStateDone, false, ""
-	}, nil, fastsend.WithBackoff([]time.Duration{20 * time.Millisecond}), fastsend.WithSweepInterval(50*time.Millisecond))
+	}, nil, fastsend.WithBackoff(20*time.Millisecond, 50*time.Millisecond), fastsend.WithSweepInterval(50*time.Millisecond))
 
 	if err := q.Start(ctx); err != nil {
 		t.Fatalf("q.Start: %v", err)

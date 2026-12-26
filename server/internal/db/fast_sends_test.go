@@ -172,7 +172,13 @@ func TestClaimOrphanClientOpSafety(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.EnqueueFastSend(Send(ctx), queuedID, "m1", "s1", json.RawMessage(`{"text":"hi"}`), json.RawMessage(`{}`)); err != nil {
+	if _, _, err := d.EnqueueFastSend(Send(ctx), FastSend{
+		ClientMsgID: queuedID,
+		MachineID:   "m1",
+		SessionID:   "s1",
+		Payload:     json.RawMessage(`{"text":"hi"}`),
+		Meta:        json.RawMessage(`{}`),
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if ok, err := d.ClaimOrphanClientOp(Send(ctx), queuedID, opQueued.UpdatedAt); err != nil || ok {
@@ -254,9 +260,13 @@ func TestPoolSendIsolationUnderPoolSaturation(t *testing.T) {
 		if err != nil || !claimed || op == nil {
 			t.Fatalf("send #%d BeginClientOp: op=%v claimed=%v err=%v", i+1, op, claimed, err)
 		}
-		inserted, err := d.EnqueueFastSend(Send(ctx), id, "m1", "s1",
-			json.RawMessage(fmt.Sprintf(`{"text":"msg-%d","client_msg_id":%q}`, i+1, id)),
-			json.RawMessage(`{}`))
+		_, inserted, err := d.EnqueueFastSend(Send(ctx), FastSend{
+			ClientMsgID: id,
+			MachineID:   "m1",
+			SessionID:   "s1",
+			Payload:     json.RawMessage(fmt.Sprintf(`{"text":"msg-%d","client_msg_id":%q}`, i+1, id)),
+			Meta:        json.RawMessage(`{}`),
+		})
 		if err != nil || !inserted {
 			t.Fatalf("send #%d EnqueueFastSend: inserted=%v err=%v", i+1, inserted, err)
 		}
@@ -273,9 +283,9 @@ func TestPoolSendIsolationUnderPoolSaturation(t *testing.T) {
 
 	// Verify strict FIFO seq ordering across all 10 enqueued rows.
 	for i := range 10 {
-		row, err := d.ClaimNextFastSend(Send(ctx), "m1", "s1", time.Now().UTC())
-		if err != nil || row == nil {
-			t.Fatalf("ClaimNextFastSend #%d: row=%v err=%v", i+1, row, err)
+		row, waitUntil, err := d.ClaimNextFastSend(Send(ctx), "m1", "s1", time.Now().UTC())
+		if err != nil || row == nil || waitUntil != nil {
+			t.Fatalf("ClaimNextFastSend #%d: row=%v wait=%v err=%v", i+1, row, waitUntil, err)
 		}
 		wantID := fmt.Sprintf("66666666-6666-4666-8666-%012d", i+1)
 		if row.ClientMsgID != wantID {
@@ -302,7 +312,13 @@ func TestRecoverFastSendsCrashReconciliation(t *testing.T) {
 	// 4. delivering + sent_messages='delivered' (crashed after SettleSend) -> settled to done, NOT redelivered.
 	ids := []string{"crash-queued", "crash-before-claim", "crash-mid-rpc", "crash-after-delivered"}
 	for _, id := range ids {
-		if _, err := d.EnqueueFastSend(Send(ctx), id, "m1", "s1", json.RawMessage(`{"text":"hi"}`), json.RawMessage(`{}`)); err != nil {
+		if _, _, err := d.EnqueueFastSend(Send(ctx), FastSend{
+			ClientMsgID: id,
+			MachineID:   "m1",
+			SessionID:   "s1",
+			Payload:     json.RawMessage(`{"text":"hi"}`),
+			Meta:        json.RawMessage(`{}`),
+		}); err != nil {
 			t.Fatalf("enqueue %s: %v", id, err)
 		}
 	}
