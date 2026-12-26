@@ -2165,7 +2165,7 @@ export function ExportImage({ open = true, source, onClose }: ExportImageProps) 
                       {download.map((url, i) => (
                         <img
                           key={url}
-                          className="h-14 w-12 shrink-0 rounded-control border border-line object-cover object-top"
+                          className="h-14 w-12 shrink-0 rounded-control border border-line object-cover object-left-top"
                           src={url}
                           alt={pngName(i, download.length)}
                           loading="lazy"
