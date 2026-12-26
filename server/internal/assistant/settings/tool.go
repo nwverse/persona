@@ -66,6 +66,9 @@ func RunTool(ctx context.Context, h toolHost, call assistantwire.ToolCall, args 
 	if err := json.Unmarshal(args, &a); err != nil {
 		return proto.TextResult(fmt.Sprintf("invalid arguments: %v", err), true)
 	}
+	if a.Action != "" && a.Action != "list" && ManagerKey(a.Key) == RetiredCompactSummaryMaxBytesKey {
+		return proto.TextResult(CompactSummaryMaxBytesRetiredNote, false)
+	}
 	if a.Action == "remove" && len(a.Value) == 0 && a.ID != "" {
 		a.Value, _ = json.Marshal(a.ID)
 	}

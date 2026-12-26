@@ -160,21 +160,21 @@ func (n *Node) tryStartCursorACP(ctx context.Context, host, inPane, resume, laun
 		return s, nil, true
 	}
 
-	switch rpcCode(err) {
-	case cursor.CodeACPAuthRequired:
+	code := rpcCode(err)
+	if code == cursor.CodeACPAuthRequired {
 		// Never fall back to terminal when Cursor CLI is simply not signed in.
 		return nil, err, true
-	case cursor.CodeACPUnavailable, cursor.CodeACPHandshakeFailed:
+	}
+	if cursor.ShouldFallbackStartError(code) {
 		// Automatically fall back to terminal ONLY when a local terminal engine is available.
 		if _, termErr := n.launcherFor(n.startKind(startCtx)); termErr == nil {
 			n.logf("cursor-acp start failed (%v); falling back to terminal", err)
 			return nil, nil, false
 		} else {
-			return nil, refusal(rpcCode(err), fmt.Sprintf("Cursor ACP failed (%s) and no local terminal engine is available (%v).", err.Error(), termErr), nil), true
+			return nil, refusal(code, fmt.Sprintf("Cursor ACP failed (%s) and no local terminal engine is available (%v).", err.Error(), termErr), nil), true
 		}
-	default:
-		return nil, err, true
 	}
+	return nil, err, true
 }
 
 func (n *Node) cursorPreCompactPath() string {
@@ -302,16 +302,10 @@ func (h nodeCursorBridgeHost) CursorAssistantSessionCwd(sessionID string) string
 	return st.Cwd
 }
 func (h nodeCursorBridgeHost) IsAuthoritativeCursorAssistantSession(sessionID string) bool {
-	if !h.n.cursorACPEnabled() || h.n.state == nil {
+	if !h.n.cursorACPEnabled() || h.n.state == nil || !cursor.IsAuthoritativeAssistantID(sessionID) {
 		return false
 	}
 	sessionID = strings.TrimSpace(sessionID)
-	if sessionID == "" || strings.HasPrefix(sessionID, cursor.AssistantPendingPrefix) {
-		return false
-	}
-	if _, ok := cursor.ECursorACPUUIDFromID(sessionID); !ok {
-		return false
-	}
 	st, ok := h.n.state.get(sessionID)
 	return ok && st.RuntimeAssistant && (st.Launcher == "" || st.Launcher == cursorAgent) &&
 		strings.TrimSpace(st.Pane) == "" && st.Origin != originInbox && len(st.Guest) == 0 && st.GuestKind == "" && st.GuestRoomID == ""
@@ -362,6 +356,9 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 		}
 	}
 	startedNew := false
+	fixed, _ := nodeassistant.ReadPreparedInstructions(cwd, true)
+	effOpening, nextOpening, _ := nodeassistant.ResolveExecutionOpening(id != "", st.Opening, false, nodeassistant.NewOpeningInputs(fixed, "", "", "", ""))
+	effFixed, _, _, _, _ := effOpening.Parts()
 	if id == "" {
 		startParams := map[string]any{"cwd": cwd, "assistant_bind_self": true}
 		if mode != "" {
@@ -382,7 +379,7 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 		}
 		startedNew = true
 		defer n.execution().Writes().Take(id)()
-		st = sessionState{Launcher: cmp.Or(launcher, cursorAgent), Cwd: cwd, Model: model, ModelEffort: eff, ModelSource: execution.Source, AppMode: mode, AppModeExplicit: callerModeExplicit, IsMain: isMain, RuntimeAssistant: true, Origin: origin, OriginKnown: originKnown, AwaitingFirstMessage: true, FollowsSetting: execution.FollowsSetting}
+		st = sessionState{Launcher: cmp.Or(launcher, cursorAgent), Cwd: cwd, Model: model, ModelEffort: eff, ModelSource: execution.Source, AppMode: mode, AppModeExplicit: callerModeExplicit, IsMain: isMain, RuntimeAssistant: true, Origin: origin, OriginKnown: originKnown, AwaitingFirstMessage: true, FollowsSetting: execution.FollowsSetting, Opening: nextOpening}
 		if n.state != nil {
 			n.state.put(id, st)
 		}
@@ -397,7 +394,7 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 	if !execution.Public {
 		live, commit = n.turnContext(id, n.assistantContextForCwd(id, cwd, text))
 	}
-	remainder, err := nodeassistant.AssistantInstructionRemainder(cwd, true)
+	remainder, err := nodeassistant.RuntimeContextFixed(false, false, effFixed, cwd, true)
 	if err != nil {
 		return "", err
 	}
@@ -424,6 +421,9 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 	if n.state != nil {
 		n.state.update(id, func(v *sessionState) bool {
 			v.RuntimeAssistant, v.Launcher, v.Cwd, v.AwaitingFirstMessage = true, cmp.Or(v.Launcher, launcher, cursorAgent), cmp.Or(v.Cwd, cwd), false
+			if nextOpening != nil {
+				v.Opening = nodeassistant.MergeOpening(v.Opening, nextOpening)
+			}
 			if isMain {
 				v.IsMain = true
 			}

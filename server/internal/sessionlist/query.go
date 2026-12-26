@@ -143,15 +143,22 @@ func (i *Index) Counts(options Options) (Counts, error) {
 
 // CountMatchingState counts distinct items named by ids matching options whose state (under Roots) equals state.
 func (i *Index) CountMatchingState(options Options, state string, ids []string) (int, error) {
+	n, _, err := i.CountMatchingStateWithBotHomes(options, state, ids)
+	return n, err
+}
+
+// CountMatchingStateWithBotHomes counts distinct items named by ids matching options whose state (under Roots) equals
+// state, along with how many of those matched items are bots' open Home Chats (#42034).
+func (i *Index) CountMatchingStateWithBotHomes(options Options, state string, ids []string) (total, botHomes int, err error) {
 	if len(ids) == 0 {
-		return 0, nil
+		return 0, 0, nil
 	}
 	if options.Search != "" {
-		return 0, failure("invalid_query", "search does not support counts")
+		return 0, 0, failure("invalid_query", "search does not support counts")
 	}
 	o, err := validate(options)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -165,23 +172,27 @@ func (i *Index) CountMatchingState(options Options, state string, ids []string) 
 	if o.Cursor != "" {
 		s, _, _, err := i.cursorSnapshot(o)
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
-		n := 0
 		for _, e := range s.result.events {
 			if e.value != nil && want[e.value.item.ID] && f.matches(e.value) && stateOf(e.value.item, f.Roots, f.CrossMachineHierarchy) == state {
-				n++
+				total++
+				if e.value.item.botHome() {
+					botHomes++
+				}
 			}
 		}
-		return n, nil
+		return total, botHomes, nil
 	}
-	n := 0
 	for id := range want {
 		if r := i.items[id]; r != nil && f.matches(r) && stateOf(r.item, f.Roots, f.CrossMachineHierarchy) == state {
-			n++
+			total++
+			if r.item.botHome() {
+				botHomes++
+			}
 		}
 	}
-	return n, nil
+	return total, botHomes, nil
 }
 
 func copyCounts(c Counts) Counts {
@@ -192,6 +203,10 @@ func copyCounts(c Counts) Counts {
 	c.State = maps.Clone(c.State)
 	c.PaneSource = maps.Clone(c.PaneSource)
 	c.Todo = maps.Clone(c.Todo)
+	if c.BotHomes != nil {
+		bh := copyCounts(*c.BotHomes)
+		c.BotHomes = &bh
+	}
 	return c
 }
 
@@ -331,6 +346,24 @@ func (f filters) paneSource(v Item) string {
 }
 
 func addCount(c *Counts, v Item, f filters, delta int) {
+	addCountFields(c, v, f, delta)
+	if !v.botHome() {
+		return
+	}
+	if c.BotHomes == nil {
+		if delta <= 0 {
+			return
+		}
+		bh := emptyCounts("", f.Roots)
+		c.BotHomes = &bh
+	}
+	addCountFields(c.BotHomes, v, f, delta)
+	if c.BotHomes.Total <= 0 {
+		c.BotHomes = nil
+	}
+}
+
+func addCountFields(c *Counts, v Item, f filters, delta int) {
 	c.Total += delta
 	state := stateOf(v, f.Roots, f.CrossMachineHierarchy)
 	if f.Roots && (!v.Assistant || v.listedInAgents()) && !v.hiddenInAgents() && state != "offline" {

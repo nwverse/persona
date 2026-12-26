@@ -10,13 +10,15 @@ vi.hoisted(() => {
   window.matchMedia ??= ((media: string) => ({ matches: false, media, addEventListener() {}, removeEventListener() {} })) as typeof window.matchMedia;
 });
 import { initI18n, t } from "../i18n";
-import { agentsChanged, personalAgentDraftKey, refreshAgentSessions, resetAgents, type AgentBot, type AgentSession } from "../lib/agents";
+import { agentsChanged, personalAgentDraftKey, personalSessions, refreshAgentSessions, resetAgents, setAgentListMode, type AgentBot, type AgentSession } from "../lib/agents";
 import { storedPageDraft, storePageDraft } from "../lib/drafts";
+import { loadPages } from "../lib/lazy-page";
 import type { Route } from "../lib/router";
+import { type ListCounts } from "../lib/session-list";
 import { sidebarScrollHeld, stepSidebarRow } from "../lib/sidebar-api";
 import { resetSidebarRowDisplay, setSidebarRowDisplayOption } from "../lib/sidebar-display";
-import { stateCount, stateName } from "../lib/state-labels";
-import { refresh, reset } from "../lib/store";
+import { STATE_LABEL, stateCount, stateName } from "../lib/state-labels";
+import { getState, refresh, reset } from "../lib/store";
 import { setAgentGrouping } from "../lib/sidebar-api";
 import type { Session } from "../lib/types";
 import { Sidebar } from "./shell/navigation/Sidebar";
@@ -69,6 +71,7 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   document.body.querySelectorAll("[role=menu]").forEach((m) => m.remove());
+  setAgentListMode(false);
   reset();
   resetAgents();
   vi.unstubAllGlobals();
@@ -329,5 +332,120 @@ describe("bot Home Chats in the sidebar (#42034)", () => {
     await flush();
     expect(host.querySelector("[data-sidebar-agents]")!.textContent).toContain("Research home");
     expect(rows().filter((a) => a.getAttribute("aria-current") === "page")).toHaveLength(1);
+  });
+
+  it("keeps filtered account-grouped bot Home Chats out of Agents on a paged hub (#42034)", async () => {
+    await loadPages();
+    setAgentGrouping("space");
+    setAgentListMode(true);
+    localStorage.setItem("persona.personalBrowseBy", "group");
+    const researchBot: AgentSession = {
+      ...bot("research", "Research bot", { machineId: "studio", sessionId: "chat-research", status: "idle" }),
+      unreadCount: 0,
+    };
+    const travelBot: AgentSession = {
+      ...bot("travel", "Travel desk", { machineId: "studio", sessionId: "chat-travel", status: "idle" }),
+      unreadCount: 1,
+    };
+    listed = [researchBot, travelBot];
+    const hubSessions: Session[] = [
+      botHomeSession("studio", "chat-research", "Research home", "research-folder", { state: "needs_you", status: "blocked", pending_interactions: 1 }),
+      botHomeSession("studio", "chat-travel", "Travel home", "travel-folder", { state: "needs_you", status: "blocked", pending_interactions: 1 }),
+      plainSession,
+    ];
+    const stateOfBot = (s: AgentSession) => (s.unreadCount > 0 ? "unread" : "idle");
+    const tally = (list: readonly AgentSession[], key: (s: AgentSession) => string): Record<string, number> => {
+      const out: Record<string, number> = {};
+      for (const item of list) out[key(item)] = (out[key(item)] ?? 0) + 1;
+      return out;
+    };
+    vi.stubGlobal("fetch", async (url: string) => {
+      const parsed = new URL(url, "https://example.invalid");
+      const path = parsed.pathname;
+      const q = parsed.searchParams;
+      if (path === "/api/v1/agents/sessions") {
+        const matched = listed.filter((s) => {
+          if (q.get("group") && s.accountId !== q.get("group")) return false;
+          if (q.get("state") && stateOfBot(s) !== q.get("state")) return false;
+          const term = q.get("q")?.toLowerCase();
+          if (term && !s.title.toLowerCase().includes(term)) return false;
+          return true;
+        });
+        const counts: ListCounts = {
+          total: matched.length,
+          revision: "r1",
+          group: tally(matched, (s) => s.accountId ?? ""),
+          state: tally(matched, stateOfBot),
+          machine: {},
+          project: {},
+        };
+        if (q.has("counts")) return response(counts);
+        return response({ sessions: matched, remove: [], has_more: false, total: matched.length, revision: "r1" });
+      }
+      if (path === "/api/v1/agents") {
+        return response({
+          sources: listed.map((s) => ({
+            source: s.source,
+            enabled: true,
+            accounts: [{ accountId: s.accountId!, provider: "bot", displayName: s.title }],
+          })),
+        });
+      }
+      if (path === "/api/v1/machines") return response({ machines: [{ id: "studio", name: "Studio", online: true }] });
+      if (path === "/api/v1/sessions") return response({ sessions: hubSessions });
+      return response({});
+    });
+    const wait = async (ms = 20) => {
+      for (let i = 0; i < 6; i++) await act(async () => { await new Promise((r) => setTimeout(r, ms)); });
+    };
+    await act(async () => {
+      await refreshAgentSessions();
+      await personalSessions.load();
+      await refresh();
+      Object.assign(getState(), { features: ["sessions_list"] });
+    });
+    await draw({ name: "home" });
+    await wait();
+
+    // Unfiltered Browse by account: both bots appear in Bots and neither Home Chat appears in Agents.
+    expect(host.querySelector('[data-paged-sessions="personal"] [data-session-groups="group"]')).not.toBeNull();
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).not.toContain("Research home");
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).not.toContain("Travel home");
+
+    // Search under Browse by account with no account picked: Research bot stays drawn in its account section
+    // and omitted from Agents; Travel desk is filtered out of Bots so Travel home returns to Agents with a Bot mark.
+    const personalBlock = host.querySelector<HTMLElement>('[data-paged-sessions="personal"]')!;
+    const searchInput = personalBlock.querySelector<HTMLInputElement>(`input[aria-label="${t("paged-agents.search")}"]`)!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(searchInput, "Research");
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await wait(80);
+    expect(personalBlock.textContent).toContain("Research bot");
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).not.toContain("Research home");
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).toContain("Travel home");
+
+    // Clear search and choose the Unread state filter: Travel desk stays drawn in its account section and omitted
+    // from Agents, while Research home returns to Agents.
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(searchInput, "");
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await wait(80);
+    const unreadChip = [...personalBlock.querySelectorAll<HTMLButtonElement>(`[aria-label="${t("sidebar.quick_filters")}"] [role="radio"]`)]
+      .find((b) => (b.getAttribute("aria-label") ?? "").startsWith(STATE_LABEL.unread))!;
+    await act(async () => unreadChip.click());
+    await wait();
+    expect(personalBlock.textContent).toContain("Travel desk");
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).not.toContain("Travel home");
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).toContain("Research home");
+
+    // Returning to All hides both bot Home Chats from Agents again.
+    const allChip = [...personalBlock.querySelectorAll<HTMLButtonElement>(`[aria-label="${t("sidebar.quick_filters")}"] [role="radio"]`)]
+      .find((b) => b.getAttribute("aria-label") === t("paged-agents.all"))!;
+    await act(async () => allChip.click());
+    await wait();
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).not.toContain("Research home");
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).not.toContain("Travel home");
   });
 });

@@ -962,7 +962,7 @@ func TaskTurnSource(
 	ownInput func(proto.Item, *proto.MessageSource) bool,
 ) (from, source string) {
 	for _, it := range items {
-		if it.Kind != proto.KindText && it.Kind != proto.KindNotice {
+		if it.Kind != proto.KindText && it.Kind != proto.KindNotice && !(it.Kind == proto.KindImage && it.ToolUseID == "") {
 			continue
 		}
 		if it.Role != "user" && !(it.Role == "system" && it.Kind == proto.KindNotice) {

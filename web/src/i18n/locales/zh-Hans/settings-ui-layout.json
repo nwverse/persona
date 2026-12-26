@@ -233,7 +233,7 @@
   "item_agents_hist_resume_desc": "重新拉起历史终端 Agent 会话。",
   "item_agents_launch_compare_runs": "多路对比运行",
   "item_agents_launch_compare_runs_desc": "选择同时并行启动的对比运行次数。",
-  "item_agents_launch_empty_start": "直接打开",
+  "item_agents_launch_empty_start": "先打开，不发消息",
   "item_agents_launch_empty_start_desc": "不输入首条消息，直接启动一个空白 Agent 会话。",
   "item_agents_launch_engine_host": "运行引擎",
   "item_agents_launch_engine_host_desc": "选择在目标电脑上启动会话的运行引擎宿主。",

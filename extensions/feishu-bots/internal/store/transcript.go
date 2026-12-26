@@ -32,13 +32,22 @@ type transcriptFileStats struct {
 
 var validMeetingRecordID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
 
+// TranscriptMention persists an explicit @mention (name -> open_id) observed in an
+// in-meeting chat message so participant mappings survive process restarts.
+type TranscriptMention struct {
+	Name   string `json:"name,omitempty"`
+	OpenID string `json:"open_id,omitempty"`
+}
+
 // TranscriptEntry is a single persisted speech caption or in-meeting chat line.
 type TranscriptEntry struct {
-	Speaker string    `json:"speaker,omitempty"`
-	Text    string    `json:"text"`
-	IsChat  bool      `json:"is_chat,omitempty"`
-	At      time.Time `json:"at"`
-	EventID string    `json:"event_id,omitempty"`
+	Speaker       string              `json:"speaker,omitempty"`
+	SpeakerOpenID string              `json:"speaker_open_id,omitempty"`
+	Mentions      []TranscriptMention `json:"mentions,omitempty"`
+	Text          string              `json:"text"`
+	IsChat        bool                `json:"is_chat,omitempty"`
+	At            time.Time           `json:"at"`
+	EventID       string              `json:"event_id,omitempty"`
 }
 
 // TranscriptQuery configures paginated or tail reading of a meeting transcript.
@@ -91,8 +100,21 @@ func (s *Store) AppendMeetingTranscript(recordID string, entry TranscriptEntry) 
 		return err
 	}
 	entry.Speaker = strings.TrimSpace(entry.Speaker)
+	entry.SpeakerOpenID = strings.TrimSpace(entry.SpeakerOpenID)
 	entry.Text = strings.TrimSpace(entry.Text)
 	entry.EventID = strings.TrimSpace(entry.EventID)
+	if len(entry.Mentions) > 0 {
+		cleaned := make([]TranscriptMention, 0, len(entry.Mentions))
+		for _, m := range entry.Mentions {
+			name := strings.TrimSpace(m.Name)
+			oid := strings.TrimSpace(m.OpenID)
+			if name == "" || oid == "" {
+				continue
+			}
+			cleaned = append(cleaned, TranscriptMention{Name: name, OpenID: oid})
+		}
+		entry.Mentions = cleaned
+	}
 	if entry.Text == "" {
 		return nil
 	}

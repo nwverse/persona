@@ -15,11 +15,12 @@ import (
 
 // ExternalAutoJoinRequest carries a normalized external meeting auto-join trigger.
 type ExternalAutoJoinRequest struct {
-	MeetingNo string
-	Topic     string
-	EventKey  string
-	BotID     string
-	Password  string
+	MeetingNo     string
+	Topic         string
+	EventKey      string
+	BotID         string
+	Password      string
+	SummaryChatID string
 }
 
 // ExternalAutoJoinResult describes the structured outcome of AutoJoinExternal.
@@ -58,11 +59,22 @@ func (m *Manager) AutoJoinExternal(
 	eventKey := strings.TrimSpace(req.EventKey)
 	targetBotID := strings.TrimSpace(req.BotID)
 	password := strings.TrimSpace(req.Password)
+	summaryChatID := strings.TrimSpace(req.SummaryChatID)
+	if summaryChatID != "" && !feishu.ValidChatID(summaryChatID) {
+		return ExternalAutoJoinResult{
+			Joined: false,
+			Status: "failed",
+			Reason: fmt.Sprintf("invalid Feishu summary_chat_id %q (expected oc_...)", req.SummaryChatID),
+		}
+	}
 	now := m.now().UTC()
 
 	// 1. Check event_key deduplication and serialize concurrent callers sharing the same event_key.
 	if eventKey != "" {
 		if m.claimOrDetectDuplicateExternalEvent(eventKey, now) {
+			if summaryChatID != "" {
+				m.backfillSummaryChatID(meetingNo, summaryChatID)
+			}
 			return ExternalAutoJoinResult{
 				Joined: false,
 				Status: "duplicate_event",
@@ -75,6 +87,9 @@ func (m *Manager) AutoJoinExternal(
 	// 2. Single-bot-per-meeting arbitration before touching Feishu APIs.
 	// Only persist event_key when the meeting is confirmed active (not merely mid-join),
 	// so a concurrent join failure never suppresses legitimate retries of another event_key.
+	if summaryChatID != "" {
+		m.backfillSummaryChatID(meetingNo, summaryChatID)
+	}
 	if holderBotID, holderMeetingID, holderRec, active, held := m.meetingHolder(meetingNo); held {
 		if active && eventKey != "" {
 			m.recordExternalEvent(eventKey, now)
@@ -133,7 +148,7 @@ func (m *Manager) AutoJoinExternal(
 				Reason: "bot has no available Feishu client",
 			}
 		}
-		return m.attemptExternalJoin(ctx, bot, client, meetingNo, password, topic, eventKey, now)
+		return m.attemptExternalJoin(ctx, bot, client, meetingNo, password, topic, eventKey, summaryChatID, now)
 	}
 
 	// 4. Auto-select mode: walk bots in deterministic ID order and try the first eligible bot.
@@ -160,7 +175,7 @@ func (m *Manager) AutoJoinExternal(
 			continue
 		}
 
-		res := m.attemptExternalJoin(ctx, bot, client, meetingNo, password, topic, eventKey, now)
+		res := m.attemptExternalJoin(ctx, bot, client, meetingNo, password, topic, eventKey, summaryChatID, now)
 		if res.Joined || res.Status == "already_joined" || res.Status == "conflict" {
 			return res
 		}
@@ -226,10 +241,12 @@ func (m *Manager) attemptExternalJoin(
 	ctx context.Context,
 	bot store.BotConfig,
 	client *feishu.Client,
-	meetingNo, password, topic, eventKey string,
+	meetingNo, password, topic, eventKey, summaryChatID string,
 	now time.Time,
 ) ExternalAutoJoinResult {
-	rec, err := m.JoinByNumber(ctx, bot, client, meetingNo, password, topic)
+	rec, err := m.JoinByNumberWithOptions(ctx, bot, client, meetingNo, password, topic, JoinOptions{
+		SummaryChatID: summaryChatID,
+	})
 	if err == nil {
 		if eventKey != "" {
 			m.recordExternalEvent(eventKey, now)
@@ -246,6 +263,9 @@ func (m *Manager) attemptExternalJoin(
 
 	// If another goroutine won single-bot arbitration for this meeting while we were preparing,
 	// report already_joined; record event_key only if that holder is already active in the meeting.
+	if summaryChatID != "" {
+		m.backfillSummaryChatID(meetingNo, summaryChatID)
+	}
 	if holderBotID, holderMeetingID, holderRec, active, held := m.meetingHolder(meetingNo); held {
 		if active && eventKey != "" {
 			m.recordExternalEvent(eventKey, now)

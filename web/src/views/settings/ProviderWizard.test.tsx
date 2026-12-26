@@ -25,6 +25,7 @@ const presets = [
   { id: "example-gateway/team", plugin: "example-gateway", name: "示例网关", kind: "launcher", base_url: "https://gateway.example.com", model: "example-pro" },
   { id: "example-gateway/api", plugin: "example-gateway", name: "示例 Responses", kind: "api", api: "responses", base_url: "https://api.example.com", model: "example-r" },
 ];
+let testPresets: unknown[] = presets;
 let calls: { method: string; path: string; body?: Record<string, unknown> }[] = [];
 let testOK = true;
 // set: what the hub's key test answers instead (a region block, #4526)
@@ -48,7 +49,7 @@ function hub(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const body = init?.body ? JSON.parse(String(init.body)) : undefined;
   calls.push({ method, path, body });
   if (path.endsWith("/assistant/readiness")) return (readinessGate ?? Promise.resolve()).then(() => (readiness ? json(readiness) : json({ error: "not found" }, 404)));
-  if (path.endsWith("/launchers/presets")) return Promise.resolve(json({ presets }));
+  if (path.endsWith("/launchers/presets")) return Promise.resolve(json({ presets: testPresets }));
   if (path.endsWith("/launchers/discover")) return Promise.resolve(json(discoverError ? { models: discovered, error: discoverError } : { models: discovered }));
   if (path.endsWith("/launchers/test") && testAnswer) return Promise.resolve(json(testAnswer));
   if (path.endsWith("/launchers/test")) return Promise.resolve(json(testOK ? { ok: true, ms: 321, model: "glm-x" } : { ok: false, ms: 80, model: "glm-x", error: "Key 不对（401）" }));
@@ -95,6 +96,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   Object.assign(getState(), { features: ["builtin_presets"] });
   calls = [];
+  testPresets = presets;
   testOK = true;
   testAnswer = null;
   discovered = [];
@@ -132,6 +134,39 @@ describe("ProviderWizard from presets", () => {
     expect(rows[2]).toContain("示例 Responses");
     expect(rows[3]).toContain("自定义兼容网关");
     expect(text()).not.toContain("Anthropic 官方");
+  });
+
+  it("shows grouped presets as one provider row, then its variants", async () => {
+    const volc = (id: string, variant: string, title: string) => ({
+      id, plugin: "builtin", group: "volcengine", group_name: "火山方舟", group_description: "按量付费和套餐使用各自独立的 Key",
+      variant_name: variant, name: title, display_name: title, description: `${title} 说明`, kind: "launcher",
+      base_url: "https://ark.example.com/api", auth: "bearer", model: "m1",
+    });
+    testPresets = [
+      volc("builtin/volcengine", "按量付费", "火山方舟"),
+      volc("builtin/volcengine-coding", "Coding Plan", "火山方舟 Coding Plan"),
+      volc("builtin/volcengine-agent", "Agent Plan", "火山方舟 Agent Plan"),
+    ];
+    await open();
+    expect([...document.body.querySelectorAll("ul li")].map((li) => li.textContent ?? "")).toHaveLength(2);
+    const group = [...document.body.querySelectorAll("button")].find((b) => b.textContent?.includes("火山方舟"))!;
+    expect(group.getAttribute("aria-expanded")).toBe("false");
+    expect(document.body.querySelectorAll("ul ul li")).toHaveLength(0);
+
+    act(() => group.click());
+    expect(group.getAttribute("aria-expanded")).toBe("true");
+    const variants = [...document.body.querySelectorAll("ul ul li")].map((li) => li.textContent ?? "");
+    expect(variants).toHaveLength(3);
+    expect(variants[0]).toContain("按量付费");
+    expect(variants[1]).toContain("Coding Plan");
+    expect(variants[2]).toContain("Agent Plan");
+
+    act(() => [...document.body.querySelectorAll<HTMLButtonElement>("ul ul button")][1]!.click());
+    await flush();
+    expect(text()).toContain("火山方舟 Coding Plan");
+    type(keyInput(), "sk-test-123456");
+    await waitAutoTest();
+    expect(keyTests()[0]!.body).toMatchObject({ preset: "builtin/volcengine-coding" });
   });
 
   it("takes only the key, tests it with the preset by itself, and saves it with assign", async () => {

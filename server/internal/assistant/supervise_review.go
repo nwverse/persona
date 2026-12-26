@@ -35,6 +35,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/watchstall"
@@ -1199,9 +1200,6 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 					v.decisionImages = append(v.decisionImages, db.DecisionImageInput{Position: i, Mime: p.mime, Name: p.name, Data: p.data})
 				}
 			}
-			if len(v.Reviews) > 20 {
-				v.Reviews = v.Reviews[len(v.Reviews)-20:]
-			}
 			return true
 		}, closing, func() db.TodoSupervisionGuard {
 			g := db.TodoSupervisionGuard{Run: run, Delivery: pendingGuard}
@@ -1927,6 +1925,9 @@ func (s *Service) reviewDoneTodoLocked(ctx context.Context, id string, close *ta
 			review = &r
 		}
 		r, ok, err := st.ReviewTodo(ctx, id, close.reason, close.accepted, now, review, notice, close.expected, guard)
+		if err == nil && review != nil {
+			ledger.Reviews = records.ReviewTail(ledger.Reviews, review.Reviews)
+		}
 		if err != nil || !ok {
 			return nil, nil, err
 		}

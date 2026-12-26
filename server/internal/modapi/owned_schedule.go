@@ -100,15 +100,22 @@ type ScheduleArtifactConsumer interface {
 	DispatchArtifact(context.Context, ScheduleOccurrence, json.RawMessage) error
 }
 
+// MachineID aliases wireids.MachineID so modules pass node identities through
+// the SPI without importing internal/wireids directly.
+type MachineID = wireids.MachineID
+
 // CollectorGrant is the internal, manager-scoped projection of the immutable
 // collector approval bound to an owned task. It never leaves the module host
 // boundary: the web board projection omits machine, source and digest.
 type CollectorGrant struct {
 	Approved    bool
 	AllowManual bool
-	MachineID   wireids.MachineID
+	MachineID   MachineID
 	Consumer    string
 	Generation  uint64
+	// Manifest is the owner-approved specification text verified against the
+	// current approval digest. Empty unless approved with a manifest.
+	Manifest string
 }
 
 // CollectorSpec is the module-owned reviewed program the owner authorizes
@@ -121,6 +128,13 @@ type CollectorSpec struct {
 	Directory string
 	// Program is the complete immutable scope (interpreter, source, args, output).
 	Program proto.ScheduledScript
+	// EveryMinutes optionally updates the owned interval cadence together with
+	// owner approval. Zero preserves the task's existing cadence.
+	EveryMinutes int
+	// Manifest is optional human-readable specification text displayed on the
+	// owner approval card and pinned into the approval digest. The scheduler
+	// never interprets it.
+	Manifest string
 	// AllowManual permits owner-requested runs in addition to scheduled ticks.
 	AllowManual bool
 	// EventSource names the single internal event source the owner review may

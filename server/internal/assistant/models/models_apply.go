@@ -252,6 +252,7 @@ func (c *Component) applyBinding(ctx context.Context, id string, p ModelPurpose,
 // fallbacks (the background supervisor's) choose instead, with the speed of a role's pick and backup selection state.
 // When pinProvider is non-empty, launcher backup failover only considers candidates sharing pinProvider.
 func (c *Component) purposeBinding(ctx context.Context, id string, p ModelPurpose, unpicked, claimProbe bool, pinProvider string) (b assistantwire.ModelBinding, speed string, sel launcherBackupSelection, err error) {
+	ctx = c.withVisitorsHidden(ctx, id)
 	var record *ModelRecord
 	if id == PurposeSupervise || id == kb.PurposeMeetingRoom {
 		read, err := c.ModelRecord(ctx, id)

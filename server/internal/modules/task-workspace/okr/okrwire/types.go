@@ -325,6 +325,14 @@ const (
 	SeriesHistory SeriesRole = "history"
 )
 
+// DefaultExpectedCadence and DefaultStaleAfter are the documented fallback
+// freshness policy for legacy series stored before update cadence became
+// required. New and edited series must declare a positive ExpectedCadence.
+const (
+	DefaultExpectedCadence = 24 * time.Hour
+	DefaultStaleAfter      = 2 * DefaultExpectedCadence
+)
+
 // MetricSeries is one independently comparable environment and measurement setup. Observations from different
 // environments or series are never added together.
 type MetricSeries struct {
@@ -335,12 +343,25 @@ type MetricSeries struct {
 	BaselineObservationID ObservationID `json:"baseline_observation_id,omitempty"`
 	ExpectedCadence       time.Duration `json:"expected_cadence,omitempty"`
 	// StaleAfter is the explicit maximum age of the latest real measurement. Zero falls back to twice
-	// ExpectedCadence; when both are zero the series has no configured expiry threshold.
+	// ExpectedCadence; legacy series with both zero fall back to DefaultStaleAfter (48h).
 	StaleAfter time.Duration `json:"stale_after,omitempty"`
 }
 
-// Validate checks a series definition at an external input boundary.
+// Validate checks a new or edited series definition at an external input boundary.
+// ExpectedCadence must be positive so every series can expire when updates stop.
 func (s MetricSeries) Validate() error {
+	if err := s.ValidateStored(); err != nil {
+		return err
+	}
+	if s.ExpectedCadence <= 0 {
+		return fmt.Errorf("okr: series %q expected cadence must be positive", s.ID)
+	}
+	return nil
+}
+
+// ValidateStored checks an already-stored series definition during lifecycle-only
+// transitions (such as archiving a legacy cycle created before cadence became required).
+func (s MetricSeries) ValidateStored() error {
 	switch {
 	case s.ID == "":
 		return fmt.Errorf("okr: series id is required")
@@ -573,13 +594,15 @@ const (
 
 // Reconciliation is the conserved cycle-to-date result for one metric definition and one environment series.
 //
-// NetChange is Current minus Baseline. ProgressRatio uses the target denominator and is deliberately not clipped;
-// ChangeRate is NetChange divided by the absolute baseline. A nil ratio means that the corresponding calculation is
-// undefined or unavailable, and TargetStatus explains why.
+// Current and NetChange are nil (omitted in JSON) when no usable current observation exists, so clients never
+// mistake a configured baseline or zero fallback for a real measurement. When Current is present, NetChange is
+// Current minus Baseline. ProgressRatio uses the target denominator and is deliberately not clipped; ChangeRate is
+// NetChange divided by the absolute baseline. A nil ratio means that the corresponding calculation is undefined or
+// unavailable, and TargetStatus explains why.
 type Reconciliation struct {
 	Baseline         float64  `json:"baseline"`
-	Current          float64  `json:"current"`
-	NetChange        float64  `json:"net_change"`
+	Current          *float64 `json:"current,omitempty"`
+	NetChange        *float64 `json:"net_change,omitempty"`
 	VerifiedSelf     float64  `json:"verified_self"`
 	VerifiedExternal float64  `json:"verified_external"`
 	Unverified       float64  `json:"unverified"`
@@ -598,14 +621,23 @@ type Reconciliation struct {
 }
 
 // Conserves reports whether Baseline + VerifiedSelf + VerifiedExternal + Unverified equals Current up to the
-// rounding error of floating-point addition. Unverified also absorbs the tiny telescoping residual, so an exact
+// rounding error of floating-point addition. When no current measurement exists, Current and NetChange must both
+// be nil and all attribution sums must be zero. Unverified also absorbs the tiny telescoping residual, so an exact
 // decimal input closes exactly.
 func (r Reconciliation) Conserves() bool {
+	if r.Current == nil {
+		return r.NetChange == nil && r.VerifiedSelf == 0 && r.VerifiedExternal == 0 && r.Unverified == 0
+	}
+	if r.NetChange == nil {
+		return false
+	}
+	current := *r.Current
 	sum := r.Baseline + r.VerifiedSelf + r.VerifiedExternal + r.Unverified
-	scale := math.Max(1, math.Max(math.Abs(r.Baseline), math.Abs(r.Current)))
+	scale := math.Max(1, math.Max(math.Abs(r.Baseline), math.Abs(current)))
 	scale = math.Max(scale, math.Max(math.Abs(r.VerifiedSelf), math.Abs(r.VerifiedExternal)))
 	scale = math.Max(scale, math.Abs(r.Unverified))
-	return math.Abs(sum-r.Current) <= 1e-12*scale
+	return math.Abs(sum-current) <= 1e-12*scale &&
+		math.Abs((current-r.Baseline)-*r.NetChange) <= 1e-12*scale
 }
 
 // BreakpointReason explains why an interval is not a continuous, fully observed comparison.

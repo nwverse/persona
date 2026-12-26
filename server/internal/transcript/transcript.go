@@ -994,7 +994,16 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			}
 		}
 		meta.noteFirst(items)
-		return append(append(before, items...), images...) // the pictures dropped here once: the phone showed the message without them
+		all := append(append(before, items...), images...) // the pictures dropped here once: the phone showed the message without them
+		if len(before) > 0 || len(images) > 0 {
+			var prov userLineProvenance
+			prov.observeItems(items)
+			if len(items) == 0 {
+				prov.observeEmptyOrca(meta, text)
+			}
+			prov.applyToImages(all)
+		}
+		return all
 	case "system":
 		if strings.HasPrefix(e.Subtype, "model_refusal_") {
 			return meta.claudeModelRefusal(e.Subtype, line, mk(0, "system", proto.KindNotice))
@@ -1134,6 +1143,8 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			return nil
 		}
 		var out []proto.Item
+		hasImage := !e.IsMeta && slices.ContainsFunc(blocks, func(b block) bool { return b.Type == "image" })
+		var prov userLineProvenance
 		// The line's record of a call (toolUseResult, toolDenialKind) is its result's when it holds only one.
 		record, denial := &noToolResult, ""
 		if oneToolResult(blocks) {
@@ -1157,6 +1168,12 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 					markWake(items)
 				}
 				meta.noteFirst(items)
+				if hasImage {
+					prov.observeItems(items)
+					if len(items) == 0 {
+						prov.observeEmptyOrca(meta, b.Text)
+					}
+				}
 				out = append(out, items...)
 			case "image":
 				if e.IsMeta {
@@ -1190,6 +1207,9 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 					out = append(out, im)
 				}
 			}
+		}
+		if hasImage {
+			prov.applyToImages(out)
 		}
 		return out
 	case "assistant":

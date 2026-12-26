@@ -128,12 +128,17 @@ import Testing
         let undo = UIPlacementProtectedUndo(revision: UIPlacementRevision("rev-p2"),
                                             scopes: [clientScope, global], presetId: .compactFocus)
         var patches: [UIPlacementPatch] = []
+        var currentLayout = initial.layout
+        var currentUndo: UIPlacementProtectedUndo?
         let reader = makeReader()
         await reader.hello(hello, write: { patch in
             patches.append(patch)
+            currentLayout = applied
+            currentUndo = undo
             return try JSON.encoder.encode(UIPlacementReceipt(layout: applied, protectedUndo: undo))
         }) {
-            try JSON.encoder.encode(State(layout: initial.layout, recommendation: initial.recommendation))
+            try JSON.encoder.encode(State(layout: currentLayout, recommendation: initial.recommendation,
+                                          protectedUndo: currentUndo))
         }?.value
 
         #expect(reader.presets == [compactFocus])
@@ -252,18 +257,25 @@ import Testing
         let undo = UIPlacementProtectedUndo(revision: UIPlacementRevision("rev-p2"),
                                             scopes: [global, narrow], presetId: .compactFocus)
         var patches: [UIPlacementPatch] = []
+        var currentLayout = fixture.layout
+        var currentUndo: UIPlacementProtectedUndo?
         let reader = makeReader(scope: scope)
         await reader.hello(hello, write: { patch in
             patches.append(patch)
             if patch.operations.first?.op == "undo_grouped_adoption" {
                 var restored = fixture.layout
                 restored.revision = UIPlacementRevision("rev-p3")
+                currentLayout = restored
+                currentUndo = nil
                 return try JSON.encoder.encode(UIPlacementReceipt(layout: restored))
             }
-            return try JSON.encoder.encode(applying(patch, to: fixture.layout, revision: "rev-p2",
-                                                    protectedUndo: undo))
+            let receipt = applying(patch, to: fixture.layout, revision: "rev-p2", protectedUndo: undo)
+            currentLayout = receipt.layout
+            currentUndo = receipt.protectedUndo
+            return try JSON.encoder.encode(receipt)
         }) {
-            try JSON.encoder.encode(State(layout: fixture.layout, recommendation: fixture.recommendation))
+            try JSON.encoder.encode(State(layout: currentLayout, recommendation: fixture.recommendation,
+                                          protectedUndo: currentUndo))
         }?.value
         #expect(reader.projection(in: process)?.visibility(of: background) == .pinned)
 
@@ -319,18 +331,25 @@ import Testing
         let undo = UIPlacementProtectedUndo(revision: UIPlacementRevision("rev-p2"),
                                             scopes: [global, compact, client], presetId: .compactFocus)
         var patches: [UIPlacementPatch] = []
+        var currentLayout = fixture.layout
+        var currentUndo: UIPlacementProtectedUndo?
         let reader = makeReader(scope: .iPhone)
         await reader.hello(hello, write: { patch in
             patches.append(patch)
             if patch.operations.first?.op == "undo_grouped_adoption" {
                 var restored = fixture.layout
                 restored.revision = UIPlacementRevision("rev-p3")
+                currentLayout = restored
+                currentUndo = nil
                 return try JSON.encoder.encode(UIPlacementReceipt(layout: restored))
             }
-            return try JSON.encoder.encode(applying(patch, to: fixture.layout, revision: "rev-p2",
-                                                    protectedUndo: undo))
+            let receipt = applying(patch, to: fixture.layout, revision: "rev-p2", protectedUndo: undo)
+            currentLayout = receipt.layout
+            currentUndo = receipt.protectedUndo
+            return try JSON.encoder.encode(receipt)
         }) {
-            try JSON.encoder.encode(State(layout: fixture.layout, recommendation: fixture.recommendation))
+            try JSON.encoder.encode(State(layout: currentLayout, recommendation: fixture.recommendation,
+                                          protectedUndo: currentUndo))
         }?.value
         #expect(reader.projection(in: process)?.visibility(of: background) == .pinned)
         #expect(await reader.applyPreset() == .applied)
@@ -547,12 +566,17 @@ import Testing
         var restored = before.layout
         restored.revision = UIPlacementRevision("rev-p3")
         var patches: [UIPlacementPatch] = []
+        var currentLayout = after
+        var currentUndo: UIPlacementProtectedUndo? = undo
         let reader = makeReader()
         await reader.hello(hello, write: { patch in
             patches.append(patch)
+            currentLayout = restored
+            currentUndo = nil
             return try JSON.encoder.encode(UIPlacementReceipt(layout: restored))
         }) {
-            try JSON.encoder.encode(State(layout: after, recommendation: before.recommendation, protectedUndo: undo))
+            try JSON.encoder.encode(State(layout: currentLayout, recommendation: before.recommendation,
+                                          protectedUndo: currentUndo))
         }?.value
         #expect(reader.protectedUndo == undo)
         #expect(reader.projection(in: process)?.visibility(of: background) == .hidden)
@@ -632,12 +656,17 @@ import Testing
                               entries: [UIPlacementEntry(id: files, visibility: .hidden)])
         ]
         var patches: [UIPlacementPatch] = []
+        var currentLayout = withUndo
+        var currentUndo: UIPlacementProtectedUndo? = undo
         let reader = makeReader()
         await reader.hello(hello, write: { patch in
             patches.append(patch)
+            currentLayout = saved
+            currentUndo = nil
             return try JSON.encoder.encode(UIPlacementReceipt(layout: saved))
         }) {
-            try JSON.encoder.encode(State(layout: withUndo, recommendation: fixture.recommendation, protectedUndo: undo))
+            try JSON.encoder.encode(State(layout: currentLayout, recommendation: fixture.recommendation,
+                                          protectedUndo: currentUndo))
         }?.value
         #expect(reader.protectedUndo != nil)
 

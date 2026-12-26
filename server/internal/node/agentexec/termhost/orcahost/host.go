@@ -393,8 +393,8 @@ func (v *orcaView) layout() *host.Layout {
 			return
 		}
 		spaces[w.WorktreeID] = true
-		l.Spaces = append(l.Spaces, host.Space{ID: w.WorktreeID, Label: SpaceName(w), Number: len(l.Spaces) + 1, Cwd: w.Path,
-			Branch: strings.TrimPrefix(w.Branch, "refs/heads/"), ParentID: Parent(w.WorktreeID, w.ParentWorktreeID),
+		l.Spaces = append(l.Spaces, host.Space{ID: w.WorktreeID, Label: spaceName(w), Number: len(l.Spaces) + 1, Cwd: w.Path,
+			Branch: strings.TrimPrefix(w.Branch, "refs/heads/"), ParentID: parent(w.WorktreeID, w.ParentWorktreeID),
 			WorkspaceKind: w.WorkspaceKind})
 	}
 	// Orca's sidebar order (worktree.ps), then any worktree only the terminals name. A worktree on an SSH target is not
@@ -468,8 +468,8 @@ func (h *Host) Spaces(ctx context.Context) ([]host.Space, error) {
 	}
 	for _, w := range trees {
 		if w.WorktreeID != "" && localWorkspace(w) { // an SSH target's is that computer's (#17050)
-			out = append(out, host.Space{ID: w.WorktreeID, Label: SpaceName(w),
-				Number: len(out) + 1, Cwd: w.Path, Branch: strings.TrimPrefix(w.Branch, "refs/heads/"), ParentID: Parent(w.WorktreeID, w.ParentWorktreeID), DisplayName: w.DisplayName,
+			out = append(out, host.Space{ID: w.WorktreeID, Label: spaceName(w),
+				Number: len(out) + 1, Cwd: w.Path, Branch: strings.TrimPrefix(w.Branch, "refs/heads/"), ParentID: parent(w.WorktreeID, w.ParentWorktreeID), DisplayName: w.DisplayName,
 				ProjectID: orcaProjectID(w), ProjectName: w.Repo, ProjectPath: projectPaths[orcaProjectID(w)], IsMain: w.IsMain,
 				Unread: w.Unread, SidebarStatus: w.SidebarStatus, WorkspaceKind: w.WorkspaceKind, Head: heads[w.WorktreeID],
 				Pinned: w.IsPinned})
@@ -489,12 +489,12 @@ func orcaProjectID(w orcart.Worktree) string {
 	return ""
 }
 
-// Parent is a worktree's parent space, never itself.
-func Parent(id, parent string) string {
-	if parent == id {
+// parent is a worktree's parent space, never itself.
+func parent(id, parentID string) string {
+	if parentID == id {
 		return ""
 	}
-	return parent
+	return parentID
 }
 
 // SpaceLabel is the name a worktree has by its branch, else by its folder. SpaceName is what a workspace is called.

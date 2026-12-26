@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -420,7 +421,7 @@ func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32
 		defer unlock()
 		closed, err := n.closeStoppedOrca(ctx, h, c.id, c.p.PaneID, st, func() error {
 			if current, ok := n.finishedOrcaScreen(ctx, h, c.id, c.p.PaneID, st); !ok || current != screen {
-				return orcaTerminalRefusal()
+				return orca.TerminalChangedRefusal()
 			}
 			return nil
 		})

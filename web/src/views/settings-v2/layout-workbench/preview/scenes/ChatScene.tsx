@@ -1347,7 +1347,7 @@ export function ChatScene({
             className="mt-1"
           >
             <div
-              className="uil-composer-drop-slot flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 px-2 pt-0.5"
+              className="uil-composer-drop-slot flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 pr-2 pl-3.5 pt-0.5"
               data-testid="uil-preview-composer-status-bar"
               data-composer-slot="bottom-bar"
               data-composer-drop-zone="bottom-bar"

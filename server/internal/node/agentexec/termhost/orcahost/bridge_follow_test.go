@@ -295,7 +295,7 @@ func TestARewoundChatIsReadAnew(t *testing.T) {
 	c.j.Rewind("u2", "ep-2")
 	c.b.look(t.Context(), c.o, c.now)
 	pushes := c.node.take()
-	if len(pushes) != 1 || pushes[0].History != "orca:ep-2.items2" || len(pushes[0].Items) != 0 || pushes[0].FromSeq == nil || *pushes[0].FromSeq != 2 || pushes[0].ToSeq != 2 {
+	if len(pushes) != 1 || pushes[0].History != "orca:ep-2.items3" || len(pushes[0].Items) != 0 || pushes[0].FromSeq == nil || *pushes[0].FromSeq != 2 || pushes[0].ToSeq != 2 {
 		t.Fatalf("the rewind: %+v", pushes)
 	}
 	c.app, c.from = openApp{}, 2
@@ -316,15 +316,15 @@ func TestAWatchGoesOnFromWhereTheHubWas(t *testing.T) {
 		want    []string
 		history string // what the apps are told is another chat's record now
 	}{
-		{"from there, with what is around it", orcaWatchParams{SinceSeq: 1, History: "orca:ep-1.items2"}, []string{"1#0", "2#0", "3#0"}, ""},
+		{"from there, with what is around it", orcaWatchParams{SinceSeq: 1, History: "orca:ep-1.items3"}, []string{"1#0", "2#0", "3#0"}, ""},
 		{"a hub that does not say which history", orcaWatchParams{SinceSeq: 2}, []string{"1#0", "2#0", "3#0"}, ""},
-		{"nothing since", orcaWatchParams{SinceSeq: 3, History: "orca:ep-1.items2"}, []string{}, ""},
+		{"nothing since", orcaWatchParams{SinceSeq: 3, History: "orca:ep-1.items3"}, []string{}, ""},
 		{"nothing before", orcaWatchParams{}, []string{}, ""},
-		{"nothing before, of this history", orcaWatchParams{History: "orca:ep-1.items2"}, []string{}, ""},
-		{"rewound since", orcaWatchParams{SinceSeq: 2, History: "orca:ep-0.items2"}, []string{}, "orca:ep-1.items2"},
-		{"pages from before itemsVersion", orcaWatchParams{SinceSeq: 2, History: "orca:ep-1"}, []string{}, "orca:ep-1.items2"},
-		{"a transcript before", orcaWatchParams{History: "123-abc-0"}, []string{}, "orca:ep-1.items2"},
-		{"past the end", orcaWatchParams{SinceSeq: 9}, []string{}, "orca:ep-1.items2"},
+		{"nothing before, of this history", orcaWatchParams{History: "orca:ep-1.items3"}, []string{}, ""},
+		{"rewound since", orcaWatchParams{SinceSeq: 2, History: "orca:ep-0.items3"}, []string{}, "orca:ep-1.items3"},
+		{"pages from before itemsVersion", orcaWatchParams{SinceSeq: 2, History: "orca:ep-1"}, []string{}, "orca:ep-1.items3"},
+		{"a transcript before", orcaWatchParams{History: "123-abc-0"}, []string{}, "orca:ep-1.items3"},
+		{"past the end", orcaWatchParams{SinceSeq: 9}, []string{}, "orca:ep-1.items3"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := watchedChat(t)
@@ -458,7 +458,7 @@ func TestAChatOpenedAgainIsReadByTheApp(t *testing.T) {
 	for i := range 5 {
 		c.j.Write(fmt.Sprintf("b%d", i), said("assistant", "Something else"))
 	}
-	c.opens(orcaWatchParams{SinceSeq: 2, History: "orca:ep-1.items2"})
+	c.opens(orcaWatchParams{SinceSeq: 2, History: "orca:ep-1.items3"})
 	if pushes, _ := c.look(); len(pushes) != 0 {
 		t.Fatalf("what the app reads itself is pushed: %+v", pushes)
 	}

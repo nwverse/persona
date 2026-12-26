@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -667,7 +668,7 @@ func (n *Node) runCodex(ctx context.Context) {
 	var hookHomes []string
 	for {
 		// Also scan right after the Claude scan took a newer process snapshot, so both share one walk of /proc.
-		if time.Since(scanAt) >= 30*time.Second || procSnapshotAfter(scanAt) {
+		if time.Since(scanAt) >= 30*time.Second || hostproc.ProcSnapshotAfter(scanAt) {
 			n.discoverCodex()
 			scanAt = time.Now()
 			n.pruneCodexHooks(scanAt)

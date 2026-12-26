@@ -6,11 +6,13 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/db/todohistory"
 )
 
 // TaskBriefRow is a task's brief (#3822): Brief is what was asked when the work was handed out, written once and never
 // again; State is what happened to it since (scope changes, the overdue mark, the result), JSON the assistant owns.
 type TaskBriefRow struct {
+	History   todohistory.Summary
 	ID        string
 	Brief     json.RawMessage
 	State     json.RawMessage
@@ -52,7 +54,7 @@ func (d *DB) TaskBriefWindow(ctx context.Context, since time.Time) ([]TaskBriefR
 		)) AS hot FROM task_briefs b
 	)
 	SELECT id, created_at, updated_at, hot,
-		CASE WHEN hot THEN brief END, CASE WHEN hot THEN state END,
+		CASE WHEN hot THEN brief END, CASE WHEN hot THEN state END, coalesce(convert_from(history_cursor,'UTF8')::jsonb,'{}'::jsonb),
 		CASE WHEN NOT hot THEN coalesce(
 			jsonb_path_query_array(state, '$.log[*] ? (@.kind == "scope").work_mode ? (@ != "")')->>-1,
 			brief->>'work_mode', '') ELSE '' END,
@@ -63,6 +65,7 @@ func (d *DB) TaskBriefWindow(ctx context.Context, since time.Time) ([]TaskBriefR
 		CASE WHEN NOT hot THEN ARRAY(
 			SELECT DISTINCT ref FROM (
 				SELECT brief->>'conversation' AS ref
+				UNION ALL SELECT jsonb_array_elements_text(convert_from(history_cursor,'UTF8')::jsonb->'conversations')
 				UNION ALL SELECT brief#>>'{request,conversation}'
 				UNION ALL SELECT jsonb_array_elements_text(jsonb_path_query_array(brief, '$.request.via[*]'))
 				UNION ALL SELECT jsonb_array_elements_text(jsonb_path_query_array(state, '$.log[*].by'))
@@ -81,7 +84,7 @@ func (d *DB) TaskBriefWindow(ctx context.Context, since time.Time) ([]TaskBriefR
 		var r TaskBriefRow
 		var h TaskBriefHeader
 		var full bool
-		if err := rows.Scan(&r.ID, &r.CreatedAt, &r.UpdatedAt, &full, &r.Brief, &r.State, &h.WorkMode, &h.CompletionMode, &h.HasCriteria, &h.Conversations); err != nil {
+		if err := rows.Scan(&r.ID, &r.CreatedAt, &r.UpdatedAt, &full, &r.Brief, &r.State, &r.History, &h.WorkMode, &h.CompletionMode, &h.HasCriteria, &h.Conversations); err != nil {
 			return nil, nil, nil, err
 		}
 		if full {
@@ -102,7 +105,7 @@ func (d *DB) TaskBriefsByID(ctx context.Context, ids []string) ([]TaskBriefRow, 
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	rows, err := d.pool.Query(ctx, `SELECT id, brief, state, created_at, updated_at FROM task_briefs WHERE id = ANY($1)`, ids)
+	rows, err := d.pool.Query(ctx, `SELECT id, brief, state, created_at, updated_at, coalesce(convert_from(history_cursor,'UTF8')::jsonb,'{}'::jsonb) FROM task_briefs WHERE id = ANY($1)`, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -110,7 +113,7 @@ func (d *DB) TaskBriefsByID(ctx context.Context, ids []string) ([]TaskBriefRow, 
 	for rows.Next() {
 		var r TaskBriefRow
 		var brief, state []byte
-		if err := rows.Scan(&r.ID, &brief, &state, &r.CreatedAt, &r.UpdatedAt); err != nil {
+		if err := rows.Scan(&r.ID, &brief, &state, &r.CreatedAt, &r.UpdatedAt, &r.History); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -144,39 +147,31 @@ func (d *DB) taskBriefLinks(ctx context.Context) ([]TaskBriefTodoRow, error) {
 // CreateTaskBrief writes a brief once: one already there under that id stays as it is (false), since a brief is never
 // rewritten.
 func (d *DB) CreateTaskBrief(ctx context.Context, r TaskBriefRow) (bool, error) {
-	state := r.State
-	if len(state) == 0 {
-		state = json.RawMessage(`{}`)
-	}
-	tag, err := d.pool.Exec(ctx, `INSERT INTO task_briefs (id, brief, state, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)
-		ON CONFLICT (id) DO NOTHING`, r.ID, []byte(r.Brief), []byte(state), r.CreatedAt, r.UpdatedAt)
-	if err != nil {
-		return false, err
-	}
-	return tag.RowsAffected() == 1, nil
+	var created bool
+	err := d.Transaction(ctx, func(tx pgx.Tx) error {
+		var err error
+		created, err = todohistory.CreateBrief(ctx, tx, r.ID, r.Brief, r.State, r.CreatedAt, r.UpdatedAt)
+		return err
+	})
+	return created && err == nil, err
 }
 
 // PutTaskBriefState writes what happened to brief id since it was made (its log, overdue mark and result), never the
 // brief itself; false when there is no such brief.
 func (d *DB) PutTaskBriefState(ctx context.Context, id string, state json.RawMessage, at time.Time) (bool, error) {
-	if w, ok := ctx.Value(dispatchWriter{}).(dispatchWriter); ok {
-		var updated bool
-		err := d.Transaction(ctx, func(tx pgx.Tx) error {
+	var updated bool
+	err := d.Transaction(ctx, func(tx pgx.Tx) error {
+		w, ok := ctx.Value(dispatchWriter{}).(dispatchWriter)
+		if ok {
 			if err := checkDispatchWriter(ctx, tx, w.todo, w.machine, w.session); err != nil {
 				return err
 			}
-			tag, err := tx.Exec(ctx, `UPDATE task_briefs SET state=$2,updated_at=$3 WHERE id=$1 AND EXISTS (
- SELECT 1 FROM task_brief_todos WHERE todo_id=$4 AND brief_id=$1)`, id, []byte(state), at, w.todo)
-			updated = tag.RowsAffected() == 1
-			return err
-		})
-		return updated, err
-	}
-	tag, err := d.pool.Exec(ctx, `UPDATE task_briefs SET state = $2, updated_at = $3 WHERE id = $1`, id, []byte(state), at)
-	if err != nil {
-		return false, err
-	}
-	return tag.RowsAffected() == 1, nil
+		}
+		var err error
+		updated, err = todohistory.PutBrief(ctx, tx, id, state, at, w.todo)
+		return err
+	})
+	return updated && err == nil, err
 }
 
 // LinkTaskBriefTodo puts to-do l.TodoID on brief l.BriefID (continuing l.Continues for l.Reason); a to-do already on a

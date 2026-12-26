@@ -19,7 +19,7 @@ type AssistantSpaceClaudeMD struct {
 }
 
 func RenderAssistantSpaceClaudeMD(d AssistantSpaceClaudeMD) string {
-	d.AutoCompact.defaults(d.Language)
+	d.AutoCompact.CompactMode = NormalizeCompactMode(d.AutoCompact.CompactMode)
 	return render("assistant/space_claude_md", d)
 }
 

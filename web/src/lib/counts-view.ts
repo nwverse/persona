@@ -87,7 +87,8 @@ export function parseCountsView(value: unknown): CountsView | undefined {
   if (!object(value) || typeof value.epoch !== "string" || !value.epoch || !Number.isSafeInteger(value.rev) || (value.rev as number) < 0
     || typeof value.as_of !== "number" || typeof value.build !== "string" || !object(value.counts)) return undefined;
   const agents = value.counts.agents_needs_you;
-  if (agents !== undefined && (!object(agents) || !Number.isSafeInteger(agents.n) || (agents.n as number) < 0)) return undefined;
+  if (agents !== undefined && (!object(agents) || !Number.isSafeInteger(agents.n) || (agents.n as number) < 0
+    || (agents.bot_homes !== undefined && (!Number.isSafeInteger(agents.bot_homes) || (agents.bot_homes as number) < 0)))) return undefined;
   return value as unknown as CountsView;
 }
 

@@ -546,6 +546,8 @@ on-demand model panel, not the everyday Assistant home (#6887).
   clipboard" for text/URLs, or a miniature photo badge + "Paste image" for images — with no background bar or close button,
   across `ShellComposerBar`, `ComposerRow`, and `PromptComposer` (all styles including BeautifulUI). Tapping fills the text
   or attaches the image(s) and consumes that copy; typing dismisses it immediately.
+  On iOS, Settings → Appearance & Navigation → Hide Paste Button in Chat is off by default. Turning it on stops
+  clipboard observation for this shortcut on this device. The placeholder, expand control and system paste menu stay available.
   On Android, while the clipboard holds a picture not yet offered, the focused composer offers **Paste** (a Secondary button)
   and ✕ **Don't paste** at its top, once per copy, and hardware `Ctrl+V` / `Meta+V` pastes a clipboard picture when present
   and otherwise passes through to text paste (`ComposerPaste.kt`).
@@ -625,7 +627,7 @@ on-demand model panel, not the everyday Assistant home (#6887).
   The Assistant panel lists other directions under Directions when their conversation or linked Agent is known (#29051).
   A pick inserts the same inline chip as a session reference and sends it with the user's words and attachments to their current chat.
 - Web permission picker (#5324, `PermissionPicker.tsx`): the mode's symbol (14 px), its name (13 px, truncates) and a
-  chevron; Full access at rest stays neutral, a pending change or failure uses `red`, Auto-review `mode-acts`; under a 300 px composer (a 320 px phone) only
+  chevron; Full access at rest stays neutral at every width and in the icon-only form, a pending change or failure uses `red`, Auto-review `mode-acts`; under a 600 px composer only
   the symbol. A mode not reported yet is named by no value: the raised hand and "Permission mode", no tooltip (#5756). Its menu is the shared `Menu` (300 px) with each mode's symbol, name and check; descriptions are tooltips
   (`MenuItem.tip`), except a disabled row's reason and a row asking again, which stay under the name.
 - A menu row that cannot be chosen fades its mark and its name to 40 % (#39579). The line under the name, often the reason,
@@ -1552,7 +1554,7 @@ A child session (an Agent another Agent started, folded under a listed parent; w
 
 A side session folded into its parent (#7944, `parent_agent_id`, with `sessions_side_fold`) is the same: its parent's row carries it in the folded state, and the parent's chat header carries a needs-you dot on its Side sessions control while one waits, so a waiting side is visible without opening anything. An older hub that does not fold sides leaves each a row with its own state mark, counted on its own.
 
-A herdr tab's workers are the same (web, #5180; the owner asked on 2026-11-12 that this follow cindy's Team exactly). In a tab with several Agents the lead is the Agent in its first pane and the tab's other running Agents are its workers, folded under it by the hub. A worker is never a row, dock entry or count of its own; the lead's row carries it as above. The lead's chat shows no strip of pane tabs any more: its workers are in the **Team** side panel (section 3.3). A tab whose first pane is a shell has no lead, and its Agents stay rows of their own.
+A herdr tab's workers are the same (web, #5180; the owner asked on 2026-11-12 that this follow cindy's Team exactly). In a tab with several Agents the lead is the Agent in its first pane and the tab's other running Agents that an Agent or Persona started (`agent_introduced`) are its workers, folded under it by the hub; an Agent the user opened in a split pane is a row of its own (#42305). A worker is never a row, dock entry or count of its own; the lead's row carries it as above. The lead's chat shows no strip of pane tabs any more: its workers are in the **Team** side panel (section 3.3). A tab whose first pane is a shell has no lead, and its Agents stay rows of their own.
 
 A row read from Unread or Just finished and held in that place ("Rows read during a visit" below) does not need the user: it is drawn and counted as Seen, so it never stands in for, or hides, one that does.
 
@@ -1997,7 +1999,9 @@ For people who manage Agents in herdr, Settings › Agents uses the same `Row` a
 `Switch` for **Use the herdr tab name as the session name** (#11576). It is off
 by default and uses the hub-confirmed value. When the tab name is primary, the
 sidebar and chat header keep the CLI title in the hover text, and search can
-show it on the secondary line. The existing Rename dialog uses one **Name**
+show it on the secondary line. An Agent outside its tab's first pane adds its
+CLI title after the tab name (`Plan · Review the export`), so the Agents of one
+tab do not read the same (#42321). The existing Rename dialog uses one **Name**
 field for these sessions.
 
 ### 3.7.1.1 Segmented choices (web, #24539)
@@ -5581,7 +5585,7 @@ rather than from provider names:
 - **New Agent**, for a launcher that lists `permission_modes` (`docs/protocol/protocol.md`, `launchers.list`): the
   Permission mode field offers **Launcher default** (the launcher's own approval, sent as no mode) and **Allow all**
   only where it lists both, in each client's existing words for its follow-the-launcher choice and for bypassPermissions
-  (the web: Launcher default, Full access; Android: Follow launcher, Allow everything; iOS: Use Launcher's, Allow
+  (the web: Computer’s setting, Full access; Android: Follow launcher, Allow everything; iOS: Use Launcher's, Allow
   Everything); a launcher with its own approval alone shows no field. The pick is made on the sheet and never
   remembered, so a mode left from a Claude Code start never reaches such a start. The effort offers only the levels its
   model lists, none while that is not known. A Claude Code launcher keeps its five modes and remembered choice.
