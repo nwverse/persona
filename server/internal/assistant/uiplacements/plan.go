@@ -343,14 +343,90 @@ func (c PlanCatalog) isLegacyFoldEntry(region, id Key) bool {
 	return matched
 }
 
+// ParseResolvedSource validates a resolved entry source identifier.
+func ParseResolvedSource(raw string) (out outcome.Of[ResolvedSource, Fail]) {
+	switch raw {
+	case "override":
+		return out.Ok(resolvedSourceOverride())
+	case "adopted":
+		return out.Ok(resolvedSourceAdopted())
+	case "released":
+		return out.Ok(resolvedSourceReleased())
+	default:
+		return out.Err(bad("resolvedSource"))
+	}
+}
+
+// NewResolvedEntry validates a resolved entry's ID, editable visibility, and source.
+func NewResolvedEntry(id Key, presentation EntryPresentation, source ResolvedSource) (out outcome.Of[ResolvedEntry, Fail]) {
+	id.known()
+	if !visibilityOf(presentation.visibility).editable() || source == (ResolvedSource{}) {
+		return out.Err(bad("resolvedEntry"))
+	}
+	return out.Ok(ResolvedEntry{key: id, presentation: presentation, resolvedSource: source})
+}
+
+// RestoreResolvedBucket validates entry uniqueness for one adapter-resolved region bucket.
+func RestoreResolvedBucket(target ReleasedTarget, style Style, entries []ResolvedEntry) (out outcome.Of[ResolvedBucket, Fail]) {
+	if target.countRule == (CountRule{}) {
+		return out.Err(bad("releasedTarget"))
+	}
+	seen := make(map[Key]bool, len(entries))
+	for _, entry := range entries {
+		entry.key.known()
+		if seen[entry.key] {
+			return out.Err(bad("entry"))
+		}
+		seen[entry.key] = true
+	}
+	return out.Ok(ResolvedBucket{releasedTarget: target, style: style, entries: slices.Clone(entries)})
+}
+
+// RestoreResolvedView validates that no scope, region, and mount combination appears twice in a resolved view.
+func RestoreResolvedView(buckets []ResolvedBucket) (out outcome.Of[ResolvedView, Fail]) {
+	type key struct {
+		location Location
+		mount    Label
+	}
+	seen := make(map[key]bool, len(buckets))
+	for _, bucket := range buckets {
+		if bucket.releasedTarget.countRule == (CountRule{}) {
+			return out.Err(bad("releasedTarget"))
+		}
+		k := key{location: bucket.releasedTarget.location, mount: labelOf(bucket.releasedTarget.mount)}
+		if seen[k] {
+			return out.Err(bad("region"))
+		}
+		seen[k] = true
+	}
+	return out.Ok(ResolvedView{resolvedView: slices.Clone(buckets)})
+}
+
+// TransientEntryDefault declares a non-stored runtime visibility default for one entry in a scope.
+// The zero TransientEntryDefault is unset.
+type TransientEntryDefault struct {
+	transientTarget     Target
+	transientVisibility Visibility
+}
+
+// NewTransientEntryDefault validates a non-stored runtime visibility default for one entry target.
+func NewTransientEntryDefault(target Target, visibility Visibility) (out outcome.Of[TransientEntryDefault, Fail]) {
+	if target.key.IsNone() || !target.location.scope.editable() || !visibility.editable() {
+		return out.Err(bad("transientDefault"))
+	}
+	return out.Ok(TransientEntryDefault{transientTarget: target, transientVisibility: visibility})
+}
+
 // PlanInput bundles the caller-chosen planning parameters and plan-specific catalog metadata.
 // The zero PlanInput is unset.
 type PlanInput struct {
-	planScope      Scope
-	planSource     PlanSource
-	planView       PlanView
-	planLegacyFold opt.Option[TimelinePosition]
-	planCatalog    PlanCatalog
+	planScope             Scope
+	planSource            PlanSource
+	planView              PlanView
+	planLegacyFold        opt.Option[TimelinePosition]
+	planCatalog           PlanCatalog
+	planResolved          ResolvedView
+	planTransientDefaults []TransientEntryDefault
 }
 
 // NewPlanInput pairs the target client scope (<host>:compact|regular), source, negotiated view, and optional
@@ -368,6 +444,29 @@ func NewPlanInput(scope Scope, source PlanSource, view PlanView, legacyFold opt.
 func (i PlanInput) WithCatalog(catalog PlanCatalog) PlanInput {
 	i.planCatalog = catalog
 	return i
+}
+
+// WithResolvedView supplies the adapter-computed resolved view so planning reads "before" values from the
+// exact same resolution pipeline as ?resolved=<host> without recomputing region resolution.
+func (i PlanInput) WithResolvedView(view ResolvedView) PlanInput {
+	i.planResolved = view
+	return i
+}
+
+// WithTransientDefault attaches one non-stored runtime visibility default (such as Android's Bots default while
+// a computer lists a bot) so planning matches the live resolved view and apply_plan never persists it.
+func (i PlanInput) WithTransientDefault(item TransientEntryDefault) PlanInput {
+	i.planTransientDefaults = append(slices.Clone(i.planTransientDefaults), item)
+	return i
+}
+
+func (i PlanInput) transientVisibilityOf(loc Location, id Key) (Visibility, bool) {
+	for _, item := range i.planTransientDefaults {
+		if item.transientTarget.location == loc && item.transientTarget.entryID() == id {
+			return item.transientVisibility, true
+		}
+	}
+	return Visibility{}, false
 }
 
 // PlanValue carries only the changed fields of one plan change's current or target state.
@@ -846,6 +945,41 @@ func defaultReleasedRegion(released ReleasedCatalog, loc Location) ReleasedRegio
 	return ReleasedRegion{releasedTarget: ReleasedTarget{location: loc}}
 }
 
+func defaultResolvedBucket(view ResolvedView, loc Location) (ResolvedBucket, bool) {
+	for _, bucket := range view.resolvedView {
+		if bucket.releasedTarget.location == loc && bucket.releasedTarget.mount.IsNone() {
+			return bucket, true
+		}
+	}
+	var fallback ResolvedBucket
+	hasFallback := false
+	for _, bucket := range view.resolvedView {
+		if bucket.releasedTarget.location != loc {
+			continue
+		}
+		if !hasFallback {
+			fallback = bucket
+			hasFallback = true
+		}
+		bucket.releasedTarget.mount.Match(func(m Label) {
+			if m.label == "desktop" {
+				fallback = bucket
+			}
+		}, func() {})
+	}
+	return fallback, hasFallback
+}
+
+func resolvedRegionForPlan(current Layout, recommendation Recommendation, released ReleasedCatalog, host Label, input PlanInput, loc Location) ResolvedBucket {
+	if len(input.planResolved.resolvedView) > 0 {
+		if bucket, found := defaultResolvedBucket(input.planResolved, loc); found {
+			return bucket
+		}
+	}
+	relRegion := defaultReleasedRegion(released, loc)
+	return resolveRegion(current, recommendation, relRegion, host)
+}
+
 func resolvedEntryFor(bucket ResolvedBucket, id Key) (ResolvedEntry, bool) {
 	for _, entry := range bucket.entries {
 		if entry.key == id {
@@ -867,8 +1001,7 @@ func planRecommendation(current Layout, recommendation Recommendation, released 
 	for _, region := range regions {
 		loc := Location{scope: scope, key: region}
 		recBucket := combine(loc, recommendation.baseline.layers(loc))
-		relRegion := defaultReleasedRegion(released, loc)
-		resolved := resolveRegion(current, recommendation, relRegion, hostLabel)
+		resolved := resolvedRegionForPlan(current, recommendation, released, hostLabel, input, loc)
 		baseBucket := combine(loc, current.baseline.layers(loc))
 		effBucket := current.effective(loc)
 		exactOverride := current.overrides.at(loc)
@@ -930,6 +1063,10 @@ func planRecommendation(current Layout, recommendation Recommendation, released 
 				}
 
 				if hasDormant {
+					dormantTarget := targetVal
+					if transientVis, hasTransient := input.transientVisibilityOf(loc, id); hasTransient && !hasEntryVisibilityOverride(Bucket{}, ancOverrides, id) {
+						dormantTarget.planVisibility = opt.Some(transientVis)
+					}
 					changes = append(changes, PlanChange{
 						changeKey:            entryPlanKey(region, id, "binding"),
 						changeRegion:         region,
@@ -937,7 +1074,7 @@ func planRecommendation(current Layout, recommendation Recommendation, released 
 						changeLeaf:           ParseLeaf("binding"),
 						changeWriteScope:     scope,
 						changeCurrent:        curVal,
-						changeTarget:         targetVal,
+						changeTarget:         dormantTarget,
 						changeState:          PlanStateDormant(),
 						changeBinding:        recEntry.binding,
 						changeSeedVisibility: seedVis,
@@ -946,7 +1083,13 @@ func planRecommendation(current Layout, recommendation Recommendation, released 
 				}
 
 				if inResolved {
-					differs := (!seedVis.IsNone() && curVal.planVisibility != seedVis) ||
+					visDiffers := !seedVis.IsNone() && curVal.planVisibility != seedVis
+					if visDiffers {
+						if transientVis, hasTransient := input.transientVisibilityOf(loc, id); hasTransient && curVal.planVisibility == opt.Some(transientVis) {
+							visDiffers = false
+						}
+					}
+					differs := visDiffers ||
 						(!recSlot.IsNone() && curVal.planSlot != recSlot) ||
 						(!recEntryVar.IsNone() && curVal.planEntryVariant != recEntryVar)
 					if !differs {
@@ -971,7 +1114,11 @@ func planRecommendation(current Layout, recommendation Recommendation, released 
 
 			// Accepted entry: current effective presentation comes directly from Resolve (released < baseline < override).
 			curVis := effectiveEntryVisibility(resEntry.presentation.visibility, current, catalog, input, region, id)
-			if !recVis.IsNone() && curVis != recVis {
+			skipTransientVis := false
+			if transientVis, hasTransient := input.transientVisibilityOf(loc, id); hasTransient && curVis == opt.Some(transientVis) {
+				skipTransientVis = true
+			}
+			if !recVis.IsNone() && curVis != recVis && !skipTransientVis {
 				state := PlanStateUpdate()
 				if hasEntryVisibilityOverride(exactOverride, ancOverrides, id) {
 					state = PlanStateOverrides()
@@ -1112,8 +1259,7 @@ func planPreset(current Layout, recommendation Recommendation, released Released
 	for _, presetBucket := range preset.presetSheet.sheet {
 		region := presetBucket.location.key
 		targetLoc := Location{scope: targetScope, key: region}
-		relRegion := defaultReleasedRegion(released, targetLoc)
-		resolvedTarget := resolveRegion(current, recommendation, relRegion, hostLabel)
+		resolvedTarget := resolvedRegionForPlan(current, recommendation, released, hostLabel, input, targetLoc)
 
 		// 1. Region limit leaf (writes to targetScope; current comes directly from Resolve).
 		if !presetBucket.style.limit.IsNone() && recommendation.baseline.defines(targetLoc) {
@@ -1195,6 +1341,8 @@ func planPreset(current Layout, recommendation Recommendation, released Released
 			exactOverride := current.overrides.at(loc)
 			ancOverrides := ancestorOverrideBuckets(current.overrides, loc)
 			resEntry, inResolved := resolvedEntryFor(resolvedTarget, id)
+			transientVis, hasTransient := input.transientVisibilityOf(targetLoc, id)
+			forceForTransient := hasTransient && targetVis != opt.Some(transientVis)
 
 			if writeScope.accepted(id, effBucket, recBucket) {
 				storedVis := resEntry.presentation.visibility
@@ -1213,7 +1361,7 @@ func planPreset(current Layout, recommendation Recommendation, released Released
 					state = PlanStateOverrides()
 				}
 				forceWrite := planFalse()
-				if curVis != storedVis {
+				if curVis != storedVis || forceForTransient {
 					forceWrite = planTrue()
 				}
 				changes = append(changes, PlanChange{
@@ -1242,20 +1390,25 @@ func planPreset(current Layout, recommendation Recommendation, released Released
 				curVis = resEntry.presentation.visibility
 			}
 			curVis = effectiveEntryVisibility(curVis, current, catalog, input, region, id)
+			unadoptedForceWrite := planFalse()
+			if forceForTransient {
+				unadoptedForceWrite = planTrue()
+			}
 
 			if hasDormant {
 				changes = append(changes, PlanChange{
-					changeKey:            entryPlanKey(region, id, "visibility"),
-					changeRegion:         region,
-					changeEntry:          opt.Some(id),
-					changeLeaf:           ParseLeaf("visibility"),
-					changeWriteScope:     writeScope,
-					changeCurrent:        PlanValue{planVisibility: curVis},
-					changeTarget:         PlanValue{planVisibility: targetVis},
-					changeState:          PlanStateDormant(),
-					changeBinding:        recEntry.binding,
-					changePreset:         planTrue(),
-					changeSeedVisibility: seedVis,
+					changeKey:             entryPlanKey(region, id, "visibility"),
+					changeRegion:          region,
+					changeEntry:           opt.Some(id),
+					changeLeaf:            ParseLeaf("visibility"),
+					changeWriteScope:      writeScope,
+					changeCurrent:         PlanValue{planVisibility: curVis},
+					changeTarget:          PlanValue{planVisibility: targetVis},
+					changeState:           PlanStateDormant(),
+					changeBinding:         recEntry.binding,
+					changePreset:          planTrue(),
+					changeSeedVisibility:  seedVis,
+					changeForceWriteScope: unadoptedForceWrite,
 				})
 				continue
 			}
@@ -1264,17 +1417,18 @@ func planPreset(current Layout, recommendation Recommendation, released Released
 				continue
 			}
 			changes = append(changes, PlanChange{
-				changeKey:            entryPlanKey(region, id, "visibility"),
-				changeRegion:         region,
-				changeEntry:          opt.Some(id),
-				changeLeaf:           ParseLeaf("visibility"),
-				changeWriteScope:     writeScope,
-				changeCurrent:        PlanValue{planVisibility: curVis},
-				changeTarget:         PlanValue{planVisibility: targetVis},
-				changeState:          PlanStateNew(),
-				changeBinding:        recEntry.binding,
-				changePreset:         planTrue(),
-				changeSeedVisibility: seedVis,
+				changeKey:             entryPlanKey(region, id, "visibility"),
+				changeRegion:          region,
+				changeEntry:           opt.Some(id),
+				changeLeaf:            ParseLeaf("visibility"),
+				changeWriteScope:      writeScope,
+				changeCurrent:         PlanValue{planVisibility: curVis},
+				changeTarget:          PlanValue{planVisibility: targetVis},
+				changeState:           PlanStateNew(),
+				changeBinding:         recEntry.binding,
+				changePreset:          planTrue(),
+				changeSeedVisibility:  seedVis,
+				changeForceWriteScope: unadoptedForceWrite,
 			})
 		}
 	}
@@ -1616,8 +1770,12 @@ func applySingleChange(layout *Layout, recommendation Recommendation, released R
 		baseBucket := layout.baseline.at(loc)
 		baseEntry := baseBucket.entry(id)
 		baseEntry.binding = change.changeBinding
-		if !change.changeTarget.planVisibility.IsNone() {
-			baseEntry.presentation.visibility = change.changeTarget.planVisibility
+		storedVis := change.changeSeedVisibility
+		if storedVis.IsNone() {
+			storedVis = change.changeTarget.planVisibility
+		}
+		if !storedVis.IsNone() {
+			baseEntry.presentation.visibility = storedVis
 		}
 		if !change.changeTarget.planSlot.IsNone() {
 			baseEntry.presentation.slot = change.changeTarget.planSlot
@@ -1627,8 +1785,8 @@ func applySingleChange(layout *Layout, recommendation Recommendation, released R
 		}
 		layout.baseline = withBucket(layout.baseline, withEntry(baseBucket, baseEntry))
 
-		if !change.changeTarget.planVisibility.IsNone() {
-			reconcileEntryOverrideLeaf(layout, recommendation, loc, id, ParseLeaf("visibility"), EntryPresentation{visibility: change.changeTarget.planVisibility}, false)
+		if !storedVis.IsNone() {
+			reconcileEntryOverrideLeaf(layout, recommendation, loc, id, ParseLeaf("visibility"), EntryPresentation{visibility: storedVis}, false)
 		}
 		if !change.changeTarget.planSlot.IsNone() {
 			reconcileEntryOverrideLeaf(layout, recommendation, loc, id, ParseLeaf("slot"), EntryPresentation{slot: change.changeTarget.planSlot}, false)
@@ -2047,6 +2205,13 @@ func computePlanDigest(layout Layout, recommendation Recommendation, input PlanI
 		writeField(&buf, "timeline_adopted:1")
 	} else {
 		writeField(&buf, "timeline_adopted:0")
+	}
+	writeField(&buf, strconv.Itoa(len(input.planTransientDefaults)))
+	for _, item := range input.planTransientDefaults {
+		writeField(&buf, item.transientTarget.location.scope.scope)
+		writeField(&buf, item.transientTarget.location.key.key)
+		writeField(&buf, item.transientTarget.entryID().key)
+		writeField(&buf, item.transientVisibility.visibility)
 	}
 	writeField(&buf, strconv.Itoa(len(changes)))
 	for _, change := range changes {

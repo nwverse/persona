@@ -977,3 +977,205 @@ func TestPlanEndToEndRealCatalogAllHostsAndPresets(t *testing.T) {
 	t.Logf("real-catalog metrics: max_plan_response=%d bytes (%s), max_apply_request=%d bytes (cap %d), max_stored_record=%d bytes (cap %d), max_plan_dur=%s, max_apply_dur=%s",
 		maxPlanBytes, maxPlanScope, maxReqBytes, assistantwire.UIPlacementBodyMax, maxStoredBytes, maxRecordBytes, maxPlanDur, maxApplyDur)
 }
+
+func TestPlanHTTPAndroidBotsDefaultPreviewAndNonPersistence(t *testing.T) {
+	catalog := uiplacementscatalog.DefaultReleasedSource()
+	viewQuery := "&view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1"
+	patchQuery := "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1"
+	emptyBaseline := func() []assistantwire.UIPlacementBucket { return []assistantwire.UIPlacementBucket{} }
+
+	findBots := func(t *testing.T, buckets []assistantwire.UIPlacementResolvedBucket, scope assistantwire.UIPlacementScope) assistantwire.UIPlacementResolvedEntry {
+		t.Helper()
+		for _, b := range buckets {
+			if b.Scope == scope && b.RegionID == agentsDirectory && b.Mount == "" {
+				for _, e := range b.Entries {
+					if e.ID == agentsBots {
+						return e
+					}
+				}
+			}
+		}
+		t.Fatalf("missing %s in %s resolved buckets", agentsBots, scope)
+		return assistantwire.UIPlacementResolvedEntry{}
+	}
+
+	t.Run("recommendation_never_hides_or_persists_transient_bots_default", func(t *testing.T) {
+		store := &platformtest.MemStore{}
+		botsListed := true
+		mux := http.NewServeMux()
+		Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {},
+			emptyBaseline, WithBots(func() bool { return botsListed }), WithReleasedCatalog(catalog))
+
+		before := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet,
+			assistantwire.UIPlacementsPath+patchQuery+"&resolved=android", "home-hub", "full", nil), http.StatusOK)
+		if got := findBots(t, before.Resolved, "android:compact"); got.Visibility != pinned || got.Source != assistantwire.UIPlacementResolvedSourceReleased {
+			t.Fatalf("before resolved directory-bots = %+v, want pinned/released", got)
+		}
+
+		planURL := assistantwire.UIPlacementsPlanPath + "?scope=android:compact&source=recommendation" + viewQuery
+		plan := response[assistantwire.UIPlacementPlan](t, uiPlacementRequest(mux, http.MethodGet, planURL, "home-hub", "full", nil), http.StatusOK)
+		var selected []string
+		for _, ch := range plan.Changes {
+			if ch.ID == agentsBots {
+				t.Fatalf("recommendation plan unexpectedly emitted a change for transient bots default: %+v", ch)
+			}
+			selected = append(selected, ch.Key)
+		}
+		if len(selected) > 0 {
+			body, err := json.Marshal(assistantwire.UIPlacementPatch{
+				Owner:    plan.Owner,
+				Revision: plan.Revision,
+				Operations: []assistantwire.UIPlacementOp{{
+					Op:         assistantwire.UIPlacementOpApplyPlan,
+					Revision:   plan.Revision,
+					PlanDigest: plan.PlanDigest,
+					Scope:      plan.Scope,
+					Source:     &plan.Source,
+					Selected:   selected,
+				}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = response[assistantwire.UIPlacementReceipt](t, uiPlacementRequest(mux, http.MethodPatch, assistantwire.UIPlacementsPath+patchQuery, "home-hub", "full", body), http.StatusOK)
+		}
+
+		// Stored layout must NOT contain directory-bots=pinned anywhere.
+		var raw json.RawMessage
+		if found, err := store.Setting(context.Background(), settingKey(plan.Owner), &raw); err != nil || !found {
+			t.Fatalf("read stored layout: found=%v err=%v", found, err)
+		}
+		var saved assistantwire.UIPlacementLayout
+		if err := json.Unmarshal(raw, &saved); err != nil {
+			t.Fatal(err)
+		}
+		for _, sheet := range [][]assistantwire.UIPlacementBucket{saved.Baseline, saved.Overrides} {
+			for _, b := range sheet {
+				for _, e := range b.Entries {
+					if e.ID == agentsBots && e.Visibility == pinned {
+						t.Fatalf("apply_plan persisted transient bots default into stored layout: %+v", b)
+					}
+				}
+			}
+		}
+
+		// While bots remain listed, resolved keeps pinned/released; when bots vanish, resolved returns to hidden/released.
+		afterWithBots := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet,
+			assistantwire.UIPlacementsPath+patchQuery+"&resolved=android", "home-hub", "full", nil), http.StatusOK)
+		if got := findBots(t, afterWithBots.Resolved, "android:compact"); got.Visibility != pinned || got.Source != assistantwire.UIPlacementResolvedSourceReleased {
+			t.Fatalf("after apply with bots directory-bots = %+v, want pinned/released", got)
+		}
+		botsListed = false
+		afterNoBots := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet,
+			assistantwire.UIPlacementsPath+patchQuery+"&resolved=android", "home-hub", "full", nil), http.StatusOK)
+		if got := findBots(t, afterNoBots.Resolved, "android:compact"); got.Visibility != hidden || got.Source != assistantwire.UIPlacementResolvedSourceReleased {
+			t.Fatalf("after bots vanish directory-bots = %+v, want hidden/released", got)
+		}
+	})
+
+	t.Run("wider_scope_user_hide_respected_in_plan_and_resolved", func(t *testing.T) {
+		store := &platformtest.MemStore{}
+		botsListed := true
+		mux := http.NewServeMux()
+		Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {},
+			emptyBaseline, WithBots(func() bool { return botsListed }), WithReleasedCatalog(catalog))
+
+		initState := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet,
+			assistantwire.UIPlacementsPath+patchQuery+"&resolved=android", "home-hub", "full", nil), http.StatusOK)
+		// User explicitly hides Bots at global scope (#42575).
+		target := &assistantwire.UIPlacementTarget{Scope: "global", RegionID: agentsDirectory, ID: agentsBots}
+		patchBody, err := json.Marshal(assistantwire.UIPlacementPatch{
+			Owner:    initState.Layout.Owner,
+			Revision: initState.Layout.Revision,
+			Operations: []assistantwire.UIPlacementOp{
+				{
+					Op:                   assistantwire.UIPlacementOpAdoptRecommendation,
+					Revision:             initState.Layout.Revision,
+					RecommendationDigest: initState.Recommendation.Digest,
+					Confirmed:            []assistantwire.UIPlacementConfirmation{{Target: *target, Leaf: assistantwire.UIPlacementLeafBinding}},
+				},
+				{Op: assistantwire.UIPlacementOpSetVisibility, Target: target, Visibility: hidden},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = response[assistantwire.UIPlacementReceipt](t, uiPlacementRequest(mux, http.MethodPatch, assistantwire.UIPlacementsPath+patchQuery, "home-hub", "full", patchBody), http.StatusOK)
+
+		afterHide := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet,
+			assistantwire.UIPlacementsPath+patchQuery+"&resolved=android", "home-hub", "full", nil), http.StatusOK)
+		for _, scope := range []assistantwire.UIPlacementScope{"android:compact", "android:regular"} {
+			if got := findBots(t, afterHide.Resolved, scope); got.Visibility != hidden || got.Source != assistantwire.UIPlacementResolvedSourceOverride {
+				t.Fatalf("scope=%s after global hide = %+v, want hidden/override", scope, got)
+			}
+		}
+
+		plan := response[assistantwire.UIPlacementPlan](t, uiPlacementRequest(mux, http.MethodGet,
+			assistantwire.UIPlacementsPlanPath+"?scope=android:compact&source=recommendation"+viewQuery, "home-hub", "full", nil), http.StatusOK)
+		for _, ch := range plan.Changes {
+			if ch.ID == agentsBots {
+				t.Fatalf("plan unexpectedly proposed changing globally hidden directory-bots: %+v", ch)
+			}
+		}
+	})
+}
+
+func TestPlanHTTPComposerPartialStatusBarRealCatalog(t *testing.T) {
+	catalog := uiplacementscatalog.DefaultReleasedSource()
+	viewQuery := "&view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1"
+	patchQuery := "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1"
+	emptyBaseline := func() []assistantwire.UIPlacementBucket { return []assistantwire.UIPlacementBucket{} }
+
+	store := &platformtest.MemStore{}
+	mux := http.NewServeMux()
+	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {},
+		emptyBaseline, WithReleasedCatalog(catalog))
+
+	// Initial state: zero status-bar entries active -> resolved=web returns composer.actions and composer.status-bar separately.
+	initState := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet,
+		assistantwire.UIPlacementsPath+patchQuery+"&resolved=web", "home-hub", "full", nil), http.StatusOK)
+	hasStatusBar := slices.ContainsFunc(initState.Resolved, func(b assistantwire.UIPlacementResolvedBucket) bool {
+		return b.Scope == "web:regular" && b.RegionID == "core/composer.status-bar"
+	})
+	if !hasStatusBar {
+		t.Fatalf("expected separate core/composer.status-bar in initial resolved=web")
+	}
+
+	// Adopt only one status-bar entry (core/composer.status-source) in web:regular and reverse two action entries in global.
+	patchBody, err := json.Marshal(assistantwire.UIPlacementPatch{
+		Owner:    initState.Layout.Owner,
+		Revision: initState.Layout.Revision,
+		Operations: []assistantwire.UIPlacementOp{
+			{
+				Op:                   assistantwire.UIPlacementOpAdoptRecommendation,
+				Revision:             initState.Layout.Revision,
+				RecommendationDigest: initState.Recommendation.Digest,
+				Confirmed: []assistantwire.UIPlacementConfirmation{
+					{Target: assistantwire.UIPlacementTarget{Scope: "web:regular", RegionID: "core/composer.actions", ID: "core/composer.status-source"}, Leaf: assistantwire.UIPlacementLeafBinding},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = response[assistantwire.UIPlacementReceipt](t, uiPlacementRequest(mux, http.MethodPatch, assistantwire.UIPlacementsPath+patchQuery, "home-hub", "full", patchBody), http.StatusOK)
+
+	// Now resolved=web must omit core/composer.status-bar for web:regular and merge all status entries into core/composer.actions.
+	midState := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet,
+		assistantwire.UIPlacementsPath+patchQuery+"&resolved=web", "home-hub", "full", nil), http.StatusOK)
+	if slices.ContainsFunc(midState.Resolved, func(b assistantwire.UIPlacementResolvedBucket) bool {
+		return b.Scope == "web:regular" && b.RegionID == "core/composer.status-bar"
+	}) {
+		t.Fatalf("expected core/composer.status-bar omitted in web:regular after adopting one status-bar entry")
+	}
+
+	// Plan on web:regular must match resolved=web before and after apply_plan.
+	planURL := assistantwire.UIPlacementsPlanPath + "?scope=web:regular&source=recommendation" + viewQuery
+	plan := response[assistantwire.UIPlacementPlan](t, uiPlacementRequest(mux, http.MethodGet, planURL, "home-hub", "full", nil), http.StatusOK)
+	for _, ch := range plan.Changes {
+		if ch.RegionID == "core/composer.actions" && (ch.ID == "core/composer.status-source" || ch.ID == "core/composer.status-workspace" || ch.ID == "core/composer.status-quota") {
+			t.Fatalf("unexpected spurious recommendation diff on matching status-bar entry %s: %+v", ch.ID, ch)
+		}
+	}
+}

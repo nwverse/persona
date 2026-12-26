@@ -46,7 +46,7 @@ func Plan(
 	if err != nil {
 		return assistantwire.UIPlacementPlan{}, nil, err
 	}
-	releasedCatalog, err := decodeReleasedCatalog(released.ReleasedForHost(host))
+	releasedCatalog, resolvedView, transient, err := resolvePlanContext(row.Value(), layout, rec, current, host, scope, released)
 	if err != nil {
 		return assistantwire.UIPlacementPlan{}, nil, err
 	}
@@ -61,6 +61,10 @@ func Plan(
 	input, rej := buildPlanInput(current, scope, domainSource, catalog)
 	if rej != nil {
 		return assistantwire.UIPlacementPlan{}, rej, nil
+	}
+	input = input.WithResolvedView(resolvedView)
+	for _, def := range transient {
+		input = input.WithTransientDefault(def)
 	}
 
 	computed, failure := outcome.Unpack(uiplacements.ProjectPlan(layout, rec, releasedCatalog, input))
@@ -112,7 +116,7 @@ func ApplyPlan(
 	if err != nil {
 		return Record{}, err
 	}
-	releasedCatalog, err := decodeReleasedCatalog(released.ReleasedForHost(host))
+	releasedCatalog, resolvedView, transient, err := resolvePlanContext(row.Value(), layout, rec, current, host, op.Scope, released)
 	if err != nil {
 		return Record{}, err
 	}
@@ -145,6 +149,10 @@ func ApplyPlan(
 	if rej != nil {
 		return Record{Rejection: rej}, nil
 	}
+	input = input.WithResolvedView(resolvedView)
+	for _, def := range transient {
+		input = input.WithTransientDefault(def)
+	}
 	keys := make([]uiplacements.PlanKey, 0, len(op.Selected))
 	for _, rawKey := range op.Selected {
 		parsed, keyFail := outcome.Unpack(uiplacements.ParsePlanKey(rawKey))
@@ -160,6 +168,20 @@ func ApplyPlan(
 	fresh, freshFail := outcome.Unpack(uiplacements.ParseRevision(next.String()))
 	if freshFail != nil {
 		return Record{}, failureError("next revision", freshFail)
+	}
+
+	var expectedComposerOrder []assistantwire.UIPlacementID
+	composerOrderKey := string(composerActions) + "::order"
+	if current.EntryPresentation && slices.Contains(op.Selected, composerOrderKey) {
+		if preview, previewFail := outcome.Unpack(uiplacements.ProjectPlan(layout, rec, releasedCatalog, input)); previewFail == nil {
+			wirePreview := planToWire(preview, currentOwner, false)
+			for _, change := range wirePreview.Changes {
+				if change.Key == composerOrderKey {
+					expectedComposerOrder = slices.Clone(change.Target.Order)
+					break
+				}
+			}
+		}
 	}
 
 	applyReq := uiplacements.NewApplyPlanRequest(domainOwner, domainRev, domainDigest, input).
@@ -194,6 +216,13 @@ func ApplyPlan(
 	var stored storedLayout
 	if current.EntryPresentation {
 		stored = row.Value().mergeComposer(wire.value)
+		if len(expectedComposerOrder) > 0 {
+			var recErr error
+			stored, recErr = reconcileAppliedComposerOrder(row.Value(), stored, wire.value, rec, current, host, op.Scope, released, expectedComposerOrder)
+			if recErr != nil {
+				return Record{}, recErr
+			}
+		}
 	} else {
 		stored = row.Value().merge(wire.value)
 	}
@@ -223,6 +252,291 @@ func ApplyPlan(
 		Scopes:            av.scopes,
 		TimelineOnly:      applied.IsTimelineOnly(),
 	}, nil
+}
+
+const (
+	agentsDirectoryRegion assistantwire.UIPlacementRegionID = "core/agents.directory-actions"
+	agentsBotsEntry       assistantwire.UIPlacementID       = "core/agents.directory-bots"
+)
+
+// resolvePlanContext executes the exact same adapter resolution pipeline as ReadResolved
+// (normalizeResolvedComposerReleased -> Resolve -> arrangeResolvedComposer) plus Android's
+// non-stored Bots default when BotsListed is true, so Plan "before" values and DecidePlan
+// recomputation share one source of truth with ?resolved=<host>.
+func resolvePlanContext(
+	row storedLayout,
+	layout uiplacements.Layout,
+	rec uiplacements.Recommendation,
+	current Record,
+	host assistantwire.UIPlacementHost,
+	scope assistantwire.UIPlacementScope,
+	released ReleasedSource,
+) (releasedCatalog uiplacements.ReleasedCatalog, resolvedView uiplacements.ResolvedView, transient []uiplacements.TransientEntryDefault, err error) {
+	parsedHost, failure := outcome.Unpack(uiplacements.ParseHost(string(host)))
+	if failure != nil {
+		return releasedCatalog, resolvedView, nil, failureError("host", failure)
+	}
+	releasedRows := released.ReleasedForHost(host)
+	var mergedComposerScopes map[assistantwire.UIPlacementScope]bool
+	var composerStatusSet map[assistantwire.UIPlacementID]bool
+	if current.EntryPresentation {
+		releasedRows, mergedComposerScopes, composerStatusSet = normalizeResolvedComposerReleased(row, layout, rec, host, releasedRows)
+	}
+	releasedCatalog, err = decodeReleasedCatalog(releasedRows)
+	if err != nil {
+		return releasedCatalog, resolvedView, nil, err
+	}
+	view, failure := outcome.Unpack(uiplacements.Resolve(layout, rec, releasedCatalog, parsedHost))
+	if failure != nil {
+		return releasedCatalog, resolvedView, nil, failureError("resolve", failure)
+	}
+	resolved := resolvedViewToWire(view)
+	if len(mergedComposerScopes) != 0 {
+		row.arrangeResolvedComposer(resolved, mergedComposerScopes, composerStatusSet)
+	}
+
+	if current.BotsListed && host == assistantwire.UIPlacementHostAndroid && (scope == "android:compact" || scope == "android:regular") {
+		d := decoder{presentation: current.EntryPresentation}
+		target := d.target(assistantwire.UIPlacementTarget{
+			Scope:    scope,
+			RegionID: agentsDirectoryRegion,
+			ID:       agentsBotsEntry,
+		})
+		if d.err != nil {
+			return releasedCatalog, resolvedView, nil, d.err
+		}
+		def, fail := outcome.Unpack(uiplacements.NewTransientEntryDefault(target, uiplacements.ParseVisibility(string(assistantwire.UIPlacementVisibilityPinned))))
+		if fail != nil {
+			return releasedCatalog, resolvedView, nil, failureError("transientDefault", fail)
+		}
+		transient = append(transient, def)
+		if !botsChosenInStored(row, scope) {
+			applyTransientBotsDefault(resolved, scope)
+		}
+	}
+
+	planResolved := resolved
+	if current.EntryPresentation && !mergedComposerScopes[scope] {
+		planResolved = attachUnmergedComposerStatusForPlan(resolved, scope)
+	}
+	resolvedView, err = decodeResolvedView(planResolved)
+	if err != nil {
+		return releasedCatalog, resolvedView, nil, err
+	}
+	return releasedCatalog, resolvedView, transient, nil
+}
+
+func botsChosenInStored(row storedLayout, scope assistantwire.UIPlacementScope) bool {
+	_, form, ok := strings.Cut(scope.String(), ":")
+	if !ok {
+		return false
+	}
+	scopes := []assistantwire.UIPlacementScope{"global", assistantwire.UIPlacementScope(form), scope}
+	for _, item := range row.Overrides {
+		bucket := item.Value()
+		if bucket.RegionID != agentsDirectoryRegion || !slices.Contains(scopes, bucket.Scope) {
+			continue
+		}
+		for _, entry := range bucket.Entries {
+			if e := entry.Value(); e.ID == agentsBotsEntry && e.Visibility != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func applyTransientBotsDefault(buckets []assistantwire.UIPlacementResolvedBucket, scope assistantwire.UIPlacementScope) {
+	for i := range buckets {
+		bucket := &buckets[i]
+		if bucket.Scope != scope || bucket.RegionID != agentsDirectoryRegion {
+			continue
+		}
+		for j := range bucket.Entries {
+			if entry := &bucket.Entries[j]; entry.ID == agentsBotsEntry && entry.Visibility == assistantwire.UIPlacementVisibilityHidden {
+				entry.Visibility = assistantwire.UIPlacementVisibilityPinned
+			}
+		}
+	}
+}
+
+func attachUnmergedComposerStatusForPlan(rows []assistantwire.UIPlacementResolvedBucket, scope assistantwire.UIPlacementScope) []assistantwire.UIPlacementResolvedBucket {
+	var bar assistantwire.UIPlacementResolvedBucket
+	hasBar := false
+	for _, bucket := range rows {
+		if bucket.Scope == scope && bucket.RegionID == composerStatus && bucket.Mount == "" {
+			bar = bucket
+			hasBar = true
+			break
+		}
+	}
+	if !hasBar {
+		return rows
+	}
+	out := make([]assistantwire.UIPlacementResolvedBucket, 0, len(rows))
+	merged := false
+	for _, bucket := range rows {
+		if bucket.Scope == scope && bucket.Mount == "" {
+			switch bucket.RegionID {
+			case composerStatus:
+				continue
+			case composerActions:
+				bucket.Entries = concatUniqueResolvedEntries(bar.Entries, bucket.Entries)
+				merged = true
+			}
+		}
+		out = append(out, bucket)
+	}
+	if !merged {
+		bar.RegionID = composerActions
+		out = append(out, bar)
+	}
+	return out
+}
+
+func decodeResolvedView(rows []assistantwire.UIPlacementResolvedBucket) (view uiplacements.ResolvedView, err error) {
+	d := decoder{}
+	buckets := make([]uiplacements.ResolvedBucket, 0, len(rows))
+	for _, row := range rows {
+		where := d.location(row.Scope, row.RegionID)
+		mount := opt.None[uiplacements.Label]()
+		if row.Mount != "" {
+			mount = opt.Some(uiplacements.ParseLabel(row.Mount.String()))
+		}
+		rule := read(&d, uiplacements.ParseCountRule(string(row.CountRule)))
+		if d.err != nil {
+			return view, d.err
+		}
+		target := read(&d, uiplacements.NewReleasedTarget(where, mount, rule))
+		limit := opt.None[uiplacements.Limit]()
+		if row.Limit != nil {
+			limit = opt.Some(read(&d, uiplacements.ParseLimit(*row.Limit)))
+		}
+		variant := opt.None[uiplacements.Label]()
+		if row.Variant != "" {
+			variant = opt.Some(uiplacements.ParseLabel(row.Variant.String()))
+		}
+		style := uiplacements.NewStyle(limit, variant, d.indent(row.Indent))
+		entries := make([]uiplacements.ResolvedEntry, 0, len(row.Entries))
+		for _, entry := range row.Entries {
+			id := read(&d, uiplacements.ParseKey(entry.ID.String()))
+			if d.err != nil {
+				return view, d.err
+			}
+			vis := opt.None[uiplacements.Visibility]()
+			if entry.Visibility != "" {
+				vis = opt.Some(uiplacements.ParseVisibility(string(entry.Visibility)))
+			}
+			slot := opt.None[uiplacements.Slot]()
+			if entry.Slot != "" {
+				slot = opt.Some(read(&d, uiplacements.ParseSlot(canonicalComposerSlot(row.RegionID, entry.ID, entry.Slot).String())))
+			}
+			ev := opt.None[uiplacements.EntryVariant]()
+			if entry.Variant != "" {
+				ev = opt.Some(read(&d, uiplacements.ParseEntryVariant(entry.Variant.String())))
+			}
+			src := read(&d, uiplacements.ParseResolvedSource(string(entry.Source)))
+			if d.err != nil {
+				return view, d.err
+			}
+			entries = append(entries, read(&d, uiplacements.NewResolvedEntry(id, uiplacements.NewEntryPresentation(vis, slot, ev), src)))
+			if d.err != nil {
+				return view, d.err
+			}
+		}
+		buckets = append(buckets, read(&d, uiplacements.RestoreResolvedBucket(target, style, entries)))
+		if d.err != nil {
+			return view, d.err
+		}
+	}
+	view = read(&d, uiplacements.RestoreResolvedView(buckets))
+	if d.err != nil {
+		return view, d.err
+	}
+	return view, nil
+}
+
+// reconcileAppliedComposerOrder preserves composer StatusPositions interleaving when splitComposer strips
+// participants from an interleaved overrides[scope].order or when arrangeResolvedComposer would otherwise snap
+// status entries ahead of an interleaved target order.
+func reconcileAppliedComposerOrder(
+	before storedLayout,
+	stored storedLayout,
+	wire assistantwire.UIPlacementLayout,
+	rec uiplacements.Recommendation,
+	current Record,
+	host assistantwire.UIPlacementHost,
+	scope assistantwire.UIPlacementScope,
+	released ReleasedSource,
+	expectedOrder []assistantwire.UIPlacementID,
+) (storedLayout, error) {
+	postLayout, err := restore(stored.layout(true))
+	if err != nil {
+		return stored, err
+	}
+	parsedHost, failure := outcome.Unpack(uiplacements.ParseHost(string(host)))
+	if failure != nil {
+		return stored, failureError("host", failure)
+	}
+	releasedRows := released.ReleasedForHost(host)
+	releasedRows, mergedScopes, statusSet := normalizeResolvedComposerReleased(stored, postLayout, rec, host, releasedRows)
+	catalog, err := decodeReleasedCatalog(releasedRows)
+	if err != nil {
+		return stored, err
+	}
+	view, failure := outcome.Unpack(uiplacements.Resolve(postLayout, rec, catalog, parsedHost))
+	if failure != nil {
+		return stored, failureError("resolve", failure)
+	}
+	resolved := resolvedViewToWire(view)
+	if len(mergedScopes) != 0 {
+		stored.arrangeResolvedComposer(resolved, mergedScopes, statusSet)
+	}
+	var activeIDs []assistantwire.UIPlacementID
+	for _, bucket := range resolved {
+		if bucket.Scope == scope && bucket.RegionID == composerActions && bucket.Mount == "" {
+			for _, entry := range bucket.Entries {
+				if entry.Source != assistantwire.UIPlacementResolvedSourceReleased {
+					activeIDs = append(activeIDs, entry.ID)
+				}
+			}
+			break
+		}
+	}
+	expectedSet := make(map[assistantwire.UIPlacementID]bool, len(expectedOrder))
+	for _, id := range expectedOrder {
+		expectedSet[id] = true
+	}
+	actualSub := make([]assistantwire.UIPlacementID, 0, len(expectedOrder))
+	for _, id := range activeIDs {
+		if expectedSet[id] {
+			actualSub = append(actualSub, id)
+		}
+	}
+	if slices.Equal(actualSub, expectedOrder) {
+		return stored, nil
+	}
+	desiredActive := slices.Clone(activeIDs)
+	nextIdx := 0
+	for i, id := range desiredActive {
+		if expectedSet[id] && nextIdx < len(expectedOrder) {
+			desiredActive[i] = expectedOrder[nextIdx]
+			nextIdx++
+		}
+	}
+	idx := slices.IndexFunc(wire.Overrides, func(bucket assistantwire.UIPlacementBucket) bool {
+		return bucket.Scope == scope && bucket.RegionID == composerActions
+	})
+	if idx < 0 {
+		wire.Overrides = append(wire.Overrides, assistantwire.UIPlacementBucket{
+			Scope:    scope,
+			RegionID: composerActions,
+			Order:    desiredActive,
+		})
+	} else {
+		wire.Overrides[idx].Order = desiredActive
+	}
+	return before.mergeComposer(wire), nil
 }
 
 func planScopeHost(scope assistantwire.UIPlacementScope) (assistantwire.UIPlacementHost, bool) {

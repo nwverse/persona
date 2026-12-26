@@ -80,6 +80,7 @@ func (h handler) servePlan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	record := view.record(stored)
+	record.BotsListed = h.bots.now()
 	if h.backgroundActivity != nil {
 		folded, foldErr := h.backgroundActivity.Folded(ctx)
 		if foldErr != nil {
@@ -241,6 +242,7 @@ func (h handler) patchApplyPlan(w http.ResponseWriter, r *http.Request, st Store
 			beforeRaw = append(json.RawMessage(nil), current...)
 			record := view.record(current)
 			record.TimelineFold = legacyFold
+			record.BotsListed = owner.Kind == assistantwire.UIPlacementOwnerKindHubPublic && h.bots.now()
 			update, applyErr := uiplacementsadapt.ApplyPlan(record, view.recommendation, h.released, h.resolvedPlanCatalog(), req, newRevision())
 			if applyErr != nil {
 				return nil, applyErr
@@ -315,6 +317,7 @@ func (h handler) patchApplyPlanChecked(w http.ResponseWriter, ctx context.Contex
 
 		record := view.record(beforeRaw)
 		record.TimelineFold = legacyFold
+		record.BotsListed = owner.Kind == assistantwire.UIPlacementOwnerKindHubPublic && h.bots.now()
 		update, err := uiplacementsadapt.ApplyPlan(record, view.recommendation, h.released, h.resolvedPlanCatalog(), req, newRevision())
 		if err != nil {
 			unavailable(w)
