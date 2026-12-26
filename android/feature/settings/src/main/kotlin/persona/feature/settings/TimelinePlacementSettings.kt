@@ -59,12 +59,6 @@ import persona.core.domain.tasks.effectiveTimelineBucket
 import persona.core.moduleapi.UIPlacementFormFactor
 
 private val TimelineGlobalScope = UIPlacementScope("global")
-private val TimelineNarrowScopes = listOf(
-    UIPlacementScope("compact"),
-    UIPlacementScope("regular"),
-    UIPlacementScope("android:compact"),
-    UIPlacementScope("android:regular"),
-)
 
 private data class PendingTimelineTakeover(
     val title: String,
@@ -166,8 +160,8 @@ fun TimelinePlacementSettings(
         }
     }
 
-    val resetOps = remember(snapshot, adopted) {
-        if (!adopted) emptyList() else buildTimelinePositionResetOps(snapshot)
+    val resetOps = remember(snapshot, adopted, form) {
+        if (!adopted) emptyList() else buildTimelinePositionResetOps(snapshot, form.clientScope)
     }
 
     Column {
@@ -242,7 +236,7 @@ fun TimelinePlacementSettings(
         val classTitle = timelineEditableClassLabel(activeClass)
         val currentPosition = effectivePositions[activeClass] ?: UIPlacementTimelinePosition.Outside
         val currentLabel = timelineEditablePositionLabel(currentPosition)
-        val overrideScopes = timelinePositionOverrideScopes(snapshot, activeClass)
+        val hasClientOverride = hasTimelinePositionOverride(snapshot, form.clientScope, activeClass)
         val insideLabel = timelineEditablePositionLabel(UIPlacementTimelinePosition.Inside)
         val outsideLabel = timelineEditablePositionLabel(UIPlacementTimelinePosition.Outside)
         JActionSheet(
@@ -258,10 +252,14 @@ fun TimelinePlacementSettings(
                         JAction(
                             label,
                             checked = currentPosition == choice,
-                            enabled = currentPosition != choice || (adopted && overrideScopes.isNotEmpty()),
+                            enabled = currentPosition != choice || (adopted && hasClientOverride),
                             onClick = {
-                                val ops = buildTimelinePositionOps(snapshot, activeClass, choice)
-                                requestEdit(classTitle, currentLabel, label, ops)
+                                val op = UIPlacementSetTimelinePosition(
+                                    scope = form.clientScope,
+                                    classId = activeClass,
+                                    position = choice,
+                                )
+                                requestEdit(classTitle, currentLabel, label, listOf(op))
                             },
                         ),
                     )
@@ -270,17 +268,18 @@ fun TimelinePlacementSettings(
                     add(
                         JAction(
                             stringResource(R.string.settings_layout_restore),
-                            enabled = overrideScopes.isNotEmpty(),
+                            enabled = hasClientOverride,
                             separatorBefore = true,
                             onClick = {
-                                val clears = overrideScopes.map { scope ->
-                                    UIPlacementClearTimelineOverride(
-                                        scope = scope,
-                                        leaf = UIPlacementTimelineLeaf.Position,
-                                        classId = activeClass,
-                                    )
-                                }
-                                submitOperations(clears)
+                                submitOperations(
+                                    listOf(
+                                        UIPlacementClearTimelineOverride(
+                                            scope = form.clientScope,
+                                            leaf = UIPlacementTimelineLeaf.Position,
+                                            classId = activeClass,
+                                        ),
+                                    ),
+                                )
                             },
                         ),
                     )
@@ -416,59 +415,27 @@ private fun collectInactiveTimelineChoices(snapshot: UIPlacementSnapshot): List<
     }
 }
 
-private fun timelinePositionOverrideScopes(
+private fun hasTimelinePositionOverride(
     snapshot: UIPlacementSnapshot,
+    clientScope: UIPlacementScope,
     classId: UIPlacementTimelineClassID,
-): List<UIPlacementScope> {
-    val scopes = listOf(TimelineGlobalScope) + TimelineNarrowScopes
-    return scopes.filter { scope ->
-        snapshot.layout.timeline?.overrides.orEmpty().any { bucket ->
-            bucket.scope == scope && bucket.entries.orEmpty().any { it.classId == classId && it.position != null }
-        }
-    }
+): Boolean = snapshot.layout.timeline?.overrides.orEmpty().any { bucket ->
+    bucket.scope == clientScope && bucket.entries.orEmpty().any { it.classId == classId && it.position != null }
 }
 
-private fun buildTimelinePositionOps(
+private fun buildTimelinePositionResetOps(
     snapshot: UIPlacementSnapshot,
-    classId: UIPlacementTimelineClassID,
-    position: UIPlacementTimelinePosition,
-): List<UIPlacementOp> = buildList {
-    add(
-        UIPlacementSetTimelinePosition(
-            scope = TimelineGlobalScope,
-            classId = classId,
-            position = position,
-        ),
-    )
-    // Clear any narrower per-form/per-client override so the global position takes effect immediately.
-    for (scope in TimelineNarrowScopes) {
-        val hasShadow = snapshot.layout.timeline?.overrides.orEmpty().any { bucket ->
-            bucket.scope == scope && bucket.entries.orEmpty().any { it.classId == classId && it.position != null }
-        }
-        if (hasShadow) {
-            add(
-                UIPlacementClearTimelineOverride(
-                    scope = scope,
-                    leaf = UIPlacementTimelineLeaf.Position,
-                    classId = classId,
-                ),
-            )
-        }
-    }
-}
-
-private fun buildTimelinePositionResetOps(snapshot: UIPlacementSnapshot): List<UIPlacementOp> {
-    val overrides = snapshot.layout.timeline?.overrides.orEmpty()
-    val scopesToClear = listOf(TimelineGlobalScope) + TimelineNarrowScopes
-    val seen = LinkedHashSet<Pair<UIPlacementScope, UIPlacementTimelineClassID>>()
+    clientScope: UIPlacementScope,
+): List<UIPlacementOp> {
+    val seen = LinkedHashSet<UIPlacementTimelineClassID>()
     return buildList {
-        for (bucket in overrides) {
-            if (bucket.scope !in scopesToClear) continue
+        for (bucket in snapshot.layout.timeline?.overrides.orEmpty()) {
+            if (bucket.scope != clientScope) continue
             for (entry in bucket.entries.orEmpty()) {
-                if (entry.position != null && seen.add(bucket.scope to entry.classId)) {
+                if (entry.position != null && seen.add(entry.classId)) {
                     add(
                         UIPlacementClearTimelineOverride(
-                            scope = bucket.scope,
+                            scope = clientScope,
                             leaf = UIPlacementTimelineLeaf.Position,
                             classId = entry.classId,
                         ),

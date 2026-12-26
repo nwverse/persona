@@ -1,5 +1,6 @@
 package persona.feature.settings
 
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
@@ -58,6 +59,7 @@ class TimelinePlacementSettingsTest {
         UIPlacementOwnerKind.HubPublic, "hub", UIPlacementManagerID("layout-owner"),
     )
     private val global = UIPlacementScope("global")
+    private val compact = UIPlacementScope("compact")
     private val phone = UIPlacementScope("android:compact")
 
     private fun timelineSnapshot(
@@ -169,6 +171,7 @@ class TimelinePlacementSettingsTest {
         val patch = editor.patches.single()
         assertTrue(patch.operations.none { it is UIPlacementSetTimelineScene })
         val setPos = patch.operations.single() as UIPlacementSetTimelinePosition
+        assertEquals(phone, setPos.scope)
         assertEquals(UIPlacementTimelineClassID.ModeChange, setPos.classId)
         assertEquals(UIPlacementTimelinePosition.Inside, setPos.position)
     }
@@ -221,7 +224,7 @@ class TimelinePlacementSettingsTest {
         assertEquals("timeline-digest-1", takeover.recommendationDigest)
         assertNull(takeover.keepInactiveChoices)
         val setPos = patch.operations[1] as UIPlacementSetTimelinePosition
-        assertEquals(global, setPos.scope)
+        assertEquals(phone, setPos.scope)
         assertEquals(UIPlacementTimelineClassID.ModeChange, setPos.classId)
         assertEquals(UIPlacementTimelinePosition.Inside, setPos.position)
     }
@@ -259,13 +262,25 @@ class TimelinePlacementSettingsTest {
         val takeover = patch.operations[0] as UIPlacementTakeOverTimeline
         assertEquals(true, takeover.keepInactiveChoices)
         val setPos = patch.operations[1] as UIPlacementSetTimelinePosition
-        assertEquals(global, setPos.scope)
+        assertEquals(phone, setPos.scope)
         assertEquals(UIPlacementTimelineClassID.ModeChange, setPos.classId)
         assertEquals(UIPlacementTimelinePosition.Inside, setPos.position)
     }
 
-    @Test fun subsequentEditsAfterAdoptionSubmitDirectlyWithoutTakeoverDialog() {
+    @Test fun editsAndRestoresWriteOnlyCurrentClientScopeWithoutTouchingGlobalOrCompactOverrides() {
         val existingOverrides = listOf(
+            UIPlacementTimelineBucket(
+                scope = global,
+                entries = listOf(
+                    UIPlacementTimelineEntry(UIPlacementTimelineClassID.Supervision, UIPlacementTimelinePosition.Inside),
+                ),
+            ),
+            UIPlacementTimelineBucket(
+                scope = compact,
+                entries = listOf(
+                    UIPlacementTimelineEntry(UIPlacementTimelineClassID.ModeChange, UIPlacementTimelinePosition.Outside),
+                ),
+            ),
             UIPlacementTimelineBucket(
                 scope = phone,
                 entries = listOf(
@@ -281,19 +296,51 @@ class TimelinePlacementSettingsTest {
         choice("On timeline").performClick()
         rule.waitForIdle()
 
-        // No takeover dialog when already adopted.
+        // No takeover dialog when already adopted; writes ONLY android:compact without clearing global or compact.
         rule.onNodeWithText("Apply timeline layout to all assistants?").assertDoesNotExist()
-        val patch = editor.patches.single()
-        assertTrue(patch.operations.none { it is UIPlacementTakeOverTimeline })
-        val setPos = patch.operations[0] as UIPlacementSetTimelinePosition
-        assertEquals(global, setPos.scope)
+        val editPatch = editor.patches.single()
+        assertTrue(editPatch.operations.none { it is UIPlacementTakeOverTimeline })
+        val setPos = editPatch.operations.single() as UIPlacementSetTimelinePosition
+        assertEquals(phone, setPos.scope)
         assertEquals(UIPlacementTimelineClassID.Supervision, setPos.classId)
         assertEquals(UIPlacementTimelinePosition.Outside, setPos.position)
-        // Narrow shadow override on android:compact is cleared atomically.
-        val clear = patch.operations[1] as UIPlacementClearTimelineOverride
+
+        // Single-item restore on Mode changes is disabled because only compact (not android:compact) has an override.
+        rule.onNodeWithText("Mode changes").performClick()
+        choice("Restore default").assertIsNotEnabled()
+        choice("Background group").performClick()
+        rule.waitForIdle()
+
+        // Section reset clears ONLY android:compact overrides, never touching global or compact.
+        rule.onNodeWithText("Restore defaults for this section").performClick()
+        rule.waitForIdle()
+        val resetPatch = editor.patches.last()
+        val clear = resetPatch.operations.single() as UIPlacementClearTimelineOverride
         assertEquals(phone, clear.scope)
         assertEquals(UIPlacementTimelineLeaf.Position, clear.leaf)
         assertEquals(UIPlacementTimelineClassID.Supervision, clear.classId)
+    }
+
+    @Test fun sectionResetIsHiddenWhenOnlyGlobalOrCompactOverridesExist() {
+        val nonClientOverrides = listOf(
+            UIPlacementTimelineBucket(
+                scope = global,
+                entries = listOf(
+                    UIPlacementTimelineEntry(UIPlacementTimelineClassID.Supervision, UIPlacementTimelinePosition.Inside),
+                ),
+            ),
+            UIPlacementTimelineBucket(
+                scope = compact,
+                entries = listOf(
+                    UIPlacementTimelineEntry(UIPlacementTimelineClassID.ModeChange, UIPlacementTimelinePosition.Outside),
+                ),
+            ),
+        )
+        val editor = FakeEditor(timelineSnapshot(adopted = true, overrides = nonClientOverrides))
+        render(editor)
+
+        rule.onNodeWithText("Timeline").performClick()
+        rule.onNodeWithText("Restore defaults for this section").assertDoesNotExist()
     }
 
     @Test fun readOnlyHubDisablesTimelineEdits() {
