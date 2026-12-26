@@ -183,7 +183,7 @@ func ReportDoctorFrontWait(ctx context.Context, get func(context.Context, string
 	if who == "" {
 		who = body.Wait.MachineID
 	}
-	key, args := "hub-doctor.front_wait", i18n.Args{"waited": waitedFor(time.Since(body.Wait.Since)), "reason": frontWaitReason(l, body.Wait.Reason)}
+	key, args := "hub-doctor.front_wait", i18n.Args{"waited": waitedText(l, time.Since(body.Wait.Since)), "reason": frontWaitReason(l, body.Wait.Reason)}
 	switch {
 	case body.Wait.Reason == frontNotReady:
 		key = "hub-doctor.front_wait_check"
@@ -193,12 +193,18 @@ func ReportDoctorFrontWait(ctx context.Context, get func(context.Context, string
 	info(i18n.T(l, "hub-doctor.item_front"), i18n.T(l, key, args))
 }
 
-// waitedFor is d to the minute, as "2h5m": the hub's own clock would say its time zone, which is not the reader's.
-func waitedFor(d time.Duration) string {
-	if d < time.Minute {
-		return max(d, 0).Round(time.Second).String()
+// waitedText says how long, not since when: the hub's clock has the hub's time zone, not the reader's.
+func waitedText(l i18n.Lang, d time.Duration) string {
+	s := int64(max(d, 0) / time.Second)
+	switch {
+	case s < 60:
+		return i18n.T(l, "link-cli.duration_seconds", i18n.Args{"count": s})
+	case s < 3600:
+		return i18n.T(l, "link-cli.duration_minutes", i18n.Args{"count": s / 60})
+	case s < 24*3600:
+		return i18n.T(l, "link-cli.duration_hours_minutes", i18n.Args{"hours": s / 3600, "minutes": s % 3600 / 60})
 	}
-	return strings.TrimSuffix(d.Round(time.Minute).String(), "0s")
+	return i18n.T(l, "link-cli.duration_days_hours", i18n.Args{"days": s / (24 * 3600), "hours": s % (24 * 3600) / 3600})
 }
 
 func frontWaitReason(l i18n.Lang, reason string) string {

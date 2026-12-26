@@ -172,11 +172,15 @@ func TestWatchSlotRemembersBothChecks(t *testing.T) {
 	}
 }
 
-func TestWaitedFor(t *testing.T) {
-	for d, want := range map[time.Duration]string{-time.Second: "0s", 40 * time.Second: "40s", 5 * time.Minute: "5m", 2*time.Hour + 5*time.Minute + 20*time.Second: "2h5m", 50 * time.Hour: "50h0m"} {
-		if got := waitedFor(d); got != want {
+func TestWaitedText(t *testing.T) {
+	for d, want := range map[time.Duration]string{-time.Second: "0s", 59900 * time.Millisecond: "59s", 5 * time.Minute: "5m",
+		2*time.Hour + 5*time.Minute + 20*time.Second: "2h 5m", 50 * time.Hour: "2d 2h"} {
+		if got := waitedText(i18n.En, d); got != want {
 			t.Errorf("%v: %q, want %q", d, got, want)
 		}
+	}
+	if got := waitedText(i18n.Ja, 125*time.Minute); strings.ContainsAny(got, "hm") || !strings.Contains(got, "2") {
+		t.Errorf("in Japanese: %q", got)
 	}
 }
 
@@ -217,7 +221,7 @@ func TestDoctorSaysWhatTheFrontProcessWaitsFor(t *testing.T) {
 		want   []string
 	}{
 		"a computer": {200, wait(`"machine_id":"m1","machine":"Studio","reason":"native_idle_rpc_failed"`),
-			[]string{"Front process", "waited 2h5m for Studio", "Not responding to the idle check"}},
+			[]string{"Front process", "after waiting 2h 5m. It now waits for Studio", "Not responding to the idle check"}},
 		"no name":              {200, wait(`"machine_id":"m1","reason":"device_offline"`), []string{"m1", "Offline or reconnecting"}},
 		"work":                 {200, wait(`"machine_id":"m1","machine":"Studio","reason":"conversation_turn"`), []string{"Work in progress"}},
 		"an old Persona":       {200, wait(`"machine_id":"m1","machine":"Studio","reason":"native_idle_unsupported"`), []string{"Studio", "too old"}},

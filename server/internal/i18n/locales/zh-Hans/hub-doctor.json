@@ -122,8 +122,8 @@
   "web_push_route": "经 {service}",
   "web_push_stale": "{route}，但用的是旧密钥：下次在它上面打开 Persona 页面时会重新订阅",
   "item_front": "Hub 入口进程",
-  "front_wait_computer": "还在运行更新前的程序：等「{computer}」确认空闲，已等 {waited}（{reason}）",
-  "front_wait": "还在运行更新前的程序：等各台电脑确认空闲，已等 {waited}（{reason}）",
+  "front_wait_computer": "已等 {waited}，还在运行更新前的程序；现在等「{computer}」确认空闲（{reason}）",
+  "front_wait": "已等 {waited}，还在运行更新前的程序；现在等各台电脑确认空闲（{reason}）",
   "front_wait_check": "已等 {waited}，还在运行更新前的程序：已安装的程序没有通过升级检查。请运行 personad upgrade check 查看",
   "front_reason_old": "它的 Persona 版本太旧，没法确认"
 }
