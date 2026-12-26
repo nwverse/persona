@@ -70,7 +70,7 @@ func RunModelCommand(ctx context.Context, p ModelCommandPort, id, pane, model, c
 		if offset >= 0 {
 			recorded, _ = ModelRecorded(record, offset, model)
 		}
-		if !recorded && ClassifyModelScreen(before, model, cmd, "", true, false) != PollConfirmed {
+		if !recorded && classifyModelScreen(before, model, cmd, "", true, false) != pollConfirmed {
 			return ModelOutcome("", model)
 		}
 		p.NoteModel(id, model, from)
@@ -109,16 +109,16 @@ func RunModelCommand(ctx context.Context, p ModelCommandPort, id, pane, model, c
 			queued.ConfirmationOffset = &recordFrom
 			return p.DialogRefusal(s)
 		}
-		switch ClassifyModelScreen(s, model, cmd, before, queued != nil, false) {
-		case PollPicker:
+		switch classifyModelScreen(s, model, cmd, before, queued != nil, false) {
+		case pollPicker:
 			if p.InputHeld(id, s) {
 				return p.DialogRefusal(s)
 			}
 			_ = p.Escape(ctx, pane)
 			return fmt.Errorf("Claude Code 打开了模型选择器而没有直接切换，已取消")
-		case PollConfirmed:
+		case pollConfirmed:
 			last, confirmed = s, true
-		case PollContinue:
+		case pollContinue:
 			last = s
 			if queued != nil {
 				continue
