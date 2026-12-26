@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -352,6 +354,78 @@ func TestSelfSettingsExtensionWriteApprovalSetCardAuditAndSecurity(t *testing.T)
 	}
 	if !sawTrue || !sawFalse {
 		t.Fatalf("expected assistant audit entries for skip true & false, got %+v", store.audits())
+	}
+}
+
+func TestSelfSettingsExtensionWriteApprovalStaleAfterReinstall(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Install a real packaged extension with a non-outward write tool.
+	installMCPToolsExtension(t, h)
+	first := h.extensions.reg.Snapshot("mcptest")
+	if first == nil || first.Record.InstalledAt.IsZero() {
+		t.Fatalf("initial mcptest snapshot missing InstalledAt: %+v", first)
+	}
+
+	// Simulate the approval card staying pending while the extension is uninstalled and reinstalled
+	// with the exact same ID, display name, and version.
+	var capturedDurable *approval.Durable
+	h.opts.AskPrepared = func(ctx context.Context, ix proto.Interaction, op approval.Operation) (approval.Outcome, error) {
+		capturedDurable = op.Durable
+		if err := h.extensions.reg.Uninstall(ctx, "mcptest", true, "owner"); err != nil {
+			t.Fatalf("Uninstall while card pending: %v", err)
+		}
+		// Ensure InstalledAt (microsecond precision) advances before reinstalling.
+		for !time.Now().UTC().Truncate(time.Microsecond).After(first.Record.InstalledAt) {
+			runtime.Gosched()
+		}
+		installMCPToolsExtension(t, h)
+		reinstalled := h.extensions.reg.Snapshot("mcptest")
+		if reinstalled == nil || reinstalled.Record.StorageKey() != first.Record.StorageKey() {
+			t.Fatalf("expected reinstalled mcptest to keep StorageKey %q, got %+v", first.Record.StorageKey(), reinstalled)
+		}
+		if reinstalled.Record.InstalledAt.Equal(first.Record.InstalledAt) {
+			t.Fatalf("expected reinstalled InstalledAt to differ from %v", first.Record.InstalledAt)
+		}
+		allow := true
+		text, err := op.Apply(ctx, proto.Resolution{Allow: &allow})
+		return approval.Outcome{Text: text}, err
+	}
+
+	_, err := h.toolPersonaSettings(ctx, "server", "s1", json.RawMessage(`{"action":"set","key":"extension.mcptest.skip_write_approval","value":true}`))
+	if !errors.Is(err, approval.ErrStale) {
+		t.Fatalf("approving old card after uninstall/reinstall: err = %v, want approval.ErrStale", err)
+	}
+	if h.extensions.skipWriteApproval(ctx, h.extensions.reg.Snapshot("mcptest")) {
+		t.Fatal("stale card enabled skip_write_approval on the reinstalled package generation")
+	}
+
+	// Durable replay of the same pre-reinstall card must also fail with approval.ErrStale.
+	if capturedDurable == nil {
+		t.Fatal("expected durable setting approval")
+	}
+	allow := true
+	if _, err := h.executeDurableSetting(ctx, *capturedDurable, proto.Resolution{Allow: &allow}); !errors.Is(err, approval.ErrStale) {
+		t.Fatalf("durable replay after uninstall/reinstall: err = %v, want approval.ErrStale", err)
+	}
+	if h.extensions.skipWriteApproval(ctx, h.extensions.reg.Snapshot("mcptest")) {
+		t.Fatal("durable replay of stale card enabled skip_write_approval on the reinstalled package generation")
+	}
+
+	// A fresh card created for the reinstalled generation applies normally.
+	h.opts.AskPrepared = func(ctx context.Context, ix proto.Interaction, op approval.Operation) (approval.Outcome, error) {
+		allow := true
+		text, err := op.Apply(ctx, proto.Resolution{Allow: &allow})
+		return approval.Outcome{Text: text}, err
+	}
+	out, err := h.toolPersonaSettings(ctx, "server", "s1", json.RawMessage(`{"action":"set","key":"extension.mcptest.skip_write_approval","value":true}`))
+	if err != nil || !strings.Contains(out, "non-outward write tools now skip per-call approval cards") {
+		t.Fatalf("fresh card on reinstalled generation: out=%q err=%v", out, err)
+	}
+	if !h.extensions.skipWriteApproval(ctx, h.extensions.reg.Snapshot("mcptest")) {
+		t.Fatal("fresh card did not enable skip_write_approval on reinstalled generation")
 	}
 }
 

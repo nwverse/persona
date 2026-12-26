@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/approval"
@@ -363,6 +364,30 @@ func (h *Manager) extensionWriteApprovalText(ctx context.Context, id string) (st
 		extensionDisplayName(p), p.Record.ID, state), nil
 }
 
+// writeApprovalInstallGeneration identifies one concrete installed generation of p so an approval card shown for an
+// earlier installation cannot apply across an uninstall/reinstall or package upgrade.
+func writeApprovalInstallGeneration(p *extension.Extension) string {
+	if p == nil {
+		return ""
+	}
+	installedAt := ""
+	if !p.Record.InstalledAt.IsZero() {
+		installedAt = p.Record.InstalledAt.UTC().Format(time.RFC3339Nano)
+	}
+	updatedAt := ""
+	if !p.Record.UpdatedAt.IsZero() {
+		updatedAt = p.Record.UpdatedAt.UTC().Format(time.RFC3339Nano)
+	}
+	return strings.Join([]string{
+		p.Record.StorageKey(),
+		p.Record.Source,
+		p.Record.Version,
+		p.Record.PackageDigest,
+		installedAt,
+		updatedAt,
+	}, "\x00")
+}
+
 // setExtensionWriteApproval validates a skip_write_approval toggle before showing an owner-only confirmation card,
 // and persists the choice through setWriteApproval with assistant audit attribution after explicit owner approval.
 func (h *Manager) setExtensionWriteApproval(ctx context.Context, id, title string, v json.RawMessage) (*selfChange, error) {
@@ -398,7 +423,7 @@ func (h *Manager) setExtensionWriteApproval(ctx context.Context, id, title strin
 	lines := []string{changeSummary(l, title, beforeText, afterText), note}
 	name := extensionDisplayName(p)
 	key := extensionSettingPrefix + id + extensionSkipWriteApprovalSuffix
-	expectedInstall := p.Record.StorageKey()
+	expectedGeneration := writeApprovalInstallGeneration(p)
 	return &selfChange{
 		ownerOnly: true,
 		summary:   strings.Join(lines, "\n"),
@@ -406,12 +431,12 @@ func (h *Manager) setExtensionWriteApproval(ctx context.Context, id, title strin
 		proposalDigest: settingProposalDigest(
 			key,
 			"set",
-			expectedInstall+":"+strconv.FormatBool(before),
-			expectedInstall+":"+strconv.FormatBool(skip),
+			expectedGeneration+"\x00"+strconv.FormatBool(before),
+			expectedGeneration+"\x00"+strconv.FormatBool(skip),
 		),
 		apply: func(ctx context.Context, _ map[string]string) (string, error) {
 			live := h.extensions.reg.Snapshot(id)
-			if live == nil || live.ReadOnly() || live.Record.Source == extension.SourceDev || !hasSkippableWriteTools(live) || live.Record.StorageKey() != expectedInstall {
+			if live == nil || live.ReadOnly() || live.Record.Source == extension.SourceDev || !hasSkippableWriteTools(live) || writeApprovalInstallGeneration(live) != expectedGeneration {
 				return "", fmt.Errorf("%s changed since the card was shown; nothing saved: get it again (%w)", key, approval.ErrStale)
 			}
 			if h.extensions.skipWriteApproval(ctx, live) != before {
