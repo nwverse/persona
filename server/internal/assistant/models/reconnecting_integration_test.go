@@ -36,7 +36,7 @@ type reconnectingIntegrationNode struct {
 func (n *reconnectingIntegrationNode) Hello(ctx context.Context) (assistantwire.Hello, error) {
 	h, err := n.Node.Hello(ctx)
 	if n.recoveryWaitSec > 0 {
-		h.Models.LauncherRecovery = map[string]assistantwire.LauncherRecoveryConfig{
+		h.Models.LauncherRecovery = map[string]assistantwire.LauncherRecovery{
 			n.Machine: {WaitSeconds: n.recoveryWaitSec},
 		}
 	}
@@ -70,6 +70,7 @@ func (n *reconnectingIntegrationNode) DeviceCall(ctx context.Context, call assis
 			return nil, n.refreshErr
 		}
 		n.listed.Store(true)
+		n.afterListDevices.Store(0)
 		return json.Marshal(models.LauncherListing{Launchers: n.listLaunchers})
 	}
 	return n.pickNode.DeviceCall(ctx, call)
@@ -100,9 +101,15 @@ func assertReconnectingHTTP(t *testing.T, code int, raw []byte, wantMachine stri
 func TestSendModelPassesThroughNodeReconnectingAs503(t *testing.T) {
 	store := &g.Store{}
 	g.Put(t, store, settings.ProfileKey, map[string]any{"machine_id": "server", "main": "main", "launcher": "entry-alpha"})
+	g.Put(t, store, models.ModelKey(models.PurposeMain), models.ModelRecord{
+		Binding: assistantwire.ModelBinding{Provider: "launcher.entry-alpha"},
+	})
 	g.Put(t, store, models.DiscoveredOptInKey, map[string]any{
 		"initialized": true,
-		"enabled":     []proto.DiscoveredOptInEntry{{Machine: "server", Launcher: "entry-alpha", Enabled: true}},
+		"enabled": []proto.DiscoveredOptInEntry{
+			{Machine: "server", Launcher: "entry-alpha", Enabled: true},
+			{Machine: "server", Launcher: "entry-other", Enabled: true},
+		},
 	})
 	n := &reconnectingIntegrationNode{
 		pickNode:        pickNode{g.Inventory("server", "main")},
@@ -138,13 +145,19 @@ func TestModelPickAndRestoreRoutesPassThroughNodeReconnecting(t *testing.T) {
 	t.Run("PUT /api/v1/assistant/conversations/{id}/model", func(t *testing.T) {
 		store := &g.Store{}
 		g.Put(t, store, settings.ProfileKey, map[string]any{"machine_id": "server", "main": "main", "launcher": "claude"})
+		g.Put(t, store, models.DiscoveredOptInKey, map[string]any{
+			"initialized": true,
+			"enabled":     []proto.DiscoveredOptInEntry{{Machine: "server", Launcher: "entry-other", Enabled: true}},
+		})
 		n := &reconnectingIntegrationNode{
 			pickNode:      pickNode{g.Inventory("server", "main")},
 			machineName:   "node-alpha",
 			listLaunchers: []proto.Launcher{{Name: "entry-other", Source: "zshrc"}},
-			// After DeviceLaunchersList: call #1 is MachineLaunchersFrom, #2 is MainChatFitState,
-			// #3 is ModelPickRefusal's final online guard.
-			offlineAfterListed: 3,
+			// After DeviceLaunchersList (cached across ProjectPick -> ModelPickRefusal):
+			// #1 LauncherAgent/MachineLaunchersFrom, #2 PickModelWithSource device check,
+			// #3 MainChatFitState/MachineLaunchersFrom, #4 MainChatFitState online check,
+			// #5 ModelPickRefusal's final online guard.
+			offlineAfterListed: 5,
 		}
 		n.Rows[0].Launcher = "claude"
 		svc := assistant.New(assistant.Options{ID: "assistant", Hub: n, Store: func() assistant.Store { return store }})
@@ -164,7 +177,10 @@ func TestModelPickAndRestoreRoutesPassThroughNodeReconnecting(t *testing.T) {
 		g.Put(t, store, settings.ProfileKey, map[string]any{"machine_id": "server", "main": "main", "launcher": "claude"})
 		g.Put(t, store, models.DiscoveredOptInKey, map[string]any{
 			"initialized": true,
-			"enabled":     []proto.DiscoveredOptInEntry{{Machine: "server", Launcher: "entry-alpha", Enabled: true}},
+			"enabled": []proto.DiscoveredOptInEntry{
+				{Machine: "server", Launcher: "entry-alpha", Enabled: true},
+				{Machine: "server", Launcher: "entry-other", Enabled: true},
+			},
 		})
 		g.Put(t, store, models.LaunchersZshrcKey, map[string][]proto.Launcher{
 			"server": {{Name: "entry-alpha", Source: "zshrc"}},
@@ -199,6 +215,10 @@ func TestStartMainRetainsCarriedPickOnNodeReconnecting(t *testing.T) {
 	const handoffKey = "assistant.main_handoff"
 	store := &g.Store{}
 	g.Put(t, store, settings.ProfileKey, map[string]any{"machine_id": "server", "main": "", "launcher": "claude"})
+	g.Put(t, store, models.DiscoveredOptInKey, map[string]any{
+		"initialized": true,
+		"enabled":     []proto.DiscoveredOptInEntry{{Machine: "server", Launcher: "entry-other", Enabled: true}},
+	})
 	g.Put(t, store, handoffKey, map[string]any{
 		"from":       "old-main",
 		"machine_id": "server",
@@ -213,7 +233,7 @@ func TestStartMainRetainsCarriedPickOnNodeReconnecting(t *testing.T) {
 	}
 	svc := assistant.New(assistant.Options{ID: "assistant", Hub: n, Store: func() assistant.Store { return store }})
 
-	_, err := svc.Start(t.Context(), assistant.StartParams{Main: true, Prompt: "hello"})
+	_, err := svc.Start(t.Context(), assistant.StartParams{Main: true, Text: "hello"})
 	if err == nil {
 		t.Fatal("expected node_reconnecting error from Start, got nil")
 	}
