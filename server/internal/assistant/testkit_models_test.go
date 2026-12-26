@@ -516,10 +516,6 @@ func (u *usageStore) ModelUsageByPurpose(context.Context, time.Time, int) (map[s
 	return out, nil
 }
 
-type probeRoundTrip func(*http.Request) (*http.Response, error)
-
-func (f probeRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
 func externalTestLauncher() proto.Launcher {
 	e := &proto.ExternalLauncher{AdapterID: "sample-adapter", ExternalTarget: proto.ExternalTarget{
 		ID: "sample-target", Name: "Sample connection", Engine: "claude-code", Revision: "recipe-one",
@@ -964,20 +960,6 @@ func noCatalog(h http.HandlerFunc) http.Handler {
 		}
 		h(w, r)
 	})
-}
-
-// withFreshGatewayCatalog models a gateway that has already reported its models. Configuration reads in tests
-// can then exercise the launcher view without starting discovery against their synthetic gateway addresses.
-func withFreshGatewayCatalog(t *testing.T, launcher models.StoredLauncher) models.StoredLauncher {
-	t.Helper()
-	raw, err := json.Marshal(map[string]any{"synced_at": time.Now(), "models": []proto.ProviderModel{{ID: launcher.Model}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal(raw, &launcher.GatewayCatalog); err != nil {
-		t.Fatal(err)
-	}
-	return launcher
 }
 
 func ptr[T any](v T) *T { return &v }

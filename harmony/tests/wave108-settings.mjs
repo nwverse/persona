@@ -354,15 +354,18 @@ for (const form of ['compact', 'regular']) {
     const layout = { owner, revision: 'first', baseline, overrides };
     const recommendation = { digest: 'digest', baseline, presets: [{ id: 'compact_focus', overrides: [bucket('global', 'hidden')] }] };
     let current;
+    let serverState = { layout, recommendation };
     const writes = [];
     const reads = new UIPlacementReads(value => { current = value; });
     await reads.connect({ hub_id: 'fixture', ui_placements_owner: owner, features: ['ui_placements_v1'] }, 'fixture',
-      async () => ({ layout, recommendation }), async patch => {
+      async () => serverState, async patch => {
         writes.push(patch);
-        return writes.length === 1 ? {
+        const answer = writes.length === 1 ? {
           layout: { ...layout, revision: 'second', overrides: [bucket('global', 'hidden'), bucket(sibling, 'pinned')] },
           protected_undo: { revision: 'second', preset_id: 'compact_focus', scopes: ['global', form, 'harmony:' + form] }
         } : { layout: { ...layout, revision: 'third' } };
+        serverState = { ...answer, recommendation };
+        return answer;
       });
     const visibility = factor => projectUIPlacements(current.layout, current.recommendation,
       { id: region_id, entries: [id], variants: [] }, factor).entries[0].visibility;

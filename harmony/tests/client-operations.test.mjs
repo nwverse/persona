@@ -394,12 +394,14 @@ test('Topics goes through the real repository PATCH to the announced public owne
   const target = { scope: 'harmony:compact', region_id, id };
   const receipt = { layout: { ...layout, revision: 'after', baseline: [{ scope: target.scope, region_id, entries: [entry] }],
     overrides: [{ scope: target.scope, region_id, entries: [{ id, visibility: 'hidden' }] }] } };
+  let serverLayout = layout;
   const requests = [];
   const transport = {
     hello() {},
     async request(requestPath, method, body) {
       requests.push({ path: requestPath, method, body });
-      return JSON.stringify(method === 'GET' ? { layout, recommendation } : receipt);
+      if (method === 'PATCH') serverLayout = receipt.layout;
+      return JSON.stringify(method === 'GET' ? { layout: serverLayout, recommendation } : receipt);
     },
   };
   model.repository = new HubRepository({ managerId: 'personal' }, model.local, () => {}, 'personal', transport);
@@ -415,12 +417,13 @@ test('Topics goes through the real repository PATCH to the announced public owne
         confirmed: [{ target, leaf: 'binding' }] },
       { op: 'set_visibility', target, visibility: 'hidden' },
     ] }) },
+    { path, method: 'GET', body: '' },
   ]);
   assert.deepEqual(model.publicPlacementRead.layout, receipt.layout);
   greet();
   await model.editConversationHeader('regular', id, 'hidden');
   assert.equal(model.publicPlacementEditorStatus, 'legacy');
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, 3);
 });
 
 test('model style uses the same negotiated public path for GET, set and restore and stops writing on downgrade', async () => {
@@ -437,15 +440,17 @@ test('model style uses the same negotiated public path for GET, set and restore 
   const baseline = [{ scope: 'global', region_id, entries: [{ id, visibility: 'pinned', binding: { hosts: ['harmony'] } }] }];
   const layout = { owner, revision: 'initial', baseline, overrides: [] };
   const recommendation = { digest: 'styles', baseline, entry_choices: [{ ...target, variants: ['full', 'compact'] }] };
+  let serverLayout = layout;
   const requests = [];
   model.repository = new HubRepository({ managerId: 'personal' }, model.local, () => {}, 'personal', {
     hello() {},
     async request(url, method, body) {
       requests.push([url, method, body && JSON.parse(body)]);
-      if (method === 'GET') return JSON.stringify({ layout, recommendation });
+      if (method === 'GET') return JSON.stringify({ layout: serverLayout, recommendation });
       const set = JSON.parse(body).operations[0].op === 'set_entry_variant';
-      return JSON.stringify({ layout: { ...layout, revision: set ? 'changed' : 'restored',
-        overrides: set ? [{ scope, region_id, entries: [{ id, variant: 'compact' }] }] : [] } });
+      serverLayout = { ...layout, revision: set ? 'changed' : 'restored',
+        overrides: set ? [{ scope, region_id, entries: [{ id, variant: 'compact' }] }] : [] };
+      return JSON.stringify({ layout: serverLayout });
     },
   });
   const greet = async features => {
@@ -463,7 +468,9 @@ test('model style uses the same negotiated public path for GET, set and restore 
   assert.deepEqual(requests, [
     [negotiated, 'GET', ''],
     [negotiated, 'PATCH', { owner, revision: 'initial', operations: [{ op: 'set_entry_variant', target, variant: 'compact' }] }],
+    [negotiated, 'GET', ''],
     [negotiated, 'PATCH', { owner, revision: 'changed', operations: [{ op: 'clear_override', target, leaf: 'entry_variant' }] }],
+    [negotiated, 'GET', ''],
     [path, 'GET', ''],
   ]);
 });
