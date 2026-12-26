@@ -81,6 +81,9 @@ func MCPBrowserGroupGuidance() string {
 	return render("shared/mcp_browser_group_hint", nil)
 }
 
+// MCPToolGone tells the model why a tool its fixed list still names cannot be called.
+func MCPToolGone(name string) string { return render("shared/mcp_tool_gone", name) }
+
 func mcpForLanguage(lang string) map[string]MCPTool {
 	switch lang {
 	case "", "zh-Hans":

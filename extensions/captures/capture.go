@@ -134,6 +134,13 @@ type Capture struct {
 	Classification    Classification `json:"classification"`
 	FiledTo           *FiledTo       `json:"filed_to,omitempty"`
 	Attempts          int            `json:"attempts,omitempty"`
+	Notice            *Notice        `json:"notice,omitempty"`
+}
+
+// Notice is a message about a sorted capture that is still to be sent. It is committed together with the sort result, so
+// neither a lost reply nor a restart loses it, and it is cleared once it was accepted or given up on.
+type Notice struct {
+	Attempts int `json:"attempts,omitempty"`
 }
 
 // Untagged reports whether classification has never produced a tag result for this row.
@@ -179,16 +186,17 @@ func (c Capture) SafeTrack() (string, bool) {
 		return "", false
 	}
 	if c.FiledTo != nil && strings.TrimSpace(c.FiledTo.Track) != "" {
-		return oneLine(c.FiledTo.Track), true
+		return clipRunes(oneLine(c.FiledTo.Track), briefTitleMost), true
 	}
 	if track := oneLine(c.Classification.Track); track != "" {
-		return track, true
+		return clipRunes(track, briefTitleMost), true
 	}
 	return "", false
 }
 
+// oneLine also drops control characters: the host refuses a whole briefing answer that contains one.
 func oneLine(value string) string {
-	return strings.Join(strings.Fields(value), " ")
+	return strings.Join(strings.FieldsFunc(value, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }), " ")
 }
 
 func clipRunes(value string, limit int) string {

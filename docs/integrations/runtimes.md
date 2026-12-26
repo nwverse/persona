@@ -508,12 +508,22 @@ To avoid going to the computer and clicking every time, the plugin is split into
   (the Dockerfile, `deploy.sh` and `publish.sh` all run it), so node always carries the plugin from the same build as itself. A build that skipped generation carries no package and offers nothing.
   The compressed form never leaves the program that carries it. The archive is named `packages-<hash>.tar.gz` although it is zstd: before a released program installs a new one,
   it looks for such a name inside it (`update.CheckRuntimePackages`) and refuses a program that has none.
-- **Packed without comments** (#28442): `Generate` packs the `.js` and `.mjs` files of the runtime packages (`Packages`, not `Assets`) without their `//` and `/* */` comments
-  (`server/internal/runtimepkg/jscomments.go`). Every line break stays, so line numbers in stack traces still match the files in `integrations/`. A leading `#!` line stays, and so do
+- **Packed without comments and layout** (#28442, #42431): `Generate` packs the `.js` and `.mjs` files of the runtime packages (`Packages`, not `Assets`) without their `//` and `/* */` comments,
+  the spaces that no two tokens need, and the line breaks that cannot end a statement (`server/internal/runtimepkg/jscomments.go`). A leading `#!` line stays, and so do
   `/*!` comments, comments naming `@license` or `@preserve`, and HTML-like comments (`<!--`, `-->`, which are code in a module). Each file is parsed before and after with
-  `github.com/tdewolff/parse/v2/js`. If either does not parse, or the two syntax trees differ, the file is packed as it is; `TestRuntimePackagesStripCleanly` fails when a file in
+  `github.com/tdewolff/parse/v2/js`. If either does not parse, or the two syntax trees differ, the file keeps its lines; `TestRuntimePackagesStripCleanly` fails when a file in
   `integrations/` would fall back that way. The package hash is computed over the packed files, which is what a loader hashes after unpacking. A runtime started straight from an
-  `integrations/` checkout hashes its commented files, so node offers it its own package once ("Which wins" below).
+  `integrations/` checkout hashes its own files, so node offers it its own package once ("Which wins" below).
+- **A stack trace of a packed script** names lines that `integrations/` does not have. Token for token the two files are the same, so the place can be found again. From `server/`, with the
+  package's hash (it is in the path of the file, `runtime-packages/<package>/<hash>/`, and in hello) and one or more places:
+
+  ```sh
+  go run ./internal/runtimepkg/gen -src ../integrations -find <package hash> antigravity/lib/runtime.js:12:3456
+  # integrations/antigravity/lib/runtime.js:345:12	<that line>
+  ```
+
+  It looks at the sources in the checkout first, then at the last 300 commits that touched `integrations/`, and says at which commit it found the package. When the packer itself has
+  changed since, check out the commit the program was built from.
 - **Flow**: hello carries `package: {name, hash}`; when node carries a package with the same name and a different hash, the reply includes `update: {name, hash, version}`.
   The SDK passes it to `onUpdate`; the loader fetches the files with `runtime.package`, checks paths, sizes and hashes, and writes them to `<store>/<hash>/` (written alongside and then renamed, so there's never a half-written version).
   It then **waits until the phone has no cards from this runtime** (`rt.busy()`, at most 2 hours), stops the old one, imports the new one and starts it. If the new one fails to start, it goes back to the old one
@@ -566,6 +576,13 @@ Lark tokens and gates. node drives it with calls the protocol already has:
 | `session.start {cwd, assistant: true, supervision_instructions?}` | `cwd` is the assistant directory (`~/.persona/assistant`, containing bounded `AGENTS.md` / `CLAUDE.md` entry files, generated native rules and `.agents/skills/`); no `prompt`. The runtime reports this `cwd` for the chat's whole life (`runtime.sessions`, its cards), not where a tool's `cd` left the shell: the hub places assistant and health chats by that directory exactly (#2368). `supervision_instructions` is sent only when nonempty and the runtime also declared `caps.supervision_policy` (#11173) |
 | `session.send {session_id, text, images, client_msg_id, assistant: true, context, mode, memory_dir, supervision_instructions?}` | `context`: a `<persona-context>` block given to the model (the live snapshot; the first message of a new chat also has Lark notes and, without standing memory, the memory index), not shown in the chat, and left out of a message that is only a slash command (`/compact`, one line, no picture) so the runtime can run it: the snapshot goes with the next message, and after `/compact` in full. For an Antigravity native workflow command (`/boost`, `/teamwork`, `/swarm`, `/goal`, `/plan`, `/grill-me`, `/learn`, `/schedule`, `/browser`), `text` is already trimmed to start at byte 0, and the runtime puts its text block before images and the context resource last, so agy sees the command before Persona's context body. Ordinary text also precedes the resource. Other slash-leading messages keep the resource first. `mode`: Persona's permission mode (`default` / `acceptEdits` / `auto` / `plan` / `bypassPermissions`); `memory_dir`: the memory directory; `client_msg_id`: the id the message came with (the App's, a channel's), absent when it came without one: put it on the message's item, or leave the item without one, never another (`docs/protocol/protocol.md` "Matching pending messages"); `supervision_instructions`: sent only when the runtime declared `caps.supervision_policy` (always present, including explicit `""` to clear a prior role on demotion) |
 | `session.interrupt` | Stop on the phone; closing the assistant chat = stopping the running turn, the chat stays in the runtime |
+
+A runtime with `supervisionPolicy` can also opt into `openingRecord: true` (`caps.opening_record`, #42159). Start and send
+then carry `opening: {revision, hide_skills?}` for a conversation with an opening record. A new `revision` means the
+record was replaced after a compaction: load the session again so that its MCP servers list the current tools.
+`hide_skills` are absolute paths of skill directories that `supervision_instructions` already lists, to keep out of the
+runtime's own listing. A send without `opening` changes nothing. Antigravity writes the paths as `exclude` in a
+`.agents/skills.json` of the conversation's own, attached through `additionalDirectories`.
 
 Local Assistant runtimes can opt into `standingMemory: true` (`caps.standing_memory`). The node sends `memory_dir` and
 `memory_instructions` on start and each Assistant input. The runtime reads `MEMORY.md` locally and applies both the instructions
@@ -1639,7 +1656,7 @@ before MCP attachment. A completed model turn can also resume native OAuth recov
 
 With `assistant.sota_tool_surface` enabled, compact catalogs in the main conversation and direction chats use the budget declared to Persona
 and the proxy forwards every selected tool with Antigravity's eager-load hint. Antigravity refreshes its list after
-`notifications/tools/list_changed`. A turn that has already sent its model declarations can still call a newly opened
+`notifications/tools/list_changed`, which only a conversation without an opening record gets. A turn that has already sent its model declarations can still call a newly opened
 tool through `persona_tool_call`; subsequent turns can use the tool's original schema directly.
 
 A role-bearing task start targeting the Companion (including read-only and explicit `agy` host starts) uses `defer_mcp`

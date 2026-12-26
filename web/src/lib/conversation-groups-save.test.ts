@@ -3,9 +3,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setPairedToken, setToken } from "./api";
 import { readAssistantSnapshot, writeAssistantSnapshot } from "./assistant-snapshot";
+import { groupHoldText } from "./conversation-group-hold";
 import { conversationGroups, groupPreview } from "./conversation-groups";
 import { captureGroupWrite } from "./conversation-groups-scope";
-import { moveToGroup, renameGroup, saveGroups, ungroup } from "./conversation-groups-save";
+import { moveChatFromMenu, moveToGroup, renameGroup, resolveMenuGroupAction, saveGroups, ungroup } from "./conversation-groups-save";
 import { chooseManager, MANAGER_HEADER, resetManagerChoice } from "./manager-choice";
 import { OP_HEADER } from "./ops";
 import { getState, patchAssistant, refreshAssistant, reset, upsertSession } from "./store";
@@ -296,5 +297,211 @@ describe("atomic conversation group writes", () => {
     expect(header(1, OP_HEADER)).toBeTruthy();
     expect(header(1, OP_HEADER)).not.toBe(action.opId);
     expect(body(1)).toEqual({ expected_conversation_groups: [b], conversation_groups: [a, b] });
+  });
+
+  it("rebinds a racing menu move to the latest settings_revision within the same scope while refusing deleted chats, missing groups, or stale scopes", async () => {
+    remote = { ...remote, settings_revision: "rev-1", conversation_pins_orthogonal: true, leaders: ["c1"] };
+    await refreshAssistant();
+    fetcher.mockClear();
+    const initialProfile = getState().assistant!;
+    const initialAction = capture()!;
+    const read = () => ({
+      profile: initialProfile,
+      groups: conversationGroups(initialProfile),
+      chats: initialProfile.conversations,
+    });
+
+    // Advance settings_revision in store ahead of React's committed snapshot.
+    patchAssistant({ settings_revision: "rev-2" });
+    fetcher.mockImplementationOnce(async () => {
+      remote = { ...remote, settings_revision: "rev-3", conversations: [chat("c1", ["b"])] };
+      return ack();
+    });
+    const confirmed = await moveChatFromMenu(initialAction, initialProfile.conversations[0], "b", read);
+    expect(confirmed?.conversations[0].tags).toEqual(["b"]);
+    expect(writes()).toHaveLength(1);
+    expect(body(0)).toEqual({ group: "b", expected_conversation_groups: [a, b] });
+
+    // Target group removed in live profile -> refused without dispatching a write.
+    const action2 = capture()!;
+    const p2 = getState().assistant!;
+    patchAssistant({ settings_revision: "rev-4", conversation_groups: [a] });
+    expect(resolveMenuGroupAction(action2, p2.conversations[0], () => ({ profile: p2, groups: [a, b], chats: p2.conversations }), "b")).toEqual({ hold: "changed" });
+
+    // Target chat deleted in live profile -> refused without dispatching a write.
+    patchAssistant({ settings_revision: "rev-5", conversation_groups: [a, b] });
+    const action3 = capture()!;
+    const p3 = getState().assistant!;
+    upsertSession({ ...p3.conversations[0], deleted: true });
+    expect(resolveMenuGroupAction(action3, p3.conversations[0], () => ({ profile: p3, groups: [a, b], chats: p3.conversations }), "b")).toEqual({ hold: "changed" });
+
+    // Scope retired by same-token re-pair -> refused.
+    setPairedToken(action3.scope.token);
+    expect(resolveMenuGroupAction(action3, p3.conversations[0], () => ({ profile: p3, groups: [a, b], chats: p3.conversations }), "b")).toEqual({ hold: "changed" });
+    expect(writes()).toHaveLength(1);
+  });
+
+  it("rechecks task hold against liveProfile instead of a stale inNoGroup closure when recent_task_chats flips from true to false", async () => {
+    const taskChat: Session = { ...chat("c-task", ["a"]), origin: "task" };
+    const plainChat: Session = { ...chat("c-plain", ["a"]), origin: "user" };
+    const dirChat: Session = { ...chat("lead-1", ["a"]), origin: "user" };
+    remote = {
+      ...remote,
+      settings_revision: "rev-1",
+      recent_task_chats: true,
+      conversation_pins_orthogonal: true,
+      leaders: ["lead-1"],
+      conversations: [taskChat, plainChat, dirChat],
+    };
+    await refreshAssistant();
+    fetcher.mockClear();
+
+    const initialProfile = getState().assistant!;
+    const initialAction = capture()!;
+    // Stale closure captured at menu-open time when recent_task_chats was true.
+    const staleInNoGroup = (s: Session) => (!initialProfile.recent_task_chats && s.origin === "task" ? "task" as const : undefined);
+    const read = () => ({
+      profile: initialProfile,
+      groups: conversationGroups(initialProfile),
+      chats: initialProfile.conversations,
+      inNoGroup: staleInNoGroup,
+    });
+
+    // Live profile turns off recent_task_chats before React commits; stale closure still returns undefined.
+    patchAssistant({ recent_task_chats: false, settings_revision: "rev-2" });
+    expect(staleInNoGroup(taskChat)).toBeUndefined();
+    expect(resolveMenuGroupAction(initialAction, taskChat, read, "b")).toEqual({ hold: "task" });
+    await expect(moveChatFromMenu(initialAction, taskChat, "b", read)).resolves.toBeUndefined();
+    expect(writes()).toEqual([]);
+    expect(toast).toHaveBeenLastCalledWith(groupHoldText("task"), "info");
+
+    // Even when recent_task_chats flips without advancing settings_revision, liveProfile still blocks the task row.
+    patchAssistant({ recent_task_chats: false, settings_revision: "rev-1" });
+    expect(resolveMenuGroupAction(initialAction, taskChat, read, "b")).toEqual({ hold: "task" });
+
+    // Task hold takes precedence over pinned hold when both apply on liveProfile.
+    patchAssistant({
+      recent_task_chats: false,
+      settings_revision: "rev-3",
+      pinned_conversations: [{ conversation_id: "c-task", machine_id: "hub" }],
+    });
+    expect(resolveMenuGroupAction(initialAction, taskChat, read, "b")).toEqual({ hold: "task" });
+
+    // Non-task ordinary chats and unpinned directions still rebind and succeed when recent_task_chats is false.
+    patchAssistant({ recent_task_chats: false, settings_revision: "rev-4", pinned_conversations: [] });
+    fetcher.mockImplementationOnce(async () => {
+      remote = {
+        ...remote,
+        recent_task_chats: false,
+        settings_revision: "rev-5",
+        conversations: [taskChat, { ...plainChat, tags: ["b"] }, dirChat],
+      };
+      return ack();
+    });
+    const movedPlain = await moveChatFromMenu(initialAction, plainChat, "b", read);
+    expect(movedPlain?.conversations.find((c) => c.session_id === "c-plain")?.tags).toEqual(["b"]);
+    expect(writes()).toHaveLength(1);
+
+    const dirAction = capture()!;
+    const dirProfile = getState().assistant!;
+    patchAssistant({ recent_task_chats: false, settings_revision: "rev-6" });
+    const dirResolved = resolveMenuGroupAction(dirAction, dirChat, () => ({
+      profile: dirProfile,
+      groups: conversationGroups(dirProfile),
+      chats: dirProfile.conversations,
+    }), "b");
+    expect("context" in dirResolved).toBe(true);
+
+    // When recent_task_chats stays true across a revision bump, moving the task chat succeeds; pinning it returns pinned hold.
+    remote = { ...remote, recent_task_chats: true, settings_revision: "rev-7", pinned_conversations: [] };
+    await refreshAssistant();
+    fetcher.mockClear();
+    const keepOnProfile = getState().assistant!;
+    const keepOnAction = capture()!;
+    const keepOnRead = () => ({
+      profile: keepOnProfile,
+      groups: conversationGroups(keepOnProfile),
+      chats: keepOnProfile.conversations,
+      inNoGroup: (s: Session) => (!keepOnProfile.recent_task_chats && s.origin === "task" ? "task" as const : undefined),
+    });
+    patchAssistant({ settings_revision: "rev-8" });
+    fetcher.mockImplementationOnce(async () => {
+      remote = {
+        ...remote,
+        recent_task_chats: true,
+        settings_revision: "rev-9",
+        conversations: [{ ...taskChat, tags: ["b"] }, { ...plainChat, tags: ["b"] }, dirChat],
+      };
+      return ack();
+    });
+    const movedTask = await moveChatFromMenu(keepOnAction, taskChat, "b", keepOnRead);
+    expect(movedTask?.conversations.find((c) => c.session_id === "c-task")?.tags).toEqual(["b"]);
+    expect(writes()).toHaveLength(1);
+
+    const pinAction = capture()!;
+    const pinProfile = getState().assistant!;
+    patchAssistant({ settings_revision: "rev-10", pinned_conversations: [{ conversation_id: "c-task", machine_id: "hub" }] });
+    expect(resolveMenuGroupAction(pinAction, pinProfile.conversations[0], () => ({
+      profile: pinProfile,
+      groups: conversationGroups(pinProfile),
+      chats: pinProfile.conversations,
+    }), "b")).toEqual({ hold: "pinned" });
+
+    // Hidden Pinned section lets pinned chats join groups during rebind too.
+    const hiddenPinResolved = resolveMenuGroupAction(pinAction, pinProfile.conversations[0], () => ({
+      profile: pinProfile,
+      groups: conversationGroups(pinProfile),
+      chats: pinProfile.conversations,
+      holdOptions: { showPinnedSection: false },
+    }), "b");
+    expect("context" in hiddenPinResolved).toBe(true);
+  });
+
+  it("blocks older-hub fallback task chats and derived non-mine transitions while preserving derived task-origin directions", async () => {
+    const fallbackTask: Session = { ...chat("c-fallback", ["a"]), origin: "" };
+    const dirTask: Session = { ...chat("lead-task", ["a"]), origin: "task" };
+    const plainChat: Session = { ...chat("c-user", ["a"]), origin: "user" };
+    remote = {
+      ...remote,
+      settings_revision: "rev-1",
+      recent_task_chats: true,
+      conversation_pins_orthogonal: true,
+      leaders: ["lead-task"],
+      conversations: [fallbackTask, dirTask, plainChat],
+    };
+    await refreshAssistant();
+    fetcher.mockClear();
+
+    const p1 = getState().assistant!;
+    const act1 = capture()!;
+    const taskChats = { ids: new Set(["c-fallback"]), excluded: new Set<string>(), titles: [] };
+    patchAssistant({ recent_task_chats: false, settings_revision: "rev-2" });
+    expect(resolveMenuGroupAction(act1, fallbackTask, () => ({
+      profile: p1,
+      groups: conversationGroups(p1),
+      chats: p1.conversations,
+      holdOptions: { taskChats },
+    }), "b")).toEqual({ hold: "task" });
+
+    // In derived sidebar, a direction that started as a scheduled task stays in Mine even when recent_task_chats is false.
+    const derivedDir = resolveMenuGroupAction(act1, dirTask, () => ({
+      profile: p1,
+      groups: conversationGroups(p1),
+      chats: p1.conversations,
+      holdOptions: { derived: true, taskChats },
+    }), "b");
+    expect("context" in derivedDir).toBe(true);
+
+    // In derived sidebar, a non-leader chat whose live origin turns into "task" leaves Mine and is blocked.
+    const act2 = capture()!;
+    const p2 = getState().assistant!;
+    upsertSession({ ...plainChat, origin: "task" });
+    expect(resolveMenuGroupAction(act2, plainChat, () => ({
+      profile: p2,
+      groups: conversationGroups(p2),
+      chats: p2.conversations,
+      holdOptions: { derived: true, taskChats },
+    }), "b")).toEqual({ hold: "changed" });
+    expect(writes()).toEqual([]);
   });
 });

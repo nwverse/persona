@@ -3,10 +3,12 @@
 import argparse
 import copy
 import importlib.util
+import io
 import os
 import pathlib
 import subprocess
 import sys
+import tarfile
 import unittest
 from unittest import mock
 
@@ -850,6 +852,467 @@ class PublisherTests(CatalogFixture, unittest.TestCase):
 
     def test_report_without_plan_is_non_fatal(self):
         self.assertEqual(publisher.report_failures(self.directory / "missing.json", fail=True), 0)
+
+    def _build_multi_extension_fixture(self, specs):
+        """Create signed catalog, source mocks, and plan for multiple extensions.
+
+        `specs` is a list of `(extension_id, old_version, new_version)` tuples; when `new_version`
+        is None the extension is unchanged in the plan.
+        """
+        servers = {}
+        catalog_entries = []
+        plan_entries = []
+        source_manifests = {}
+        tags_map = {}
+        for extension_id, old_version, new_version in specs:
+            server = fake_oci.FakeRegistry()
+            servers[extension_id] = server
+
+            def register(manifest, srv=server):
+                data = archive(manifest)
+                encoded = oci.manifest_bytes(oci.manifest(
+                    manifest["id"], manifest["version"], oci.digest(data), len(data)))
+                ref = oci.digest(encoded)
+                srv.blobs.update({oci.digest(data): data, oci.digest(oci.EMPTY_CONFIG): oci.EMPTY_CONFIG})
+                srv.manifests.update({manifest["version"]: encoded, ref: encoded})
+                return {"url": oci.package_url(manifest["id"], ref),
+                        "sha256": oci.digest(data)[7:], "size": len(data)}
+
+            old_manifest = dict(self.entry["manifest"], id=extension_id, version=old_version,
+                                name=extension_id.title())
+            old_pkg = register(old_manifest)
+            old_entry = {"manifest": old_manifest, "tags": ["synthetic"], "packages": [old_pkg]}
+            catalog_entries.append(old_entry)
+            tags_map[extension_id] = ["synthetic"]
+            if new_version is not None:
+                new_manifest = dict(old_manifest, version=new_version)
+                new_pkg = register(new_manifest)
+                plan_entries.append({"manifest": new_manifest, "tags": ["synthetic"], "packages": [new_pkg]})
+                source_manifests[extension_id] = new_manifest
+            else:
+                source_manifests[extension_id] = old_manifest
+
+        body = copy.deepcopy(self.body)
+        body["extensions"] = catalog_entries
+        raw, _ = self.write_signed(body)
+        plan = {
+            "repository_id": publisher.SOURCE_REPOSITORY_ID,
+            "head_sha": SHA,
+            "mode": "versions",
+            "base_payload_sha256": oci.digest(raw),
+            "entries": plan_entries,
+            "release_receipts": [],
+            "removed_ids": [],
+            "catalog_update_required": bool(plan_entries),
+        }
+        return servers, plan, source_manifests, tags_map
+
+    def test_generate_payload_single_failure_reraises_original_exception_unchanged(self):
+        for case, setup, expected_type, expected_message in (
+            ("private-403", lambda srv: setattr(srv, "failure", 403), ValueError,
+             "OCI GET failed (HTTP 403: package may be private or not yet public)"),
+            ("missing-404", lambda srv: srv.manifests.clear(), oci.Missing,
+             "OCI resource not found"),
+            ("bad-archive", lambda srv: None, ValueError,
+             "archive is missing a regular platform binary"),
+        ):
+            with self.subTest(case=case):
+                servers, plan, source_manifests, tags_map = self._build_multi_extension_fixture([
+                    ("demo", "1.0.0", "1.1.0"),
+                    ("other", "1.0.0", "1.1.0"),
+                ])
+                if case == "bad-archive":
+                    bad_manifest = dict(source_manifests["other"],
+                                        runtime={"command": {"linux-amd64": "bin/other"}})
+                    data = archive(bad_manifest)
+                    encoded = oci.manifest_bytes(oci.manifest(
+                        "other", "1.1.0", oci.digest(data), len(data)))
+                    ref = oci.digest(encoded)
+                    servers["other"].blobs[oci.digest(data)] = data
+                    servers["other"].manifests[ref] = encoded
+                    source_manifests["other"] = bad_manifest
+                    plan["entries"][1]["manifest"] = bad_manifest
+                    plan["entries"][1]["packages"] = [{
+                        "url": oci.package_url("other", ref),
+                        "sha256": oci.digest(data)[7:], "size": len(data),
+                    }]
+                else:
+                    setup(servers["other"])
+
+                def factory(path):
+                    ext_id = path.removeprefix(oci.PREFIX)
+                    return oci.Registry(path, transport=servers[ext_id])
+
+                with mock.patch.object(publisher.manifests, "ids", return_value=["demo", "other"]), \
+                     mock.patch.object(publisher.manifests, "packaged",
+                                       side_effect=lambda eid: source_manifests[eid]), \
+                     mock.patch.object(publisher.manifests, "tags",
+                                       side_effect=lambda eid: tags_map[eid]):
+                    with self.assertRaises(expected_type) as caught:
+                        publisher.generate_payload(plan, self.catalog_path, SHA, factory)
+                self.assertEqual(str(caught.exception), expected_message)
+                self.assertNotIn("anonymous OCI verification failed for", str(caught.exception))
+
+    def test_generate_payload_aggregates_multiple_failures_in_sorted_order(self):
+        servers, plan, source_manifests, tags_map = self._build_multi_extension_fixture([
+            ("alpha", "1.0.0", "1.1.0"),
+            ("beta", "1.0.0", "1.1.0"),
+            ("gamma", "1.0.0", "1.1.0"),
+            ("zeta", "1.0.0", "1.1.0"),
+        ])
+        # alpha: missing platform binary in archive.
+        bad_alpha = dict(source_manifests["alpha"], runtime={"command": {"linux-amd64": "bin/alpha"}})
+        alpha_data = archive(bad_alpha)
+        alpha_encoded = oci.manifest_bytes(oci.manifest(
+            "alpha", "1.1.0", oci.digest(alpha_data), len(alpha_data)))
+        alpha_ref = oci.digest(alpha_encoded)
+        servers["alpha"].blobs[oci.digest(alpha_data)] = alpha_data
+        servers["alpha"].manifests[alpha_ref] = alpha_encoded
+        source_manifests["alpha"] = bad_alpha
+        plan["entries"][0]["manifest"] = bad_alpha
+        plan["entries"][0]["packages"] = [{
+            "url": oci.package_url("alpha", alpha_ref),
+            "sha256": oci.digest(alpha_data)[7:], "size": len(alpha_data),
+        }]
+        # gamma: missing OCI manifest (404 -> oci.Missing).
+        servers["gamma"].manifests.clear()
+        # zeta: private package (403).
+        servers["zeta"].failure = 403
+
+        # Downloads ordering puts zeta first and alpha last; failures must still aggregate sorted by id.
+        metadata = {
+            "downloads_updated_at": "2026-01-02T03:04:05Z",
+            "downloads": {"zeta": 400, "gamma": 300, "beta": 200, "alpha": 100},
+        }
+        visited = []
+
+        def factory(path):
+            ext_id = path.removeprefix(oci.PREFIX)
+            visited.append(ext_id)
+            return oci.Registry(path, transport=servers[ext_id])
+
+        with mock.patch.object(publisher.manifests, "ids",
+                               return_value=["alpha", "beta", "gamma", "zeta"]), \
+             mock.patch.object(publisher.manifests, "packaged",
+                               side_effect=lambda eid: source_manifests[eid]), \
+             mock.patch.object(publisher.manifests, "tags",
+                               side_effect=lambda eid: tags_map[eid]):
+            with self.assertRaises(ValueError) as caught:
+                publisher.generate_payload(plan, self.catalog_path, SHA, factory, metadata=metadata)
+        # Every extension is checked despite zeta failing first.
+        self.assertEqual(visited, ["zeta", "gamma", "beta", "alpha"])
+        self.assertEqual(
+            str(caught.exception),
+            "anonymous OCI verification failed for 3 extensions: "
+            "alpha (archive is missing a regular platform binary); "
+            "gamma (OCI resource not found); "
+            "zeta (OCI GET failed (HTTP 403: package may be private or not yet public))",
+        )
+        self.assertNotIn("beta", str(caught.exception))
+
+    def test_verify_catalog_packages_multi_platform_and_multi_release_report_once_per_extension(self):
+        # Multi-platform private package fails on its first platform without duplicate reports or extra requests.
+        alpha_server = fake_oci.FakeRegistry()
+        alpha_manifest = dict(self.entry["manifest"], id="alpha", version="1.0.0", name="Alpha",
+                              runtime={"command": {"linux-amd64": "bin/linux", "darwin-arm64": "bin/mac"}})
+        alpha_packages = []
+        for platform, path in alpha_manifest["runtime"]["command"].items():
+            data = archive(alpha_manifest, [(path, b"bin", 0o755)])
+            encoded = oci.manifest_bytes(oci.manifest("alpha", "1.0.0", oci.digest(data), len(data), platform))
+            ref = oci.digest(encoded)
+            alpha_packages.append({"url": oci.package_url("alpha", ref),
+                                   "sha256": oci.digest(data)[7:], "size": len(data),
+                                   "platforms": [platform]})
+        alpha_server.failure = 403
+        alpha_entry = {"manifest": alpha_manifest, "tags": [], "packages": alpha_packages}
+
+        # Multi-release extension: historical baseline succeeds, newer release archive fails.
+        beta_server = fake_oci.FakeRegistry()
+        beta_old = dict(self.entry["manifest"], id="beta", version="1.0.0", name="Beta")
+        beta_old_data = archive(beta_old)
+        beta_old_encoded = oci.manifest_bytes(oci.manifest("beta", "1.0.0", oci.digest(beta_old_data), len(beta_old_data)))
+        beta_old_ref = oci.digest(beta_old_encoded)
+        beta_server.blobs.update({oci.digest(beta_old_data): beta_old_data,
+                                  oci.digest(oci.EMPTY_CONFIG): oci.EMPTY_CONFIG})
+        beta_server.manifests[beta_old_ref] = beta_old_encoded
+        beta_new = dict(self.entry["manifest"], id="beta", version="2.0.0", name="Beta",
+                        runtime={"command": {"linux-amd64": "bin/beta"}})
+        beta_new_data = archive(beta_new)
+        beta_new_encoded = oci.manifest_bytes(oci.manifest("beta", "2.0.0", oci.digest(beta_new_data), len(beta_new_data)))
+        beta_new_ref = oci.digest(beta_new_encoded)
+        beta_server.blobs[oci.digest(beta_new_data)] = beta_new_data
+        beta_server.manifests[beta_new_ref] = beta_new_encoded
+        beta_entry = {
+            "manifest": beta_old,
+            "tags": [],
+            "packages": [{"url": oci.package_url("beta", beta_old_ref),
+                          "sha256": oci.digest(beta_old_data)[7:], "size": len(beta_old_data)}],
+            "releases": [{
+                "manifest": beta_new,
+                "packages": [{"url": oci.package_url("beta", beta_new_ref),
+                              "sha256": oci.digest(beta_new_data)[7:], "size": len(beta_new_data)}],
+            }],
+        }
+
+        servers = {"alpha": alpha_server, "beta": beta_server}
+        factory = lambda path: oci.Registry(path, transport=servers[path.removeprefix(oci.PREFIX)])
+        with self.assertRaises(ValueError) as caught:
+            publisher.verify_catalog_packages([beta_entry, alpha_entry], factory)
+        self.assertEqual(
+            str(caught.exception),
+            "anonymous OCI verification failed for 2 extensions: "
+            "alpha (OCI GET failed (HTTP 403: package may be private or not yet public)); "
+            "beta (archive is missing a regular platform binary)",
+        )
+        # alpha stopped on its first platform after 403 instead of hammering the second platform.
+        manifest_calls = [c for c in alpha_server.calls if "/manifests/" in c[1]]
+        self.assertEqual(len(manifest_calls), 1)
+
+    def test_unchanged_catalog_aggregates_multiple_failures_and_preserves_single_failure(self):
+        servers, plan, source_manifests, tags_map = self._build_multi_extension_fixture([
+            ("zeta", "1.0.0", None),
+            ("beta", "1.0.0", None),
+            ("alpha", "1.0.0", None),
+        ])
+        factory = lambda path: oci.Registry(path, transport=servers[path.removeprefix(oci.PREFIX)])
+        with mock.patch.object(publisher.manifests, "ids", return_value=["alpha", "beta", "zeta"]), \
+             mock.patch.object(publisher.manifests, "packaged",
+                               side_effect=lambda eid: source_manifests[eid]), \
+             mock.patch.object(publisher.manifests, "tags",
+                               side_effect=lambda eid: tags_map[eid]):
+            # Single failure re-raises verbatim.
+            servers["zeta"].failure = 401
+            with self.assertRaises(ValueError) as single:
+                publisher.unchanged_catalog(plan, self.catalog_path, SHA, factory)
+            self.assertEqual(
+                str(single.exception),
+                "OCI GET failed (HTTP 401: package may be private or not yet public)",
+            )
+            # Multiple failures aggregate in sorted extension_id order regardless of catalog order.
+            servers["alpha"].failure = 403
+            visited = []
+
+            def tracking_factory(path):
+                ext_id = path.removeprefix(oci.PREFIX)
+                visited.append(ext_id)
+                return oci.Registry(path, transport=servers[ext_id])
+
+            with self.assertRaises(ValueError) as multi:
+                publisher.unchanged_catalog(plan, self.catalog_path, SHA, tracking_factory)
+            self.assertEqual(visited, ["zeta", "beta", "alpha"])
+            self.assertEqual(
+                str(multi.exception),
+                "anonymous OCI verification failed for 2 extensions: "
+                "alpha (OCI GET failed (HTTP 403: package may be private or not yet public)); "
+                "zeta (OCI GET failed (HTTP 401: package may be private or not yet public))",
+            )
+
+
+MINIMAL_MANIFEST = {"manifest_version": 1, "id": "demo", "version": "1.2.3", "name": "Demo"}
+
+
+def raw_tar_gz(entries):
+    """Build a gzip tar with arbitrary member names (the shared archive() helper always prefixes the id)."""
+    output = io.BytesIO()
+    with tarfile.open(fileobj=output, mode="w:gz") as archive:
+        for name, payload in entries:
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(payload), 0o644
+            archive.addfile(info, io.BytesIO(payload))
+    return output.getvalue()
+
+
+class ScanBudgetTests(unittest.TestCase):
+    class _EndOfStream:
+        def __init__(self, requests):
+            self.requests = requests
+
+        def read(self, size=-1):
+            self.requests.append(size)
+            return b""
+
+    class _FixedChunks:
+        def __init__(self):
+            self.requests = []
+
+        def read(self, size=-1):
+            self.requests.append(size)
+            return b"x" * size
+
+    def test_missing_negative_and_none_sizes_are_bounded(self):
+        requests = []
+        budget = publisher.ScanBudget(self._EndOfStream(requests))
+        for read in (budget.read, lambda: budget.read(-1), lambda: budget.read(None)):
+            requests.clear()
+            self.assertEqual(read(), b"")
+            # The underlying stream must never receive the negative/None "read to EOF" sentinel.
+            self.assertEqual(requests, [publisher.MAX_TAR_BYTES + 1])
+            self.assertIsInstance(requests[0], int)
+            self.assertGreater(requests[0], 0)
+
+    def test_cumulative_reads_stop_at_the_budget_plus_one_byte(self):
+        stream = self._FixedChunks()
+        with mock.patch.object(publisher, "MAX_TAR_BYTES", 10):
+            budget = publisher.ScanBudget(stream)
+            self.assertEqual(budget.read(4), b"x" * 4)
+            self.assertEqual(budget.read(4), b"x" * 4)
+            self.assertEqual(budget.read(2), b"x" * 2)
+            self.assertEqual(budget.left, 0)
+            # The next call is allowed one byte beyond the budget so overflow is detected.
+            with self.assertRaisesRegex(ValueError, "decompressed scan budget"):
+                budget.read(1)
+            self.assertEqual(stream.requests[-1], 1)
+
+        # Near the limit, a sentinel read asks only for the remaining bytes plus one; that over-read
+        # is the single sentinel byte and it trips the budget error.
+        stream = self._FixedChunks()
+        with mock.patch.object(publisher, "MAX_TAR_BYTES", 10):
+            budget = publisher.ScanBudget(stream)
+            budget.read(7)
+            with self.assertRaisesRegex(ValueError, "decompressed scan budget"):
+                budget.read(-1)
+            self.assertEqual(stream.requests[-1], 4)
+
+    def test_oversized_positive_read_is_capped_then_detected(self):
+        stream = self._FixedChunks()
+        with mock.patch.object(publisher, "MAX_TAR_BYTES", 10):
+            budget = publisher.ScanBudget(stream)
+            budget.read(9)
+            with self.assertRaisesRegex(ValueError, "decompressed scan budget"):
+                budget.read(100)
+            # Only the remaining one byte plus the overflow sentinel is requested, never 100.
+            self.assertEqual(stream.requests[-1], 2)
+
+
+class ScanArchiveInputTests(unittest.TestCase):
+    def test_non_bytes_input_is_rejected_before_touching_length(self):
+        for value in (None, "", "demo", 123, ["demo"], {"id": "demo"}, memoryview(b"demo")):
+            with self.subTest(value=repr(value)), \
+                    self.assertRaisesRegex(ValueError, "archive input must be bytes"):
+                publisher.scan_archive(value, "demo")
+
+    def test_bytearray_is_accepted_like_bytes(self):
+        data = archive(MINIMAL_MANIFEST)
+        manifest, _, saved = publisher.scan_archive(bytearray(data), "demo")
+        self.assertEqual(manifest["id"], "demo")
+        self.assertIn("persona-extension.json", saved)
+
+    def test_extractfile_returning_none_fails_closed(self):
+        data = archive(MINIMAL_MANIFEST)
+        with mock.patch.object(tarfile.TarFile, "extractfile", return_value=None), \
+                self.assertRaisesRegex(ValueError, "could not be extracted"):
+            publisher.scan_archive(data, "demo")
+
+    def test_member_read_length_mismatch_fails_closed(self):
+        data = archive(MINIMAL_MANIFEST)
+
+        class ShortMember:
+            def read(self, size=-1):
+                return b"short"
+
+        class LongMember:
+            def read(self, size=-1):
+                return b"x" * (size + 1)
+
+        for replacement, label in ((ShortMember(), "truncated"), (LongMember(), "overlong")):
+            with self.subTest(label=label), \
+                    mock.patch.object(tarfile.TarFile, "extractfile", return_value=replacement), \
+                    self.assertRaisesRegex(ValueError, "size mismatch or truncated"):
+                publisher.scan_archive(data, "demo")
+
+    def test_truncated_gzip_archive_fails_closed(self):
+        data = archive(MINIMAL_MANIFEST)
+        with self.assertRaises(ValueError):
+            publisher.scan_archive(data[: max(1, len(data) // 2)], "demo")
+
+    def test_repeated_dot_segments_control_and_backslash_paths_are_rejected(self):
+        payload = catalog.encode(MINIMAL_MANIFEST)
+        bad_names = (
+            "././demo/persona-extension.json",
+            "demo/./persona-extension.json",
+            "demo/../persona-extension.json",
+            "../demo/persona-extension.json",
+            "/demo/persona-extension.json",
+            "demo\\persona-extension.json",
+            "demo/x\x01y/persona-extension.json",
+        )
+        for name in bad_names:
+            with self.subTest(name=name), \
+                    self.assertRaisesRegex(ValueError, "unsafe path"):
+                publisher.scan_archive(raw_tar_gz([(name, payload)]), "demo")
+
+    def test_single_leading_dot_slash_prefix_remains_supported(self):
+        data = raw_tar_gz([("./demo/persona-extension.json", catalog.encode(MINIMAL_MANIFEST))])
+        manifest, _, saved = publisher.scan_archive(data, "demo")
+        self.assertEqual(manifest["id"], "demo")
+        self.assertIn("persona-extension.json", saved)
+
+
+class GitHubReadFailureTests(unittest.TestCase):
+    def test_missing_binary_fails_closed_without_diagnostic(self):
+        diagnostic = "gh executable not found: synthetic-secret-token"
+        with mock.patch.object(publisher.subprocess, "run",
+                               side_effect=FileNotFoundError(diagnostic)):
+            with self.assertRaises(ValueError) as caught:
+                publisher.gh("api", "repos/nwverse/persona")
+        self.assertEqual(str(caught.exception), "GitHub read operation failed: api")
+        self.assertNotIn("synthetic-secret-token", str(caught.exception))
+
+    def test_timeout_fails_closed(self):
+        timeout = subprocess.TimeoutExpired(["gh", "api"], 180)
+        with mock.patch.object(publisher.subprocess, "run", side_effect=timeout):
+            with self.assertRaises(ValueError) as caught:
+                publisher.gh("api", "repos/nwverse/persona")
+        self.assertEqual(str(caught.exception), "GitHub read operation failed: api")
+
+    def test_nonzero_exit_fails_closed_without_stderr(self):
+        result = mock.Mock(returncode=1, stdout=b"", stderr=b"token=synthetic-secret")
+        with mock.patch.object(publisher.subprocess, "run", return_value=result):
+            with self.assertRaises(ValueError) as caught:
+                publisher.gh("api", "repos/nwverse/persona")
+        self.assertEqual(str(caught.exception), "GitHub read operation failed: api")
+        self.assertNotIn("synthetic-secret", str(caught.exception))
+
+    def test_successful_read_returns_stdout(self):
+        result = mock.Mock(returncode=0, stdout=b'{"ok": true}')
+        with mock.patch.object(publisher.subprocess, "run", return_value=result):
+            self.assertEqual(publisher.gh("api", "repos/nwverse/persona"), b'{"ok": true}')
+
+
+class IdentityBoundaryTests(unittest.TestCase):
+    def test_accepts_integer_and_pure_digit_string_id(self):
+        repository = publisher.SOURCE_REPOSITORY
+        repository_id = publisher.SOURCE_REPOSITORY_ID
+        for value in (repository_id, str(repository_id)):
+            with self.subTest(value=repr(value)):
+                publisher.identity(repository, value, "refs/heads/main")
+
+    def test_rejects_bool_repository_id(self):
+        for value in (True, False):
+            with self.subTest(value=value), \
+                    self.assertRaisesRegex(ValueError, "monorepo identity"):
+                publisher.identity(publisher.SOURCE_REPOSITORY, value, "refs/heads/main")
+
+    def test_rejects_none_and_non_integer_id_shapes(self):
+        for value in (None, 123, float(publisher.SOURCE_REPOSITORY_ID), "123", "abc",
+                      "", " " + str(publisher.SOURCE_REPOSITORY_ID),
+                      str(publisher.SOURCE_REPOSITORY_ID) + " "):
+            with self.subTest(value=repr(value)), \
+                    self.assertRaisesRegex(ValueError, "monorepo identity"):
+                publisher.identity(publisher.SOURCE_REPOSITORY, value, "refs/heads/main")
+
+    def test_rejects_non_string_or_wrong_repository(self):
+        for repository in (None, 123, ["nwverse/persona"], "nwverse/persona-extensions"):
+            with self.subTest(repository=repr(repository)), \
+                    self.assertRaisesRegex(ValueError, "monorepo identity"):
+                publisher.identity(repository, publisher.SOURCE_REPOSITORY_ID, "refs/heads/main")
+
+    def test_rejects_non_string_or_untrusted_ref(self):
+        for ref in (None, 123, "main", "refs/tags/main", "refs/heads/other"):
+            with self.subTest(ref=repr(ref)), \
+                    self.assertRaisesRegex(ValueError, "trusted main"):
+                publisher.identity(publisher.SOURCE_REPOSITORY,
+                                   publisher.SOURCE_REPOSITORY_ID, ref)
 
 
 if __name__ == "__main__":

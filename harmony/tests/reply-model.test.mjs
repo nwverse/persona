@@ -20,7 +20,7 @@ test('the composer keeps the requested id, even after a gateway answers with ano
   assert.equal(sessionDisplayModel({model:'old'}), 'old');
 });
 
-import {catalogModelName, modelDisplayName, modelContextSize, sameModelId} from '../entry/src/main/ets/core/ModelDisplay.ts';
+import {catalogModelName, modelCompactDisplayName, modelDisplayName, modelContextSize, sameModelId} from '../entry/src/main/ets/core/ModelDisplay.ts';
 
 test('shared display, context and equivalence fixture', () => {
   for (const [id, name, size] of fixture.display) {
@@ -30,6 +30,10 @@ test('shared display, context and equivalence fixture', () => {
   for (const [a, b, same] of fixture.same) {
     assert.equal(sameModelId(a, b), same, a + ' / ' + b);
     assert.equal(sameModelId(b, a), same, b + ' / ' + a);
+  }
+  assert.ok(Array.isArray(fixture.compact) && fixture.compact.length > 0);
+  for (const [input, compact] of fixture.compact) {
+    assert.equal(modelCompactDisplayName(input), compact, input);
   }
   assert.equal(catalogModelName('gateway/model-a', 'Custom name (200K context)'), 'Custom name');
   assert.equal(catalogModelName('gateway/gpt-5.5', 'gpt-5.5'), 'GPT-5.5');

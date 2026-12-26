@@ -88,3 +88,36 @@ func TestClearStopMarkTimestampOrdering(t *testing.T) {
 		t.Fatal("stop mark remained after clear")
 	}
 }
+
+func TestManagedProfileStopMarksApplyAndClear(t *testing.T) {
+	now := time.Now()
+	marks := map[string]agy.StopMark{stoppedTestID: agy.NewStopMark(stoppedTestRow, now)}
+	list := []proto.Session{
+		{SessionID: "agy-work-" + stoppedTestID, Agent: "agy", SourceInstanceID: "agy-work", Status: proto.StatusWorking, UpdatedAt: now.Add(-time.Hour)},
+		{SessionID: "agywrap-" + stoppedTestID, Agent: "agy", SourceInstanceID: "agy-wrap", Status: proto.StatusWorking, UpdatedAt: now.Add(-time.Hour)},
+		{SessionID: "agy-remote-" + stoppedTestID, Agent: "agy", SourceInstanceID: "agy-remote", Status: proto.StatusWorking, UpdatedAt: now.Add(-time.Hour)},
+		{SessionID: "claude-" + stoppedTestID, Agent: "claude", SourceInstanceID: "claude", Status: proto.StatusWorking, UpdatedAt: now.Add(-time.Hour)},
+	}
+	agy.ApplyStopMarks(marks, list, nil, now)
+	if list[0].Status != proto.StatusOffline || list[0].Capabilities == nil || list[0].Capabilities.StopCause != proto.StopUser {
+		t.Fatalf("managed profile row not marked stopped: %+v", list[0])
+	}
+	if list[1].Status != proto.StatusOffline || list[1].Capabilities == nil || list[1].Capabilities.StopCause != proto.StopUser {
+		t.Fatalf("custom-prefix profile row not marked stopped: %+v", list[1])
+	}
+	if list[2].Status != proto.StatusWorking {
+		t.Fatalf("remote agy row unexpectedly marked stopped: %+v", list[2])
+	}
+	if list[3].Status != proto.StatusWorking {
+		t.Fatalf("non-agy row unexpectedly marked stopped: %+v", list[3])
+	}
+	if agy.ClearStopMark(marks, "agy-remote-"+stoppedTestID, now) {
+		t.Fatal("remote agy id unexpectedly cleared stop mark")
+	}
+	if !agy.ClearStopMark(marks, "agywrap_"+stoppedTestID, now) {
+		t.Fatal("custom-prefix profile id failed to clear stop mark")
+	}
+	if _, ok := marks[stoppedTestID]; ok {
+		t.Fatal("stop mark remained after custom-prefix clear")
+	}
+}

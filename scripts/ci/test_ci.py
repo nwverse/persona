@@ -446,6 +446,7 @@ class ManualWorkflowTests(unittest.TestCase):
                 'server/internal/upgrade/**',
                 'server/internal/update/**',
                 'server/internal/hub/selfupdate*.go',
+                'server/internal/hub/updateprogram/**',
                 'server/internal/hubcli/**',
                 'server/internal/managerupdate/**',
                 'server/go.mod',
