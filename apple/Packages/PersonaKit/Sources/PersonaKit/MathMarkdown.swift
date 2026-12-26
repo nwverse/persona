@@ -6,7 +6,7 @@ import Foundation
 /// - inline math — `$…$` and `\(…\)` — becomes an inline image `![…](persona-math:…)` (`MathInlineImages`).
 /// Code spans, fences and indented code are left alone. A `$` opens only before a non-space and closes only after one
 /// and not before a digit (pandoc's rule), so "$5 and $10" stays text; `\$` is a dollar. A span with CJK words in it
-/// is prose, not a formula.
+/// is prose, not a formula. A table's cells are read one by one, so a formula stays in its cell.
 public nonisolated enum MathMarkdown {
     public static let scheme = "persona-math"
     public static let fence = "math"
@@ -16,7 +16,9 @@ public nonisolated enum MathMarkdown {
         var out: [String] = []
         var fence: MarkdownFence?
         var block: (end: String, lines: [String])?
-        for line in md.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
+        var table: Int? // in a table, this many quote markers deep
+        let lines = md.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        for (n, line) in lines.enumerated() {
             let t = line.trimmingCharacters(in: .whitespaces)
             if var b = block {
                 if t == b.end {
@@ -35,18 +37,26 @@ public nonisolated enum MathMarkdown {
             }
             if let f = MarkdownFence.opening(t) {
                 fence = f
+                table = nil
                 out.append(line)
                 continue
             }
+            table = table.flatMap { goesOn($0, t) ? $0 : nil } ?? (n + 1 < lines.count ? opens(t, lines[n + 1]) : nil)
             if line.hasPrefix("    ") || line.hasPrefix("\t") {
                 out.append(line)
                 continue
             }
             if t == "$$" || t == "\\[" {
                 block = (t == "$$" ? "$$" : "\\]", [])
+                table = nil
                 continue
             }
-            if let tex = display(t) {
+            let displayed = display(t)
+            if table != nil, t.contains("|"), displayed == nil || !t.hasPrefix("$$") && !t.hasPrefix("\\[") {
+                out.append(row(line))
+                continue
+            }
+            if let tex = displayed {
                 out += ["```" + Self.fence, tex, "```"]
                 continue
             }
@@ -135,6 +145,40 @@ public nonisolated enum MathMarkdown {
             j += 1
         }
         return nil
+    }
+
+    // MARK: - Tables
+
+    /// Whether `t` is the header row of a table: over a delimiter row of as many cells, in the same quote, after a list
+    /// item's marker or not. How many quote markers deep; nil when it is not one.
+    private static func opens(_ t: String, _ next: String) -> Int? {
+        guard next.contains("|"), t.contains("|") else { return nil }
+        let (depth, head) = CJKEmphasis.unquoted(t), (under, divider) = CJKEmphasis.unquoted(next.trimmingCharacters(in: .whitespaces))
+        guard depth == under, AnswerParts.isDelimiterRow(divider), AnswerParts.atxLevel(head) == nil,
+              AnswerParts.cells(CJKEmphasis.listContent(head) ?? head) == AnswerParts.cells(divider) else { return nil }
+        return depth
+    }
+
+    /// Whether the table `depth` quote markers deep goes on with `t`: until a blank line or one that starts another block.
+    private static func goesOn(_ depth: Int, _ t: String) -> Bool {
+        let (quotes, rest) = CJKEmphasis.unquoted(t)
+        return quotes == depth && !rest.isEmpty && AnswerParts.atxLevel(rest) == nil && CJKEmphasis.listContent(rest) == nil
+    }
+
+    /// A table's row, each cell rewritten on its own. A cell ends at every `|` that is not escaped, in code too, as GFM
+    /// and the web read it.
+    private static func row(_ line: String) -> String {
+        var out = "", cell = "", escaped = false
+        for ch in line {
+            if ch == "|", !escaped {
+                out += inline(cell) + "|"
+                cell = ""
+            } else {
+                cell.append(ch)
+            }
+            escaped = ch == "\\" && !escaped
+        }
+        return out + inline(cell)
     }
 
     private static func inline(_ line: String) -> String {

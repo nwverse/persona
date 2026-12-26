@@ -40,6 +40,42 @@ struct MathMarkdownTests {
         #expect(MathMarkdown.rewrite("$$\na + b\n还没写完") == "$$\na + b\n还没写完")
     }
 
+    /// A table's cells end at each `|`, before anything in them is read, so a `$` never pairs with one in another cell.
+    @Test func aDollarInATableStaysInItsCell() {
+        let divider = "|---|---|"
+        for table in [
+            "| 真实成本 ($) | **ΔF1/$** |\n\(divider)\n| 0.42 | +0.003 |",
+            "| Plan | Notes |\n\(divider)\n| ($) monthly | yearly/$ |",
+            "Cost ($) | Gain/$\n---|---\n1 | 2",
+            "> | Cost ($) | Gain/$ |\n> |---|---|\n> | a ($) | b/$ |",
+            "- | Cost ($) | Gain/$ |\n  |---|---|\n  | a ($) | b/$ |",
+            "Prices:\n| Cost ($) | Gain/$ |\n| :-- | --: |\n| `a ($)` | b/$ |",
+            "$a | b$\n---|---\n$c | d$",
+            "| a | b |\n\(divider)\n| `x ($) | y/$` |", // a `|` ends a cell in code too
+        ] {
+            #expect(MathMarkdown.rewrite(table) == table, "\(table)")
+        }
+    }
+
+    @Test func aFormulaInATableCellIsStillOne() {
+        let md = "| Area | **Cost ($)** | Note |\n|---|---|---|\n| $x^2$ | **is $y$ now** | per/$ |\n| \\(z\\) | $5 | $6 |"
+        #expect(MathMarkdown.rewrite(md) == "| Area | **Cost ($)** | Note |\n|---|---|---|\n| \(img("x^2")) | **is** \(img("y")) **now** | per/$ |\n| \(img("z")) | $5 | $6 |")
+        // An escaped `|` does not end a cell.
+        #expect(MathMarkdown.rewrite("| a | b |\n|---|---|\n| $p\\|q$ | c |") == "| a | b |\n|---|---|\n| \(img("p\\|q")) | c |")
+    }
+
+    @Test func aPipeOutsideATableIsPartOfTheFormula() {
+        #expect(MathMarkdown.rewrite("so $|x|$ holds") == "so \(img("|x|")) holds")
+        #expect(MathMarkdown.rewrite("$|x|$") == "```math\n|x|\n```")
+        for after in ["\n$|x|$ again", "- $|x|$ again", "## $|x|$ again", "> $|x|$ again"] { // the table is over
+            let md = "| a | b |\n|---|---|\n| 1 | 2 |\n" + after
+            #expect(MathMarkdown.rewrite(md) == md.replacingOccurrences(of: "$|x|$", with: img("|x|")), "\(after)")
+        }
+        #expect(MathMarkdown.rewrite("| a | b |\n|---|---|\n$$|x|$$").hasSuffix("\n```math\n|x|\n```"))
+        #expect(MathMarkdown.rewrite("| one | two |\n|---|\n$|x|$ here").contains(img("|x|")), "a delimiter row of another width makes no table")
+        #expect(MathMarkdown.rewrite("Title | x\n---\n$|x|$ here").contains(img("|x|")), "a heading's underline")
+    }
+
     // #36113: MarkdownUI drops an inline image inside bold, italics, strikethrough or a link; the formula comes out of it.
     private func img(_ tex: String) -> String { "![\(tex)](\(MathMarkdown.url(tex)))" }
 
