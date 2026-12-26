@@ -271,3 +271,27 @@ func TestRememberedReconnectDoesNotClaimReplacementAfterHistoryCheck(t *testing.
 		t.Fatal("a remembered answer claimed a replacement installed after its history check")
 	}
 }
+
+// The node of a shared Codex passes on what the owner said now, nothing that is remembered: its card waits for them.
+func TestASharedCodexCardIsNotAnsweredByWhatIsRemembered(t *testing.T) {
+	yes, keys := true, []string{"example:write"}
+	for id, waits := range map[string]bool{"codex-shared": true, "ix_own": false} {
+		ft := newFleetTest(t)
+		if err := ft.st.AllowAlways(t.Context(), "agent", "mcp__example__write", keys); err != nil {
+			t.Fatal(err)
+		}
+		ix := proto.Interaction{ID: id, SessionID: "agent", Agent: "codex", Kind: proto.IxPermission, ToolName: "mcp__example__write", AlwaysKeys: keys,
+			CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Minute)}
+		result := make(chan proto.Resolution, 1)
+		go func() { r, _ := ft.s.nodeInteraction(t.Context(), ix); result <- r }()
+		if waits {
+			ft.waitPending(1)
+			if err := ft.s.resolve(id, proto.Resolution{Allow: &yes}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if r := <-result; r.Allow == nil || !*r.Allow || r.Remembered == waits {
+			t.Errorf("%s: %+v", id, r)
+		}
+	}
+}
