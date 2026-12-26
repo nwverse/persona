@@ -3,20 +3,8 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  below,
-  dirName,
-  fileName,
-  isMachineRef,
-  joinPath,
-  linkLine,
-  parseDiff,
-  resolveRef,
-  toolFile,
-  type FileContent,
-  type GitFile,
-  type GitStatus,
-} from "./files";
+import { dirName, fileName, isMachineRef, joinPath, parseDiff, resolveRef, toolFile, type FileContent, type GitFile, type GitStatus } from "./files";
+import { below, linkLine } from "./file-links";
 import { inlineHTML, markdownChunks, simplifyHTML } from "./markdown-doc";
 import {
   columns,

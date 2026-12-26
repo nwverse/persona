@@ -612,7 +612,7 @@ func (s *Service) logicalHistory() *logicalhistory.Component {
 		MachinePhysicallyOffline:  s.machinePhysicallyOffline,
 		ReadNotedSpaces:           s.readNotedSpaces,
 		TrackStrictness: func(ctx context.Context, space string) int {
-			return s.trackPolicy(ctx, space).strictness()
+			return s.trackPolicy(ctx, space).Strictness()
 		},
 		DirectionClearFacts: func(ctx context.Context, id string) (outside, ended, loaded bool) {
 			d, _, loaded := s.directionSnapshot(ctx, id)

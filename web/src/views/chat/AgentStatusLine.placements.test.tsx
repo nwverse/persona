@@ -199,8 +199,8 @@ describe("core/composer.status-bar placements (#28869 Phase 8-2)", () => {
     const bypassBtn = host.querySelector<HTMLElement>('[data-mode="bypassPermissions"]')!;
     expect(Boolean(bypassBtn.textContent)).toBe(variants[5] === "label");
     if (variants[5] === "compact") {
-      expect(bypassBtn.className).toContain("bg-orange-tint");
-      expect(bypassBtn.className).toContain("text-orange");
+      expect(bypassBtn.className).toContain("bg-field");
+      expect(bypassBtn.className).not.toContain("orange");
     }
   });
 
@@ -225,7 +225,7 @@ describe("core/composer.status-bar placements (#28869 Phase 8-2)", () => {
     expect(ws.className).toContain("max-w-44");
     expect(ws.className).toContain("@max-[600px]/composer:max-w-[108px]");
     // never narrower than it is tall when the other buttons squeeze it, and a circle once its words are gone
-    expect(ws.className).toContain("min-w-[30px]!");
+    expect(ws.className).toContain("min-w-composer-tool!");
     expect(ws.className).toContain("@max-md/composer:aspect-square");
     expect(ws.querySelector("[data-workspace-name]")?.className).toContain("@max-[600px]/composer:hidden");
     expect(ws.querySelector("[data-workspace-branch]")?.className).toContain("@max-md/composer:hidden");
@@ -598,7 +598,7 @@ describe("core/composer.status-bar placements (#28869 Phase 8-2)", () => {
     writeLocalUILab("session_insights", true);
     const source = makeStatusSnapshot();
     source.effective = [{
-      region_id: COMPOSER_ACTIONS_REGION,
+      region_id: uIPlacementRegionID("core/composer.trailing-actions"),
       scope: uIPlacementScope("web:regular"),
       entries: [{
         ...webEntry(COMPOSER_VOICE_CALL, "pinned"),

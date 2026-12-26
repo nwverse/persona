@@ -3,7 +3,7 @@
 // anchored at the picked line (Enter or ✓ saves, Esc cancels).
 import { useEffect, useRef, useState } from "react";
 import { readElementBounds, sameBounds } from "../../../lib/comment-marks";
-import { lineRange } from "../../../lib/comments";
+import { lineRange } from "../../../lib/comments-code";
 import { Icon } from "../../../ui/icons";
 import type { CommentBarAnchor, CommentBarBounds } from "../../chat/CommentBar";
 import { CommentBarOverlay, preloadCommentBar } from "../../chat/CommentBarOverlay";

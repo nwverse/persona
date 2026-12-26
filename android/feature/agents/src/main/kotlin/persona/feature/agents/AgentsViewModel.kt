@@ -25,8 +25,8 @@ import java.util.UUID
 
 private data class GroupListCounts(val filter: SessionListFilter, val revision: String, val counts: SessionListCounts)
 /** Older hubs omit the origin breakdown; use the visible projection for those pages. */
-private fun SessionListCounts.larkGroups(local: Map<AgentQuickFilter, Int>): Int =
-    if (paneSource.isEmpty()) local[AgentQuickFilter.Feishu] ?: 0 else paneSource["feishu"] ?: 0
+private fun SessionListCounts.larkGroups(local: Map<AgentQuickFilter, Int>, hubPaneSource: Boolean = paneSource.isNotEmpty()): Int =
+    if (!hubPaneSource) local[AgentQuickFilter.Feishu] ?: 0 else paneSource["feishu"] ?: 0
 
 /** The chats the shell held on entry: one that was Unread, one that was Just finished (#9786). */
 private data class HeldChats(val unread: SessionKey?, val finished: SessionKey?)
@@ -116,8 +116,12 @@ internal data class AgentsPageState(
     val botsShown: Boolean = false,
     /** The computers whose bots the section leaves out (another assistant's, another hub group's); null where the list has no such section. */
     val botsLeftOut: Set<String>? = emptySet(),
-    /** Covered bot Home Chats across all admitted computers (without machineFilter), for paged computer/group chip counts. */
-    val everywhereCoveredBotHomes: Set<SessionKey> = emptySet(),
+    /** Computers whose bots all have a row in the unfiltered Bots section for paged count subtraction (#42034). */
+    val pagedBotCoveredMachines: Set<String> = emptySet(),
+    /** Same as [pagedBotCoveredMachines] without [AgentListSettings.machineFilter], for paged computer chips. */
+    val everywhereBotCoveredMachines: Set<String> = emptySet(),
+    /** Same across all hub groups for the current assistant, for paged hub-group chips. */
+    val groupBotCoveredMachines: Set<String> = emptySet(),
 )
 
 /**
@@ -518,9 +522,10 @@ internal class AgentsViewModel(
             val all = scopedAgentList(rows, knownMachines, prefs, projection.copy(quick = AgentQuickFilter.All, kept = emptySet(), coveredBotHomes = allCovered, allCoveredBotHomes = allCovered),
                 todos, directions = directions, now = now)
             val hidden = group?.let { prefs.hiddenBotmuxHubs.intersect(setOf(it.namespace)) } ?: prefs.hiddenBotmuxHubs
-            val larkCount = if (pagination.paged && pagination.filter.hiddenBotmuxHubs == hidden)
-                pagination.counts.larkGroups(all.counts)
-            else all.counts[AgentQuickFilter.Feishu] ?: 0
+            val larkCount = if (pagination.paged && pagination.filter.hiddenBotmuxHubs == hidden) {
+                val covered = coveredBotMachinesForCounts(admittedBots, requested.copy(now = now), machineNameOf)
+                pagination.counts.withoutCoveredBotHomes(covered).larkGroups(all.counts, pagination.counts.paneSource.isNotEmpty())
+            } else all.counts[AgentQuickFilter.Feishu] ?: 0
             val effectiveQuick = if (requested.quick == AgentQuickFilter.Feishu && larkCount == 0) {
                 if (pagination.loaded && !pagination.loading) this.settings.compareAndSet(settings, settings.copy(quick = AgentQuickFilter.All, kept = emptySet()))
                 AgentQuickFilter.All
@@ -579,8 +584,7 @@ internal class AgentsViewModel(
                 state.copy(spaces = spaces, spacesById = spacesByGroup(result, prefs.grouping, spaces), directionsAvailable = directions != null,
                     tapEpoch = maxOf(effective.tapEpoch, ops.tapEpoch), hiddenSessions = hiddenSessions.mapTo(mutableSetOf()) { it.key },
                     includeHidden = showHidden,
-                    botsLeftOut = botsLeftOut,
-                    everywhereCoveredBotHomes = everywhereAllCovered)
+                    botsLeftOut = botsLeftOut)
             }.also {
                 lastListCacheKey = cacheKey
                 lastListPage = it
@@ -594,9 +598,15 @@ internal class AgentsViewModel(
             val botRows = agentBotRows(admittedBots, basePage.settings.copy(now = now), machineNameOf)
             if (botRows.isEmpty()) null else AgentBotsSection(botRows, folded, tap.opened)
         }
+        val pagedBotCoveredMachines = coveredBotMachinesForCounts(admittedBots, basePage.settings.copy(now = now), machineNameOf)
+        val everywhereBotCoveredMachines = coveredBotMachinesForCounts(admittedBots, basePage.settings.copy(machineFilter = "", now = now), machineNameOf)
+        val groupBotCoveredMachines = coveredBotMachinesForCounts(assistantBots, basePage.settings.copy(machineFilter = "", now = now), everyMachineNameOf)
         basePage.copy(
             bots = botsSection,
             botsShown = botsInputs.shown,
+            pagedBotCoveredMachines = pagedBotCoveredMachines,
+            everywhereBotCoveredMachines = everywhereBotCoveredMachines,
+            groupBotCoveredMachines = groupBotCoveredMachines,
             tapEpoch = maxOf(basePage.tapEpoch, tap.epoch),
         )
     // The app (listContext set) builds only from the latest inputs and redraws at most every PAGE_MILLIS: with an
@@ -620,27 +630,18 @@ internal class AgentsViewModel(
     }, groupListCounts) { projected, status, _, metadata ->
         if (!status.paged || status.filter.hiddenBotmuxHubs != projected.preferences.hiddenBotmuxHubs) projected.copy(loaded = projected.loaded && status.loaded, pagination = status)
         else {
-            val counts = status.counts
+            val rawCounts = status.counts
+            val counts = rawCounts.withoutCoveredBotHomes(projected.pagedBotCoveredMachines)
+            val hasHubPaneSource = rawCounts.paneSource.isNotEmpty()
             val machineCounts = status.machineCounts
             // A parent marked seen locally stays counted Unread while a side is unread; once held sides are seen, drop immediately (#13524).
-            val clearedUnread = unreadClearedBySeen(projected.sessions, projected.sessions.map { it.listSession(projected.preferences).session })
-            val coveredRows = projected.sessions.filter { it.isCoveredBotHome(projected.settings.allCoveredBotHomes) }
-                .map { it.listSession(projected.preferences) }.filterNot { it.isNestedSubtask }
-            val coveredTotal = coveredRows.size
-            val coveredByFilter = AgentQuickFilter.entries.associateWith { filter ->
-                coveredRows.count { filter.matches(it, projected.settings.hidesAgentIntroducedUnread(it.session)) }
-            }
-            val coveredByMachine = projected.sessions.filter { it.isCoveredBotHome(projected.everywhereCoveredBotHomes) }
-                .groupingBy { it.machineId }.eachCount()
+            val visibleForCleared = projected.sessions.filterNot { it.isCoveredBotHome(projected.settings.allCoveredBotHomes) }
+            val clearedUnread = unreadClearedBySeen(visibleForCleared, visibleForCleared.map { it.listSession(projected.preferences).session })
             val quickCounts = AgentQuickFilter.entries.associateWith { filter ->
-                val hubBacked = when (filter) {
-                    AgentQuickFilter.Feishu -> counts.paneSource.isNotEmpty()
-                    AgentQuickFilter.Terminal -> false
-                    else -> true
-                }
-                val raw = when (filter) {
+                when (filter) {
+                    AgentQuickFilter.Feishu -> if (hasHubPaneSource) counts.paneSource["feishu"] ?: 0 else projected.list.counts[filter] ?: 0
+                    AgentQuickFilter.Terminal -> if (hasHubPaneSource) counts.paneSource["terminal"] ?: 0 else projected.list.counts[filter] ?: 0
                     // The hub counts them among working and apart too (#6045): Working leaves them out, as iOS.
-                    AgentQuickFilter.Feishu -> counts.larkGroups(projected.list.counts)
                     AgentQuickFilter.BackgroundWaiting -> counts.backgroundWaiting
                     AgentQuickFilter.Working -> ((counts.state[AgentState.Working.wire] ?: 0) - counts.backgroundWaiting).coerceAtLeast(0)
                     AgentQuickFilter.Unread -> {
@@ -651,37 +652,38 @@ internal class AgentsViewModel(
                     else -> filter.state?.let { counts.state[it.wire] ?: 0 }
                         ?: if (filter == AgentQuickFilter.All) counts.total else projected.list.counts[filter] ?: 0
                 }
-                if (hubBacked) (raw - (coveredByFilter[filter] ?: 0)).coerceAtLeast(0) else raw
             }
             fun count(id: String): SessionListCounts? = metadata[id]?.takeIf {
-                it.revision == status.counts.revision && it.filter.query == hubQuery(projected.settings.query) &&
+                it.revision == rawCounts.revision && it.filter.query == hubQuery(projected.settings.query) &&
                     it.filter.state == projected.settings.quick.state?.wire && it.filter.hiddenBotmuxHubs == projected.preferences.hiddenBotmuxHubs
-            }?.counts
+            }?.counts?.withoutCoveredBotHomes(projected.pagedBotCoveredMachines)
             fun SessionListCounts.states() = AgentState.entries.associateWith { state -> this.state[state.wire] ?: 0 }
             val countedGroups = projected.list.groups.map { group ->
                 // A named space can gain loose rows while a count for its old membership is still cached.
                 if (projected.settings.grouping == AgentGrouping.MachineSpace && group.projectCountGroupId == null) return@map group
-                val groupMachine = group.rows.firstOrNull()?.session?.machineId
-                if (groupMachine != null && (coveredByMachine[groupMachine] ?: 0) > 0) return@map group
                 count("group:${group.id}")?.let { group.copy(totalCount = it.total, stateCounts = it.states(), waitingInBackground = it.backgroundWaiting) } ?: group
             }
             val countedMachines = projected.list.machines.map { machine ->
-                if ((coveredByMachine[machine.machine.id] ?: 0) > 0) return@map machine
                 count("machine:${machine.machine.id}")?.let { machine.copy(sessionCount = it.total, stateCounts = it.states(),
                     repoCount = it.project.size, spaceCount = it.group.size, waitingInBackground = it.backgroundWaiting) } ?: machine
             }
+            val coveredMachineTotal = machineCounts.botHomes?.machine?.entries
+                ?.sumOf { (id, n) -> if (id in projected.everywhereBotCoveredMachines) n.coerceAtLeast(0) else 0 } ?: 0
             projected.copy(
                 list = projected.list.copy(counts = quickCounts, groups = countedGroups, machines = countedMachines,
                     agentIntroducedUnreadCount = maxOf(projected.list.agentIntroducedUnreadCount, counts.agentIntroducedUnread),
                     hiddenAgentIntroducedUnreadCount = if (projected.settings.hideAgentIntroducedUnreadHubs.isNotEmpty())
                         maxOf(projected.list.hiddenAgentIntroducedUnreadCount, counts.agentIntroducedUnread)
-                    else projected.list.hiddenAgentIntroducedUnreadCount), allCount = (counts.total - coveredTotal).coerceAtLeast(0),
+                    else projected.list.hiddenAgentIntroducedUnreadCount), allCount = counts.total,
                 machineCounts = projected.machines.sortedBy { !it.online }.map {
-                    MachineCount(it, ((machineCounts.machine[it.id] ?: 0) - (coveredByMachine[it.id] ?: 0)).coerceAtLeast(0))
+                    val sub = machineCounts.coveredMachineBotHomes(it.id, projected.everywhereBotCoveredMachines)
+                    MachineCount(it, ((machineCounts.machine[it.id] ?: 0) - sub).coerceAtLeast(0))
                 },
-                machineTotal = (machineCounts.total - coveredByMachine.values.sum()).coerceAtLeast(0),
+                machineTotal = (machineCounts.total - coveredMachineTotal).coerceAtLeast(0),
                 groupCounts = machineCounts.machine.entries.groupBy { GroupKeys.namespaceOf(it.key) }
-                    .mapValues { (_, rows) -> rows.sumOf { (it.value - (coveredByMachine[it.key] ?: 0)).coerceAtLeast(0) } },
+                    .mapValues { (_, rows) ->
+                        rows.sumOf { (it.value - machineCounts.coveredMachineBotHomes(it.key, projected.groupBotCoveredMachines)).coerceAtLeast(0) }
+                    },
                 loaded = projected.loaded && status.loaded, pagination = status,
             )
         }

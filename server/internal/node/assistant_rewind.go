@@ -90,6 +90,11 @@ func (n *Node) rewindRuntimeAssistant(ctx context.Context, id string, o rewindOp
 	if n.state != nil {
 		st, _ = n.state.get(id)
 	}
+	roGen, roCapGen := h.currentProfileGen(), h.currentCapGen()
+	rewindRO, roErr := n.readonlyActionGate(ctx, h, id, roGen, roCapGen, false, false, nil, st.Launcher, false)
+	if roErr != nil {
+		return nil, roErr
+	}
 	cwd := n.runtimeAssistantCwd(id, "", st)
 	params := o.runtimeParams(id, RestoreConversation)
 	params["assistant"] = true
@@ -98,7 +103,11 @@ func (n *Node) rewindRuntimeAssistant(ctx context.Context, id string, o rewindOp
 	}
 	cctx, cancel := context.WithTimeout(ctx, rewindTotalLimit)
 	defer cancel()
-	if err := n.applyAgySessionParams(cctx, h, id, st.Launcher, params, false, true); err != nil {
+	if rewindRO {
+		if _, err := n.readonlyActionGate(cctx, h, id, roGen, roCapGen, true, false, params, st.Launcher, true); err != nil {
+			return nil, err
+		}
+	} else if err := n.applyAgySessionParams(cctx, h, id, st.Launcher, params, false, true); err != nil {
 		return nil, err
 	}
 	if h.agent() == agyAgent && st.IsMain && st.RuntimeAssistant && st.Origin != originInbox && st.Guest == nil {
@@ -109,6 +118,9 @@ func (n *Node) rewindRuntimeAssistant(ctx context.Context, id string, o rewindOp
 	var res map[string]any
 	n.invalidateRuntimeReadFlights(id)
 	defer n.invalidateRuntimeReadFlights(id)
+	if _, lateErr := n.readonlyActionGate(cctx, h, id, roGen, roCapGen, rewindRO, true, nil, st.Launcher, false); lateErr != nil {
+		return nil, lateErr
+	}
 	finishAgy := n.runtimes.agyWorkBegin(h, "session.rewind", id)
 	err := h.peer.Call(cctx, "session.rewind", params, &res)
 	finishAgy(err, false)
@@ -459,6 +471,9 @@ func (n *Node) assistantRewindCaps(s *proto.Session, st sessionState, pass *code
 	}
 	if s.Capabilities == nil {
 		s.Capabilities = &proto.SessionCapabilities{Read: true, Send: true, Interrupt: true, Approve: true}
+	}
+	if s.Status == proto.StatusOffline || s.Status == proto.StatusInterrupted {
+		s.Capabilities.StopCause = st.StopCause
 	}
 	s.Capabilities.RewindCode = proto.Bool(false)
 	mode, effort, failed := n.assistantExec().PendingModes(s.SessionID)

@@ -187,7 +187,8 @@ func (r *viewRows) VisitCardUnder(card slot.Slot) {
 	}
 }
 
-func (r *viewRows) VisitTotal(fleetcount.RowCount) {}
+func (r *viewRows) VisitTotal(fleetcount.RowCount)    {}
+func (r *viewRows) VisitBotHomes(fleetcount.RowCount) {}
 
 // owners says whether a card is the owner's to answer.
 func (r *viewRows) owners(card slot.Slot) bool {

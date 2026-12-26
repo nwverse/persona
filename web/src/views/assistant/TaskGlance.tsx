@@ -3,7 +3,7 @@
 // card. Lines carry no labels: the icon, the tone and the place say what each is.
 import { useId, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
-import type { GlanceTone, GlanceWho, TaskGlance } from "../../lib/task-glance";
+import { glanceWhoEngine, type GlanceTone, type GlanceWho, type TaskGlance } from "../../lib/task-glance";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { useClamped } from "../../ui/use-clamped";
@@ -24,13 +24,19 @@ const Mark = ({ icon, className }: { icon: string; className?: string }) => (
   <span aria-hidden className={cx("flex size-6 shrink-0 items-center justify-center rounded-control", className)}><Icon name={drawn(icon)} size={14} /></span>
 );
 
-const engine = (who: GlanceWho) => [who.runtime, who.model].filter(Boolean).join(" · ");
+const engine = (who: GlanceWho) => glanceWhoEngine(who);
 const machine = (who: GlanceWho) => (who.machine && who.offline ? t("task-glance.machine_offline", { machine: who.machine }) : who.machine);
+const whoLine = (who: GlanceWho) => {
+  const name = engine(who);
+  if (!who.planned) return name;
+  return t(who.planned === "was" ? "task-glance.who_was" : "task-glance.who_will", { who: name });
+};
 
 function WhoName({ who }: { who: GlanceWho }) {
-  if (!who.planned) return <span className="text-ink">{engine(who)}</span>;
+  const name = engine(who);
+  if (!who.planned) return <span className="text-ink">{name}</span>;
   const [before, after] = t(who.planned === "was" ? "task-glance.who_was" : "task-glance.who_will", { who: "\u0000" }).split("\u0000");
-  return <span className="text-ink-3">{before}<span className="text-ink-2">{engine(who)}</span>{after}</span>;
+  return <span className="text-ink-3">{before}<span className="text-ink-2">{name}</span>{after}</span>;
 }
 
 function Checks({ checks, narrow }: { checks: NonNullable<TaskGlance["checks"]>; narrow?: boolean }) {
@@ -73,7 +79,7 @@ export function TaskGlanceCard({ glance, action }: { glance: TaskGlance; action?
           <div data-testid="task-glance-who" data-planned={who.planned} className={cell}>
             <Mark icon="agent" className="text-ink-2" />
             <div className="min-w-0 flex-1">
-              <p className="line-clamp-2 text-meta leading-snug"><WhoName who={who} /></p>
+              <p className="line-clamp-2 text-meta leading-snug [overflow-wrap:anywhere]" title={whoLine(who)}><WhoName who={who} /></p>
               <p className="truncate text-submeta text-ink-3">{[machine(who), who.folder].filter(Boolean).join(" · ")}</p>
             </div>
             {who.more > 0 && <span title={t("task-glance.more_agents", { count: who.more })} className="shrink-0 rounded-md bg-field px-1.5 py-0.5 text-submeta tabular-nums text-ink-2">+{who.more}</span>}
@@ -108,7 +114,7 @@ export function TaskGlanceBand({ glance }: { glance: TaskGlance }) {
       </div>
       {(who || checks || due) && (
         <div className="flex min-w-0 items-center gap-2.5 pl-8">
-          <p className="min-w-0 flex-1 truncate text-label text-ink-2">{who && [engine(who), machine(who)].filter(Boolean).join(" · ")}</p>
+          <p className="min-w-0 flex-1 truncate text-label text-ink-2" title={who ? [engine(who), machine(who)].filter(Boolean).join(" · ") : undefined}>{who && [engine(who), machine(who)].filter(Boolean).join(" · ")}</p>
           {checks && <Checks checks={checks} narrow />}
           {due && <Due due={due} />}
         </div>

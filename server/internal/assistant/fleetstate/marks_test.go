@@ -191,3 +191,34 @@ func TestPublishedStateMarkLog(t *testing.T) {
 		t.Fatalf("logged %q, want %q", logs, want)
 	}
 }
+
+// A decoration that left a complete list's offline conversations out for want of the assistant's profile prunes no
+// mark: a session missing from that list keeps the time it entered its state (#41936). Only a complete list that kept
+// them prunes; a partial list or a read-only pass never does.
+func TestADecorationWithoutTheProfilePrunesNoMarks(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 8, 0, 0, 0, time.UTC)
+	both := []proto.Session{{SessionID: "a", State: proto.StateIdle}, {SessionID: "b", State: proto.StateIdle}}
+	for _, tc := range []struct {
+		name                              string
+		publishing, complete, keptOffline bool
+		pruned                            bool
+	}{
+		{"complete list, profile read", true, true, true, true},
+		{"complete list, profile unknown", true, true, false, false},
+		{"partial list, profile read", true, false, true, false},
+		{"read-only pass", false, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var book fleetstate.Book
+			book.Fill("mac", slices.Clone(both), t0, fleetstate.DecorationPublishMode(true, true, true), nil)
+			book.Fill("mac", slices.Clone(both[:1]), t0.Add(time.Minute), fleetstate.DecorationPublishMode(tc.publishing, tc.complete, tc.keptOffline), nil)
+			mark, kept := book.Get("mac", "b")
+			if kept == tc.pruned {
+				t.Fatalf("b's mark kept=%v, want pruned=%v", kept, tc.pruned)
+			}
+			if kept && !mark.At().Equal(t0) {
+				t.Fatalf("b's kept mark is from %v, want %v", mark.At(), t0)
+			}
+		})
+	}
+}

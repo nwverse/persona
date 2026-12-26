@@ -74,6 +74,8 @@ final class AppModel {
     var registry: HubRegistry
     #if os(iOS)
     @ObservationIgnored lazy var workoutReports = WorkoutReports.shared
+    /// The personal to-dos page's copy on this phone, on this model's own disk in a test.
+    @ObservationIgnored lazy var keptTodos = stateFolder.map { PersonalTodosKept(folder: $0) } ?? .shared
     #endif
     /// The keychain could not be read at launch (before the first unlock after boot): `registry` is empty because it is
     /// unknown, not because nothing is paired. Nothing is written until it reads (`retryRegistry`).
@@ -1297,6 +1299,9 @@ final class AppModel {
         DemoHub.shared.onNotSent = { [weak self] in self?.toast = Toast(DemoText.notSent) }
         countBadges()
         startHeldRetryRestoration()
+        #if os(iOS)
+        keptTodos.warm()
+        #endif
     }
 
     /// Feishu conversations changed (the old API's `lark` event, or the messaging source's): the chats and lists
@@ -2123,6 +2128,7 @@ final class AppModel {
         HealthSampleWatcher.shared.start()
         Task { await HealthPendingRefreshStore.shared.clearAll() }
         workoutReports.forgetAll()
+        keptTodos.forget()
         refreshStarred(reset: true)
         refreshAssistantNotifications(reset: true)
         #endif
@@ -2991,6 +2997,52 @@ final class AppModel {
 
     /// Whether the main conversation folds its background rounds for the displayed hub group.
     var mainBackgroundFolded: Bool { backgroundFolded(for: hubGroup) }
+
+    /// Whether `key` is within the background-fold conversation scope: main conversation or a direction leader.
+    func isBackgroundFoldConversation(_ key: SessionKey) -> Bool {
+        let configured = assistantConfig?.conversations.first(where: { $0.sessionID == key.sessionID })?.assistant
+        let mainID = assistantMain?.sessionID
+        let leaders = Set(assistantLeaders)
+        let isFoldConversation = (mainID.map { !$0.isEmpty && key.sessionID == $0 } ?? false) || leaders.contains(key.sessionID)
+        let assistant = session(key)?.assistant ?? configured ?? isFoldConversation
+        return ChatLines.foldsBackground(assistant: assistant, conversation: key.sessionID,
+                                         main: mainID, on: true, leaders: leaders)
+    }
+
+    /// Whether the target conversation's history manager supports `fold_classes` / `timeline_meta`
+    /// (`assistant_timeline_v1`). Public placement capabilities and target history capabilities may come from
+    /// different managers, so a non-default assistant fails closed unless its own roster entry advertises support.
+    func historySupportsFoldClasses(for group: String?) -> Bool {
+        guard let target = group.flatMap({ link($0) }) ?? hub else { return false }
+        if let managerID = assistantManagerID, let roster = managerRosters[target.group] {
+            let isDefault = roster.defaultID == managerID
+            if let manager = roster.managers.first(where: { $0.id == managerID }) {
+                if let explicit = manager.assistantTimelineV1 { return explicit }
+                return isDefault && target.features.contains(UIPlacementHello.assistantTimelineFeature)
+            }
+            return false
+        }
+        return target.features.contains(UIPlacementHello.assistantTimelineFeature)
+    }
+
+    /// Active read-only timeline fold policy for `key` under contract §2.3 (main conversation and direction leaders
+    /// only; excludes detached background-activity drawer and non-eligible conversations). Returns nil unless
+    /// `ui_placements_timeline_v2`, `layout.timeline.adopted == true`, and history `fold_classes` support are all present.
+    func timelineFoldPolicy(for key: SessionKey) -> UIPlacementTimelinePolicy? {
+        guard isBackgroundFoldConversation(key) else { return nil }
+        if key.sessionID == assistantMain?.sessionID, assistantConfig?.mainBackgroundToNotifications == true {
+            return nil
+        }
+        guard let target = link(key.group) ?? hub else { return nil }
+        return target.activeTimelinePolicy(historySupportsFoldClasses: historySupportsFoldClasses(for: key.group))
+    }
+
+    /// History list/pagination fold query for `key`: uses `fold_classes` + `timeline_meta=1` when timeline folding is
+    /// active, otherwise keeps the legacy `fold_background=1` query untouched.
+    func historyFoldQuery(for key: SessionKey) -> UIPlacementTimelineHistoryQuery {
+        UIPlacementTimelinePolicy.historyQuery(policy: timelineFoldPolicy(for: key),
+                                               legacyFoldBackground: requestsBackgroundFolds(key))
+    }
 
     /// Whether `key`'s list reads ask a newer hub for server-side background folds (`fold_background=1`): the main
     /// conversation or a direction leader in the default folded mode. Incremental `after_seq`, range reads and
@@ -4374,7 +4426,8 @@ final class AppModel {
         do {
             let cached = chat(key)
             let afterSeq = cached.stableCovered
-            if !cached.items.isEmpty, afterSeq > 0, !cached.hasFallbackItems, !cached.partial {
+            let needsFreshTimelineMeta = timelineFoldPolicy(for: key) != nil && cached.timelineEntries.isEmpty
+            if !cached.items.isEmpty, afterSeq > 0, !cached.hasFallbackItems, !cached.partial, !needsFreshTimelineMeta {
                 // A restored continuous window opens at once; sync only what arrived after its stable covered cursor.
                 #if DEBUG && os(iOS)
                 ProductionContinuityShadow.shared.recordAfterCursor(afterSeq, for: cached)
@@ -4404,12 +4457,15 @@ final class AppModel {
                     return
                 }
             }
-            let res = try await api.items(key, beforeSeq: nil, foldBackground: requestsBackgroundFolds(key))
+            let foldQuery = historyFoldQuery(for: key)
+            let res = try await api.items(key, beforeSeq: nil, foldBackground: foldQuery.foldBackground,
+                                          timelineMeta: foldQuery.timelineMeta, foldClasses: foldQuery.foldClasses)
             guard !Task.isCancelled, itemsLoadGenerations[key] == generation else { return }
             let store = chat(key)
             guard store.acceptsClearBoundary(res.span) else { return }
             let isFallback = res.fallback == true
             let gap = applyBatch(store, kind: .latest, items: res.items, span: res.span, backlog: true, hasMore: res.hasMore, fallback: isFallback)
+            store.recordTimelineEntries(res.timelineEntries)
             store.applyBranchOverlay(items: res.items, tailBranches: res.tailBranches)
             store.setRetryingItems(false)
             if !isFallback {
@@ -4461,9 +4517,12 @@ final class AppModel {
         guard let api = api(key.group) else { return }
         let store = chat(key)
         do {
-            let page = try await api.items(key, beforeSeq: nil, foldBackground: requestsBackgroundFolds(key))
+            let foldQuery = historyFoldQuery(for: key)
+            let page = try await api.items(key, beforeSeq: nil, foldBackground: foldQuery.foldBackground,
+                                           timelineMeta: foldQuery.timelineMeta, foldClasses: foldQuery.foldClasses)
             guard store.acceptsClearBoundary(page.span) else { return }
             let gap = applyBatch(store, kind: .latest, items: page.items, span: page.span, backlog: true, hasMore: page.hasMore, fallback: page.fallback == true)
+            store.recordTimelineEntries(page.timelineEntries)
             store.applyBranchOverlay(items: page.items, tailBranches: page.tailBranches)
             settle(key, gap)
         } catch {
@@ -4584,12 +4643,15 @@ final class AppModel {
             #endif
         }
         do {
-            let page = try await api.items(key, beforeSeq: nil, foldBackground: requestsBackgroundFolds(key))
+            let foldQuery = historyFoldQuery(for: key)
+            let page = try await api.items(key, beforeSeq: nil, foldBackground: foldQuery.foldBackground,
+                                           timelineMeta: foldQuery.timelineMeta, foldClasses: foldQuery.foldClasses)
             guard shouldApply?() ?? true else { return false }
             let targetStore = chat(key)
             guard targetStore.acceptsClearBoundary(page.span) else { return false }
             let isFallback = page.fallback == true
             replaceBatch(targetStore, items: page.items, hasMore: page.hasMore, span: page.span, fallback: isFallback)
+            targetStore.recordTimelineEntries(page.timelineEntries, replace: true)
             applied = true
             targetStore.applyBranchOverlay(items: page.items, tailBranches: page.tailBranches)
             if !isFallback {
@@ -4726,7 +4788,10 @@ final class AppModel {
         #endif
         defer { store.isLoadingOlder = false }
         do {
-            let res = try await api.items(key, beforeSeq: first.seq, turns: turns, foldBackground: requestsBackgroundFolds(key))
+            let foldQuery = historyFoldQuery(for: key)
+            let res = try await api.items(key, beforeSeq: first.seq, turns: turns,
+                                          foldBackground: foldQuery.foldBackground,
+                                          timelineMeta: foldQuery.timelineMeta, foldClasses: foldQuery.foldClasses)
             guard !Task.isCancelled, store.history == requestedHistory, store.acceptsClearBoundary(res.span) else { return false }
             if store.adoptableClearChange(res.span) {
                 applyClearBoundary(res.span, to: store)
@@ -4735,6 +4800,7 @@ final class AppModel {
             }
             guard requestedHistory == nil || res.history == nil || requestedHistory == res.history else { return false }
             prependBatch(store, items: res.items, hasMore: res.hasMore)
+            store.recordTimelineEntries(res.timelineEntries)
             return true
         } catch {
             let missing = error.isHistoryNotFound
@@ -4762,8 +4828,10 @@ final class AppModel {
         store.isLoadingOlder = true
         defer { store.isLoadingOlder = false }
         do {
+            let foldQuery = historyFoldQuery(for: key)
             let page = try await api.items(key, beforeSeq: before, turns: turns, includeBeforeClear: true,
-                                           foldBackground: requestsBackgroundFolds(key))
+                                           foldBackground: foldQuery.foldBackground,
+                                           timelineMeta: foldQuery.timelineMeta, foldClasses: foldQuery.foldClasses)
             guard !Task.isCancelled, store.history == history else { return false }
             if store.adoptableClearChange(page.span) {
                 applyClearBoundary(page.span, to: store)
@@ -4772,6 +4840,7 @@ final class AppModel {
             }
             guard page.history == history, page.clearFloorSeq == floor else { return false }
             store.appendEarlierHistory(page, requestedBefore: before)
+            store.recordTimelineEntries(page.timelineEntries)
             return true
         } catch {
             if !Task.isCancelled { show(error) }
@@ -6749,7 +6818,9 @@ final class AppModel {
         _ = applySwitchPlan(to: &msg, key: key, isOwnerComposer: isOwnerComposer)
         #endif
         store.pending.append(msg)
-        saveOutbox()
+        // On its way to the disk before this turn of the main thread ends. A request, if one goes now, starts in a later one,
+        // after the screen was drawn anew, and writes the message once more as dispatched (`pendingDelivery`).
+        saveSent()
         Haptics.tap()
         if msg.state == .waiting { flushOutbox() } else { deliver(key, msg) }
         return true
@@ -6883,7 +6954,7 @@ final class AppModel {
         guard !store.pending.contains(where: { $0.id == msg.id }),
               !store.items.contains(where: { PendingMessage.tied($0, to: msg.id) == true }) else { return }
         store.pending.insert(msg, at: min(i, store.pending.count))
-        saveOutbox()
+        saveSent()
         if msg.state == .waiting { flushOutbox() }
     }
 
@@ -8185,6 +8256,7 @@ final class AppModel {
         HealthSummaryObserver.shared.sync()
         HealthSampleWatcher.shared.start()
         workoutReports.forgetGroups(gone, model: self)
+        keptTodos.forget(groups: gone)
         #endif
         if let k = openChat, gone.contains(k.group) { openChat = nil }
         if let k = assistantCurrent, gone.contains(k.group) { assistantCurrent = nil }
@@ -8870,6 +8942,7 @@ final class AppModel {
         // shows here when the user comes back.
         if assistantConfig != nil { Task { await refreshAssistant() } }
         for link in links { Task { await refreshManagerRoster(link.group) } }
+        for link in links { if let api = self.api(link.group) { Task { await TranslationSwitch.shared.read(api) } } }
         Task {
             let writes = muteWrites, saves = notifyPrefsWrites
             if let p = try? await api.notifyPrefs(device: PushRegistrar.deviceID) {
@@ -9013,7 +9086,8 @@ enum AppTab: String, Hashable {
 }
 
 struct Toast: Identifiable, Equatable {
-    enum Style { case info, success, error }
+    /// `later`: it has not happened yet and will by itself.
+    enum Style { case info, success, error, later }
     /// A button on the toast (Undo): it runs, and the toast goes.
     struct Action {
         let title: String

@@ -93,7 +93,7 @@ func (n *Node) preCompact(ctx context.Context, id string, st sessionState) any {
 		n.logger.Printf("pre-compaction checkpoint unavailable")
 	}
 	current, ok := n.state.get(id)
-	if ok && st.CompactProfile == compaction.Discussion() && current.CompactProfile == st.CompactProfile && current.CompactInstructions != "" && current.Guest == nil && !current.SegmentRetired && current.Incarnation == st.Incarnation {
+	if ok && st.CompactProfile == compaction.Discussion() && current.CompactProfile == st.CompactProfile && current.Guest == nil && !current.SegmentRetired && current.Incarnation == st.Incarnation {
 		return discussion.HookOutput(id, current.DiscussionLedger)
 	}
 	return nil
