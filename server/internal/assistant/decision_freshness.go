@@ -1,6 +1,8 @@
 package assistant
 
-import "time"
+import (
+	"time"
+)
 
 // todoDecisionWaitingSince is when a row's current owner wait began, mirroring the web Overview's
 // decisionSinceAt: the ask's asked_at, the latest supervision review, else creation for an ask to-do.

@@ -29,7 +29,7 @@ import { nestUnderParents, type StableRowOrder } from "../../lib/side-sessions";
 import { sameValue } from "../../lib/stable-lines";
 import { lazyPage } from "../../lib/lazy-page";
 import { NeedsCount, ShowMoreRow } from "../SidebarSection";
-import type { GroupedSessionsProps, GroupedSource, HeldSeenGroups } from "./GroupedSessions";
+import type { GroupedSessionsProps, GroupedSource, HeldSeenGroups, SectionVisibleRows } from "./GroupedSessions";
 import { useSessionGroups } from "./use-session-groups";
 
 // The list drawn by group is a chunk of its own, loaded when a Browse by is chosen (or was, last time): the default
@@ -433,13 +433,45 @@ export function PagedSessionList<T>({ root, path, identity, compare, removeIdent
     () => (filteringRows ? page.rows.filter((row) => !rowExcluded(row)) : page.rows),
     [page.rows, filteringRows, rowExcluded],
   );
+  const sectionRowsRef = useRef(new Map<string, SectionVisibleRows>());
+  const reportGrouped = Boolean(onVisibleRows && filtered && sections && displayGroups && displayGroups.length > 0 && !grouped.error);
+  const reportGroupedRef = useRef(false);
+  useLayoutEffect(() => {
+    reportGroupedRef.current = reportGrouped;
+    if (!reportGrouped) sectionRowsRef.current.clear();
+    return () => { reportGroupedRef.current = false; };
+  }, [reportGrouped]);
+  const emitGroupedVisible = useCallback(() => {
+    if (!onVisibleRows || !reportGroupedRef.current) return;
+    for (const entry of sectionRowsRef.current.values()) {
+      if (!entry.settled) return;
+    }
+    const ids = new Set<string>();
+    for (const entry of sectionRowsRef.current.values()) {
+      for (const id of entry.ids) ids.add(id);
+    }
+    onVisibleRows(ids);
+  }, [onVisibleRows]);
+  const onSectionVisibleRows = useCallback((groupKey: string, next: SectionVisibleRows | null) => {
+    if (next === null) sectionRowsRef.current.delete(groupKey);
+    else sectionRowsRef.current.set(groupKey, next);
+    emitGroupedVisible();
+  }, [emitGroupedVisible]);
   useEffect(() => {
     if (!onVisibleRows) return;
     if (!filtered) { onVisibleRows(null); return; }
-    if (sections) { onVisibleRows(new Set()); return; }
+    if (sections) {
+      if (grouped.error || (displayGroups && !displayGroups.length)) {
+        sectionRowsRef.current.clear();
+        onVisibleRows(new Set());
+        return;
+      }
+      if (displayGroups && displayGroups.length > 0) emitGroupedVisible();
+      return;
+    }
     if (!page.loaded) return;
     onVisibleRows(new Set(visibleRows.map(identity)));
-  }, [onVisibleRows, filtered, sections, page.loaded, visibleRows, identity]);
+  }, [onVisibleRows, filtered, sections, grouped.error, displayGroups, emitGroupedVisible, page.loaded, visibleRows, identity]);
   useEffect(() => () => { onVisibleRows?.(null); }, [onVisibleRows]);
   // held still while someone uses the sidebar under the activity order: a row updates in place, it does not move.
   // When opt-in stabilized time sorting is enabled under byUpdate, bucket & refresh cadence layer on top of hover hold.
@@ -744,7 +776,7 @@ export function PagedSessionList<T>({ root, path, identity, compare, removeIdent
       {sections && <>
         {displayGroups && displayGroups.length > 0 && <Suspense fallback={loadingLine}>
           <GroupedSessions groups={displayGroups} dimension={dimension as GroupDimension} kind={personal ? "personal" : "runtime"} scope={groupScope} source={source}
-            renderRow={renderRow} groupName={groupName} groupLead={groupLead} groupTip={groupTip} machineName={machineName} open={openPlace} isOpen={isOpen} locating={locating} onLocateMiss={onLocateMiss} foldScope={grouping?.foldScope} heldSeen={heldSeen} placeOf={placeOf} justFinished={justFinished} chipless={chipless} byComputer={byComputer} machineOrder={machineOrder} />
+            renderRow={renderRow} groupName={groupName} groupLead={groupLead} groupTip={groupTip} machineName={machineName} open={openPlace} isOpen={isOpen} locating={locating} onLocateMiss={onLocateMiss} foldScope={grouping?.foldScope} heldSeen={heldSeen} placeOf={placeOf} justFinished={justFinished} chipless={chipless} byComputer={byComputer} machineOrder={machineOrder} onSectionVisibleRows={reportGrouped ? onSectionVisibleRows : undefined} />
         </Suspense>}
         {!displayGroups && !grouped.error && loadingLine}
         {grouped.error && <ListError text={t("sidebar.agents_read_failed")} original={grouped.error} onRetry={grouped.retry} />}

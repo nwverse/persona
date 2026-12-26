@@ -1,12 +1,12 @@
 package node
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -89,21 +89,6 @@ func (n *Node) handleUpdate(ctx context.Context, method string, params json.RawM
 	}
 }
 
-// updateResponseWritten is the node connection's rpc.Peer.LineWritten when it can update itself: told of each line once
-// all of it is written, it observes the accepted commit's answer reaching the transport, rather than guessing a delay or
-// restarting from inside a request handler.
 func updateResponseWritten(responseWritten func(string)) func([]byte) {
-	return func(b []byte) {
-		if !bytes.Contains(b, []byte(`"accepted":true`)) {
-			return
-		}
-		var response struct {
-			ID     string                       `json:"id"`
-			Result proto.NodeUpdateCommitResult `json:"result"`
-			Error  json.RawMessage              `json:"error"`
-		}
-		if json.Unmarshal(b, &response) == nil && response.ID != "" && len(response.Error) == 0 && response.Result.Accepted {
-			responseWritten(response.Result.ID)
-		}
-	}
+	return doctor.UpdateResponseWritten(responseWritten)
 }

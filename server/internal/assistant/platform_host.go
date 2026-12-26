@@ -576,7 +576,7 @@ func (s *Service) logicalHistory() *logicalhistory.Component {
 			s.settleCards(ctx, items)
 			s.fileCards(ctx, items)
 		},
-		RawFeed: s.rawFeed,
+		RawFeed: s.rawFeedAll,
 		ReadPhysical: func(ctx context.Context, machine string, method string, params any) (json.RawMessage, error) {
 			return s.logicalPhysical(readOnlyPhysical(ctx), machine, method, params)
 		},

@@ -3,6 +3,7 @@
   "channel_shell": "电脑启动器 {name}",
   "model_default": "默认模型",
   "blocked_generic": "这个组合在这里跑不了。",
+  "runtime_missing": "{machine} 没装 {runtime}。",
   "alternatives": "可以改用：",
   "bridged_experimental": "兼容桥接（实验）",
   "automatic": "自动",

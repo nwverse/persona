@@ -35,7 +35,7 @@ func TestOrcaImagesInTheUserCache(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	past := time.Now().Add(-ImageKeep - time.Hour)
+	past := time.Now().Add(-imageKeep - time.Hour)
 	if err := os.Chtimes(old, past, past); err != nil {
 		t.Fatal(err)
 	}

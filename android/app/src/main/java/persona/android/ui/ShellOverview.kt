@@ -4,6 +4,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
@@ -43,7 +44,7 @@ import persona.core.contracts.api.CurrentAssistant
 import persona.core.contracts.api.ExtensionUiPlace
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.OverviewNavigationApi
-import persona.core.domain.sort.AgentPreferences
+import persona.feature.agents.AgentsPreferencesSnapshot
 import persona.core.domain.tasks.OverviewInboxSource
 import persona.core.domain.tasks.blockedDecisionRound
 import persona.core.domain.tasks.buildOverviewSnapshot
@@ -74,6 +75,7 @@ import persona.feature.assistant.overview.SharedPrefsOverviewNavigationCache
 import persona.feature.assistant.proactive.AssistantProactiveScreen
 import persona.feature.inbox.agentWorking
 import persona.feature.settings.ExtensionSlots
+import persona.feature.settings.LocalExtensionPageVisible
 import persona.feature.settings.SettingsServices
 
 /**
@@ -124,11 +126,11 @@ internal fun EntryProviderScope<NavKey>.shellOverviewAndScheduleEntries(
     session: ShellSession,
     services: SettingsServices,
     currentAssistant: CurrentAssistant,
-    sessions: List<Session>,
+    sessionRows: State<List<Session>>,
     todos: List<Todo>,
     pending: List<Interaction>,
     needsYouLines: List<NeedsYouLine>,
-    mutes: AgentPreferences,
+    agentSettings: State<AgentsPreferencesSnapshot>,
     extensionSlots: ExtensionSlots?,
     onShowAssistantHome: () -> Unit,
     onSidebarDestination: (NavKey) -> Unit,
@@ -140,11 +142,11 @@ internal fun EntryProviderScope<NavKey>.shellOverviewAndScheduleEntries(
             session = session,
             services = services,
             currentAssistant = currentAssistant,
-            sessions = sessions,
+            sessions = sessionRows.value,
             todos = todos,
             pending = pending,
             needsYouLines = needsYouLines,
-            mutes = mutes,
+            preferences = agentSettings.value,
             extensionSlots = extensionSlots,
             onShowAssistantHome = onShowAssistantHome,
             onSidebarDestination = onSidebarDestination,
@@ -176,7 +178,7 @@ private fun ShellOverviewPage(
     todos: List<Todo>,
     pending: List<Interaction>,
     needsYouLines: List<NeedsYouLine>,
-    mutes: AgentPreferences,
+    preferences: AgentsPreferencesSnapshot,
     extensionSlots: ExtensionSlots?,
     onShowAssistantHome: () -> Unit,
     onSidebarDestination: (NavKey) -> Unit,
@@ -220,7 +222,8 @@ private fun ShellOverviewPage(
         scopedSessions,
         scopedInbox,
         pendingBySession,
-        mutes,
+        preferences.mutes,
+        preferences.seen,
         machineNames,
         assistantSnapshot.directionNames,
         conversationTitles,
@@ -230,7 +233,8 @@ private fun ShellOverviewPage(
             sessions = scopedSessions,
             inboxItems = scopedInbox,
             pendingCards = pendingBySession,
-            mutes = mutes,
+            mutes = preferences.mutes,
+            seenAgentVersions = preferences.seen,
             machineNames = machineNames,
             directionNames = assistantSnapshot.directionNames,
             conversationTitles = conversationTitles,
@@ -238,6 +242,12 @@ private fun ShellOverviewPage(
     }
 
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val visible = LocalExtensionPageVisible.current
+    LaunchedEffect(lifecycle, visible, session.sessions) {
+        if (visible) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            session.sessions.requestSessionChanges()
+        }
+    }
     LaunchedEffect(lifecycle, snapshot.nextFinishExpiryMs) {
         val expiry = snapshot.nextFinishExpiryMs ?: return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {

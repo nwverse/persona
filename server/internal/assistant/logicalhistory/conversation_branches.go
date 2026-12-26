@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
@@ -414,7 +415,11 @@ func (b *rewoundBranch) itemIDs() []string {
 func (s *Component) keepPending(ctx context.Context, b *rewoundBranch) error {
 	var feedIDs []proto.FeedID
 	if b.assistant {
-		feedIDs = s.collectSupersededFeedIDs(ctx, b.sid, b.target.TS, b.anchor == "")
+		removed := map[string]bool{string(b.target.ID): true}
+		for _, id := range b.itemIDs() {
+			removed[id] = true
+		}
+		feedIDs = s.collectSupersededFeedIDs(ctx, b.sid, b.target.TS, b.anchor == "", removed)
 	}
 	kind := proto.BranchKindRewind
 	if b.req.Reason == proto.RewindReasonEdit {
@@ -794,7 +799,7 @@ func locateRewindTargetIndex(items []proto.Item, req rewindCallParams) int {
 	return -1
 }
 
-func (c *Component) collectSupersededFeedIDs(ctx context.Context, conversation string, targetTS time.Time, firstMessage bool) []proto.FeedID {
+func (c *Component) collectSupersededFeedIDs(ctx context.Context, conversation string, targetTS time.Time, firstMessage bool, removed map[string]bool) []proto.FeedID {
 	raw, err := c.host.RawFeed(ctx, conversation, time.Time{})
 	if err != nil || len(raw) == 0 {
 		return nil
@@ -803,6 +808,10 @@ func (c *Component) collectSupersededFeedIDs(ctx context.Context, conversation s
 	var ids []proto.FeedID
 	for _, it := range raw {
 		if it.ID == "" || archived[proto.FeedID(it.ID)] {
+			continue
+		}
+		if feedwindow.Retracts(it, removed, removed) {
+			ids = append(ids, proto.FeedID(it.ID))
 			continue
 		}
 		if !targetTS.IsZero() {
@@ -1494,7 +1503,7 @@ func (c *Component) branchFeedItems(ctx context.Context, conversation string, id
 			return []assistantwire.FeedItem{}
 		}
 		for _, r := range rows {
-			items = append(items, assistantwire.FeedItem{ID: r.ID, Conversation: r.Conversation, At: r.At, Kind: r.Kind, Ref: r.Ref, Body: r.Body})
+			items = append(items, feedwindow.FeedItemOfRow(r))
 		}
 	} else {
 		items = c.host.CachedFeed(conversation, ids)

@@ -417,6 +417,18 @@ runs but cannot be asked (no answer, no permission, a truncated reply) has not c
 A manual attempt stops waiting after two hours; it does not force a restart at that deadline.
 When only computers were in the way at that deadline, the message names the computer and the reason instead of saying
 the assistant and Agents were busy.
+A refusal at the last moment, when the new program is already in place, puts the old one back and waits again; the status
+then names the computer and the reason too.
+**Apply backup** for a version from before backup policy version 11 also puts the tool links back into the layout that
+version reads, with the built-in assistant stopped so that nothing writes there. The assistant's own computers can only be
+asked through it, so they confirm that they are idle, and take no new work for six seconds, right before it stops. The last
+question before the switch then goes to the other managers' computers only. If anything fails after that, the assistant is
+started again.
+After a confirmed update the hub also replaces its front process (`hub edge`), which holds the port. It asks for that
+every 30 seconds until every computer confirms that it is idle and the installed program passes its upgrade check,
+without a deadline. The hub's log says what the wait is for when a reason is new, and then at most once an hour for
+each; `personad hub doctor` names the reason, the computer if one is in the way, and how long the hub that runs now has
+waited in all.
 Choosing **Update now** explicitly bypasses this Hub wait and can interrupt local or connection-owned
 conversations. Independent remote resident-node conversations can survive a Hub reconnection.
 The idle check is not a lock against new turns: a turn starting during the subsequent backup/switch
@@ -1626,7 +1638,7 @@ scenario follows the Hub's rebuilt package index through a standalone Manager's 
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/api/v1/hub/update` | `{version, build, channel, can_update, supports_preview, latest?{version, build, released, notes, bad}, state, progress, busy[]{machine, session, title}, error, auto, auto_update_nodes, auto_notice, hide_update_notice, check_interval_minutes, last_check, update_url?, update_url_from?, update_proxy?, source_behind?, process}` (`update_url` to `source_behind`: "Update source"; `source_behind` only when true; `process`: "Running since and errors" below) |
+| GET | `/api/v1/hub/update` | `{version, build, channel, can_update, supports_preview, latest?{version, build, released, notes, bad}, state, progress, busy[]{machine, session, title}, error, auto, auto_update_nodes, auto_notice, hide_update_notice, check_interval_minutes, last_check, update_url?, update_url_from?, update_proxy?, source_behind?, front_process_wait?{since, machine_id?, machine?, reason}, process}` (`front_process_wait`: what the hub's front process waits for before it is replaced, below; `update_url` to `source_behind`: "Update source"; `source_behind` only when true; `process`: "Running since and errors" below) |
 | GET | `/api/v1/hub/errors/summary` | Read-only error totals and redacted groups, with full credentials. See "Running since and errors" below. |
 | POST | `/api/v1/hub/update/check` | Check immediately. An optional `{"preview": true}` refreshes status without automatic installation. A client that can poll adds `?async=1`. |
 | GET | `/api/v1/hub/update/check/{id}` | Read the progress or final result of an asynchronous check. Requires the same full credentials as the check. |

@@ -2,15 +2,18 @@ package devices
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -77,6 +80,21 @@ func fileSize(path string) int64 {
 	return st.Size()
 }
 
+func packageKnownSize(p nodePackage) int64 {
+	if s := fileSize(p.path); s > 0 {
+		return s
+	}
+	if p.development == nil && p.dir != "" && p.file.Name != "" {
+		bin, entryPath := cachePaths(p.dir, p.file)
+		var e packageCacheEntry
+		if b, err := os.ReadFile(entryPath); err == nil && json.Unmarshal(b, &e) == nil &&
+			e.BinarySHA256 == p.file.BinarySHA256 && e.Version == p.Version {
+			return fileSize(bin)
+		}
+	}
+	return 0
+}
+
 func (d *Devices) knownLocalPackageSize(info proto.NodeInfo) int64 {
 	if info.OS == "" || info.Arch == "" {
 		return 0
@@ -85,7 +103,7 @@ func (d *Devices) knownLocalPackageSize(info proto.NodeInfo) int64 {
 	if !ok || r.err != nil {
 		return 0
 	}
-	return fileSize(r.pkg.path)
+	return packageKnownSize(r.pkg)
 }
 
 func matchesStrandedSizeCliffNode(info proto.NodeInfo, from string, prevInstance proto.NodeInstanceID, limitBytes, pkgSize int64) bool {
@@ -103,7 +121,19 @@ func matchesStrandedSizeCliffNode(info proto.NodeInfo, from string, prevInstance
 	if prevInstance != "" && info.Instance.Valid() {
 		return info.Instance.ID == prevInstance
 	}
-	return from == "" && info.Version == ""
+	// If the current node identity is unknown (for example an offline machine after a
+	// manager restart) or omits the recorded version/instance dimension, keep the cliff
+	// active until the node reconnects with proof that it moved off the stranded build.
+	if info.Version == "" && !info.Instance.Valid() {
+		return true
+	}
+	if from != "" && info.Version == "" {
+		return true
+	}
+	if prevInstance != "" && !info.Instance.Valid() {
+		return true
+	}
+	return false
 }
 
 // isBlockedByBootstrapSizeCliff reports whether a persisted failed record shows that info
@@ -128,6 +158,37 @@ func (m *Machine) clearBootstrapSizeCliffLocked() {
 	m.deploySizeCliff = bootstrapSizeCliffState{}
 }
 
+// currentBootstrapSizeCliff returns active cliff state for info from memory or persisted store,
+// ignoring package size so manual Redeploy attempts preserve prior cliff knowledge across
+// unrelated pre-Begin failures until the node or package is proven to fit.
+func (m *Machine) currentBootstrapSizeCliff(ctx context.Context, info proto.NodeInfo) bootstrapSizeCliffState {
+	m.mu.Lock()
+	mem := m.deploySizeCliff
+	m.mu.Unlock()
+	if mem.active && matchesStrandedSizeCliffNode(info, mem.from, mem.prevInstance, mem.limitBytes, 0) {
+		mem.limitBytes = effectiveSizeCliffLimit(mem.limitBytes)
+		return mem
+	}
+	if m.d == nil || m.d.opts.Store == nil {
+		return bootstrapSizeCliffState{}
+	}
+	var record nodeDeployRecord
+	found, err := m.d.opts.Store.Setting(ctx, m.deployRecordKey(), &record)
+	if err != nil || !found {
+		return bootstrapSizeCliffState{}
+	}
+	if (record.State == "failed" || record.State == "queued") && record.BootstrapSizeCliff &&
+		matchesStrandedSizeCliffNode(info, record.From, record.PreviousInstance, record.BootstrapSizeCliffLimit, 0) {
+		return bootstrapSizeCliffState{
+			active:       true,
+			from:         record.From,
+			prevInstance: record.PreviousInstance,
+			limitBytes:   effectiveSizeCliffLimit(record.BootstrapSizeCliffLimit),
+		}
+	}
+	return bootstrapSizeCliffState{}
+}
+
 func (m *Machine) autoUpdateBlockedBySizeCliff(ctx context.Context, info proto.NodeInfo, pkgSize int64) (int64, bool) {
 	m.mu.Lock()
 	mem := m.deploySizeCliff
@@ -143,10 +204,130 @@ func (m *Machine) autoUpdateBlockedBySizeCliff(ctx context.Context, info proto.N
 	if err != nil || !found {
 		return 0, false
 	}
-	if isBlockedByBootstrapSizeCliff(info, record, pkgSize) {
+	if (record.State == "failed" || record.State == "queued") && record.BootstrapSizeCliff &&
+		matchesStrandedSizeCliffNode(info, record.From, record.PreviousInstance, record.BootstrapSizeCliffLimit, pkgSize) {
 		return effectiveSizeCliffLimit(record.BootstrapSizeCliffLimit), true
 	}
 	return 0, false
+}
+
+func (m *Machine) queuedRecordBlockedBySizeCliffLocked(info proto.NodeInfo, record nodeDeployRecord, pkgSize int64) (int64, bool) {
+	if m.deploySizeCliff.active && matchesStrandedSizeCliffNode(info, m.deploySizeCliff.from, m.deploySizeCliff.prevInstance, m.deploySizeCliff.limitBytes, pkgSize) {
+		return effectiveSizeCliffLimit(m.deploySizeCliff.limitBytes), true
+	}
+	if record.BootstrapSizeCliff && matchesStrandedSizeCliffNode(info, record.From, record.PreviousInstance, record.BootstrapSizeCliffLimit, pkgSize) {
+		return effectiveSizeCliffLimit(record.BootstrapSizeCliffLimit), true
+	}
+	return 0, false
+}
+
+// queuedRecordBlockedBySizeCliff reports whether resuming a queued (not yet installed)
+// deployment record for info with pkgSize would hit a known bootstrap size cliff.
+func (m *Machine) queuedRecordBlockedBySizeCliff(info proto.NodeInfo, record nodeDeployRecord, pkgSize int64) (int64, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.queuedRecordBlockedBySizeCliffLocked(info, record, pkgSize)
+}
+
+func (m *Machine) failAutoBootstrapSizeCliff(record *nodeDeployRecord, limit, sizeBytes int64) error {
+	limit = effectiveSizeCliffLimit(limit)
+	record.BootstrapSizeCliff = true
+	record.BootstrapSizeCliffLimit = limit
+	m.d.logf("[%s] automatic node update to %s paused after fetch: binary size %d bytes exceeds %s MiB bootstrap size cliff",
+		m.cfg.ID, record.Target, sizeBytes, formatLimitMiB(limit))
+	return i18n.Err("devices-deploy.bootstrap_size_cliff", i18n.Args{
+		"limit": formatLimitMiB(limit),
+		"size":  formatSizeMiB(sizeBytes),
+	})
+}
+
+// pauseQueuedSizeCliffRecord transitions a queued (not yet installed) deployment record to a
+// terminal failed bootstrap-size-cliff state once the real package size is known to exceed the
+// node's cap. It rechecks deployment activity and the latest persisted record under
+// deployRecordMu so it never overwrites a concurrently started manual Redeploy or newer record,
+// and notifies owners via tellAutoUpdateFailed when an automatic queued attempt fails.
+func (m *Machine) pauseQueuedSizeCliffRecord(ctx context.Context, peer *rpc.Peer, info proto.NodeInfo, record nodeDeployRecord, limit, pkgSize int64) bool {
+	if pkgSize <= 0 {
+		return false
+	}
+	m.deployRecordMu.Lock()
+	m.mu.Lock()
+	if m.deploying || (peer != nil && (!m.online || m.peer != peer)) {
+		m.mu.Unlock()
+		m.deployRecordMu.Unlock()
+		return false
+	}
+	curInfo := m.info
+	if curInfo.Version == "" && !curInfo.Instance.Valid() {
+		curInfo = info
+	}
+	memFrom, memInst := m.deploySizeCliff.from, m.deploySizeCliff.prevInstance
+	checkedLimit, stillBlocked := m.queuedRecordBlockedBySizeCliffLocked(curInfo, record, pkgSize)
+	m.mu.Unlock()
+	if !stillBlocked {
+		m.deployRecordMu.Unlock()
+		return false
+	}
+	limit = effectiveSizeCliffLimit(checkedLimit)
+	if m.d != nil && m.d.opts.Store != nil {
+		var latest nodeDeployRecord
+		found, err := m.d.opts.Store.Setting(ctx, m.deployRecordKey(), &latest)
+		if err != nil || !found || latest.State != "queued" || latest.Target != record.Target ||
+			!latest.At.Equal(record.At) || latest.TransactionID != "" ||
+			isPostCommitPhase(latest.Phase) || latest.Phase == "draining" {
+			m.deployRecordMu.Unlock()
+			return false
+		}
+	}
+	m.d.logf("[%s] queued node update to %s paused: node %s stays blocked by the %s MiB RPC bootstrap size cliff (%d bytes > %d bytes)",
+		m.cfg.ID, record.Target, curInfo.Version, formatLimitMiB(limit), pkgSize, limit)
+	errText := record.Error
+	if errText == "" {
+		errText = i18n.Err("devices-deploy.bootstrap_size_cliff", i18n.Args{
+			"limit": formatLimitMiB(limit),
+			"size":  formatSizeMiB(pkgSize),
+		}).Error()
+	}
+	if record.From == "" {
+		if curInfo.Version != "" {
+			record.From = curInfo.Version
+		} else {
+			record.From = memFrom
+		}
+	}
+	failedInstance := record.PreviousInstance
+	if curInfo.Instance.Valid() {
+		failedInstance = curInfo.Instance.ID
+		record.PreviousInstance = failedInstance
+	} else if failedInstance == "" && memInst != "" {
+		failedInstance = memInst
+		record.PreviousInstance = failedInstance
+	}
+	record.State = "failed"
+	record.Phase = ""
+	record.TransactionID = ""
+	record.Error = errText
+	record.At = time.Now().UTC()
+	record.BootstrapSizeCliff = true
+	record.BootstrapSizeCliffLimit = limit
+	if saveErr := m.saveDeployRecord(ctx, record); saveErr != nil {
+		m.d.logf("[%s] save paused size-cliff deployment: %v", m.cfg.ID, saveErr)
+	}
+	m.mu.Lock()
+	updated := !m.deploying
+	if updated {
+		m.deployErr = errText
+		m.deployFailedInstance = failedInstance
+		m.recordBootstrapSizeCliffLocked(record.From, failedInstance, limit)
+	}
+	m.mu.Unlock()
+	m.deployRecordMu.Unlock()
+	if !updated {
+		return false
+	}
+	m.d.changed()
+	m.tellAutoUpdateFailed(ctx, record)
+	return true
 }
 
 func bootstrapSSHRemoteTarget(cfg MachineConfig, info proto.NodeInfo) string {

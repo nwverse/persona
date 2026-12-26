@@ -273,13 +273,13 @@ internal fun AgentsScreen(
     }
     // Needs You: one row per waiting session, its cards under it (#4338 A1). The section's header, the summary and the
     // Needs You filter count these rows, as iOS's and the tab's badge do; the section shows them under All and Needs You.
-    val waitingRows = remember(pending, page.sessions, page.preferences, page.settings.machineFilter, page.settings.coveredBotHomes, operations.sessions) {
+    val waitingRows = remember(pending, page.sessions, page.preferences, page.settings.machineFilter, page.settings.allCoveredBotHomes, operations.sessions) {
         agentNeedsYouRows(pending, page.sessions.map { it.listSession(page.preferences).session },
             page.settings.copy(quick = AgentQuickFilter.All, query = "")) { operations.sessions[it]?.closed == true }
     }
     val sidebarWaiting = sidebar?.waiting?.let { waiting ->
-        remember(waiting, page.settings.machineFilter, page.settings.coveredBotHomes, page.sessions, group, operations.sessions) {
-            val covered = page.sessions.filter { it.isCoveredBotHome(page.settings.coveredBotHomes) }.mapTo(HashSet(), Session::key)
+        remember(waiting, page.settings.machineFilter, page.settings.allCoveredBotHomes, page.sessions, group, operations.sessions) {
+            val covered = page.sessions.filter { it.isCoveredBotHome(page.settings.allCoveredBotHomes) }.mapTo(HashSet(), Session::key)
             waiting.filter {
                 operations.sessions[it.key]?.closed != true &&
                     it.key !in covered &&

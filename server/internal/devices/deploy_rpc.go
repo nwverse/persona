@@ -463,16 +463,20 @@ func (m *Machine) startRPCDeploymentRun(pkg nodePackage, saved *nodeDeployRecord
 // startRPCDeploymentRunOf is startRPCDeploymentRun; auto marks a new record as an update the manager makes by itself,
 // resent as updateOnConnect's second automatic attempt (nodeDeployRecord.Auto, Resent). A resumed record keeps its own.
 func (m *Machine) startRPCDeploymentRunOf(pkg nodePackage, saved *nodeDeployRecord, auto, resent bool) (*deployRun, error) {
+	m.deployRecordMu.Lock()
 	m.mu.Lock()
 	if m.deploying {
 		run := m.deployRun
 		m.mu.Unlock()
+		m.deployRecordMu.Unlock()
 		return run, nil
 	}
 	if err := m.canDeployLocked(); err != nil {
 		m.mu.Unlock()
+		m.deployRecordMu.Unlock()
 		return nil, err
 	}
+	info := m.info
 	sessionHost := nodeHas(m.info, nodeproto.SessionHost)
 	initialPhase := legacyInitialDeployPhase(m.info)
 	if sessionHost {
@@ -495,6 +499,7 @@ func (m *Machine) startRPCDeploymentRunOf(pkg nodePackage, saved *nodeDeployReco
 		m.switching.active = true
 	}
 	m.mu.Unlock()
+	ctx := m.d.deployContext()
 	record := nodeDeployRecord{
 		Development:        pkg.development,
 		Target:             pkg.Version,
@@ -513,16 +518,29 @@ func (m *Machine) startRPCDeploymentRunOf(pkg nodePackage, saved *nodeDeployReco
 	resuming := saved != nil
 	if saved != nil {
 		record = *saved
+	} else if priorCliff := m.currentBootstrapSizeCliff(ctx, info); priorCliff.active {
+		// Carry prior size-cliff knowledge across fresh attempts (such as manual Redeploy)
+		// so unrelated pre-Begin failures do not erase the pause; it clears once the node
+		// proves it accepts >limit at node.update.begin or completes the upgrade.
+		record.BootstrapSizeCliff = true
+		record.BootstrapSizeCliffLimit = priorCliff.limitBytes
+		if record.From == "" {
+			record.From = priorCliff.from
+		}
+		if record.PreviousInstance == "" {
+			record.PreviousInstance = priorCliff.prevInstance
+		}
 	}
-	ctx := m.d.deployContext()
 	if err := m.saveDeployRecord(ctx, record); err != nil {
 		err = explain(i18n.Err("devices-deploy.save_task_failed", i18n.Args{"err": err.Error()}), err)
 		m.mu.Lock()
 		m.endDeployLocked(err)
 		m.releaseSwitchingLocked()
 		m.mu.Unlock()
+		m.deployRecordMu.Unlock()
 		return nil, err
 	}
+	m.deployRecordMu.Unlock()
 	m.d.changed()
 	go m.runRPCDeploymentWith(ctx, pkg, record, resuming)
 	return run, nil
@@ -549,7 +567,18 @@ func (m *Machine) runRPCDeploymentWith(ctx context.Context, pkg nodePackage, rec
 			bin, err = m.fetchDeployment(ctx, pkg)
 			m.mu.Lock()
 			record.Source = m.deploySource
+			curInfo := m.info
 			m.mu.Unlock()
+			if err == nil && bin != "" && record.Auto {
+				if realSize := fileSize(bin); realSize > 0 {
+					if limit, blocked := m.queuedRecordBlockedBySizeCliff(curInfo, record, realSize); blocked {
+						err = m.failAutoBootstrapSizeCliff(&record, limit, realSize)
+					} else if record.BootstrapSizeCliff {
+						record.BootstrapSizeCliff = false
+						record.BootstrapSizeCliffLimit = 0
+					}
+				}
+			}
 		}
 	}
 	if err == nil {
@@ -586,7 +615,11 @@ func (m *Machine) runRPCDeploymentWith(ctx context.Context, pkg nodePackage, rec
 		}
 		m.deployFailedInstance = failedInstance
 		if record.BootstrapSizeCliff {
-			m.recordBootstrapSizeCliffLocked(record.From, failedInstance, record.BootstrapSizeCliffLimit)
+			cliffInstance := record.PreviousInstance
+			if cliffInstance == "" {
+				cliffInstance = failedInstance
+			}
+			m.recordBootstrapSizeCliffLocked(record.From, cliffInstance, record.BootstrapSizeCliffLimit)
 		} else {
 			m.clearBootstrapSizeCliffLocked()
 		}
@@ -767,9 +800,10 @@ func (m *Machine) uploadNodeUpdateBinary(
 	m.mu.Lock()
 	peer := m.peer
 	preVersion := m.info.Version
-	record.PreviousInstance = ""
 	if m.info.Instance.Valid() {
 		record.PreviousInstance = m.info.Instance.ID
+	} else if !record.BootstrapSizeCliff {
+		record.PreviousInstance = ""
 	}
 	if prepareLocked != nil {
 		prepareLocked()
@@ -807,6 +841,10 @@ func (m *Machine) uploadNodeUpdateBinary(
 	}
 	if begin.ID == "" {
 		return nil, "", "", nil, i18n.Err("devices-deploy.bad_transaction")
+	}
+	if record.BootstrapSizeCliff && payload.params.Size > effectiveSizeCliffLimit(record.BootstrapSizeCliffLimit) {
+		record.BootstrapSizeCliff = false
+		record.BootstrapSizeCliffLimit = 0
 	}
 	record.beginSent = true
 	record.TransactionID = begin.ID
@@ -1225,6 +1263,18 @@ func (m *Machine) nodeUpdateConnectedAt(ctx context.Context, peer *rpc.Peer, inf
 					// does not go out as a fallback by itself.
 					err = i18n.Err("devices-deploy.hub_changed")
 				}
+				if err == nil {
+					if pkgSize := packageKnownSize(pkg); pkgSize > 0 {
+						if limit, blocked := m.queuedRecordBlockedBySizeCliff(info, record, pkgSize); blocked {
+							m.pauseQueuedSizeCliffRecord(ctx, peer, info, record, limit, pkgSize)
+							return
+						}
+						if record.BootstrapSizeCliff {
+							record.BootstrapSizeCliff = false
+							record.BootstrapSizeCliffLimit = 0
+						}
+					}
+				}
 			}
 			if err == nil {
 				err = m.startRPCDeployment(pkg, &record)
@@ -1241,6 +1291,9 @@ func (m *Machine) nodeUpdateConnectedAt(ctx context.Context, peer *rpc.Peer, inf
 			failedInstance = info.Instance.ID
 		}
 		m.deployFailedInstance = failedInstance
+		if record.BootstrapSizeCliff {
+			m.recordBootstrapSizeCliffLocked(record.From, failedInstance, record.BootstrapSizeCliffLimit)
+		}
 		m.mu.Unlock()
 		m.d.changed()
 		if !hubMovedOn(err) { // a newer build replaces it: updateOnConnect sends that one, nothing to tell
@@ -1270,7 +1323,7 @@ func (m *Machine) queueOfflineNodeUpdate(ctx context.Context) error {
 		m.d.logf("update: [%s] build %s is a fallback (not the hub's version): not queued, sent only on Redeploy", m.cfg.ID, pkg.Version)
 		return nil
 	}
-	if limit, blocked := m.autoUpdateBlockedBySizeCliff(ctx, info, fileSize(pkg.path)); blocked {
+	if limit, blocked := m.autoUpdateBlockedBySizeCliff(ctx, info, packageKnownSize(pkg)); blocked {
 		m.d.logf("update: [%s] node %s stays blocked by the %s MiB RPC bootstrap size cliff; skipping queued update to %s",
 			m.cfg.ID, info.Version, formatLimitMiB(limit), pkg.Version)
 		return nil
