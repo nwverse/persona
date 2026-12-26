@@ -146,5 +146,8 @@
   "upgrades_needs_consent": "Waiting for your confirmation:",
   "upgrades_none": "Extensions installed from marketplaces are all up to date",
   "upgrades_skipped": "Skipped:",
-  "warning": "Warning: {text}"
+  "warning": "Warning: {text}",
+  "write_approval_none": "{id}: no write tools that can skip approval",
+  "write_approval_off": "{id}: write tool approval required (ask each time)",
+  "write_approval_on": "{id}: write tool approval skipped (outward tools still ask each time)"
 }

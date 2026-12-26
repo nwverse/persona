@@ -146,5 +146,8 @@
   "upgrades_needs_consent": "確認待ち：",
   "upgrades_none": "マーケットからインストールした拡張機能はすべて最新です",
   "upgrades_skipped": "スキップ済み：",
-  "warning": "警告：{text}"
+  "warning": "警告：{text}",
+  "write_approval_none": "{id}：承認を省略できる書き込みツールはありません",
+  "write_approval_off": "{id}：書き込みツールの承認省略はオフ（毎回確認）",
+  "write_approval_on": "{id}：書き込みツールの承認省略はオン（外部送信ツールは引き続き毎回確認）"
 }

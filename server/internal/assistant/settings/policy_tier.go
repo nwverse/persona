@@ -21,7 +21,7 @@ const (
 
 func SettingRiskTier(key, action string, hasFields, payloadGuardOK bool) RiskTier {
 	key = strings.TrimSpace(key)
-	if key == "" || hasFields || SensitiveKey(key) || !payloadGuardOK {
+	if key == "" || hasFields || SensitiveKey(key) || !payloadGuardOK || proto.IsExtensionSkipWriteApprovalKey(key) {
 		return Tier3HardRedLine
 	}
 	switch BatchConflictGroup(strings.ToLower(key)) {
