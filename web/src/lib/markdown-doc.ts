@@ -1,14 +1,18 @@
 // Lazy Markdown document helpers used only by the file & archive viewers (kept off the first-screen bundle).
 
-/** A fence line's run of backticks or tildes (three or more): ```` opens a block only ```` or longer ends. */
-function openingFence(t: string): string {
-  return /^(`{3,}|~{3,})/.exec(t)![1];
+/** A fence line's run of backticks or tildes (three or more, up to 3 leading spaces; backtick info strings forbid `` ` ``). */
+function openingFence(line: string): string | null {
+  const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+  if (!m) return null;
+  const run = m[1];
+  if (run[0] === "`" && m[2].includes("`")) return null;
+  return run;
 }
 
-/** Whether `t` ends the block `fence` opened (CommonMark): the same character, at least as many, nothing after. */
-function closesFence(t: string, fence: string): boolean {
-  const run = /^(`+|~+)/.exec(t)?.[1];
-  return !!run && run[0] === fence[0] && run.length >= fence.length && !t.slice(run.length).trim();
+/** Whether `line` ends the block `fence` opened (CommonMark): at most 3 leading spaces, same character, at least as many, nothing after. */
+function closesFence(line: string, fence: string): boolean {
+  const m = /^ {0,3}(`+|~+)[ \t]*\r?$/.exec(line);
+  return !!m && m[1][0] === fence[0] && m[1].length >= fence.length;
 }
 
 /**
@@ -23,12 +27,13 @@ export function simplifyHTML(md: string): string {
   for (const line of md.split("\n")) {
     const t = line.trim();
     if (fence) {
-      if (closesFence(t, fence)) fence = null;
+      if (closesFence(line, fence)) fence = null;
       result.push(line);
       continue;
     }
-    if (t.startsWith("```") || t.startsWith("~~~")) {
-      fence = openingFence(t);
+    const opened = openingFence(line);
+    if (opened) {
+      fence = opened;
       result.push(line);
       continue;
     }
@@ -90,7 +95,8 @@ export function inlineHTML(html: string): string {
 }
 
 function attr(name: string, tag: string): string | null {
-  return new RegExp(`\\b${name}\\s*=\\s*["']([^"']*)["']`, "i").exec(tag)?.[1] ?? null;
+  const m = new RegExp(`(?<![\\w-])${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i").exec(tag);
+  return m ? (m[1] ?? m[2] ?? "") : null;
 }
 
 function captures(re: RegExp, s: string): string[] {
@@ -105,7 +111,7 @@ function captures(re: RegExp, s: string): string[] {
 export function markdownChunks(text: string, target = 40): string[] {
   const lines = text.split("\n");
   if (lines.length <= target) return [text];
-  const defs = lines.filter((l) => /^ {0,3}\[[^\]]+\]:\s*\S/.test(l));
+  const defs: string[] = [];
   const chunks: string[] = [];
   let cur: string[] = [];
   let fence: string | null = null;
@@ -114,12 +120,16 @@ export function markdownChunks(text: string, target = 40): string[] {
   lines.forEach((line, i) => {
     const t = line.trim();
     if (fence) {
-      if (closesFence(t, fence)) fence = null;
+      if (closesFence(line, fence)) fence = null;
     } else if (math) {
       if (t.includes(math)) math = null;
-    } else if (t.startsWith("```") || t.startsWith("~~~")) fence = openingFence(t);
-    else if ((t.match(/(?<!\\)\$\$/g) ?? []).length % 2) math = "$$";
-    else if (/(?<!\\)\\\[/.test(t) && !t.slice(t.lastIndexOf("\\[")).includes("\\]")) math = "\\]";
+    } else {
+      const opened = openingFence(line);
+      if (opened) fence = opened;
+      else if (/^ {0,3}\[[^\]]+\]:\s*\S/.test(line)) defs.push(line);
+      else if ((t.match(/(?<!\\)\$\$/g) ?? []).length % 2) math = "$$";
+      else if (/(?<!\\)\\\[/.test(t) && !t.slice(t.lastIndexOf("\\[")).includes("\\]")) math = "\\]";
+    }
     cur.push(line);
     if (fence || math || cur.length < target || t || i + 1 >= lines.length) return;
     const next = lines[i + 1];
