@@ -1,7 +1,11 @@
 package persona.feature.settings
 
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
@@ -49,7 +53,9 @@ import persona.core.contracts.generated.UIPlacementTimelinePosition
 import persona.core.contracts.generated.UIPlacementTimelineRecommendation
 import persona.core.contracts.generated.UIPlacementTimelineSection
 import persona.core.contracts.generated.UIPlacementTimelineStyle
+import persona.core.designsystem.LocalWindowLayout
 import persona.core.designsystem.PersonaTheme
+import persona.core.designsystem.WindowLayout
 
 @RunWith(AndroidJUnit4::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -501,5 +507,106 @@ class TimelinePlacementSettingsTest {
 
         rule.onNodeWithText("Apply timeline layout to all assistants?").assertDoesNotExist()
         rule.onNodeWithText("The layout has changed.", substring = true).assertExists()
+    }
+
+    @Test fun takeoverBindsOriginatingScopeClosesOnFormChangeWhenIdleAndWaitsThenClosesWhenInFlight() {
+        val windowLayout = mutableStateOf(WindowLayout(regular = false))
+        val inactive = listOf(
+            UIPlacementTimelineBucket(
+                scope = UIPlacementScope("web:regular"),
+                entries = listOf(
+                    UIPlacementTimelineEntry(UIPlacementTimelineClassID.Supervision, UIPlacementTimelinePosition.Outside),
+                ),
+            ),
+        )
+        val initial = timelineSnapshot(adopted = false, overrides = inactive)
+        val editor = FakeEditor(initial)
+        rule.setContent {
+            CompositionLocalProvider(LocalWindowLayout provides windowLayout.value) {
+                PersonaTheme(reduceMotion = true) {
+                    InterfaceLayoutSettingsPage(editor, "Assistant", null, emptyList(), {}, {})
+                }
+            }
+        }
+
+        // 1. Open takeover dialog on Compact, check keepInactive, then switch to Regular while idle -> closes & clears.
+        rule.onNodeWithText("Timeline").performClick()
+        rule.onNodeWithText("Mode changes").performClick()
+        choice("Background group").performClick()
+        rule.onNodeWithTag("timeline-keep-inactive-row").performClick()
+        rule.onNodeWithTag("timeline-keep-inactive-checkbox", useUnmergedTree = true).assertIsOn()
+
+        rule.runOnIdle { windowLayout.value = WindowLayout(regular = true) }
+        rule.waitForIdle()
+        rule.onNodeWithText("Apply timeline layout to all assistants?").assertDoesNotExist()
+        rule.onNodeWithText("The layout has changed.", substring = true).assertDoesNotExist()
+        assertTrue(editor.patches.isEmpty())
+
+        // Opening again on Regular starts fresh (unchecked) and targets android:regular.
+        rule.onNodeWithText("Mode changes").performClick()
+        choice("Background group").performClick()
+        rule.onNodeWithTag("timeline-keep-inactive-checkbox", useUnmergedTree = true).assertIsOff()
+        rule.onNodeWithText("Cancel").performClick()
+        rule.waitForIdle()
+
+        // 2. Start submit on Regular, then switch to Compact mid-flight -> dialog stays open until write returns,
+        // the submitted op stays bound to android:regular (never android:compact), and closes once the write returns.
+        val gate = CompletableDeferred<UIPlacementEditResult>()
+        editor.onEdit = { _, _ -> gate.await() }
+        rule.onNodeWithText("Mode changes").performClick()
+        choice("Background group").performClick()
+        rule.onNodeWithText("Apply to all assistants").performClick()
+        rule.waitForIdle()
+
+        val submitted = editor.patches.single().operations[1] as UIPlacementSetTimelinePosition
+        assertEquals(UIPlacementScope("android:regular"), submitted.scope)
+
+        // Form factor changes mid-flight: dialog must remain open while saving is still running.
+        rule.runOnIdle { windowLayout.value = WindowLayout(regular = false) }
+        rule.waitForIdle()
+        rule.onNodeWithText("Apply timeline layout to all assistants?").assertExists()
+
+        // Once the in-flight write returns, the dialog closes instead of keeping a Regular edit open on Compact.
+        gate.complete(UIPlacementEditResult.Failed)
+        rule.waitForIdle()
+        rule.onNodeWithText("Apply timeline layout to all assistants?").assertDoesNotExist()
+    }
+
+    @Test fun takeoverDialogShowsPageAccessStatusWithoutWriteFailureForNonReadyStates() {
+        val initial = timelineSnapshot(adopted = false)
+        val editor = FakeEditor(initial)
+        render(editor)
+
+        rule.onNodeWithText("Timeline").performClick()
+        rule.onNodeWithText("Mode changes").performClick()
+        choice("Background group").performClick()
+        rule.onNodeWithText("Apply timeline layout to all assistants?").assertExists()
+
+        val nonReadyExpectations = listOf(
+            UIPlacementAccess.Loading to "Loading layout…",
+            UIPlacementAccess.ReadOnly to "Layout settings are read-only on this connection.",
+            UIPlacementAccess.Unsupported to "Update the hub to edit this layout.",
+            UIPlacementAccess.Unavailable to "Layout editing is temporarily unavailable. Try again when the connection returns.",
+        )
+        for ((access, expectedCopy) in nonReadyExpectations) {
+            editor.state.value = UIPlacementEditorState(initial, access)
+            rule.waitForIdle()
+            rule.onNodeWithTag("timeline-takeover-error").assertTextEquals(expectedCopy)
+            rule.onNodeWithText("Couldn't confirm the change.", substring = true).assertDoesNotExist()
+            rule.onNodeWithText("Apply to all assistants").assertIsNotEnabled()
+        }
+        assertTrue(editor.patches.isEmpty())
+
+        // Returning to Ready re-enables Confirm; only a real failed write shows the write-failure copy.
+        editor.onEdit = { _, _ -> UIPlacementEditResult.Failed }
+        editor.state.value = UIPlacementEditorState(initial, UIPlacementAccess.Ready)
+        rule.waitForIdle()
+        rule.onNodeWithTag("timeline-takeover-error").assertDoesNotExist()
+        rule.onNodeWithText("Apply to all assistants").performClick()
+        rule.waitForIdle()
+
+        assertEquals(1, editor.patches.size)
+        rule.onNodeWithTag("timeline-takeover-error")
+            .assertTextEquals("Couldn't confirm the change. Review the current choice and try again.")
     }
 }

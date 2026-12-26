@@ -15,6 +15,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -58,6 +59,7 @@ import persona.core.moduleapi.UIPlacementFormFactor
 private val TimelineGlobalScope = UIPlacementScope("global")
 
 private data class PendingTimelineTakeover(
+    val scope: UIPlacementScope,
     val title: String,
     val beforeLabel: String,
     val afterLabel: String,
@@ -127,24 +129,26 @@ fun TimelinePlacementSettings(
     }
 
     val coroutineScope = rememberCoroutineScope()
+    val currentScope = rememberUpdatedState(form.clientScope)
     var editingClass by remember(editor, form) { mutableStateOf<UIPlacementTimelineClassID?>(null) }
-    var pendingTakeover by remember(editor, form) { mutableStateOf<PendingTimelineTakeover?>(null) }
+    var pendingTakeover by remember(editor) { mutableStateOf<PendingTimelineTakeover?>(null) }
     var keepInactive by remember(pendingTakeover) { mutableStateOf(false) }
-    var takeoverError by remember(pendingTakeover) { mutableStateOf<Int?>(null) }
+    var takeoverWriteFailure by remember(pendingTakeover) { mutableStateOf<Int?>(null) }
     var saving by remember(editor) { mutableStateOf(false) }
     var result by remember(editor) { mutableStateOf<UIPlacementEditResult?>(null) }
     val ready = state.access == UIPlacementAccess.Ready && !saving
 
-    LaunchedEffect(snapshot.layout.revision, snapshot.recommendation.digest, adopted, saving) {
+    LaunchedEffect(snapshot.layout.revision, snapshot.recommendation.digest, adopted, form.clientScope, saving) {
         val pending = pendingTakeover ?: return@LaunchedEffect
         if (saving) return@LaunchedEffect
-        val stale = adopted ||
+        val scopeChanged = form.clientScope != pending.scope
+        val contextChanged = adopted ||
             snapshot.layout.revision != pending.revision ||
             snapshot.recommendation.digest != pending.recommendationDigest
-        if (stale) {
+        if (scopeChanged || contextChanged) {
             pendingTakeover = null
-            takeoverError = null
-            if (!adopted) result = UIPlacementEditResult.Conflict
+            takeoverWriteFailure = null
+            if (!adopted && !scopeChanged) result = UIPlacementEditResult.Conflict
         }
     }
 
@@ -165,21 +169,21 @@ fun TimelinePlacementSettings(
     fun submitTakeover(pending: PendingTimelineTakeover) {
         if (saving) return
         val preview = editor.state.value.snapshot
-        if (preview == null || preview.layout.timeline?.adopted == true) {
+        if (preview == null || preview.layout.timeline?.adopted == true || currentScope.value != pending.scope) {
             pendingTakeover = null
-            takeoverError = null
+            takeoverWriteFailure = null
             return
         }
         if (preview.layout.revision != pending.revision ||
             preview.recommendation.digest != pending.recommendationDigest
         ) {
             pendingTakeover = null
-            takeoverError = null
+            takeoverWriteFailure = null
             result = UIPlacementEditResult.Conflict
             return
         }
         if (editor.state.value.access != UIPlacementAccess.Ready) {
-            takeoverError = R.string.settings_layout_unavailable
+            // Do not report a write failure when no write was sent; the dialog shows the page's access status copy.
             return
         }
         val takeover = UIPlacementTakeOverTimeline(
@@ -189,7 +193,7 @@ fun TimelinePlacementSettings(
         )
         val ops = listOf(takeover) + pending.operations
         saving = true
-        takeoverError = null
+        takeoverWriteFailure = null
         result = null
         coroutineScope.launch {
             val outcome = try {
@@ -198,6 +202,7 @@ fun TimelinePlacementSettings(
                 saving = false
             }
             val latest = editor.state.value.snapshot
+            val scopeChanged = currentScope.value != pending.scope
             val contextChanged = latest == null ||
                 latest.layout.timeline?.adopted == true ||
                 latest.layout.revision != pending.revision ||
@@ -206,18 +211,23 @@ fun TimelinePlacementSettings(
                 outcome == UIPlacementEditResult.Saved -> {
                     result = UIPlacementEditResult.Saved
                     pendingTakeover = null
-                    takeoverError = null
+                    takeoverWriteFailure = null
+                }
+                scopeChanged -> {
+                    pendingTakeover = null
+                    takeoverWriteFailure = null
+                    if (outcome == UIPlacementEditResult.Conflict) result = UIPlacementEditResult.Conflict
                 }
                 outcome == UIPlacementEditResult.Conflict || contextChanged -> {
                     result = UIPlacementEditResult.Conflict
                     pendingTakeover = null
-                    takeoverError = null
+                    takeoverWriteFailure = null
                 }
                 outcome == UIPlacementEditResult.Unavailable -> {
-                    takeoverError = R.string.settings_layout_unavailable
+                    takeoverWriteFailure = R.string.settings_layout_unavailable
                 }
                 else -> {
-                    takeoverError = R.string.settings_layout_failed
+                    takeoverWriteFailure = R.string.settings_layout_failed
                 }
             }
         }
@@ -232,6 +242,7 @@ fun TimelinePlacementSettings(
         if (!ready || operations.isEmpty()) return
         if (!adopted) {
             pendingTakeover = PendingTimelineTakeover(
+                scope = form.clientScope,
                 title = label,
                 beforeLabel = beforeLabel,
                 afterLabel = afterLabel,
@@ -239,7 +250,7 @@ fun TimelinePlacementSettings(
                 revision = snapshot.layout.revision,
                 recommendationDigest = snapshot.recommendation.digest,
             )
-            takeoverError = null
+            takeoverWriteFailure = null
         } else {
             submitOperations(operations)
         }
@@ -386,15 +397,17 @@ fun TimelinePlacementSettings(
                             )
                         }
                     }
-                    takeoverError?.let { errorRes ->
+                    val accessMessage = if (saving) null else placementAccessStatusMessage(state.access)
+                    val dialogMessage = accessMessage ?: takeoverWriteFailure
+                    dialogMessage?.let { messageRes ->
                         Spacer(Modifier.height(Tokens.Space.s))
                         Text(
-                            stringResource(errorRes),
+                            stringResource(messageRes),
                             modifier = Modifier
                                 .semantics { liveRegion = LiveRegionMode.Polite }
                                 .testTag("timeline-takeover-error"),
                             style = PersonaTheme.type.callout,
-                            color = PersonaTheme.palette.danger.text,
+                            color = if (accessMessage != null) PersonaTheme.palette.ink2 else PersonaTheme.palette.danger.text,
                         )
                     }
                 }
@@ -402,7 +415,7 @@ fun TimelinePlacementSettings(
             confirm = stringResource(R.string.settings_layout_timeline_takeover_confirm) to {
                 submitTakeover(pending)
             },
-            confirmEnabled = !saving,
+            confirmEnabled = !saving && state.access == UIPlacementAccess.Ready,
             confirmLoading = saving,
             dismissEnabled = !saving,
         )

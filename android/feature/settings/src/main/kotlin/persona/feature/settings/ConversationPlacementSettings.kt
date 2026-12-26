@@ -1013,6 +1013,15 @@ internal data class PlacementChoiceOption(
     val onSelect: () -> Unit,
 )
 
+internal fun placementAccessStatusMessage(access: UIPlacementAccess): Int? = when (access) {
+    UIPlacementAccess.Saving -> R.string.settings_layout_saving
+    UIPlacementAccess.Loading -> R.string.settings_layout_loading
+    UIPlacementAccess.Unsupported -> R.string.settings_layout_unsupported
+    UIPlacementAccess.ReadOnly -> R.string.settings_layout_read_only
+    UIPlacementAccess.Unavailable -> R.string.settings_layout_unavailable
+    UIPlacementAccess.Ready -> null
+}
+
 @Composable
 internal fun PlacementStatusFeedback(
     saving: Boolean,
@@ -1022,14 +1031,12 @@ internal fun PlacementStatusFeedback(
     onRetry: () -> Unit,
 ) {
     val status = when {
-        saving || state.access == UIPlacementAccess.Saving -> R.string.settings_layout_saving
-        state.access == UIPlacementAccess.Loading -> R.string.settings_layout_loading
-        state.access == UIPlacementAccess.Unsupported -> R.string.settings_layout_unsupported
-        state.access == UIPlacementAccess.ReadOnly -> R.string.settings_layout_read_only
-        state.access == UIPlacementAccess.Unavailable -> R.string.settings_layout_unavailable
-        result == UIPlacementEditResult.Conflict -> R.string.settings_layout_conflict
-        result == UIPlacementEditResult.Failed -> R.string.settings_layout_failed
-        else -> fallbackStatus
+        saving -> R.string.settings_layout_saving
+        else -> placementAccessStatusMessage(state.access) ?: when (result) {
+            UIPlacementEditResult.Conflict -> R.string.settings_layout_conflict
+            UIPlacementEditResult.Failed -> R.string.settings_layout_failed
+            else -> fallbackStatus
+        }
     }
     if (status != null) {
         Spacer(Modifier.height(Tokens.Space.s))
