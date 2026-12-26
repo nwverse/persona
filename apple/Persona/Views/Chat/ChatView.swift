@@ -1217,7 +1217,7 @@ struct ChatView: View {
                                        backgroundFolds: backgroundFoldStateStem, activePending: activePendingStem,
                                        timelinePolicyFingerprint: activeTimelinePolicy?.fingerprint ?? "",
                                        timelineEntriesVersion: store.timelineEntriesVersion,
-                                       feedTimelineEntriesVersion: tasks.timelineEntriesVersion(for: shownKey.sessionID))
+                                       feedTimelineEntriesVersion: TasksStore.shared.timelineEntriesVersion(for: shownKey.sessionID))
         let scope = readingScope
         if scratch.linesKey == key, scratch.reading.scope == scope { return scratch.lines }
         var blocks = store.blocks
@@ -1311,7 +1311,7 @@ struct ChatView: View {
                                                               open: openSupervision,
                                                               openAll: Self.debugOpenSupervision,
                                                               timelinePolicy: activeTimelinePolicy,
-                                                              timelineEntries: store.timelineEntries + tasks.timelineEntries(for: shownKey.sessionID))
+                                                              timelineEntries: store.timelineEntries + TasksStore.shared.timelineEntries(for: shownKey.sessionID))
                 }
             }
         }
@@ -1357,7 +1357,7 @@ struct ChatView: View {
     /// Read-only timeline policy when contract §2.3 gates pass; nil outside main/leader chats, in Background Activity
     /// drawer, or when viewing branch history so existing logic remains untouched.
     private var activeTimelinePolicy: UIPlacementTimelinePolicy? {
-        guard !backgroundActivity, style == .assistant, branchView?.viewingHistory != true else { return nil }
+        guard !backgroundActivity, style == .assistant, !editBranches.viewingHistory else { return nil }
         return model.timelineFoldPolicy(for: shownKey)
     }
 
