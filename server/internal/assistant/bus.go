@@ -319,7 +319,7 @@ func NewBusHub(o BusOptions) *BusHub {
 		}
 		caps = navprefshttp.WithSidebarVisibility(caps, svc.store())
 		if svc.uiPlacementsStore() != nil {
-			caps = append(caps, assistantwire.CapabilityUIPlacementsV1, assistantwire.CapabilityUIPlacementsEntryPresentationV1, assistantwire.CapabilityUIPlacementsTimelineV1, assistantwire.CapabilityUIPlacementsComposerSlotsV1, assistantwire.CapabilityUIPlacementsPlanV1)
+			caps = append(caps, assistantwire.CapabilityUIPlacementsV1, assistantwire.CapabilityUIPlacementsEntryPresentationV1, assistantwire.CapabilityUIPlacementsTimelineV1, assistantwire.CapabilityUIPlacementsComposerSlotsV1)
 			if _, ok := svc.uiPlacementsStore().(placementusage.Database); ok {
 				caps = append(caps, assistantwire.CapabilityUIPlacementsUsageV1)
 			}

@@ -3,6 +3,7 @@ package uiplacementshttp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -12,13 +13,148 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
+type testPlanCatalogSource struct {
+	released []assistantwire.UIPlacementBucket
+}
+
+func newTestPlanCatalogSource() testPlanCatalogSource {
+	return testPlanCatalogSource{
+		released: UpgradeBaseline(),
+	}
+}
+
+func (s testPlanCatalogSource) ReleasedBuckets() []assistantwire.UIPlacementBucket {
+	return s.released
+}
+
+func (testPlanCatalogSource) PresetGlobalEntries(id assistantwire.UIPlacementPresetID) []assistantwire.UIPlacementID {
+	if id == CompactFocusPresetID {
+		return []assistantwire.UIPlacementID{messageBackgroundActivity}
+	}
+	return nil
+}
+
+func (testPlanCatalogSource) ProtectedEntries() []assistantwire.UIPlacementTarget {
+	return []assistantwire.UIPlacementTarget{{
+		Scope:    "global",
+		RegionID: ConversationHeader,
+		ID:       "protected/header.more",
+	}}
+}
+
+func (testPlanCatalogSource) VisibilityLockedEntries() []assistantwire.UIPlacementTarget {
+	return []assistantwire.UIPlacementTarget{{
+		Scope:    "global",
+		RegionID: messageProcessBlocks,
+		ID:       "core/message.answer-body",
+	}}
+}
+
+func (testPlanCatalogSource) LegacyFoldTarget() *assistantwire.UIPlacementTarget {
+	return &assistantwire.UIPlacementTarget{
+		Scope:    "global",
+		RegionID: messageProcessBlocks,
+		ID:       messageBackgroundActivity,
+	}
+}
+
+func TestPlanUnavailableWithoutCatalogSource(t *testing.T) {
+	store := &platformtest.MemStore{}
+	published := 0
+	mux := http.NewServeMux()
+	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {
+		published++
+	}, UpgradeBaseline)
+
+	// GET /plan must fail closed with 503 ui_placements_unavailable when no real catalog is injected.
+	planResp := uiPlacementRequest(mux, http.MethodGet,
+		assistantwire.UIPlacementsPlanPath+"?scope=web:regular&source=recommendation", "home-hub", "full", nil)
+	if planResp.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /plan without catalog status = %d, want 503 (body: %s)", planResp.Code, planResp.Body.String())
+	}
+	var errBody struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(planResp.Body.Bytes(), &errBody); err != nil || errBody.Code != assistantwire.CodeUIPlacementsUnavailable {
+		t.Fatalf("GET /plan without catalog body = %s, want %q", planResp.Body.String(), assistantwire.CodeUIPlacementsUnavailable)
+	}
+
+	// PATCH apply_plan must also fail closed with 503 ui_placements_unavailable.
+	state := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet, assistantwire.UIPlacementsPath, "home-hub", "full", nil), http.StatusOK)
+	body, _ := json.Marshal(assistantwire.UIPlacementPatch{
+		Owner:    state.Layout.Owner,
+		Revision: state.Layout.Revision,
+		Operations: []assistantwire.UIPlacementOp{{
+			Op:         assistantwire.UIPlacementOpApplyPlan,
+			Revision:   state.Layout.Revision,
+			PlanDigest: "digest-1",
+			Scope:      "web:regular",
+			Source:     &assistantwire.UIPlacementPlanSource{Kind: assistantwire.UIPlacementPlanSourceKindRecommendation},
+			Selected:   []string{"core/conversation.header:core/conversation.tasks:visibility"},
+		}},
+	})
+	patchResp := uiPlacementRequest(mux, http.MethodPatch, assistantwire.UIPlacementsPath, "home-hub", "full", body)
+	if patchResp.Code != http.StatusServiceUnavailable {
+		t.Fatalf("PATCH apply_plan without catalog status = %d, want 503 (body: %s)", patchResp.Code, patchResp.Body.String())
+	}
+	if err := json.Unmarshal(patchResp.Body.Bytes(), &errBody); err != nil || errBody.Code != assistantwire.CodeUIPlacementsUnavailable {
+		t.Fatalf("PATCH apply_plan without catalog body = %s, want %q", patchResp.Body.String(), assistantwire.CodeUIPlacementsUnavailable)
+	}
+	if published != 0 {
+		t.Fatalf("unavailable apply_plan published %d invalidations", published)
+	}
+}
+
+func TestPlanFailsClosedOnBackgroundFoldReadError(t *testing.T) {
+	store := &platformtest.MemStore{}
+	bridge := NewBackgroundActivityBridge(
+		func(context.Context) (bool, error) { return false, errors.New("profile read failed") },
+		func(context.Context, bool) error { return nil },
+	)
+	mux := http.NewServeMux()
+	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {},
+		UpgradeBaseline, WithPlanCatalogSource(newTestPlanCatalogSource()), WithBackgroundActivityBridge(bridge))
+
+	// GET /plan must fail closed with 503 rather than computing a plan missing the legacy fold input.
+	planResp := uiPlacementRequest(mux, http.MethodGet,
+		assistantwire.UIPlacementsPlanPath+"?scope=web:regular&source=preset&preset=compact_focus", "home-hub", "full", nil)
+	if planResp.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /plan on Folded error status = %d, want 503 (body: %s)", planResp.Code, planResp.Body.String())
+	}
+	var errBody struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(planResp.Body.Bytes(), &errBody); err != nil || errBody.Code != assistantwire.CodeUIPlacementsUnavailable {
+		t.Fatalf("GET /plan on Folded error body = %s, want %q", planResp.Body.String(), assistantwire.CodeUIPlacementsUnavailable)
+	}
+
+	// PATCH apply_plan must equally fail closed with 503 on Folded error.
+	state := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet, assistantwire.UIPlacementsPath, "home-hub", "full", nil), http.StatusOK)
+	body, _ := json.Marshal(assistantwire.UIPlacementPatch{
+		Owner:    state.Layout.Owner,
+		Revision: state.Layout.Revision,
+		Operations: []assistantwire.UIPlacementOp{{
+			Op:         assistantwire.UIPlacementOpApplyPlan,
+			Revision:   state.Layout.Revision,
+			PlanDigest: "digest-1",
+			Scope:      "web:regular",
+			Source:     &assistantwire.UIPlacementPlanSource{Kind: assistantwire.UIPlacementPlanSourceKindPreset, PresetID: CompactFocusPresetID},
+			Selected:   []string{"core/conversation.header::limit"},
+		}},
+	})
+	patchResp := uiPlacementRequest(mux, http.MethodPatch, assistantwire.UIPlacementsPath, "home-hub", "full", body)
+	if patchResp.Code != http.StatusServiceUnavailable {
+		t.Fatalf("PATCH apply_plan on Folded error status = %d, want 503 (body: %s)", patchResp.Code, patchResp.Body.String())
+	}
+}
+
 func TestPlanGetAndApplyPlanRecommendationFullCatalogCapacity(t *testing.T) {
 	store := &platformtest.MemStore{}
 	var events []assistantwire.UIPlacementInvalidation
 	mux := http.NewServeMux()
 	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(_ context.Context, ev assistantwire.UIPlacementInvalidation) {
 		events = append(events, ev)
-	}, UpgradeBaseline)
+	}, UpgradeBaseline, WithPlanCatalogSource(newTestPlanCatalogSource()))
 
 	query := "?scope=web:regular&source=recommendation&view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1"
 	planResp := uiPlacementRequest(mux, http.MethodGet, assistantwire.UIPlacementsPlanPath+query, "home-hub", "full", nil)
@@ -74,7 +210,7 @@ func TestPlanGetAndApplyPlanRecommendationFullCatalogCapacity(t *testing.T) {
 		t.Fatalf("stored full catalog record with protected_undo = %d bytes, exceeds 256 KiB", len(stored))
 	}
 
-	// Re-plan after applying all changes must converge to zero changes (or only newly-bound order if any).
+	// Re-plan after applying all changes must converge to zero non-order changes.
 	afterPlanResp := uiPlacementRequest(mux, http.MethodGet, assistantwire.UIPlacementsPlanPath+query, "home-hub", "full", nil)
 	afterPlan := response[assistantwire.UIPlacementPlan](t, afterPlanResp, http.StatusOK)
 	for _, change := range afterPlan.Changes {
@@ -116,7 +252,7 @@ func TestPlanCompactFocusWithBackgroundBridgeAndOutOfBandConflict(t *testing.T) 
 	mux := http.NewServeMux()
 	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(_ context.Context, ev assistantwire.UIPlacementInvalidation) {
 		events = append(events, ev)
-	}, nil, WithBackgroundActivityBridge(bridge))
+	}, nil, WithPlanCatalogSource(newTestPlanCatalogSource()), WithBackgroundActivityBridge(bridge))
 
 	planURL := assistantwire.UIPlacementsPlanPath + "?scope=web:regular&source=preset&preset=compact_focus"
 	planResp := uiPlacementRequest(mux, http.MethodGet, planURL, "home-hub", "full", nil)
@@ -160,7 +296,7 @@ func TestPlanCompactFocusWithBackgroundBridgeAndOutOfBandConflict(t *testing.T) 
 		t.Fatalf("rejected apply_plan must publish no invalidations")
 	}
 
-	// Restore folded=false and apply ONLY localKey -> only [web:regular] invalidated, folded stays false!
+	// Restore folded=false and apply ONLY localKey -> only [web:regular] invalidated, folded stays false.
 	folded = false
 	localBody, _ := json.Marshal(assistantwire.UIPlacementPatch{
 		Owner:    plan.Owner,
@@ -186,7 +322,7 @@ func TestPlanCompactFocusWithBackgroundBridgeAndOutOfBandConflict(t *testing.T) 
 		t.Fatalf("expected preset protected undo, got %+v", localReceipt.ProtectedUndo)
 	}
 
-	// Now re-plan and apply the global background-activity change -> folded becomes true and [global] invalidated!
+	// Re-plan and apply the global background-activity change -> folded becomes true and [global] invalidated.
 	plan2 := response[assistantwire.UIPlacementPlan](t, uiPlacementRequest(mux, http.MethodGet, planURL, "home-hub", "full", nil), http.StatusOK)
 	globalBody, _ := json.Marshal(assistantwire.UIPlacementPatch{
 		Owner:    plan2.Owner,
@@ -213,7 +349,8 @@ func TestPlanCompactFocusWithBackgroundBridgeAndOutOfBandConflict(t *testing.T) 
 func TestPlanHTTPNegotiatedViewIsolationAndRejections(t *testing.T) {
 	store := &platformtest.MemStore{}
 	mux := http.NewServeMux()
-	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {}, UpgradeBaseline)
+	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {},
+		UpgradeBaseline, WithPlanCatalogSource(newTestPlanCatalogSource()))
 
 	// Answer-only role is forbidden.
 	forbidden := uiPlacementRequest(mux, http.MethodGet, assistantwire.UIPlacementsPlanPath+"?scope=web:regular&source=recommendation", "home-hub", "answer-only", nil)
@@ -239,7 +376,7 @@ func TestPlanHTTPNegotiatedViewIsolationAndRejections(t *testing.T) {
 		}
 	}
 
-	// Fetch plan under entry_presentation (without composer_slots), then try to apply it under composer_slots -> 409 plan_conflict!
+	// Fetch plan under entry_presentation (without composer_slots), then try to apply it under composer_slots -> 409 plan_conflict.
 	presURL := assistantwire.UIPlacementsPlanPath + "?scope=web:regular&source=recommendation&view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1
 	plan := response[assistantwire.UIPlacementPlan](t, uiPlacementRequest(mux, http.MethodGet, presURL, "home-hub", "full", nil), http.StatusOK)
 	body, _ := json.Marshal(assistantwire.UIPlacementPatch{
@@ -259,6 +396,33 @@ func TestPlanHTTPNegotiatedViewIsolationAndRejections(t *testing.T) {
 	crossRej := response[assistantwire.UIPlacementRejection](t, crossResp, http.StatusConflict)
 	if crossRej.Code != assistantwire.UIPlacementRejectCodePlanConflict || !crossRej.Reread {
 		t.Fatalf("cross-view apply_plan rejection = %+v, want plan_conflict+reread", crossRej)
+	}
+
+	// Mixing apply_plan with another operation is rejected with 400 invalid_operation.
+	limit := 2
+	mixedBody, _ := json.Marshal(assistantwire.UIPlacementPatch{
+		Owner:    plan.Owner,
+		Revision: plan.Revision,
+		Operations: []assistantwire.UIPlacementOp{
+			{
+				Op:     assistantwire.UIPlacementOpSetLimit,
+				Target: &assistantwire.UIPlacementTarget{Scope: "web:regular", RegionID: ConversationHeader},
+				Limit:  &limit,
+			},
+			{
+				Op:         assistantwire.UIPlacementOpApplyPlan,
+				Revision:   plan.Revision,
+				PlanDigest: plan.PlanDigest,
+				Scope:      plan.Scope,
+				Source:     &plan.Source,
+				Selected:   []string{plan.Changes[0].Key},
+			},
+		},
+	})
+	mixedResp := uiPlacementRequest(mux, http.MethodPatch, assistantwire.UIPlacementsPath+"?view="+assistantwire.CapabilityUIPlacementsEntryPresentationV1, "home-hub", "full", mixedBody)
+	mixedRej := response[assistantwire.UIPlacementRejection](t, mixedResp, http.StatusBadRequest)
+	if mixedRej.Code != assistantwire.UIPlacementRejectCodeInvalidOperation || mixedRej.Reread {
+		t.Fatalf("mixed apply_plan rejection = %+v, want invalid_operation without reread", mixedRej)
 	}
 
 	// Owner mismatch -> 403.

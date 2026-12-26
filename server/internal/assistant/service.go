@@ -930,7 +930,14 @@ func New(o Options) *Service {
 	s.sessionReviewComp().Routes()
 	s.workspaceBoardRoutes()
 	s.navigationRoutes()
-	uiplacementshttp.Routes(s.handle, s.managerIdentity(), s.uiPlacementsStore, s.publishPlacements, uiplacementshttp.UpgradeBaseline, uiplacementshttp.WithUsagePool(db.Background), uiplacementshttp.WithBackgroundActivityBridge(uiplacementshttp.NewStoreBackgroundActivityBridge(s.uiPlacementsStore, s.settingsChanged)))
+	placementOpts := []uiplacementshttp.RouteOption{
+		uiplacementshttp.WithUsagePool(db.Background),
+		uiplacementshttp.WithBackgroundActivityBridge(uiplacementshttp.NewStoreBackgroundActivityBridge(s.uiPlacementsStore, s.settingsChanged)),
+	}
+	if planCatalog := s.uiPlacementsPlanCatalog(); planCatalog != nil {
+		placementOpts = append(placementOpts, uiplacementshttp.WithPlanCatalogSource(planCatalog))
+	}
+	uiplacementshttp.Routes(s.handle, s.managerIdentity(), s.uiPlacementsStore, s.publishPlacements, uiplacementshttp.UpgradeBaseline, placementOpts...)
 	webfonts.Routes(s.handle, func() webfonts.Store { return s.store() })
 	s.channelRoutes()
 	// The recording module's layer, before its routes (kbRoutes) and its hello capabilities (recording.go).
@@ -1029,6 +1036,12 @@ func (s *Service) publishPlacements(ctx context.Context, event assistantwire.UIP
 func (s *Service) uiPlacementsStore() uiplacementshttp.Store {
 	st, _ := s.store().(uiplacementshttp.Store)
 	return st
+}
+
+// uiPlacementsPlanCatalog returns the production catalog source for stateless diff planning once the shared catalog
+// and resolved-layout slices land. Returning nil keeps ui_placements_plan_v1 unannounced and plan endpoints 503.
+func (s *Service) uiPlacementsPlanCatalog() uiplacementshttp.PlanCatalogSource {
+	return nil
 }
 
 // storeInstalled: a store accessor is installed (New installs one; a bare Service has none).

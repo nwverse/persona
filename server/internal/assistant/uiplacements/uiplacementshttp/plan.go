@@ -20,45 +20,10 @@ import (
 // package so the planning routes stay decoupled while catalog extraction proceeds in parallel.
 type PlanCatalogSource = uiplacementsadapt.UIPlacementPlanCatalog
 
-type defaultPlanCatalogSource struct{}
-
-func (defaultPlanCatalogSource) ReleasedBuckets() []assistantwire.UIPlacementBucket { return nil }
-
-func (defaultPlanCatalogSource) PresetGlobalEntries(id assistantwire.UIPlacementPresetID) []assistantwire.UIPlacementID {
-	if id == CompactFocusPresetID {
-		return []assistantwire.UIPlacementID{messageBackgroundActivity}
-	}
-	return nil
-}
-
-func (defaultPlanCatalogSource) ProtectedEntries() []assistantwire.UIPlacementTarget { return nil }
-
-func (defaultPlanCatalogSource) VisibilityLockedEntries() []assistantwire.UIPlacementTarget {
-	return []assistantwire.UIPlacementTarget{{
-		Scope:    "global",
-		RegionID: messageProcessBlocks,
-		ID:       "core/message.answer-body",
-	}}
-}
-
-func (defaultPlanCatalogSource) LegacyFoldTarget() *assistantwire.UIPlacementTarget {
-	return &assistantwire.UIPlacementTarget{
-		Scope:    "global",
-		RegionID: messageProcessBlocks,
-		ID:       messageBackgroundActivity,
-	}
-}
-
-// WithPlanCatalogSource supplies a custom catalog source for released behavior and entry policies.
+// WithPlanCatalogSource supplies a real catalog source for released behavior and entry policies. Without it,
+// planning reads and apply_plan fail closed with 503 ui_placements_unavailable.
 func WithPlanCatalogSource(source PlanCatalogSource) RouteOption {
 	return func(h *handler) { h.planCatalog = source }
-}
-
-func (h handler) planCatalogSource() uiplacementsadapt.UIPlacementPlanCatalog {
-	if h.planCatalog != nil {
-		return h.planCatalog
-	}
-	return defaultPlanCatalogSource{}
 }
 
 func (h handler) servePlan(w http.ResponseWriter, r *http.Request) {
@@ -72,7 +37,7 @@ func (h handler) servePlan(w http.ResponseWriter, r *http.Request) {
 		Kind: assistantwire.UIPlacementOwnerKindHubPublic,
 	}
 	st := h.store()
-	if owner.HubScope == "" || st == nil {
+	if owner.HubScope == "" || st == nil || h.planCatalog == nil {
 		unavailable(w)
 		return
 	}
@@ -102,11 +67,13 @@ func (h handler) servePlan(w http.ResponseWriter, r *http.Request) {
 	record := view.record(stored)
 	if h.backgroundActivity != nil {
 		folded, foldErr := h.backgroundActivity.Folded(ctx)
-		if foldErr == nil {
-			record.TimelineFold = &folded
+		if foldErr != nil {
+			unavailable(w)
+			return
 		}
+		record.TimelineFold = &folded
 	}
-	plan, rej, err := uiplacementsadapt.Plan(record, view.recommendation, h.planCatalogSource(), scope, source)
+	plan, rej, err := uiplacementsadapt.Plan(record, view.recommendation, h.planCatalog, scope, source)
 	if err != nil {
 		unavailable(w)
 		return
@@ -221,6 +188,10 @@ func applyPlanTargetsBackgroundActivity(ops []assistantwire.UIPlacementOp) bool 
 }
 
 func (h handler) patchApplyPlan(w http.ResponseWriter, r *http.Request, st Store, owner assistantwire.UIPlacementOwnerRef, view placementView, req assistantwire.UIPlacementPatch) {
+	if h.planCatalog == nil {
+		unavailable(w)
+		return
+	}
 	if len(req.Operations) != 1 || req.Operations[0].Op != assistantwire.UIPlacementOpApplyPlan || req.PresetID != "" {
 		reject(w, assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation})
 		return
@@ -255,7 +226,7 @@ func (h handler) patchApplyPlan(w http.ResponseWriter, r *http.Request, st Store
 			beforeRaw = append(json.RawMessage(nil), current...)
 			record := view.record(current)
 			record.TimelineFold = legacyFold
-			update, applyErr := uiplacementsadapt.ApplyPlan(record, view.recommendation, h.planCatalogSource(), req, newRevision())
+			update, applyErr := uiplacementsadapt.ApplyPlan(record, view.recommendation, h.planCatalog, req, newRevision())
 			if applyErr != nil {
 				return nil, applyErr
 			}
@@ -329,7 +300,7 @@ func (h handler) patchApplyPlanChecked(w http.ResponseWriter, ctx context.Contex
 
 		record := view.record(beforeRaw)
 		record.TimelineFold = legacyFold
-		update, err := uiplacementsadapt.ApplyPlan(record, view.recommendation, h.planCatalogSource(), req, newRevision())
+		update, err := uiplacementsadapt.ApplyPlan(record, view.recommendation, h.planCatalog, req, newRevision())
 		if err != nil {
 			unavailable(w)
 			return

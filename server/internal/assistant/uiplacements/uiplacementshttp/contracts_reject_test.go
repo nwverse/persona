@@ -41,18 +41,18 @@ func TestUnimplementedContractOperationsAndResolvedQueryAreRejected(t *testing.T
 		}
 	}
 
-	// apply_plan is implemented (stale digest -> 409 plan_conflict; mixed with other ops -> 400 invalid_operation);
+	// Without a real PlanCatalogSource injected, apply_plan fails closed with 503 ui_placements_unavailable;
 	// take_over_timeline stays rejected before server implementation, alone or mixed.
 	limit := 2
 	cases := []struct {
 		name       string
 		ops        []assistantwire.UIPlacementOp
 		wantStatus int
-		wantCode   assistantwire.UIPlacementRejectCode
+		wantCode   string
 		wantReread bool
 	}{
 		{
-			name: "apply_plan_only_stale_digest",
+			name: "apply_plan_only_without_catalog",
 			ops: []assistantwire.UIPlacementOp{{
 				Op:         assistantwire.UIPlacementOpApplyPlan,
 				Revision:   initial.Layout.Revision,
@@ -61,12 +61,12 @@ func TestUnimplementedContractOperationsAndResolvedQueryAreRejected(t *testing.T
 				Source:     &assistantwire.UIPlacementPlanSource{Kind: assistantwire.UIPlacementPlanSourceKindRecommendation},
 				Selected:   []string{"core/conversation.header:core/conversation.tasks:visibility"},
 			}},
-			wantStatus: http.StatusConflict,
-			wantCode:   assistantwire.UIPlacementRejectCodePlanConflict,
-			wantReread: true,
+			wantStatus: http.StatusServiceUnavailable,
+			wantCode:   assistantwire.CodeUIPlacementsUnavailable,
+			wantReread: false,
 		},
 		{
-			name: "apply_plan_mixed_with_valid_edit",
+			name: "apply_plan_mixed_with_valid_edit_without_catalog",
 			ops: []assistantwire.UIPlacementOp{
 				{
 					Op:     assistantwire.UIPlacementOpSetLimit,
@@ -82,8 +82,8 @@ func TestUnimplementedContractOperationsAndResolvedQueryAreRejected(t *testing.T
 					Selected:   []string{"core/conversation.header::limit"},
 				},
 			},
-			wantStatus: http.StatusBadRequest,
-			wantCode:   assistantwire.UIPlacementRejectCodeInvalidOperation,
+			wantStatus: http.StatusServiceUnavailable,
+			wantCode:   assistantwire.CodeUIPlacementsUnavailable,
 			wantReread: false,
 		},
 		{
@@ -95,7 +95,7 @@ func TestUnimplementedContractOperationsAndResolvedQueryAreRejected(t *testing.T
 				KeepInactiveChoices:  true,
 			}},
 			wantStatus: http.StatusBadRequest,
-			wantCode:   assistantwire.UIPlacementRejectCodeUnknownOperation,
+			wantCode:   string(assistantwire.UIPlacementRejectCodeUnknownOperation),
 			wantReread: false,
 		},
 		{
@@ -114,7 +114,7 @@ func TestUnimplementedContractOperationsAndResolvedQueryAreRejected(t *testing.T
 				},
 			},
 			wantStatus: http.StatusBadRequest,
-			wantCode:   assistantwire.UIPlacementRejectCodeUnknownOperation,
+			wantCode:   string(assistantwire.UIPlacementRejectCodeUnknownOperation),
 			wantReread: false,
 		},
 	}
@@ -132,7 +132,16 @@ func TestUnimplementedContractOperationsAndResolvedQueryAreRejected(t *testing.T
 			w := uiPlacementRequest(mux, http.MethodPatch,
 				assistantwire.UIPlacementsPath+"?view="+assistantwire.CapabilityUIPlacementsEntryPresentationV1+"&timeline=1",
 				"home-hub", "full", body)
-			got := response[assistantwire.UIPlacementRejection](t, w, tc.wantStatus)
+			if w.Code != tc.wantStatus {
+				t.Fatalf("PATCH %s status = %d, want %d (body: %s)", tc.name, w.Code, tc.wantStatus, w.Body.String())
+			}
+			var got struct {
+				Code   string `json:"code"`
+				Reread bool   `json:"reread"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+				t.Fatalf("decode %s body %q: %v", tc.name, w.Body.String(), err)
+			}
 			if got.Code != tc.wantCode || got.Reread != tc.wantReread {
 				t.Fatalf("PATCH %s rejection = %+v, want code=%q reread=%v", tc.name, got, tc.wantCode, tc.wantReread)
 			}
