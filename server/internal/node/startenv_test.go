@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
 
 // spawnEnvOf is a recorded call's env param (nil when it has none).
@@ -158,16 +160,16 @@ func TestHerdrCoreStartTerminalEnv(t *testing.T) {
 	}
 	_ = json.Unmarshal([]byte(strings.TrimPrefix(runs[0], "terminal.run ")), &run)
 	want := startEnvVars(n.dir)
-	maps.Copy(want, hcAppTerminalEnv)
+	maps.Copy(want, termherdr.AppTerminalEnv())
 	if !maps.Equal(run.Env, want) {
 		t.Errorf("a start's terminal env %v, want %v", run.Env, want)
 	}
 
-	if got := shellEnv(nil); !maps.Equal(got, hcAppTerminalEnv) {
+	if got := termherdr.ShellEnv(nil); !maps.Equal(got, termherdr.AppTerminalEnv()) {
 		t.Errorf("a user's terminal env %v", got)
 	}
 	// The app's identity is never replaced by a start's variable of the same name.
-	if got := shellEnv([]string{"TERM=dumb", "X=1"}); got["TERM"] != "xterm-256color" || got["X"] != "1" {
+	if got := termherdr.ShellEnv([]string{"TERM=dumb", "X=1"}); got["TERM"] != "xterm-256color" || got["X"] != "1" {
 		t.Errorf("merged env %v", got)
 	}
 }
@@ -192,8 +194,8 @@ func TestHerdrCoreUserTerminalHasNoStartupEnv(t *testing.T) {
 		Env map[string]string `json:"env"`
 	}
 	_ = json.Unmarshal([]byte(strings.TrimPrefix(runs[0], "terminal.run ")), &run)
-	if !maps.Equal(run.Env, hcAppTerminalEnv) {
-		t.Errorf("a user's terminal env %v, want %v", run.Env, hcAppTerminalEnv)
+	if !maps.Equal(run.Env, termherdr.AppTerminalEnv()) {
+		t.Errorf("a user's terminal env %v, want %v", run.Env, termherdr.AppTerminalEnv())
 	}
 }
 
