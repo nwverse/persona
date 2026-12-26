@@ -141,8 +141,8 @@ describe("assistant-overview", () => {
       expect(details.queued).toEqual([]);
       expect(details.notStarted).toEqual([]);
       expect(details.shelved.map((item) => item.key)).toEqual(["task:shelf-root"]);
-      expect(buildRowSteps(input).get(root.id)?.steps.map(({ todoId, state }) => [todoId, state])).toEqual([
-        [closed.id, "done"], [working.id, "working"], [queued.id, "queued"], [later.id, "not_started"], [shelved.id, "shelved"],
+      expect(buildRowSteps(input).get(root.id)?.steps.map(({ todoId, state, direct }) => [todoId, state, direct])).toEqual([
+        [closed.id, "done", true], [working.id, "working", false], [queued.id, "queued", true], [later.id, "not_started", true], [shelved.id, "shelved", false],
       ]);
     });
 

@@ -297,11 +297,11 @@ fun buildOverviewSnapshot(
                     .maxWithOrNull(
                         compareBy<Session>({ it.agentState == AgentState.Working }, { maxOf(epochMs(it.updatedAt), epochMs(it.stateSince)) }),
                     )
-                val steps = todo.view?.steps
+                val steps = serverSubtaskProgress(todo)
                 OverviewActiveItem.TodoActive(
                     todo = todo,
-                    stepsDone = steps?.done ?: 0,
-                    stepsTotal = steps?.total ?: 0,
+                    stepsDone = steps?.first ?: 0,
+                    stepsTotal = steps?.second ?: 0,
                     agentKey = leadSession?.key ?: todo.activeAgents.firstOrNull()?.key,
                     agentTitle = leadSession?.title?.takeIf { it.isNotBlank() },
                     status = status,

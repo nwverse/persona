@@ -238,7 +238,7 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
     failure: failure && !target ? (startFailureCodeLine(failedTask, machines.find((m) => m.id === failedTask?.machine)?.name) ?? startFailurePlain(failure) ?? failure.split("\n")[0]) : undefined,
   });
   const page: Route | undefined = target && { name: "session", mid: target.mid, sid: target.sid };
-  const hasSubtasks = derivedNav && (subtasks.length > 0 || (todo.child_summary?.total ?? 0) > 0);
+  const hasSubtasks = derivedNav && (subtasks.length > 0 || (todo.view?.steps?.total ?? 0) > 0 || (todo.child_summary?.total ?? 0) > 0);
   const taskItems: MenuItem[] = [
     ...(derivedNav && !chosen && boardPlacement.showOpenDetail ? [
       // projected core/tasks.open-detail action in task panel overflow
