@@ -595,7 +595,7 @@ export function useTranscript(mid: string, sid: string, opts: {
   const backgroundFoldCacheRef = useRef(new Map<string, ExpandedBackgroundFold>());
   const [backgroundFoldCache, setBackgroundFoldCache] = useState<ReadonlyMap<string, ExpandedBackgroundFold>>(() => new Map());
   const activeSessionKey = useRef("");
-  const preservedSameSession = useRef<{ key: string; foldKey: string; items: Item[]; history: string; hasMore: boolean; clearFloor?: number; cut?: number } | null>(null);
+  const preservedSameSession = useRef<{ key: string; foldKey: string; items: Item[]; history: string; hasMore: boolean; clearFloor?: number; cut?: number; whole: boolean } | null>(null);
   const gapTimer = useRef<number | undefined>(undefined);
   // Bumped whenever the shown conversation starts over (another session, or the file was rewritten): an older page or a
   // fold asked for before that is dropped when it lands, so it never merges into the conversation shown by then.
@@ -854,9 +854,12 @@ export function useTranscript(mid: string, sid: string, opts: {
       hasMore: sameSession.hasMore,
       clearFloorSeq: sameSession.clearFloor,
       cut: sameSession.cut,
+      whole: sameSession.whole,
     } : null;
     if (preserved) outdated = null; // this chat is on screen already
     const seed = preserved ?? cached;
+    // False while a saved copy that may miss turns is loaded: it is saved as such again.
+    let whole = seed?.whole !== false;
     let seedPage: FeedCache | null = cached;
     let seedItems: Item[] = seed?.items ?? [];
     trimmedSequence.current = preserved?.cut;
@@ -1040,7 +1043,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       const page: FeedCache = {
         machineID: mid, sessionID: sid, items: latest, hasMore: latestMore, history: history.current || undefined,
         clearFloorSeq: clearFloor.current, coveredSeq: covered.current,
-        rev: revs.value ?? rev.current, updatedAt: stampedAt, timelineKey: foldKeyRef.current,
+        rev: revs.value ?? rev.current, updatedAt: stampedAt, timelineKey: foldKeyRef.current, whole,
       };
       const scope = cacheScope ?? memoryScope;
       if (!scope) return;
@@ -1054,7 +1057,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       }
       writeMemoryPage(scope, page);
       void feedCacheRunner.run?.(4, scope, page, covered.current, page.rev, stampedAt);
-      if (cacheScope && cacheMainRef.current) writeFeedCache(cacheScope, page);
+      if (cacheScope && cacheMainRef.current) writeFeedCache(cacheScope, { ...page, whole: true }); // the newest turns alone
     };
     const flushSave = () => {
       const pending = savePending;
@@ -1776,6 +1779,7 @@ export function useTranscript(mid: string, sid: string, opts: {
         replacedCache = skips;
         if (skips) itemCoalescer.cancel();
         else itemCoalescer.flush();
+        if (skips) whole = true;
         if (skips) disownReads();
         latest = skips ? [] : withoutFolded(latest, batch);
         if (!e.fallback) {
@@ -2113,6 +2117,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       emptyConfirmKey = "";
       clearTimeout(emptyConfirmTimer);
       emptyConfirmTimer = undefined;
+      if (replace) whole = true;
       const buffered = replace ? (itemCoalescer.cancel(), []) : itemCoalescer.drain();
       const gap = active && !replace && batch.length > 0 && batch[0].seq > covered.current + 1;
       if (replace) disownReads();
@@ -2361,6 +2366,7 @@ export function useTranscript(mid: string, sid: string, opts: {
         } else if (ticket > pageHub.invalidThrough && !pageReadSuperseded(pageReadHubKey, ticket)) {
           if (opts.starting) recovered();
           showOutdated();
+          if (!everAuthoritative && !isNotLoaded(e)) joinSaved(true);
           // A subscribe may already have supplied the page while the HTTP read was pending.
           if (replacing.current && replacementReplay) {
             commitPage(replacementReplay, true);
@@ -2480,11 +2486,43 @@ export function useTranscript(mid: string, sid: string, opts: {
       void readPage(false);
     };
     const idbScope = cacheScope ?? memoryScope;
+    const savedPage = (asIs = false) =>
+      feedCacheRunner.run!(5, idbScope, mid, sid, cacheManager ?? "", foldKey, foldBackground, asIs) as Promise<FeedCache | null>;
+    /** Puts the older messages this browser saved in front of the ones loaded, when they meet. `asIs`: the hub cannot be
+     *  reached, and a copy that may miss turns is better than none. */
+    function joinSaved(asIs = false) {
+      if (!idbScope || !feedCacheIDBSupported()) return;
+      const hydrationFoldKey = foldKey;
+      void savedPage(asIs).then((page) => {
+        if (dead || foldKeyRef.current !== hydrationFoldKey || !page || replacing.current || (asIs && everAuthoritative)) return;
+        const resolvedLive = liveSessionMeta(mid, sid, { rev: rev.current, updatedAt: updatedAt.current, clearFloorSeq: opts.clearFloorSeq });
+        const livePage = compatibleFoldCache(feedCacheAfterClear(page, resolvedLive.clearFloorSeq), foldBackgroundRef.current, hydrationFoldKey);
+        if (!livePage || !livePage.items.length) return;
+        const shownHistory = outdated ? outdated.history : history.current;
+        if (shownHistory && livePage.history && livePage.history !== shownHistory) return;
+        const currentFirst = (outdated ?? { items: latest }).items[0]?.seq ?? itemsRef.current[0]?.seq;
+        if (currentFirst === undefined || livePage.items[0].seq >= currentFirst) return;
+        // The newest page can have taken the place of the saved turns meanwhile. What lies between would be missing with
+        // nothing to say so: paging brings it from the hub, and what comes before it.
+        if (livePage.items.at(-1)!.seq < currentFirst - 1) return;
+        const earlier = livePage.items.filter((row) => row.seq < currentFirst);
+        if (!earlier.length) return;
+        if (outdated) {
+          outdated = { ...outdated, items: mergeItems(withoutFolded(outdated.items, earlier), earlier), hasMore: livePage.hasMore };
+          return;
+        }
+        whole &&= livePage.whole !== false;
+        latest = mergeItems(withoutFolded(latest, earlier), earlier);
+        latestMore = livePage.hasMore;
+        updateHasMore(livePage.hasMore);
+        apply(earlier);
+      }, () => {});
+    }
     const fromMemory = Boolean(idbScope && readMemoryPage(idbScope, mid, sid));
     if (!outdated && (seed as FeedCache | null)?.coveredSeq === undefined && idbScope && feedCacheIDBSupported()) {
       const hydrationFoldKey = foldKey;
       const hydrationPageRequest = pageRequest;
-      void (feedCacheRunner.run!(5, idbScope, mid, sid, cacheManager ?? "", foldKey, foldBackground) as Promise<FeedCache | null>).then((page) => {
+      void savedPage().then((page) => {
         // A policy/session switch or a newer page read disowns this asynchronous hydration. Its result must not
         // replace the new policy's frame or trigger a second read on top of the one already in flight.
         if (dead || foldKeyRef.current !== hydrationFoldKey || pageRequest !== hydrationPageRequest) return;
@@ -2505,32 +2543,7 @@ export function useTranscript(mid: string, sid: string, opts: {
     } else {
       // Main cold reload: localStorage gave the newest 2 turns synchronously; also hydrate deeper continuous IDB history in parallel.
       // A page held back gets it too: with the hub out of reach it is all there is to scroll through.
-      const held = outdated as FeedCache | null;
-      if (!fromMemory && (seed || held) && idbScope && feedCacheIDBSupported()) {
-        const hydrationFoldKey = foldKey;
-        void (feedCacheRunner.run!(5, idbScope, mid, sid, cacheManager ?? "", foldKey, foldBackground) as Promise<FeedCache | null>).then((page) => {
-          if (dead || foldKeyRef.current !== hydrationFoldKey || !page || replacing.current) return;
-          const resolvedLive = liveSessionMeta(mid, sid, { rev: rev.current, updatedAt: updatedAt.current, clearFloorSeq: opts.clearFloorSeq });
-          const livePage = compatibleFoldCache(feedCacheAfterClear(page, resolvedLive.clearFloorSeq), foldBackgroundRef.current, hydrationFoldKey);
-          if (!livePage || !livePage.items.length) return;
-          const shownHistory = outdated ? outdated.history : history.current;
-          if (shownHistory && livePage.history && livePage.history !== shownHistory) return;
-          const currentFirst = (outdated ?? { items: latest }).items[0]?.seq ?? itemsRef.current[0]?.seq;
-          // The newest page took the held one's place, or the two saved pages do not meet: joining them would hide a hole.
-          if (held && (currentFirst !== held.items[0]?.seq || livePage.items.at(-1)!.seq < currentFirst)) return;
-          if (currentFirst === undefined || livePage.items[0].seq >= currentFirst) return;
-          const earlier = livePage.items.filter((row) => row.seq < currentFirst);
-          if (!earlier.length) return;
-          if (outdated) {
-            outdated = { ...outdated, items: mergeItems(withoutFolded(outdated.items, earlier), earlier), hasMore: livePage.hasMore };
-            return;
-          }
-          latest = mergeItems(withoutFolded(latest, earlier), earlier);
-          latestMore = livePage.hasMore;
-          updateHasMore(livePage.hasMore);
-          apply(earlier);
-        }, () => {});
-      }
+      if (!fromMemory && (seed || outdated)) joinSaved();
       void readPage();
     }
 
@@ -2548,6 +2561,7 @@ export function useTranscript(mid: string, sid: string, opts: {
         hasMore: hasMoreRef.current,
         clearFloor: clearFloor.current,
         cut: trimmedSequence.current,
+        whole,
       } : null;
       trimmedSequence.current = undefined;
       dead = true;

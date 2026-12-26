@@ -55,6 +55,20 @@
 - "Did not have to move" and "could not be placed" are different answers. Only the second may fall back to the
   difference in height.
 
+## Two saved parts of a chat are joined only where they meet (#42166)
+
+- Opening the main chat starts three things: the last turns from `localStorage`, the older ones from IndexedDB, and the
+  hub's answer. When the hub was first and the chat had moved on by three turns, its newest page took the place of the last
+  turns, and the older ones were then put in front of it. The turns between were gone, and scrolling up asked for nothing.
+- Write down for each order in which such parts can come in what is on screen after it. The case that was right had been
+  tested; the other order had not.
+- The next message is not on the next line of a record. Ask the source where its answer starts (`from_seq`), as the iPhone
+  does, instead of working it out from the first message.
+- What was saved wrong stays wrong. A copy says that it is whole, and one that does not is used only as far as it is sure,
+  and in full only when there is nothing else.
+- A request held back needs someone to make it again. Going to the top before the first read was in asked for nothing, and
+  no scroll event came afterwards.
+
 ## With reduced motion, a new height counts only from the next frame (#42002)
 
 - `styles.css` shortens every transition to 1 ms with reduced motion, and it says so for every element. One that has no

@@ -4757,10 +4757,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // Short pages may never produce a scroll event. Keep paging until the top is out of reach. A history rewrite can
   // land on an empty main timeline (all rows are hidden background rounds); its epoch/history change must re-run this
   // even when the item array is replaced in the same commit, and the rewrite branch has already released the guard.
+  // Someone who went to the top before the first read was in asked for nothing: it is asked when that read is done.
   useEffect(() => {
     loadEarlierNearTop();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tr.items, tr.loading, tr.replacing, tr.replaceEpoch, tr.history, earlier.stretches, earlier.hasMore, earlier.loadingEarlier, earlier.loadEarlier, earlier.due, collapsed, detachBackground, timelineHasVisibleRows]);
+  }, [tr.items, tr.loading, tr.firstRead, tr.replacing, tr.replaceEpoch, tr.history, earlier.stretches, earlier.hasMore, earlier.loadingEarlier, earlier.loadEarlier, earlier.due, collapsed, detachBackground, timelineHasVisibleRows]);
 
   // A rewrite guard can be armed by a surface that disappears in a later frame: the temporary outbox bubble of a send
   // the session queue then dedupes, or a pending bubble that settles. Also recovers when enabling detachment on an

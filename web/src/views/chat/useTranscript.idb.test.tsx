@@ -141,6 +141,21 @@ describe("multi-session IndexedDB transcript cache", () => {
     expect(record?.history).toBe("h1");
   });
 
+  it("gives only the newest two turns of a page from before pages said they are whole, and keeps it", async () => {
+    const feed = await import("../../lib/feed-cache"), sync = await import("../../lib/feed-cache-sync"), idb = await import("../../lib/feed-cache-idb");
+    const scope = feedCacheScope()!, seqs = (page: { items: Item[] } | null) => page?.items.map((row) => row.seq);
+    const items = [1, 2, 3, 13, 14].flatMap((turn) => [item(`q${turn}`, turn * 2, "user"), item(`a${turn}`, turn * 2 + 1)]); // 4 to 12 are missing
+    const page = { machineID: "m", sessionID: "agent", items, hasMore: false, history: "h1", coveredSeq: 29 };
+    expect(await idb.writeFeedCachePage(scope, page)).toBe(true);
+    expect(await sync.hydrateCachedFeedPage(scope, "m", "agent")).toMatchObject({ whole: true, hasMore: true, coveredSeq: 29 });
+    expect(seqs(feed.readMemoryPage(scope, "m", "agent"))).toEqual([26, 27, 28, 29]);
+    const all = await sync.hydrateCachedFeedPage(scope, "m", "agent", undefined, undefined, undefined, true);
+    expect(all).toMatchObject({ whole: false, hasMore: false });
+    expect(seqs(all)).toHaveLength(10);
+    expect(await idb.writeFeedCachePage(scope, { ...page, whole: true })).toBe(true);
+    expect(seqs(await sync.hydrateCachedFeedPage(scope, "m", "agent"))).toHaveLength(10);
+  });
+
   it("wipes the cached page on a history reset and falls back to a full page read", async () => {
     await render("agent");
     await waitFor(() => calls.length === 1);

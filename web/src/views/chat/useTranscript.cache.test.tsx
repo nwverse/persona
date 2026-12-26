@@ -1453,6 +1453,83 @@ describe("stale-while-revalidate freshness", () => {
       });
     });
 
+    // The saved turns are on screen at once, the older ones and the hub's answer are both on their way (#42166).
+    describe("with older history in IndexedDB, left a moment ago", () => {
+      let deeper: { done: (page: FeedCache | null) => void; asIs: unknown }[] = [];
+      let written: FeedCache[] = [];
+      const deep = (patch: Partial<FeedCache> = {}) => saved({
+        items: [item("old-q", 1, "Older", "user"), item("old-a", 2), item("question", 10, "Question", "user"), item("answer", 11, "Cached answer")],
+        coveredSeq: 11, hasMore: false, whole: true, ...patch,
+      });
+      const hydrate = (page: FeedCache | null) => act(async () => { deeper.pop()!.done(page); await Promise.resolve(); await Promise.resolve(); });
+      const later: ItemsPage = { history: "v1", items: [item("q20", 20, "Later", "user"), item("a21", 21)], to_seq: 21, has_more: true };
+      beforeEach(() => {
+        vi.stubGlobal("indexedDB", {});
+        deeper = [];
+        written = [];
+        const runner = feedCacheRunner as Required<typeof feedCacheRunner>;
+        const run = runner.run;
+        vi.spyOn(runner, "run").mockImplementation((op: number, ...args: unknown[]) => {
+          if (op === 5) return new Promise<FeedCache | null>((done) => { deeper.push({ done, asIs: args[6] }); });
+          if (op === 4) { written.push(args[1] as FeedCache); return undefined; }
+          return run(op, ...args);
+        });
+        writeFeedCache(scope, saved({ coveredSeq: 11 }));
+        clearMemoryPages(); // a reload: only localStorage and IndexedDB are left
+        render();
+        expect(ids()).toEqual(["question", "answer"]);
+      });
+
+      it("takes in all that is new when the hub says it answers from the saved end, and joins the older ones", async () => {
+        expect(calls[0].path).toContain("after_seq=11");
+        await answer({ history: "v1", items: [item("q13", 13, "Next", "user"), item("a14", 14), item("q20", 20, "Later", "user"), item("a21", 21)], from_seq: 11, to_seq: 21 });
+        await settle();
+        await hydrate(deep());
+        expect(ids()).toEqual(["old-q", "old-a", "question", "answer", "q13", "a14", "q20", "a21"]);
+        expect(shown.hasMore).toBe(false);
+        expect(written.at(-1)).toMatchObject({ whole: true });
+      });
+
+      it("does not hide the turns between when only the newest page came: paging brings them", async () => {
+        await answer({ history: "v1", items: [item("q13", 13, "Next", "user"), item("a21", 21)], to_seq: 21 }); // an older hub: from where, it does not say
+        await settle();
+        expect(calls[0].path).toContain("turns=2");
+        await answer(later);
+        await hydrate(deep());
+        expect(ids()).toEqual(["q20", "a21"]);
+        expect(shown.hasMore).toBe(true);
+        act(() => { void shown.loadEarlier(); });
+        expect(calls[0].path).toContain("before_seq=20");
+        await answer({ history: "v1", items: [item("question", 10, "Question", "user"), item("answer", 11), item("q13", 13, "Next", "user"), item("a14", 14)], has_more: true });
+        expect(ids()).toEqual(["question", "answer", "q13", "a14", "q20", "a21"]);
+        expect(written.every((page) => page.whole)).toBe(true);
+      });
+
+      it("shows a copy that may miss turns only while the hub cannot be reached, and saves it as such", async () => {
+        expect(deeper).toMatchObject([{ asIs: false }]);
+        await hydrate(saved({ coveredSeq: 11, whole: true })); // the newest turns alone: they are on screen
+        expect(ids()).toEqual(["question", "answer"]);
+        await fail();
+        expect(deeper).toMatchObject([{ asIs: true }]);
+        await hydrate(deep({ whole: false }));
+        expect(ids()).toEqual(["old-q", "old-a", "question", "answer"]);
+        act(() => { void shown.refresh!(); });
+        await answer({ history: "v1", items: [item("question", 10, "Question", "user"), item("answer", 11), item("a12", 12)], to_seq: 12, has_more: true }, calls.length - 1);
+        expect(ids()).toEqual(["old-q", "old-a", "question", "answer", "a12"]); // nothing moves under the reader
+        expect(written.at(-1)).toMatchObject({ whole: false });
+        expect(readFeedCache(scope)).toMatchObject({ whole: true });
+      });
+
+      it("is whole again once the newest page has taken its place", async () => {
+        await fail();
+        await hydrate(deep({ whole: false }));
+        act(() => { void shown.refresh!(); });
+        await answer(later, calls.length - 1);
+        expect(ids()).toEqual(["q20", "a21"]);
+        expect(written.at(-1)).toMatchObject({ whole: true });
+      });
+    });
+
     it("waits after a reload until the session list says whether it is still the newest", async () => {
       vi.useFakeTimers();
       vi.setSystemTime(stamp + 3 * 60 * 60_000);
