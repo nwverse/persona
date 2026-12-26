@@ -60,10 +60,10 @@ export async function agyProcesses(node: string, program: string, execFile: Exec
 export function askSparingly(ask: () => Promise<Processes | undefined>, pauseMs = 60_000): () => Promise<Processes | undefined> {
   let asking: ReturnType<typeof ask> | undefined, pause = 0, until = 0;
   return async () => {
-    if (Date.now() < until) return;
+    if (performance.now() < until) return;
     return asking ??= ask().then(found => {
       pause = found ? 0 : Math.min(pause * 2 || pauseMs, 60 * pauseMs);
-      until = Date.now() + pause;
+      until = performance.now() + pause - pauseMs / 2; // whoever asks comes once in pauseMs, and not to the millisecond
       return found;
     }).finally(() => { asking = undefined; });
   };

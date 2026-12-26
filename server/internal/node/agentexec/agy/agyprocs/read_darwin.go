@@ -15,7 +15,7 @@ import (
 func read() (all []process, commands bool, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	ps := exec.CommandContext(ctx, "/bin/ps", "-axo", "pid=,lstart=,comm=")
+	ps := exec.CommandContext(ctx, "/bin/ps", "-axwwo", "pid=,lstart=,comm=")
 	ps.Env = []string{"LC_ALL=C", "TZ=UTC"}
 	out, err := ps.Output()
 	if err != nil {

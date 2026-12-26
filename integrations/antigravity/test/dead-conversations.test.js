@@ -78,7 +78,7 @@ test('where it can never be told, it is asked less and less', async () => {
   assert.deepEqual(await Promise.all([processes(), processes()]), [undefined, undefined])
   assert.equal(asked.length, 1, 'one answer is for all that wait for it')
   while (asked.length < 3 && Date.now() - began < 5000) { await processes(); await sleep(5) }
-  assert.ok(asked[1] >= 49 && asked[2] - asked[1] >= 99, `asked after ${asked} ms`)
+  assert.ok(asked[1] >= 24 && asked[2] - asked[1] >= 74, `asked after ${asked} ms`)
   await processes()
   assert.equal(asked.length, 4, 'an answer ends the pause')
 })

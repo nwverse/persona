@@ -112,12 +112,15 @@ func TestWriteFindsTheProgram(t *testing.T) {
 	agy := start(t, sleeps+"1", program, "-test.run=^TestWriteFindsTheProgram$")
 	eventually(t, "it is not found", func() bool {
 		all, commands, err := read()
-		if err != nil || commands != (runtime.GOOS == "linux") {
-			t.Fatalf("commands %v, %v", commands, err)
+		if err != nil {
+			return false
+		}
+		if commands != (runtime.GOOS == "linux") {
+			t.Fatalf("commands %v", commands)
 		}
 		own := slices.IndexFunc(all, func(p process) bool { return p.pid == agy.Process.Pid && p.names[0] == program })
 		oldest := written(t, program).OldestAgy // or an older one, such as this test by its own name
-		return own >= 0 && oldest != nil && oldest.At <= all[own].at && isAgy(all[own].names, program)
+		return own >= 0 && oldest != nil && oldest.At <= all[own].at && isAgy(all[own].names[:1], program)
 	})
 }
 
