@@ -210,6 +210,36 @@ func TestReadinessPublishesNothingOnceItsContextEnds(t *testing.T) {
 	}
 }
 
+// Several pages open at once make one ask, and no other for readinessFresh.
+func TestReadinessLooksOfManyPagesAskOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newReadinessFixture()
+		release := make(chan struct{})
+		f.trans.answer = func(string) (extwire.TranscriptionInfo, error) {
+			<-release
+			return usableInfo, nil
+		}
+		look := func(when string, asks int) {
+			t.Helper()
+			for range 5 {
+				go f.c.Look(t.Context(), f.asker())
+			}
+			synctest.Wait()
+			if f.asks() != asks {
+				t.Fatalf("%s: %d asks, want %d", when, f.asks(), asks)
+			}
+		}
+		look("together", 1)
+		look("while the ask is in flight", 1)
+		close(release)
+		look("once it is answered", 1)
+		pass(readinessFresh - time.Second)
+		look("within 30 seconds", 1)
+		pass(time.Second)
+		look("after 30 seconds", 2)
+	})
+}
+
 // How often the contribution is asked with nobody looking, and that a page left open learns of a change.
 func TestReadinessLoop(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
