@@ -5927,7 +5927,7 @@ When Claude Code answers an upstream refusal with another model and keeps the se
 }
 ```
 
-- `prompt`: the user message to go back to; `occurrence`: counting back from the end, which **identical message** it is (1 = the last one); `prompts_after` (optional): how many user messages come after it.
+- `prompt`: the user message to go back to; `occurrence`: counting back from the end, which **identical message** it is (1 = the last one); `prompts_after` (optional): how many user messages come after it. In a Codex conversation neither counts a message that joined a running turn (`queued`): Codex goes back to the first message of a turn only. Where a caller's numbers could mean two turns, the node refuses.
   - `target_item_id` (optional, #18238): exact item ID of the target user message (for example `<uuid>#0` or `<seg_id>:<uuid>#0`). Headless Assistant rewinds address by `target_item_id` first so folded or silent background turns cannot drift prompt counts; legacy clients omitting it continue using `prompt` / `occurrence` / `prompts_after`. Clients sending both stay compatible with older nodes.
   - `expected_history` (optional, #18238): optimistic concurrency check against the conversation's current `Span.History`. If the conversation moved on before the rewind ran, the server refuses with `409 rewind_mismatch` and changes nothing.
   - `reason` (optional, #18238): `"rewind"` (default) or `"edit"`, recording whether the pre-rewind snapshot branch came from a pure rewind or an in-place edit.

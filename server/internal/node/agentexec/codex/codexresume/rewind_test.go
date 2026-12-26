@@ -45,6 +45,30 @@ func TestPlanTargetRejectsMidTurnAndBusy(t *testing.T) {
 	}
 }
 
+// Whoever counts the messages that came into running turns too may mean another turn: then nothing is gone back to. A message that
+// moved is told as such, also when a steered one has its words.
+func TestPlanTargetNeverGuessesTheTurn(t *testing.T) {
+	turns := []codexresume.Turn{turn("a", "completed", "go on"), turn("b", "completed", "go on", "go on")}
+	one, two, seven := 1, 2, 7
+	for name, tc := range map[string]struct {
+		occurrence int
+		after      *int
+		turn       int
+		code       string
+	}{
+		"the first of b, as the apps count": {occurrence: 1, after: new(int), turn: 1},
+		"the first of a, or of b":           {occurrence: 2, after: &one, code: codexresume.CodeUnsupported},
+		"no count, a's or the steered one":  {occurrence: 2, code: codexresume.CodeUnsupported},
+		"more than there are":               {occurrence: 3, after: &two, code: codexresume.CodeUnsupported},
+		"moved":                             {occurrence: 1, after: &seven, code: codexresume.CodeMismatch},
+	} {
+		got, _, err := codexresume.PlanTarget(turns, codexresume.NewOptions("go on", tc.occurrence, tc.after))
+		if codeOf(err) != tc.code || err == nil && got != tc.turn {
+			t.Errorf("%s: turn %d, %v", name, got, err)
+		}
+	}
+}
+
 func TestResumeLauncherStaysInTheHome(t *testing.T) {
 	cases := []struct {
 		launcher string

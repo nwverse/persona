@@ -193,37 +193,43 @@ func planTarget(turns []Turn, o Options, match func(text string) (prompt string,
 		turn int
 		text string
 	}
-	var inputs []input
-	steered := false // a message that came into a running turn has these words
+	var all, opening []input // opening: the first of each turn, the only ones that Codex can go back to
+	steered := false         // a message that came into a running turn has these words
 	for ti, turn := range turns {
 		if turn.status == "inProgress" {
 			return 0, "", rewindError(CodeBusy, "Codex has an unfinished turn.")
 		}
 		for n, text := range turn.userTexts {
+			all = append(all, input{ti, text})
 			if n == 0 {
-				inputs = append(inputs, input{ti, text})
+				opening = append(opening, all[len(all)-1])
 			} else if _, same := match(text); same {
 				steered = true
 			}
 		}
 	}
-	occurrence := 0
-	for i := len(inputs) - 1; i >= 0; i-- {
-		p := inputs[i]
-		prompt, same := match(p.text)
-		if !same {
-			continue
+	// pick finds the message in inputs that o names, seen: how many had its words.
+	pick := func(inputs []input) (turn int, prompt string, seen int, ok bool) {
+		for i := len(inputs) - 1; i >= 0; i-- {
+			words, same := match(inputs[i].text)
+			if !same {
+				continue
+			}
+			if seen++; seen < o.occurrence {
+				continue
+			}
+			return inputs[i].turn, words, seen, o.promptsAfter == nil || len(inputs)-1-i == *o.promptsAfter
 		}
-		occurrence++
-		if occurrence != o.occurrence {
-			continue
-		}
-		if o.promptsAfter != nil && len(inputs)-1-i != *o.promptsAfter {
-			break
-		}
-		return p.turn, prompt, nil
+		return 0, "", seen, false
 	}
-	if steered {
+	turn, prompt, seen, ok := pick(opening)
+	// A caller that cannot tell which messages came into a running turn (the turn's start is not in what it read) counted them all.
+	// Where that names a message of another turn, nobody knows which one was meant.
+	other, _, _, both := pick(all)
+	if ok && (!both || other == turn) {
+		return turn, prompt, nil
+	}
+	if steered && (ok || seen < o.occurrence) {
 		return 0, "", rewindError(CodeUnsupported, "Codex can rewind to the first message of a turn. Select that message to rewind this turn.")
 	}
 	return 0, "", rewindError(CodeMismatch, "The selected message moved. Reload the conversation before rewinding.")
