@@ -278,8 +278,9 @@ import { BASE } from "../../../lib/base";
 import { usageLimitLabel } from "../../../lib/usage-limit";
 import { usePlainMainChat } from "../../../lib/looks";
 import { plainChatLines, plainFeed } from "../../../lib/plain-chat";
-import { applyFeedBranchRewind, displayLines, feedCardRetiredByBranchRewind, feedClearFloorAt, getFeedState, hasRestartNotice, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, onFeedClearFloor, preloadRoutedAnswer, retainFeedConversation, routeTodoId, sendRouted, setFeedClearFloor, setFeedClearFloorSeq, setRoute, startOfDay, useEarlierFeed, useFeed, useFeedClearFloorSeq, type DisplayLine, type FeedBranchRewind, type FeedItem } from "../../../lib/feed";
-import { u7ClearFloorInclusive, u7WebItemCausalSeq } from "../../../lib/chat-timeline-u7";
+import { cardsBack, cardsTaken, rowsTakenBack, type TakenCard } from "../../../lib/feed-rewind";
+import { applyFeedBranchRewind, displayLines, feedClearFloorAt, getFeedState, hasRestartNotice, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, onFeedClearFloor, preloadRoutedAnswer, receiveFeedItems, retainFeedConversation, routeTodoId, sendRouted, setFeedClearFloor, setFeedClearFloorSeq, setRoute, startOfDay, useEarlierFeed, useFeed, useFeedClearFloorSeq, type DisplayLine, type FeedBranchRewind, type FeedItem } from "../../../lib/feed";
+import { u7ClearFloorInclusive } from "../../../lib/chat-timeline-u7";
 import { useBackgroundActivityFolded, useMessageDisplayMode } from "./message-display-mode";
 import { useSessionFullLog } from "./use-session-full-log";
 import { splitBackgroundActivity } from "../../../lib/quiet-activity";
@@ -406,6 +407,7 @@ function TranscriptRowsFlow({ rows, scrollEl, preview, virtualRef, swap }: {
 
 const NO_FEED: FeedItem[] = [];
 const NO_DISPLAY_LINES: DisplayLine[] = [];
+const NO_TAKEN_CARDS: readonly TakenCard[] = [];
 const NO_EXPAND_FOLD = async () => false;
 const navTargetFailed = () => toast(t("chat-navrail.target_failed"), "error");
 type GlideFn = typeof import("../../chat/glide").glide;
@@ -3499,46 +3501,34 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const displayFeedNow = useRef(displayFeed);
   displayFeedNow.current = displayFeed;
   const feedRewindScope = `${mid}/${sid}`;
-  const [feedRewindState, setFeedRewindState] = useState<{ scope: string; rewind: FeedBranchRewind }>();
-  const feedRewindTrack = useRef<{ scope: string; epoch: number; history: string; order: string[]; anchors: Map<string, number> } | undefined>(undefined);
+  const [feedRewindState, setFeedRewindState] = useState<{ scope: string; taken: readonly TakenCard[] }>();
+  const takenCards = feedRewindState?.scope === feedRewindScope ? feedRewindState.taken : NO_TAKEN_CARDS;
+  const shownBefore = useRef<{ scope: string; history: string; items: readonly Item[]; hasMore: boolean }>(undefined);
   useEffect(() => {
     if (!assistant) return;
-    const anchors = new Map<string, number>();
-    const order: string[] = [];
-    for (const item of displayItems) {
-      anchors.set(item.id, u7WebItemCausalSeq(item));
-      order.push(item.id);
+    const before = shownBefore.current;
+    const now = { scope: feedRewindScope, history: live.history ?? "", items: displayItems, hasMore: live.hasMore };
+    shownBefore.current = now;
+    if (before?.scope !== feedRewindScope) return;
+    const rows = rowsTakenBack(before, now);
+    const back = cardsBack(takenCards, displayItems);
+    const taken = rows.size ? cardsTaken(displayFeedNow.current, rows, displayItems) : [];
+    if (back.length || taken.length) {
+      setFeedRewindState({ scope: feedRewindScope, taken: [...takenCards.filter((one) => !back.includes(one)), ...taken] });
     }
-    const previous = feedRewindTrack.current;
-    feedRewindTrack.current = { scope: feedRewindScope, epoch: live.replaceEpoch ?? 0, history: live.history ?? "", order, anchors };
-    if (!previous || previous.scope !== feedRewindScope || previous.order.length === 0) return;
-    const previousIndex = new Map(previous.order.map((id, index) => [id, index]));
-    const removed = new Set(previous.order.filter((id) => !anchors.has(id)));
-    if (!removed.size) return;
-    let lastRetained = -1;
-    for (const id of anchors.keys()) {
-      const index = previousIndex.get(id);
-      if (index !== undefined && index > lastRetained) lastRetained = index;
+    if (back.length) {
+      const have = new Set(getFeedState().feeds[sid]?.map((card) => card.id)); // the hub may have sent a newer copy
+      receiveFeedItems(back.flatMap(({ card }) => (have.has(card.id) ? [] : [card])));
     }
-    const removedTail = [...removed].every((id) => (previousIndex.get(id) ?? -1) > lastRetained);
-    const epochChanged = (live.replaceEpoch ?? 0) !== previous.epoch;
-    const historyChanged = previous.history !== "" && live.history !== "" && previous.history !== live.history;
-    if (!epochChanged && !historyChanged && !removedTail) return;
-    let toTurn = 0;
-    for (const [id, seq] of previous.anchors) if (anchors.has(id)) toTurn = Math.max(toTurn, seq);
-    const baseRewind: FeedBranchRewind = {
-      toTurn,
-      anchorCausalSeqs: previous.anchors,
-      removedItemIds: removed,
-      visibleItemIds: new Set(anchors.keys()),
-    };
-    const retiredCardIds = new Set(displayFeedNow.current.filter((card) => feedCardRetiredByBranchRewind(card, baseRewind)).map((card) => card.id));
-    const rewind: FeedBranchRewind = { ...baseRewind, retiredCardIds };
-    applyFeedBranchRewind(sid, rewind);
-    setFeedRewindState({ scope: feedRewindScope, rewind });
+    if (!rows.size) return;
+    applyFeedBranchRewind(sid, { toTurn: 0, retiredCardIds: new Set(taken.map(({ card }) => card.id)) });
     void loadFeed(sid, { main: isMain });
-  }, [assistant, displayItems, feedRewindScope, isMain, live.history, live.replaceEpoch, sid]);
-  const activeFeedRewind = feedRewindState?.scope === feedRewindScope ? feedRewindState.rewind : undefined;
+  }, [assistant, displayItems, feedRewindScope, isMain, live.hasMore, live.history, sid, takenCards]);
+  const activeFeedRewind = useMemo<FeedBranchRewind | undefined>(() => {
+    if (!takenCards.length) return undefined;
+    const back = cardsBack(takenCards, displayItems);
+    return { toTurn: 0, retiredCardIds: new Set(takenCards.flatMap((one) => (back.includes(one) ? [] : [one.card.id]))) };
+  }, [takenCards, displayItems]);
   const compactingTail = compactingOnly && !detached && !viewingHistory;
   // Historical windows use their own transcript evidence for model footers.
   const liveModelState = !viewingHistory && !detached;
