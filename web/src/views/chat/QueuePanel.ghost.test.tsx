@@ -6,6 +6,7 @@ import type { Session } from "../../lib/types";
 import type { QueueCandidate, QueueSnapshot } from "./queue-entries";
 import { QueuePanel } from "../shell/chat/QueuePanel";
 import type { QueuePanelProps } from "../shell/chat/QueuePanel";
+import { ApiError } from "../../lib/api";
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -65,13 +66,14 @@ it("discards the real surviving id when the old queue snapshot arrives after the
   expect(t.removed).toHaveBeenCalledExactlyOnceWith(["two"]);
   const afterFirst = t.pending().filter((p) => p.id !== "two");
   await t.render(["SS"], afterFirst); // the edit push
-  await t.render(["SS", "SS"], afterFirst); // late copy
-  expect(t.rows()).toHaveLength(1);
-  const btn = t.rows()[0]?.querySelector("[data-queue-delete]") as HTMLElement;
+  await t.render(["SS", "SS"], afterFirst); // late copy: may briefly show an extra placeholder row
+  expect(t.rows()).toHaveLength(2);
+  // The authoritative kept shape returns and restores the surviving row's real id.
+  await t.render(["SS"], afterFirst);
   t.clickDelete(0); // delete the surviving "one"
   await t.flush();
   expect(t.removed.mock.calls.map((c) => c[0])).toEqual([["two"], ["one"]]);
-  await t.render(["SS"], []);
+  await t.render([], []); // the empty queue push after the second delete
   expect(t.rows()).toHaveLength(0);
   t.root.unmount();
   t.host.remove();
@@ -79,7 +81,7 @@ it("discards the real surviving id when the old queue snapshot arrives after the
 
 it("does not discard the local message when the delete is refused with queue_taken", async () => {
   const t = setup();
-  t.editQueue.mockRejectedValueOnce(Object.assign(new Error("queue_taken"), { code: "queue_taken" }));
+  t.editQueue.mockRejectedValueOnce(new ApiError(409, "queue_taken", { error: "queue_taken" }));
   await t.render(["SS", "SS"]);
   t.clickDelete(1);
   await t.flush();

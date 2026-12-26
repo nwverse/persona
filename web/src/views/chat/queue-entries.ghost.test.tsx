@@ -50,8 +50,9 @@ it("keeps the surviving id when pushes arrive in order", () =>
 it("does not turn the surviving row into a server placeholder when the old queue copy arrives late", () =>
   expect(deleteSecondThenLateCopy(true)).toEqual({ before: ["one", "two"], after: ["one"] }));
 
-/** Two identical rows are deleted one after another; the first edit's stale snapshot is still in flight. */
-it("keeps real ids through two sequential deletes when an older snapshot interleaves", () => {
+/** Two identical rows are deleted one after another; the first edit's stale snapshot is still in flight. The
+ *  stale shape may briefly render a placeholder, but when the confirmed shape returns the real id is restored. */
+it("restores the surviving id before the second delete after an older snapshot interleaves", () => {
   const h = renderHook(useHook);
   h.rerender({ s: S(["SS", "SS"]), p: twoSends });
   h.rerender({ s: S(["SS", "SS"]), p: none });
@@ -59,7 +60,11 @@ it("keeps real ids through two sequential deletes when an older snapshot interle
   act(() => { finishFirst = h.result.current.planEdit([0]); });
   h.rerender({ s: S(["SS"]), p: none });
   act(() => finishFirst(true));
+  // Late pre-edit copy: a placeholder may appear for the extra occurrence; the surviving row keeps "one".
   h.rerender({ s: S(["SS", "SS"]), p: none });
+  expect(h.result.current.rows.map((r) => r.id)[0]).toBe("one");
+  // The real post-edit push returns and must restore the kept identity (no server placeholder on that row).
+  h.rerender({ s: S(["SS"]), p: none });
   expect(h.result.current.rows.map((r) => r.id)).toEqual(["one"]);
   let finishSecond!: (ok: boolean) => void;
   act(() => { finishSecond = h.result.current.planEdit([]); });
@@ -82,6 +87,64 @@ it("claims a resent identical message instead of treating it as the stale snapsh
   act(() => finish(true));
   expect(h.result.current.rows.map((r) => r.id)).toEqual(["one", "three"]);
   expect(h.result.current.accepted).toEqual(["three"]);
+});
+
+/** Another device sends the same text within the fence window: the real extra row must stay visible. */
+it("keeps a genuine extra queue row from another device after the stale shape returns", () => {
+  const h = renderHook(useHook);
+  h.rerender({ s: S(["SS", "SS"]), p: twoSends });
+  h.rerender({ s: S(["SS", "SS"]), p: none });
+  let finish!: (ok: boolean, failed?: boolean, confirmedQueue?: string[]) => void;
+  act(() => { finish = h.result.current.planEdit([0]); });
+  h.rerender({ s: S(["SS"]), p: none });
+  act(() => finish(true, false, ["SS"]));
+  // The pre-edit shape arrives late and must render both occurrences, not be hidden.
+  h.rerender({ s: S(["SS", "SS"]), p: none });
+  expect(h.result.current.rows).toHaveLength(2);
+  // A later session object with the same array (no new push content) must not hide the row either.
+  h.rerender({ s: S(["SS", "SS"]), p: none });
+  expect(h.result.current.rows).toHaveLength(2);
+  // The confirmed shape returns: the surviving local row keeps its real id.
+  h.rerender({ s: S(["SS"]), p: none });
+  expect(h.result.current.rows.map((r) => r.id)).toEqual(["one"]);
+});
+
+/** A local resend after the stale shape is explained by its candidate and must be claimed. */
+it("claims a local resend whose dispatch snapshot is the pre-edit queue", () => {
+  const h = renderHook(useHook);
+  h.rerender({ s: S(["SS", "SS"]), p: twoSends });
+  h.rerender({ s: S(["SS", "SS"]), p: none });
+  let finish!: (ok: boolean, failed?: boolean, confirmedQueue?: string[]) => void;
+  act(() => { finish = h.result.current.planEdit([0]); });
+  h.rerender({ s: S(["SS"]), p: none });
+  act(() => finish(true, false, ["SS"]));
+  h.rerender({ s: S(["SS", "SS"]), p: none }); // stale pre-edit copy
+  const resent: QueueCandidate[] = [{ id: "three", raw: "SS", before: ["SS", "SS"] }];
+  h.rerender({ s: S(["SS"]), p: resent });
+  h.rerender({ s: S(["SS", "SS"]), p: resent });
+  expect(h.result.current.rows.map((r) => r.id)).toEqual(["one", "three"]);
+  expect(h.result.current.accepted).toEqual(["three"]);
+});
+
+/** A real dequeue that shortens the queue must not leave the delivered row's id on a survivor. */
+it("does not pin a kept id when the queue genuinely shrinks after the edit", () => {
+  const twoDistinct: QueueCandidate[] = [
+    { id: "a", raw: "AA", before: [] },
+    { id: "b", raw: "BB", before: [] },
+    { id: "c", raw: "CC", before: ["AA", "BB"] },
+  ];
+  const h = renderHook(useHook);
+  h.rerender({ s: S(["AA", "BB", "CC"]), p: twoDistinct });
+  h.rerender({ s: S(["AA", "BB", "CC"]), p: none });
+  // Delete the middle row BB: keep AA and CC.
+  let finish!: (ok: boolean) => void;
+  act(() => { finish = h.result.current.planEdit([0, 2]); });
+  h.rerender({ s: S(["AA", "CC"]), p: none });
+  act(() => finish(true));
+  // The pre-edit shape arrives late, then AA is delivered and the real queue is just CC.
+  h.rerender({ s: S(["AA", "BB", "CC"]), p: none });
+  h.rerender({ s: S(["CC"]), p: none });
+  expect(h.result.current.rows.map((r) => r.id)).toEqual(["c"]);
 });
 
 /** A refused edit rolls the fence back; the queue snapshot the server still holds is accepted again. */
