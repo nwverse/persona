@@ -133,6 +133,45 @@ class NewAgentProviderModesTest {
         }
     }
 
+    @Test fun aManualLauncherOrPresetSwitchUsesTheNewProvidersOwnApproval() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val store = MemoryStore(AgentDefaults("/code/project", grok.name, "plan", "high"))
+        val service = Service()
+        val preset = PickerTier("Review", codex.name)
+        val options = object : AgentCreationService by service {
+            override suspend fun launcherList(machineId: String) = AssistantLaunchers(service.launchers(machineId), tiers = listOf(preset))
+        }
+        val model = NewAgentViewModel(options, store, MutableStateFlow(listOf(Machine("computer", online = true))))
+        try {
+            advanceUntilIdle()
+            for (usePreset in listOf(false, true)) {
+                model.selection(model.state.value.selection.copy(launcher = grok.name))
+                advanceUntilIdle()
+                model.providerMode("bypassPermissions")
+                if (usePreset) model.pickTier(preset)
+                else model.selection(model.state.value.selection.copy(launcher = codex.name))
+                model.prompt("Review the draft")
+                advanceUntilIdle()
+                model.submit()
+                advanceUntilIdle()
+                assertEquals(codex.name, service.requests.last().launcher)
+                assertNull(service.requests.last().permissionMode)
+                model.opened()
+                advanceUntilIdle()
+            }
+            assertEquals("plan", store.saved.mode)
+            assertEquals("high", store.saved.effort)
+            model.selectMachine("computer")
+            advanceUntilIdle()
+            start(model, claude.name)
+            assertEquals("plan", service.requests.last().permissionMode)
+            assertEquals("high", service.requests.last().effort)
+        } finally {
+            model.viewModelScope.cancel()
+            Dispatchers.resetMain()
+        }
+    }
+
     @Test fun anEffortTheNextModelDoesNotListGoesBackToItsOwn() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         val service = Service()

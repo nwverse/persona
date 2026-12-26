@@ -468,6 +468,8 @@ internal data class NewAgentState(
 private fun NewAgentState.withLaunchers(host: String, listed: AssistantLaunchers) = copy(
     hostLoading = false, launchers = listed.launchers, unavailable = listed.unavailable, tiers = listed.tiers,
     profile = listed.tiersProfile, defaultOpens = listed.defaultOpens, launcherDefault = listed.default, launchersHost = host,
+    // A provider's permission choice belongs to this engine and launcher, even if another lists the same mode.
+    providerMode = if (host == launchersHost) providerMode else "",
     hostUnread = false, error = error.takeUnless { hostUnread },
 )
 
@@ -803,6 +805,8 @@ internal class NewAgentViewModel(
                 val cached = state.value.models.list.takeIf { same && !current.nativeOmpLauncher }
                 NewAgentModels(machine, launcher, host = host, list = cached, error = failureReasonText(error))
             }
+            // A round trip to another workspace can restore this exact key before a cancelled read finishes.
+            ensureActive()
             mutable.update { if (it.machineId == machine && it.modelLauncher == launcher && it.launchersHost == host) it.copy(models = next).settled() else it }
         }
     }
@@ -877,6 +881,7 @@ internal class NewAgentViewModel(
                     launcher = picked.launcher,
                     effort = if (tierIsOrch) "" else picked.effort.orEmpty(),
                 ),
+                providerMode = if (picked.launcher == it.modelLauncher) it.providerMode else "",
                 providerEffort = if (tierIsOrch) "" else picked.effort.orEmpty(),
                 model = picked.model.orEmpty(),
                 orchestrator = if (picked.model.isNullOrEmpty() || tierIsOrch) picked.orchestrator?.normalized() else null,
@@ -956,7 +961,7 @@ internal class NewAgentViewModel(
                 workspace = it.workspace.takeUnless { folder }, folderBeforeWorkspace = if (folder) "" else it.folderBeforeWorkspace,
                 // another folder: its repository is asked again (the switch never shows one folder's answer for another)
                 repo = it.repo.takeIf { _ -> value.cwd == it.selection.cwd })
-            (if (next.modelLauncher != it.modelLauncher) next.copy(model = "", orchestrator = null) else next)
+            (if (next.modelLauncher != it.modelLauncher) next.copy(model = "", providerMode = "", orchestrator = null) else next)
                 .afterTargetChange(it).settled() }
         loadModels()
         followHost() // another folder is not in the workspace picked: the computer's default engine again
@@ -1069,9 +1074,13 @@ internal class NewAgentViewModel(
         browseJob = viewModelScope.launch {
             try {
                 val dirs = service.directories(machine, path)
+                ensureActive()
                 mutable.update { it.copy(browser = dirs, loading = false) }
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { mutable.update { it.copy(loading = false, error = AgentText(R.string.agents_new_error_browse)) } }
+            catch (_: Exception) {
+                ensureActive()
+                mutable.update { it.copy(loading = false, error = AgentText(R.string.agents_new_error_browse)) }
+            }
         }
     }
     fun closeBrowser(use: Boolean = false) {
