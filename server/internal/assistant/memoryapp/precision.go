@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
@@ -60,4 +61,39 @@ func (m Merged) RankedRecall(query string) []Entry {
 	}
 	slices.SortStableFunc(head, func(a, b Entry) int { return scores[b.ID()] - scores[a.ID()] })
 	return append(facts, observations...)
+}
+
+// MainFactCandidates checks the visible shortlist only. Rank is relative, so
+// a descriptive query needs at least one shared term or named subject. Keep
+// semantic recall for terse topics and exact IDs already checked by RankedRecall.
+func MainFactCandidates(query string, entries []Entry) []Entry {
+	if len(entries) == 0 || recallNumber.MatchString(query) {
+		return entries
+	}
+	terms := slices.DeleteFunc(sceneTerms(query), func(term string) bool { return memrecall.EntityStopwords[term] })
+	if len(terms) < 2 {
+		return entries
+	}
+	lower := strings.ToLower(query)
+	match := func(term string) bool {
+		_, ok := slices.BinarySearch(terms, term)
+		return ok
+	}
+	return slices.DeleteFunc(entries, func(e Entry) bool {
+		if scanTerms(e.evidenceText(), true, match) {
+			return false
+		}
+		// AutoFact admits only a single project for scoped records.
+		if e.where != nil && len(e.where.Places) == 1 {
+			if _, ok := memrecall.MatchEntityInQuery(lower, string(e.where.Places[0].ID)); ok {
+				return false
+			}
+		}
+		for _, subject := range e.subjects() {
+			if _, ok := memrecall.MatchEntityInQuery(lower, subject); ok {
+				return false
+			}
+		}
+		return true
+	})
 }

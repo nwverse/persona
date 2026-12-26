@@ -106,5 +106,5 @@ func (c *Component) MainFacts(ctx context.Context, query string, screen func(con
 	if ctx.Err() != nil {
 		return nil
 	}
-	return out
+	return memoryapp.MainFactCandidates(query, out)
 }

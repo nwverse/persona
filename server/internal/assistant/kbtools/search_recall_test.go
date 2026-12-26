@@ -816,3 +816,38 @@ func TestMainFactsSkipsAutomatedStatusBeforeScreenAndRecall(t *testing.T) {
 		t.Fatalf("ordinary question: reads=%d screens=%d", reads, screens)
 	}
 }
+
+func TestMainFactsWeakRelevance(t *testing.T) {
+	h := newHost(t)
+	_, ref := archiveSemanticChat(t, h)
+	var rows []wire.MemoryEntry
+	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
+	}))
+	for _, text := range []string{"Capture screenshots", "Use the review model", "Separate private records"} {
+		rows = append(rows, wire.MemoryEntry{ID: fmt.Sprint(len(rows)), Text: text, Rank: 900 - len(rows), Layer: "fact", Status: "active", SourceRef: ref})
+	}
+	for _, q := range []string{"Which lens did we choose for the lunar telescope?", "之前给月球背面那台望远镜选了哪款镜头？"} { // i18n-ignore
+		if got := c.MainFacts(t.Context(), q, nil); len(got) != 0 {
+			t.Errorf("unrelated automatic facts: %d", len(got))
+		}
+		if got := c.searchRecall(t.Context(), h.e, q, "", true, 10); len(got) == 0 {
+			t.Error("explicit semantic search was gated")
+		}
+	}
+	for _, tc := range []struct{ query, text, subject string }{
+		{"Which train did we take on vacation?", "We took the overnight train.", ""},
+		{"How did we get away last summer?", "Prefer rail", "summer"},
+		{"等审批能一直刷吗？", "审批需等待事件唤醒。", ""}, // i18n-ignore
+		{"Vacation", "Prefer rail", ""},
+		{"release workflow", "Wait for approval", ""},
+	} {
+		rows = []wire.MemoryEntry{{ID: "match", Text: tc.text, Layer: "fact", Status: "active", SourceRef: ref}}
+		if tc.subject != "" {
+			rows[0].Subjects = []string{tc.subject}
+		}
+		if got := c.MainFacts(t.Context(), tc.query, nil); len(got) != 1 {
+			t.Errorf("lost semantic match for %q", tc.query)
+		}
+	}
+}
