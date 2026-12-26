@@ -2,7 +2,6 @@ import contextlib
 import io
 import json
 from pathlib import Path
-import re
 import signal
 import stat
 import subprocess
@@ -35,9 +34,12 @@ class UpgradeCutoverDrillTest(unittest.TestCase):
             drill.parse_args(scenario + ["--to-bin", "candidate"])
 
     def test_the_hub_accepts_the_app_version_that_the_drill_states(self):
-        source = (drill.ROOT / "server/internal/proto/features_protocol.go").read_text()
-        floor = int(re.search(r"^\s*MinClientProtocol\s*=\s*(\d+)$", source, re.MULTILINE)[1])
-        self.assertGreaterEqual(drill.CLIENT_PROTOCOL, floor, "raise CLIENT_PROTOCOL with the floor")
+        self.assertGreaterEqual(drill.CLIENT_PROTOCOL, drill.client_floor(), "raise CLIENT_PROTOCOL with the floor")
+
+    def test_client_compat_says_at_once_that_its_bridge_refuses_clients(self):
+        with patch.object(drill, "client_floor", return_value=2), \
+                self.assertRaisesRegex(drill.DrillError, "refuses clients below protocol 2"):
+            drill.prepare(Path("/drill"), drill.parse_args(["--scenario", "client-compat"]), ("client-compat",))
 
     def test_every_scenario_states_its_app_version(self):
         for scenario in (*drill.SCENARIOS, "history", "client-compat"):

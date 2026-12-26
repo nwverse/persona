@@ -265,6 +265,9 @@ def local_binary(run, binary):
 
 
 def prepare(root, args, scenarios):
+    # Its bridge is this checkout, and its warnings are about clients that the bridge still accepts.
+    require("client-compat" not in scenarios or client_floor() == 0, "client-compat needs a checkout that accepts every client; "
+            f"this one refuses clients below protocol {client_floor()}")
     host = os.environ
     env = clean_environment(host)
     # Resolve build caches before moving HOME. Only the compiler uses those
@@ -365,7 +368,7 @@ def prepare(root, args, scenarios):
                 build_binary(kind, build, extra=extra)
     if history:
         bridge = release_manifest(root, run, "old", variants["old"], notes=bridge_notes(variants["old"]["version"]))
-        check(bridge["hub_preflight"] == {"format": 1} and bridge["min_client_protocol"] == 0,
+        check(declares_policy(bridge["hub_preflight"], {"format": 1}) and bridge["min_client_protocol"] == client_floor(),
               "verified expand-only Bridge release")
     if client:
         for program in (*COMPANIONS, "persona-node"):
@@ -507,9 +510,15 @@ def confirmation_history(records, build):
             for row in records if row["to_build"] == build]
 
 
-def declares_policy(preflight):
-    """Whether a release declares POLICY. The program adds its own client floor to what it was built with."""
-    return {key: value for key, value in (preflight or {}).items() if key != "client"} == POLICY
+def declares_policy(preflight, policy=POLICY):
+    """Whether a release declares policy. The program adds its own client floor to what it was built with."""
+    return {key: value for key, value in (preflight or {}).items() if key != "client"} == policy
+
+
+def client_floor():
+    """The oldest client protocol that the checkout's Hub accepts."""
+    source = (ROOT / "server/internal/proto/features_protocol.go").read_text()
+    return int(re.search(r"^\s*MinClientProtocol\s*=\s*(\d+)$", source, re.MULTILINE)[1])
 
 
 def public_event(event, private):
@@ -774,7 +783,7 @@ class Lab:
         manifest = dict(build, released=datetime.now(timezone.utc).isoformat(),
                         protocol=self.api("/api/v1/health")["protocol"], files={name: add_artifact("personad", binary)})
         exported = self.run("export", [binary, "hub", "preflight", "--export"], capture=True)
-        manifest["hub_preflight"] = json.loads(exported)["hub_preflight"]
+        manifest["hub_preflight"] = self.declared = json.loads(exported)["hub_preflight"]
         if self.controlled:
             require(declares_policy(manifest["hub_preflight"]), "controlled policy matches the compiled candidate")
         if self.companions:
@@ -1506,7 +1515,7 @@ esac
             wait("confirmed Hub package index", lambda: self.hub_ready(self.new))
             index = read_json(self.packages / "package-manifest.json")
             check(self.packages.is_dir() and not self.packages.is_symlink()
-                  and declares_policy(index.get("hub_preflight")) and index["build"] == self.new["build"],
+                  and index.get("hub_preflight") == self.declared and index["build"] == self.new["build"],
                   "PublishPackages preserved the preflight declaration in the rebuilt plain-directory index")
             wait("the candidate assigns the counted origin to the standalone Manager", lambda:
                  "drill assigned the standalone Manager its package origin" in (self.directory / "hub.log").read_text())
