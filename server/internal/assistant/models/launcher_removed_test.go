@@ -5,10 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"pgregory.net/rapid"
+
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -69,8 +73,24 @@ func TestDeletedLauncherAndItsRecordAreOneWrite(t *testing.T) {
 	err := c.storeWithoutLauncher(t.Context(), list, 0)
 	c.models.Mu.Unlock()
 	st.FailPuts(nil)
-	if _, there := c.ManagedNamed(t.Context(), "gw-key"); err == nil || !there || len(c.removedLaunchers(t.Context())) != 0 {
-		t.Fatalf("after a failed deletion (%v): still managed %v, recorded %v", err, there, c.removedLaunchers(t.Context()))
+	records, _ := c.removedLaunchers(t.Context())
+	if _, there := c.ManagedNamed(t.Context(), "gw-key"); err == nil || !there || len(records) != 0 {
+		t.Fatalf("after a failed deletion (%v): still managed %v, recorded %v", err, there, records)
+	}
+}
+
+// A deletion that can't read the earlier records fails: written over, they would be lost.
+func TestDeletionKeepsTheEarlierRecords(t *testing.T) {
+	c, _, st := removedFixture(t)
+	deleteManaged(t, c, "gw-key")
+	st.FailKey(launchersRemovedKey, errors.New("unreadable now"))
+	c.models.Mu.Lock()
+	list, _ := c.ReadStoredLaunchers(t.Context())
+	err := c.storeWithoutLauncher(t.Context(), list, 0)
+	c.models.Mu.Unlock()
+	st.FailKey(launchersRemovedKey, nil)
+	if err == nil || !isRemoved(t, c, "gw-key") {
+		t.Fatalf("deleted with the records unreadable (%v), the earlier record there: %v", err, isRemoved(t, c, "gw-key"))
 	}
 }
 
@@ -82,18 +102,18 @@ func TestRemovedLaunchersAreBounded(t *testing.T) {
 	for i := range names {
 		names[i] = fmt.Sprintf("gone-%d", i)
 	}
-	list := c.recordRemoved(ctx, nil, names)
-	if len(list) != maxRemovedLaunchers || list[0].Name != "gone-1" || list[len(list)-1].Name != names[len(names)-1] {
+	list, err := c.recordRemoved(ctx, nil, names)
+	if err != nil || len(list) != maxRemovedLaunchers || list[0].Name != "gone-1" || list[len(list)-1].Name != names[len(names)-1] {
 		t.Fatalf("kept %d from %s to %s, want the newest %d", len(list), list[0].Name, list[len(list)-1].Name, maxRemovedLaunchers)
 	}
 	day := 24 * time.Hour
-	if err := c.PutSetting(ctx, LaunchersRemovedKey, []removedLauncher{{Name: "old", At: time.Now().Add(-366 * day)}, {Name: "recent", At: time.Now().Add(-364 * day)}}); err != nil {
+	if err := c.PutSetting(ctx, launchersRemovedKey, []removedLauncher{{Name: "old", At: time.Now().Add(-366 * day)}, {Name: "recent", At: time.Now().Add(-364 * day)}}); err != nil {
 		t.Fatal(err)
 	}
 	if isRemoved(t, c, "old") || !isRemoved(t, c, "recent") {
 		t.Fatal("a record counts for a year")
 	}
-	if list := c.recordRemoved(ctx, nil, []string{"recent"}); len(list) != 1 || time.Since(list[0].At) > time.Minute {
+	if list, err := c.recordRemoved(ctx, nil, []string{"recent"}); err != nil || len(list) != 1 || time.Since(list[0].At) > time.Minute {
 		t.Fatalf("deleted twice: %+v, want its last deletion alone", list)
 	}
 }
@@ -106,7 +126,7 @@ func TestRemovedLaunchersReadWhatOtherVersionsWrote(t *testing.T) {
 		`[{"name":"own","at":"` + now + `","reason":"later"}]`: true,
 	} {
 		c, _, st := removedFixture(t)
-		st.SetRaw(LaunchersRemovedKey, []byte(raw))
+		st.SetRaw(launchersRemovedKey, []byte(raw))
 		if got := isRemoved(t, c, "own"); got != want {
 			t.Errorf("%s: deleted %v, want %v", raw, got, want)
 		}
@@ -117,7 +137,7 @@ func TestRemovedLaunchersReadWhatOtherVersionsWrote(t *testing.T) {
 	}
 	c, _, st := removedFixture(t)
 	deleteManaged(t, c, "gw-key")
-	st.FailKey(LaunchersRemovedKey, errors.New("unreadable now"))
+	st.FailKey(launchersRemovedKey, errors.New("unreadable now"))
 	if isRemoved(t, c, "gw-key") {
 		t.Error("a record that can't be read counts")
 	}
@@ -160,6 +180,16 @@ func TestRemovedLauncherTheComputerHasIsForgotten(t *testing.T) {
 			t.Fatal("the computer's own launcher counts as deleted once it is missing from the list")
 		}
 	})
+	t.Run("managed again", func(t *testing.T) {
+		c, f, _ := removedFixture(t)
+		deleteManaged(t, c, "gw-key")
+		putLaunchers(t, c, StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw-key", Agent: "claude", BaseURL: "https://key.example", APIKey: "example-key"}})
+		refresh(c, f)
+		putLaunchers(t, c) // gone without a deletion: an extension's launcher between two of its reports
+		if isRemoved(t, c, "gw-key") {
+			t.Fatal("a launcher that was managed again counts as deleted by the earlier record")
+		}
+	})
 	t.Run("reported to an older version", func(t *testing.T) {
 		c, f, st := removedFixture(t)
 		deleteManaged(t, c, "gw-key")
@@ -189,6 +219,183 @@ func TestDeletedChannelRecordsItsLaunchers(t *testing.T) {
 	for name, profile := range map[string]string{"corp-claude": "key", "corp-codex-legacy": "unknown"} {
 		if r, ok := c.launcherRemoved(t.Context(), name); !ok || r.Profile != profile {
 			t.Errorf("%s: recorded %+v %v, want the profile %q", name, r, ok, profile)
+		}
+	}
+}
+
+// afterRemoval is one conversation on "own", a gateway that was deleted, and what its next message may go to.
+type afterRemoval struct {
+	profile     string // own's
+	follows     bool
+	model       string // the segment's
+	def, backup string
+	limited     bool // the default is over its limit
+	substitutes []string
+	silent      bool // the computer lists no launchers of its own
+}
+
+func (tc afterRemoval) component(t *testing.T) *Component {
+	t.Helper()
+	f := newFakeHub().withMachine()
+	f.launcherList = []proto.Launcher{{Name: "claude"}}
+	if !tc.silent {
+		f.launcherList = append(f.launcherList, proto.Launcher{Name: "shell", Source: "zshrc", Agent: "claude"}, proto.Launcher{Name: "cx", Source: "zshrc", Agent: "codex"})
+	}
+	if tc.substitutes != nil {
+		f.hello.Models.LauncherRecovery = map[string]assistantwire.LauncherRecovery{"server": {Fallbacks: map[string][]string{"own": tc.substitutes}}}
+	}
+	gateway := func(name, key string) StoredLauncher {
+		return StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: name, Agent: "claude", BaseURL: "https://" + name + ".example", APIKey: key}}
+	}
+	st := &platformtest.MemStore{}
+	record := ModelRecord{Revision: 1, Binding: assistantwire.ModelBinding{Provider: "launcher." + tc.def}}
+	if tc.backup != "" {
+		record.Fallbacks = &[]assistantwire.PurposeFallbackBinding{{Provider: "launcher." + tc.backup}}
+	}
+	for key, v := range map[string]any{ModelRecordKey("assistant"): record, LaunchersManagedKey: []StoredLauncher{gateway("own", "example-key"), gateway("gw-key", "example-key"), gateway("gw-login", "")}} {
+		if err := st.PutSetting(t.Context(), key, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := newServiceOn(t, f, st)
+	c.host = segmentHost{resetHost: resetHost{profileHost{f}}}
+	if tc.limited {
+		for i, reply := range []string{"reply-1", "reply-2"} { // one alone does not count
+			c.PurposeHealthState().RecordObservedFailure(PurposeHealthKey{Purpose: "assistant", Provider: "launcher." + tc.def},
+				assistantwire.PurposeFailureRateLimit, "upstream rate limited (429)", reply, time.Now().Add(time.Duration(i-1)*5*time.Second), nil)
+		}
+	}
+	deleteManaged(t, c, "own")
+	if err := st.PutSetting(t.Context(), launchersRemovedKey, []removedLauncher{{Name: "own", At: time.Now(), Profile: tc.profile}}); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func afterRemovalEngine(name string) (string, error) {
+	if name == "cx" {
+		return "codex", nil
+	}
+	return "claude", nil
+}
+
+// next is the launcher the next message goes to while the segment runs launcher with model, "" when it is refused.
+func (tc afterRemoval) next(t *testing.T, c *Component, launcher, model string) string {
+	t.Helper()
+	p := map[string]any{"text": "continue"}
+	_, _, err := c.ApplyLogicalSegmentDefault(t.Context(), "assistant", "server", "chat", "server",
+		launcher, "claude", "claude", launcher, model, "", "", "", "", false, tc.follows, p, afterRemovalEngine)
+	if err != nil {
+		return ""
+	}
+	to, _ := p["launcher"].(string)
+	return to
+}
+
+// want is where the next message goes, by the rule alone.
+func (tc afterRemoval) want() string {
+	listed := func(n string) bool { return n != "away" && !(tc.silent && (n == "shell" || n == "cx")) }
+	goesOn := func(n string) bool {
+		return n != "" && n != "cx" && listed(n) && (tc.profile == "" || tc.profile != "login" && tc.follows || tc.profile == "key" && n == "gw-key")
+	}
+	if tc.follows {
+		now := tc.def // what the default runs on now
+		if tc.backup != "" && listed(tc.backup) && (tc.limited || !listed(tc.def)) {
+			now = tc.backup
+		}
+		for _, n := range []string{now, tc.def} {
+			if goesOn(n) {
+				return n
+			}
+		}
+	} else if len(tc.substitutes) == 0 && goesOn(tc.def) {
+		return tc.def
+	}
+	if i := slices.IndexFunc(tc.substitutes, goesOn); i >= 0 {
+		return tc.substitutes[i]
+	}
+	return ""
+}
+
+// Whatever is set up, a message goes to the same launcher whether deleting its conversation's launcher moved the
+// conversation or the message is the first to ask, and only where the rule lets it.
+func TestAfterRemovalBothWaysAgree(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		tc := afterRemoval{
+			profile:     rapid.SampledFrom([]string{"", "key", "login", "unknown"}).Draw(rt, "profile"),
+			follows:     rapid.Bool().Draw(rt, "follows"),
+			model:       rapid.SampledFrom([]string{"", "m"}).Draw(rt, "model"),
+			def:         rapid.SampledFrom([]string{"claude", "shell", "cx", "gw-key", "gw-login", "away"}).Draw(rt, "default"),
+			backup:      rapid.SampledFrom([]string{"", "shell", "cx", "gw-key"}).Draw(rt, "backup"),
+			limited:     rapid.Bool().Draw(rt, "limited"),
+			substitutes: rapid.SampledFrom([][]string{nil, {"shell"}, {"cx", "gw-key"}, {"gw-login", "gw-key"}}).Draw(rt, "substitutes"),
+		}
+		if tc.def == tc.backup {
+			tc.backup = ""
+		}
+		c := tc.component(t)
+		later := tc.next(t, c, "own", tc.model)
+		moved := c.ResetLogicalPick(withRemovedLauncherPrune(t.Context()), "assistant", tc.follows, "server", "server", "own", "claude", "claude", "own", afterRemovalEngine).Launcher
+		model := tc.model
+		if moved != "own" || tc.follows {
+			model = "" // the move clears it
+		}
+		atOnce := tc.next(t, c, moved, model)
+		if tc.limited && strings.HasPrefix(tc.def, "gw-") && moved == tc.def && atOnce == tc.def && later == tc.backup {
+			atOnce = later // once moved into a gateway's private profile, it does not leave that for the backup
+		}
+		if atOnce != later || later != tc.want() {
+			rt.Fatalf("%+v: moved to %s, then on %q; asked later, on %q; want %q", tc, moved, atOnce, later, tc.want())
+		}
+	})
+}
+
+// A computer that lists no launchers of its own can't say that one is missing. The record does.
+func TestRemovedLauncherWithoutAComputersList(t *testing.T) {
+	tc := afterRemoval{profile: "key", follows: true, def: "gw-key", silent: true}
+	if got := tc.next(t, tc.component(t), "own", ""); got != "gw-key" {
+		t.Fatalf("the next message goes to %q, want gw-key", got)
+	}
+}
+
+// Nothing waits or scans again for a launcher that was deleted, with substitutes or without.
+func TestRemovedLauncherIsNotWaitedFor(t *testing.T) {
+	shortenM7(t, &launcherRecoverySecond, time.Minute) // a wait would outlast the test
+	for _, substitutes := range [][]string{nil, {"gw-key"}} {
+		tc := afterRemoval{profile: "key", def: "gw-key", substitutes: substitutes}
+		c := tc.component(t)
+		c.ZshrcLaunchers(t.Context(), true)
+		f := c.host.(segmentHost).serviceHost
+		f.mu.Lock()
+		f.launcherList = nil // a scan would fail
+		f.mu.Unlock()
+		start := time.Now()
+		if got := tc.next(t, c, "own", ""); got != "gw-key" || time.Since(start) > 30*time.Second {
+			t.Errorf("substitutes %v: on %q after %v, want gw-key at once", substitutes, got, time.Since(start))
+		}
+	}
+}
+
+type visitorPolicy struct{ stubConversationPolicyPort }
+
+func (visitorPolicy) IsVisitorConversation(context.Context, string, string) bool { return true }
+
+// A conversation that never switched goes on with the default as one that did; a visitor's stays refused, as every change
+// of its launcher is.
+func TestUnswitchedConversationAfterRemoval(t *testing.T) {
+	for visitor, want := range map[bool]string{false: "gw-key", true: ""} {
+		tc := afterRemoval{profile: "key", def: "gw-key"}
+		c := tc.component(t)
+		f := c.host.(segmentHost).serviceHost
+		f.setSessions("server", proto.Session{SessionID: "side", Assistant: true, Agent: "claude", Launcher: "own"})
+		c.host = profileHost{f}
+		if visitor {
+			c.policy = visitorPolicy{}
+		}
+		p := map[string]any{"text": "continue", "launcher": "own"}
+		err := c.FinishAndCheckSendModel(t.Context(), "server", "side", "assistant", p, true, false)
+		if got := p["launcher"]; want != "" && (err != nil || got != want) || want == "" && err == nil {
+			t.Errorf("visitor %v: on %v (%v), want %q", visitor, got, err, want)
 		}
 	}
 }

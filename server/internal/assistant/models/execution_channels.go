@@ -750,7 +750,7 @@ func (c *Component) storeChannelRecords(ctx context.Context, r execChannelRecord
 	more := map[string]any{ExecChannelsKey: catalog, execChannelStateKey: r.state, execChannelLedgerKey: ledger,
 		execChannelLedgerLaunchersKey: launched}
 	if r.removed != nil {
-		more[LaunchersRemovedKey] = r.removed
+		more[launchersRemovedKey] = r.removed
 	}
 	if err := c.storeManagedAnd(ctx, WithChannelAliases(r.owned, catalog, c.RuntimeCaps(ctx)), more); err != nil {
 		return err
@@ -1195,12 +1195,9 @@ func (s *Component) deleteChannel(ctx context.Context, name string, revision *in
 	for _, owned := range r.owned {
 		delete(removedAliases, owned.Name)
 	}
-	if len(removedAliases) > 0 {
-		s.removedMu.Lock()
-		defer s.removedMu.Unlock()
-		r.removed = s.recordRemoved(ctx, WithChannelAliases(nil, []StoredChannel{deleted}, caps), slices.Sorted(maps.Keys(removedAliases)))
+	if r.removed, err = s.recordRemoved(ctx, WithChannelAliases(nil, []StoredChannel{deleted}, caps), slices.Sorted(maps.Keys(removedAliases))); err == nil {
+		err = s.storeChannelRecords(ctx, r)
 	}
-	err = s.storeChannelRecords(ctx, r)
 	s.models.Mu.Unlock()
 	if err == nil && len(removedAliases) > 0 {
 		s.pruneRemovedLauncherPicks(ctx, func(_, launcher string) bool { return removedAliases[launcher] })

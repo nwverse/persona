@@ -113,7 +113,7 @@ func (c *Component) DefaultChangesLauncher(ctx context.Context, def *Default, cu
 // waits for an explicit switch (MainDefaultExecution).
 func (c *Component) DefaultLeavesProfile(ctx context.Context, machine string, def *Default, current string) bool {
 	if r, _ := c.launcherRemoved(ctx, current); !c.gatewayManaged(ctx, current) && r.Profile != "login" {
-		return false // only a managed connection keeps a private profile; asks nothing further for the others
+		return false // only a managed connection keeps a private profile, and a deleted one only a sign-in in it
 	}
 	b, err := def.resolve(ctx)
 	target, ok := strings.CutPrefix(b.Provider, "launcher.")

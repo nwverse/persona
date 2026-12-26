@@ -26,8 +26,8 @@ type segmentTurn struct {
 	message             map[string]any // the call's params, never changed here
 	askedModel          string         // the model the message names
 	model, effort, mode string         // the segment's
-	byDefault           bool           // the conversation is one that follows purpose's default
-	follows             bool           // and its segment has no model of its own
+	byDefault           bool           // the conversation is one that follows purpose's default, whatever its segment or a pin says
+	follows             bool           // and it follows it now: no model of the segment's own, no pin
 }
 
 // params are t's message for another launcher: on the segment's model and effort where the message names none, an effort
@@ -196,14 +196,15 @@ func (c *Component) defaultInstead(ctx context.Context, t segmentTurn, def *Defa
 // there but can't run the assistant, or a managed one that can't run on the computer, gives way to a substitute at once;
 // without one the send itself refuses it in its own words. Neither, when the launcher runs, or nothing proves that it does
 // not (the computer's list can't be read), or the conversation is on its way to another launcher. Only the first message
-// waits, when the conversation then runs on another launcher.
+// waits, when the conversation then runs on another launcher. A deleted launcher (launcherRemoved) is not waited for, and
+// the default may take its place: before any substitute in a conversation that follows it, without substitutes in others.
 func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (map[string]any, error) {
 	name, machine := t.cur.Launcher, t.exec
 	wait, substitutes := c.LauncherRecovery(ctx, machine, name)
 	if _, managed := c.ManagedOn(ctx, machine, name); managed && len(substitutes) == 0 {
 		return nil, nil
 	}
-	r := c.MainChatFitState(ctx, machine, name, false)
+	r, removed := c.fitOrRemoved(ctx, machine, name)
 	if r.Fit == MainChatFits || LocalNodeRefused(r.refusal) {
 		return nil, nil // it runs, or the user updates that computer
 	}
@@ -211,12 +212,11 @@ func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (
 		return nil, nil
 	}
 	missing := r.Fit == MainChatGone && r.Transient
-	_, removed := c.launcherRemoved(ctx, name)
-	if missing && (removed || ctx.Value(recoveryWaitedKey{}) == true) {
+	if missing && !removed && ctx.Value(recoveryWaitedKey{}) == true {
 		if r = c.MainChatFitState(ctx, machine, name, true); r.Fit != MainChatGone || r.DiscoveryErr != nil {
 			return nil, nil
 		}
-	} else if missing && wait > 0 && !c.ranInstead(ctx, t, substitutes) {
+	} else if missing && !removed && wait > 0 && !c.ranInstead(ctx, t, substitutes) {
 		c.host.Logf("[%s] switched conversation's launcher %s is missing; refreshing discovery for up to %s", machine, name, wait)
 		r = c.WaitMainChatLauncher(ctx, machine, name, wait)
 		if err := ctx.Err(); err != nil {
@@ -232,14 +232,16 @@ func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (
 		}
 	}
 	launchers := r.Launchers
-	if !missing {
+	if launchers == nil {
 		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		launchers, _ = c.AssistantLaunchers(cctx, machine)
 		cancel()
 	}
+	d, _ := c.host.Device(ctx, machine)
+	args := i18n.Args{"launcher": name, "machine": textfmt.FirstNonEmpty(d.Name, machine)}
 	var held string // the default, when only the private profile keeps the conversation from it
 	if removed && (t.byDefault || len(substitutes) == 0) {
-		next, left, err := c.removedInstead(ctx, t)
+		next, left, err := c.removedInstead(ctx, t, args)
 		if next != nil || err != nil {
 			return next, err
 		}
@@ -252,8 +254,6 @@ func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (
 	if to != "" {
 		return c.substituteInstead(ctx, t, to)
 	}
-	d, _ := c.host.Device(ctx, machine)
-	args := i18n.Args{"launcher": name, "machine": textfmt.FirstNonEmpty(d.Name, machine)}
 	if !missing {
 		return nil, nil
 	}

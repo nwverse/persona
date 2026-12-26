@@ -1,7 +1,6 @@
 package integration_test
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -303,12 +302,15 @@ func TestConversationAfterItsGatewayIsDeleted(t *testing.T) {
 				if w.Code != http.StatusOK {
 					t.Fatalf("delete gw: %d %s", w.Code, w.Body)
 				}
+				if moved := segmentLauncher(t, st); way == "moved when it is deleted" && tc.want != "" && (tc.follows || tc.substitutes == nil) && moved != tc.want {
+					t.Fatalf("deleting its gateway moved the conversation to %s, want %s", moved, tc.want)
+				}
 				if way == "judged on the next message" {
 					st.putConv(conv)
 				}
 				p, err := svc.SendParams(t.Context(), assistant.SendParams{MachineID: "server", SessionID: "chat", Params: map[string]any{"text": "continue"}})
 				if tc.want != "" {
-					if got := cmp.Or(p["launcher"], any("claude")); err != nil || got != tc.want {
+					if err != nil || p["launcher"] != tc.want {
 						t.Fatalf("the next message is sent with %v (%v), want %s", p, err, tc.want)
 					}
 					return

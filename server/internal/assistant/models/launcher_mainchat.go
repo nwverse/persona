@@ -369,21 +369,15 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 		_, err := c.ExternalTarget(ctx, machine, name)
 		return "", err // never swap an explicit external selection
 	}
-	r := c.MainChatFitState(ctx, machine, name, false)
+	r, removed := c.fitOrRemoved(ctx, machine, name)
 	wait, fallbacks := c.LauncherRecovery(ctx, machine, name)
-	recovered := r.Fit == MainChatGone && r.Transient && wait > 0
+	recovered := r.Fit == MainChatGone && r.Transient && wait > 0 && !removed
 	if r.Fit != MainChatFits && sid != "" {
 		if switching, _ := c.conversationMoving(machine, sid); switching {
 			return "", nil // the message waits for the switch in the queue
 		}
 	}
-	removed := false
-	if r.Fit == MainChatGone && r.Transient {
-		_, removed = c.launcherRemoved(ctx, name)
-	}
-	if recovered && removed {
-		r = c.MainChatFitState(ctx, machine, name, true) // it is not coming back: one fresh look is enough
-	} else if recovered {
+	if recovered {
 		c.host.Logf("[%s] resolved assistant launcher %s is missing; refreshing discovery for up to %s", machine, name, wait)
 		r = c.WaitMainChatLauncher(ctx, machine, name, wait)
 	}
@@ -416,8 +410,8 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 		if r.refusal != nil {
 			return "", r.refusal
 		}
-		if from, known := c.host.Session(ctx, machine, sid); removed && known && from.Launcher == name {
-			next, left, err := c.removedInstead(ctx, c.sideTurn(ctx, machine, purpose, from, params))
+		if from, known := c.host.Session(ctx, machine, sid); removed && known && from.Launcher == name && !(c.policy != nil && c.policy.IsVisitorConversation(ctx, machine, sid)) {
+			next, left, err := c.removedInstead(ctx, c.sideTurn(ctx, machine, purpose, from, params), i18n.Args{"launcher": name, "machine": where})
 			if err != nil {
 				return "", err
 			}

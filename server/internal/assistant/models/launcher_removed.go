@@ -2,7 +2,7 @@ package models
 
 import (
 	"context"
-	"maps"
+	"encoding/json"
 	"slices"
 	"strings"
 	"time"
@@ -10,13 +10,12 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
-// LaunchersRemovedKey keeps which managed launchers were deleted in Persona, oldest first. A conversation on one of them
+// launchersRemovedKey keeps which managed launchers were deleted in Persona, oldest first. A conversation on one of them
 // may then go on with the default (removedInstead). A launcher that is only missing from a computer's list has no record.
 // Without one (deleted by an older version, dropped, unreadable) nothing is guessed: the message is refused.
-const LaunchersRemovedKey = "launchers.removed"
+const launchersRemovedKey = "launchers.removed"
 
 const (
 	maxRemovedLaunchers = 200
@@ -32,17 +31,20 @@ type removedLauncher struct {
 	Profile string `json:"profile,omitempty"`
 }
 
-func (c *Component) removedLaunchers(ctx context.Context) []removedLauncher {
+// removedLaunchers are the records that count now. Content this version can't read is none; err is the store's alone.
+func (c *Component) removedLaunchers(ctx context.Context) (list []removedLauncher, err error) {
+	var raw json.RawMessage
 	st := c.host.Store()
 	if st == nil {
-		return nil
+		return nil, nil
 	}
-	var list []removedLauncher
-	if _, err := st.Setting(ctx, LaunchersRemovedKey, &list); err != nil {
-		c.host.Logf("read the deleted launchers: %v", err)
-		return nil
+	if found, err := st.Setting(ctx, launchersRemovedKey, &raw); err != nil || !found {
+		return nil, err
 	}
-	return slices.DeleteFunc(list, func(r removedLauncher) bool { return r.Name == "" || time.Since(r.At) > removedLauncherKept })
+	if json.Unmarshal(raw, &list) != nil {
+		return nil, nil
+	}
+	return slices.DeleteFunc(list, func(r removedLauncher) bool { return r.Name == "" || time.Since(r.At) > removedLauncherKept }), nil
 }
 
 // launcherProfile is removedLauncher.Profile of launcher name in d.
@@ -60,10 +62,14 @@ func (d ExecDecl) launcherProfile(name string) string {
 }
 
 // recordRemoved is the setting with names added, which are being deleted from the managed launchers before. The caller
-// holds removedMu until it is written, in the transaction that deletes them.
-func (c *Component) recordRemoved(ctx context.Context, before []StoredLauncher, names []string) []removedLauncher {
+// holds models.Mu and writes it in the transaction that deletes them.
+func (c *Component) recordRemoved(ctx context.Context, before []StoredLauncher, names []string) ([]removedLauncher, error) {
+	list, err := c.removedLaunchers(ctx)
+	if err != nil {
+		return nil, err // written now, it would lose the earlier ones
+	}
+	list = slices.DeleteFunc(list, func(r removedLauncher) bool { return slices.Contains(names, r.Name) })
 	d := c.execDeclStored(WithManagedSnapshot(ctx, before))
-	list := slices.DeleteFunc(c.removedLaunchers(ctx), func(r removedLauncher) bool { return slices.Contains(names, r.Name) })
 	for _, name := range names {
 		r := removedLauncher{Name: name, At: time.Now().UTC(), Profile: d.launcherProfile(name)}
 		if slices.ContainsFunc(before, func(l StoredLauncher) bool { return l.Name == name && l.Local }) {
@@ -71,34 +77,37 @@ func (c *Component) recordRemoved(ctx context.Context, before []StoredLauncher, 
 		}
 		list = append(list, r)
 	}
-	return list[max(0, len(list)-maxRemovedLaunchers):]
+	return list[max(0, len(list)-maxRemovedLaunchers):], nil
 }
 
 // storeWithoutLauncher deletes list's launcher i and records it, both or neither. models.Mu is held.
 func (c *Component) storeWithoutLauncher(ctx context.Context, list []StoredLauncher, i int) error {
-	c.removedMu.Lock()
-	defer c.removedMu.Unlock()
-	removed := c.recordRemoved(ctx, list, []string{list[i].Name})
-	return c.storeManagedAnd(ctx, slices.Delete(list, i, i+1), map[string]any{LaunchersRemovedKey: removed})
+	removed, err := c.recordRemoved(ctx, list, []string{list[i].Name})
+	if err != nil {
+		return err
+	}
+	return c.storeManagedAnd(ctx, slices.Delete(list, i, i+1), map[string]any{launchersRemovedKey: removed})
 }
 
-// forgetRemoved drops the records of launchers a computer has of its own: one that is missing from its list later is not
-// deleted. A change under way goes first; the next report comes back to it.
+// forgetRemoved drops the records of launchers that are back, managed or a computer's own: one that goes missing later
+// was not deleted. While a change of the managed launchers is under way it leaves them to the next report.
 func (c *Component) forgetRemoved(ctx context.Context, reports ...map[string][]proto.Launcher) {
-	if !c.removedMu.TryLock() {
+	if !c.models.Mu.TryLock() {
 		return
 	}
-	defer c.removedMu.Unlock()
-	var lists [][]proto.Launcher
-	for _, report := range reports {
-		lists = slices.AppendSeq(lists, maps.Values(report))
-	}
-	list := c.removedLaunchers(ctx)
+	defer c.models.Mu.Unlock()
+	list, _ := c.removedLaunchers(ctx)
 	kept := slices.DeleteFunc(slices.Clone(list), func(r removedLauncher) bool {
-		return slices.ContainsFunc(slices.Concat(lists...), func(l proto.Launcher) bool { return l.Name == r.Name && compat.Source(l.Source) != "persona" })
+		_, back := c.ManagedNamed(ctx, r.Name)
+		for _, report := range reports {
+			for _, launchers := range report {
+				back = back || slices.ContainsFunc(launchers, func(l proto.Launcher) bool { return l.Name == r.Name && compat.Source(l.Source) != "persona" })
+			}
+		}
+		return back
 	})
 	if len(kept) < len(list) {
-		if err := c.PutSetting(ctx, LaunchersRemovedKey, kept); err != nil {
+		if err := c.PutSetting(ctx, launchersRemovedKey, kept); err != nil {
 			c.host.Logf("forget the deleted launchers that are back: %v", err)
 		}
 	}
@@ -112,12 +121,27 @@ func (c *Component) launcherRemoved(ctx context.Context, name string) (removedLa
 	if _, managed := c.ManagedNamed(ctx, name); managed {
 		return removedLauncher{}, false
 	}
-	list := c.removedLaunchers(ctx)
+	list, err := c.removedLaunchers(ctx)
+	if err != nil {
+		c.host.Logf("read the deleted launchers: %v", err)
+	}
 	i := slices.IndexFunc(list, func(r removedLauncher) bool { return r.Name == name })
 	if i < 0 {
 		return removedLauncher{}, false
 	}
 	return list[i], true
+}
+
+// fitOrRemoved is MainChatFitState of name, and whether name was deleted. It is gone then, also when the computer's list
+// could not say so, and there is nothing to wait for.
+func (c *Component) fitOrRemoved(ctx context.Context, machine, name string) (r MainChatFitResult, removed bool) {
+	r = c.MainChatFitState(ctx, machine, name, false)
+	if r.Fit == MainChatGone && r.Transient || r.Fit == MainChatFits && !r.Verified {
+		if _, removed = c.launcherRemoved(ctx, name); removed {
+			r.Fit, r.Transient, r.DiscoveryErr = MainChatGone, true, nil
+		}
+	}
+	return r, removed
 }
 
 // autoLeavesProfile is LeavesPrivateProfile for a move the owner did not ask for, also out of the private profile of a
@@ -155,9 +179,14 @@ func (c *Component) defaultFor(ctx context.Context, t segmentTurn, removed bool)
 	return "", left
 }
 
-// removedInstead is t's message on the default in place of its launcher, which was deleted without substitutes; nil when
-// no default can go on with the conversation (left as defaultFor's).
-func (c *Component) removedInstead(ctx context.Context, t segmentTurn) (next map[string]any, left string, err error) {
+// removedInstead is t's message on the default in place of its launcher, which was deleted; nil when no default can go on
+// with the conversation (left as defaultFor's). args are the note's.
+func (c *Component) removedInstead(ctx context.Context, t segmentTurn, args i18n.Args) (next map[string]any, left string, err error) {
+	if t.byDefault {
+		if next, err := c.followedInstead(ctx, t, args); next != nil || err != nil {
+			return next, "", err // also what stands in for the default while that can't run
+		}
+	}
 	name, left := c.defaultFor(ctx, t, true)
 	if name == "" {
 		return nil, left, nil
@@ -171,8 +200,8 @@ func (c *Component) removedInstead(ctx context.Context, t segmentTurn) (next map
 	if err := PreservePermissionMode(next, func() error { return c.ApplyModel(ctx, t.purpose, next) }); err != nil {
 		return nil, "", err
 	}
-	d, _ := c.host.Device(ctx, t.exec)
-	LeaveLauncherNote(ctx, i18n.T(c.host.Lang(ctx), "assistant-start.launcher_swapped", i18n.Args{"launcher": t.cur.Launcher, "machine": textfmt.FirstNonEmpty(d.Name, t.exec), "to": name}))
+	args["to"] = name
+	LeaveLauncherNote(ctx, i18n.T(c.host.Lang(ctx), "assistant-start.launcher_swapped", args))
 	c.host.Logf("[%s] launcher %s was deleted, using the default's %s", t.exec, t.cur.Launcher, name)
 	return next, "", nil
 }

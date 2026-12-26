@@ -240,7 +240,6 @@ type Component struct {
 	terminalCfgAt      time.Time
 	terminalCfg        terminalCooldownConfig
 	poolPort           PurposePoolPort
-	removedMu          sync.Mutex // a change of LaunchersRemovedKey, from its read to its write; taken after models.Mu
 	refPrices          referencePrices
 	tierRank           tierRanker
 	quotaRouting       quotaRoutingState // the quota routing setting as last read and the quality holds (quota_routing.go)
