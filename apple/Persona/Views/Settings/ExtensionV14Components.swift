@@ -243,8 +243,11 @@ struct ExtensionMatrixGridView: View {
                         Text(label)
                             .font(EditorialV35.matrixHeaderFont)
                             .foregroundStyle(EditorialV35.ink3)
-                            .lineLimit(1)
-                            .frame(width: EditorialV35.matrixRowLabelWidth, alignment: .trailing)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.trailing)
+                            .scaledWidthCap(EditorialV35.matrixRowLabelMaxWidth)
+                            .frame(minWidth: EditorialV35.matrixRowLabelWidth, alignment: .trailing)
+                            .gridColumnAlignment(.trailing)
                     }
                     ForEach(0..<cols, id: \.self) { c in
                         let idx = r * cols + c
