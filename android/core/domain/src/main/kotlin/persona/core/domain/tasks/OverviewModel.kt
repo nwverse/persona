@@ -108,7 +108,11 @@ data class OverviewSnapshot(
     val decisions: List<OverviewDecisionItem> = emptyList(),
     val unread: List<OverviewUnreadItem> = emptyList(),
     val active: List<OverviewActiveItem> = emptyList(),
-)
+) {
+    /** A quiet hub may have no updates when the next completion ages out. */
+    val nextFinishExpiryMs: Long? = unread.asSequence().filterIsInstance<OverviewUnreadItem.TodoFinished>()
+        .minOfOrNull { it.sortTimeMs + JUST_DONE_MS }
+}
 
 private fun epochMs(iso: String?): Long = parseTime(iso)?.toEpochMilli() ?: 0L
 
@@ -256,7 +260,8 @@ fun buildOverviewSnapshot(
 
     val unreadTodos = todos
         .asSequence()
-        .filter { !it.quiet && !it.isCancelled }
+        // Personal to-dos have no completion inbox or seen endpoint.
+        .filter { !it.quiet && !it.isCancelled && it.itemType != "personal" }
         .mapNotNull { todo ->
             val triage = todo.triage(lookup, nowMs, zone = zone, pendingCards = pendingCards)
             if (todo.showsJustFinished(triage, nowMs)) {

@@ -90,9 +90,42 @@ type modelsPorts struct {
 	OnWorkflowBudgetResumed    func(ctx context.Context, wf assistantwire.WorkflowID)
 }
 
-// NewModels constructs the models component on the root's narrow ports.
+// NewModels constructs the models component on the root's narrow ports. Required policy, budget, direction, and
+// isolation ports are verified at construction time so none can be silently dropped.
 func NewModels(base platform.Base, routes platform.Routes, sessions platform.SessionLookup, request platform.Request, p ModelsPorts) *models.Component {
-	return models.New(modelsHost{Base: base, Routes: routes, SessionLookup: sessions, Request: request, modelsPorts: p})
+	requireModelsPorts(base, routes, sessions, request, p)
+	h := modelsHost{Base: base, Routes: routes, SessionLookup: sessions, Request: request, modelsPorts: p}
+	return models.New(
+		h,
+		models.WithDirections(h),
+		models.WithConversationPolicy(h),
+		models.WithWorkflowBudget(h),
+	)
+}
+
+func requireModelsPorts(base platform.Base, routes platform.Routes, sessions platform.SessionLookup, request platform.Request, p ModelsPorts) {
+	requirePorts("NewModels",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"SessionLookup", sessions != nil},
+		portCheck{"Request", request != nil},
+		portCheck{"Settings", p.Settings != nil},
+		portCheck{"ConversationMachine", p.ConversationMachine != nil},
+		portCheck{"LogicalExecutionMachine", p.LogicalExecutionMachine != nil},
+		portCheck{"LogicalRefusal", p.LogicalRefusal != nil},
+		portCheck{"ExternalScope", p.ExternalScope != nil},
+		portCheck{"ExternalStartScope", p.ExternalStartScope != nil},
+		portCheck{"ModelPurposeAllowed", p.ModelPurposeAllowed != nil},
+		portCheck{"IsVisitorConversation", p.IsVisitorConversation != nil},
+		portCheck{"ModelPickChanged", p.ModelPickChanged != nil},
+		portCheck{"SwitchAllConversation", p.SwitchAllConversation != nil},
+		portCheck{"FollowAcrossAgents", p.FollowAcrossAgents != nil},
+		portCheck{"IsDirectionLead", p.IsDirectionLead != nil},
+		portCheck{"DirectionLeads", p.DirectionLeads != nil},
+		portCheck{"DirectionPinPick", p.DirectionPinPick != nil},
+		portCheck{"WorkflowBudgetController", p.WorkflowBudgetController != nil},
+		portCheck{"OnWorkflowBudgetResumed", p.OnWorkflowBudgetResumed != nil},
+	)
 }
 
 type modelsHost struct {
@@ -104,27 +137,10 @@ type modelsHost struct {
 }
 
 var (
-	_ models.Host = modelsHost{}
-	// The models reach these through optional assertions, so the main Host does not require them. They were all
-	// implemented by the old root adapter and must stay present.
-	_ interface {
-		ModelPickChanged(ctx context.Context, sid string)
-	} = modelsHost{}
-	_ interface {
-		IsVisitorConversation(ctx context.Context, machine, sid string) bool
-	} = modelsHost{}
-	_ interface {
-		ModelPurposeAllowed(ctx context.Context, purpose string) bool
-	} = modelsHost{}
-	_ models.DirectionLeadHost         = modelsHost{}
-	_ models.DirectionLeadsHost        = modelsHost{}
-	_ models.DirectionPinPickHost      = modelsHost{}
-	_ models.SwitchAllConversationHost = modelsHost{}
-	_ models.FollowAcrossAgentsHost    = modelsHost{}
-	_ interface {
-		WorkflowBudgetController() *workflowbudget.Controller
-		OnWorkflowBudgetResumed(ctx context.Context, wf assistantwire.WorkflowID)
-	} = modelsHost{}
+	_ models.Host                   = modelsHost{}
+	_ models.DirectionPort          = modelsHost{}
+	_ models.ConversationPolicyPort = modelsHost{}
+	_ models.WorkflowBudgetPort     = modelsHost{}
 )
 
 func (h modelsHost) AdmissionLauncherGroups(ctx context.Context) ([]models.LauncherGroup, bool) {
@@ -364,7 +380,11 @@ func (h modelsHost) InRequestDeviceMemo(ctx context.Context) bool {
 }
 
 func (h modelsHost) WorkflowBudgetController() *workflowbudget.Controller {
-	return h.modelsPorts.WorkflowBudgetController()
+	ctrl := h.modelsPorts.WorkflowBudgetController()
+	if ctrl == nil {
+		panic("assembly.modelsHost: nil WorkflowBudgetController collaborator")
+	}
+	return ctrl
 }
 
 func (h modelsHost) OnWorkflowBudgetResumed(ctx context.Context, wf assistantwire.WorkflowID) {

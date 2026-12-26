@@ -811,7 +811,7 @@ struct SDKTelemetryTests {
                                  handOff: handOff, sdkExpected: expected)
         let processes = URL.temporaryDirectory.appending(path: "sdk-processes-" + UUID().uuidString)
         SDKProcesses.note(812, file: processes)
-        let reporter = MetricKitReporter(queue: q, sdkProcesses: processes)
+        let reporter = MetricKitReportWriter(queue: q, sdkProcesses: processes)
         func diagnostic(_ kind: MetricKitReports.Diagnostic.Kind, pid: Int32) -> MetricKitReports.Diagnostic {
             var d = MetricKitReports.Diagnostic(kind: kind, callStackTree: Data(#"{"callStacks":[]}"#.utf8), time: Date())
             d.pid = pid
@@ -819,9 +819,9 @@ struct SDKTelemetryTests {
             d.signal = 9
             return d
         }
-        reporter.keep(diagnostic(.crash, pid: 812)) // it started the SDK: the SDK's own
-        reporter.keep(diagnostic(.hang, pid: 900)) // the SDK's MetricKit integration has it
-        reporter.keep(diagnostic(.crash, pid: 900)) // died before its first frame: kept, and handed to the SDK
+        reporter.writeUnlessReported(diagnostic(.crash, pid: 812)) // it started the SDK: the SDK's own
+        reporter.writeUnlessReported(diagnostic(.hang, pid: 900)) // the SDK's MetricKit integration has it
+        reporter.writeUnlessReported(diagnostic(.crash, pid: 900)) // died before its first frame: kept, and handed to the SDK
         #expect(taken.withLock { $0 } == ["crash"])
         #expect(q.pending().isEmpty)
     }

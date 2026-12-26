@@ -1266,9 +1266,8 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		execution.Fingerprint = "launcher-default"
 	}
 	execution.IsMain = isMain && guest == nil
-	isSupervision, adoptedSupervision := resume && ctx.Value(supervisionDeliveryKey{}) == true, false
+	isSupervision := resume && ctx.Value(supervisionDeliveryKey{}) == true
 	execution.supervision = isSupervision
-	requestedFollows, requestedSource := execution.FollowsSetting, execution.Source
 	protected := strictProtectedExecution(execution) || n.recoveryProtected(id)
 	if recovery == nil && id != "" && protected {
 		// Discard a pre-upgrade fallback hold/marker. The manager's current model choice is authoritative,
@@ -1848,7 +1847,6 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			// what it runs, and the switch waits for the first message after it is idle. Refusing it left the user
 			// unable to send while the conversation kept starting tasks (#1554).
 			p.mu.Lock()
-			adoptedSupervision = p.model.supervision
 			launcher, execution = p.launcher, p.model
 			if p.needsRestartForLocked(mode) {
 				mode = "" // start-only: noted as applied, it would never get its new process
@@ -1899,16 +1897,10 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			}
 		}
 	}
-	// Carry origin and supervision decisions past model recovery or busy process adoption.
+	// Carry origin and supervision identity past model recovery or busy process adoption.
 	execution.Origin, execution.OriginKnown, execution.supervision = origin, originKnown || execution.OriginKnown, isSupervision
-	if adoptedSupervision && !isSupervision {
-		execution.FollowsSetting, execution.Source = requestedFollows, requestedSource
-	}
 	// Display the explicit effort or the one folded into the model ID without sending it twice.
 	noteEffort := cmp.Or(effort, modelswitch.FoldedSpecEffort(execution.Execution))
-	if execution.supervision {
-		noteEffort = ""
-	}
 	fresh := p == nil
 	if fresh {
 		if err := preDeliveryErr(); err != nil {
@@ -1924,13 +1916,12 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	if p != nil {
 		p.mu.Lock()
-		if !execution.supervision {
-			if p.model.supervision {
-				p.model.supervision = false
-				p.model.FollowsSetting, p.model.Source = execution.FollowsSetting, execution.Source
-			}
-		} else if !p.workingLocked() {
+		// The flag records the process's current delivery identity for busy/cancel and recovery protection; it never
+		// changes the conversation's persisted model or effort.
+		if execution.supervision && !p.workingLocked() {
 			p.model.supervision = true
+		} else if !execution.supervision {
+			p.model.supervision = false
 		}
 		p.mu.Unlock()
 	}
@@ -2960,11 +2951,6 @@ func (n *Node) forgetLostTasks(id string, told []string) {
 func (n *Node) persistAssistantSendMetadata(id, launcher, cwd string, execution modelExecution, fromRecovery, resume, hasInput bool) {
 	n.state.updateOrCreate(id, sessionState{}, func(st *sessionState) bool {
 		cwd := cmp.Or(cwd, st.Cwd)
-		// A supervision turn borrows this process, not the owner's saved model or profile.
-		if execution.supervision && st.Launcher != "" {
-			launcher, execution.ConfigDir, execution.Source, execution.FollowsSetting = st.Launcher, st.ConfigDir, st.ModelSource, st.FollowsSetting
-			execution.Model, execution.Fingerprint, execution.Effort, execution.PersistedModel = st.Model, st.ModelFingerprint, st.ModelEffort, true
-		}
 		launcherChanged := st.Launcher != launcher
 		modelChanged := !fromRecovery && (st.Model != execution.Model || st.ModelFingerprint != execution.Fingerprint ||
 			st.ModelEffort != execution.Effort || st.ModelFromRecovery && !execution.PersistedModel)
@@ -3050,7 +3036,7 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 			queued = nodeassistant.W122QueueTexts(p.queuedLocked()) // typed while it works and not taken yet (assistant_queue.go)
 		}
 		liveTasks := p.backgroundTaskDetailsLocked()
-		procModel, procSupervision := p.model.Model, p.model.supervision
+		procModel := p.model.Model
 		p.mu.Unlock()
 		if !busy {
 			if st, ok := n.state.get(p.id); ok && st.AwaitingFirstMessage {
@@ -3072,7 +3058,7 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 			if st, err := pass.stat(path); err == nil {
 				m = n.meta(path, st)
 				s.Title, s.Model, s.LastText, s.Rev = m.title, m.model, snippet(nodeassistant.AnswerText(m.answer, m.lastText)), st.Size()
-				s.Goal = m.goal
+				s.Loop, s.Goal, s.Plan = m.loop, m.goal, m.plan
 				n.setSessionContext(&s, m)
 				// Background shells outlive the turn, as in a pane's session: a channel run (Lark) waits for the turn
 				// they start, and a list shows them (channel.Background).
@@ -3106,7 +3092,6 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 		}
 		liveCodex := p.agent == "codex" && p.cx != nil
 		if liveCodex {
-			s.Plan = m.plan
 			p.cx.mu.Lock()
 			checklist := p.cx.checklist
 			threadID := p.cx.threadID
@@ -3125,8 +3110,10 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 			s.Capabilities.QueueEdit = proto.Bool(true)
 			s.Capabilities.QueueSendNow = proto.Bool(true)
 		}
-		st, hasState := n.state.get(p.id)
-		runtimeextras.ApplyIdleSupervisionSessionMask(&s, procSupervision, busy, p.launcher, procModel, hasState, st.Launcher, cmp.Or(n.pickedModel(p.id), st.Model))
+		if s.RequestedModel == nil {
+			requestedModel := procModel
+			s.RequestedModel = &requestedModel
+		}
 		out = append(out, s)
 	}
 	return out

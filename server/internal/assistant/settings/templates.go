@@ -59,6 +59,7 @@ var templateExcludedKeys = map[string]bool{
 	AutoApproveReversibleSettingsKey:    true,
 	SpendingCapSettingToolKey:           true,
 	WorkflowBudgetSettingToolKey:        true,
+	RelayMaxHopsKey:                     true,
 	"assistant.standing_authorizations": true,
 	"assistant.outbound_identity":       true,
 	OutboundUserConfirmKey:              true,

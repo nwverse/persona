@@ -1,15 +1,23 @@
 <resources>
-    <string name="designsystem_perm_reason_unverified">Persona couldn\u2019t verify the requested permissions for this task.</string>
-    <string name="designsystem_perm_reason_unverified_machine">Couldn\u2019t verify the requested permissions on %1$s.</string>
-    <string name="designsystem_perm_reason_unverified_agent_unknown">Persona can\u2019t tell which Agent the launcher \u201c%1$s\u201d runs, so it can\u2019t check this permission for you.</string>
-    <string name="designsystem_perm_reason_unverified_agent_unknown_any">Persona can\u2019t tell which Agent this task\u2019s launcher runs, so it can\u2019t check this permission for you.</string>
-    <string name="designsystem_perm_reason_unverified_offline">%1$s isn\u2019t connected right now.</string>
-    <string name="designsystem_perm_reason_unverified_target">Persona couldn\u2019t settle ahead of time the computer, folder or launcher this task needs.</string>
+    <string name="designsystem_perm_reason_unverified">Persona couldn’t verify the requested permissions for this task.</string>
+    <string name="designsystem_perm_reason_unverified_machine">Couldn’t verify the requested permissions on %1$s.</string>
+    <string name="designsystem_perm_reason_unverified_agent_unknown">Persona can’t tell which Agent the launcher “%1$s” runs, so it can’t check this permission for you.</string>
+    <string name="designsystem_perm_reason_unverified_agent_unknown_any">Persona can’t tell which Agent this task’s launcher runs, so it can’t check this permission for you.</string>
+    <string name="designsystem_perm_reason_unverified_agent_settings">This Agent’s own settings decide its permission, so Persona can’t allow it here.</string>
+    <string name="designsystem_perm_reason_unverified_offline">%1$s isn’t connected right now.</string>
+    <string name="designsystem_perm_reason_unverified_target">Persona couldn’t settle ahead of time the computer, folder or launcher this task needs.</string>
+    <string name="designsystem_perm_reason_unverified_card_outdated">This card no longer matches the task’s current conversation or folder.</string>
+    <string name="designsystem_perm_reason_unverified_refresh">Couldn’t verify permissions. Refresh and try again.</string>
     <string name="designsystem_perm_reason_unverified_next_agent_unknown">Ask Persona to switch to a launcher it recognizes, such as Claude Code or Codex, or use Edit to pick another computer.</string>
+    <string name="designsystem_perm_reason_unverified_next_agent_unknown_decision">To go on: have Persona close this read-only task and start a new one, and confirm the permission yourself on its Start card. Or switch to a launcher it recognizes, such as Claude Code.</string>
+    <string name="designsystem_perm_reason_unverified_next_agent_settings">To go on: have Persona close this read-only task and start a new one.</string>
     <string name="designsystem_perm_reason_unverified_next_offline">Start it once the computer is back, or use Edit to pick another one.</string>
+    <string name="designsystem_perm_reason_unverified_next_offline_decision">Choose this once the computer is back. To use another one, have Persona start a new task.</string>
     <string name="designsystem_perm_reason_unverified_next_target">Use Edit to pick a computer, or tell Persona what to change.</string>
-    <string name="designsystem_perm_confirm_hint">Persona can\u2019t confirm which Agent will run on this computer. If you confirm, it starts with the selected permission.</string>
-    <string name="designsystem_perm_confirm_action">I confirm \u2014 start with %1$s</string>
+    <string name="designsystem_perm_reason_unverified_next_target_decision">To go on: have Persona close this read-only task and start a new one that names the computer and folder.</string>
+    <string name="designsystem_perm_reason_unverified_next_card_outdated">If it still says this after a refresh, ask Persona for a new card.</string>
+    <string name="designsystem_perm_confirm_hint">Persona can’t confirm which Agent will run on this computer. If you confirm, it starts with the selected permission.</string>
+    <string name="designsystem_perm_confirm_action">I confirm — start with %1$s</string>
     <string name="designsystem_perm_confirmed">Confirmed: starts with %1$s</string>
     <string name="designsystem_perm_confirm_undo">Undo</string>
 </resources>

@@ -15,8 +15,7 @@
   "Dictation": 1
  },
  "apple/Persona/Views/Chats/ChatsView.swift": {
-  "AgentsFeed": 1,
-  "PersonalAgentEntryModel": 1
+  "AgentsFeed": 1
  },
  "apple/Persona/Views/Inbox/Lark/LarkChatView.swift": {
   "LarkChatBook": 1,

@@ -2,16 +2,13 @@ package node
 
 import (
 	"context"
-	"net/http"
 	"path/filepath"
 	"time"
 
-	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // Visible, reversible model recovery for the main and leader/supervisor conversations (#7824).
@@ -24,13 +21,8 @@ import (
 // behavior and carry no marker.
 
 // ModelRecoveryReason classifies the failure that moved a conversation off its configured model; the pure rule is
-// assistantrecovery.Reason. This exported root identifier stays for existing callers and tests.
-var ModelRecoveryReason = assistantrecovery.Reason
-
-const modelRecoveryProbeEvery = time.Minute
-
-// GatewayAvailableAgain shares the transcript parser used by worker usage-limit waits.
-var GatewayAvailableAgain = transcript.GatewayAvailableAgain
+// assistantrecovery.Reason. This exported root bridge stays for existing callers.
+func ModelRecoveryReason(result string) string { return assistantrecovery.Reason(result) }
 
 // recoveryProtected reports the main/leader conversation owner policy; the pure predicate is W122ProtectedState.
 func (n *Node) recoveryProtected(id string) bool {
@@ -84,7 +76,7 @@ func (n *Node) clearModelRecovery(id string) { nodeassistant.W122ClearMarker(w12
 
 // modelRecoveryLoop runs the probe ticker; switching happens on the next request, never in a probe.
 func (n *Node) modelRecoveryLoop(ctx context.Context) {
-	nodeassistant.W122RunProbeLoop(ctx, modelRecoveryProbeEvery, n.probeModelRecoveries)
+	nodeassistant.W122RunProbeLoop(ctx, nodeassistant.ModelRecoveryProbeEvery, n.probeModelRecoveries)
 }
 
 func (n *Node) probeModelRecoveries(ctx context.Context) {
@@ -132,14 +124,10 @@ var assistantModelProbe = func(ctx context.Context, n *Node, launcher, model str
 	return probeGateway(ctx, base, key, n.resolvedLauncherModel(ctx, launcher, model), headers)
 }
 
-// probeGateway parses custom headers and injects the bounded client; the HTTP core is assistantrecovery.ProbeGateway.
+// probeGateway delegates to nodeassistant.ProbeGateway (shared bounded client and custom header parsing).
 func probeGateway(ctx context.Context, base, key, model, headers string) bool {
-	return assistantrecovery.ProbeGateway(ctx, base, key, model, headers, light.Headers(headers), modelProbeHTTPClient)
+	return nodeassistant.ProbeGateway(ctx, base, key, model, headers)
 }
-
-// modelProbeHTTPClient sends availability probes; a gateway that hangs must not hold the probe loop.
-var modelProbeHTTPClient = &http.Client{Timeout: 15 * time.Second,
-	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
 // launcherGateway resolves base/key/headers with --settings env, user settings then process env; the key is never logged.
 func (n *Node) launcherGateway(ctx context.Context, launcher string) (base, key, headers string) {
@@ -153,10 +141,7 @@ func (n *Node) launcherGateway(ctx context.Context, launcher string) (base, key,
 			flag = settingsEnv(s)
 		}
 	}
-	dir := p.Env["CLAUDE_CONFIG_DIR"]
-	if dir == "" {
-		dir = filepath.Join(n.home, ".claude")
-	}
+	dir := nodeassistant.LauncherGatewayConfigDir(p.Env, n.home)
 	user := map[string]string{}
 	if s, err := readLauncherSettings(filepath.Join(dir, "settings.json"), n.home, n.home); err == nil {
 		user = settingsEnv(s)
@@ -164,8 +149,8 @@ func (n *Node) launcherGateway(ctx context.Context, launcher string) (base, key,
 	return nodeassistant.W122GatewayEnv(p.Env, flag, user)
 }
 
-// settingsEnv aliases assistantrecovery.SettingsEnv for root callers and tests.
-var settingsEnv = assistantrecovery.SettingsEnv
+// settingsEnv delegates to assistantrecovery.SettingsEnv for root callers and tests.
+func settingsEnv(s map[string]any) map[string]string { return assistantrecovery.SettingsEnv(s) }
 
 // resolvedLauncherModel resolves an alias to its concrete gateway identity via W122ResolvedModel.
 func (n *Node) resolvedLauncherModel(ctx context.Context, launcher, model string) string {
@@ -180,9 +165,6 @@ func (n *Node) resolvedLauncherModel(ctx context.Context, launcher, model string
 func (n *Node) decorateModelRecovery(s *proto.Session) {
 	nodeassistant.W122Decorate(w122ModelDeps{n}, s)
 }
-
-// ModelRecoveryExplanation aliases assistantrecovery.Explanation.
-var ModelRecoveryExplanation = assistantrecovery.Explanation
 
 // w122ModelDeps adapts Node recovery-mark state to the assistant package ports.
 type w122ModelDeps struct{ n *Node }

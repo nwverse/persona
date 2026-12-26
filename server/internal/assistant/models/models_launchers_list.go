@@ -707,12 +707,16 @@ func (c *Component) ResolveLauncherModel(ctx context.Context, machine, launcher,
 		return model, true
 	}
 	managedLauncher, managed := c.ManagedNamed(ctx, launcher)
+	var aliases map[string]string
+	if managed {
+		managedLauncher = c.cachedGatewayLauncher(managedLauncher)
+		aliases, _ = c.LauncherModelResolution(ctx, machine, launcher)
+	}
 	catalogAllows := func(candidate string) bool {
 		if !managed {
 			return true
 		}
-		_, unlisted := UnlistedGatewayModel(managedLauncher, candidate)
-		return !unlisted
+		return gatewayCatalogAllowsCandidate(managedLauncher, candidate, aliases)
 	}
 	declared := c.declaredLauncherModels(ctx, machine, launcher)
 	base := proto.TrimModelWindow(model)

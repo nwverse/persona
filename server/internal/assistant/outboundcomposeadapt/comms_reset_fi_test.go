@@ -1315,7 +1315,7 @@ func TestFI5ControlledDocWriteCoreComposeTildePrepRevisionConflictAndReadback(t 
 
 	// 1. ModeOff: 0 model calls, 0 hook calls, 0 disk writes, ActionReceipt=skipped_mode_off, raw body unchanged.
 	var modeOffCalls atomic.Int32
-	compOff := New(host, WithClock(clock), WithHookProviders(hookSrc), WithCompleter(&funcCompleter{fn: func(context.Context, outboundcompose.CompletionRequest) (outboundcompose.CompletionResponse, error) {
+	compOff := New(host, WithDocPolicy(host), WithClock(clock), WithHookProviders(hookSrc), WithCompleter(&funcCompleter{fn: func(context.Context, outboundcompose.CompletionRequest) (outboundcompose.CompletionResponse, error) {
 		modeOffCalls.Add(1)
 		return outboundcompose.NewCompletionResponse(`{"text":"unused"}`, false, "m", 10, 5), nil
 	}}))
@@ -1342,7 +1342,7 @@ func TestFI5ControlledDocWriteCoreComposeTildePrepRevisionConflictAndReadback(t 
 	//    0 IPC hook calls, skipped_no_model, explicit Doc intent degrades cleanly to structured
 	//    disclosable_facts with ~ -> – normalization without leaking raw working notes.
 	host.docBriefMode = outboundcompose.ModeEnforce
-	compNoModel := New(host, WithClock(clock), WithHookProviders(hookSrc))
+	compNoModel := New(host, WithDocPolicy(host), WithClock(clock), WithHookProviders(hookSrc))
 	resNoModel := compNoModel.PrepareControlledDoc(context.Background(), NewDocBriefRequest(
 		"m1", "s1", visiblewrite.PurposeReview, outboundcompose.DocOpNew, "INTERNAL SCRATCHPAD DO NOT LEAK",
 		WithDocBriefIntent(docIntent),
@@ -1388,7 +1388,7 @@ func TestFI5ControlledDocWriteCoreComposeTildePrepRevisionConflictAndReadback(t 
 		outboundreceipt.WithBreakerWindow(15*time.Minute),
 		outboundreceipt.WithBreakerCooldown(10*time.Minute),
 	)
-	compEnf := New(host, WithClock(clock), WithActionLedger(docLedger), WithHookProviders(hookSrc), WithCompleter(&funcCompleter{
+	compEnf := New(host, WithDocPolicy(host), WithClock(clock), WithActionLedger(docLedger), WithHookProviders(hookSrc), WithCompleter(&funcCompleter{
 		fn: func(ctx context.Context, req outboundcompose.CompletionRequest) (outboundcompose.CompletionResponse, error) {
 			capturedPrompt = req.UserPrompt()
 			if dl, ok := ctx.Deadline(); ok {
@@ -1573,7 +1573,7 @@ func TestFI5ControlledDocWriteCoreComposeTildePrepRevisionConflictAndReadback(t 
 		outboundreceipt.WithBreakerCooldown(10*time.Minute),
 	)
 	var failCalls atomic.Int32
-	compTimeout := New(host, WithClock(clock), WithActionLedger(timeoutLedger), WithCompleter(&funcCompleter{
+	compTimeout := New(host, WithDocPolicy(host), WithClock(clock), WithActionLedger(timeoutLedger), WithCompleter(&funcCompleter{
 		fn: func(ctx context.Context, _ outboundcompose.CompletionRequest) (outboundcompose.CompletionResponse, error) {
 			n := failCalls.Add(1)
 			if n == 1 {
@@ -1705,7 +1705,8 @@ func TestFI6BashLarkCLIBypassAuditGapAndActionReceiptUniversalDenominator(t *tes
 	kbDirAll := t.TempDir()
 	shAll := newStubHost(t)
 	shAll.telemetryDir = kbDirAll
-	compAll := New(&docBriefStubHost{stubHost: shAll, docBriefMode: outboundcompose.ModeOff})
+	hostAll := &docBriefStubHost{stubHost: shAll, docBriefMode: outboundcompose.ModeOff}
+	compAll := New(hostAll, WithDocPolicy(hostAll))
 
 	bypassCmds := []struct {
 		name      string
@@ -1780,7 +1781,7 @@ func TestFI6BashLarkCLIBypassAuditGapAndActionReceiptUniversalDenominator(t *tes
 	shMath := newStubHost(t)
 	shMath.telemetryDir = kbDirMath
 	hostMath := &docBriefStubHost{stubHost: shMath, docBriefMode: outboundcompose.ModeEnforce}
-	compMath := New(hostMath, WithCompleter(&funcCompleter{
+	compMath := New(hostMath, WithDocPolicy(hostMath), WithCompleter(&funcCompleter{
 		fn: func(_ context.Context, _ outboundcompose.CompletionRequest) (outboundcompose.CompletionResponse, error) {
 			return outboundcompose.NewCompletionResponse(`{"text":"Rollout update ready for review."}`, false, "core-v1", 40, 15), nil
 		},
@@ -1851,7 +1852,8 @@ func TestFI6BashLarkCLIBypassAuditGapAndActionReceiptUniversalDenominator(t *tes
 	t.Run("pass1_replay_declined_slack_concurrent_and_expanded_cli", func(t *testing.T) {
 		shHard := newStubHost(t)
 		shHard.telemetryDir = t.TempDir()
-		compHard := New(&docBriefStubHost{stubHost: shHard, docBriefMode: outboundcompose.ModeOff})
+		hostHard := &docBriefStubHost{stubHost: shHard, docBriefMode: outboundcompose.ModeOff}
+		compHard := New(hostHard, WithDocPolicy(hostHard))
 
 		// 3a. Replay: first IM observe claims coveredIM; second replay MUST count as uncovered_bypass!
 		covIM := compHard.BeginMessageSendIngress()

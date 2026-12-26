@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -168,7 +169,7 @@ type runtimeToolCall struct {
 }
 
 func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *runtimeConn, p runtimeToolCall) (any, error) {
-	p.OpID = mcpOpID(p.OpID)
+	p.OpID = runtimereg.MCPOpID(p.OpID)
 	p.Name = compat.MCPToolIdentity(p.Name)
 	if h.isAgyDesktopRuntime() {
 		if !isDesktopAllowedTool(p.Name) {

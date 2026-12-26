@@ -17,6 +17,8 @@ import { sidebarScrollHeld, stepSidebarRow } from "../lib/sidebar-api";
 import { resetSidebarRowDisplay, setSidebarRowDisplayOption } from "../lib/sidebar-display";
 import { stateCount, stateName } from "../lib/state-labels";
 import { refresh, reset } from "../lib/store";
+import { setAgentGrouping } from "../lib/sidebar-api";
+import type { Session } from "../lib/types";
 import { Sidebar } from "./shell/navigation/Sidebar";
 import { NAV_CONVERSATION_ROW_SECONDARY_HINTS, NAV_CONVERSATION_ROW_TIMESTAMP } from "./sidebar-placements";
 
@@ -164,5 +166,168 @@ describe("a bot in the sidebar", () => {
     await flush();
     expect(posts).toContain("/api/v1/agents/sessions/bot_research%3Aendpoint/hide");
     expect(rowOf("Research bot")).toBeUndefined();
+  });
+});
+
+describe("bot Home Chats in the sidebar (#42034)", () => {
+  const botHomeSession = (mid: string, sid: string, title: string, space: string, over: Partial<Session> = {}): Session => ({
+    machine_id: mid,
+    session_id: sid,
+    title,
+    cwd: `/home/example/bots/${space}`,
+    space_kind: "orca",
+    space_id: `bots::${space}`,
+    space_name: space,
+    status: "idle",
+    state: "idle",
+    bot: { id: `bot_${space}`, name: title, home: true },
+    ...over,
+  });
+
+  const plainSession: Session = {
+    machine_id: "studio",
+    session_id: "work-1",
+    title: "Fix sidebar layout",
+    cwd: "/home/example/app",
+    space_kind: "orca",
+    space_id: "app::main",
+    space_name: "app",
+    status: "working",
+    state: "working",
+  };
+
+  it("omits bot.home from Agents, hides groups that become empty, excludes it from counts, and lights only the Bots row", async () => {
+    setAgentGrouping("space");
+    listed = [
+      bot("research", "Research bot", { machineId: "studio", sessionId: "chat-research", status: "needs_you", needsYou: 1 }),
+      bot("travel", "Travel desk", { machineId: "attic", sessionId: "chat-travel", status: "unavailable" }),
+    ];
+    const hubSessions: Session[] = [
+      botHomeSession("studio", "chat-research", "Research home", "research-folder", { state: "needs_you", status: "blocked", pending_interactions: 1 }),
+      botHomeSession("attic", "chat-travel", "Travel home", "travel-folder", { state: "offline", status: "offline" }),
+      plainSession,
+    ];
+    vi.stubGlobal("fetch", async (url: string) => {
+      const path = new URL(url, "https://example.invalid").pathname;
+      if (path === "/api/v1/agents/sessions") return response({ sessions: listed });
+      if (path === "/api/v1/agents") return response({ sources: listed.map((s) => ({ source: s.source, enabled: true })) });
+      if (path === "/api/v1/machines") return response({
+        machines: [
+          { id: "studio", name: "Studio", online: true },
+          { id: "attic", name: "Attic PC", online: false },
+        ],
+      });
+      if (path === "/api/v1/sessions") return response({ sessions: hubSessions });
+      return response({});
+    });
+    await act(async () => { await refreshAgentSessions(); await refresh(); });
+    await draw({ name: "session", mid: "studio", sid: "chat-research" });
+
+    const agentsBlock = host.querySelector("[data-sidebar-agents]")!;
+    expect(agentsBlock.textContent).not.toContain("Research home");
+    expect(agentsBlock.textContent).not.toContain("research-folder");
+    expect(agentsBlock.textContent).not.toContain("Travel home");
+    expect(agentsBlock.textContent).not.toContain("travel-folder");
+    expect(agentsBlock.textContent).toContain("Fix sidebar layout");
+    // Needs you chip must not count the omitted Research bot home chat.
+    expect(agentsBlock.querySelector('[role="radio"][aria-label*="Needs you"]')).toBeNull();
+    // Single active highlight across the entire sidebar: only the Bots row is lit.
+    const lit = rows().filter((a) => a.getAttribute("aria-current") === "page");
+    expect(lit).toHaveLength(1);
+    expect(lit[0]!.textContent).toContain("Research bot");
+
+    // Switching to By machine omits Attic PC because its only session was Travel desk's Home Chat.
+    await act(async () => { setAgentGrouping("machine"); });
+    await flush();
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).not.toContain("Attic PC");
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).toContain("Studio");
+  });
+
+  it("keeps bot.home in Agents with a bot mark until bots load, when Bots is hidden, or when filtered out of Bots", async () => {
+    setAgentGrouping("space");
+    resetAgents();
+    let resolveBots!: (value: Response) => void;
+    let sourcesEnabled = true;
+    const home = botHomeSession("studio", "chat-research", "Research home", "research-folder", { state: "needs_you", status: "blocked", pending_interactions: 1 });
+    const nonHome: Session = {
+      machine_id: "studio",
+      session_id: "chat-side",
+      title: "Research side thread",
+      cwd: "/home/example/app",
+      space_kind: "orca",
+      space_id: "app::main",
+      space_name: "app",
+      status: "idle",
+      state: "idle",
+      bot: { id: "bot_research", name: "Research bot", home: false },
+    };
+    listed = [bot("research", "Research bot", { machineId: "studio", sessionId: "chat-research" })];
+    vi.stubGlobal("fetch", async (url: string) => {
+      const path = new URL(url, "https://example.invalid").pathname;
+      if (path === "/api/v1/agents/sessions") return new Promise<Response>((r) => { resolveBots = r; });
+      if (path === "/api/v1/agents") return response({ sources: sourcesEnabled ? listed.map((s) => ({ source: s.source, enabled: true })) : [] });
+      if (path === "/api/v1/machines") return response({ machines: [{ id: "studio", name: "Studio", online: true }] });
+      if (path === "/api/v1/sessions") return response({ sessions: [home, nonHome, plainSession] });
+      return response({});
+    });
+    await act(async () => { await refresh(); });
+    await draw({ name: "session", mid: "studio", sid: "chat-research" });
+
+    // Before bots finish loading: chat stays in Agents with a visible + screen-reader bot mark (even with pending_interactions > 0).
+    let agentsBlock = host.querySelector("[data-sidebar-agents]")!;
+    expect(agentsBlock.textContent).toContain("Research home");
+    const homeRowBefore = [...agentsBlock.querySelectorAll("a")].find((a) => a.textContent?.includes("Research home"))!;
+    const mark = homeRowBefore.querySelector("[data-bot-mark]");
+    expect(mark).not.toBeNull();
+    expect(mark!.textContent).toBe(t("lib-agents.bot"));
+    expect(mark!.querySelector("svg")).not.toBeNull();
+    // Plain session has no bot mark.
+    const plainRow = [...agentsBlock.querySelectorAll("a")].find((a) => a.textContent?.includes("Fix sidebar layout"))!;
+    expect(plainRow.querySelector("[data-bot-mark]")).toBeNull();
+
+    // Once bots load: Research home leaves Agents and appears once in Bots; non-home bot chat stays in Agents with its bot mark.
+    let pull!: Promise<void>;
+    await act(async () => { pull = refreshAgentSessions(); });
+    await act(async () => { resolveBots(response({ sessions: listed })); await pull; });
+    await flush();
+    agentsBlock = host.querySelector("[data-sidebar-agents]")!;
+    expect(agentsBlock.textContent).not.toContain("Research home");
+    expect(rows().filter((a) => a.getAttribute("aria-current") === "page")).toHaveLength(1);
+    const sideRow = [...agentsBlock.querySelectorAll("a")].find((a) => a.textContent?.includes("Research side thread"))!;
+    expect(sideRow.querySelector("[data-bot-mark]")?.textContent).toBe(t("lib-agents.bot"));
+
+    // Filtering Bots so Research bot has no row there brings Research home back into Agents with its bot mark.
+    const searchBtn = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("sidebar.search_personal")}"]`)!;
+    await act(async () => searchBtn.click());
+    const searchInput = host.querySelector<HTMLInputElement>(`input[placeholder="${t("sidebar.search_personal")}"]`)!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(searchInput, "zzz-no-bot");
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).toContain("Research home");
+    expect(rows().filter((a) => a.getAttribute("aria-current") === "page")).toHaveLength(1);
+
+    // Clearing Bots search hides Research home from Agents again; disabling Bots sources returns it to Agents.
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(searchInput, "");
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).not.toContain("Research home");
+
+    sourcesEnabled = false;
+    vi.stubGlobal("fetch", async (url: string) => {
+      const path = new URL(url, "https://example.invalid").pathname;
+      if (path === "/api/v1/agents/sessions") return response({ sessions: listed });
+      if (path === "/api/v1/agents") return response({ sources: [] });
+      if (path === "/api/v1/machines") return response({ machines: [{ id: "studio", name: "Studio", online: true }] });
+      if (path === "/api/v1/sessions") return response({ sessions: [home, nonHome, plainSession] });
+      return response({});
+    });
+    await act(async () => { await refreshAgentSessions(); });
+    await flush();
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).toContain("Research home");
+    expect(rows().filter((a) => a.getAttribute("aria-current") === "page")).toHaveLength(1);
   });
 });

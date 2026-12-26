@@ -267,6 +267,9 @@ export function LevelColumn({ focused, queued, note: context, row, disabled, onL
   waiting?: string;
 }) {
   const model = row?.model;
+  const levelModelLabel = model ? (model.runs || model.name) : "";
+  const levelModelId = model ? (model.providerDefault ? (model.resolved ?? "") : model.id) : "";
+  const levelModelTitle = levelModelId && levelModelId.toLowerCase() !== levelModelLabel.toLowerCase() ? `${levelModelLabel} (${levelModelId})` : levelModelLabel;
   const own = model?.efforts ?? [];
   // a model listed per level or with no levels of its own keeps its own list; else its levels, then the engine's others greyed
   const levels = model && own.length && !model.variants && all?.some((e) => !own.includes(e)) ? [...own, ...all.filter((e) => !own.includes(e))] : own;
@@ -285,7 +288,7 @@ export function LevelColumn({ focused, queued, note: context, row, disabled, onL
             model it runs), never cut into "Thinking effort see…" (#26534) */}
         <div className="flex min-w-0 flex-col px-2.5 pt-1 pb-1.5 text-submeta text-ink-3">
           <span className="truncate">{t("ui-modelpanel.effort")}</span>
-          {model && <span data-panel-levels-model title={model.runs || model.name} className="truncate text-ink-2">{model.runs || model.name}</span>}
+          {model && <span data-panel-levels-model title={levelModelTitle} className="truncate text-ink-2">{levelModelLabel}</span>}
         </div>
         {unset && (
           <button

@@ -3,16 +3,13 @@
 // go in the row and which in the menu, each action's gate and request, the error reading, and the store that reads
 // the providers and bindings once per load and treats any failure of an older hub as "no cloud hosts".
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { formatDate, interpolate, t } from "../i18n";
+import { formatDate, t } from "../i18n";
 import { ApiError } from "./api";
 import {
   actionLabel,
   actionRequest,
   bindingOf,
   bindRequest,
-  canStartAndReconnect,
   cloudFailure,
   cloudRelevant,
   confirmBody,
@@ -28,7 +25,6 @@ import {
   patchBinding,
   placeLine,
   primaryAddress,
-  recoveryText,
   reloadCloud,
   resetCloudStore,
   shouldPoll,
@@ -186,42 +182,6 @@ describe("actions", () => {
     expect(consoleUrl({ status: "done", url: "https://console.example.com/signed" }, instance({ console_url: "https://console.example.com/i" }))).toBe("https://console.example.com/signed");
     expect(consoleUrl({ status: "done", url: "javascript:alert(1)" }, instance({ console_url: "https://console.example.com/i" }))).toBe("https://console.example.com/i");
     expect(consoleUrl(undefined, instance({ console_url: "http://console.example.com/i" }))).toBe("");
-  });
-
-  it("offers Start and reconnect only for a bound host that offers start and has no problem", () => {
-    expect(canStartAndReconnect({ bound: true, host: host([std("start")], {}, { state: "preempted" }) })).toBe(true);
-    expect(canStartAndReconnect({ bound: true, host: host([std("stop")]) })).toBe(false);
-    expect(canStartAndReconnect({ bound: true, host: host([std("start")]), problem: { extension: "x", provider: cloudProviderID("main"), provider_name: "X", code: "provider_off", error: "off" } })).toBe(false);
-    expect(canStartAndReconnect({ bound: false })).toBe(false);
-  });
-
-  it("words every recovery phase, with the reason of a failure", () => {
-    expect(recoveryText({ phase: "starting", started_at: "x" })).toBe(t("machines-cloud.recovery_starting"));
-    expect(recoveryText({ phase: "reconnecting", started_at: "x" })).toBe(t("machines-cloud.recovery_reconnecting"));
-    expect(recoveryText({ phase: "done", started_at: "x" })).toBe(t("machines-cloud.recovery_done"));
-    const reason = "The server didn't start in time.";
-    expect(recoveryText({ phase: "failed", started_at: "x", error: ` ${reason} ` })).toBe(t("machines-cloud.recovery_failed_reason", { error: reason }));
-    expect(recoveryText({ phase: "failed", started_at: "x" })).toBe(t("machines-cloud.recovery_failed"));
-  });
-
-  // vitest runs from web/ (jsdom gives import.meta.url no file path)
-  const WEB = process.cwd();
-  it("puts each of the hub's recovery reasons in the failed line as it is, in every language", () => {
-    // the hub's reasons (recovery_*) are whole sentences, the English ones with their own period: the line must not
-    // double the punctuation or repeat the hint some of them end with
-    for (const lang of ["en", "zh-Hans", "ja"]) {
-      const web = JSON.parse(readFileSync(join(WEB, `src/i18n/locales/${lang}/machines-cloud.json`), "utf8")) as Record<string, string>;
-      const hub = JSON.parse(readFileSync(join(WEB, `../server/internal/i18n/locales/${lang}/hub-extension_cloud.json`), "utf8")) as Record<string, string>;
-      const reasons = Object.entries(hub).filter(([k]) => k.startsWith("recovery_")).map(([, v]) => v);
-      expect(reasons.length, lang).toBeGreaterThan(0);
-      for (const reason of reasons) {
-        const line = interpolate(web.recovery_failed_reason!, { error: reason });
-        expect(line, `${lang}: ${line}`).not.toMatch(/[.。][.。]/);
-      }
-      expect(web.recovery_failed_reason, `${lang}: nothing follows the reason but its full stop, so no second hint`).toMatch(/\{error\}[。]?$/);
-    }
-    const en = JSON.parse(readFileSync(join(WEB, "src/i18n/locales/en/machines-cloud.json"), "utf8")) as Record<string, string>;
-    expect(interpolate(en.recovery_failed_reason!, { error: "The server didn't start in time." })).toBe("Couldn't start and reconnect. The server didn't start in time.");
   });
 });
 

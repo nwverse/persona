@@ -657,7 +657,7 @@ func MapHistory(Steps []AgyStep, fallback time.Time, receipts map[string]bool) A
 				steered := step.steered && !compact
 				if !steered {
 					flushPendingNotice(lastSeq)
-					silentFinish.reset()
+					silentFinish.reset(rawText, step.clientMsgID)
 				} else {
 					silentFinish.noteSteeredInput()
 				}
@@ -707,8 +707,9 @@ func MapHistory(Steps []AgyStep, fallback time.Time, receipts map[string]bool) A
 			}
 		case "PLANNER_RESPONSE":
 			if failure := promptnotice.PlannerFailure(step.status, step.error, step.content); failure.Kind() != "" {
+				suppress := silentFinish.suppressFailure(failure.Kind(), failure.Text())
 				silentFinish.clearPending()
-				if silentFinish.suppressFailure(failure.Kind(), failure.Text()) {
+				if suppress {
 					break
 				}
 				if failure.Kind() == promptnotice.FailureError {
@@ -776,8 +777,8 @@ func MapHistory(Steps []AgyStep, fallback time.Time, receipts map[string]bool) A
 			}
 			addMedia("assistant", callID, "", nil)
 		case "ERROR_MESSAGE":
-			silentFinish.clearPending()
 			if isAgyInterruptedStep(step) {
+				silentFinish.clearPending()
 				break
 			}
 			text := step.error
@@ -787,7 +788,9 @@ func MapHistory(Steps []AgyStep, fallback time.Time, receipts map[string]bool) A
 			if text == "" {
 				text = "Error"
 			}
-			if silentFinish.suppressFailure(promptnotice.FailureError, text) {
+			suppress := silentFinish.suppressFailure(promptnotice.FailureError, text)
+			silentFinish.clearPending()
+			if suppress {
 				break
 			}
 			if !strings.HasPrefix(text, "API Error:") {

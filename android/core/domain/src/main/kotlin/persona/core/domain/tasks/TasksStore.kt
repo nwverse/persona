@@ -794,6 +794,18 @@ class TasksStore(
         write.start()
     }
 
+    /** The visit outlives Overview's composition. Only acknowledge the row the person actually opened. */
+    fun openedFinishedTodo(item: OverviewUnreadItem.TodoFinished) {
+        val socket = connection.currentHello.value?.takeUnless { it.hello.readOnly } ?: return
+        val todo = item.todo
+        if (todo.itemType == "personal") return
+        // Use the pairing's scope for the list update and HTTP call. setTodoSeen rolls back on failure.
+        act("seen:${todo.id}", onError = {}) {
+            if (connection.currentHello.value != socket || _todos.value.singleOrNull { it.id == todo.id } != todo) return@act
+            setTodoSeen(todo.id, true, after = item.sortTimeMs)
+        }
+    }
+
     /** Got it / Undo (#5707): only seen_at changes, at once; [after] keeps a slow phone's mark after the finish it saw. */
     suspend fun setTodoSeen(id: String, seen: Boolean, after: Long = 0): Todo {
         val before = _todos.value.firstOrNull { it.id == id } ?: error("no to-do $id")

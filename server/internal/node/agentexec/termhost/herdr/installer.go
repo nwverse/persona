@@ -39,14 +39,6 @@ type Installer struct {
 	installTimeout time.Duration
 }
 
-// NewInstaller returns an Installer bounded by installTimeout for one download.
-func NewInstaller(installTimeout time.Duration) *Installer {
-	if installTimeout <= 0 {
-		installTimeout = 15 * time.Minute
-	}
-	return &Installer{installTimeout: installTimeout}
-}
-
 // SetAuto records the hub's herdr_autoinstall word.
 func (i *Installer) SetAuto(on bool) { i.auto.Store(on) }
 

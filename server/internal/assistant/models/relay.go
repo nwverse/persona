@@ -21,13 +21,6 @@ type relayWait struct{ until time.Time }
 func (relayWait) Error() string { return "waiting for the supervision model" }
 func (relayWait) Unwrap() error { return rpc.ErrNotSent }
 
-// DirectionPinPickHost supplies a direction lead's compatibility-checked pin when its
-// conversation has no saved pick. It is optional so lightweight model-component hosts can
-// keep their existing narrow surface.
-type DirectionPinPickHost interface {
-	DirectionPinPick(ctx context.Context, machine, sid string) (ModelPick, bool)
-}
-
 func RelayWaitUntil(err error) time.Time {
 	if wait, ok := errors.AsType[relayWait](err); ok {
 		return wait.until
@@ -174,14 +167,12 @@ func (c *Component) ApplyRelay(ctx context.Context, machine, sid, purpose string
 		}
 		return c.checkSupervisionQuota(ctx, machine, sid, params)
 	}
-	if leadPinned {
-		if pinHost, ok := c.host.(DirectionPinPickHost); ok {
-			if pin, ok := pinHost.DirectionPinPick(ctx, machine, sid); ok {
-				if err := c.sendRelayPick(ctx, machine, sid, purpose, params, pin); err != nil {
-					return err
-				}
-				return c.checkSupervisionQuota(ctx, machine, sid, params)
+	if leadPinned && c.directions != nil {
+		if pin, ok := c.directions.DirectionPinPick(ctx, machine, sid); ok {
+			if err := c.sendRelayPick(ctx, machine, sid, purpose, params, pin); err != nil {
+				return err
 			}
+			return c.checkSupervisionQuota(ctx, machine, sid, params)
 		}
 	}
 

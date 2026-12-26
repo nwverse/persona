@@ -44,8 +44,9 @@ that provider A2A tools for its own session and should stay in its MCP environme
 
 A runtime that runs each session in a process of its own, and does not isolate a
 visitor's, asks `await rt.visitorRun(sessionId)` each time before it starts such a
-process, and puts the answer in front of the program and its arguments. It is
-always a list: empty for a session that is not a visitor's, and on systems other
+process, and puts the answer in front of the program and its arguments. It waits
+until the node has answered `hello`, and rejects when the node cannot say: do not
+start the program then. The answer is always a list: empty for a session that is not a visitor's, and on systems other
 than Linux. There it is `personad visitor-run <session> --`: whatever leaves the
 program stays that session's for as long as it runs
 (`server/internal/node/nodekit/visitor_left.go`).
@@ -503,8 +504,10 @@ To avoid going to the computer and clicking every time, the plugin is split into
 - **Package**: a set of files and their hash (sorted by path, one `path\0sha256 of content\n` per file, then a sha256 over the whole). Which files belong to a package is listed twice, in Go
   (`Packages` in `server/internal/runtimepkg`) and JS (`PACKAGES` in `runtime-sdk/lib/package.js`), and the two must match
   (guarded by `TestPackagesMatchTheLoader`). Before building personad, run `go generate ./internal/runtimepkg`, which packs these files from `integrations/` and embeds them in the binary
-  (gzipped, a directory several packages share stored once; a package is unpacked the first time node needs it)
+  (compressed with zstd, a directory several packages share stored once; a package is unpacked the first time node needs it)
   (the Dockerfile, `deploy.sh` and `publish.sh` all run it), so node always carries the plugin from the same build as itself. A build that skipped generation carries no package and offers nothing.
+  The compressed form never leaves the program that carries it. A part is named `<directory>-<hash>.tar.gz` although it is zstd: before a released program installs a new one,
+  it looks for that name inside it (`update.CheckRuntimePackages`) and refuses a program that has none.
 - **Packed without comments** (#28442): `Generate` packs the `.js` and `.mjs` files of the runtime packages (`Packages`, not `Assets`) without their `//` and `/* */` comments
   (`server/internal/runtimepkg/jscomments.go`). Every line break stays, so line numbers in stack traces still match the files in `integrations/`. A leading `#!` line stays, and so do
   `/*!` comments, comments naming `@license` or `@preserve`, and HTML-like comments (`<!--`, `-->`, which are code in a module). Each file is parsed before and after with
@@ -638,9 +641,10 @@ end to end in `integrations/dsh/e2e/assistant.mjs`.
 
 ### Visitor sessions
 
-A private-chat visitor's session can run on Hermes and Kiro (`proto.RuntimeTakesSessionID`): Agents on both,
-conversations on Kiro. They run a session under the `session_id` its start gives. The manager keeps that ID as the
-visitor's first, and names the runtime it chose (`visitor_runtime`). A node announcing `visitor_given_id_v1` refuses a
+A private-chat visitor's session can run on Hermes, Kiro and OpenCode (`proto.RuntimeTakesSessionID`): Agents on Hermes
+and Kiro, conversations on Kiro and OpenCode. They run a session under the `session_id` its start gives. The manager keeps that ID as the
+visitor's first, and names the runtime it chose (`visitor_runtime`). A node announcing `visitor_given_id_v1` (for OpenCode
+`visitor_opencode_v1`; `proto.VisitorRuntimeCapability`) refuses a
 start that would go to another runtime, or to one the start does not name (`visitor_unsupported`, nothing started), and saves the visitor mark and the process the session will run in before it
 asks the runtime (`startVisitorAs` in `server/internal/node/assistant_guest.go`), so both hold when the node starts again.
 The same start may be asked again under its ID. An answer under another ID refuses the start: a session nothing was known
@@ -654,7 +658,9 @@ These runtimes run each session in a process of its own and tell the node which:
 and its start (`nodekit/session_processes.go`), whatever the runtime lists or tells by then. So a command below it is that
 session's for as long as the process runs, and the owner's sessions in the same runtime keep their tools. A process that
 was not told is one the node cannot tell, not the owner's: while the runtime lists a visitor's session, a command there
-gets Persona's tools only when it names that session.
+gets Persona's tools only when it names that session. On OpenCode the owner's Agents share a process that is not told. A
+visitor's conversation there runs in its own process or not at all, so while that process is known, what else runs below
+the companion keeps its tools ([opencode.md](opencode.md)).
 
 On Windows the node cannot tell which process is calling (#40033), so a visitor's start on these runtimes is
 refused there (`visitor_system_unsupported`). The visitor is told why in their language.
@@ -722,6 +728,15 @@ to use terminal panes, hooks, and the disk history reader below.
   fallback to terminal occurs only when the `acp` subcommand is missing or `initialize` handshake fails
   and a local terminal engine is available; authentication errors (`-32000`, prompting
   `cursor-agent login`) and environments without a terminal engine return explicit errors directly.
+- **Assistant chats.** Cursor can run Main Chat, and nothing else of the assistant's (no Inbox, guests, schedules or
+  supervision), while the bridge is connected and switched on. The bridge names no launcher of its own, so
+  `launchers.list` puts `assistant: true` on the shell's `cursor` launcher (`cursor.WithAssistantCap`), and the node
+  sends `launchers.changed` when the bridge connects, leaves or is switched: the hub keeps the last list it read. A
+  computer that does not advertise it is refused with a reason that names what to check there. A signed-out
+  `cursor-agent` refuses the message with `cursor_acp_auth_required` and `delivered: "none"`; it is never sent to
+  another launcher, tried again by itself or kept as one that may have gone in, and a message that was already waiting
+  stops there too. A sign-in that expires while the worker runs is met by the turn instead, which says the same words in
+  the language `session.send` named (`lang`; without it, the English text of an older manager's sends).
 - **Process isolation and recovery.** Each active session runs its own `cursor-agent [--model <id>] acp`
   subprocess with `cmd.Dir = cwd` and strips terminal pane variables (`HERDR_PANE_ID`, `HC_TERMINAL_ID`,
   `TMUX_PANE`) so user hooks in `~/.cursor/hooks.json` never mis-associate ACP turns with a pane.
@@ -1148,9 +1163,7 @@ enter `USER_REQUEST`, which agy copies into the checkpoint's user request list. 
 remove that pair. Durable user-request and provenance records (`forward`, `quote`, `quoted-message`,
 `message-source`, `owner-request`, `side-conversation`, `engine-switch`, `meeting-speech`, `selection`, `file`,
 `skill`, `workspace`) stay in `persona-context:///typed.txt` when passed through `context` so downstream history,
-pagination, and authorship readers see them in `USER_REQUEST`. One `skill-instructions` block goes there too: the mark of
-a message that joined a request on a model borrowed for supervision (`BORROWED_MODEL_CONTEXT`), because the transcript
-has to keep it (`docs/assistant/assistant.md`, "Background work holding Antigravity's request"). The native trajectory owns existing requests. Editing
+pagination, and authorship readers see them in `USER_REQUEST`. The native trajectory owns existing requests. Editing
 the exported logs cannot change them, so both readers still recognize historical
 `Content of persona-context:///typed.txt:` recovery/skill-instruction envelopes and the old
 `Content of persona-context:///snapshot.txt:` envelope (#12813, #32861, #35311). A complete trailing
@@ -1668,10 +1681,24 @@ using Edit to recover one or Delete to withdraw it. A review edit can include `e
 `expected_unconfirmed` so a late receipt cannot shift a different input into the selected position.
 
 An explicit native user input with a matching client ID clears the marker and payload. Without a client ID, a
-completed input must match the expected ordinal, follow the saved step and have a timestamp at or after dispatch.
-The normalized text and ordered attachments must match, including an empty caption for photos alone. Each photo
-requires the same media type and exact bytes from the native export or a readable local file.
-The companion keeps the last 512 confirmed or withdrawn client IDs to suppress retries after a restart.
+completed input is recognized by what it says and when (`claimSteps` in `src/queued-inputs.ts`): the same normalized
+text without the characters nobody sees (zero-width spaces and joiners, which Antigravity leaves out), as many photos,
+and a timestamp from the second of the write to a minute later. Its ordinal and step number do not count: both can
+shift. Each message that waits for its receipt remembers every other send of the same words, from the queue or directly:
+all later ones, those of the minute before, and those into a turn that still ran (`others`). So a lost message is never confirmed by the record of another
+send. Sends less than a minute apart take one input each, in the order they were written; with more or fewer inputs than
+sends none is recognized. A message without words goes by its photos. An input at the expected ordinal, after the saved
+step, at or after dispatch, is still accepted when no other send of the same words can have left it, or when there is an
+input for every send. Each photo requires the same media type and exact bytes from the native export or a readable
+local file.
+The hub and the node do not wait for an unconfirmed message (`proto.WaitingQueued`): supervision, relays and messages
+from other Agents go in past it, and the conversation patrol does not take it for a stuck queue. It still counts as
+queued where the hub archives, compacts, continues or switches a conversation by itself, and where it settles or
+recovers a task.
+The companion keeps the last 512 confirmed or withdrawn client IDs to suppress retries after a restart. Among them is a
+note for each message of the last minute, from the queue or sent directly: a digest of its words, the time and the
+number of photos, no text. So a restart does not forget what else can have left an input. The file exists as soon as a
+message was sent. A branch ignores a copy of the file that names the conversation it came from.
 
 An explicit `/compact` settles (`session.compaction.settled`) as soon as the export shows a new completed `CHECKPOINT` (#28400).
 For local Antigravity maintenance the node sends bare `/compact` when the generated `AGENTS.md` already

@@ -118,7 +118,7 @@ func (h *Hub) sharing() *publicshare.Sharing {
 }
 
 // shareRoutingStore and managerShareHandleStore stay in the root because devices_handover.go,
-// devices_calls.go, sharing_delegation.go and the package-hub fake stores type-assert against them.
+// devices_calls.go, sharing_host.go and the package-hub fake stores type-assert against them.
 type shareRoutingStore interface {
 	ShareRouting(ctx context.Context, issuer, machine, manager string) (db.ShareRoute, error)
 	RetireShareMachine(ctx context.Context, issuer, machine string) error
@@ -238,6 +238,37 @@ func (a sharingHost) IsAssistantSession(machine, session string) bool {
 	return false
 }
 
+func (a sharingHost) MachineUntrusted(id string) bool { return a.h.machineUntrusted(id) }
+func (a sharingHost) IsMachineRevoked(id string) bool { return a.h.isRevokedID(id) }
+
+func (a sharingHost) VerifyDelegationOwner(ctx context.Context, issuer, tokenHash string, caller devicewire.Caller) bool {
+	authStore := a.h.ownerAuthStore()
+	if authStore == nil || issuer == "" || tokenHash == "" {
+		return false
+	}
+	binding, release, err := authStore.AdmitOwner(ctx, issuer, tokenHash)
+	if err != nil {
+		return false
+	}
+	release()
+	return binding.Subject != nil &&
+		binding.CredentialID == string(caller.CredentialID) &&
+		*binding.Subject == caller.OwnerSubject &&
+		binding.Revision == caller.BindingRevision
+}
+
+func (a sharingHost) ShareDelegation() publicshare.ShareDelegationStore {
+	s, _ := a.h.store.(publicshare.ShareDelegationStore)
+	return s
+}
+
+func (a sharingHost) ShareRouting() publicshare.ShareRoutingStore {
+	if s := a.h.shareRoutingStore(); s != nil {
+		return s
+	}
+	return nil
+}
+
 func (a sharingHost) ManagerOwner() publicshare.ManagerOwnerStore {
 	s, _ := a.h.store.(publicshare.ManagerOwnerStore)
 	return s
@@ -303,18 +334,18 @@ func (a sharingHost) MachineNamesAndLiveSessions() (map[string]string, map[strin
 }
 
 func (a sharingHost) MeshCenterHubs() []publicshare.HubRecordView {
-	v := a.h.meshView()
+	v := a.h.topologyView()
 	if v == nil {
 		return nil
 	}
 	self := a.h.hubID()
 	var out []publicshare.HubRecordView
-	for _, id := range v.reachableIDs() {
+	for _, id := range v.ReachableIDs() {
 		if id == self {
 			continue
 		}
-		if vh := v.hubs[id]; vh != nil && vh.reachable && vh.rec != nil && vh.rec.Center == self {
-			out = append(out, hubRecordView{vh.rec})
+		if vh := v.Hub(id); vh != nil && vh.Reachable && vh.Rec != nil && vh.Rec.Center == self {
+			out = append(out, hubRecordView{vh.Rec})
 		}
 	}
 	return out

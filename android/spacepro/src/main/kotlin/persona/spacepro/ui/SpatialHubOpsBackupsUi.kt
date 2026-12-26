@@ -144,6 +144,8 @@ fun SpatialHubOpsBackupsSection(
                             stringResource(R.string.spacepro_ops_error_not_found)
                         SpatialHubOpsBackupsPolicy.ERROR_INVALID_RETAIN ->
                             stringResource(R.string.spacepro_ops_error_invalid_retain)
+                        SpatialHubOpsBackupsPolicy.ERROR_INVALID_DIRECTORY ->
+                            stringResource(R.string.spacepro_ops_error_invalid_directory)
                         else -> stringResource(
                             R.string.spacepro_ops_error_failed,
                             state.errorDetail ?: "",
@@ -206,12 +208,34 @@ fun SpatialHubOpsBackupsSection(
                             }
                         }
                         state.activeBackupEntries?.let { entriesResp ->
-                            Text(
-                                text = "${state.activeBackupId.orEmpty()} (${entriesResp.entries.size})",
-                                style = spatialMetaStyle(),
-                                color = palette.secondaryInk,
-                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(SpatialTokens.MicroGap)) {
+                                Text(
+                                    text = "${state.activeBackupId.orEmpty()} · ${entriesResp.path.ifBlank { "/" }} (${entriesResp.entries.size})",
+                                    style = spatialMetaStyle(),
+                                    color = palette.primaryInk,
+                                )
+                                SpatialHubOpsBackupsPolicy.sortedEntries(entriesResp.entries).take(12).forEach { entry ->
+                                    Text(
+                                        text = "${entry.kind}: ${entry.name}",
+                                        style = spatialMetaStyle(),
+                                        color = palette.secondaryInk,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
                         }
+                    }
+                    state.restoreInProgressBackupId?.let { restoringId ->
+                        Text(
+                            text = stringResource(
+                                R.string.spacepro_ops_restore_in_progress,
+                                restoringId,
+                                state.lastApplyStatus?.state?.ifBlank { "working" } ?: "working",
+                            ),
+                            style = spatialMetaStyle(),
+                            color = palette.secondaryInk,
+                        )
                     }
 
                     Text(
@@ -371,7 +395,16 @@ private fun ChannelRow(
                     .padding(horizontal = SpatialTokens.GapCozy, vertical = SpatialTokens.MicroGap),
             ) {
                 Text(
-                    text = channel.state.ifBlank { "unknown" },
+                    text = stringResource(
+                        when (channel.state) {
+                            "connected" -> R.string.spacepro_ops_channel_state_connected
+                            "not_connected" -> R.string.spacepro_ops_channel_state_not_connected
+                            "error" -> R.string.spacepro_ops_channel_state_error
+                            "disabled" -> R.string.spacepro_ops_channel_state_disabled
+                            "not_installed" -> R.string.spacepro_ops_channel_state_not_installed
+                            else -> R.string.spacepro_ops_channel_state_unknown
+                        },
+                    ),
                     style = spatialMetaStyle(),
                     color = palette.primaryInk,
                 )

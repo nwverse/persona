@@ -456,6 +456,67 @@ func (c *Component) resolveSyncedGatewayCatalogModel(ctx context.Context, l Stor
 	return "", false
 }
 
+// cachedGatewayLauncher overlays a completed in-memory gateway catalog refresh onto l without
+// issuing outbound requests, so request-scoped WithSettingsMemo snapshots observe catalogs
+// refreshed earlier in the same request.
+func (c *Component) cachedGatewayLauncher(l StoredLauncher) StoredLauncher {
+	if !canSyncGatewayModels(l) {
+		return l
+	}
+	b := &c.gatewayModels
+	b.mu.Lock()
+	r := b.byName[l.Name]
+	var fresh *gatewayModelCatalog
+	if r != nil && r.state == gatewayReady && r.catalog != nil &&
+		l.Created.Equal(r.created) && l.Updated.Equal(r.updated) {
+		if l.GatewayCatalog == nil || r.catalog.SyncedAt.After(l.GatewayCatalog.SyncedAt) {
+			fresh = r.catalog
+		}
+	}
+	b.mu.Unlock()
+	if fresh != nil {
+		l.GatewayCatalog = fresh
+	}
+	return l
+}
+
+func aliasTarget(aliases map[string]string, candidate string) string {
+	if len(aliases) == 0 {
+		return ""
+	}
+	if target := strings.TrimSpace(aliases[candidate]); target != "" {
+		return target
+	}
+	for k, v := range aliases {
+		if strings.EqualFold(k, candidate) {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+// gatewayCatalogAllowsCandidate reports whether candidate (or its node-resolved target when
+// candidate is a folded node alias) is allowed by l's synced gateway catalog.
+func gatewayCatalogAllowsCandidate(l StoredLauncher, candidate string, aliases map[string]string) bool {
+	candidate = strings.TrimSpace(candidate)
+	if candidate == "" {
+		return true
+	}
+	if _, unlisted := UnlistedGatewayModel(l, candidate); !unlisted {
+		return true
+	}
+	if target := aliasTarget(aliases, candidate); target != "" {
+		check := target
+		if !strings.EqualFold(proto.TrimModelWindow(candidate), candidate) &&
+			strings.EqualFold(proto.TrimModelWindow(target), target) {
+			check = target + proto.OneMillionSuffix
+		}
+		_, unlisted := UnlistedGatewayModel(l, check)
+		return !unlisted
+	}
+	return false
+}
+
 // UnlistedGatewayCandidate checks the saved gateway catalog directly first, then resolves an accepted family or
 // catalog alias when needed so a stale node row cannot override a model that the catalog already lists.
 // Unknown catalogs and launchers stay unknown; an empty candidate model still checks the launcher's default.
@@ -466,16 +527,19 @@ func (c *Component) UnlistedGatewayCandidate(ctx context.Context, machine, launc
 	if !ok {
 		return "", false
 	}
+	l = c.cachedGatewayLauncher(l)
 	checked, unlisted := UnlistedGatewayModel(l, model)
 	if !unlisted {
 		return checked, false
 	}
 	resolved := ""
+	var aliases map[string]string
 	if strings.TrimSpace(model) != "" {
 		if cand, offered := c.ResolveCandidateModel(ctx, machine, launcher, model); offered && strings.TrimSpace(cand) != "" {
 			resolved = cand
-			if rChecked, rUnlisted := UnlistedGatewayModel(l, resolved); !rUnlisted {
-				return rChecked, false
+			aliases, _ = c.LauncherModelResolution(ctx, machine, launcher)
+			if gatewayCatalogAllowsCandidate(l, resolved, aliases) {
+				return resolved, false
 			}
 		}
 	}
@@ -484,14 +548,15 @@ func (c *Component) UnlistedGatewayCandidate(ctx context.Context, machine, launc
 			return rChecked, false
 		}
 		if resolved != "" && resolved != model {
-			if rChecked, rUnlisted := UnlistedGatewayModel(refreshed, resolved); !rUnlisted {
-				return rChecked, false
+			if gatewayCatalogAllowsCandidate(refreshed, resolved, aliases) {
+				return resolved, false
 			}
 		}
 		if strings.TrimSpace(model) != "" {
 			if cand, offered := c.ResolveCandidateModel(ctx, machine, launcher, model); offered && strings.TrimSpace(cand) != "" && cand != resolved {
-				if rChecked, rUnlisted := UnlistedGatewayModel(refreshed, cand); !rUnlisted {
-					return rChecked, false
+				aliases, _ = c.LauncherModelResolution(ctx, machine, launcher)
+				if gatewayCatalogAllowsCandidate(refreshed, cand, aliases) {
+					return cand, false
 				}
 			}
 		}
@@ -504,8 +569,8 @@ func (c *Component) UnlistedGatewayCandidate(ctx context.Context, machine, launc
 }
 
 // resolveTierCandidateModel resolves a non-empty tier candidate model and revalidates the resolved spelling
-// against the launcher's synced gateway catalog so a stale node cache row cannot rewrite an accepted candidate
-// into a spelling disallowed by the catalog or DisableOneMillionSuffix.
+// against the launcher's latest synced gateway catalog so a stale node cache row cannot rewrite an accepted
+// candidate into a spelling disallowed by the catalog or DisableOneMillionSuffix.
 func (c *Component) resolveTierCandidateModel(ctx context.Context, machine, launcher, model string) (string, bool) {
 	resolved, offered := c.ResolveCandidateModel(ctx, machine, launcher, model)
 	if !offered {
@@ -515,13 +580,21 @@ func (c *Component) resolveTierCandidateModel(ctx context.Context, machine, laun
 	if !managed {
 		return resolved, true
 	}
-	if _, unlisted := UnlistedGatewayModel(l, resolved); !unlisted {
+	l = c.cachedGatewayLauncher(l)
+	aliases, _ := c.LauncherModelResolution(ctx, machine, launcher)
+	if gatewayCatalogAllowsCandidate(l, resolved, aliases) {
 		return resolved, true
+	}
+	if refreshed := c.refreshExpiredGatewayCatalog(ctx, l); refreshed.GatewayCatalog != l.GatewayCatalog {
+		l = refreshed
+		if gatewayCatalogAllowsCandidate(l, resolved, aliases) {
+			return resolved, true
+		}
 	}
 	if matched, ok := gatewayCatalogMatchedModel(l, model); ok {
 		return matched, true
 	}
-	if _, unlisted := UnlistedGatewayModel(l, model); !unlisted {
+	if gatewayCatalogAllowsCandidate(l, model, aliases) {
 		return strings.TrimSpace(model), true
 	}
 	return "", false

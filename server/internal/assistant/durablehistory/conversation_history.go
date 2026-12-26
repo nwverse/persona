@@ -1845,11 +1845,7 @@ func (s *Component) Sync(ctx context.Context, st PageStore, machine string, c pr
 			s.history.settled[k] = historySettled{revision: revision, change: change}
 			s.history.mu.Unlock()
 			s.maybePromptNavigationBackfill(st, machine, c.SessionID, h)
-			if hook, ok := s.host.(interface {
-				AfterHistorySync(context.Context, PageStore, string, proto.Session)
-			}); ok {
-				hook.AfterHistorySync(ctx, st, machine, c)
-			}
+			s.notifyAfterHistorySync(ctx, st, machine, c)
 			return nil
 		}
 		after := 0
@@ -1891,11 +1887,7 @@ func (s *Component) Sync(ctx context.Context, st PageStore, machine string, c pr
 		if err := s.host.ObserveLogical(ctx, machine, c.SessionID, prevHistory, page.History, logicalEnd, c.Rev); err != nil {
 			return err
 		}
-		if hook, ok := s.host.(interface {
-			AfterHistorySync(context.Context, PageStore, string, proto.Session)
-		}); ok {
-			hook.AfterHistorySync(ctx, st, machine, c)
-		}
+		s.notifyAfterHistorySync(ctx, st, machine, c)
 		if page.MoreAfter && page.endSeq() <= after {
 			return errors.New("runtime history cursor did not advance")
 		}

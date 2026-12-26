@@ -380,6 +380,7 @@ type recordedSend struct {
 	OnceID    string
 	Text      string
 	Source    string
+	Model     string // the send's model, where the hub records it (setupTestHub)
 }
 
 type backlogHub struct {

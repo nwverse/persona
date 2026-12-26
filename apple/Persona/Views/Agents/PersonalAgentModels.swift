@@ -214,16 +214,17 @@ extension APIClient {
         try await get("/api/v1/agents", as: AgentSources.self).sources
     }
 
-    func personalAgentListPage(_ query: SessionListQuery, cursor: String? = nil, since: String? = nil) async throws -> SessionListPage<PersonalAgentSession> {
+    func personalAgentListPage(_ query: SessionListQuery, cursor: String? = nil, since: String? = nil, limit: Int? = nil) async throws -> SessionListPage<PersonalAgentSession> {
         if query.legacy {
             return SessionListPage(sessions: try await personalAgentSessions(), remove: [], hasMore: nil, nextCursor: nil, revision: nil, total: nil)
         }
         var parameters = query.parameters
+        if let limit { parameters["limit"] = String(limit) }
         if let cursor { parameters["cursor"] = cursor }
         if let since { parameters["since"] = since }
         var data = try await request("GET", "/api/v1/agents/sessions", query: parameters)
         // Older personal-agent routes interpret q as a transcript search and return items rather than sessions.
-        if let raw = try? JSON.decoder.decode(JSONValue.self, from: data), raw["revision"] == nil, raw["items"] != nil {
+        if let raw = try? JSON.decoder.decode(JSONValue.self, from: data), raw["revision"] == nil, raw["sessions"] == nil, raw["items"] != nil {
             data = try await request("GET", "/api/v1/agents/sessions")
         }
         let response = data
@@ -239,7 +240,7 @@ extension APIClient {
     func personalAgentMessages(_ id: String, cursor: String? = nil, limit: Int = 30) async throws -> PersonalAgentPage {
         var q = ["limit": String(limit)]
         if let cursor { q["cursor"] = cursor }
-        return try await get(Self.agentPath(id) + "/messages", query: q, as: PersonalAgentPage.self)
+        return try await getDecodedOffMain(Self.agentPath(id) + "/messages", query: q, as: PersonalAgentPage.self)
     }
 
     /// Same clientId again is safe: the hub answers the first result with duplicate=true and sends nothing.

@@ -169,7 +169,7 @@ internal fun AgentsScreen(
     // The pill counts what the Needs You section of a page would draw, from the requests the screen shows for that page.
     val feed = rememberAgentsFeed(latestPage, { p ->
         agentsFeedNeedsYou(p, shownRequests(everyRequest, group, assistant, p.sessions, p.hiddenSessions)) { key -> model.operationState.value.sessions[key]?.closed == true }
-    }, listOf(group?.namespace, assistant.id, assistant.group, latestPage.settings, latestPage.preferences, latestPage.bots?.folded == true, PersonaTheme.style,
+    }, listOf(group?.namespace, assistant.id, assistant.group, latestPage.settings, latestPage.preferences, latestPage.botsShown, latestPage.bots?.folded == true, PersonaTheme.style,
         window.screenWidthDp, window.screenHeightDp), listState, onProgrammaticScroll = listTapMotion::onProgrammaticScroll)
     val page = feed.page
     val (agentConsole, consoleSegmentState) = rememberAgentConsoleSegment(model)
@@ -260,10 +260,11 @@ internal fun AgentsScreen(
     var requestDetail by requestDetailState
     val nowState = remember(clock) { mutableStateOf(clock.instant()) }
     val now by nowState
+    SideEffect { model.setBotsShown(directory.pinned(DirectoryBots)) }
     AgentsScreenEffects(model, navigator, creationModel, creation, newAgentState, historyMachineState, historySessionState,
         cardRequests, everyRequest, allRequestsState, requestDetailState, nowState, page.machines, connection, feedback, toast,
         archives, archiveState, showArchives, notice, clock, botsShown = directory.pinned(DirectoryBots))
-    val bots = page.bots?.takeIf { directory.pinned(DirectoryBots) }
+    val bots = page.bots?.takeIf { directory.pinned(DirectoryBots) }?.takeIf { page.botsShown }
     val nameWithGroup = stringResource(R.string.agents_machine_with_group)
     val names = AgentMachineNames(page, groups, nameWithGroup)
     val requests = remember(pending, page.sessions, page.preferences, page.settings, operations.sessions) {
@@ -272,14 +273,16 @@ internal fun AgentsScreen(
     }
     // Needs You: one row per waiting session, its cards under it (#4338 A1). The section's header, the summary and the
     // Needs You filter count these rows, as iOS's and the tab's badge do; the section shows them under All and Needs You.
-    val waitingRows = remember(pending, page.sessions, page.preferences, page.settings.machineFilter, operations.sessions) {
+    val waitingRows = remember(pending, page.sessions, page.preferences, page.settings.machineFilter, page.settings.coveredBotHomes, operations.sessions) {
         agentNeedsYouRows(pending, page.sessions.map { it.listSession(page.preferences).session },
             page.settings.copy(quick = AgentQuickFilter.All, query = "")) { operations.sessions[it]?.closed == true }
     }
     val sidebarWaiting = sidebar?.waiting?.let { waiting ->
-        remember(waiting, page.settings.machineFilter, group, operations.sessions) {
+        remember(waiting, page.settings.machineFilter, page.settings.coveredBotHomes, page.sessions, group, operations.sessions) {
+            val covered = page.sessions.filter { it.isCoveredBotHome(page.settings.coveredBotHomes) }.mapTo(HashSet(), Session::key)
             waiting.filter {
                 operations.sessions[it.key]?.closed != true &&
+                    it.key !in covered &&
                     (page.settings.machineFilter.isEmpty() || page.settings.machineFilter == it.key.machineId) &&
                     (group == null || group.admits(it.key.machineId))
             }
@@ -483,13 +486,14 @@ internal fun AgentsScreen(
     val spacesById = page.spacesById
     val detail = LocalDetailKey.current
     val litBot = bots?.lights(detail) == true
-    val selectedEntry = if (sidebar == null || detail == null || litBot) null else remember(tree, detail) {
+    val treeSelection = if (detail == null || litBot) null else remember(tree, detail) {
         tree.firstOrNull { entry -> when (entry) {
             is TreeRowEntry -> isSessionSelected(detail, entry.row.session.key)
             is TreeTabEntry -> entry.folded && entry.tab.members.any { isSessionSelected(detail, it.session.key) }
             else -> false
         } }?.key
     }
+    val selectedEntry = treeSelection.takeIf { sidebar != null }
     val repoSlots = AgentRepoSlots(tree, repoTree)
 
     val working = page.list.counts[AgentQuickFilter.Working] ?: 0
@@ -689,7 +693,7 @@ internal fun AgentsScreen(
                     chevron = false, onClick = { confirmRead = markAll })
             }
             if (closeSpace?.pendingUndo != null) item("close-space-undo") { CloseSpaceUndoBanner(closeSpace, Modifier.padding(horizontal = Tokens.Space.l, vertical = Tokens.Space.xs)) }
-            agentsBotsItems(bots, now, detail.takeIf { litBot || sidebar != null && selectedEntry == null }, model::foldBots) { bot ->
+            agentsBotsItems(bots, now, detail.takeIf { litBot || treeSelection == null }, model::foldBots) { bot ->
                 model.openBot(bot, names[bot.machineId])?.let { navigator.navigate(ChatRoute(it.machineId, it.sessionId, kind = ConversationKind.Agent)) }
             }
             if (firstPageIncomplete) item("initial-state") {
@@ -770,8 +774,8 @@ internal fun AgentsScreen(
                         } else if (slot != null && group.repo != null) {
                             val line = group.worktree
                             // An Orca worktree's long press is its actions (#17054, the web's worktree menu).
-                            val worktree = worktrees?.let { w -> w.targetOf(group.rows.map { it.session })?.let { w to it } }
-                            var sheet by remember { mutableStateOf(false) }
+                            val worktree = worktrees?.let { w -> w.targetOf(group)?.let { w to it } }
+                            var sheet by remember(worktree?.second?.key) { mutableStateOf(false) }
                             val hasWorktreeActions = worktree?.let { (owner, target) -> owner.offersMenu(target, worktreePlacement) } == true
                             if (sheet && hasWorktreeActions && worktree != null) JActionSheet(worktree.first.menuActions(worktree.second),
                                 { sheet = false }, title = groupTitle, note = worktree.first.note(worktree.second))
@@ -783,7 +787,8 @@ internal fun AgentsScreen(
                                         is WorktreeTally.Agents -> pluralStringResource(persona.core.designsystem.R.plurals.designsystem_tab_agents, tally.count, tally.count)
                                     }
                                 }, quiet = entry.quiet, offline = line?.offline == true, pinned = line?.pinned == true,
-                                onLongClick = if (hasWorktreeActions) ({ sheet = true }) else null, actionsLabel = stringResource(R.string.agents_worktree_actions))
+                                onLongClick = if (hasWorktreeActions) ({ sheet = true }) else null,
+                                empty = line?.emptyPin != null, actionsLabel = stringResource(R.string.agents_worktree_actions))
                         } else if (entry.space) {
                             AgentsSpaceGroupHeader(
                                 entry = entry,
@@ -1378,7 +1383,7 @@ private fun WorktreeHeadingMenu(
     title: String,
     placement: persona.core.moduleapi.SecondaryPlacement,
 ) {
-    val worktree = worktrees.targetOf(group.rows.map { it.session }) ?: return
+    val worktree = worktrees.targetOf(group) ?: return
     if (!worktrees.offersMenu(worktree, placement)) return
     var open by remember { mutableStateOf(false) }
     HeadingAction(PersonaIcons.moreMenu, stringResource(R.string.agents_worktree_actions), { open = true })
@@ -1764,6 +1769,7 @@ internal fun SlotRow(
             )
         },
         sideUnread = rowSideUnread,
+        bot = session.bot != null,
         // Its running Workflows (#2935) stay structured until the row lays them out beside critical facts (#3435).
         note = WorkflowSummary.lineFields(session, now)?.let { RowNote(it, WorkflowIcon) },
     )

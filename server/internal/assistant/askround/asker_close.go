@@ -2,7 +2,8 @@ package askround
 
 import (
 	"context"
-	"slices"
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -36,6 +37,32 @@ func Irreversible(deadline time.Time, reversible bool, cardSource string) bool {
 		return true
 	}
 	return false
+}
+
+// AskerCloseOutwardMinAge is how long an outward question must have waited before its asking
+// conversation may close it directly without the owner's phone card. It leaves a 24h window before the
+// 48h freshness demotion for a scheduled asker to verify and retire an already-handled request.
+const AskerCloseOutwardMinAge = 24 * time.Hour
+
+// ErrOutwardAskerCloseTooSoon reports that an outward ask is valid for direct close in principle but has
+// not waited long enough; callers fall back to the owner confirmation card instead of failing.
+var ErrOutwardAskerCloseTooSoon = errors.New("outward ask has not waited long enough for a direct close")
+
+// DirectAskerClose checks the extra guardrails for closing a soft-protected outward ask directly from
+// its asking conversation at now. A non-outward ask has no extra restriction here (hard protection is
+// enforced separately by Confirmed/questionCard and the autonomy gate). reason is the evidence text the
+// asker must persist; closing executes no outward action and the owner can reopen the to-do.
+func DirectAskerClose(a AskTodo, now time.Time, reason string) error {
+	if !a.IsOutward() {
+		return nil
+	}
+	if strings.TrimSpace(reason) == "" {
+		return errors.New("an outward ask can be closed directly only with reason (state the source checked and why it is stale)")
+	}
+	if a.AskedAt.IsZero() || now.Sub(a.AskedAt) < AskerCloseOutwardMinAge {
+		return fmt.Errorf("%w: an outward ask can be closed directly only after %s", ErrOutwardAskerCloseTooSoon, AskerCloseOutwardMinAge)
+	}
+	return nil
 }
 
 // AskerToJudge is the session whose snapshot marks a question its own to judge: none once its asker closed it and the
@@ -320,40 +347,54 @@ func LastUndeliveredDecision(ctx context.Context, h AskerCloseHost, id string) (
 // the asking conversation after a question was asked.
 func SnapshotLines(list []AskTodo, loc *time.Location, now time.Time, max int, open func(id string) bool,
 	userSince func(a AskTodo) bool) []prompts.SnapshotAsked {
-	var out []prompts.SnapshotAsked
+	lines, _ := snapshotLines(list, loc, now, max, open, userSince, nil)
+	return lines
+}
+
+// snapshotLines is SnapshotLines with the optional recheck marker and the total before truncation.
+func snapshotLines(list []AskTodo, loc *time.Location, now time.Time, max int, open func(id string) bool,
+	userSince func(a AskTodo) bool, needsRecheck func(a AskTodo) bool) ([]prompts.SnapshotAsked, int) {
+	var all []prompts.SnapshotAsked
 	for _, a := range list {
 		// a claim that ran out (a restart cut its send or close short) no longer hides the question (#18759)
 		if !open(string(a.TodoID)) || a.Held(now) || a.ByDefault || !a.AnsweredAt.IsZero() || !a.DroppedAt.IsZero() {
 			continue // over, or its answer is on its way (the to-do closes once it went)
 		}
-		out = append(out, SnapshotLine(string(a.TodoID), a.Questions, a.AskedAt, loc, string(a.MachineID), string(a.SessionID), a.AskerClosedAt,
-			a.Confirmed(), userSince(a)))
+		line := SnapshotLine(string(a.TodoID), a.Questions, a.AskedAt, loc, string(a.MachineID), string(a.SessionID), a.AskerClosedAt,
+			a.Confirmed(), userSince(a))
+		line.NeedsRecheck = needsRecheck != nil && needsRecheck(a)
+		line.Outward = a.IsOutward()
+		all = append(all, line)
 	}
-	slices.SortStableFunc(out, func(x, y prompts.SnapshotAsked) int { return x.At.Compare(y.At) })
-	if len(out) > max {
-		out = out[len(out)-max:]
-	}
-	return out
+	return prompts.SelectSnapshotAsked(all, max)
 }
 
 // PlanFromHost is PlanAskerClose over the record and decisions the host reads for to-do id: whether the close is the
 // asking conversation's own, whether the question is one the owner must confirm, and the decision waiting to go
 // instead. A record that can't be read is an error: the close changes nothing rather than skip the confirmation.
-func PlanFromHost(ctx context.Context, h AskerCloseHost, machine, self, id string) (close, questionCard bool, decide *db.TodoDecisionRow, err error) {
+func PlanFromHost(ctx context.Context, h AskerCloseHost, machine, self, id string) (close, questionCard bool, decide *db.TodoDecisionRow, record AskTodo, err error) {
 	if !IsAskTodo(id) {
-		return false, false, nil, nil
+		return false, false, nil, AskTodo{}, nil
 	}
 	a, ok, err := h.LookupAskTodo(ctx, id)
-	if err != nil || !ok {
-		return false, false, nil, err
+	if err != nil {
+		return false, false, nil, AskTodo{}, err
+	}
+	if !ok {
+		// An open question whose record was pruned or drifted cannot be judged as an ordinary
+		// originless to-do: require the owner's confirmation instead of bypassing ask protection.
+		return false, true, nil, AskTodo{}, nil
 	}
 	decisions, err := h.Decisions(ctx, id)
 	if err != nil {
-		return false, false, nil, err
+		return false, false, nil, AskTodo{}, err
 	}
 	close, decide = PlanAskerClose(machine, self, string(a.MachineID), string(a.SessionID),
 		a.AnsweredAt, a.DroppedAt, a.AskerClosedAt, decisions)
-	return close, a.Confirmed(), decide, nil
+	// An outward question is directly closable only by its own asker with a reason after 24h (DirectAskerClose).
+	// Anyone else closing it still needs the owner's confirmation, as the old Protected rule required.
+	questionCard = a.Confirmed() || a.IsOutward() && !close && decide == nil
+	return close, questionCard, decide, a, nil
 }
 
 // AnswerTo is AnswerMessageFor for the record a (its questions and times), loc being where its message is read: the

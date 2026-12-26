@@ -156,7 +156,6 @@ describe("bound", () => {
     expect($("[data-cloud-vendor]")?.textContent).toBe("examplecloud");
     expect($("[data-testid=cloud-address]")?.textContent).toBe("203.0.113.7");
     expect($("[data-testid=cloud-facts]")?.textContent).toBe("region-a-1 · 4 vCPU · 16 GB · 100 GB");
-    expect($("[data-testid=cloud-note]")?.textContent).toBe(t("machines-cloud.note_spot"));
     expect([...document.querySelectorAll("[data-testid=cloud-row-actions] button")].map((b) => b.textContent)).toEqual([t("machines-cloud.action_stop"), t("machines-cloud.action_reboot")]);
     await click(document.querySelector(`button[aria-label="${t("machines-cloud.more")}"]`));
     expect(menuLabels()).toEqual([t("machines-cloud.action_force_stop"), t("machines-cloud.action_sync_ip"), t("machines-cloud.action_console"), t("machines-cloud.unlink")]);

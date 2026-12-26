@@ -71,6 +71,24 @@ func (s *Service) logicalTarget(ctx context.Context, machine, launcher string) (
 	return s.checkLogicalTarget(ctx, machine, launcher, "")
 }
 
+// segmentEngine says which engine a launcher runs on machine.
+func (s *Service) segmentEngine(ctx context.Context, machine string) func(string) (string, error) {
+	return func(launcher string) (string, error) {
+		target, err := s.logicalTarget(ctx, machine, launcher)
+		return target.Engine, err
+	}
+}
+
+// followsDefault is whether conversation session on machine follows its model purpose's default, and that purpose.
+func (s *Service) followsDefault(ctx context.Context, machine, session string) (follows bool, purpose string) {
+	cfg, purposeMachine := s.settings(ctx), machine
+	main := cfg.Main != "" && session == cfg.Main && s.sameConversationMachine(session, cfg.mainRouteMachine(), machine)
+	if main {
+		purposeMachine = cfg.mainRouteMachine()
+	}
+	return main || s.supervisionRoleOf(ctx, session).IsLeader() || s.isBackground(ctx, session) || s.isTaskConversation(ctx, machine, session) || s.startedByTask(session) || s.models().FollowsDefaults(ctx, machine, session), s.conversationModelPurpose(ctx, purposeMachine, session)
+}
+
 // logicalEngine is the execution identity the node resolves for launcher and whether it prepares a segment.
 func (s *Service) logicalEngine(ctx context.Context, machine, launcher string) (string, bool, error) {
 	target, err := s.logicalTarget(ctx, machine, launcher)
@@ -414,16 +432,9 @@ func (l logicalSwitches) updateSegmentPick(ctx context.Context, st logicalPickSt
 	}
 	picked := next != nil
 	if next == nil {
-		cfg := l.s.settings(ctx)
-		main, purposeMachine := cfg.Main != "" && session == cfg.Main && l.s.sameConversationMachine(session, cfg.mainRouteMachine(), c.MachineID), c.MachineID
-		if main {
-			purposeMachine = cfg.mainRouteMachine()
-		}
-		follows := main || l.s.supervisionRoleOf(ctx, session).IsLeader() || l.s.isBackground(ctx, session) || l.s.isTaskConversation(ctx, c.MachineID, session) || l.s.startedByTask(session) || l.s.models().FollowsDefaults(ctx, c.MachineID, session) || models.FollowDefaultsReset(ctx)
-		r := l.s.models().ResetLogicalPick(ctx, l.s.conversationModelPurpose(ctx, purposeMachine, session), follows, c.MachineID, a.MachineID, a.Launcher, a.Engine, route.Runtime, route.Channel, func(launcher string) (string, error) {
-			t, err := l.s.logicalTarget(ctx, a.MachineID, launcher)
-			return t.Engine, err
-		})
+		follows, purpose := l.s.followsDefault(ctx, c.MachineID, session)
+		follows = follows || models.FollowDefaultsReset(ctx)
+		r := l.s.models().ResetLogicalPick(ctx, purpose, follows, c.MachineID, a.MachineID, a.Launcher, a.Engine, route.Runtime, route.Channel, l.s.segmentEngine(ctx, a.MachineID))
 		if models.RemovedLauncherPrune(ctx) && !follows && r.Launcher == a.Launcher {
 			return true, nil
 		}
@@ -1554,28 +1565,16 @@ func (s *Service) drainLogicalInput(ctx context.Context, st logicalhistory.Logic
 		return err
 	}
 	if a.Ordinal > 1 {
-		// Execution choices were resolved against the source when this input was
-		// queued. Only its content/provenance travels; the activated target owns
-		// launcher/model/permission and process-specific configuration.
-		for _, key := range []string{"launcher", "model", "effort", "permission_mode", "config_dir", "model_fingerprint", "proc_fingerprint", "runtime", "external", "exec"} {
-			delete(queued.Params, key)
-		}
-		queued.Params["launcher"], queued.Params["model"], queued.Params["effort"], queued.Params["permission_mode"] = a.Launcher, a.Model, a.Effort, a.PermissionMode
 		route := c.Route(a.ID)
-		s.withSwitchExec(ctx, queued.Params, logicalSwitchRequest{Runtime: route.Runtime, Channel: route.Channel, Model: a.Model, Effort: a.Effort})
-		// Fingerprinted like the preparation and a direct send: a choice that no longer checks goes on as before
-		// rather than holding the queue.
-		if a.Model == "" && !proto.IsExternalLauncher(a.Launcher) {
-			delete(queued.Params, "model")
-			purpose := s.conversationModelPurpose(ctx, c.MachineID, c.SessionID)
-			if err := models.PreservePermissionMode(queued.Params, func() error { return s.models().ApplyModel(ctx, purpose, queued.Params) }); err != nil {
+		pick := models.ModelPick{Launcher: a.Launcher, Runtime: route.Runtime, Channel: route.Channel, Model: a.Model, Effort: a.Effort}
+		follows, purpose := s.followsDefault(ctx, c.MachineID, c.SessionID)
+		follows = follows && !s.schedule().KeepsFollowupModel(ctx, c.MachineID, c.SessionID, queued.Params)
+		if s.models().QueuedSegmentSend(ctx, purpose, c.MachineID, c.SessionID, a.MachineID, pick, a.Engine, a.PermissionMode, follows, queued.Params, s.segmentEngine(ctx, a.MachineID)) {
+			s.withSwitchExec(ctx, queued.Params, logicalSwitchRequest{Runtime: route.Runtime, Channel: route.Channel, Model: a.Model, Effort: a.Effort})
+			// Fingerprinted like the preparation and a direct send.
+			if err := s.fingerprintSegmentTurn(ctx, queued.Params); err != nil {
 				s.logf("[%s] %s: queued input's segment model: %v", c.MachineID, short(c.SessionID), err)
 			}
-			if _, set := queued.Params["model"]; !set {
-				queued.Params["model"] = ""
-			}
-		} else if err := s.fingerprintSegmentTurn(ctx, queued.Params); err != nil {
-			s.logf("[%s] %s: queued input's segment model: %v", c.MachineID, short(c.SessionID), err)
 		}
 		s.putSegmentProcessPolicies(ctx, c, queued.Params, h.Clear)
 		// The active segment's mode is inherited state, not the queued caller's explicit choice. A Claude segment uses

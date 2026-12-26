@@ -221,17 +221,19 @@ type Devices struct {
 	ownMu   sync.Mutex
 	ownSaid string // the last trouble keeping the list said (ownMu)
 	// ownHeld: the list running is the own list, held as its own in manager.json (reported: States.OwnList).
-	ownHeld bool
-	ownWait time.Duration // ownListWait as New found it
+	ownHeld   bool
+	ownWait   time.Duration // ownListWait as New found it
+	noteStall time.Duration // for this instance only, set before any notes are queued
 	// ready is closed once the machines of the first config are made (the hub's, or the own list's: ownlist.go):
 	// nothing is reported before (an empty list would have the hub forget them). The hello's config is taken before
 	// BusUp reports, so the hub is reported its own list.
-	ready     chan struct{}
-	readyOnce sync.Once
-	ctx       context.Context
-	entries   []*Machine // hub.json's, in order
-	byID      map[string]*Machine
-	warm      *savedWarm // taken at start, for the machines when they come
+	ready       chan struct{}
+	readyOnce   sync.Once
+	ctx         context.Context
+	entries     []*Machine // hub.json's, in order
+	byID        map[string]*Machine
+	warm        *savedWarm    // taken at start, for the machines when they come
+	sessionsSeq atomic.Uint64 // monotonic version bumped on machine session/connection state changes
 
 	fleet fleet
 	// fleetUpdates: the automatic node updates waiting for their turn, one machine at a time (fleet_updates.go).
@@ -595,6 +597,9 @@ func (d *Devices) startMachines(ctx context.Context) {
 	}
 	d.entries = keep
 	d.mu.Unlock()
+	if len(started) > 0 || len(gone) > 0 || len(replaced) > 0 {
+		d.bumpSessionsSeq()
+	}
 	d.netCutBeforeStop(gone, replaced)
 	for _, m := range gone {
 		d.logf("[%s] no longer in the list: let go", m.cfg.ID)
@@ -1353,8 +1358,38 @@ func (d *Devices) CurrentConnectionListComplete(id string) bool {
 	return m.currentConnectionListCompleteLocked(time.Now())
 }
 
+// CurrentConnectionState reports whether id exists in d, whether its current live
+// connection outside warm/reload grace has completed at least one sessions.list, and
+// whether its latest accepted session list is complete, using one lock acquisition
+// without cloning sessions.
+func (d *Devices) CurrentConnectionState(id string) (found, listed, complete bool) {
+	m := d.machineByID(id)
+	if m == nil {
+		return false, false, false
+	}
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return true, m.currentConnectionListedLocked(now), m.currentConnectionListCompleteLocked(now)
+}
+
 // Has reports whether id is one of the machines (an entry another one absorbed included).
 func (d *Devices) Has(id string) bool { return d.machineByID(id) != nil }
+
+// FleetSessionsVersion returns a monotonic version counter advanced whenever any
+// machine's session list, revisions, or connection completeness state changes.
+func (d *Devices) FleetSessionsVersion() uint64 {
+	if d == nil {
+		return 0
+	}
+	return d.sessionsSeq.Load() + 1
+}
+
+func (d *Devices) bumpSessionsSeq() {
+	if d != nil {
+		d.sessionsSeq.Add(1)
+	}
+}
 
 // NodeAnnounced reports whether machine id's node is connected and announced capability in its handshake, never
 // assumed for an older node: the assistant checks secret_env before it shows a hand-off card.

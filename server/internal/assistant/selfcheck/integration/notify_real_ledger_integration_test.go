@@ -21,12 +21,12 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/hub"
 	"github.com/nwverse/persona/server/internal/update"
 )
@@ -42,32 +42,6 @@ const (
 func hashRealToken(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
-}
-
-// ownRealDatabase creates a disposable isolated database for one real integration fixture; the shared test
-// database is refused so schema changes and failures in one test never touch another.
-func ownRealDatabase(t *testing.T, baseDSN string) string {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	dsn, drop, err := dbtest.Own(ctx, baseDSN)
-	if err != nil {
-		t.Fatalf("create isolated database: %v", err)
-	}
-	t.Cleanup(drop)
-	if dsn == baseDSN {
-		t.Skipf("isolated PostgreSQL database requires CREATEDB on the %s role; dbtest.Own fell back to the shared database", dbtest.Env)
-	}
-	return dsn
-}
-
-func requireRealPostgres(t *testing.T) string {
-	t.Helper()
-	base := os.Getenv(dbtest.Env)
-	if base == "" {
-		t.Skip(dbtest.Env + " not set")
-	}
-	return base
 }
 
 func freeLoopbackAddr(t *testing.T) string {
@@ -107,9 +81,14 @@ type realHubProc struct {
 	ownerTo string
 }
 
-func newRealHubProc(t *testing.T, baseDSN string, machines []map[string]any, seed func(context.Context, *db.DB)) *realHubProc {
+func newRealHubProc(t *testing.T, machines []map[string]any, seed func(context.Context, *db.DB)) *realHubProc {
 	t.Helper()
-	dsn := ownRealDatabase(t, baseDSN)
+	return newRealHubProcOn(t, pooltest.Migrated(t, db.HubSet, false), machines, seed)
+}
+
+// newRealHubProcOn is newRealHubProc on the Hub database dsn.
+func newRealHubProcOn(t *testing.T, dsn string, machines []map[string]any, seed func(context.Context, *db.DB)) *realHubProc {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	store, err := db.Open(ctx, dsn, db.HubSet)
@@ -450,12 +429,11 @@ func queueNotifyWhileHubAway(t *testing.T, d *db.DB, id, token, session, title s
 // persists the terminal receipt before its card-ledger write fails, then the Hub restarts without any handover
 // receipt and the manager settles locally without querying the Hub again.
 func TestRealHubManagerPostgresLedgerFailureThenHubRestartSettlesLocallyOnce(t *testing.T) {
-	baseDSN := requireRealPostgres(t)
-	hubProc := newRealHubProc(t, baseDSN, nil, func(ctx context.Context, d *db.DB) {
+	hubProc := newRealHubProc(t, nil, func(ctx context.Context, d *db.DB) {
 		seedRealBusIdentity(ctx, d, realManagerID, realManagerToken)
 		seedRealGradingAllowsP1(ctx, d)
 	})
-	managerDSN := ownRealDatabase(t, baseDSN)
+	managerDSN := pooltest.Migrated(t, db.ManagerSet, false)
 	managerDB, err := db.Open(context.Background(), managerDSN, db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)
@@ -517,12 +495,11 @@ func TestRealHubManagerPostgresLedgerFailureThenHubRestartSettlesLocallyOnce(t *
 // transient database read failure while recalling it must return a retryable error rather than Unknown+Done. The
 // manager keeps the queued item, and once the receipt column is readable again it settles exactly once.
 func TestRealHubTransientReceiptReadFailureKeepsQueuedNotification(t *testing.T) {
-	baseDSN := requireRealPostgres(t)
-	hubProc := newRealHubProc(t, baseDSN, nil, func(ctx context.Context, d *db.DB) {
+	hubProc := newRealHubProcOn(t, pooltest.Migrated(t, db.HubSet, true), nil, func(ctx context.Context, d *db.DB) {
 		seedRealBusIdentity(ctx, d, realManagerID, realManagerToken)
 		seedRealGradingAllowsP1(ctx, d)
 	})
-	managerDSN := ownRealDatabase(t, baseDSN)
+	managerDSN := pooltest.Migrated(t, db.ManagerSet, false)
 	managerDB, err := db.Open(context.Background(), managerDSN, db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)
@@ -565,7 +542,7 @@ func TestRealHubTransientReceiptReadFailureKeepsQueuedNotification(t *testing.T)
 		t.Fatal(err)
 	}
 	mgr.stop()
-	directDSN := ownRealDatabase(t, baseDSN)
+	directDSN := pooltest.Migrated(t, db.ManagerSet, false)
 	directDB, err := db.Open(context.Background(), directDSN, db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)
@@ -615,12 +592,11 @@ func TestRealHubTransientReceiptReadFailureKeepsQueuedNotification(t *testing.T)
 // Real production Hub + real Manager + isolated PostgreSQL: a corrupt handed_over.result row is treated as a missing
 // receipt (Unknown), logged, and must not block the rest of the outbox batch from replaying and settling.
 func TestRealHubCorruptReceiptDoesNotBlockOutboxBatchReplay(t *testing.T) {
-	baseDSN := requireRealPostgres(t)
-	hubProc := newRealHubProc(t, baseDSN, nil, func(ctx context.Context, d *db.DB) {
+	hubProc := newRealHubProc(t, nil, func(ctx context.Context, d *db.DB) {
 		seedRealBusIdentity(ctx, d, realManagerID, realManagerToken)
 		seedRealGradingAllowsP1(ctx, d)
 	})
-	managerDSN := ownRealDatabase(t, baseDSN)
+	managerDSN := pooltest.Migrated(t, db.ManagerSet, false)
 	managerDB, err := db.Open(context.Background(), managerDSN, db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)
@@ -679,16 +655,15 @@ func TestRealHubCorruptReceiptDoesNotBlockOutboxBatchReplay(t *testing.T) {
 // UnverifiedP0Held to every manager and consumes the marker for every manager, so an unverified P0 does not ring
 // and is counted only as Held in category 0.
 func TestRealHubNonDefaultManagerUnverifiedP0Held(t *testing.T) {
-	baseDSN := requireRealPostgres(t)
 	machines := []map[string]any{{"id": "m1", "name": "m1", "kind": "link"}}
-	hubProc := newRealHubProc(t, baseDSN, machines, func(ctx context.Context, d *db.DB) {
+	hubProc := newRealHubProc(t, machines, func(ctx context.Context, d *db.DB) {
 		seedRealBusIdentity(ctx, d, realOtherManagerID, realManagerBToken)
 		seedRealGradingAllowsP1(ctx, d)
 		if err := d.PutSetting(ctx, "managers.machines", map[string]string{"m1": realOtherManagerID}); err != nil {
 			panic(err)
 		}
 	})
-	managerDSN := ownRealDatabase(t, baseDSN)
+	managerDSN := pooltest.Migrated(t, db.ManagerSet, false)
 	managerDB, err := db.Open(context.Background(), managerDSN, db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)

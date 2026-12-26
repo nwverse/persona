@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -58,7 +59,7 @@ func mustDecodeDocPrepareResp(t *testing.T, res proto.ToolResult) docPrepareTool
 func TestOutboundDocPrepareDomainNeutralAndModeOffHidden(t *testing.T) {
 	sh := newStubHost(t)
 	host := &docToolTestHost{docBriefStubHost: &docBriefStubHost{stubHost: sh, docBriefMode: outboundcompose.ModeOff}}
-	comp := New(host)
+	comp := New(host, WithDocPolicy(host))
 
 	// Redline #5: ModeOff hides outbound_doc_prepare completely and rejects calls.
 	if tools := comp.DocPrepareTools(t.Context()); len(tools) != 0 {
@@ -151,6 +152,7 @@ func TestOutboundDocPrepareAllDegradedBranchesIssueValidActionID(t *testing.T) {
 			outboundreceipt.WithBreakerProbeTTL(30*time.Second),
 		)
 		opts := []ComponentOption{
+			WithDocPolicy(host),
 			WithClock(func() time.Time { return now }),
 			WithActionLedger(ledger),
 		}
@@ -275,7 +277,7 @@ func TestOutboundDocPrepareAllDegradedBranchesIssueValidActionID(t *testing.T) {
 	if !ledgerHO.AllowPaidGeneration(probeID, nowHO) || ledgerHO.BreakerState() != outboundreceipt.BreakerHalfOpen {
 		t.Fatalf("expected BreakerHalfOpen with probe in flight, got %s", ledgerHO.BreakerState())
 	}
-	compHO := New(hostHO, WithClock(func() time.Time { return nowHO }), WithActionLedger(ledgerHO), WithCompleter(okCompleter))
+	compHO := New(hostHO, WithDocPolicy(hostHO), WithClock(func() time.Time { return nowHO }), WithActionLedger(ledgerHO), WithCompleter(okCompleter))
 	respHO := mustDecodeDocPrepareResp(t, compHO.CallDocPrepareTool(t.Context(), "m1", "s1", rawCreate))
 	if respHO.Applied || respHO.Status != "degraded" {
 		t.Fatalf("BreakerHalfOpen mismatch: %+v", respHO)
@@ -351,7 +353,7 @@ func TestOutboundDocPreparePhase2ReadbackAndMultiBlockReuseAudit(t *testing.T) {
 		), nil
 	}}
 	ledger := outboundreceipt.NewActionLedger(outboundreceipt.WithLedgerClock(func() time.Time { return now }))
-	comp := New(host, WithClock(func() time.Time { return now }), WithActionLedger(ledger), WithCompleter(completer))
+	comp := New(host, WithDocPolicy(host), WithClock(func() time.Time { return now }), WithActionLedger(ledger), WithCompleter(completer))
 
 	// Phase 1: prepare document (create) -> issues action_id.
 	rawPrepare, _ := json.Marshal(map[string]any{
@@ -598,11 +600,13 @@ func TestOutboundDocPreparePhase2ReadbackAndMultiBlockReuseAudit(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var subCalls atomic.Int32
+			subHost := &docToolTestHost{
+				docBriefStubHost: &docBriefStubHost{stubHost: newStubHost(t), docBriefMode: tc.mode},
+				sessionPrivate:   func(_, _, _ string) bool { return tc.sessionPrivate },
+			}
 			subComp := New(
-				&docToolTestHost{
-					docBriefStubHost: &docBriefStubHost{stubHost: newStubHost(t), docBriefMode: tc.mode},
-					sessionPrivate:   func(_, _, _ string) bool { return tc.sessionPrivate },
-				},
+				subHost,
+				WithDocPolicy(subHost),
 				WithClock(func() time.Time { return now }),
 				WithActionLedger(outboundreceipt.NewActionLedger(outboundreceipt.WithLedgerClock(func() time.Time { return now }))),
 				WithCompleter(&funcCompleter{fn: func(context.Context, outboundcompose.CompletionRequest) (outboundcompose.CompletionResponse, error) {
@@ -682,7 +686,7 @@ func TestOutboundDocPreparePrivacyGateHashFoldingAndShadowMultiBlock(t *testing.
 				return session == "sess-restricted-no-todo"
 			},
 		}
-		comp := New(host, WithClock(func() time.Time { return now }), WithCompleter(completer))
+		comp := New(host, WithDocPolicy(host), WithClock(func() time.Time { return now }), WithCompleter(completer))
 
 		// (a) Restricted session with NO active Todo.
 		rawRestricted, _ := json.Marshal(map[string]any{
@@ -742,7 +746,7 @@ func TestOutboundDocPreparePrivacyGateHashFoldingAndShadowMultiBlock(t *testing.
 		sh.telemetryDir = t.TempDir()
 		host := &docToolTestHost{docBriefStubHost: &docBriefStubHost{stubHost: sh, docBriefMode: outboundcompose.ModeEnforce}}
 		ledger := outboundreceipt.NewActionLedger(outboundreceipt.WithLedgerClock(func() time.Time { return now }))
-		comp := New(host, WithClock(func() time.Time { return now }), WithActionLedger(ledger))
+		comp := New(host, WithDocPolicy(host), WithClock(func() time.Time { return now }), WithActionLedger(ledger))
 
 		rawPrep, _ := json.Marshal(map[string]any{
 			"title":     "Legacy Alias Doc",
@@ -792,7 +796,7 @@ func TestOutboundDocPreparePrivacyGateHashFoldingAndShadowMultiBlock(t *testing.
 			return outboundcompose.NewCompletionResponse(`{"text":"## Shadow Brief\n\nConcise summary."}`, false, "doc-model", 60, 20), nil
 		}}
 		ledger := outboundreceipt.NewActionLedger(outboundreceipt.WithLedgerClock(func() time.Time { return now }))
-		comp := New(host, WithClock(func() time.Time { return now }), WithActionLedger(ledger), WithCompleter(completer))
+		comp := New(host, WithDocPolicy(host), WithClock(func() time.Time { return now }), WithActionLedger(ledger), WithCompleter(completer))
 
 		rawPrep, _ := json.Marshal(map[string]any{
 			"title":     "Shadow Spec",
@@ -819,6 +823,89 @@ func TestOutboundDocPreparePrivacyGateHashFoldingAndShadowMultiBlock(t *testing.
 		if snap.TotalEligibleExternal() != 1 || snap.CoveredCount() != 0 || snap.UncoveredBypassCount() != 0 {
 			t.Fatalf("ModeShadow 3-block snapshot = (total=%d covered=%d bypass=%d), want (1, 0, 0)",
 				snap.TotalEligibleExternal(), snap.CoveredCount(), snap.UncoveredBypassCount())
+		}
+	})
+}
+
+// TestDocPolicyPortExplicitContractAndPrivacyRace verifies that DocBriefMode and DocPreparePrivate are consulted only
+// via the explicit WithDocPolicy option (never via implicit Host type assertions), fail closed to ModeOff when
+// omitted, and stay race-safe under concurrent privacy-gated tool calls.
+func TestDocPolicyPortExplicitContractAndPrivacyRace(t *testing.T) {
+	now := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+	rawReq, _ := json.Marshal(map[string]any{
+		"title":     "Quarterly Review",
+		"raw_body":  "# Quarterly Review\n\nDetailed proposal draft describing service latency targets and rollout verification across regional clusters so eligibility passes cleanly.",
+		"purpose":   "proposal_review",
+		"operation": "create",
+	})
+
+	t.Run("omitting WithDocPolicy fails closed to ModeOff", func(t *testing.T) {
+		var calls atomic.Int32
+		sh := newStubHost(t)
+		sh.telemetryDir = t.TempDir()
+		host := &docToolTestHost{
+			docBriefStubHost: &docBriefStubHost{stubHost: sh, docBriefMode: outboundcompose.ModeEnforce},
+		}
+		// Intentionally omit WithDocPolicy even though host implements DocPolicyPort.
+		comp := New(host, WithClock(func() time.Time { return now }), WithCompleter(&funcCompleter{
+			fn: func(context.Context, outboundcompose.CompletionRequest) (outboundcompose.CompletionResponse, error) {
+				calls.Add(1)
+				return outboundcompose.NewCompletionResponse(`{"text":"should never run"}`, false, "doc-m", 10, 10), nil
+			},
+		}))
+		if tools := comp.DocPrepareTools(t.Context()); len(tools) != 0 {
+			t.Fatalf("without WithDocPolicy, DocPrepareTools = %v, want nil", tools)
+		}
+		if res := comp.CallDocPrepareTool(t.Context(), "m1", "s1", rawReq); !res.IsError {
+			t.Fatalf("without WithDocPolicy, CallDocPrepareTool must refuse, got %+v", res)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("without WithDocPolicy, LLM calls = %d, want 0", calls.Load())
+		}
+	})
+
+	t.Run("explicit WithDocPolicy enforces privacy gate concurrently under race", func(t *testing.T) {
+		var calls atomic.Int32
+		sh := newStubHost(t)
+		sh.telemetryDir = t.TempDir()
+		host := &docToolTestHost{
+			docBriefStubHost: &docBriefStubHost{stubHost: sh, docBriefMode: outboundcompose.ModeEnforce},
+			sessionPrivate: func(_, session, _ string) bool {
+				return session == "sess-private"
+			},
+		}
+		comp := New(host, WithDocPolicy(host), WithClock(func() time.Time { return now }), WithCompleter(&funcCompleter{
+			fn: func(context.Context, outboundcompose.CompletionRequest) (outboundcompose.CompletionResponse, error) {
+				calls.Add(1)
+				return outboundcompose.NewCompletionResponse(`{"text":"should never run"}`, false, "doc-m", 10, 10), nil
+			},
+		}))
+		var wg sync.WaitGroup
+		errs := make(chan error, 4)
+		for range 4 {
+			wg.Go(func() {
+				res := comp.CallDocPrepareTool(t.Context(), "m1", "sess-private", rawReq)
+				if res.IsError || len(res.Content) == 0 {
+					errs <- errors.New("unexpected tool error on private doc prepare")
+					return
+				}
+				var out docPrepareToolResponse
+				if err := json.Unmarshal([]byte(res.Content[0].Text), &out); err != nil {
+					errs <- err
+					return
+				}
+				if out.Applied {
+					errs <- errors.New("private session reached compose")
+				}
+			})
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("concurrent privacy gate violation: %v", err)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("privacy-gated concurrent calls burned %d LLM calls, want 0", calls.Load())
 		}
 	})
 }

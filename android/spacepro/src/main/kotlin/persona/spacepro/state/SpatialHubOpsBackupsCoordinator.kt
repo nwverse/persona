@@ -40,6 +40,14 @@ class SpatialHubOpsBackupsCoordinator(
         }
     }
 
+    fun onHubUpdateStatus(status: persona.core.contracts.api.HubUpdateStatus) {
+        val hubGen = hubGenerationProvider()
+        synchronized(stateLock) {
+            syncGenLocked(hubGen)
+            _state.value = SpatialHubOpsBackupsReducer.applyUpdateStatus(_state.value, hubGen, status)
+        }
+    }
+
     fun dismissError() {
         synchronized(stateLock) {
             _state.value = _state.value.copy(errorKey = null, errorDetail = null)
@@ -104,7 +112,6 @@ class SpatialHubOpsBackupsCoordinator(
                     }
                     return
                 }
-                explorerSeq += 1L
                 _state.value = SpatialHubOpsBackupsReducer.applyLoaded(
                     _state.value,
                     hubGen,
@@ -178,6 +185,8 @@ class SpatialHubOpsBackupsCoordinator(
             val entries = withContext(ioDispatcher) { opsApi.backupEntries(backupId, path) }
             synchronized(stateLock) {
                 if (hubGen != hubGenerationProvider() || seq != explorerSeq) return false
+                // Guard against resurrecting a backup ID deleted by a concurrent refresh.
+                if (_state.value.loaded && _state.value.backups.none { it.id == backupId }) return false
                 _state.value = _state.value.copy(
                     activeBackupId = backupId,
                     activeBackupEntries = entries,
@@ -221,6 +230,10 @@ class SpatialHubOpsBackupsCoordinator(
         val hubGen = hubGenerationProvider()
         if (!SpatialHubOpsBackupsPolicy.isValidRetain(retain)) {
             recordLocalError(hubGen, SpatialHubOpsBackupsPolicy.ERROR_INVALID_RETAIN)
+            return false
+        }
+        if (SpatialHubOpsBackupsPolicy.hasInvalidDirectory(directory)) {
+            recordLocalError(hubGen, SpatialHubOpsBackupsPolicy.ERROR_INVALID_DIRECTORY)
             return false
         }
         val opsApi = opsApiProvider() ?: run {
