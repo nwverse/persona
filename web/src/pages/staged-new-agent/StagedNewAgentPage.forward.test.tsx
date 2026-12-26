@@ -278,18 +278,35 @@ describe("the computer Auto picks", () => {
     expect(q('[data-testid="new-agent-machine-rec-switch"]')).toBeNull(); // nor beside a start that can go
   });
 
-  it("keeps the permission mode shown here, not the one the next computer remembers", async () => {
-    follows = "claude";
-    offers = { tower: [], mini: ["claude"], studio: ["claude"] };
-    localStorage.setItem("new.mode.tower", "plan");
-    localStorage.setItem("new.mode.mini", "bypassPermissions");
-    state.machines = state.machines.map((m) => (m.id === "tower" ? { ...m, online: false } : m));
+  it.each([true, false])("takes a permission mode chosen on the page along, not one this computer only remembers (chosen %s)", async (chosen) => {
+    blocksAgy = true;
+    localStorage.setItem("new.mode.tower", "bypassPermissions");
+    localStorage.setItem("new.mode.mini", "acceptEdits");
     await open({ machineId: "tower" });
-    expect(problem()?.textContent).toContain(t("newagent.start_blocked_machine_offline"));
+    await vi.waitFor(async () => { await flush(); expect(problem()).not.toBeNull(); });
+    const chip = () => q<HTMLButtonElement>('[data-testid="new-agent-permission-trigger"]')!;
+    expect(chip().textContent).toContain(modeTitle("bypassPermissions"));
+    if (chosen) {
+      act(() => chip().click());
+      act(() => [...document.body.querySelectorAll<HTMLElement>('[role="radio"]')].find((row) => row.textContent?.includes(modeTitle("plan")))!.click());
+      expect(chip().textContent).toContain(modeTitle("plan"));
+    }
     await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-machine-rec-switch"]')!.click());
-    await vi.waitFor(async () => { await flush(); expect(q('[data-testid="new-agent-permission-trigger"]')).not.toBeNull(); });
+    await vi.waitFor(async () => { await flush(); expect(problem()).toBeNull(); });
     expect(computer()).toContain("Mini");
-    expect(q('[data-testid="new-agent-permission-trigger"]')?.textContent).toContain(modeTitle("plan"));
+    expect(chip().textContent).toContain(modeTitle(chosen ? "plan" : "acceptEdits"));
+  });
+
+  it("offers no computer beside a start on a route picked by hand that runs here", async () => {
+    blocksAgy = true;
+    offers.tower = ["claude", "agy"];
+    bestFor = { agy: "mini" };
+    await open({ machineId: "tower" });
+    await vi.waitFor(async () => { await flush(); expect(problem()).not.toBeNull(); });
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-other-ways"]')!.click());
+    await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-way-0"]')!.click());
+    await vi.waitFor(async () => { await flush(); expect(problem()).toBeNull(); });
+    expect(q('[data-testid="new-agent-machine-recommendation"]')).toBeNull();
   });
 
   it("says nothing of an engine for a launcher that is an account's or the owner's own", async () => {

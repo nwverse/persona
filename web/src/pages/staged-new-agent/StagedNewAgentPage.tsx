@@ -225,6 +225,7 @@ export function StagedNewAgentPage({
   const [defaultOpens, setDefaultOpens] = useState<DefaultOpens | undefined>();
   const presetModeRestore = useRef<{ mode: string; providerMode: string } | null>(null);
   const chooseMode = (next: string) => {
+    modeChosen.current = true;
     holdAuto();
     presetModeRestore.current = null;
     setMode(next);
@@ -330,7 +331,9 @@ export function StagedNewAgentPage({
   const changedByHand = useRef(false);
   /** An Antigravity account was picked by hand: a move to another computer asks for one there. */
   const pickedAccount = useRef(isAgyAccount(preset?.launcher));
-  /** The permission mode a move the page offers takes along, whatever the next computer remembers. */
+  /** A permission mode was chosen on this page: a move the page offers takes it along, whatever the next computer
+   *  remembers. One that only this computer remembers stays here. */
+  const modeChosen = useRef(false);
   const modeCarry = useRef<string | null>(null);
   /** Something was chosen for this computer: Auto, whose answer can take seconds, no longer leaves it. */
   const holdAuto = () => { if (autoMachine) setAutoStaysOn(mid); };
@@ -777,6 +780,7 @@ export function StagedNewAgentPage({
       followFilled("");
     }
     setMode(card?.agent_type === "claude" ? card.mode : modeCarry.current ?? localStorage.getItem(`new.mode.${mid}`) ?? "");
+    modeChosen.current = modeCarry.current !== null;
     modeCarry.current = null;
     setCwdFor(mid);
     setDirsSettledFor("");
@@ -1361,7 +1365,7 @@ export function StagedNewAgentPage({
   const waysHere = blocked ? execBlock?.alternatives ?? [] : [];
   const answered = dispatchState.status === "ready";
   // the model is named as what can't run, unless one of the other ways runs it
-  const lostModel = waysHere.some((way) => (way.model ?? model) === startEffectiveModel) ? "" : startEffectiveModel;
+  const lostModel = explicitRoute && !model || waysHere.some((way) => (way.model ?? model) === startEffectiveModel) ? "" : startEffectiveModel;
   const blockReason = blocked && execBlock ? blockedText(executionCatalog, execBlock, mid, lostModel) : startBlockerText;
   const nowhere = Boolean(blocked && answered && answeredEngine) && execBlock?.reasons?.[0]?.code === "runtime_not_ready" && foundNowhere(dispatchRecs, 2);
   const problemReason = nowhere ? t("newagent.found_nowhere_else", { reason: blockReason }) : blockReason;
@@ -1370,12 +1374,12 @@ export function StagedNewAgentPage({
     const p = pickOfSpec(spec);
     pickModel({ ...p, model: p.model ?? "", effort: p.effort ?? "" });
   };
-  /** The page's own offer. It keeps the permission mode shown here. From a computer without any Antigravity account none
+  /** The page's own offer. It keeps a permission mode chosen here. From a computer without any Antigravity account none
    *  is left behind, so the next computer opens as it does by itself, unless an account was picked on the way here. */
   const useBestComputer = () => {
     if (workspacePicked) clearWorkspace();
     resetDriveChoices();
-    modeCarry.current = mode;
+    modeCarry.current = modeChosen.current ? mode : null;
     setMid(AUTO_MACHINE);
     changedByHand.current = pickedAccount.current || launchersOf !== mid || launchers.some((l) => isAgyAccount(l.name));
   };
@@ -2141,12 +2145,12 @@ export function StagedNewAgentPage({
             )}
           </div>
 
-          {showMachineRecommendation && (!cannotRun || dispatchState.status === "error") && (askedForThis || bestMachineId && !lacksLauncher(selectedRec)) && (
+          {showMachineRecommendation && (!cannotRun || dispatchState.status === "error") && (askedForThis || selectedRec?.eligible === false && !lacksLauncher(selectedRec)) && (
             <MachineRecommendationStrip
               dispatchState={dispatchState}
               showAutoChoice={showAutoChoice}
               autoMachine={autoMachine}
-              autoTargetId={bestMachineId}
+              autoTargetId={askedForThis ? bestMachineId : mid}
               autoTargetName={resolveAutoMachineName(bestMachineId, undefined, dispatchRecs, machines)}
               mid={mid}
               selectedRec={selectedRec}
