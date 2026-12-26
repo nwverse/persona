@@ -10,6 +10,9 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 )
 
+// InfoTimeout is how long a contribution may take to answer its info.
+const InfoTimeout = 3 * time.Second
+
 const (
 	// readinessFresh is how old an answer may be before a page's read asks again.
 	readinessFresh = 30 * time.Second
@@ -24,36 +27,49 @@ const (
 
 // Choice is a contribution the owner chose.
 type Choice struct {
-	Key    string // tells it from another choice: the contribution, with the installation it is pinned to
-	Ref    string // the contribution, as Transcribers takes it
-	Chosen bool   // it may transcribe: it is still the installation the owner named
+	key    string
+	ref    string
+	chosen bool
 }
 
-// Choices are the owner's two. Dictation that names no contribution of its own has the meetings' choice.
-type Choices struct{ Meetings, Dictation Choice }
+// NewChoice is contribution ref, as Transcribers takes it. key tells it from another choice: the contribution, with the
+// installation it is pinned to. chosen is whether it may transcribe: it is still the installation the owner named.
+func NewChoice(key, ref string, chosen bool) Choice {
+	return Choice{key: key, ref: ref, chosen: chosen}
+}
 
-func (c Choices) dictationFollows() bool { return c.Dictation.Key == c.Meetings.Key }
+// Choices are the owner's two.
+type Choices struct{ meetings, dictation Choice }
+
+// NewChoices are the choices for meetings and for dictation. Dictation that names no contribution of its own has the
+// meetings' choice.
+func NewChoices(meetings, dictation Choice) Choices {
+	return Choices{meetings: meetings, dictation: dictation}
+}
+
+func (c Choices) dictationFollows() bool { return c.dictation.key == c.meetings.key }
 
 // dictationAlone is dictation's contribution, or while it follows the meetings' choice none, with a key no choice has: when
 // the two part, what was cached meanwhile is of another choice.
 func (c Choices) dictationAlone() Choice {
 	if c.dictationFollows() {
-		return Choice{Key: "follows"}
+		return Choice{key: "follows"}
 	}
-	return c.Dictation
+	return c.dictation
 }
 
-// Source is what Ready takes from the assistant. Each func is called at each use.
+// Source is what Ready takes from the assistant.
 type Source struct {
-	Transcribers func() Transcribers
-	// Choices are the owner's now; false while the settings cannot be read.
-	Choices func(ctx context.Context) (Choices, bool)
-	// Recording is whether the recording extension runs.
-	Recording func() bool
-	// Timeout is how long a contribution may take to answer.
-	Timeout time.Duration
-	// Tell has the open pages read the assistant again.
-	Tell func()
+	transcribers func() Transcribers
+	choices      func(ctx context.Context) (Choices, bool)
+	recording    func() bool
+	tell         func()
+}
+
+// NewSource takes the transcribers, the owner's choices (false while the settings cannot be read), whether the recording
+// extension runs, and what has the open pages read the assistant again. Each is called at each use.
+func NewSource(transcribers func() Transcribers, choices func(ctx context.Context) (Choices, bool), recording func() bool, tell func()) Source {
+	return Source{transcribers: transcribers, choices: choices, recording: recording, tell: tell}
 }
 
 // Ready is whether hub transcription can be used now: for a meeting (Meeting: the contribution chosen for meetings can
@@ -89,8 +105,8 @@ func (r *Ready) Reset() {
 
 // Choose: the owner's choices are now. Another one than an answer's drops the answer.
 func (r *Ready) Choose(now Choices) {
-	r.meetings.choose(now.Meetings.Key)
-	r.dictation.choose(now.dictationAlone().Key)
+	r.meetings.choose(now.meetings.key)
+	r.dictation.choose(now.dictationAlone().key)
 }
 
 // Loop asks when something changed and when an answer has stood long enough, until ctx ends.
@@ -106,7 +122,7 @@ func (r *Ready) Loop(ctx context.Context, src Source) {
 
 // ReadMeeting is the meeting answer for a page. The page is told when it is no longer so.
 func (r *Ready) ReadMeeting(ctx context.Context, src Source) bool {
-	if src.Recording() {
+	if src.recording() {
 		waitFor(r.meetings.look(ctx, r.meetingAsker(src)))
 	}
 	return r.shownMeeting.read(func() bool { return r.CachedMeeting(src) })
@@ -115,7 +131,7 @@ func (r *Ready) ReadMeeting(ctx context.Context, src Source) bool {
 // Read is both answers for a page whose settings hold the choices now. The page is told when one is no longer so.
 func (r *Ready) Read(ctx context.Context, src Source, now Choices) (meeting, dictation bool) {
 	var asks []<-chan struct{}
-	if src.Recording() || now.dictationFollows() {
+	if src.recording() || now.dictationFollows() {
 		asks = append(asks, r.meetings.look(ctx, r.meetingAsker(src)))
 	}
 	if !now.dictationFollows() {
@@ -127,18 +143,18 @@ func (r *Ready) Read(ctx context.Context, src Source, now Choices) (meeting, dic
 }
 
 // CachedMeeting is the meeting answer as it stands. Nothing is asked.
-func (r *Ready) CachedMeeting(src Source) bool { return src.Recording() && r.meetings.ready.Load() }
+func (r *Ready) CachedMeeting(src Source) bool { return src.recording() && r.meetings.ready.Load() }
 
 func (r *Ready) cachedDictation(now Choices) bool {
 	if now.dictationFollows() {
-		return now.Dictation.Chosen && r.meetings.ready.Load()
+		return now.dictation.chosen && r.meetings.ready.Load()
 	}
-	return now.Dictation.Chosen && r.dictation.ready.Load()
+	return now.dictation.chosen && r.dictation.ready.Load()
 }
 
 // RefreshMeeting is the meeting answer, asked first when it is not fresh and no ask is in flight.
 func (r *Ready) RefreshMeeting(ctx context.Context, src Source) bool {
-	if src.Recording() {
+	if src.recording() {
 		r.meetings.ask(ctx, r.meetingAsker(src), readinessFresh)
 	}
 	return r.CachedMeeting(src)
@@ -147,14 +163,14 @@ func (r *Ready) RefreshMeeting(ctx context.Context, src Source) bool {
 // AwaitMeeting is RefreshMeeting for something decided now: while no answer stands (none yet, or the choice just
 // changed) it waits for the ask in flight, or its own, until ctx ends.
 func (r *Ready) AwaitMeeting(ctx context.Context, src Source) bool {
-	if src.Recording() {
+	if src.recording() {
 		r.meetings.await(ctx, r.meetingAsker(src))
 	}
 	return r.CachedMeeting(src)
 }
 
 func (r *Ready) meetingAsker(src Source) asker {
-	return r.asker(src, func(now Choices) Choice { return now.Meetings })
+	return r.asker(src, func(now Choices) Choice { return now.meetings })
 }
 
 // dictationAsker asks nothing while dictation follows the meetings' choice.
@@ -164,12 +180,11 @@ func (r *Ready) dictationAsker(src Source) asker {
 
 func (r *Ready) asker(src Source, pick func(Choices) Choice) asker {
 	return asker{
-		transcribers: src.Transcribers,
+		transcribers: src.transcribers,
 		choice: func(ctx context.Context) Choice {
-			now, _ := src.Choices(ctx) // none is chosen while they cannot be read
+			now, _ := src.choices(ctx) // none is chosen while they cannot be read
 			return pick(now)
 		},
-		timeout:  src.Timeout,
 		answered: func() { r.tell(src) },
 	}
 }
@@ -177,16 +192,16 @@ func (r *Ready) asker(src Source, pick func(Choices) Choice) asker {
 // tell has the pages read again when one of them read an answer that is no longer so. It runs after every answer: also
 // one that is as before, because recording may have started or stopped since.
 func (r *Ready) tell(src Source) {
-	ctx, cancel := context.WithTimeout(context.Background(), src.Timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), InfoTimeout)
 	defer cancel()
-	now, ok := src.Choices(ctx)
+	now, ok := src.choices(ctx)
 	if !ok {
 		return // the next ask, soon after one that could not read them, looks again
 	}
 	meeting := r.shownMeeting.over(func() bool { return r.CachedMeeting(src) })
 	dictation := r.shownDictation.over(func() bool { return r.cachedDictation(now) })
 	if meeting || dictation {
-		src.Tell()
+		src.tell()
 	}
 }
 
@@ -228,7 +243,6 @@ func (s *shown) over(now func() bool) bool {
 type asker struct {
 	transcribers func() Transcribers
 	choice       func(ctx context.Context) Choice
-	timeout      time.Duration
 	answered     func() // an answer was published
 }
 
@@ -431,13 +445,13 @@ func (by asker) ask(ctx context.Context) (ready bool, choice string) {
 	if trans == nil {
 		return false, ""
 	}
-	ctx, cancel := context.WithTimeout(ctx, by.timeout)
+	ctx, cancel := context.WithTimeout(ctx, InfoTimeout)
 	defer cancel()
 	now := by.choice(ctx)
-	if !now.Chosen {
-		return false, now.Key
+	if !now.chosen {
+		return false, now.key
 	}
-	info, err := trans.TranscriptionInfo(ctx, now.Ref)
+	info, err := trans.TranscriptionInfo(ctx, now.ref)
 	return err == nil && info.Protocol == extwire.TranscriptionProtocol && info.Setup == "" &&
-		slices.Contains(info.Features, extwire.TranscriptionLive), now.Key
+		slices.Contains(info.Features, extwire.TranscriptionLive), now.key
 }

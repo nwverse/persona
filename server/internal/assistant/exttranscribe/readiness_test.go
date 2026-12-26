@@ -18,8 +18,8 @@ import (
 var (
 	usableInfo = extwire.TranscriptionInfo{Protocol: 1, Features: []string{extwire.TranscriptionLive, extwire.TranscriptionReplay}}
 	errOffline = errors.New("offline")
-	builtIn    = Choice{Key: "|", Chosen: true}
-	another    = Choice{Key: "example/text|example@1", Ref: "example/text", Chosen: true}
+	builtIn    = NewChoice("|", "", true)
+	another    = NewChoice("example/text|example@1", "example/text", true)
 )
 
 // readinessFixture is a Ready with the contributions it asks, the owner's choices, the recording extension, and how often
@@ -42,8 +42,8 @@ func newReadinessFixture() *readinessFixture {
 }
 
 func (f *readinessFixture) source() Source {
-	return Source{
-		Transcribers: func() Transcribers {
+	return NewSource(
+		func() Transcribers {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			if f.none {
@@ -51,7 +51,7 @@ func (f *readinessFixture) source() Source {
 			}
 			return f.trans
 		},
-		Choices: func(context.Context) (Choices, bool) {
+		func(context.Context) (Choices, bool) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			if f.unread {
@@ -59,13 +59,12 @@ func (f *readinessFixture) source() Source {
 			}
 			return f.choices, true
 		},
-		Recording: func() bool {
+		func() bool {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			return f.recording
 		},
-		Timeout: testInfoTimeout,
-		Tell: func() {
+		func() {
 			f.mu.Lock()
 			f.told++
 			then := f.onTell
@@ -74,7 +73,7 @@ func (f *readinessFixture) source() Source {
 				then()
 			}
 		},
-	}
+	)
 }
 
 func (f *readinessFixture) refresh(ctx context.Context) bool {
@@ -84,7 +83,7 @@ func (f *readinessFixture) refresh(ctx context.Context) bool {
 // read is a page's read of both answers.
 func (f *readinessFixture) read(ctx context.Context) (meeting, dictation bool) {
 	src := f.source()
-	now, _ := src.Choices(ctx)
+	now, _ := src.choices(ctx)
 	return f.r.Read(ctx, src, now)
 }
 
@@ -147,7 +146,7 @@ func TestReadinessTakesOnlyAContributionThatTranscribesLive(t *testing.T) {
 		{"setup", func(f *readinessFixture) { f.trans.info.Setup = extwire.TSetupLiveUpstream }, false},
 		{"protocol", func(f *readinessFixture) { f.trans.info.Protocol = 2 }, false},
 		{"no live", func(f *readinessFixture) { f.trans.info.Features = []string{extwire.TranscriptionReplay} }, false},
-		{"another installation than the one named", func(f *readinessFixture) { f.choices.Meetings.Chosen = false }, false},
+		{"another installation than the one named", func(f *readinessFixture) { f.choices.meetings.chosen = false }, false},
 		{"settings unread", func(f *readinessFixture) { f.unread = true }, false},
 		{"no transcribers", func(f *readinessFixture) { f.none = true }, false},
 		{"recording is off", func(f *readinessFixture) { f.recording = false }, false},
@@ -171,7 +170,7 @@ func TestReadinessOfMeetingsAndDictation(t *testing.T) {
 					f := newReadinessFixture()
 					f.recording = recording
 					if own {
-						f.choices.Dictation = another
+						f.choices.dictation = another
 					}
 					ctx, stop := f.loop(t)
 					defer stop()
@@ -327,7 +326,7 @@ func TestReadinessPublishesNothingOnceItsContextEnds(t *testing.T) {
 func TestReadinessReadsOfManyPagesAskOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newReadinessFixture()
-		f.choices.Dictation = another
+		f.choices.dictation = another
 		release := make(chan struct{})
 		f.trans.answer = func(string) (extwire.TranscriptionInfo, error) {
 			<-release
@@ -432,7 +431,7 @@ func TestReadinessPagesEndUpRight(t *testing.T) {
 		On    bool
 		After time.Duration
 	}
-	all := []Choice{builtIn, another, {Key: "example/text|example@0", Ref: "example/text"}} // the last: no longer installed as named
+	all := []Choice{builtIn, another, NewChoice("example/text|example@0", "example/text", false)} // the last: no longer installed as named
 	rapid.Check(t, func(rt *rapid.T) {
 		steps := rapid.SliceOfN(rapid.Custom(func(rt *rapid.T) step {
 			return step{
@@ -490,7 +489,7 @@ func TestReadinessPagesEndUpRight(t *testing.T) {
 					read(s.Which)
 				case "service":
 					f.trans.mu.Lock()
-					up[all[s.Which%2].Ref] = s.On
+					up[all[s.Which%2].ref] = s.On
 					f.trans.mu.Unlock()
 				case "changed":
 					f.r.Changed()
@@ -499,12 +498,12 @@ func TestReadinessPagesEndUpRight(t *testing.T) {
 					now, followed := f.choices, f.choices.dictationFollows()
 					f.mu.Unlock()
 					if s.Do == "meetings" {
-						now.Meetings = all[s.Which]
+						now.meetings = all[s.Which]
 					}
 					if s.Do == "dictation" {
-						now.Dictation = all[s.Which]
+						now.dictation = all[s.Which]
 					} else if followed {
-						now.Dictation = now.Meetings
+						now.dictation = now.meetings
 					}
 					f.choose(now)
 				case "recording":
@@ -521,8 +520,8 @@ func TestReadinessPagesEndUpRight(t *testing.T) {
 				pass(readinessIdle + 4*time.Second)
 			}
 			now := f.choices
-			can := func(c Choice) bool { return c.Chosen && up[c.Ref] }
-			want := seen{f.recording && can(now.Meetings), can(now.Dictation)}
+			can := func(c Choice) bool { return c.chosen && up[c.ref] }
+			want := seen{f.recording && can(now.meetings), can(now.dictation)}
 			mu.Lock()
 			for page, got := range pages {
 				if got != want {

@@ -12,8 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-const transcriptionInfoTimeout = 3 * time.Second
-
 func meetingTranscriptionDefaultOf(v Settings) string {
 	return settings.MeetingTranscriptionDefault(v.MeetingTranscriptionDefault)
 }
@@ -90,32 +88,34 @@ func (s *Service) transcriptionChoice(v Settings) string {
 // own has the meetings' one.
 func (s *Service) transcriptionChoices(v Settings) exttranscribe.Choices {
 	ref, chosen := s.transcriptionRefOf(v)
-	meetings := exttranscribe.Choice{Key: s.transcriptionChoice(v), Ref: ref, Chosen: chosen}
+	meetings := exttranscribe.NewChoice(s.transcriptionChoice(v), ref, chosen)
 	if dictationExtensionOf(v) == "" {
-		return exttranscribe.Choices{Meetings: meetings, Dictation: meetings}
+		return exttranscribe.NewChoices(meetings, meetings)
 	}
 	ref, chosen = s.dictationRefOf(v)
-	return exttranscribe.Choices{Meetings: meetings, Dictation: exttranscribe.Choice{Key: dictationChoice(v), Ref: ref, Chosen: chosen}}
+	return exttranscribe.NewChoices(meetings, exttranscribe.NewChoice(dictationChoice(v), ref, chosen))
 }
 
 // transcriptionSource is what the readiness of both is asked with (exttranscribe.Ready).
 func (s *Service) transcriptionSource() exttranscribe.Source {
-	return exttranscribe.Source{
-		Transcribers: func() exttranscribe.Transcribers { return s.trans },
-		Choices: func(ctx context.Context) (exttranscribe.Choices, bool) {
+	return exttranscribe.NewSource(
+		func() exttranscribe.Transcribers { return s.trans },
+		func(ctx context.Context) (exttranscribe.Choices, bool) {
 			v, ok := s.settingsLastGood(ctx)
 			if !ok {
 				return exttranscribe.Choices{}, false
 			}
 			return s.transcriptionChoices(v), true
 		},
-		Recording: s.recordingOn,
-		Timeout:   transcriptionInfoTimeout,
-		Tell: func() {
-			s.prefs.profileFlight.Invalidate() // the reads this leads to never join one begun before
-			broadcastSettingsChanged(s.runCtx(), s)
-		},
-	}
+		s.recordingOn,
+		s.transcriptionReadyTold,
+	)
+}
+
+// transcriptionReadyTold has the clients read the assistant again. The reads this leads to never join one begun before.
+func (s *Service) transcriptionReadyTold() {
+	s.prefs.profileFlight.Invalidate()
+	broadcastSettingsChanged(s.runCtx(), s)
 }
 
 // transcriptionReadinessChanged: the extensions' registry or the recording extension changed: the answers are asked again
@@ -143,7 +143,7 @@ func (s *Service) transcriptionReadyNow() bool {
 // transcriptionReadyAwait is transcriptionReadyNow for a mode decided now (a meeting upload): while no answer stands
 // (none yet, or the choice just changed) it waits for the ask in flight, or its own, at most an ask's time.
 func (s *Service) transcriptionReadyAwait() bool {
-	ctx, cancel := context.WithTimeout(s.runCtx(), transcriptionInfoTimeout+time.Second)
+	ctx, cancel := context.WithTimeout(s.runCtx(), exttranscribe.InfoTimeout+time.Second)
 	defer cancel()
 	return s.transcriptionReady.AwaitMeeting(ctx, s.transcriptionSource())
 }

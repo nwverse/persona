@@ -20,7 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/transcribejob"
 )
 
-// testInfoTimeout is the info's bound the tests hand to New, as the root hands its transcriptionInfoTimeout.
+// testInfoTimeout is the info's bound the tests hand to New, as the root hands InfoTimeout.
 const testInfoTimeout = 2 * time.Second
 
 // fakeHost is the transcription's Host in its tests: the platform's fake base, jobs of its own, the contributions a

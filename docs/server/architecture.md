@@ -2309,7 +2309,7 @@ freezes and the rolling-upgrade gates — is recorded in
   root makes it at each use through `s.extTranscribe()` (`extensions.go`), and `kernel/assembly` supplies its `Host`
   over `platform.Base`. The `Host` asks in its own words: the jobs, the
   contributions, and the contribution a job dials now (the meetings' choice's reference, so `Settings` stays out of
-  it). The info probe's timeout is handed to `New` from `meeting_transcription_settings.go`, and the strict params
+  it). The info probe's timeout is `InfoTimeout`, which the root hands to `New`, and the strict params
   decode is a copy of `conversations_rpc.go`'s in `shared.go`. `bus.go` reaches `Request` through the
   `transcriptionRequest` entry in `extensions.go`; `recording_host.go` and the dictation socket's Host (`sockets.go`)
   dial through the component directly. archguard's bus guard reads the

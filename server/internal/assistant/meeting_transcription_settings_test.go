@@ -252,7 +252,7 @@ func TestTranscriptionReadinessEventDetachesReadsInFlight(t *testing.T) {
 	}
 	go read()
 	<-builds
-	s.transcriptionSource().Tell()
+	s.transcriptionReadyTold()
 	go read()
 	select {
 	case <-builds:
