@@ -33,6 +33,7 @@ import persona.core.contracts.generated.UIPlacementRecommendation
 import persona.core.contracts.generated.UIPlacementRevision
 import persona.core.contracts.generated.UIPlacementScope
 import persona.core.contracts.generated.UIPlacementSetTimelinePosition
+import persona.core.contracts.generated.UIPlacementSetTimelineScene
 import persona.core.contracts.generated.UIPlacementTakeOverTimeline
 import persona.core.contracts.generated.UIPlacementTimelineBucket
 import persona.core.contracts.generated.UIPlacementTimelineCatalogEntry
@@ -159,6 +160,39 @@ class TimelinePlacementSettingsTest {
         rule.onNodeWithText("Default state").assertDoesNotExist()
         rule.onNodeWithText("Grouping").assertDoesNotExist()
         rule.onNodeWithText("Appearance").assertDoesNotExist()
+
+        // Editing a category position never submits set_timeline_scene.
+        rule.onNodeWithText("Mode changes").performClick()
+        choice("Background group").performClick()
+        rule.waitForIdle()
+
+        val patch = editor.patches.single()
+        assertTrue(patch.operations.none { it is UIPlacementSetTimelineScene })
+        val setPos = patch.operations.single() as UIPlacementSetTimelinePosition
+        assertEquals(UIPlacementTimelineClassID.ModeChange, setPos.classId)
+        assertEquals(UIPlacementTimelinePosition.Inside, setPos.position)
+    }
+
+    @Test fun emptyAndroidCatalogHidesTimelineSectionEvenWhenSceneChoicesExist() {
+        val onlyWebCatalog = timelineSnapshot(adopted = true).let { base ->
+            base.copy(
+                recommendation = base.recommendation.copy(
+                    timeline = base.recommendation.timeline!!.copy(
+                        catalog = listOf(
+                            UIPlacementTimelineCatalogEntry(
+                                classId = UIPlacementTimelineClassID.TodayBriefing,
+                                hosts = listOf("web"),
+                                defaultPosition = UIPlacementTimelinePosition.Outside,
+                            ),
+                        ),
+                    ),
+                ),
+            )
+        }
+        val editor = FakeEditor(onlyWebCatalog)
+        render(editor)
+        rule.onNodeWithText("Timeline").assertDoesNotExist()
+        assertTrue(editor.patches.isEmpty())
     }
 
     @Test fun firstEditShowsAllAssistantsNoticeAndSubmitsTakeOverFirst() {
@@ -192,13 +226,16 @@ class TimelinePlacementSettingsTest {
         assertEquals(UIPlacementTimelinePosition.Inside, setPos.position)
     }
 
-    @Test fun firstEditWithInactiveChoicesLetsUserKeepOrDiscardThem() {
+    @Test fun firstEditWithInactiveChoicesListsPositionsAndSceneOverridesAndLetsUserKeepThem() {
         val inactive = listOf(
             UIPlacementTimelineBucket(
                 scope = phone,
                 entries = listOf(
                     UIPlacementTimelineEntry(UIPlacementTimelineClassID.Supervision, UIPlacementTimelinePosition.Outside),
                 ),
+                initialDisclosure = UIPlacementTimelineDisclosure.Expanded,
+                grouping = UIPlacementTimelineGrouping.Adjacent,
+                style = UIPlacementTimelineStyle.Compact,
             ),
         )
         val editor = FakeEditor(timelineSnapshot(adopted = false, overrides = inactive))
@@ -208,12 +245,17 @@ class TimelinePlacementSettingsTest {
         rule.onNodeWithText("Mode changes").performClick()
         choice("Background group").performClick()
 
-        rule.onNodeWithText("Previously saved choices not yet active (1)").assertExists()
+        rule.onNodeWithText("Previously saved choices not yet active (4)").assertExists()
+        rule.onNodeWithText("Supervision updates: On timeline").assertExists()
+        rule.onNodeWithText("Default state: Expanded").assertExists()
+        rule.onNodeWithText("Grouping: Merge adjacent").assertExists()
+        rule.onNodeWithText("Appearance: Compact").assertExists()
         rule.onNodeWithTag("timeline-keep-inactive-row").performClick()
         rule.onNodeWithText("Apply to all assistants").performClick()
         rule.waitForIdle()
 
         val patch = editor.patches.single()
+        assertTrue(patch.operations.none { it is UIPlacementSetTimelineScene })
         val takeover = patch.operations[0] as UIPlacementTakeOverTimeline
         assertEquals(true, takeover.keepInactiveChoices)
         val setPos = patch.operations[1] as UIPlacementSetTimelinePosition

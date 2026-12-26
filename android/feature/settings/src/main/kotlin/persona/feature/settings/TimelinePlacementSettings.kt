@@ -38,8 +38,11 @@ import persona.core.contracts.generated.UIPlacementTakeOverTimeline
 import persona.core.contracts.generated.UIPlacementTimelineBucket
 import persona.core.contracts.generated.UIPlacementTimelineCatalogEntry
 import persona.core.contracts.generated.UIPlacementTimelineClassID
+import persona.core.contracts.generated.UIPlacementTimelineDisclosure
+import persona.core.contracts.generated.UIPlacementTimelineGrouping
 import persona.core.contracts.generated.UIPlacementTimelineLeaf
 import persona.core.contracts.generated.UIPlacementTimelinePosition
+import persona.core.contracts.generated.UIPlacementTimelineStyle
 import persona.core.designsystem.GroupPosition
 import persona.core.designsystem.JAction
 import persona.core.designsystem.JActionSheet
@@ -70,10 +73,13 @@ private data class PendingTimelineTakeover(
     val operations: List<UIPlacementOp>,
 )
 
-private data class InactiveTimelinePositionChoice(
+private data class InactiveTimelineChoice(
     val key: String,
-    val classId: UIPlacementTimelineClassID,
-    val position: UIPlacementTimelinePosition,
+    val classId: UIPlacementTimelineClassID? = null,
+    val position: UIPlacementTimelinePosition? = null,
+    val disclosure: UIPlacementTimelineDisclosure? = null,
+    val grouping: UIPlacementTimelineGrouping? = null,
+    val style: UIPlacementTimelineStyle? = null,
 )
 
 /**
@@ -121,15 +127,7 @@ fun TimelinePlacementSettings(
         resolveDisplayedPositions(catalog, effectiveBucket)
     }
     val inactiveChoices = remember(snapshot, adopted) {
-        if (adopted) emptyList() else collectInactiveTimelinePositionChoices(snapshot)
-    }
-    val hasAnyInactiveOverrides = remember(snapshot, adopted) {
-        !adopted && snapshot.layout.timeline?.overrides.orEmpty().any { bucket ->
-            bucket.entries.orEmpty().any { it.position != null } ||
-                bucket.initialDisclosure != null ||
-                bucket.grouping != null ||
-                bucket.style != null
-        }
+        if (adopted) emptyList() else collectInactiveTimelineChoices(snapshot)
     }
 
     val coroutineScope = rememberCoroutineScope()
@@ -312,27 +310,25 @@ fun TimelinePlacementSettings(
                         style = PersonaTheme.type.callout,
                         color = PersonaTheme.palette.ink,
                     )
-                    if (hasAnyInactiveOverrides) {
+                    if (inactiveChoices.isNotEmpty()) {
                         Spacer(Modifier.height(Tokens.Space.m))
-                        if (inactiveChoices.isNotEmpty()) {
+                        Text(
+                            stringResource(
+                                R.string.settings_layout_timeline_takeover_inactive_heading,
+                                inactiveChoices.size,
+                            ),
+                            style = PersonaTheme.type.callout,
+                            color = PersonaTheme.palette.ink2,
+                        )
+                        Spacer(Modifier.height(Tokens.Space.s))
+                        inactiveChoices.forEach { item ->
                             Text(
-                                stringResource(
-                                    R.string.settings_layout_timeline_takeover_inactive_heading,
-                                    inactiveChoices.size,
-                                ),
+                                inactiveChoiceSummary(item),
                                 style = PersonaTheme.type.callout,
                                 color = PersonaTheme.palette.ink2,
                             )
-                            Spacer(Modifier.height(Tokens.Space.s))
-                            inactiveChoices.forEach { item ->
-                                Text(
-                                    "${timelineEditableClassLabel(item.classId)}: ${timelineEditablePositionLabel(item.position)}",
-                                    style = PersonaTheme.type.callout,
-                                    color = PersonaTheme.palette.ink2,
-                                )
-                            }
-                            Spacer(Modifier.height(Tokens.Space.s))
                         }
+                        Spacer(Modifier.height(Tokens.Space.s))
                         JGroupItem(GroupPosition.Single) {
                             JRow(
                                 stringResource(R.string.settings_layout_timeline_takeover_keep_inactive),
@@ -361,7 +357,7 @@ fun TimelinePlacementSettings(
                     val takeover = UIPlacementTakeOverTimeline(
                         revision = preview.layout.revision,
                         recommendationDigest = preview.recommendation.digest,
-                        keepInactiveChoices = if (hasAnyInactiveOverrides) keepInactive else null,
+                        keepInactiveChoices = if (inactiveChoices.isEmpty()) null else keepInactive,
                     )
                     val ops = listOf(takeover) + pending.operations
                     pendingTakeover = null
@@ -391,7 +387,7 @@ private fun resolveDisplayedPositions(
     return result
 }
 
-private fun collectInactiveTimelinePositionChoices(snapshot: UIPlacementSnapshot): List<InactiveTimelinePositionChoice> {
+private fun collectInactiveTimelineChoices(snapshot: UIPlacementSnapshot): List<InactiveTimelineChoice> {
     val overrides = snapshot.layout.timeline?.overrides.orEmpty()
     return buildList {
         for (bucket in overrides) {
@@ -399,13 +395,22 @@ private fun collectInactiveTimelinePositionChoices(snapshot: UIPlacementSnapshot
                 val position = entry.position
                 if (position != null && position !is UIPlacementTimelinePosition.Unknown) {
                     add(
-                        InactiveTimelinePositionChoice(
+                        InactiveTimelineChoice(
                             key = "${bucket.scope.raw}:${entry.classId.raw}",
                             classId = entry.classId,
                             position = position,
                         ),
                     )
                 }
+            }
+            bucket.initialDisclosure?.takeIf { it !is UIPlacementTimelineDisclosure.Unknown }?.let {
+                add(InactiveTimelineChoice(key = "${bucket.scope.raw}:disclosure", disclosure = it))
+            }
+            bucket.grouping?.takeIf { it !is UIPlacementTimelineGrouping.Unknown }?.let {
+                add(InactiveTimelineChoice(key = "${bucket.scope.raw}:grouping", grouping = it))
+            }
+            bucket.style?.takeIf { it !is UIPlacementTimelineStyle.Unknown }?.let {
+                add(InactiveTimelineChoice(key = "${bucket.scope.raw}:style", style = it))
             }
         }
     }
@@ -472,6 +477,41 @@ private fun buildTimelinePositionResetOps(snapshot: UIPlacementSnapshot): List<U
             }
         }
     }
+}
+
+@Composable
+private fun inactiveChoiceSummary(item: InactiveTimelineChoice): String = when {
+    item.classId != null && item.position != null ->
+        "${timelineEditableClassLabel(item.classId)}: ${timelineEditablePositionLabel(item.position)}"
+    item.disclosure != null ->
+        "${stringResource(R.string.settings_layout_timeline_leaf_disclosure)}: ${timelineInactiveDisclosureLabel(item.disclosure)}"
+    item.grouping != null ->
+        "${stringResource(R.string.settings_layout_timeline_leaf_grouping)}: ${timelineInactiveGroupingLabel(item.grouping)}"
+    item.style != null ->
+        "${stringResource(R.string.settings_layout_timeline_leaf_style)}: ${timelineInactiveStyleLabel(item.style)}"
+    else -> item.key
+}
+
+@Composable
+private fun timelineInactiveDisclosureLabel(value: UIPlacementTimelineDisclosure): String = when (value) {
+    UIPlacementTimelineDisclosure.Collapsed -> stringResource(R.string.settings_layout_timeline_disclosure_collapsed)
+    UIPlacementTimelineDisclosure.Expanded -> stringResource(R.string.settings_layout_timeline_disclosure_expanded)
+    is UIPlacementTimelineDisclosure.Unknown -> value.raw
+}
+
+@Composable
+private fun timelineInactiveGroupingLabel(value: UIPlacementTimelineGrouping): String = when (value) {
+    UIPlacementTimelineGrouping.Adjacent -> stringResource(R.string.settings_layout_timeline_grouping_adjacent)
+    UIPlacementTimelineGrouping.SameClass -> stringResource(R.string.settings_layout_timeline_grouping_same_class)
+    UIPlacementTimelineGrouping.Single -> stringResource(R.string.settings_layout_timeline_grouping_single)
+    is UIPlacementTimelineGrouping.Unknown -> value.raw
+}
+
+@Composable
+private fun timelineInactiveStyleLabel(value: UIPlacementTimelineStyle): String = when (value) {
+    UIPlacementTimelineStyle.Compact -> stringResource(R.string.settings_layout_timeline_style_compact)
+    UIPlacementTimelineStyle.Card -> stringResource(R.string.settings_layout_timeline_style_card)
+    is UIPlacementTimelineStyle.Unknown -> value.raw
 }
 
 @Composable

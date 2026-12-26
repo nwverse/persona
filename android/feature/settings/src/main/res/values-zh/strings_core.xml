@@ -606,6 +606,16 @@
     <string name="settings_layout_timeline_hint">决定哪些后台动态收进折叠组，哪些独立留在时间线。失败、待确认、未完成和未知类别始终独立可见。</string>
     <string name="settings_layout_timeline_position_inside">收进后台组</string>
     <string name="settings_layout_timeline_position_outside">独立留在时间线</string>
+    <string name="settings_layout_timeline_leaf_disclosure">默认状态</string>
+    <string name="settings_layout_timeline_leaf_grouping">分组方式</string>
+    <string name="settings_layout_timeline_leaf_style">外观样式</string>
+    <string name="settings_layout_timeline_disclosure_collapsed">默认收起</string>
+    <string name="settings_layout_timeline_disclosure_expanded">默认展开</string>
+    <string name="settings_layout_timeline_grouping_adjacent">相邻合并</string>
+    <string name="settings_layout_timeline_grouping_same_class">同类合并</string>
+    <string name="settings_layout_timeline_grouping_single">逐条独立</string>
+    <string name="settings_layout_timeline_style_compact">紧凑</string>
+    <string name="settings_layout_timeline_style_card">卡片</string>
     <string name="settings_layout_timeline_takeover_title">将时间线布局应用到所有助手？</string>
     <string name="settings_layout_timeline_takeover_body">此设置将应用到所有助手。你的首次修改会一并保存，之后仍可随时调整或撤销。</string>
     <string name="settings_layout_timeline_takeover_preview">本次更改：%1$s（%2$s → %3$s）</string>

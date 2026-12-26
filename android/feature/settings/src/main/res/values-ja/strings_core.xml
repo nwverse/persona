@@ -606,6 +606,16 @@
     <string name="settings_layout_timeline_hint">バックグラウンド更新を折りたたみグループにまとめるか、タイムライン上に独立表示するかをカテゴリ別に設定します。障害、確認待ち、未完了、不明なカテゴリは常に表示されます。</string>
     <string name="settings_layout_timeline_position_inside">バックグラウンド組</string>
     <string name="settings_layout_timeline_position_outside">タイムラインに表示</string>
+    <string name="settings_layout_timeline_leaf_disclosure">既定の開閉</string>
+    <string name="settings_layout_timeline_leaf_grouping">グループ化</string>
+    <string name="settings_layout_timeline_leaf_style">表示スタイル</string>
+    <string name="settings_layout_timeline_disclosure_collapsed">折りたたむ</string>
+    <string name="settings_layout_timeline_disclosure_expanded">展開する</string>
+    <string name="settings_layout_timeline_grouping_adjacent">隣接をまとめる</string>
+    <string name="settings_layout_timeline_grouping_same_class">同種のみまとめる</string>
+    <string name="settings_layout_timeline_grouping_single">1件ずつ独立</string>
+    <string name="settings_layout_timeline_style_compact">コンパクト</string>
+    <string name="settings_layout_timeline_style_card">カード</string>
     <string name="settings_layout_timeline_takeover_title">タイムラインレイアウトをすべてのアシスタントに適用しますか？</string>
     <string name="settings_layout_timeline_takeover_body">この設定はすべてのアシスタントに適用されます。最初の変更もあわせて保存され、後からいつでも調整や取り消しができます。</string>
     <string name="settings_layout_timeline_takeover_preview">保留中の変更: %1$s（%2$s → %3$s）</string>
