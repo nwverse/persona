@@ -309,9 +309,9 @@ func TestAgentCardSupervisionDefaultMainOnly(t *testing.T) {
 // A quiet task pushes nothing of its Agents but a shared Codex's plan: once, for the main conversation. The supervisor is told either way.
 func TestQuietTaskPushesOnlyASharedCodexPlan(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	todo := e.todo
-	todo.Quiet = true
-	putTodo(e.s, todo)
+	e.todo.Quiet, e.agents[0].PendingInteractions = true, 1
+	putTodo(e.s, e.todo)
+	e.listed("mac", e.agents...)
 	e.s.fleet.rep.mu.Lock()
 	e.s.fleet.rep.quiet = map[[2]string]bool{{"mac", "worker-1"}: true} // as a snapshot has it
 	e.s.fleet.rep.mu.Unlock()
@@ -330,10 +330,9 @@ func TestQuietTaskPushesOnlyASharedCodexPlan(t *testing.T) {
 	setMutes(e.s, Pins{Sessions: []string{"mac/worker-1"}})
 	muted := card("ix_1a1b2c3d4e5f6071", proto.IxPlan, "ExitPlanMode", "1. Sort the pages")
 	e.raise(muted)
-	told := e.noticeWith("lead1", "Sort the pages")
-	if got := rang(plan.ID); !strings.Contains(told, "a push of your own") || len(got) != 1 || len(rang(question.ID))+len(rang(muted.ID)) != 0 || got[0].Interaction != nil || got[0].DeviceID != "server" || got[0].SessionID != "conv1" ||
-		!strings.Contains(got[0].Body, todo.Title) || strings.Contains(string(mustJSON(got)), "Read the notes") {
-		t.Fatalf("pushed for the plan %+v, for the question %+v, for the muted plan %+v; told %s", got, rang(question.ID), rang(muted.ID), told)
+	if got := rang(plan.ID); !strings.Contains(e.noticeWith("lead1", "Sort the pages"), "a push of your own") || len(got) != 1 || len(rang(question.ID))+len(rang(muted.ID)) != 0 || got[0].Interaction != nil || got[0].DeviceID != "server" || got[0].SessionID != "conv1" ||
+		!strings.Contains(got[0].Body, e.todo.Title) || strings.Contains(string(mustJSON(got)), "Read the notes") {
+		t.Fatalf("pushed for the plan %+v, for the question %+v, for the muted plan %+v", got, rang(question.ID), rang(muted.ID))
 	}
 }
 
