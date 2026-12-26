@@ -20,8 +20,7 @@ import { StatusMark } from "../ui/StatusMark";
 import type { GoFn, RegFn } from "./SidebarParts";
 import { SidebarFooterLink } from "./shell/navigation/SidebarRows";
 import { NAV_CONVERSATION_DIRECTION_DETAILS } from "./sidebar-placements";
-import { ConversationAgentRow } from "./ConversationAgentRow";
-import { TreeTodoRows } from "./SidebarTree";
+import { ConversationAgentRow, TreeTodoRows } from "./SidebarTree";
 
 interface SidebarDirectionFiledProps {
   directionId: string;
