@@ -26,7 +26,8 @@ import {
 } from "../../../lib/file-panels";
 import { extendStates, languageOf, lexLine, type Lang, type LexState, type Token } from "../../../lib/files-syntax";
 import { addCodeComment, commentKey, markedLines } from "../../../lib/comment-target";
-import { codeQuote, rangeLabel, relativeTo, type MarkdownAnchor } from "../../../lib/comments";
+import { rangeLabel, relativeTo, type MarkdownAnchor } from "../../../lib/comments";
+import { codeQuote } from "../../../lib/comments-code";
 import { useQuotes } from "../../../lib/drafts";
 import { bytes, shortPath, WINDOWS_PATH } from "../../../lib/format";
 import { Button, copyText, cx, IconButton, Loading, toast } from "../../../ui/atoms";

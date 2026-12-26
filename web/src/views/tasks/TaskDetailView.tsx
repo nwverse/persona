@@ -37,7 +37,8 @@ import { ONE_PANE, useMedia } from "../../lib/viewport";
 import { onTodoReadsChanged } from "../../lib/todo-read-changes";
 import { useTodoLookup } from "../../lib/todo-owner-needs";
 import { reviewState } from "../../lib/supervision";
-import { askOptions, askTake, laterRound, openAsk, type AskResponse, type Todo, type TodoAgent, type TodoAsk, type TodoImage } from "../../lib/todos";
+import { askOptions, laterRound, openAsk, type AskResponse, type Todo, type TodoAgent, type TodoAsk, type TodoImage } from "../../lib/todos";
+import { askTake } from "../../lib/todos-ask";
 import {
   deliveryGateSettingsHref,
   findPRAuthReadFailure,
