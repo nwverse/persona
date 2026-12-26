@@ -7,7 +7,7 @@ import { useRowSwap, type RowSwap } from "./row-swap";
 import { useVirtualizer, type Range as VirtualRange, type VirtualItem } from "@tanstack/react-virtual";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { segmentFoldState } from "./fold-state";
-import { getMeasuredHeight, heightCacheKey, setMeasuredHeight } from "./height-cache";
+import { forgetMeasuredHeight, getMeasuredHeight, heightCacheKey, setMeasuredHeight } from "./height-cache";
 import { DEFAULT_VIRTUAL_VIEW as DEFAULT_VIEW, observeViewport, observeOffset } from "./scroll-observer";
 import type { SemanticAnchor } from "./anchors";
 import { isPinnedRow, observePinChanges } from "./pins";
@@ -88,6 +88,9 @@ interface Props {
   /** Called when a mounted row's height changes from the height its slot had (mount or resize). ChatView turns this
    *  into scroll compensation (`shiftAbove`). */
   onRowSizeChange?: (change: VirtualRowSizeChange) => void;
+  /** Whether the text must stay where it is now, with nobody to correct it: a finger scrolls it. An empty row then keeps
+   *  its place a while longer. */
+  holdRows?: () => boolean;
   /** Writes scrollTop through ChatView's scroll writer when revealing an unmounted line. */
   scrollToOffset?: (top: number) => void;
   /** Shared with what draws the rows before the window, so the scroll outlives the swap. */
@@ -132,6 +135,9 @@ function rowHeightKey(row: VirtualTranscriptRow, { sessionKey, widthBucket, scop
   });
 }
 
+/** Where a row found empty is remembered: it is so at every width. */
+const emptyRowKey = (row: VirtualTranscriptRow, measurements: Props["measurements"]) => rowHeightKey(row, { ...measurements, widthBucket: -1 });
+
 function itemKeyFor(row: VirtualTranscriptRow | undefined, heightKey: string | undefined): string {
   return row ? `${row.key}\u001f${heightKey}` : "row";
 }
@@ -143,6 +149,7 @@ export function VirtualTranscriptRows({
   revealLineId,
   getReading,
   onRowSizeChange,
+  holdRows,
   scrollToOffset,
   swap,
   measurements,
@@ -166,6 +173,8 @@ export function VirtualTranscriptRows({
   scrollerRef.current = scroller;
   const onSizeRef = useRef(onRowSizeChange);
   onSizeRef.current = onRowSizeChange;
+  const holdRef = useRef(holdRows);
+  holdRef.current = holdRows;
   const scrollToRef = useRef(scrollToOffset);
   scrollToRef.current = scrollToOffset;
   // Resolve keys once per row list. A fold can change locally before the next parent render,
@@ -236,8 +245,17 @@ export function VirtualTranscriptRows({
   }, [rows, pinVersion, lineIndex, rowIndexes, revealLineId]);
 
   const extractRange = useCallback((range: VirtualRange) => {
-    const start = Math.max(range.startIndex - range.overscan, 0);
-    const end = Math.min(range.endIndex + range.overscan, range.count - 1);
+    // Empty rows do not count: past them there are as many to scroll to as ever.
+    const reach = (from: number, step: 1 | -1) => {
+      let at = from;
+      for (let left = range.overscan; left > 0 && at + step >= 0 && at + step < range.count; ) {
+        at += step;
+        if (!((virtualizerRef.current?.measurementsCache[at]?.size ?? 0) < 0)) left--;
+      }
+      return at;
+    };
+    const start = reach(range.startIndex, -1);
+    const end = reach(range.endIndex, 1);
     const out = new Set(pinnedIndexes);
     for (let i = start; i <= end; i++) out.add(i);
     // Read the mounted nodes at eviction time. A focus or selection change can precede its event,
@@ -254,6 +272,7 @@ export function VirtualTranscriptRows({
     if (!row) return 0;
     const cached = preview.get(row.key) ?? getMeasuredHeight(keysRef.current[index]!);
     if (cached !== undefined) return slotOf(cached);
+    if (getMeasuredHeight(emptyRowKey(row, measurementRef.current)) === 0) return slotOf(0);
     if (row.segment) {
       // Short chats and measured rows never need to rebuild a segment's work groups for an estimate.
       return Math.max(1, row.estimate ?? estimateSegmentHeight(row.segment.seg, row.segment.collaborationRoles));
@@ -318,7 +337,11 @@ export function VirtualTranscriptRows({
     const previousSlot = lastHeightRef.current.get(el);
     lastHeightRef.current.set(el, slot);
     measuredKeyRef.current.set(el, key);
-    if (row) setMeasuredHeight(rowHeightKey(row, measurementRef.current), height);
+    if (row) {
+      setMeasuredHeight(rowHeightKey(row, measurementRef.current), height);
+      if (height > 0) forgetMeasuredHeight(emptyRowKey(row, measurementRef.current));
+      else setMeasuredHeight(emptyRowKey(row, measurementRef.current), 0);
+    }
     let was: number | undefined;
     if (previousSlot === undefined) {
       // First measurement after a mount: compare with the slot size the virtualizer reserved for this row.
@@ -358,7 +381,7 @@ export function VirtualTranscriptRows({
       emptyTimersRef.current.delete(el);
       const now = el.isConnected ? el.getBoundingClientRect() : undefined;
       if (!now || now.height > 0 || now.width === 0) return;
-      if (stillArriving(el)) {
+      if (stillArriving(el) || holdRef.current?.()) {
         emptyTimersRef.current.set(el, setTimeout(settle, wait));
         return;
       }

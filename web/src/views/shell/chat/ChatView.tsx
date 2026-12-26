@@ -245,6 +245,7 @@ import type { VirtualTranscriptController, VirtualTranscriptRow } from "../../ch
 import { useWidthBucket } from "../../chat/virtual/useWidthBucket";
 import { useFlowRowHeights } from "../../chat/virtual/use-flow-row-heights";
 import { useRowSwap, type RowSwap } from "../../chat/virtual/row-swap";
+import { rowLoading } from "../../../ui/row-loading";
 import { anchorContentTop, chatLineRow, captureSemanticAnchor, restoreSemanticAnchor, type SemanticAnchor } from "../../chat/virtual/anchors";
 import { openForward, peekJump, takeJump, type ForwardChat, type ForwardPick } from "../../../lib/forward";
 import { pickParts } from "../../chat/picking-parts";
@@ -2504,6 +2505,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     if (rect.width === 0 && rect.height === 0) return;
     compensate([{ top: rect.top, was: change.was, now: change.now }]);
   }, [compensate]);
+  // While a finger moves the text nothing corrects its place (compensate), so no row gives its place up either.
+  const holdRows = useCallback(() => touchScrolling.current && !atEnd.current, []);
   const pinLineFor = useCallback((lineId: string | undefined, ms = 2600) => {
     if (!lineId) return;
     const controller = virtualRef.current;
@@ -5814,7 +5817,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               <CardConversation.Provider value={assistant ? sid : ""}>
               <CardReplyPlaces.Provider value={cardPlaces}>
               <CodeTerminal.Provider value={codeTerminal}>
-              {earlier.host && <Suspense fallback={null}><EarlierStretches {...earlier.host} scroller={scrollEl} widthBucket={widthBucket} onRowSizeChange={onVirtualRowSize} /></Suspense>}
+              {earlier.host && <Suspense fallback={null}><EarlierStretches {...earlier.host} scroller={scrollEl} widthBucket={widthBucket} onRowSizeChange={onVirtualRowSize} holdRows={holdRows} /></Suspense>}
               <SessionAwaitingProvider mid={mid} sid={sid} steps={sessionSteps}>
                 {(() => {
                   if (assistant) groupedAssistantLines.forEach((d) => {
@@ -5827,7 +5830,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                         members: d.lines.length ? d.lines : undefined,
                         estimate: 72,
                         node: (
-                          <Suspense fallback={null}>
+                          <Suspense fallback={rowLoading}>
                             <BackgroundFoldGroup id={d.id} lines={d.lines} entries={d.entries} feedByLine={activityFeedByLine} mid={mid} sid={sid}
                               expandFold={viewingHistory ? NO_EXPAND_FOLD : tr.expandFold}
                               expandBackgroundFold={viewingHistory ? undefined : live.expandBackgroundFold}
@@ -5929,6 +5932,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                         getReading={() => readingAnchor.current?.session === sessionKey && !atEnd.current && !touchScrolling.current
                           ? readingAnchor.current : null}
                         onRowSizeChange={onVirtualRowSize}
+                        holdRows={holdRows}
                         scrollToOffset={scrollVirtualTo}
                         anchors={{ reading: readingAnchor, semantic: semanticAnchor }}
                         measurements={preview}

@@ -50,6 +50,11 @@ export function setMeasuredHeight(key: string, height: number): void {
   }
 }
 
+/** Forget the height under this key. */
+export function forgetMeasuredHeight(key: string): void {
+  measured.delete(key);
+}
+
 /** Tests: forget every measured height. */
 export function forgetMeasuredHeights(): void {
   measured.clear();

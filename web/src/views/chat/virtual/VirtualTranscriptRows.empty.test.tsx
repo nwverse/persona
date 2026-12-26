@@ -4,6 +4,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { rowLoading } from "../../../ui/row-loading";
 import { forgetMeasuredHeights } from "./height-cache";
 import type { VirtualTranscriptRow } from "./types";
 import { TRANSCRIPT_ROW_GAP, VirtualTranscriptRows, type VirtualRowSizeChange } from "./VirtualTranscriptRows";
@@ -13,6 +14,8 @@ import { TRANSCRIPT_ROW_GAP, VirtualTranscriptRows, type VirtualRowSizeChange } 
 const CARD = 58, TALL = 152, ESTIMATE = 64, WIDTH = 800;
 let size: Record<string, number>; // a row's height by key; CARD for one not named
 let width: number;
+let bucket: number;
+let finger: boolean; // scrolls the text
 let observers: { callback: ResizeObserverCallback; rows: Set<Element> }[];
 let changes: Pick<VirtualRowSizeChange, "was" | "now">[];
 let scroller: HTMLDivElement, root: Root;
@@ -22,7 +25,7 @@ const heightOf = (el: Element) => size[(el as HTMLElement).dataset.virtualKey ??
 beforeEach(() => {
   vi.useFakeTimers();
   forgetMeasuredHeights();
-  size = {}, width = WIDTH, observers = [], changes = [];
+  size = {}, width = WIDTH, bucket = 12, finger = false, observers = [], changes = [];
   vi.stubGlobal("ResizeObserver", class {
     rows = new Set<Element>();
     constructor(callback: ResizeObserverCallback) { observers.push({ callback, rows: this.rows }); }
@@ -49,9 +52,9 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function draw(middle: React.ReactNode = <p>card</p>) {
-  const rows: VirtualTranscriptRow[] = ["a", "b", "c"].map((key) => ({ key, kind: "feed", estimate: ESTIMATE, node: key === "b" ? middle : <p>{key}</p> }));
-  act(() => root.render(<VirtualTranscriptRows rows={rows} scroller={scroller} measurements={{ sessionKey: "mac/s1", widthBucket: 12 }}
+function draw(middle: React.ReactNode = <p>card</p>, keys = ["a", "b", "c"]) {
+  const rows: VirtualTranscriptRow[] = keys.map((key) => ({ key, kind: "feed", estimate: ESTIMATE, node: key === "b" ? middle : <p>{key}</p> }));
+  act(() => root.render(<VirtualTranscriptRows rows={rows} scroller={scroller} measurements={{ sessionKey: "mac/s1", widthBucket: bucket }} holdRows={() => finger}
     onRowSizeChange={({ was, now }) => changes.push({ was, now })} />));
 }
 
@@ -104,6 +107,59 @@ describe("a row that draws nothing", () => {
     root = createRoot(scroller.firstElementChild!);
     draw(null);
     expect(between()).toBe(TRANSCRIPT_ROW_GAP);
+  });
+
+  it("stays empty at another width, seen or not", () => {
+    size.b = 0;
+    draw(null);
+    wait(1_100);
+    bucket = 9;
+    draw(null);
+    expect(between()).toBe(TRANSCRIPT_ROW_GAP);
+    act(() => root.unmount());
+    root = createRoot(scroller.firstElementChild!);
+    bucket = 6;
+    draw(null);
+    expect(between()).toBe(TRANSCRIPT_ROW_GAP);
+  });
+
+  it("is the row it was when rows came before it meanwhile", () => {
+    size.b = 0;
+    draw(null);
+    wait(500);
+    draw(null, ["y", "z", "a", "b", "c"]);
+    wait(600);
+    const top = (key: string) => parseFloat(scroller.querySelector<HTMLElement>(`[data-virtual-key="${key}"]`)!.style.top);
+    expect(top("c") - top("a")).toBe(CARD + TRANSCRIPT_ROW_GAP);
+    expect(top("a") - top("z")).toBe(CARD + TRANSCRIPT_ROW_GAP);
+  });
+
+  it("does not use up the rows kept ready beyond the view", () => {
+    const keys = Array.from({ length: 40 }, (_, i) => `r${i}`);
+    for (const key of ["r11", "r12", "r13"]) size[key] = 0;
+    draw(null, keys);
+    wait(1_100);
+    // what the window mounts after the last row in view: two rows that draw something, past the three that do not
+    const mounted = [...scroller.querySelectorAll<HTMLElement>("[data-virtual-key]")].map((el) => el.dataset.virtualKey!);
+    const drawn = mounted.filter((key) => size[key] !== 0);
+    size = {};
+    const all = keys.filter((key) => !["r11", "r12", "r13"].includes(key));
+    forgetMeasuredHeights();
+    act(() => root.unmount());
+    root = createRoot(scroller.firstElementChild!);
+    draw(null, all);
+    wait(1_100);
+    expect(drawn).toEqual([...scroller.querySelectorAll<HTMLElement>("[data-virtual-key]")].map((el) => el.dataset.virtualKey!));
+  });
+
+  it("leaves nothing behind when the chat is closed", () => {
+    size.b = 0;
+    draw(null);
+    const before = vi.getTimerCount();
+    expect(before).toBeGreaterThan(0);
+    act(() => root.unmount());
+    expect(vi.getTimerCount()).toBeLessThan(before);
+    root = createRoot(scroller.firstElementChild!);
   });
 
   it("gets a place again with its content", () => {
@@ -172,11 +228,28 @@ describe("a row without a height yet keeps its place", () => {
     expect(between()).toBe(TRANSCRIPT_ROW_GAP);
   });
 
-  it("while a part of it says it is busy", () => {
+  it("while its code loads", () => {
     size.b = 0;
-    draw(<div aria-busy="true" />);
+    draw(rowLoading);
     wait(10_000);
     expect(between()).toBe(place(ESTIMATE));
+    draw(null); // and it draws nothing after all
+    wait(1_100);
+    expect(between()).toBe(TRANSCRIPT_ROW_GAP);
+  });
+
+  it("while a finger scrolls the text, which nothing puts back then", () => {
+    size.b = TALL;
+    draw();
+    finger = true;
+    draw(null);
+    resize(0);
+    wait(10_000);
+    expect(between()).toBe(place(TALL));
+    expect(changes).not.toContainEqual(expect.objectContaining({ now: -TRANSCRIPT_ROW_GAP }));
+    finger = false;
+    wait(400);
+    expect(between()).toBe(TRANSCRIPT_ROW_GAP);
   });
 
   it("while the whole chat is hidden", () => {
