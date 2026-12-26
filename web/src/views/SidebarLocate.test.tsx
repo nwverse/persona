@@ -1472,19 +1472,27 @@ describe("Sidebar locate for omitted bot.home sessions (#42034)", () => {
   it.each([false, true])("routes Locate directly to the Bots row when Bots is folded without opening Agents or switching tabs (derived=%s)", async (derived) => {
     const toastSpy = vi.spyOn(atoms, "toast");
     const scrolls = document.createElement("style");
-    scrolls.textContent = "[data-row-scroller]{overflow-y:auto}";
+    scrolls.textContent = "[data-sidebar-scroller]{overflow-y:auto}";
     document.head.append(scrolls);
-    const list = () => host.querySelector<HTMLElement>("[data-row-scroller]")!;
+    const list = () => host.querySelector<HTMLElement>("[data-sidebar-scroller]")!;
     const botLink = () => host.querySelector<HTMLAnchorElement>('a[href="/s/m1/s-bot-home"]');
     const botHeading = (el: Element) => el.matches("[data-sidebar-group-heading]") && Boolean(el.textContent?.includes(t("sidebar.personal_agents")));
     const botToggle = () => [...host.querySelectorAll<HTMLButtonElement>("[data-sidebar-group-heading] button")]
       .find((b) => b.textContent?.includes(t("sidebar.personal_agents")));
+    const soon = async (check: () => void) => {
+      let last: unknown;
+      for (let i = 0; i < 30; i += 1) {
+        try { check(); return; } catch (err) { last = err; }
+        await flush();
+      }
+      throw last;
+    };
     const height = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) {
       return this === list() ? 500 : 32;
     });
     const layout = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
       if (this === list()) return new DOMRect(0, 0, 280, 500);
-      if (botHeading(this)) return headingAt(list(), 80, 26);
+      if (botHeading(this)) return drawnAt(list(), 80, 26, 0);
       if (botLink() && (this === botLink() || this.contains(botLink()!)) && !this.contains(list()) && !this.querySelector("[data-sidebar-group-heading]")) {
         return drawnAt(list(), 110, 42);
       }
@@ -1513,8 +1521,8 @@ describe("Sidebar locate for omitted bot.home sessions (#42034)", () => {
       await flush(10);
 
       expect(botToggle()?.getAttribute("aria-expanded")).toBe("false");
-      // Only the Bots row exists (even while folded inside Collapse, Agents omitted it).
-      expect(host.querySelectorAll('a[href="/s/m1/s-bot-home"]').length).toBe(1);
+      // While Bots is folded, no duplicate row exists in Agents either.
+      expect(host.querySelectorAll('a[href="/s/m1/s-bot-home"]').length).toBe(0);
 
       act(() => void list().dispatchEvent(new Event("wheel", { bubbles: true })));
       list().scrollTop = 900;
@@ -1522,6 +1530,7 @@ describe("Sidebar locate for omitted bot.home sessions (#42034)", () => {
 
       act(() => void locateInSidebar(sidebarLocateTarget({ mid: "m1", sid: "s-bot-home" })));
       await soon(() => expect(botToggle()?.getAttribute("aria-expanded")).toBe("true"));
+      await soon(() => expect(host.querySelectorAll('a[href="/s/m1/s-bot-home"]').length).toBe(1));
       await soon(() => expect(getPendingSidebarLocate()).toBeNull());
       expect(toastSpy).not.toHaveBeenCalled();
       expect(localStorage.getItem("fold:personal-agents")).toBe("1");

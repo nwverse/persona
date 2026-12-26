@@ -63,8 +63,8 @@ const EMPTY_KEYS: ReadonlySet<string> = new Set();
 
 /** Whether personal-Agent sources are configured and enabled so the sidebar's Bots section can be shown. */
 export function botSourcesReady(sources: readonly AgentSourceStatus[] | null | undefined): boolean {
-  return Boolean(sources?.length)
-    && !sources.some((s) => !s.enabled || ["missing", "disabled", "no_accounts"].includes(s.setup ?? "") || s.accounts?.length === 0);
+  if (!sources?.length) return false;
+  return !sources.some((s) => !s.enabled || ["missing", "disabled", "no_accounts"].includes(s.setup ?? "") || s.accounts?.length === 0);
 }
 
 /** Chat row keys (`s:<mid>/<sid>`) represented by `rows` (excluding `going`). */
@@ -113,15 +113,10 @@ export function isOmittedBotHome(
 export function omitListedBotHomes<S extends Pick<Session, "machine_id" | "session_id" | "bot">>(
   sessions: readonly S[],
   botHomeKeys: ReadonlySet<string>,
-): readonly S[] {
-  if (!botHomeKeys.size) return sessions;
-  let out: S[] | undefined;
-  for (let i = 0; i < sessions.length; i++) {
-    const s = sessions[i]!;
-    if (isOmittedBotHome(s, botHomeKeys)) out ??= sessions.slice(0, i);
-    else if (out) out.push(s);
-  }
-  return out ?? sessions;
+): S[] {
+  if (!botHomeKeys.size) return sessions as S[];
+  const kept = sessions.filter((s) => !isOmittedBotHome(s, botHomeKeys));
+  return kept.length === sessions.length ? (sessions as S[]) : kept;
 }
 
 // Active local search/filter in the sidebar's Bots section so omitted bot Home Chats stay strictly in sync with drawn rows.

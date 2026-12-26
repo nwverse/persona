@@ -98,7 +98,7 @@ class OrcaBotsMockTests(unittest.TestCase):
         self.assertEqual(call("GET", "/api/v1/agents/sessions?since=" + first["revision"])[0], 409)
 
     def test_one_bot_changes_with_the_event(self):
-        registry, _, call, module, pushed = mount()
+        registry, namespace, call, module, pushed = mount()
         self.assertEqual(call("GET", "/mock/orca-bots?bot=nobody")[0], 404)
         call("GET", "/mock/orca-bots?bot=docs&status=needs_you&ask=Which+page%3F")
         docs = self.bots(call)["Docs helper"]

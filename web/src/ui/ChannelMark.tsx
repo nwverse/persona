@@ -23,6 +23,24 @@ export function ChannelMark({ c, size }: { c: Pick<Channel, "id" | "kind">; size
 
 const OpenerTile = lazy(() => import("./OpenerTile").then((m) => ({ default: m.OpenerTile })));
 
+/** Small mark identifying a bot chat when the Bots section does not list it (#42034). */
+export function BotMark({ decorative, className, placementId }: { decorative?: boolean; className?: string; placementId?: string }) {
+  const label = t("lib-agents.bot");
+  return (
+    <span
+      data-bot-mark=""
+      data-origin-mark="bot"
+      data-ui-placement={placementId}
+      aria-hidden={decorative || undefined}
+      title={decorative ? undefined : label}
+      className={cx("inline-flex shrink-0 items-center gap-0.5 rounded-chip bg-inset px-1 py-0.5 text-submeta font-medium leading-none text-ink-2", className)}
+    >
+      <Icon name="bot" size={10} stroke={2} aria-hidden className="shrink-0" />
+      <span>{label}</span>
+    </span>
+  );
+}
+
 /** What opened a conversation the hub opened by itself (lib/conversation-origins.ts), in a channel mark's place and size:
  *  Lark's tile for Lark /agent, as its channel's (#3758); else its group's icon in the secondary ink, the one All chats'
  *  filter for it names (Inbox, Scheduled, From a chat, Extensions, Other; #5195). One per row, in place of the channel's.
@@ -42,20 +60,7 @@ export function OriginMark({ origin, size, decorative, className, session, onNam
     onName?.(name);
     return () => onName?.(undefined);
   }, [onName, name]);
-  if (isBot) {
-    return (
-      <span
-        data-bot-mark=""
-        data-origin-mark="bot"
-        data-ui-placement={placementId}
-        {...(decorative ? { "aria-hidden": true } : { title: label })}
-        className={cx("inline-flex shrink-0 items-center gap-0.5 rounded-chip bg-inset px-1 py-0.5 text-submeta font-medium leading-none text-ink-2", className)}
-      >
-        <Icon name="bot" size={10} stroke={2} aria-hidden className="shrink-0" />
-        <span>{label}</span>
-      </span>
-    );
-  }
+  if (isBot) return <BotMark decorative={decorative} className={className} placementId={placementId} />;
   return (
     <span data-origin-mark={origin} data-ui-placement={placementId} {...(decorative ? { "aria-hidden": true } : { role: "img", "aria-label": label, title: label })} className={cx("flex shrink-0 items-center justify-center", className)} style={{ width: size, height: size }}>
       {by ? <Suspense fallback={mark}><OpenerTile id={by} manager={session?.manager} brand={brand} size={size} radius={radius(size)} onName={setName}>{mark}</OpenerTile></Suspense> : mark}

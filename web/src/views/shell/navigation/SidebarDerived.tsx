@@ -1260,7 +1260,7 @@ function PendingAgents({ route, reg, hover, go, onNewAgent, onNavigate, onShowAg
   const machines = useScopedMachines();
   const botHomeKeys = useSidebarBotHomes(true);
   const rows = useMemo(() => sidebarPending(sessions, interactions, answered).filter((row) => {
-    const s = row.session ?? getSession(row.machineId, row.sessionId);
+    const s = row.session ?? (row.to.name === "session" ? getSession(row.to.mid, row.to.sid) : undefined);
     return !s || !isOmittedBotHome(s, botHomeKeys);
   }), [sessions, interactions, answered, botHomeKeys]);
   const shellEntry = useShellEntry();

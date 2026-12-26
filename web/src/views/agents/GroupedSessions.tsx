@@ -328,7 +328,6 @@ function GroupSection<T>({ group, first, startsOpen, dimension, kind, scope, sou
     onExcluded(key, left);
     return () => onExcluded(key, 0);
   }, [onExcluded, key, left]);
-  if (!folded && left > 0 && shownCount === 0 && !heldRows.length) return null;
   // a space whose name another of its computer's spaces has says where it is (#13522); without computer headings, a
   // space or a directory names its computer only when the groups are on several, and a project only when all of its
   // directories are on that one (a repository checked out on two computers is not either's, #16877)

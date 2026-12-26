@@ -1193,7 +1193,7 @@ function PendingAgents({ route, reg, hover, go, onNewAgent, onNavigate, onShowAg
   const machines = useScopedMachines();
   const botHomeKeys = useSidebarBotHomes(true);
   const rows = useMemo(() => sidebarPending(sessions, interactions, answered).filter((row) => {
-    const s = row.session ?? getSession(row.machineId, row.sessionId);
+    const s = row.session ?? (row.to.name === "session" ? getSession(row.to.mid, row.to.sid) : undefined);
     return !s || !isOmittedBotHome(s, botHomeKeys);
   }), [sessions, interactions, answered, botHomeKeys]);
   const shellEntry = useShellEntry();
@@ -1808,6 +1808,7 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
   const locateReq = locateCtx.request;
   const botmuxHidden = useBotmuxHidden();
   const botHomeKeys = useSidebarBotHomes(true);
+  const excludeBotHome = useCallback((s: Session) => isOmittedBotHome(s, botHomeKeys), [botHomeKeys]);
   const locateTarget = locateReq?.session ? getSession(locateReq.session.machineId, locateReq.session.sessionId) : undefined;
   const quickHidden = Boolean(
     locateReq?.session && (
