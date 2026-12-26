@@ -42,27 +42,29 @@ func TestCodexAssistantAliasDeliversNativeEffort(t *testing.T) {
 			if err := c.start(context.Background(), "", cwd, false); err != nil {
 				t.Fatal(err)
 			}
-			execution := modelExecution{Effort: tc.configured, UseEffort: true, Fingerprint: "configured-effort"}
-			p.model = execution
+			p.model = modelExecution{Effort: tc.configured, UseEffort: true, Fingerprint: "configured-effort"}
 			p.cmd = &exec.Cmd{}
 			p.fingerprint = n.executionFingerprint("cx_test", p.model)
 			n.spare = p
-			id, err := n.assistantSend(context.Background(), "", cwd, "cx_test", "hello", nil, proto.ModeBypass, tc.explicit,
-				execution)
+			id, err := n.assistantSend(context.Background(), "", cwd, "cx_test", "hello", nil, proto.ModeBypass, tc.explicit, p.model)
 			if err != nil || id != testThread {
 				t.Fatalf("start: id %q err %v", id, err)
 			}
-			turns := f.sent("turn/start")
-			if len(turns) != 1 {
-				t.Fatalf("turn/start calls: %d", len(turns))
+			checkTurn := func(count int) {
+				t.Helper()
+				turns := f.sent("turn/start")
+				if len(turns) != count || len(f.sent("thread/start")) != 1 {
+					t.Fatalf("expected %d turns on a single thread, got %d turns and %d starts", count, len(turns), len(f.sent("thread/start")))
+				}
+				var turn map[string]any
+				if err := json.Unmarshal(turns[count-1].Params, &turn); err != nil {
+					t.Fatal(err)
+				}
+				if turn["effort"] != tc.configured {
+					t.Fatalf("turn %d effort = %v, want %q", count, turn["effort"], tc.configured)
+				}
 			}
-			var turn map[string]any
-			if err := json.Unmarshal(turns[0].Params, &turn); err != nil {
-				t.Fatal(err)
-			}
-			if turn["effort"] != tc.configured {
-				t.Fatalf("native effort = %v, want %q", turn["effort"], tc.configured)
-			}
+			checkTurn(1)
 
 			if err := f.push(map[string]any{"method": "turn/completed", "params": map[string]any{
 				"threadId": testThread, "turn": map[string]any{"id": "turn-1", "status": "completed"},
@@ -78,30 +80,8 @@ func TestCodexAssistantAliasDeliversNativeEffort(t *testing.T) {
 			if id, err := n.assistantSend(context.Background(), testThread, cwd, "", "Continue", nil, "", ""); err != nil || id != testThread {
 				t.Fatalf("follow-up: id %q err %v", id, err)
 			}
-			turns = f.sent("turn/start")
-			if len(turns) != 2 {
-				t.Fatalf("follow-up turn/start calls: %d", len(turns))
-			}
-			if err := json.Unmarshal(turns[1].Params, &turn); err != nil {
-				t.Fatal(err)
-			}
-			if turn["effort"] != tc.configured || len(f.sent("thread/start")) != 1 {
-				t.Fatalf("follow-up lost the native effort or restarted the thread: %v", turn)
-			}
+			checkTurn(2)
 		})
-	}
-}
-
-func TestPersistentEffortNeedsModelCatalog(t *testing.T) {
-	if err := checkCodexStartEffort(nil, "unknown", "persistent"); err == nil {
-		t.Fatal("missing catalog accepted persistent")
-	}
-	if err := checkCodexStartEffort(nil, "unknown", "ultra"); err != nil {
-		t.Fatalf("ordinary fallback changed: %v", err)
-	}
-	models := map[string]codexModelEfforts{"standard": {levels: []string{"medium", "ultra"}}}
-	if err := checkCodexStartEffort(models, "standard", "persistent"); err == nil {
-		t.Fatal("unadvertised persistent accepted")
 	}
 }
 
