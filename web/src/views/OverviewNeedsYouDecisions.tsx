@@ -83,7 +83,7 @@ function OverviewDecisionRow({ todo, interactions, recheck = false }: { todo: To
   const detail = rawDetail && normalizedLine(rawDetail) !== normalizedLine(todo.title) ? rawDetail : undefined;
   const waitingAge = ask?.asked_at && !answered ? ago(ask.asked_at) : undefined;
   const options = ask ? askOptions(ask) : [];
-  const kept = blockedChoice(ask) || (refused && refused.round === ask?.asked_at ? refused.choice : "");
+  const kept = recheck ? "" : blockedChoice(ask) || (refused && refused.round === ask?.asked_at ? refused.choice : "");
   const canQuickPick = !recheck && !runQuestion && Boolean(ask?.asked_at && options.length > 0 && !requiresDetailReview(todo));
   const to: Route = { name: "todos", id: todo.id, ...(todo.manager ? { manager: todo.manager } : {}) };
   const evidenceCards = evidence.map(({ id, label, raw }) => (
@@ -166,7 +166,7 @@ function OverviewDecisionRow({ todo, interactions, recheck = false }: { todo: To
           <span className="inline-flex items-center gap-1 text-label text-green">
             {answered}
           </span>
-        ) : kept && !runQuestion && !recheck ? (
+        ) : kept && !runQuestion ? (
           // a blocked round takes only its recorded answer again (#25534)
           <>
             <span data-overview-kept className="basis-full text-label text-orange [overflow-wrap:anywhere]">{t("todos.ask_blocked", { option: kept })}</span>
