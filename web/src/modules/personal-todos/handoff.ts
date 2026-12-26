@@ -23,6 +23,7 @@ import {
   entryReason,
   noteSent,
   outboxEntry,
+  outboxWentIn,
   queueToSession,
   retryOutboxEntry,
 } from "../../lib/outbox";
@@ -190,7 +191,7 @@ async function deliver(job: HandOffJob<PersonalTodoHandOffPayload>): Promise<voi
     const existing = prior ? outboxEntry(target.machine_id, target.session_id, prior) : undefined;
     if (existing?.state !== "sent") {
       let entry;
-      if (prior && existing) {
+      if (prior && (existing || outboxWentIn(prior))) {
         entry = retryOutboxEntry(target.machine_id, target.session_id, prior);
       } else {
         const text = personalTodoHandoffMessage(item, askText);

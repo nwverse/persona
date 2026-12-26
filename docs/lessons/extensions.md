@@ -20,6 +20,16 @@
   Test a year with week 53, the same local cutoff across a clock change and a
   replacement between index reads. Do not match task identities by title alone.
 
+- A new flashcard answered exactly at midnight consumes the next day's
+  allowance (#42613). Stop forecast sessions before that grade. Compare
+  generated traces against the real review queue, including short learning
+  steps, skipped local times, rest days and a nearly finished day.
+
+- A household preview copied through JSON loses the typed relation slices
+  until `Base.Check` restores them (#42513). Check the copy before simulating
+  a write. Test the same approval against a reopened store. A pending purchase
+  can reduce the shopping gap without increasing the stock available to cook.
+
 - An omitted model selects the global budget (#42229). Check tool arguments against the advertised
   field names before decoding into a struct. A typo or a null value can otherwise look like omission.
   Test the saved limits after a rejected call and a corrected retry in the same session.
@@ -28,6 +38,11 @@
   (#42281). Show the stale-preview message before treating it as a new request for
   the same day. Test a redraw and a second save from the same old page state, and
   check the write guard again from a separate storage handle.
+
+- A canceled booking can reverse a group balance after a reimbursement (#42547).
+  Preserve the actual receipt when excluding the canceled price. Test recovery,
+  voiding a receipt, and two writers submitting the same preview. Divide refunds
+  by magnitude and negate the result so rounding reverses the original charge.
 
 - Deriving a plan also copies compatible fields (#42377). A copied calendar link
   makes the next update ambiguous. Keep the duplicate as an independent plan,

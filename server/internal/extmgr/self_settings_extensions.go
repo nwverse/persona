@@ -364,7 +364,7 @@ func (h *Manager) extensionWriteApprovalText(ctx context.Context, id string) (st
 }
 
 // setExtensionWriteApproval validates a skip_write_approval toggle before showing an owner-only confirmation card,
-// and persists the choice through setWriteApproval with assistant audit attribution after explicit owner approval.
+// and persists the choice through setWriteApprovalForGeneration with assistant audit attribution after explicit owner approval.
 func (h *Manager) setExtensionWriteApproval(ctx context.Context, id, title string, v json.RawMessage) (*selfChange, error) {
 	skip, err := parseExtensionBoolValue(v)
 	if err != nil {
@@ -398,7 +398,7 @@ func (h *Manager) setExtensionWriteApproval(ctx context.Context, id, title strin
 	lines := []string{changeSummary(l, title, beforeText, afterText), note}
 	name := extensionDisplayName(p)
 	key := extensionSettingPrefix + id + extensionSkipWriteApprovalSuffix
-	expectedInstall := p.Record.StorageKey()
+	expectedGeneration := writeApprovalInstallGeneration(p)
 	return &selfChange{
 		ownerOnly: true,
 		summary:   strings.Join(lines, "\n"),
@@ -406,18 +406,11 @@ func (h *Manager) setExtensionWriteApproval(ctx context.Context, id, title strin
 		proposalDigest: settingProposalDigest(
 			key,
 			"set",
-			expectedInstall+":"+strconv.FormatBool(before),
-			expectedInstall+":"+strconv.FormatBool(skip),
+			expectedGeneration+"|"+strconv.FormatBool(before),
+			expectedGeneration+"|"+strconv.FormatBool(skip),
 		),
 		apply: func(ctx context.Context, _ map[string]string) (string, error) {
-			live := h.extensions.reg.Snapshot(id)
-			if live == nil || live.ReadOnly() || live.Record.Source == extension.SourceDev || !hasSkippableWriteTools(live) || live.Record.StorageKey() != expectedInstall {
-				return "", fmt.Errorf("%s changed since the card was shown; nothing saved: get it again (%w)", key, approval.ErrStale)
-			}
-			if h.extensions.skipWriteApproval(ctx, live) != before {
-				return "", fmt.Errorf("%s changed since the card was shown; nothing saved: get it again (%w)", key, approval.ErrStale)
-			}
-			if err := h.extensions.setWriteApproval(ctx, live, skip, actorAssistant); err != nil {
+			if err := h.extensions.setWriteApprovalForGeneration(ctx, id, expectedGeneration, before, skip, actorAssistant, key); err != nil {
 				return "", err
 			}
 			if skip {
