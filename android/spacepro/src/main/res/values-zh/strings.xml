@@ -2728,4 +2728,25 @@
     <string name="spacepro_speech_error_empty">该回复没有可播报的文本内容。</string>
     <string name="spacepro_speech_error_dictation">请先结束语音听写再开始播报。</string>
     <string name="spacepro_speech_error_failed">语音播报失败：%1$s</string>
+    <string name="spacepro_translation_title">消息内联翻译</string>
+    <string name="spacepro_translation_summary">%1$s · %2$s</string>
+    <string name="spacepro_translation_expand">展开</string>
+    <string name="spacepro_translation_collapse">收起</string>
+    <string name="spacepro_translation_dismiss">关闭</string>
+    <string name="spacepro_translation_unsupported">当前 Hub 不支持消息内联翻译。</string>
+    <string name="spacepro_translation_mode_label">显示模式</string>
+    <string name="spacepro_translation_mode_bilingual">双语对照</string>
+    <string name="spacepro_translation_mode_only">仅译文</string>
+    <string name="spacepro_translation_target_label">目标语言</string>
+    <string name="spacepro_translation_selected_badge">%1$s（当前）</string>
+    <string name="spacepro_translation_status_idle">就绪</string>
+    <string name="spacepro_translation_status_streaming">翻译中…</string>
+    <string name="spacepro_translation_status_ready">已翻译</string>
+    <string name="spacepro_translation_status_failed">翻译失败</string>
+    <string name="spacepro_translation_cancel">取消</string>
+    <string name="spacepro_translation_clear">隐藏译文</string>
+    <string name="spacepro_translation_error_unavailable">请先连接 Hub 再翻译消息。</string>
+    <string name="spacepro_translation_error_empty_source">该消息没有可翻译的文本。</string>
+    <string name="spacepro_translation_error_empty_result">未返回有效译文。</string>
+    <string name="spacepro_translation_error_failed">翻译失败：%1$s</string>
 </resources>
