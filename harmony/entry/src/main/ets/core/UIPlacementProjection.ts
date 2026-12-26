@@ -472,7 +472,7 @@ export function presetGlobalChangeCount(plan: UIPlacementPlan): number {
   return count;
 }
 
-/** Format a server plan leaf value (`current` or `target`) into a compact raw token for UI labeling. */
+/** Format a non-order server plan leaf value (`current` or `target`) into a compact raw token for UI labeling. */
 export function formatPlanValue(value: UIPlacementPlanValue | undefined, leaf?: UIPlacementLeaf): string | undefined {
   if (!value) return undefined;
   if (leaf === 'entry_variant' && value.entry_variant !== undefined) return value.entry_variant;
@@ -488,7 +488,27 @@ export function formatPlanValue(value: UIPlacementPlanValue | undefined, leaf?: 
       String(value.indent.row_units ?? 0) + ':' +
       String(value.indent.anchor ?? 'disclosure');
   }
-  if (Array.isArray(value.order)) return value.order.join(',');
+  return undefined;
+}
+
+/** Format a server plan leaf value (`current` or `target`) for user-facing display, resolving `order` IDs via `entryLabel`. */
+export function formatPlanValueLabel(
+  regionId: UIPlacementRegionID,
+  value: UIPlacementPlanValue | undefined,
+  leaf: UIPlacementLeaf,
+  entryLabel: (regionId: UIPlacementRegionID, entryId: UIPlacementID) => string,
+  valueLabel: (value: string | undefined) => string,
+): string | undefined {
+  if (!value) return undefined;
+  if (leaf === 'order') {
+    if (!Array.isArray(value.order) || value.order.length === 0) return undefined;
+    return value.order.map((id: UIPlacementID) => entryLabel(regionId, id)).join(' · ');
+  }
+  const raw = formatPlanValue(value, leaf);
+  if (raw !== undefined) return valueLabel(raw);
+  if (Array.isArray(value.order) && value.order.length > 0) {
+    return value.order.map((id: UIPlacementID) => entryLabel(regionId, id)).join(' · ');
+  }
   return undefined;
 }
 

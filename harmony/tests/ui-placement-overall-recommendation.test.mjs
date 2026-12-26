@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { registerHooks } from 'node:module';
+import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { resolveArkTSImport } from './support/arkts-import.mjs';
 
 registerHooks({
@@ -17,9 +17,11 @@ const {
   applyServerPlanPatch,
   defaultSelectedPlanKeys,
   formatPlanValue,
+  formatPlanValueLabel,
   groupPlanChangesByRegion,
   overallRecommendationDismissKey,
 } = await import('../entry/src/main/ets/core/UIPlacementProjection.ts');
+const { conversationPlacementRows } = await import('../entry/src/main/ets/core/ConversationPlacements.ts');
 const {
   UI_PLACEMENTS_FEATURE,
   UI_PLACEMENTS_PLAN_FEATURE,
@@ -385,4 +387,208 @@ test('#42223 contract: plan fetch forwards timeline=1, no-op apply_plan receipt 
   });
   assert.equal(singleEditOk, true);
   assert.equal(legacySingleWrites, 1);
+});
+
+function loadConversationLayoutSettingsForPlanDisplay() {
+  const source = readFileSync(new URL('../entry/src/main/ets/components/ConversationLayoutSettings.ets', import.meta.url), 'utf8');
+  const plain = source.slice(source.indexOf('const secondaryGroups'))
+    .replace(/^  (?:@Builder (\w+)|build)\([^\n]*\) \{[\s\S]*?^  \}$/gm, '')
+    .replace(/@Monitor\([^\n]*\)/g, '')
+    .replace(/@(ComponentV2|Require|Param|Event|Local|Computed|Builder)\b\s*/g, '')
+    .replace('export struct ConversationLayoutSettings', 'class ConversationLayoutSettings');
+
+  const LABELS = {
+    new_chat: 'New Chat',
+    assistant_share_title: 'Share',
+    ask_on_side: 'Ask on Side',
+    export_chat: 'Export',
+    topics_title: 'Topics',
+    files: 'Files',
+    terminal: 'Terminal',
+    background_activity: 'Background Activity',
+    conversation_layout_recommendation_item: 'Item',
+    conversation_layout_recommendation_new: 'New',
+    conversation_layout_recommendation_unset: 'Unset',
+    conversation_layout_recommendation_current: 'Current: {value}',
+    conversation_layout_recommendation_next: 'Recommended: {value}',
+    conversation_layout_value_pinned: 'Pinned',
+    conversation_layout_value_more: 'More',
+    conversation_layout_hidden: 'Hidden',
+    conversation_layout_model_full: 'Full',
+    conversation_layout_model_compact: 'Compact',
+    conversation_layout_background_fold: 'Folded',
+    agent_expand: 'Expanded',
+  };
+
+  const noop = () => undefined;
+  const bindings = {
+    BACKGROUND_ACTIVITY_PLACEMENT_ID: 'core/message.process-blocks.background-activity',
+    COMPACT_FOCUS_PRESET_ID: 'compact_focus',
+    Colors: {},
+    ButtonStyles: {},
+    SelectStyles: {},
+    PhoneSettingsRow: noop,
+    Symbols: {},
+    Tokens: {},
+    ComposerModelLabel: noop,
+    SidebarLayoutSettings: noop,
+    LayoutMoveButtons: noop,
+    composerModelEditor: noop,
+    deviceChatToolRows: () => [],
+    conversationPlacementReset: noop,
+    conversationPlacementRows,
+    messageProcessBlocksRegion: 'core/message.process-blocks',
+    modelID: 'core/composer.model',
+    savedPromptPlacementRegion: 'core/composer.saved-prompts',
+    savedPromptPlacementReset: noop,
+    savedPromptPlacementRows: () => [],
+    secondaryPlacementReset: noop,
+    secondaryPlacementRows: () => [],
+    secondaryPlacementSections: () => [],
+    secondarySectionLabel: () => '',
+    sidebarConversationsVariantEditor: noop,
+    isSidebarDerivedNavEnabled: () => false,
+    layoutSectionTitleKey: () => '',
+    harmonyTimelineEditor: noop,
+    resolveTimelineTakeoverOutcome: noop,
+    timelineClassLabelKey: () => '',
+    timelineClearOverridePatch: noop,
+    timelineInactiveChoiceLabelKeys: () => [],
+    timelinePositionEditPatch: noop,
+    timelineTakeoverStillCurrent: () => false,
+    applyServerPlanPatch: noop,
+    defaultSelectedPlanKeys: () => new Set(),
+    formatPlanValue,
+    formatPlanValueLabel,
+    groupPlanChangesByRegion: () => [],
+    harmonyPlacementScope: (formFactor) => 'harmony:' + formFactor,
+    overallRecommendationDismissKey: () => '',
+    placementEditorWritable: () => true,
+    placementMovePatch: noop,
+    planOverrideCount: () => 0,
+    planTotalChangeCount: () => 0,
+    presetApplicableKeys: () => [],
+    presetChangeCount: () => 0,
+    presetGlobalChangeCount: () => 0,
+    protectedUndoPatch: noop,
+    placementEditorNoticeKey: () => '',
+    isSingularCount: () => false,
+    tr: (key) => LABELS[key] ?? key,
+    deviceLook: { hiddenChatTools: [], ready: true },
+    savedPromptsFor: () => ({ configure: noop, promptsFor: () => [], state: 'ready', error: '' }),
+    nativeEnvironment: { isCompactSlab: false, safeBottomPx: 0 },
+    overallRecommendationPreference: { load: noop, snapshot: () => [], dismiss: noop },
+    nativeSheetInset: () => 0,
+  };
+
+  return new Function(
+    ...Object.keys(bindings),
+    stripTypeScriptTypes(plain, { mode: 'transform' }) + '\nreturn ConversationLayoutSettings;',
+  )(...Object.values(bindings));
+}
+
+test('order plan changes render localized control names joined by middle dot instead of raw IDs', () => {
+  // formatPlanValue itself must never return comma-joined raw IDs.
+  assert.equal(
+    formatPlanValue({ order: ['core/conversation.new-chat', 'core/conversation.topics'] }, 'order'),
+    undefined,
+  );
+
+  // Pure helper resolves both current and target orders via entryLabel and keeps non-order leaves intact.
+  const lookup = (regionId, id) => ({
+    'core/conversation.header|core/conversation.new-chat': 'New Chat',
+    'core/conversation.header|core/conversation.topics': 'Topics',
+    'core/conversation.header|core/conversation.share': 'Share',
+  }[regionId + '|' + id] ?? 'Item');
+  const labelToken = (token) => token === 'pinned' ? 'Pinned' : (token === 'compact' ? 'Compact' : String(token));
+
+  assert.equal(
+    formatPlanValueLabel(
+      'core/conversation.header',
+      { order: ['core/conversation.new-chat', 'core/conversation.topics', 'core/conversation.unknown'] },
+      'order',
+      lookup,
+      labelToken,
+    ),
+    'New Chat · Topics · Item',
+  );
+  assert.equal(
+    formatPlanValueLabel('core/conversation.header', { order: [] }, 'order', lookup, labelToken),
+    undefined,
+  );
+  assert.equal(
+    formatPlanValueLabel('core/conversation.header', undefined, 'order', lookup, labelToken),
+    undefined,
+  );
+  assert.equal(
+    formatPlanValueLabel('core/conversation.header', { visibility: 'pinned' }, 'visibility', lookup, labelToken),
+    'Pinned',
+  );
+  assert.equal(
+    formatPlanValueLabel('core/composer.actions', { entry_variant: 'compact' }, 'entry_variant', lookup, labelToken),
+    'Compact',
+  );
+
+  // ConversationLayoutSettings.overallChangeDetail resolves both current and target order IDs via overallEntryLabel.
+  const SettingsClass = loadConversationLayoutSettingsForPlanDisplay();
+  const page = new SettingsClass();
+  page.active = true;
+  page.formFactor = 'compact';
+  page.model = {
+    connected: true,
+    viewerRole: 'full',
+    publicPlacementRead: undefined,
+    publicPlacementEditorStatus: 'ready',
+  };
+
+  const orderChange = {
+    key: 'opaque-order',
+    region_id: 'core/conversation.header',
+    leaf: 'order',
+    write_scope: SCOPE,
+    current: { order: ['core/conversation.new-chat', 'core/conversation.topics', 'core/conversation.unknown'] },
+    target: { order: ['core/conversation.topics', 'core/conversation.new-chat'] },
+    state: 'update',
+  };
+  const orderDetail = page.overallChangeDetail(orderChange);
+  assert.equal(orderDetail, 'Current: New Chat · Topics · Item · Recommended: Topics · New Chat');
+  assert.equal(orderDetail.includes('core/'), false, 'order detail must never expose raw core/ IDs');
+
+  const newOrderDetail = page.overallChangeDetail({
+    key: 'opaque-order-new',
+    region_id: 'core/conversation.header',
+    leaf: 'order',
+    write_scope: SCOPE,
+    target: { order: ['core/conversation.share', 'core/conversation.export'] },
+    state: 'new',
+  });
+  assert.equal(newOrderDetail, 'New · Recommended: Share · Export');
+  assert.equal(newOrderDetail.includes('core/'), false);
+
+  // Non-order leaves keep their existing display untouched.
+  assert.equal(
+    page.overallChangeDetail({
+      key: 'opaque-vis',
+      region_id: 'core/conversation.header',
+      id: 'core/conversation.topics',
+      leaf: 'visibility',
+      write_scope: SCOPE,
+      current: { visibility: 'hidden' },
+      target: { visibility: 'pinned' },
+      state: 'update',
+    }),
+    'Current: Hidden · Recommended: Pinned',
+  );
+  assert.equal(
+    page.overallChangeDetail({
+      key: 'opaque-limit',
+      region_id: 'core/conversation.header',
+      leaf: 'limit',
+      write_scope: SCOPE,
+      current: { limit: 1 },
+      target: { limit: 2 },
+      state: 'update',
+    }),
+    'Current: 1 · Recommended: 2',
+  );
 });

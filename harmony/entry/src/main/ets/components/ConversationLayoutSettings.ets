@@ -17,7 +17,7 @@ import {
   applyServerPlanPatch,
   COMPACT_FOCUS_PRESET_ID,
   defaultSelectedPlanKeys,
-  formatPlanValue,
+  formatPlanValueLabel,
   groupPlanChangesByRegion,
   harmonyPlacementScope,
   overallRecommendationDismissKey,
@@ -39,9 +39,11 @@ import type {
 import { placementEditorNoticeKey } from '../core/UIPlacementReads';
 import type { UIPlacementOverallOutcome } from '../core/UIPlacementReads';
 import type {
+  UIPlacementID,
   UIPlacementPatch,
   UIPlacementPlan,
   UIPlacementPlanChange,
+  UIPlacementRegionID,
   UIPlacementScope,
   UIPlacementTimelinePlanChange,
   UIPlacementTimelinePosition,
@@ -447,13 +449,15 @@ export struct ConversationLayoutSettings {
   }
 
   private overallChangeDetail(change: UIPlacementPlanChange): string {
-    const currentRaw = formatPlanValue(change.current, change.leaf);
-    const targetRaw = formatPlanValue(change.target, change.leaf);
-    const current = currentRaw === undefined ? tr('conversation_layout_recommendation_new') :
-      tr('conversation_layout_recommendation_current')
-        .replace('{value}', this.overallValueLabel(currentRaw));
+    const entryLabel = (regionId: UIPlacementRegionID, entryId: UIPlacementID): string =>
+      this.overallEntryLabel(regionId, entryId);
+    const valueLabel = (value: string | undefined): string => this.overallValueLabel(value);
+    const currentLabel = formatPlanValueLabel(change.region_id, change.current, change.leaf, entryLabel, valueLabel);
+    const targetLabel = formatPlanValueLabel(change.region_id, change.target, change.leaf, entryLabel, valueLabel);
+    const current = currentLabel === undefined ? tr('conversation_layout_recommendation_new') :
+      tr('conversation_layout_recommendation_current').replace('{value}', currentLabel);
     const recommended = tr('conversation_layout_recommendation_next')
-      .replace('{value}', this.overallValueLabel(targetRaw));
+      .replace('{value}', targetLabel ?? this.overallValueLabel(undefined));
     return current + ' · ' + recommended;
   }
 

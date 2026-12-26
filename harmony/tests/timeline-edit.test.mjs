@@ -810,7 +810,7 @@ function loadConversationLayoutSettingsClass() {
     timelineTakeoverStillCurrent,
     applyServerPlanPatch: noop,
     defaultSelectedPlanKeys: () => new Set(),
-    formatPlanValue: noop,
+    formatPlanValueLabel: noop,
     groupPlanChangesByRegion: () => [],
     harmonyPlacementScope: (formFactor) => 'harmony:' + formFactor,
     overallRecommendationDismissKey: () => '',
