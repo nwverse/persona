@@ -280,3 +280,36 @@ test('Batch B (waves 126-131): readable subagent titles, top scrim, dual tab fad
   const traySrc = fs.readFileSync(path.join(etsRoot, 'components/AssistantTrayPanel.ets'), 'utf8');
   assert.match(traySrc, /\.padding\(\{\s*left:\s*Tokens\.page,\s*right:\s*Tokens\.page,\s*top:\s*8,\s*bottom:\s*8\s*\}\)/);
 });
+
+test('Batch C (waves 132-137): subtasks footer row, neutral source pills, digest urgency tints, resources clearance & dark segmented tracks', () => {
+  const familySrc = fs.readFileSync(path.join(etsRoot, 'components/AgentFamilyLine.ets'), 'utf8');
+  assert.doesNotMatch(familySrc, /maxWidth:\s*'36%'/);
+  assert.match(familySrc, /this\.content\(false\)/);
+
+  const placeSrc = fs.readFileSync(path.join(etsRoot, 'components/ProjectAgentPlaceLine.ets'), 'utf8');
+  assert.match(placeSrc, /isOpaqueSlugTitle\(/);
+  assert.doesNotMatch(placeSrc, /Colors\.aiWash/);
+
+  const navHostSrc = fs.readFileSync(path.join(etsRoot, 'components/ShellNavigationHost.ets'), 'utf8');
+  assert.match(navHostSrc, /\.stroke\(Colors\.phoneDrawerSurface\)/);
+
+  const overviewSrc = fs.readFileSync(path.join(etsRoot, 'components/OverviewPage.ets'), 'utf8');
+  assert.match(overviewSrc, /digestUrgencyLevel\(/);
+  assert.match(overviewSrc, /Colors\.dangerWash/);
+  assert.match(overviewSrc, /Colors\.workingWash/);
+
+  const resourcesSrc = fs.readFileSync(path.join(etsRoot, 'components/ResourcesPage.ets'), 'utf8');
+  assert.match(resourcesSrc, /top:\s*28/);
+  assert.match(resourcesSrc, /stateEffect:\s*false/);
+
+  const usageSrc = fs.readFileSync(path.join(etsRoot, 'components/TokenUsageSheet.ets'), 'utf8');
+  assert.match(usageSrc, /Colors\.pairSegmentActive/);
+  assert.match(usageSrc, /Colors\.pairSegmentTrack/);
+
+  const darkPalette = JSON.parse(fs.readFileSync(path.join(etsRoot, '../resources/dark/element/color.json'), 'utf8'));
+  assert.equal(darkPalette.color.find((c) => c.name === 'persona_pair_segment_active')?.value, '#63636A');
+  assert.equal(darkPalette.color.find((c) => c.name === 'persona_phone_drawer_surface_transparent')?.value, '#00171717');
+
+  const allChatsSrc = fs.readFileSync(path.join(etsRoot, 'components/PhoneAllChats.ets'), 'utf8');
+  assert.match(allChatsSrc, /\.scrollBar\(BarState\.Off\)/);
+});
