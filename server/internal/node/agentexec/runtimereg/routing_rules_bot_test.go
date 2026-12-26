@@ -7,7 +7,7 @@ import (
 )
 
 func TestLastTextBotNormalizesMarkAndSuppressesAsks(t *testing.T) {
-	long := make([]byte, MaxLastText+40)
+	long := make([]byte, maxLastText+40)
 	for i := range long {
 		long[i] = 'a'
 	}
