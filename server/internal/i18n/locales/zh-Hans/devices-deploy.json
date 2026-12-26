@@ -26,6 +26,8 @@
   "idle_check_failed": "检查电脑是否空闲失败：{err}",
   "open_package_failed": "打开 Persona 更新包失败：{err}",
   "prepare_failed": "准备 Persona 更新失败：{err}",
+  "bootstrap_size_cliff": "node_update_bootstrap_size_cliff: 这台电脑上的旧版 Persona 节点仅接受不超过 {limit} MiB 的 RPC 更新，而目标程序包为 {size} MiB。请先通过原有安装或 SSH 渠道在这台电脑上手动升级一次（可用 persona-link node status --json 查看实际程序路径，替换为新版后重启常驻服务），之后即可恢复自动 RPC 更新。",
+  "bootstrap_size_cliff_ssh_failed": "node_update_bootstrap_size_cliff: 这台电脑上的旧版 Persona 节点仅接受不超过 {limit} MiB 的 RPC 更新（目标程序包为 {size} MiB），且自动 SSH 回退升级失败：{err}。请在这台电脑上手动升级一次（可用 persona-link node status --json 查看实际程序路径，替换为新版后重启常驻服务）。",
   "bad_transaction": "这台电脑上的 Persona 返回了无效的更新事务",
   "bad_offset": "这台电脑上的 Persona 返回了无效的更新传输位置",
   "read_package_failed": "读取 Persona 更新包失败：{err}",
