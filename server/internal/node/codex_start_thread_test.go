@@ -1278,6 +1278,9 @@ func refuseFirstMessages(t *testing.T, n *Node, rf *remoteFixture, cwd string, i
 	rf.reject, rf.rejectCode = "turn/start", -32602
 	rf.archive = func(method, thread string) { moveCodexRollout(t, home, thread, method == "thread/archive") }
 	rf.response = func(method string, p map[string]any) (any, bool) {
+		if method == "thread/turns/list" { // as Codex 0.177.4 says of a thread that never had a message
+			return &codexError{Code: -32600, Message: "thread is not materialized yet; thread/turns/list is unavailable before first user message"}, true
+		}
 		out, ok := made(method, p)
 		if method == "thread/start" {
 			id, now := ids[starts], time.Now()
