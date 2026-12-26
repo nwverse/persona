@@ -10,10 +10,10 @@ import (
 
 // Independent facets describe the scope and type of evidence, never answers.
 // A topical synonym alone cannot admit an archive hit.
-type evidenceFacets uint32
+type evidenceFacets struct{ mask uint32 }
 
 const (
-	unbound evidenceFacets = 1 << iota
+	unbound uint32 = 1 << iota
 	bound
 	global
 	shared
@@ -42,7 +42,7 @@ const (
 var unboundPattern = lazyre.New(`(?i)无项目|(?:没[有]?|未|不|无|尚未)绑定|项目(?:名)?为空|未指定项目|unbound|without (?:a )?(?:bound )?project|no project`) // i18n-ignore: query vocabulary
 
 var facetPatterns = []struct {
-	facet evidenceFacets
+	facet uint32
 	re    *lazyre.Regexp
 }{
 	{unbound, unboundPattern},
@@ -79,13 +79,19 @@ func evidenceFor(s string) evidenceFacets {
 			input = unboundPattern.ReplaceAllString(s, " ")
 		}
 		if p.re.MatchString(input) {
-			f |= p.facet
+			f.mask |= p.facet
 		}
 	}
 	return f
 }
 
-func (f evidenceFacets) has(mask evidenceFacets) bool { return f&mask == mask }
+func (f evidenceFacets) has(mask uint32) bool { return f.mask&mask == mask }
+
+func (f evidenceFacets) overlap(other evidenceFacets) evidenceFacets {
+	return evidenceFacets{mask: f.mask & other.mask}
+}
+
+func (f evidenceFacets) count() int { return bits.OnesCount32(f.mask) }
 
 func (q evidenceFacets) applicable(f evidenceFacets) bool {
 	if q.has(unbound) && !q.has(bound) && f.has(bound) && !f.has(unbound) {
@@ -94,7 +100,7 @@ func (q evidenceFacets) applicable(f evidenceFacets) bool {
 	if q.has(bound) && !q.has(unbound) && f.has(unbound) && !f.has(bound) {
 		return false
 	}
-	if q.has(theme|screenshot) && !f.has(pairedThemes|screenshot) && q&(deployment|revision|approval) == 0 {
+	if q.has(theme|screenshot) && !f.has(pairedThemes|screenshot) && q.mask&(deployment|revision|approval) == 0 {
 		return false
 	}
 	if q.has(role|private) && !f.has(private) && !f.has(role|shared) {
@@ -112,7 +118,7 @@ type factCoverage struct {
 }
 
 func (c factCoverage) novelty(other factCoverage) int {
-	n := bits.OnesCount32(uint32(c.facets &^ other.facets))
+	n := bits.OnesCount32(c.facets.mask &^ other.facets.mask)
 	for term := range c.terms {
 		if !other.terms[term] {
 			n++
@@ -139,7 +145,7 @@ func preferCoverage(rows []Entry, coverage map[string]factCoverage) {
 		copy(rows[i+1:best+1], rows[i:best])
 		rows[i] = next
 		c := coverage[next.ID()]
-		used.facets |= c.facets
+		used.facets.mask |= c.facets.mask
 		for term := range c.terms {
 			used.terms[term] = true
 		}
@@ -150,7 +156,7 @@ var clausePunctuation = strings.NewReplacer(",", " ", ".", " ", "!", " ", "?", "
 
 func (q evidenceFacets) allowsRule(overlap evidenceFacets) bool {
 	return overlap.has(reporting|language) || overlap.has(testScope|testBreadth) ||
-		q.has(waiting) && q&(approval|polling) != 0 && overlap.has(waiting)
+		q.has(waiting) && q.mask&(approval|polling) != 0 && overlap.has(waiting)
 }
 
 // Do not compare unordered bags of words for directed or conditional claims.

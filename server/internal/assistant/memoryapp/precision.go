@@ -1,7 +1,6 @@
 package memoryapp
 
 import (
-	"math/bits"
 	"slices"
 	"strings"
 
@@ -164,8 +163,7 @@ func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 		if !requested.applicable(facets) {
 			continue
 		}
-		overlap := requested & facets
-		count := bits.OnesCount32(uint32(overlap))
+		overlap := requested.overlap(facets)
 		rule := isLocal && e.SourceRef() == "owner:working-rules"
 		decision := isLocal && strings.HasSuffix(e.SourceRef(), "/memory.jsonl")
 		seen := map[string]bool{}
@@ -218,7 +216,7 @@ func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 				break
 			}
 		}
-		score += 2 * count
+		score += 2 * overlap.count()
 		if rule {
 			score += 7
 		}
