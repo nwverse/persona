@@ -473,7 +473,9 @@ export function VirtualTranscriptRows({
       data-virtual-count={rows.length}
       data-virtual-mounted={items.length}
       className={className}
-      style={{ position: "relative", height: totalHeight }}
+      // No transition, here and on the rows: with reduced motion styles.css gives everything one of 1 ms, and a new height
+      // or place would count only from the next frame. A scroll written in this commit would be cut at the old end.
+      style={{ position: "relative", height: totalHeight, transition: "none" }}
     >
       {items.map((item: VirtualItem) => {
         const row = rows[item.index];
@@ -489,7 +491,7 @@ export function VirtualTranscriptRows({
             data-segment-identity={row.segment?.identity}
             // placed by `top`, not a transform: a code block's sticky title bar works from where the row is laid out, and a
             // translated row is laid out at the list's top, so the bar would count as scrolled past and cover the code (#35341)
-            style={{ position: "absolute", top: item.start - scrollMargin, left: 0, right: 0 }}
+            style={{ position: "absolute", top: item.start - scrollMargin, left: 0, right: 0, transition: "none" }}
           >
             {row.node}
           </div>
