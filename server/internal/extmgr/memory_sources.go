@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -759,7 +760,8 @@ func memoryPage(ctx context.Context, proc memoryCaller, params wire.MemoryEntrie
 		}
 		return wire.MemoryEntriesResult{}, 0, errors.New(repoWords(err.Error()))
 	}
-	page, err := memoryPageOfCollect(raw, b.AnswerMost, drops)
+	v2, _ := proc.(memoryV2Caller)
+	page, err := decodeMemoryPage(raw, b.AnswerMost, drops, params, v2.includeAssistantOnly)
 	return page, len(raw), err
 }
 
@@ -784,6 +786,10 @@ func memoryPageOf(raw json.RawMessage, most int) (wire.MemoryEntriesResult, erro
 // blocks whose JSON shape cannot decode. The blocks are first taken as raw
 // messages, so one wrong-typed dimension never fails the entry's outer decode.
 func memoryPageOfCollect(raw json.RawMessage, most int, drops *map[string]int) (wire.MemoryEntriesResult, error) {
+	return decodeMemoryPage(raw, most, drops, wire.MemoryEntriesParams{}, false)
+}
+
+func decodeMemoryPage(raw json.RawMessage, most int, drops *map[string]int, params wire.MemoryEntriesParams, owner bool) (wire.MemoryEntriesResult, error) {
 	if len(raw) > most {
 		return wire.MemoryEntriesResult{}, fmt.Errorf("an answer of %d bytes, over %d", len(raw), most)
 	}
@@ -817,6 +823,13 @@ func memoryPageOfCollect(raw json.RawMessage, most int, drops *map[string]int) (
 			continue
 		}
 		w := wire.MemoryEntry(rawEntry.memoryEntryWithoutTriple)
+		if !rawEntry.allowed(params, owner) {
+			continue
+		}
+		w.OriginSpace = mainSpace(w.OriginSpace)
+		if rawEntry.Space != "" {
+			w.OriginSpace = mainSpace(rawEntry.Space)
+		}
 		decodeMemoryDimension(rawEntry.Where, &w.Where, drops, "where")
 		decodeMemoryDimension(rawEntry.Who, &w.Who, drops, "who")
 		decodeMemoryDimension(rawEntry.When, &w.When, drops, "when")
@@ -831,9 +844,41 @@ type memoryEntryWithoutTriple wire.MemoryEntry
 
 type memoryEntryJSON struct {
 	memoryEntryWithoutTriple
-	Where json.RawMessage `json:"where"`
-	Who   json.RawMessage `json:"who"`
-	When  json.RawMessage `json:"when"`
+	Space      string          `json:"space"`
+	Project    string          `json:"project"`
+	Visibility string          `json:"visibility"`
+	Where      json.RawMessage `json:"where"`
+	Who        json.RawMessage `json:"who"`
+	When       json.RawMessage `json:"when"`
+}
+
+// Check v2 labels before converting to the legacy wire entry. Older replies
+// still pass through the source and applicability checks in Assistant.
+func (e memoryEntryJSON) allowed(p wire.MemoryEntriesParams, owner bool) bool {
+	owner = owner && mainSpace(p.Space) == ""
+	if e.Space != "" && (mainSpace(e.Space) != mainSpace(p.Space) || e.OriginSpace != "" && mainSpace(e.Space) != mainSpace(e.OriginSpace)) {
+		return false
+	}
+	if e.Project != "" && !(owner && len(p.Projects) == 0) && !slices.Contains(p.Projects, e.Project) {
+		return false
+	}
+	if !owner && strings.HasPrefix(e.SourceRef, "project:") {
+		// Historical project summaries were private. Never promote a legacy
+		// response just because a project with that name is still active.
+		if e.Project == "" || e.SourceRef != "project:"+e.Project || ext.NormalizeMemoryVisibility(e.Visibility) != ext.MemoryShared {
+			return false
+		}
+	}
+	if e.Visibility == "" {
+		return true
+	}
+	switch ext.NormalizeMemoryVisibility(e.Visibility) {
+	case ext.MemoryShared:
+		return len(e.Categories) == 0
+	case ext.MemoryPrivate:
+		return owner
+	}
+	return false
 }
 
 // decodeMemoryDimension decodes one optional block on its own. A wrong JSON

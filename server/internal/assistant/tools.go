@@ -393,9 +393,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		policy := s.trackPolicy(ctx, space)
 		if guest && guestErr == nil && name == "kb_search" {
 			ctx = kbtools.WithGuestMemory(ctx, self)
-		} else if name == "kb_search" && guestErr == nil && !s.isMain(ctx, self) && memoryapp.SceneConfigured(s.memoryExtension) && s.isLeader(ctx, self) {
+		} else if (name == "kb_search" || name == "memory_remember") && !guest && guestErr == nil && !s.isMain(ctx, self) && memoryapp.SceneConfigured(s.memoryExtension) && s.isLeader(ctx, self) {
 			project, _ := s.leaderBoundProject(ctx, self)
-			ctx = kbtools.WithMemoryTopic(ctx, project)
+			ctx = kbtools.WithMemoryProject(ctx, project)
 		}
 		ctx = kbrel.WithCaller(ctx, kbrel.Caller{Space: space, Known: spaceKnown && guestErr == nil, Guest: guest || guestErr != nil, NoKBWrite: policy.NoKBWrite,
 			SpaceDenyMainRead: func(target string) bool { return s.trackPolicy(ctx, target).DenyMainRead }})

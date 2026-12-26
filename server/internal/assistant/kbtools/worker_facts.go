@@ -59,13 +59,25 @@ func (c *Component) WorkerSearch(store any, authorize func(context.Context) (str
 		defer func() {
 			logf("worker memory at=%s task=%q ids=%q elapsed=%s", start.UTC().Format(time.RFC3339Nano), task, ids, time.Since(start))
 		}()
-		rows, status, limited := c.workerFacts(ctx, e, strings.TrimSpace(query), project == "")
+		source, versioned := c.memorySource.(interface{ MemorySourcesGeneration() uint64 })
+		var generation uint64
+		if versioned {
+			generation = source.MemorySourcesGeneration()
+		}
+		entries, ok := c.sharedFacts(ctx, e, strings.TrimSpace(query), project)
+		if !ok {
+			return nil, "unavailable", false
+		}
 		if ctx.Err() != nil {
 			return nil, "unavailable", false
 		}
 		if id, p := authorize(ctx); id != task || p != project || p != "" && !workerProject(e, p) || ctx.Err() != nil {
 			return nil, "", false
 		}
+		if c.host.OutwardReader(ctx) || versioned && source.MemorySourcesGeneration() != generation {
+			return nil, "", false
+		}
+		rows, status, limited := c.workerFacts(ctx, e, entries, project)
 		for _, row := range rows {
 			ids = append(ids, row.ID)
 		}
@@ -78,11 +90,14 @@ func workerProject(e *kb.Engine, slug string) bool {
 		return false
 	}
 	p, ok, err := e.Store.ProjectStrict(slug)
-	return err == nil && ok && p.Slug == slug && p.Live() && len(p.SensitiveCategories) == 0
+	return err == nil && ok && p.Slug == slug && p.Live() && p.Status != "ignored" && len(p.SensitiveCategories) == 0
 }
 
 // Require an explicit grant for the current document. Older shared coordinates may predate revision digests.
-func workerSource(e *kb.Engine, ref string) bool {
+func workerSource(e *kb.Engine, ref, project string) bool {
+	if kind, id, ok := kb.SummarySourceEntity(ref); ok {
+		return kind == kb.KindProject && id == project && workerProject(e, id) && !e.ArchiveHidden(kind, id) && strings.TrimSpace(e.Store.Summary(kind, id)) != ""
+	}
 	// Imported Markdown has no host document. The negotiated worker read
 	// enforces its live visibility and purge state in the provider ledger.
 	if name, ok := strings.CutPrefix(ref, "external:"); ok {
@@ -97,16 +112,15 @@ func workerSource(e *kb.Engine, ref string) bool {
 		return false
 	}
 	for _, slug := range doc.Projects {
-		if !workerProject(e, slug) {
+		if slug != project || !workerProject(e, slug) {
 			return false
 		}
 	}
 	return true
 }
 
-// Search omits the project from the request even for bound tasks. Apply the
-// global-only filter based on the task grant, independently of that request.
-func (c *Component) sharedFacts(ctx context.Context, e *kb.Engine, query, project string, global bool) ([]memoryapp.Entry, bool) {
+// Search and handoff use the same authenticated project and live source checks.
+func (c *Component) sharedFacts(ctx context.Context, e *kb.Engine, query, project string) ([]memoryapp.Entry, bool) {
 	reader, ok := c.memorySource.(memorySearchReader)
 	if !ok || !reader.PrimaryMemoryConfigured() {
 		return nil, false
@@ -119,24 +133,21 @@ func (c *Component) sharedFacts(ctx context.Context, e *kb.Engine, query, projec
 	if !ok {
 		return nil, false
 	}
+	scene := memoryapp.NewScene("", "", params.Projects, "").ForTask()
 	var allowed []memoryapp.Entry
 	for _, entry := range merged.Entries() {
-		if global && !(memoryapp.Scene{}).ForTask().Includes(entry) {
+		if !scene.Includes(entry) {
 			continue
 		}
 		text := entry.Assistant("").Text
-		if entry.AutoFact() && !privateFactText(text) && !kb.AutomatedStatus(text) && entry.AllSources(func(ref string) bool { return workerSource(e, ref) }) {
+		if entry.WorkerFact(project) && !privateFactText(text) && !kb.AutomatedStatus(text) && entry.AllSources(func(ref string) bool { return workerSource(e, ref, project) }) {
 			allowed = append(allowed, entry)
 		}
 	}
 	return allowed, ctx.Err() == nil
 }
 
-func (c *Component) workerFacts(ctx context.Context, e *kb.Engine, query string, global bool) ([]assistantwire.KBAgentMatch, string, bool) {
-	entries, ok := c.sharedFacts(ctx, e, query, "", global)
-	if !ok {
-		return nil, "unavailable", false
-	}
+func (c *Component) workerFacts(ctx context.Context, e *kb.Engine, entries []memoryapp.Entry, project string) ([]assistantwire.KBAgentMatch, string, bool) {
 	note := i18n.T(c.host.Lang(ctx), "assistant-settings_tool.agent_memory_notice")
 	var rows []assistantwire.KBAgentMatch
 	seen := map[string]bool{}
@@ -148,7 +159,7 @@ func (c *Component) workerFacts(ctx context.Context, e *kb.Engine, query string,
 		}
 		text := entry.Assistant("").Text
 		key := normalizeSearchText(text)
-		if seen[key] {
+		if seen[key] || !entry.AllSources(func(ref string) bool { return workerSource(e, ref, project) }) {
 			continue
 		}
 		row := assistantwire.KBAgentMatch{Kind: "memory", ID: proto.AssistantEntryID(entry.ID()), Text: text, Note: note}
@@ -192,7 +203,7 @@ func (c *Component) PrepareHandoff(ctx context.Context, query, project, lang str
 	if versioned {
 		generation = source.MemorySourcesGeneration()
 	}
-	facts, ok := c.sharedFacts(ctx, e, query, project, project == "")
+	facts, ok := c.sharedFacts(ctx, e, query, project)
 	if !ok || !authorize(ctx) || project != "" && !workerProject(e, project) || ctx.Err() != nil {
 		return nil, nil
 	}
@@ -215,7 +226,7 @@ func (c *Component) PrepareHandoff(ctx context.Context, query, project, lang str
 			return false
 		}
 		for _, ref := range refs {
-			if !workerSource(e, ref) {
+			if !workerSource(e, ref, project) {
 				return false
 			}
 		}

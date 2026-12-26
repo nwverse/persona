@@ -395,7 +395,7 @@ func TestGroupGuestMemoryIntersection(t *testing.T) {
 	}
 }
 
-func TestDirectionMemoryTopicAndGlobalMain(t *testing.T) {
+func TestDirectionMemoryProjectAndGlobalMain(t *testing.T) {
 	h := newHost(t)
 	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
 	topic := "atlas"
@@ -407,7 +407,7 @@ func TestDirectionMemoryTopicAndGlobalMain(t *testing.T) {
 		}
 		return nil
 	}))
-	c.searchRecall(WithMemoryTopic(ctx, topic), h.e, "delivery", "", true, 10)
+	c.searchRecall(WithMemoryProject(ctx, topic), h.e, "delivery", "", true, 10)
 	topic = ""
 	c.searchRecall(ctx, h.e, "delivery", "", true, 10)
 	if calls != 2 {
@@ -475,7 +475,7 @@ func TestSharedRevisionAndGlobalWorker(t *testing.T) {
 	current, legacy := kb.RememberSource(doc), "shared:"+doc.ID
 	check := func(ref string, want bool) {
 		t.Helper()
-		if workerSource(h.e, ref) != want || searchSourceNotSensitive(h.e, ref) != want {
+		if workerSource(h.e, ref, "") != want || searchSourceNotSensitive(h.e, ref) != want {
 			t.Errorf("unexpected source decision %s want %t", ref, want)
 		}
 	}
@@ -593,4 +593,105 @@ func TestHandoffRechecksEveryAttempt(t *testing.T) {
 	send("prompt", true)
 	reader.generation++
 	send("prompt", false)
+}
+
+func TestMemoryProjectDefaultsAndDelivery(t *testing.T) {
+	h := newHost(t)
+	for _, slug := range []string{"atlas", "other", "restricted"} {
+		p := &kb.Project{Slug: slug, Name: slug, Status: "active"}
+		if slug == "restricted" {
+			p.SensitiveCategories = []string{"health"}
+		}
+		if err := h.e.Store.PutProject(p); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.e.Store.PutSummary(kb.KindProject, slug, "Release on Thursday."); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var entries []wire.MemoryEntry
+	calls := 0
+	reader := workerWriter{func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
+		calls++
+		if private || strings.Join(p.Projects, ",") != "atlas" {
+			t.Fatal(p)
+		}
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: entries}}
+	}, true}
+	c := NewWithSync(h, reader)
+	ctx := WithWriteInspect(WithMemoryPersonal(rememberCtx(), true), func(string) ([]string, error) { return nil, nil })
+	for i, tc := range []struct {
+		project, visibility string
+		shared              bool
+	}{
+		{"atlas", "", true}, {"other", "", true}, {"atlas", "private", false}, {"restricted", "", false}, {"", "", false}, {"", "shared", true},
+	} {
+		raw, _ := json.Marshal(rememberArgs{Text: fmt.Sprintf("Delivery rule %d", i), Visibility: tc.visibility})
+		if _, err := c.Tool(WithMemoryProject(ctx, tc.project), "memory_remember", raw); err != nil {
+			t.Fatal(i, err)
+		}
+		events, err := h.e.Store.SourceEventReceipts(kbwire.EventPosition(i), 1)
+		if err != nil || len(events) != 1 {
+			t.Fatal(i, err)
+		}
+		ref := events[0].SourceRefs[0]
+		item, _, _, err := h.e.Store.ReadRememberRef(ref)
+		if err != nil || kb.SharedRemember(item) != tc.shared || strings.Join(item.Projects, ",") != tc.project {
+			t.Fatal(i, err, item)
+		}
+		entries = append(entries, wire.MemoryEntry{ID: fmt.Sprint(i), Layer: "fact", Status: "active", SourceRef: string(ref.SourceID), Text: item.Content})
+	}
+	for _, slug := range []string{"atlas", "other", "restricted"} {
+		entries = append(entries, wire.MemoryEntry{ID: slug, Layer: "fact", Status: "active", SourceRef: "project:" + slug, Text: "Summary " + slug, Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: wire.MemoryPlaceID(slug)}}}})
+	}
+	search := c.WorkerSearch(&platformtest.MemStore{}, func(context.Context) (string, string) { return "task", "atlas" }, t.Logf)
+	rows, status, _ := search(ctx, "delivery")
+	if status != "ok" || len(rows) != 3 {
+		t.Fatal(status, rows)
+	}
+	for _, row := range rows {
+		switch row.Text {
+		case "Delivery rule 0", "Delivery rule 5", "Summary atlas":
+		default:
+			t.Fatal(row)
+		}
+	}
+	handoff, check := c.PrepareHandoff(ctx, "delivery", "atlas", "en", func(context.Context) bool { return true })
+	if len(handoff) != 3 || !check(ctx) {
+		t.Fatal(handoff)
+	}
+	if _, err := h.e.ApplyUser(kb.KindProject, "atlas", kb.UserUpdate{SensitiveCategories: []string{"health"}}); err != nil {
+		t.Fatal(err)
+	}
+	if check(ctx) {
+		t.Fatal("revoked handoff")
+	}
+	if rows, _, _ := search(ctx, "delivery"); len(rows) != 0 || calls != 2 {
+		t.Fatal(rows, calls)
+	}
+}
+
+func TestWorkerSearchRevokedBeforeDelivery(t *testing.T) {
+	h := newHost(t)
+	if _, err := h.e.PutUserDoc(kb.DocWrite{ID: retainedRememberID, Title: "Release", Body: "Use staged delivery", Tags: []string{kb.RememberTag, kb.WorkerShareTag}}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	doc, _ := h.e.Store.Item(kb.KindDoc, retainedRememberID)
+	reader := semanticReadFunc(func(_ wire.MemoryEntriesParams, _ bool) []wire.MemoryEntriesResult {
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "rule", Layer: "fact", Status: "active", SourceRef: kb.RememberSource(doc), Text: doc.Content}}}}
+	})
+	checks := 0
+	search := NewWithSync(h, reader).WorkerSearch(&platformtest.MemStore{}, func(context.Context) (string, string) {
+		checks++
+		if checks == 2 {
+			if _, err := h.e.PutUserDoc(kb.DocWrite{ID: retainedRememberID, Title: "Release", Body: doc.Content, Tags: kb.RememberTags}, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return "task", ""
+	}, t.Logf)
+	rows, status, _ := search(t.Context(), "delivery")
+	if checks != 2 || status != "empty" || len(rows) > 0 {
+		t.Fatal(checks, status, rows)
+	}
 }

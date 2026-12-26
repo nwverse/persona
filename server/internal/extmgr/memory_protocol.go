@@ -86,14 +86,19 @@ type memoryV2Caller struct {
 
 func (c memoryV2Caller) Call(ctx context.Context, method string, params, out any) error {
 	p := params.(wire.MemoryEntriesParams)
-	topic := ""
+	project := ""
 	if len(p.Projects) == 1 {
-		topic = p.Projects[0]
+		project = p.Projects[0]
+	}
+	private := c.includeAssistantOnly && mainSpace(p.Space) == ""
+	visibility := ext.MemoryShared
+	if private {
+		visibility = ext.MemoryPrivate
 	}
 	err := c.memoryCaller.Call(ctx, method, memoryEntriesV2{
-		Scope: memoryAudience(p.Space, c.includeAssistantOnly), Topic: topic,
+		Scope: memoryAudience(p.Space, private), Project: project, Visibility: visibility,
 		MemoryEntriesParams: p, ContractVersion: memoryContractVersion, Dataset: c.dataset,
-		IncludeAssistantOnly: c.includeAssistantOnly,
+		IncludeAssistantOnly: private,
 	}, out)
 	if err != nil {
 		return err

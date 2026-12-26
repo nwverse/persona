@@ -111,3 +111,45 @@ func putRetainSummary(t *testing.T, e *kb.Engine, id, text string, cats []string
 		t.Fatal(err)
 	}
 }
+
+type sharedSummaryWriter struct{ *retainTestProvider }
+
+func (sharedSummaryWriter) WorkerMemoryWritable() bool { return true }
+
+func TestMemoryProjectSummaryDefaultsShared(t *testing.T) {
+	c, e, store, _ := newSourceEventHarness(t)
+	var got []kbwire.RetainMaterial
+	p := sharedSummaryWriter{&retainTestProvider{configured: true, consumer: "writer", write: func(_ kbwire.DurableEvent, m kbwire.RetainMaterial) error { got = append(got, m); return nil }}}
+	c.BindExtensions(p)
+	putRetainSummary(t, e, "atlas", "Delivery decision.", nil)
+	putRetainSummary(t, e, "restricted", "Private report.", []string{"health"})
+	if n, err := consumeRetainTest(t, c, e, store, p.consumer, time.Now()); n != 2 || err != nil || len(got) != 1 || !got[0].SharedWithWorkers || got[0].Project != "atlas" {
+		t.Fatal(n, err, got)
+	}
+}
+
+func TestPrivateProjectReceiptCannotUpgradeOnRetry(t *testing.T) {
+	c, e, _, _ := newSourceEventHarness(t)
+	var delivered []kbwire.RetainMaterial
+	p := sharedSummaryWriter{&retainTestProvider{configured: true, consumer: "writer", write: func(_ kbwire.DurableEvent, m kbwire.RetainMaterial) error {
+		delivered = append(delivered, m)
+		return nil
+	}}}
+	c.BindExtensions(p)
+	putRetainSummary(t, e, "atlas", "Legacy note.", nil)
+	s := submittedSegment{Stream: sourceEventHead(t, e, 1), Position: 1}
+	for _, project := range []string{"", "atlas", "other"} {
+		s.Project = project
+		if err := c.retrySubmission(t.Context(), e, p.consumer, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(delivered) != 2 {
+		t.Fatal(delivered)
+	}
+	for _, m := range delivered {
+		if m.Project != "atlas" || m.SharedWithWorkers {
+			t.Fatal(m)
+		}
+	}
+}

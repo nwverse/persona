@@ -36,14 +36,14 @@ type memorySearchReader interface {
 }
 
 type guestMemoryKey struct{}
-type memoryTopicKey struct{}
+type memoryProjectKey struct{}
 
-// WithMemoryTopic binds an authenticated direction to its knowledge project.
-func WithMemoryTopic(ctx context.Context, project string) context.Context {
+// WithMemoryProject binds an authenticated direction to its knowledge project.
+func WithMemoryProject(ctx context.Context, project string) context.Context {
 	if project == "" {
 		return ctx
 	}
-	return context.WithValue(ctx, memoryTopicKey{}, project)
+	return context.WithValue(ctx, memoryProjectKey{}, project)
 }
 
 // WithGuestMemory binds the scope to a host-authenticated guest session,
@@ -93,12 +93,15 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	readCtx, cancel := context.WithTimeout(ctx, semanticSearchTimeout)
 	defer cancel()
 	params := wire.MemoryEntriesParams{Query: query, Space: space}
-	if topic, _ := ctx.Value(memoryTopicKey{}).(string); guest == "" && topic != "" {
-		params.Projects = []string{topic}
+	if project, _ := ctx.Value(memoryProjectKey{}).(string); guest == "" && project != "" {
+		params.Projects = []string{project}
 	}
 	merged, ok := recallPrimary(readCtx, reader, params, includeAssistantOnly, false)
 	if !ok {
 		return nil
+	}
+	if space == "main" {
+		space = ""
 	}
 	remaining := semanticSearchMaxBytes - 1 // brackets, with one separator charged per match below
 	seen := make(map[string]bool)
@@ -109,7 +112,7 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	for _, entry := range merged.RankedRecall(query) {
 		picked := entry.Assistant("")
 		ref := entry.SourceRef()
-		if !entry.Searchable() || privateFactText(picked.Text) || picked.OriginSpace != space || !searchSourceMatches(ref, kind, space, messages) {
+		if !entry.Searchable() || privateFactText(picked.Text) || picked.OriginSpace != space && !(space == "" && picked.OriginSpace == "main") || !searchSourceMatches(ref, kind, space, messages) {
 			continue
 		}
 		if !entry.AllSources(func(src string) bool {

@@ -255,7 +255,20 @@ func (c *Component) retainRememberMaterial(ctx context.Context, e *kb.Engine, co
 		return nil, kbwire.ErrSourceEventGap
 	}
 	var stored []string
+	var project string
 	if item != nil {
+		if len(item.Projects) == 1 {
+			project = item.Projects[0]
+		}
+		if kb.SharedRemember(item) && len(item.Projects) > 0 {
+			if project == "" {
+				return nil, nil
+			}
+			p, found, err := e.Store.ProjectStrict(project)
+			if err != nil || !found || p.Slug != project || !p.Live() || p.Status == "ignored" || len(p.SensitiveCategories) > 0 {
+				return nil, err
+			}
+		}
 		stored = item.SensitiveCategories
 	}
 	cats, valid := retainCategories(stored)
@@ -267,7 +280,7 @@ func (c *Component) retainRememberMaterial(ctx context.Context, e *kb.Engine, co
 		return nil, err
 	}
 	if pending != nil {
-		if pending.SharedWithWorkers != kb.SharedRemember(item) {
+		if pending.Project != project || pending.SharedWithWorkers != kb.SharedRemember(item) {
 			return nil, nil
 		}
 		if !pending.Ref.Equal(ref) || pending.ArchiveSource != kbwire.SourceRemember {
@@ -294,7 +307,7 @@ func (c *Component) retainRememberMaterial(ctx context.Context, e *kb.Engine, co
 	if item != nil && !kb.SharedRemember(item) {
 		title = item.Title
 	}
-	return &kbwire.RetainMaterial{Ref: ref, Context: kbwire.RetainContext("Document", title), SharedWithWorkers: kb.SharedRemember(item), ArchiveSource: kbwire.SourceRemember, Categories: cats, Content: string(raw)}, nil
+	return &kbwire.RetainMaterial{Ref: ref, Context: kbwire.RetainContext("Document", title), Project: project, SharedWithWorkers: kb.SharedRemember(item), ArchiveSource: kbwire.SourceRemember, Categories: cats, Content: string(raw)}, nil
 }
 
 func (c *Component) retainSummaryMaterial(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, ref kbwire.DurableSourceRef, pending *kbwire.RetainPending) (*kbwire.RetainMaterial, error) {
@@ -328,6 +341,14 @@ func (c *Component) retainSummaryMaterial(ctx context.Context, e *kb.Engine, con
 	if pending != nil {
 		pending.Connector = material.Connector
 		material.Context = pending.Context
+	}
+	if kind, slug, ok := kb.SummarySourceEntity(string(ref.SourceID)); ok && kind == kb.KindProject {
+		material.Project = slug
+		grant, ok := c.memoryRetainer.(interface{ WorkerMemoryWritable() bool })
+		material.SharedWithWorkers = ok && grant.WorkerMemoryWritable() && (pending == nil || pending.SharedWithWorkers)
+		if pending != nil && pending.SharedWithWorkers != material.SharedWithWorkers {
+			return nil, nil
+		}
 	}
 	material.Categories = cats
 	return &material, nil
