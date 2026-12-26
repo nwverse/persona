@@ -1994,6 +1994,15 @@ Hub scope and public owner from the authenticated socket hello, before page-even
 assistant. Keep the credential fence in that placement dispatch so other hello handlers can still refresh for the
 current sign-in. Test with a different assistant selected and let a retired read finish after switching credentials.
 
+## The hello's features are a snapshot (#42743)
+
+After a hub restart a page can reconnect before the assistant does. Its hello then lacks every capability that depends on
+a connected manager, and the layout page stayed read-only for hours on a healthy hub. Do not treat a missing feature as
+final: `features_changed` replaces the list on the same connection. It repeats every feature, so compare what a reader
+depends on before resetting anything: the same placements must not end an edit or be read again. When the owner leaves,
+keep the layout on screen and only lock it, or each assistant restart would flash the bundled layout. In a test, push the
+hello first and the capability second. A fixture whose first hello already has the feature cannot show this.
+
 ## Cache the main page without trusting old identity (#5025)
 
 - The saved device-token id can outlive the credential it described: pasting a device token and falling back to an old hub do not replace that id. Bind cache identity to a credential fingerprint as well as the device id, and include the proxy prefix in hub identity. Clear cached pages on sign-out/account change and fence asynchronous writes across logout followed by the same login.
@@ -2704,3 +2713,6 @@ history from IndexedDB, or a reader without the hub has nothing to scroll throug
   be reread before the PATCH answers, so a new marker is not judged while a single edit is in flight.
 - Never disable every control for the length of a save. `usePlacementSaveQueue` sends edits one at a time, moves each
   adoption to the revision the previous save returned, and marks only the control being saved.
+- An undo's "before" is the layout the edit was made on: with every edit already sent, even if it is not reread yet, and
+  without the edit's own preview. Public edits take it from `editBase`, never from `displaySnapshot`, which also shows an
+  indent still being adjusted. Private edits have no preview, so theirs comes from the save queue (`unread`).
