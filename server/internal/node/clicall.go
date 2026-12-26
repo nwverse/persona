@@ -597,7 +597,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 		}
 	}
 	if slices.Contains(callerTools, req.Name) {
-		session, assistant := "", false
+		session, t3Codex, assistant := "", "", false
 		if isAsstCaller {
 			// Check OS-verified assistant lineage before cliAgentCaller so an assistant or origin:inbox
 			// worker can never spoof another pane or Codex thread via request parameters. Non-A2A agent
@@ -626,6 +626,9 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 			} else if line := n.peerLineage(c); len(line) > 0 {
 				if t3, inT3 := n.t3codeCodexCaller(line, parentPID, req); inT3 {
 					session = t3
+					if t3 != "" {
+						t3Codex = cmp.Or(req.CodexThreadID, outermostCodexThread(line))
+					}
 				} else if session == "" {
 					var inRuntime bool
 					if session, inRuntime = n.runtimeAgentCaller(line, req, ""); !inRuntime {
@@ -635,7 +638,11 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 			}
 		}
 		if session != "" {
-			return n.callCLISession(ctx, c, req, session, assistant, isAsstCaller, false)
+			res := n.callCLISession(ctx, c, req, session, assistant, isAsstCaller, false)
+			if t3Codex != "" && req.Name == "report_to_supervisor" && peerSameUser(c) && res.IsError && (res.ErrorKind == proto.ToolErrorUnavailable || res.ErrorKind == proto.ToolErrorRateLimited) {
+				return n.queueCLIReport(ctx, session, t3Codex, req, res)
+			}
+			return res
 		}
 		if req.Name == "task_spawn" {
 			return proto.ErrorResult(proto.ToolErrorUnavailable, "task_spawn is not available: no Agent session is known for this pane or Codex thread", 0)
@@ -868,28 +875,22 @@ func (n *Node) callCLISession(ctx context.Context, c net.Conn, req sockRequest, 
 }
 
 func (n *Node) t3codeCodexCaller(line []int, parent func(int) (int, error), req sockRequest) (string, bool) {
-	return n.t3codeCodexCallerIn(line, parent, req, false)
-}
-
-func (n *Node) t3codeCodexCallerIn(line []int, parent func(int) (int, error), req sockRequest, allowReqThread bool) (string, bool) {
 	envThread := outermostCodexThread(line)
 	if envThread == "" && req.CodexThreadID == "" {
 		return "", false
 	}
-	thread := cmp.Or(envThread, map[bool]string{true: req.CodexThreadID}[allowReqThread])
-	if thread == "" || (envThread != "" && req.CodexThreadID != "" && envThread != req.CodexThreadID) {
+	if envThread == "" || (req.CodexThreadID != "" && envThread != req.CodexThreadID) {
 		_, inT3 := n.t3codeCodexThreadOf("", line, parent)
 		return "", inT3
 	}
-	return n.t3codeCodexThreadOf(thread, line, parent)
+	return n.t3codeCodexThreadOf(envThread, line, parent)
 }
 
 func (n *Node) peerLineage(c net.Conn) []int {
-	if c == nil {
-		return nil
-	}
-	if pid, err := peerPID(c); err == nil {
-		return lineage(pid, parentPID)
+	if c != nil {
+		if pid, err := peerPID(c); err == nil {
+			return lineage(pid, parentPID)
+		}
 	}
 	return nil
 }

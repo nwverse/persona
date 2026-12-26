@@ -250,6 +250,14 @@ const (
 	t3codeCallerThread = "t3code-new-0b5c9a51-6f1e-4f0a-9d7c-3c1e2a4b5d6f"
 )
 
+func writeT3ServerState(t *testing.T, home string, pid int) {
+	t.Helper()
+	st, _ := json.Marshal(map[string]any{"version": 1, "pid": pid, "port": 1, "origin": "http://127.0.0.1:1"})
+	if os.MkdirAll(filepath.Join(home, "userdata"), 0o755) != nil || os.WriteFile(filepath.Join(home, "userdata", "server-runtime.json"), st, 0o600) != nil {
+		t.Fatal("writing the T3 server state")
+	}
+}
+
 // t3codeCallerNode is a node whose machine runs a T3 Code thread on Claude, in mode, listed by the T3 Code bridge with
 // that Claude session as its transcript; the thread's claude is this test process, so a command line that dials the
 // node from here is one the claude ran. server sets the pid T3 Code's server state names (this process's parent: the
@@ -264,12 +272,7 @@ func t3codeCallerNode(t *testing.T, mode string) (n *Node, ask func(map[string]a
 	t.Cleanup(freshOffline) // the offline scan is the package's: the next test must not list this transcript
 	home := t.TempDir()
 	t.Setenv("T3CODE_HOME", home)
-	server = func(pid int) {
-		st, _ := json.Marshal(map[string]any{"version": 1, "pid": pid, "port": 1, "origin": "http://127.0.0.1:1"})
-		if os.MkdirAll(filepath.Join(home, "userdata"), 0o755) != nil || os.WriteFile(filepath.Join(home, "userdata", "server-runtime.json"), st, 0o600) != nil {
-			t.Fatal("writing the T3 server state")
-		}
-	}
+	server = func(pid int) { writeT3ServerState(t, home, pid) }
 	server(os.Getppid())
 	writeTranscript(t, n.home, "/w/app", t3codeCallerClaude, time.Now(),
 		`{"type":"user","uuid":"u1","timestamp":"2026-12-13T05:48:28Z","cwd":"/w/app","entrypoint":"t3-code","sessionId":"`+
@@ -393,12 +396,7 @@ func TestT3CodeCodexThreadCallsAndSecurityInvariants(t *testing.T) {
 	if _, err := ensureLaunchKey(nodeclient.LaunchKeyPath()); err != nil {
 		t.Fatal(err)
 	}
-	writeServer := func(pid int) {
-		st, _ := json.Marshal(map[string]any{"version": 1, "pid": pid, "port": 1, "origin": "http://127.0.0.1:1"})
-		if os.MkdirAll(filepath.Join(home, "userdata"), 0o755) != nil || os.WriteFile(filepath.Join(home, "userdata", "server-runtime.json"), st, 0o600) != nil {
-			t.Fatal("writing T3 server state")
-		}
-	}
+	writeServer := func(pid int) { writeT3ServerState(t, home, pid) }
 	writeServer(os.Getppid())
 	n.codices = newCodexRegistry()
 	n.codices.threads[codexThread], n.codices.threads[otherThread] = codexSource{thread: codexThread, home: "/codex"}, codexSource{thread: otherThread, home: "/codex"}
@@ -417,9 +415,12 @@ func TestT3CodeCodexThreadCallsAndSecurityInvariants(t *testing.T) {
 	swap(t, &processExecutable, func(pid int) string { return curExe[pid] })
 
 	// 1. Real Unix socket: callerTools, verified/A2A/secret/artifact/resource tools, report.submit, mcp.tools, mcp.call.
+	cliReq := func(name, thread string) map[string]any {
+		return map[string]any{"kind": "cli.call", "name": name, "codex_thread_id": thread, "args": map[string]any{}}
+	}
 	for _, name := range []string{"todo_decisions", "task_spawn", "task_plan", "task_review", "report_to_supervisor",
 		"a2a_report", "a2a_get", "a2a_send", "secret_store", "onepassword_vaults", "web_publish", "resource_status"} {
-		if got := ask(map[string]any{"kind": "cli.call", "name": name, "codex_thread_id": codexThread, "args": map[string]any{}}); got["session_id"] != t3Thread || got["assistant"] != false {
+		if got := ask(cliReq(name, codexThread)); got["session_id"] != t3Thread || got["assistant"] != false {
 			t.Fatalf("cli.call %s = %v, want %s", name, got, t3Thread)
 		}
 	}
@@ -454,35 +455,43 @@ func TestT3CodeCodexThreadCallsAndSecurityInvariants(t *testing.T) {
 	if b, err := n.forwardBoundReport(t.Context(), signBound("todo-1")); err != nil || strings.Contains(string(b), `"is_error":true`) {
 		t.Fatalf("forwardBoundReport exited with todo = %s %v", b, err)
 	}
-	setOwner := func(id string, owner *runtimeConn) {
+	setExtraRow := func(extra string, threads map[string]string) {
 		n.runtimes.mu.Lock()
-		if owner == nil {
-			delete(n.runtimes.owner, id)
-		} else {
-			n.runtimes.owner[id] = owner
+		delete(n.runtimes.owner, "t3code-other")
+		delete(n.runtimes.owner, "t3code-dup")
+		if extra != "" {
+			n.runtimes.owner[extra] = h
 		}
 		n.runtimes.mu.Unlock()
+		h.setCodexThreads(threads)
 	}
-	h.setCodexThreads(map[string]string{"t3code-other": codexThread})
-	setOwner("t3code-other", h)
+	setExtraRow("t3code-other", map[string]string{"t3code-other": codexThread})
 	if b, err := n.forwardBoundReport(t.Context(), signBound("")); err != nil || !strings.Contains(string(b), `"is_error":true`) {
 		t.Fatalf("forwardBoundReport moved row = %s %v, want refused", b, err)
 	}
-	setOwner("t3code-other", nil)
-	h.setCodexThreads(map[string]string{t3Thread: codexThread})
+	setExtraRow("", map[string]string{t3Thread: codexThread})
 
-	// 2b. Ordinary queued DurableReportCall replay preserves T3 identity (including after short-lived shell exit) and rejects spoofing/ambiguity/assistant/external crossover.
+	// 2b. Live cli.call report_to_supervisor upgrades into a node-signed BoundReport only on transient hub errors
+	// (single queued record surviving shell exit with the same report_id; permanent refusals dead-letter once);
+	// unsigned offline cli.call replays require live CODEX_THREAD_ID.
 	var replayed []map[string]any
+	hubMode := "ok"
 	hub.mu.Lock()
 	prevAnswer := hub.answer
 	hub.answer = func(method string, params json.RawMessage) (any, error, bool) {
-		if method == "mcp.call" {
-			var p map[string]any
-			_ = json.Unmarshal(params, &p)
-			replayed = append(replayed, p)
-			return proto.TextResult("ok", false), nil, true
+		if method != "mcp.call" {
+			return prevAnswer(method, params)
 		}
-		return prevAnswer(method, params)
+		switch hubMode {
+		case "offline":
+			return nil, fmt.Errorf("hub offline"), true
+		case "refuse":
+			return proto.TextResult("bad report", true), nil, true
+		}
+		var p map[string]any
+		_ = json.Unmarshal(params, &p)
+		replayed = append(replayed, p)
+		return proto.TextResult("ok", false), nil, true
 	}
 	hub.mu.Unlock()
 	queueReport := func(thread string) nodeclient.Request {
@@ -496,73 +505,84 @@ func TestT3CodeCodexThreadCallsAndSecurityInvariants(t *testing.T) {
 		}
 		return saved
 	}
-	curEnv = map[int]map[string]string{} // short-lived shell exited; only live codex app-server + t3 server remain
-	_ = queueReport(codexThread)
-	if err := nodeclient.ReplayReports(t.Context(), n.replayWorkerReport); err != nil {
-		t.Fatal(err)
+	assertReplayRefused := func(label string, req nodeclient.Request) {
+		t.Helper()
+		if _, err := n.replayWorkerReport(t.Context(), req); err == nil || len(replayed) != 0 {
+			t.Fatalf("%s replay succeeded: err=%v replayed=%v", label, err, replayed)
+		}
 	}
-	if entries, err := os.ReadDir(nodeclient.ReportQueuePath()); err != nil || len(entries) != 0 || len(replayed) != 1 || replayed[0]["session_id"] != t3Thread || replayed[0]["assistant"] != false {
-		t.Fatalf("queued T3 replay: entries=%d replayed=%v err=%v", len(entries), replayed, err)
+	dialRefused := func(_ context.Context, raw any) ([]byte, error) {
+		var m map[string]any
+		b, _ := json.Marshal(raw)
+		_ = json.Unmarshal(b, &m)
+		return []byte(refused(m)), nil
 	}
-	replayed = nil
+	assertDirCount := func(label, dir string, want int) {
+		t.Helper()
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != want {
+			t.Fatalf("%s count=%d err=%v, want %d", label, len(entries), err, want)
+		}
+	}
+	assertReplayOnce := func(label, wantSession, wantArgSubstr string) {
+		t.Helper()
+		if err := nodeclient.ReplayReports(t.Context(), n.replayWorkerReport); err != nil || len(replayed) != 1 || replayed[0]["session_id"] != wantSession || replayed[0]["assistant"] != false || (wantArgSubstr != "" && !strings.Contains(fmt.Sprint(replayed[0]["args"]), wantArgSubstr)) {
+			t.Fatalf("%s: replayed=%v err=%v", label, replayed, err)
+		}
+	}
+	opID := "11111111-1111-4111-8111-111111111111"
+	hubMode = "offline"
+	if line, err := nodeclient.DurableReportCall(t.Context(), nodeclient.Request{Kind: "cli.call", Name: "report_to_supervisor", CodexThreadID: codexThread, OpID: opID, Args: json.RawMessage(`{"kind":"done","text":"hub-blip"}`)}, dialRefused); err != nil || strings.Contains(string(line), `"is_error":true`) || !strings.Contains(string(line), "local delivery queue") {
+		t.Fatalf("live T3 DurableReportCall during hub outage = %s %v", line, err)
+	}
+	assertDirCount("signed BoundReport after hub outage", nodeclient.ReportQueuePath(), 1)
+	hubMode, curEnv = "ok", map[int]map[string]string{} // short-lived shell exited; only live codex app-server + t3 server remain
+	assertReplayOnce("upgraded bound T3 replay", t3Thread, opID)
+	assertDirCount("upgraded bound T3 leftover", nodeclient.ReportQueuePath(), 0)
+	hubMode, curEnv = "refuse", map[int]map[string]string{self: {"CODEX_THREAD_ID": codexThread}}
+	if line, err := nodeclient.DurableReportCall(t.Context(), nodeclient.Request{Kind: "cli.call", Name: "report_to_supervisor", CodexThreadID: codexThread, Args: json.RawMessage(`{"kind":"done","text":"bad"}`)}, dialRefused); err != nil || !strings.Contains(string(line), `"is_error":true`) {
+		t.Fatalf("permanent hub refusal = %s %v", line, err)
+	}
+	assertDirCount("permanent hub refusal dead-letter", filepath.Join(nodeclient.ReportQueuePath(), "dead-letter"), 1)
+	hubMode, replayed, curEnv = "ok", nil, map[int]map[string]string{}
 	queued := queueReport(codexThread)
+	assertReplayRefused("exited-shell unsigned T3", queued)
 	curEnv = map[int]map[string]string{self: {"CODEX_THREAD_ID": otherThread}}
-	if _, err := n.replayWorkerReport(t.Context(), queued); err == nil || len(replayed) != 0 {
-		t.Fatalf("env mismatch replay succeeded: err=%v replayed=%v", err, replayed)
-	}
+	assertReplayRefused("env mismatch", queued)
 	curEnv = map[int]map[string]string{self: {"CODEX_THREAD_ID": codexThread}}
-	setOwner("t3code-dup", h)
-	h.setCodexThreads(map[string]string{t3Thread: codexThread, "t3code-dup": codexThread})
-	if _, err := n.replayWorkerReport(t.Context(), queued); err == nil || len(replayed) != 0 {
-		t.Fatalf("ambiguous T3 replay fell back: err=%v replayed=%v", err, replayed)
-	}
-	setOwner("t3code-dup", nil)
-	h.setCodexThreads(map[string]string{t3Thread: codexThread})
+	setExtraRow("t3code-dup", map[string]string{t3Thread: codexThread, "t3code-dup": codexThread})
+	assertReplayRefused("ambiguous T3", queued)
+	setExtraRow("", map[string]string{t3Thread: codexThread})
 	n.state.put(t3Thread, sessionState{RuntimeAssistant: true, Cwd: identity.AssistantDir(n.home)})
-	if _, err := n.replayWorkerReport(t.Context(), queued); err == nil || len(replayed) != 0 {
-		t.Fatalf("assistant T3 row replay succeeded: err=%v replayed=%v", err, replayed)
-	}
+	assertReplayRefused("assistant T3 row", queued)
 	n.state.delete(t3Thread)
 	n.processes.Register("asst", "", &assistantProc{id: "asst", cmd: &exec.Cmd{Process: &os.Process{Pid: self}}, pidStart: procStartMark(self)})
-	if _, err := n.replayWorkerReport(t.Context(), queued); err == nil || len(replayed) != 0 {
-		t.Fatalf("assistant lineage replay succeeded: err=%v replayed=%v", err, replayed)
-	}
+	assertReplayRefused("assistant lineage", queued)
 	n.processes.Forget("asst", "", n.processes.Session("asst"))
-	// Non-T3 terminal Codex report still replays to its raw Codex session and never to t3code-<thread>.
-	writeServer(self) // os.Getppid() is no longer the running T3 server
-	if err := nodeclient.ReplayReports(t.Context(), n.replayWorkerReport); err != nil {
-		t.Fatal(err)
-	}
-	if len(replayed) != 1 || replayed[0]["session_id"] != codexThread || replayed[0]["assistant"] != false {
-		t.Fatalf("non-T3 queued replay = %v, want %s", replayed, codexThread)
-	}
+	assertReplayOnce("live-env queued T3 replay", t3Thread, "")
+	replayed = nil
+	_ = queueReport(codexThread)
+	writeServer(self) // non-T3 terminal Codex report still replays to its raw Codex session
+	assertReplayOnce("non-T3 queued replay", codexThread, "")
 	writeServer(os.Getppid())
 	hub.mu.Lock()
 	hub.answer = prevAnswer
 	hub.mu.Unlock()
 
 	// 3. Socket rejections under T3 Codex lineage: mismatched req, ambiguous rows, assistant row.
-	for _, req := range []map[string]any{
-		{"kind": "cli.call", "name": "todo_decisions", "codex_thread_id": otherThread, "args": map[string]any{}},
-		{"kind": nodeclient.ReportSubmit, "name": "report_to_supervisor", "codex_thread_id": otherThread, "args": map[string]any{"kind": "done", "text": "x"}},
-	} {
+	assertRefused := func(label string, req map[string]any) {
+		t.Helper()
 		if line := refused(req); !strings.Contains(line, `"is_error":true`) {
-			t.Fatalf("mismatched %v succeeded: %s", req["kind"], line)
+			t.Fatalf("%s succeeded: %s", label, line)
 		}
 	}
-	setOwner("t3code-dup", h)
-	h.setCodexThreads(map[string]string{t3Thread: codexThread, "t3code-dup": codexThread})
-	for _, name := range []string{"todo_decisions", "a2a_get"} {
-		if line := refused(map[string]any{"kind": "cli.call", "name": name, "codex_thread_id": codexThread, "args": map[string]any{}}); !strings.Contains(line, `"is_error":true`) {
-			t.Fatalf("ambiguous %s fell back instead of refusing: %s", name, line)
-		}
-	}
-	setOwner("t3code-dup", nil)
-	h.setCodexThreads(map[string]string{t3Thread: codexThread})
+	assertRefused("mismatched cli.call", cliReq("todo_decisions", otherThread))
+	assertRefused("mismatched report.submit", map[string]any{"kind": nodeclient.ReportSubmit, "name": "report_to_supervisor", "codex_thread_id": otherThread, "args": map[string]any{"kind": "done", "text": "x"}})
+	setExtraRow("t3code-dup", map[string]string{t3Thread: codexThread, "t3code-dup": codexThread})
+	assertRefused("ambiguous todo_decisions", cliReq("todo_decisions", codexThread))
+	assertRefused("ambiguous a2a_get", cliReq("a2a_get", codexThread))
+	setExtraRow("", map[string]string{t3Thread: codexThread})
 	n.state.put(t3Thread, sessionState{RuntimeAssistant: true, Cwd: identity.AssistantDir(n.home)})
-	if line := refused(map[string]any{"kind": "cli.call", "name": "a2a_get", "codex_thread_id": codexThread, "args": map[string]any{}}); !strings.Contains(line, `"is_error":true`) {
-		t.Fatalf("assistant T3 row succeeded: %s", line)
-	}
+	assertRefused("assistant T3 row", cliReq("a2a_get", codexThread))
 	n.state.delete(t3Thread)
 
 	// 4. Lineage matrix: Linux __process-launcher, child env override, daemon/superseded bridge, non-Codex T3 children, external process.
@@ -574,13 +594,15 @@ func TestT3CodeCodexThreadCallsAndSecurityInvariants(t *testing.T) {
 	curEnv = map[int]map[string]string{shell: {"CODEX_THREAD_ID": codexThread}, cli: {"CODEX_THREAD_ID": codexThread}}
 	curArgv = map[int][]string{launcher: {"t3", "__process-launcher"}, proc: {"/usr/local/bin/codex", "app-server"}}
 	curExe = map[int]string{srv: "/bin/t3", launcher: "/bin/t3", proc: "/usr/local/bin/codex"}
-	if got := n.a2aAgentCallerOf(cli, parent, sockRequest{Name: "a2a_get", CodexThreadID: codexThread}, ""); got != t3Thread {
-		t.Fatalf("linux launcher = %q, want %s", got, t3Thread)
+	assertCaller := func(label, thread, claimed, want string) {
+		t.Helper()
+		if got := n.a2aAgentCallerOf(cli, parent, sockRequest{Name: "a2a_get", CodexThreadID: thread, SessionID: claimed}, claimed); got != want {
+			t.Fatalf("%s = %q, want %q", label, got, want)
+		}
 	}
+	assertCaller("linux launcher", codexThread, "", t3Thread)
 	curEnv[cli] = map[string]string{"CODEX_THREAD_ID": otherThread}
-	if got := n.a2aAgentCallerOf(cli, parent, sockRequest{Name: "a2a_get", CodexThreadID: otherThread}, ""); got != "" {
-		t.Fatalf("child env override = %q, want empty", got)
-	}
+	assertCaller("child env override", otherThread, "", "")
 	curEnv[cli] = map[string]string{"CODEX_THREAD_ID": codexThread}
 	for _, cfg := range []struct {
 		name, daemon string
@@ -589,9 +611,7 @@ func TestT3CodeCodexThreadCallsAndSecurityInvariants(t *testing.T) {
 		h.mu.Lock()
 		h.daemon, h.superseded = cfg.daemon, cfg.superseded
 		h.mu.Unlock()
-		if got := n.a2aAgentCallerOf(cli, parent, sockRequest{Name: "a2a_get", CodexThreadID: codexThread}, ""); got != "" {
-			t.Fatalf("%s T3 bridge = %q, want empty", cfg.name, got)
-		}
+		assertCaller(cfg.name+" T3 bridge", codexThread, "", "")
 	}
 	h.mu.Lock()
 	h.daemon, h.superseded = "", false
@@ -607,8 +627,6 @@ func TestT3CodeCodexThreadCallsAndSecurityInvariants(t *testing.T) {
 		if got := n.a2aAgentCallerOf(cli, parent, sockRequest{Name: "a2a_get", CodexThreadID: codexThread}, ""); got == t3Thread {
 			t.Fatalf("%s resolved to %s", name, t3Thread)
 		}
-		if got := n.a2aAgentCallerOf(cli, parent, sockRequest{Name: "a2a_get", CodexThreadID: codexThread, SessionID: t3Thread}, t3Thread); got != "" {
-			t.Fatalf("%s claimed %s and got %q", name, t3Thread, got)
-		}
+		assertCaller(name+" claimed "+t3Thread, codexThread, t3Thread, "")
 	}
 }

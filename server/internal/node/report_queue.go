@@ -73,8 +73,8 @@ func (n *Node) queuedReportSession(req nodeclient.Request) (string, bool) {
 		if env := outermostCodexThread(line); env != "" && env != req.CodexThreadID {
 			return "", false
 		}
-		if t3, inT3 := n.t3codeCodexCallerIn(line, parentPID, req, true); inT3 {
-			return t3, true
+		if t3, inT3 := n.t3codeCodexCaller(line, parentPID, req); inT3 {
+			return t3, t3 != ""
 		}
 		return n.cliAgentCaller(req), true
 	}

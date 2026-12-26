@@ -53,6 +53,22 @@ func (n *Node) acceptWorkerReport(ctx context.Context, session, pane, thread, op
 	return n.acceptBoundReport(ctx, nodeclient.BoundReport, session, pane, thread, op, args)
 }
 
+// queueCLIReport persists a verified live cli.call report as a node-signed bound report after a transient hub error.
+func (n *Node) queueCLIReport(ctx context.Context, session, thread string, req sockRequest, fallback proto.ToolResult) proto.ToolResult {
+	op := req.OpID
+	if op == "" {
+		var r struct {
+			ReportID string `json:"report_id"`
+		}
+		_ = json.Unmarshal(req.Args, &r)
+		op = r.ReportID
+	}
+	if res := n.deliverBoundReport(ctx, nodeclient.BoundReport, session, "", thread, op, req.Args, func(context.Context, any) ([]byte, error) { return nil, errors.New("hub delivery deferred") }); !res.IsError {
+		return res
+	}
+	return fallback
+}
+
 func (n *Node) reportReadonlyStop(ctx context.Context, session string, args json.RawMessage) {
 	if n.reportTodo(session) != "" && n.acceptBoundReport(ctx, nodeclient.ReadonlyStopReport, session, "", "", "", args).IsError {
 		n.logf("read-only stop: could not queue supervisor alert for %s", short(session))
@@ -60,6 +76,10 @@ func (n *Node) reportReadonlyStop(ctx context.Context, session string, args json
 }
 
 func (n *Node) acceptBoundReport(ctx context.Context, kind, session, pane, thread, op string, args json.RawMessage) proto.ToolResult {
+	return n.deliverBoundReport(ctx, kind, session, pane, thread, op, args, n.forwardBoundReport)
+}
+
+func (n *Node) deliverBoundReport(ctx context.Context, kind, session, pane, thread, op string, args json.RawMessage, send nodeclient.Dialer) proto.ToolResult {
 	if n.awaitStateLoaded(ctx) != nil || !n.workerReportAllowed(session) {
 		return reportRefused()
 	}
@@ -73,7 +93,7 @@ func (n *Node) acceptBoundReport(ctx context.Context, kind, session, pane, threa
 		return nodeclient.ReportStorageFailure()
 	}
 	r.Input, _ = json.Marshal(tag)
-	return nodeclient.DeliverBoundReport(ctx, r, n.forwardBoundReport)
+	return nodeclient.DeliverBoundReport(ctx, r, send)
 }
 
 func (n *Node) workerReportAllowed(session string) bool {
