@@ -31,6 +31,7 @@ import SwiftUI
         case startRequested(Bool)
         case defaultPermission(String)
         case workspace(String)
+        case replyWakeDefault(String)
         /// confirmAutonomous: the owner confirmed Full Autonomy on this device; sent only with `autonomous` (the hub refuses
         /// that tier without it, and never needs it to step down).
         case orchestrationPolicy(String, confirmAutonomous: Bool = false)
@@ -52,13 +53,14 @@ import SwiftUI
         case namingMax(Int)
         case namingInterval(Int)
 
-        enum Field: Hashable { case startRequested, defaultPermission, workspace, orchestrationPolicy, promptSlim(AgentFollowUpText.PromptSlim), mainSupervises, digestEnabled, digestBatch, digestTodoInterval, digestDedupWindow, agentTasks, waitUntil, closeEndedTerminals, herdrTerminalReclaim, herdrTerminalGrace, idleHours, archiveDays, naming, namingMax, namingInterval }
+        enum Field: Hashable { case startRequested, defaultPermission, workspace, replyWakeDefault, orchestrationPolicy, promptSlim(AgentFollowUpText.PromptSlim), mainSupervises, digestEnabled, digestBatch, digestTodoInterval, digestDedupWindow, agentTasks, waitUntil, closeEndedTerminals, herdrTerminalReclaim, herdrTerminalGrace, idleHours, archiveDays, naming, namingMax, namingInterval }
 
         var field: Field {
             switch self {
             case .startRequested: .startRequested
             case .defaultPermission: .defaultPermission
             case .workspace: .workspace
+            case .replyWakeDefault: .replyWakeDefault
             case .orchestrationPolicy: .orchestrationPolicy
             case .promptSlim(let which, _): .promptSlim(which)
             case .mainSupervises: .mainSupervises
@@ -86,6 +88,7 @@ import SwiftUI
             case .startRequested(let on): b.startRequestedTasks = on
             case .defaultPermission(let mode): b.defaultPermissionMode = mode
             case .workspace(let value): b.taskWorkspacePreference = value
+            case .replyWakeDefault(let value): b.agentReplyWakeDefault = value
             case .orchestrationPolicy(let value, let confirmAutonomous):
                 b.orchestrationPolicy = value
                 if confirmAutonomous && value == AgentFollowUpText.autonomousPolicy { b.confirmAutonomous = true }
@@ -119,6 +122,7 @@ import SwiftUI
             case .startRequested(let on): s.startRequestedTasks = on
             case .defaultPermission(let mode): s.defaultPermissionMode = mode
             case .workspace(let value): s.taskWorkspacePreference = value
+            case .replyWakeDefault(let value): s.agentReplyWakeDefault = value
             case .orchestrationPolicy(let value, _): s.orchestrationPolicy = value
             case .promptSlim(let which, let on): which.set(on, in: &s)
             case .mainSupervises(let on): s.mainSupervisesOwnTasks = on
@@ -146,6 +150,7 @@ import SwiftUI
         case .startRequested: if let v = source.startRequestedTasks { target.startRequestedTasks = v }
         case .defaultPermission: if let v = source.defaultPermissionMode { target.defaultPermissionMode = v }
         case .workspace: if let v = source.taskWorkspacePreference { target.taskWorkspacePreference = v }
+        case .replyWakeDefault: if let v = source.agentReplyWakeDefault { target.agentReplyWakeDefault = v }
         case .orchestrationPolicy:
             if let v = source.orchestrationPolicy { target.orchestrationPolicy = v }
             // A tier change moves the switches' effective values with it (on under Autonomous), and the notice may go.
@@ -217,7 +222,7 @@ import SwiftUI
     /// in Settings › Agent and the Direction sheet, so that field alone must not open a page with none of its own rows.
     static func offered(_ s: APIClient.AssistantState?) -> Bool {
         guard let s else { return false }
-        return s.startRequestedTasks != nil || s.taskWorkspacePreference != nil || !(s.orchestrationPolicy ?? "").isEmpty || s.mainSupervisesOwnTasks != nil || s.agentTasks != nil
+        return s.startRequestedTasks != nil || s.taskWorkspacePreference != nil || s.agentReplyWakeDefault != nil || !(s.orchestrationPolicy ?? "").isEmpty || s.mainSupervisesOwnTasks != nil || s.agentTasks != nil
             || s.supervisionDigestEnabled != nil || s.idleCloseHours != nil || s.archiveClosedDays != nil || s.agentAutoNaming != nil || s.closeEndedTerminals != nil
     }
 
@@ -656,8 +661,18 @@ struct AgentFollowUpView: View {
     }
 
     @ViewBuilder private func followUpSection(_ s: APIClient.AssistantState) -> some View {
-        if s.mainSupervisesOwnTasks != nil || s.agentTasks != nil || s.waitUntil != nil {
+        if s.mainSupervisesOwnTasks != nil || s.agentTasks != nil || s.waitUntil != nil || s.agentReplyWakeDefault != nil {
             Section {
+                if s.agentReplyWakeDefault != nil {
+                    SegmentedChoice(String(localized: "Wake Persona After Agent Replies"),
+                                    [("immediate", String(localized: "Wake Now (Default)")),
+                                     ("deferred", String(localized: "Combine Within 10 Min")),
+                                     ("none", String(localized: "Do Not Wake"))],
+                                    selection: Binding(get: { s.agentReplyWakeDefault ?? "immediate" },
+                                                      set: { v in Task { await page.set(.replyWakeDefault(v)) } }))
+                        .disabled(page.saving.contains(.replyWakeDefault))
+                        .accessibilityIdentifier("followup-reply-wake-default")
+                }
                 if let on = s.mainSupervisesOwnTasks {
                     SettingsSwitchRow(title: String(localized: "Main Chat Supervises Its Own Tasks"), symbol: Theme.Icon.supervised, titleLines: 2,
                                       accessibilityID: "assistant-main-supervises-own-tasks", isOn: binding(on) { .mainSupervises($0) })
@@ -676,7 +691,7 @@ struct AgentFollowUpView: View {
             } header: {
                 Text("Follow-up [Agent Follow-Up]")
             } footer: {
-                Text("These follow-up and waiting options are off by default. With main-chat supervision off, the background supervisor follows up tasks Persona hands out. Following every Agent also covers Agents started outside the main chat and uses extra model calls. Allowing durable waits lets an opted-in execution Agent yield on an external condition instead of polling.")
+                Text("These follow-up and waiting options are off by default. With main-chat supervision off, the background supervisor follows up tasks Persona hands out. Following every Agent also covers Agents started outside the main chat and uses extra model calls. Allowing durable waits lets an opted-in execution Agent yield on an external condition instead of polling. The reply-wake choice is Persona's default for ordinary replies of an Agent it messages on a supervised task; completion, failure, blocked and questions still wake Persona at once.")
             }
         }
     }

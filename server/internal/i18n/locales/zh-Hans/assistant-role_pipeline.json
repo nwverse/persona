@@ -1,10 +1,12 @@
 {
   "reason_ready": "流水线已就绪，可以开始。",
   "reason_running": "阶段 {stage}（{role}）正在处理任务。",
+  "reason_running_instead": "阶段 {stage}（{role}）正在由 {used} 处理：{instead_of} 在这台电脑上不能强制只读。",
   "reason_rework": "阶段 {stage}（{role}）正在按评审意见返工。",
   "reason_receipt_missing": "阶段 {stage}（{role}）已停止但还没有提交结果。Persona 正在请它重新上报（第 {count}/{max} 次）。",
   "reason_receipt_missing_escalated": "阶段 {stage}（{role}）在提醒 {max} 次后仍未提交结果。请重试该阶段，或由你补充结果。",
   "reason_blocked": "阶段 {stage}（{role}）受阻，需要你决定后才能继续流水线。",
+  "reason_no_readonly_agent": "阶段 {stage} 没有开始：{role} 需要能强制只读的 Agent，这台电脑上现在没有能启动的。装好、登录或等额度恢复后，可以重试当前阶段。",
   "reason_needs_user": "流水线正在等待你的决定。",
   "reason_failed": "任务启动失败。重试启动即可继续流水线。",
   "reason_interrupted": "阶段 {stage}（{role}）被中断。重试该阶段即可继续。",

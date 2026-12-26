@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/acceptfeedback"
 	"github.com/nwverse/persona/server/internal/assistant/acceptlanding"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
@@ -284,7 +285,9 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		case err != nil:
 			note = i18n.T(l, "assistant-reports.accept_not_sent", i18n.Args{"error": decisionNotDeliveredReason(err, l)})
 		case result.delivery == decisionAnswerPending:
-			note = i18n.T(l, "assistant-reports.decision_chosen_pending_delivery", i18n.Args{"option": row.Choice})
+			if cur, ok := s.askCopy(id); ok {
+				note = acceptedNote(l, &cur)
+			}
 		case result.undelivered != nil:
 			note = i18n.T(l, "assistant-reports.accept_decided_not_sent", i18n.Args{"error": decisionNotDeliveredReason(result.undelivered, l)})
 		}
@@ -454,24 +457,37 @@ func (s *Service) decisionNotDelivered(ctx context.Context, id string, askedAt t
 	if err := s.userDecided(ctx, id, askedAt); err != nil {
 		return acceptResult{}, err
 	}
-	if !s.handUndeliveredDecision(ctx, id, askedAt, choice, decisionNotDeliveredReason(cause, s.botLang(ctx))) {
+	if !s.handUndeliveredDecision(ctx, id, askedAt, choice, cause) {
 		return acceptResult{}, errAcceptStore
 	}
 	return acceptResult{taken: true, undelivered: cause}, nil
 }
 
 // handUndeliveredDecision tells task id's supervisor to pass on the owner's decision choice on round askedAt, which
-// did not reach the Agent (reason: why).
-func (s *Service) handUndeliveredDecision(ctx context.Context, id string, askedAt time.Time, choice, reason string) bool {
+// did not reach the Agent, or was not seen to (cause: why).
+func (s *Service) handUndeliveredDecision(ctx context.Context, id string, askedAt time.Time, choice string, cause error) bool {
+	l := s.botLang(ctx)
 	g := superviseSignal{Todo: id, Kind: sigIdle, Key: supervisequeue.DecisionHandoffKey(askedAt), Handoff: true,
-		Detail: i18n.T(s.botLang(ctx), "assistant-reports.decision_not_delivered", i18n.Args{"decision": clip(oneLine(choice), 200), "error": reason})}
-	if s.handoffSuppressedOrTold(ctx, g) {
-		return true
+		Detail: i18n.T(l, agentdelivery.HandoffText(cause), i18n.Args{"decision": clip(oneLine(choice), 200), "error": decisionNotDeliveredReason(cause, l)})}
+	return s.queueHandoff(ctx, g)
+}
+
+// queueHandoff reports that the supervisor was told of g, will be told of it, also after a restart, or is not to be.
+func (s *Service) queueHandoff(ctx context.Context, g superviseSignal) bool {
+	return s.handoffSuppressedOrTold(ctx, g) || s.signalReplacing(nil, g) ||
+		s.store() != nil && s.supervisePendingDurably([]superviseSignal{g}) || s.handoffSuppressedOrTold(ctx, g)
+}
+
+// withdrawDecisionHandoff takes back an unconfirmed answer handed to the supervisor: its Agent has it after all. One
+// the supervisor was told of already is followed by a word saying so. False: it could not be saved, try again later.
+func (s *Service) withdrawDecisionHandoff(ctx context.Context, id string, askedAt time.Time, choice string) bool {
+	g := superviseSignal{Todo: id, Kind: sigIdle, Key: supervisequeue.DecisionHandoffKey(askedAt), Handoff: true}
+	if !s.handoffSuppressedOrTold(ctx, g) {
+		return s.retractSuperviseSignal(g)
 	}
-	if s.signalReplacing(nil, g) || s.store() != nil && s.supervisePendingDurably([]superviseSignal{g}) {
-		return true
-	}
-	return s.handoffSuppressedOrTold(ctx, g)
+	g.Key += "|arrived"
+	g.Detail = i18n.T(s.botLang(ctx), "assistant-reports.decision_arrived_late", i18n.Args{"decision": clip(oneLine(choice), 200)})
+	return s.queueHandoff(ctx, g)
 }
 
 func (s *Service) handoffSuppressedOrTold(ctx context.Context, g superviseSignal) bool {
@@ -836,6 +852,13 @@ func (s *Service) taskVerified(ctx context.Context, id string, a acceptAsk) {
 	s.postThreadEvent(ctx, id, "", "", larkhost.ThreadEvent{Kind: larkhost.ThreadTodoAccepted}) // and the todo's chat thread
 	s.sourceReportSoon(id, sourceReportWait)                                                    // and where the request came from (todo_source.go)
 	s.updateAskCards(ctx, id, a)
+}
+
+// redrawAskCards draws the cards of task id's round again as the round stands now.
+func (s *Service) redrawAskCards(ctx context.Context, id string) {
+	if a, ok := s.askCopy(id); ok {
+		s.updateAskCards(ctx, id, a)
+	}
 }
 
 // updateAskCards redraws every card of task id's ask a as it is now and reports any failed update.

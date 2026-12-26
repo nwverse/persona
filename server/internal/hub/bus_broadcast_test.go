@@ -666,7 +666,7 @@ func TestBusBroadcastBackpressureAndAdmissionOrder(t *testing.T) {
 		var resync proto.BroadcastResyncEvent
 		requireNoError(t, json.Unmarshal(receiveWithin(t, app.out, time.Second, "first"), &first))
 		requireNoError(t, json.Unmarshal(receiveWithin(t, app.out, time.Second, "gap"), &resync))
-		requireThat(t, h.live.widgets.intake.Load() == 1 && h.live.shownIntake == 0 && first.I == 1 && resync.Type == proto.BroadcastResyncEventType && resync.Dropped == 1 && h.events.stream != streamBefore && len(app.out) == 0 && len(scoped.out) == 0 && !scoped.dropped.Load(), "intake=%d shown=%d first=%d resync=%+v", h.live.widgets.intake.Load(), h.live.shownIntake, first.I, resync)
+		requireThat(t, h.live.IntakeRevision() == 1 && h.live.ShownIntake() == 0 && first.I == 1 && resync.Type == proto.BroadcastResyncEventType && resync.Dropped == 1 && h.events.stream != streamBefore && len(app.out) == 0 && len(scoped.out) == 0 && !scoped.dropped.Load(), "intake=%d shown=%d first=%d resync=%+v", h.live.IntakeRevision(), h.live.ShownIntake(), first.I, resync)
 	})
 	h := newTestHub(t)
 	srv := newHubServer(t, h)

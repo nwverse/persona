@@ -36,6 +36,7 @@ import { navigate } from "../../lib/router";
 import { getState, onHubEvent, useStore } from "../../lib/store";
 import { isForeignCached, translatesChat, useTranslatePrefs, useTranslation } from "../../lib/translate";
 import { t } from "../../i18n";
+import { overlayAbove } from "../../lib/overlay-open";
 import { Button, copyText, cx, Dialog, Loading, Spinner, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { scrollBehavior } from "../../ui/stream/motion";
@@ -1080,7 +1081,7 @@ function useReadReports(
     // The gate (docs/archive/redesign/ux.md 3.5): in front, placed, nothing covering the list.
     const look = () => {
       const t = tracker.current;
-      if (!t || !placed.current || document.visibilityState !== "visible" || document.querySelector('[aria-modal="true"]')) return;
+      if (!t || !placed.current || document.visibilityState !== "visible" || overlayAbove(root)) return;
       let fresh = false;
       for (const pos of inView.current) if (t.see(pos)) fresh = true;
       if (!fresh) return;

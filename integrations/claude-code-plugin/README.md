@@ -32,8 +32,9 @@ the user-tier plugin. While bridging is paused, Persona directs the user to appr
   `/reload-plugins` in a running session (or its next start), picks the new version up. A user-scope plugin installed
   from a terminal also loads in the local sessions Claude's desktop app starts.
 - Files: `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `hooks/hooks.json`, `hooks/register.ts`,
-  `hooks/bridge.ts`, `hooks/slash-commands.ts`; `tests/` is for `claude plugin test` only. A node in standby (Persona Link while its manager is
-  away) or an older node gives no HTTP answer; the plugin backs off and tries again.
+  `hooks/bridge.ts`, `hooks/slash-commands.ts`; `tests/` is for `claude plugin test` only. Persona's own builds carry
+  neither `tests/` nor this README. A node in standby (Persona Link while its manager is away) or an older node gives
+  no HTTP answer; the plugin backs off and tries again.
 - Needs a Claude Code with function hooks and `$.prompt.submit`'s `asUser` (measured on 2.1.291, 2.1.299 and 2.1.308).
   An older Claude Code does not load the module; the node then keeps using the peer inbox.
 

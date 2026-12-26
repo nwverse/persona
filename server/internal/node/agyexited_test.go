@@ -9,11 +9,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -91,7 +91,7 @@ func TestMarkAgyExitedHeldButReachable(t *testing.T) {
 	n.runtimes.setSessionList(h, []proto.Session{row(agyTestID), row(agyOtherTestID)}, agyRowExtras{}, nil)
 	seedAgents(t, n, f, agyTestAgent(agyTestPane, home, agyTestID)) // the first is open in a pane
 	n.runtimes.mu.Lock()
-	n.runtimes.agyWork = map[string]*agyCompanionTurn{agyOtherTestID: {InFlight: 1}} // the companion runs the second
+	n.runtimes.agyWork = map[string]*agy.WorkTurn{agyOtherTestID: {InFlight: 1}} // the companion runs the second
 	n.runtimes.mu.Unlock()
 
 	list := []proto.Session{row(agyTestID), row(agyOtherTestID)}
@@ -124,22 +124,25 @@ func newAgyCompanion(n *Node) *runtimeConn {
 
 func withAgyLockSweep(t *testing.T, state agyLockState, onPaths func([]string)) {
 	t.Helper()
-	old := agyPresenceLockSweep
-	agyPresenceLockSweep = func(paths []string) []agyLockState {
+	withAgyPresenceHooks(t, func(path string) agyLockState {
 		if onPaths != nil {
-			onPaths(paths)
+			onPaths([]string{path})
 		}
-		return slices.Repeat([]agyLockState{state}, len(paths))
-	}
-	t.Cleanup(func() { agyPresenceLockSweep = old })
+		return state
+	}, nil)
 }
 
 func withAgyExitProcesses(t *testing.T, procs map[int]proc, err error, acp bool) {
 	t.Helper()
-	oldProcs, oldACP := agyListProcs, agyIsACP
+	oldProcs, oldArgv := agyListProcs, processArgv
 	agyListProcs = func(context.Context) (map[int]proc, error) { return procs, err }
-	agyIsACP = func(int) bool { return acp }
-	t.Cleanup(func() { agyListProcs, agyIsACP = oldProcs, oldACP })
+	processArgv = func(int) ([]string, error) {
+		if acp {
+			return []string{"agy", "acp"}, nil
+		}
+		return []string{"agy"}, nil
+	}
+	t.Cleanup(func() { agyListProcs, processArgv = oldProcs, oldArgv })
 }
 
 func TestAgyExitedBackgroundLiveness(t *testing.T) {

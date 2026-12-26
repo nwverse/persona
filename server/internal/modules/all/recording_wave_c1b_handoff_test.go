@@ -6,21 +6,22 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 )
 
-// TestRecordingC5eHandoffSealedAndLegacyRollbackLinked pins the Wave C5e default-flip state (Tracking #36339): the
-// bundled recording standard extension is enabled by default as the candidate writer, while market handoff remains
-// sealed and the legacy recordinghost writer stays linked for an explicit same-directory rollback.
+// TestRecordingC7StandaloneHandoffAndMetadataOnly pins the Wave C7 state (Tracking #36339):
+// the recording standard extension is enabled by default with controlled official marketplace
+// handoff enabled, while the legacy internal/modules/recording and internal/recordinghost
+// packages are retired and recordingMetadata preserves the module.recording feature flag.
 func TestRecordingC5eHandoffSealedAndLegacyRollbackLinked(t *testing.T) {
 	set := moduleswitch.Set{} // zero set: every linked module on
 
 	var desc builtinext.StandardExtension
 	found := false
 	for _, candidate := range builtinext.StandardExtensions(set) {
-		if candidate.Subcommand == recordinghost.ModuleID {
+		if candidate.Subcommand == "recording" {
 			desc = candidate
 			found = true
 			break
@@ -30,24 +31,23 @@ func TestRecordingC5eHandoffSealedAndLegacyRollbackLinked(t *testing.T) {
 		t.Fatal("recording standard extension is not registered in the full build")
 	}
 	if !desc.EnabledByDefault {
-		t.Error("recording standard extension must be EnabledByDefault=true after the Wave C5e default flip")
+		t.Error("recording standard extension must be EnabledByDefault=true")
 	}
-	if !desc.DisableBuiltinHandoff {
-		t.Error("recording must keep DisableBuiltinHandoff=true so no market package can take the slot during rollback")
+	if desc.DisableBuiltinHandoff {
+		t.Error("recording must enable explicit built-in handoff in Wave C6/C7")
 	}
-	if desc.AutoHandoff {
-		t.Error("recording must keep AutoHandoff=false")
+	if !desc.AutoHandoff {
+		t.Error("recording must opt into controlled AutoHandoff in Wave C6/C7")
 	}
 
-	// The old writer seam and module remain linked for explicit legacy mode. Candidate mode must not construct them.
-	if !recordinghost.InBuild(set) {
-		t.Fatal("recordinghost.InBuild is false: the legacy rollback writer seam is no longer provided")
+	if !meetingbook.RecordingInBuild(set) {
+		t.Fatal("meetingbook.RecordingInBuild is false in the full build")
 	}
 	ids := make([]string, 0, len(Builtin()))
 	for _, m := range Builtin() {
 		ids = append(ids, m.Info().ID)
 	}
-	if !slices.Contains(ids, recordinghost.ModuleID) {
-		t.Fatalf("recording module missing from the linked built-in modules: %v", ids)
+	if !slices.Contains(ids, "recording") {
+		t.Fatalf("recording metadata missing from the linked built-in modules: %v", ids)
 	}
 }

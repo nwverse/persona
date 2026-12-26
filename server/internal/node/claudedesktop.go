@@ -8,11 +8,11 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The Claude Desktop catalog parser, session folding/linking and project
-// placement live in the execution-domain package node/agentexec/claude/desktop.
-// This file keeps the node-owned directory/platform seams, the physical-dir
-// placement bridge and the W9-A2b flow adapters.
-type claudeDesktopIndex = desktop.ClaudeDesktopIndex
+// The Claude Desktop catalog parser, session folding/linking, platform link
+// openers, attendance probe and project placement live in
+// node/agentexec/claude/desktop. This file keeps the node-side fold cache type,
+// the physical-dir placement bridge, the platform open flag referenced by
+// ccplugin, and the W9-A2b flow adapters.
 
 // desktopFolds is the node-side fold input cached with the offline scan.
 type desktopFolds struct {
@@ -20,14 +20,12 @@ type desktopFolds struct {
 	before  map[string][]string
 }
 
-// claudeDesktopDirs and claudeDesktopOpens stay node-owned so the white-box
-// tests can redirect the index directories and model either platform; the
-// default implementations live in the desktop package.
-var claudeDesktopDirs = desktop.DefaultDirs
+// claudeDesktopOpens stays node-owned because ccplugin reads it directly and
+// white-box tests toggle it to model platforms with or without background open.
 var claudeDesktopOpens = desktop.OpensOnThisPlatform()
 
-func readClaudeDesktopIndex(home string) claudeDesktopIndex {
-	return desktop.ReadIndexDirs(claudeDesktopDirs(home))
+func readClaudeDesktopIndex(home string) desktop.ClaudeDesktopIndex {
+	return desktop.ReadIndex(home)
 }
 
 func placeClaudeDesktop(list []proto.Session, origins map[string]string, home string) {
@@ -37,8 +35,7 @@ func placeClaudeDesktop(list []proto.Session, origins map[string]string, home st
 }
 
 // --- W9-A2b dependency-inversion adapters -----------------------------------
-// Thin bridges from the desktop sink ports to *Node and the test-overridable
-// package vars; the vars are read at call time so white-box redirects keep working.
+// Thin bridges from the desktop sink ports to *Node and the desktop package seams.
 
 type desktopExecPort struct{}
 
@@ -49,7 +46,7 @@ func (desktopExecPort) CLIsIn(goos string, dirs []string) []string {
 func (desktopExecPort) Program(path string) (string, []string, error) {
 	return desktopClaudeProgram(path)
 }
-func (desktopExecPort) Dirs(home string) []string { return claudeDesktopDirs(home) }
+func (desktopExecPort) Dirs(home string) []string { return desktop.DefaultDirs(home) }
 
 type desktopBaseDeps struct {
 	desktopExecPort
@@ -65,7 +62,7 @@ func (d *desktopBaseDeps) StateLoaded(ctx context.Context) error {
 	return d.n.state.loaded(ctx)
 }
 func (d *desktopBaseDeps) Index() desktop.ClaudeDesktopIndex {
-	return readClaudeDesktopIndex(d.n.home)
+	return desktop.ReadIndex(d.n.home)
 }
 func (d *desktopBaseDeps) StateGet(id string) (desktop.DesktopNewState, bool) {
 	if d.n.state == nil {

@@ -464,7 +464,7 @@ func (s *Component) chooseTierCandidate(ctx context.Context, avail *launcherAvai
 			} else {
 				status = avail.CheckQuota(ctx, c.Launcher, c.Model)
 				if status.Available && strings.TrimSpace(c.Model) != "" {
-					resolved, offered := s.ResolveCandidateModel(ctx, machine, c.Launcher, c.Model)
+					resolved, offered := s.resolveTierCandidateModel(ctx, machine, c.Launcher, c.Model)
 					if offered {
 						list[i].Model = resolved
 						if !strings.EqualFold(resolved, strings.TrimSpace(c.Model)) {

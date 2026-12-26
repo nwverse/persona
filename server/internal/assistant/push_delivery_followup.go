@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -96,84 +95,20 @@ func (s *Service) processNotificationDeliveryFailure(ctx context.Context, id ass
 	now := time.Now().UTC()
 
 	// Step 1: P0 Feishu bot DM fallback (at most once per notification).
-	var (
-		doFallback bool
-		fbRec      assistantwire.NotificationRecord
-		fbKey      string
-	)
-	s.notifs.mu.Lock()
-	if err := s.notifyLog().LoadLocked(ctx); err != nil {
-		s.notifs.mu.Unlock()
-		s.logf("assistant: load notifications for delivery follow-up: %v", err)
+	fbRec, fbKey, doFallback, err := s.notifyLog().ClaimP0Fallback(ctx, id, &s.notifs.followups, now)
+	if err != nil {
 		return
 	}
-	idx := slices.IndexFunc(s.notifs.items, func(x assistantwire.NotificationRecord) bool { return x.ID == id })
-	if idx < 0 {
-		s.notifs.mu.Unlock()
-		return
-	}
-	rec := s.notifs.items[idx]
-	if rec.DeliveryFailed && rec.PushLevel == assistantwire.LevelP0 && rec.FallbackStatus == "" {
-		key := notifylog.P0FallbackKey(rec.ID, rec.PushID)
-		if s.notifs.followups.ClaimP0Fallback(key, now) {
-			doFallback = true
-			fbRec = rec
-			fbKey = key
-		}
-	}
-	s.notifs.mu.Unlock()
-
 	if doFallback {
 		status, fbReason := s.runP0FeishuFallback(ctx, fbRec, fbKey)
-		s.notifs.mu.Lock()
-		if err := s.notifyLog().LoadLocked(ctx); err == nil {
-			if i := slices.IndexFunc(s.notifs.items, func(x assistantwire.NotificationRecord) bool { return x.ID == id }); i >= 0 {
-				s.notifs.items[i].FallbackChannel = channel.Feishu
-				s.notifs.items[i].FallbackStatus = status
-				s.notifs.items[i].FallbackReason = fbReason
-				if err := s.notifyLog().SaveLocked(ctx, time.Now().UTC()); err != nil {
-					s.logf("assistant: save notifications after P0 Feishu fallback: %v", err)
-				}
-			}
-		}
-		s.notifs.mu.Unlock()
-		s.broadcastEvent(ctx, assistantwire.NotificationsChangedEvent{Type: assistantwire.EventNotificationsChanged})
+		s.notifyLog().RecordFallbackOutcome(ctx, id, channel.Feishu, status, fbReason, time.Now().UTC())
 	}
 
 	// Step 2: Originating conversation follow-up note & wake once (with loop prevention).
-	var (
-		doFollowup bool
-		wakeRec    assistantwire.NotificationRecord
-	)
-	s.notifs.mu.Lock()
-	if err := s.notifyLog().LoadLocked(ctx); err != nil {
-		s.notifs.mu.Unlock()
-		return
-	}
-	idx = slices.IndexFunc(s.notifs.items, func(x assistantwire.NotificationRecord) bool { return x.ID == id })
-	if idx >= 0 {
-		r := &s.notifs.items[idx]
-		eligible := r.DeliveryFailed &&
-			r.Kind == assistantwire.NotificationKindNotifyUser &&
-			r.SessionID != "" &&
-			!r.DeliveryFollowupSent &&
-			!r.DeliverySuppressWake &&
-			r.FallbackStatus != assistantwire.PushFallbackSent
-		if eligible {
-			r.DeliveryFollowupSent = true
-			wakeRec = *r
-			doFollowup = true
-			if err := s.notifyLog().SaveLocked(ctx, time.Now().UTC()); err != nil {
-				s.logf("assistant: save notifications before delivery follow-up: %v", err)
-			}
-		}
-	}
-	s.notifs.mu.Unlock()
-
+	wakeRec, doFollowup := s.notifyLog().ClaimDeliveryFollowup(ctx, id, time.Now().UTC())
 	if !doFollowup {
 		return
 	}
-	s.broadcastEvent(ctx, assistantwire.NotificationsChangedEvent{Type: assistantwire.EventNotificationsChanged})
 
 	text := prompts.RenderPushDeliveryFailed(prompts.PushDeliveryFailed{
 		Language:       answerLanguage(s.hello(ctx).Locale),
@@ -255,22 +190,17 @@ func (s *Service) p0FeishuFallbackCard(ctx context.Context, rec assistantwire.No
 	return card, strings.Join(parts, "\n\n")
 }
 
-// notificationBook is the Service's notifications book (Service.notifs). The log's lock and records are here, not in
-// the component, which New is handed them: the root's follow-ups, quotes and snapshot read take the same lock, the
-// follow-ups mark records in place, and stale_todo_sweep_test.go (#19908's lane) reads the records.
+// notificationBook holds the Service's lazily initialized notifications log, delivery follow-up state, and
+// notification-gate quote cache. The notifications log component owns its own lock, records, and warm-read state.
 type notificationBook struct {
-	mu         sync.Mutex
-	items      []assistantwire.NotificationRecord
 	log        atomic.Pointer[notifylog.Component] // the log, made on first use (notifyLog)
 	quotes     notifygate.Quotes
 	followups  notifylog.FollowupBook
 	deliveryWG sync.WaitGroup
-	warmMu     sync.Mutex
-	warmCh     chan struct{} // closed when the read that fills the log's view is over; nil when none is under way
 }
 
 // notifyLog is the Service's notifications log (internal/assistant/notifylog). A Service gets it at its first use, a
-// Service a test builds as a literal too, on the book's lock and records.
+// Service a test builds as a literal too.
 func (s *Service) notifyLog() *notifylog.Component {
 	if c := s.notifs.log.Load(); c != nil {
 		return c
@@ -289,7 +219,7 @@ func (s *Service) notifyLog() *notifylog.Component {
 		LockedSchedule: func(ctx context.Context) (*schedule.Schedule, error) {
 			return s.schedule().LockedSchedule(ctx)
 		},
-	}, &s.notifs.mu, &s.notifs.items)
+	})
 	s.notifs.log.CompareAndSwap(nil, c)
 	return s.notifs.log.Load()
 }

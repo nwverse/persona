@@ -5,8 +5,10 @@ import { basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
-import { nativeWorking, transcriptState, transcriptStatus } from '../lib/map.js'
+import { nativeWorking, transcriptState } from '../lib/map.js'
 import { createAgyRuntime } from '../lib/runtime.js'
+
+const transcriptStatus = (steps, summary) => transcriptState(steps, summary).status
 
 const ID = '11111111-2222-3333-4444-555555555555'
 const SESSION = `agy-${ID}`

@@ -3,12 +3,11 @@ package ui
 import (
 	"fmt"
 	"math"
-	"strings"
+	"strconv"
 )
 
-// formatTokens writes a token count the way the apps do (apple/Shared/TokenUsage.swift's TokenFormat): K / M / B,
-// three significant digits, no trailing zeros, below 1,000 as is, and a value that rounds to 1,000 of a unit steps up
-// to the next (999,500 is 1M).
+// formatTokens follows spec/fixtures/token-count. Counts below 1,000 stay as is.
+// A count that rounds to 1,000 of a unit steps up to the next unit (999,500 is 1M).
 func formatTokens(n int64) string {
 	sign := ""
 	if n < 0 {
@@ -34,7 +33,7 @@ func formatPositive(n int64) string {
 	}
 }
 
-// digits writes n/unit with three significant digits and no trailing zeros.
+// digits rounds n/unit to three significant digits and drops only fractional trailing zeros.
 func digits(n, unit int64) string {
 	x := float64(n) / float64(unit)
 	pow := 100.0
@@ -44,8 +43,7 @@ func digits(n, unit int64) string {
 	case x >= 10:
 		pow = 10
 	}
-	s := fmt.Sprintf("%g", math.Round(x*pow)/pow)
-	return strings.TrimRight(strings.TrimRight(s, "0"), ".")
+	return strconv.FormatFloat(math.Round(x*pow)/pow, 'f', -1, 64)
 }
 
 // formatChange writes the change of now against before as a signed percent. A before of zero has no percent.

@@ -152,6 +152,56 @@ func TestWorkerAttributionHandoverWinsAndDoesNotConsumeExit(t *testing.T) {
 	}
 }
 
+// TestRequestAttributionFieldsRunnerHandoverMarker covers the assistant
+// call-site defect (#41396): a fresh Claude process owns a runner but is not a
+// handover, while an idle-reap restart consumes the predecessor exit and a
+// real adoption leaves it for the replacement process.
+func TestRequestAttributionFieldsRunnerHandoverMarker(t *testing.T) {
+	const id = "33333333-3333-4333-8333-333333333333"
+	cacheRead := 12
+	fields := func(handover, first bool) string {
+		return RequestAttributionFields(id, first, handover, true, false, false, false, "claude", "unknown", 100, &cacheRead, nil)
+	}
+	check := func(t *testing.T, line string, want ...string) {
+		t.Helper()
+		for _, w := range want {
+			if !strings.Contains(line, w) {
+				t.Fatalf("attribution %q missing %q", line, w)
+			}
+		}
+	}
+
+	t.Run("cold start despite non-nil runner", func(t *testing.T) {
+		ResetWorkerAttributions()
+		defer ResetWorkerAttributions()
+		line := fields(false, true)
+		check(t, line, "start_type=cold_start", "exit_reason=none", "idle_ms=0")
+		if strings.Contains(line, "runner_handover") {
+			t.Fatalf("fresh spawn mislabeled handover: %s", line)
+		}
+	})
+
+	t.Run("idle reap restart consumes exit once", func(t *testing.T) {
+		ResetWorkerAttributions()
+		defer ResetWorkerAttributions()
+		RecordWorkerExit(id, WorkerExitIdle, time.Now(), 4321, "idle_reap")
+		line := fields(false, true)
+		check(t, line, "start_type=post_eviction_restart", "exit_reason=idle", "idle_ms=4321")
+		again := fields(false, true)
+		check(t, again, "start_type=cold_start", "exit_reason=none", "idle_ms=0")
+	})
+
+	t.Run("adoption keeps the exit record", func(t *testing.T) {
+		ResetWorkerAttributions()
+		defer ResetWorkerAttributions()
+		RecordWorkerExit(id, WorkerExitIdle, time.Now(), 77, "idle_reap")
+		line := fields(true, true)
+		check(t, line, "start_type=runner_handover", "exit_reason=none", "idle_ms=0")
+		after := fields(false, true)
+		check(t, after, "start_type=post_eviction_restart", "exit_reason=idle", "idle_ms=77")
+	})
+}
+
 func TestWorkerAttributionReuseDoesNotConsumeExit(t *testing.T) {
 	ResetWorkerAttributions()
 	t.Cleanup(ResetWorkerAttributions)

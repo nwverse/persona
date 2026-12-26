@@ -29,6 +29,19 @@ func NewWarmRoute(launcher, upstream string) WarmRoute {
 func (r WarmRoute) Launcher() string { return r.launcher }
 func (r WarmRoute) Upstream() string { return r.upstream }
 
+// EffectiveCacheWarmExecution folds the policy, tone card and system prompt
+// the runtime actually runs into the request execution the warm circuit binds.
+// A same-role revision deferred while the runtime works keeps the stored
+// values, so the unchanged prefix reuses its proxy instead of switching ports
+// and restarting the worker. The resolved-layer attestation flags are left as
+// the request attested them; the identity predicate gates comparison on them.
+func EffectiveCacheWarmExecution(e modelswitch.Execution, supervisionInstructions, styleInstructions, systemPrompt string) modelswitch.Execution {
+	e.SupervisionInstructions = supervisionInstructions
+	e.StyleInstructions = styleInstructions
+	e.SystemPrompt = systemPrompt
+	return e
+}
+
 // WarmProxy is the cache-warm reverse proxy surface the keepalive core uses.
 type WarmProxy interface {
 	BaseURL() string
@@ -189,7 +202,6 @@ type CacheWarmDeps interface {
 	IsVisitorSession(id string) bool
 	IsRouterSession(id string) bool
 	ExecutionFingerprint(launcher string, e modelswitch.Execution) string
-	OriginToolPolicy(origin string) string
 	LocalSessionProc(id string) Proc
 	RuntimeSessionID(id string) bool
 	RuntimeStatus(id string) (string, bool)

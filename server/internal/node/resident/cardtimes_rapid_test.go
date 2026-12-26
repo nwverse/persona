@@ -33,6 +33,10 @@ import (
 //     to an earlier request under its id.
 //  3. A request that was answered by the owner was asked of the owner once: its card went up once.
 //  4. What is remembered are the requests that wait, and it is gone with them.
+//  5. Once the hub is connected, no card is pending there for a request that has ended — including one settled locally
+//     on the computer while the hub was connected or while it was away (even across a node restart).
+//  6. interaction.cancel is sent only for a card that reached the hub (never for a request settled locally on its first
+//     ask).
 func TestRapidRuntimeCardsOverRestarts(t *testing.T) {
 	dir := t.TempDir()
 	run := 0
@@ -71,6 +75,17 @@ func TestRapidRuntimeCardsOverRestarts(t *testing.T) {
 			"the hub link drops": cut(func() { w.linkDrops() }),
 			"the node restarts":  cut(func() { w.nodeStops() }),
 			"both":               cut(func() { w.linkDrops(); w.nodeStops() }),
+			"local rule settles while hub is away": func(*rapid.T) {
+				w.linkDrops()
+				w.setLocal(drawCommand(), drawLocal())
+				w.retryOpen()
+				if rapid.Bool().Draw(rt, "node restarts while hub is away") {
+					w.nodeStops()
+					w.nodeStartsWithoutHub()
+					w.runtimeConnects()
+				}
+				w.back()
+			},
 			"the runtime reconnects": func(*rapid.T) {
 				w.runtimeDrops()
 				w.back()
@@ -156,6 +171,56 @@ func TestRuntimeCardFieldsOnlyDifferenceIsAnotherRequest(t *testing.T) {
 	w.check()
 }
 
+// Regression (#41700): a request that waited at the hub, was cut off, and is settled locally once the hub is connected
+// must withdraw the waiting hub card with its original id and creation time.
+func TestRuntimeCardLocalSettlementCancelsHubCardConnected(t *testing.T) {
+	w := newCardWorld(t, t.TempDir())
+	defer w.end()
+	w.nodeStarts()
+	w.runtimeConnects()
+	w.asks("a", "make", nil)
+	w.check()
+	w.linkDrops()
+	w.setLocal("make", localDecision{active: true, allow: proto.Bool(true)})
+	w.back()
+	w.check()
+}
+
+// Regression (#41700): a request settled locally after a cut-off ask while the hub is away must still withdraw its
+// waiting hub card once the hub reconnects, even if the node restarts in between.
+func TestRuntimeCardLocalSettlementCancelsHubCardWhenAwayAndRestarted(t *testing.T) {
+	w := newCardWorld(t, t.TempDir())
+	defer w.end()
+	w.nodeStarts()
+	w.runtimeConnects()
+	w.asks("a", "make", nil)
+	w.check()
+	w.linkDrops()
+	w.setLocal("make", localDecision{active: true, allow: proto.Bool(false)})
+	w.retryOpen()
+	w.nodeStops()
+	w.nodeStartsWithoutHub()
+	w.back()
+	w.check()
+}
+
+// Regression (#41700): a request settled locally on its first ask never reached the hub and must send no cancel.
+func TestRuntimeCardFirstAskLocalSettlementSendsNoCancel(t *testing.T) {
+	w := newCardWorld(t, t.TempDir())
+	defer w.end()
+	w.nodeStarts()
+	w.runtimeConnects()
+	w.setLocal("make", localDecision{active: true, allow: proto.Bool(true)})
+	w.asks("a", "make", nil)
+	w.check()
+	w.mu.Lock()
+	cancels := w.cancelEvents
+	w.mu.Unlock()
+	if cancels != 0 {
+		t.Fatalf("first-ask local settlement sent %d interaction.cancel events, want 0", cancels)
+	}
+}
+
 func newCardWorld(tb rapid.TB, dir string) *cardWorld {
 	return &cardWorld{
 		TB:    tb,
@@ -206,14 +271,15 @@ type cardWorld struct {
 	dir      string
 	requests []*worldRequest
 
-	mu         sync.Mutex // guards what the peers' goroutines see too
-	clock      time.Time
-	cards      map[string]*worldCard
-	local      map[string]localDecision // command -> local decision made on the computer
-	ups        []*worldRequest          // whose card went up, each time one did
-	running    int                      // the runtime's asks under way
-	nodeActive int                      // the node's in-flight request handlers, through AfterReply
-	fault      string                   // first invariant failure observed on a handler goroutine
+	mu           sync.Mutex // guards what the peers' goroutines see too
+	clock        time.Time
+	cards        map[string]*worldCard
+	local        map[string]localDecision // command -> local decision made on the computer
+	ups          []*worldRequest          // whose card went up, each time one did
+	cancelEvents int                      // interaction.cancel notices received by the hub
+	running      int                      // the runtime's asks under way
+	nodeActive   int                      // the node's in-flight request handlers, through AfterReply
+	fault        string                   // first invariant failure observed on a handler goroutine
 
 	times       *CardTimes
 	life        context.Context
@@ -250,13 +316,17 @@ func (w *cardWorld) pass(d time.Duration) {
 const worldWait = 30 * time.Minute
 
 func (w *cardWorld) nodeStarts() {
+	w.nodeStartsWithoutHub()
+	w.linkUp()
+}
+
+func (w *cardWorld) nodeStartsWithoutHub() {
 	w.life, w.stopNode = context.WithCancel(context.Background())
 	w.times = newCardTimes(w.dir, func() time.Time {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		return w.clock
 	})
-	w.linkUp()
 }
 
 func (w *cardWorld) linkUp() {
@@ -264,6 +334,9 @@ func (w *cardWorld) linkUp() {
 	hub, link := rpc.New("h", hubEnd), rpc.New("n", nodeEnd)
 	hubCtx, cancelHub := context.WithCancel(context.Background())
 	hub.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		if method == "ping" {
+			return map[string]any{}, nil
+		}
 		return w.hub(ctx, hub, method, params)
 	}
 	hub.OnEvent = func(_ string, params json.RawMessage) { // interaction.cancel
@@ -274,6 +347,13 @@ func (w *cardWorld) linkUp() {
 		_ = json.Unmarshal(params, &p)
 		w.mu.Lock()
 		defer w.mu.Unlock()
+		w.cancelEvents++
+		known := slices.ContainsFunc(w.requests, func(r *worldRequest) bool {
+			return r.id == p.ID && !r.at.IsZero() && r.at.Equal(p.CreatedAt)
+		})
+		if !known && w.fault == "" {
+			w.fault = fmt.Sprintf("withdrew card %s of %s that never reached the hub", p.ID, p.CreatedAt)
+		}
 		if c := w.cards[p.ID]; c != nil && c.at.Equal(p.CreatedAt) {
 			w.ends(c, proto.Resolution{Dismiss: true})
 		}
@@ -284,6 +364,9 @@ func (w *cardWorld) linkUp() {
 	w.mu.Lock()
 	w.link = link
 	w.mu.Unlock()
+	w.times.SetPeer(link)
+	w.times.Flush(link)
+	w.syncHub()
 	w.cutLink = func() {
 		// Close the pipes before cancelling hubCtx so hub handlers cannot send a context.Canceled RPC reply to link.
 		_ = hubEnd.Close()
@@ -395,9 +478,8 @@ func (w *cardWorld) runtimeConnects() {
 		}
 		now := w.now()
 		ix.Resumable, ix.ExpiresAt = true, time.Now().Add(time.Hour)
-		ctx, done := times.Ask(ctx, "example", &ix, now, node.Done())
-		defer done()
 		w.mu.Lock()
+		link := w.link
 		dec := w.local[ix.Summary]
 		var localRes proto.Resolution
 		if dec.active {
@@ -408,8 +490,9 @@ func (w *cardWorld) runtimeConnects() {
 				localRes = proto.Resolution{Allow: dec.allow, Dismiss: dec.dismiss, Message: "local"}
 			}
 		}
-		link := w.link
 		w.mu.Unlock()
+		ctx, done := times.Ask(ctx, link, "example", &ix, now, node.Done())
+		defer done()
 		if dec.active {
 			return localRes, nil
 		}
@@ -513,6 +596,9 @@ func (w *cardWorld) linkDrops() {
 	had := w.link != nil
 	w.link = nil
 	w.mu.Unlock()
+	if w.times != nil {
+		w.times.SetPeer(nil)
+	}
 	if had {
 		w.cutLink()
 	}
@@ -570,12 +656,33 @@ func (w *cardWorld) back() {
 		w.runtimeConnects()
 		return
 	}
+	w.retryOpen()
+}
+
+func (w *cardWorld) retryOpen() {
+	if w.runtime == nil {
+		return
+	}
 	for _, r := range w.requests {
 		if !r.done {
 			w.ask(r)
 		}
 	}
 	w.settle()
+}
+
+// syncHub sends a barrier request on the ordered hub link so every prior interaction.cancel notification has run its
+// OnEvent handler before assertions inspect w.cards.
+func (w *cardWorld) syncHub() {
+	w.mu.Lock()
+	link := w.link
+	w.mu.Unlock()
+	if link == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = link.Call(ctx, "ping", nil, nil)
 }
 
 // settle waits until every ask under way waits at the hub or has finished its AfterReply hook.
@@ -587,6 +694,7 @@ func (w *cardWorld) settle() {
 		}
 		return waiting == w.running && w.nodeActive == w.running
 	})
+	w.syncHub()
 }
 
 // rest waits for ok, which sees the world under its lock.
@@ -637,6 +745,20 @@ func (w *cardWorld) check() {
 	}
 	if len(kept) != open {
 		w.Fatalf("%d cards are remembered for %d requests that wait", len(kept), open)
+	}
+	if w.link != nil {
+		for _, c := range w.cards {
+			if !c.over && c.request.done {
+				w.Fatalf("card %s of request %d (%s) is still pending at the hub after its request ended", c.id, c.request.n, c.request.command)
+			}
+		}
+		var pendingCancels map[string]time.Time
+		if raw, err := os.ReadFile(w.times.cancels.path); err == nil {
+			_ = json.Unmarshal(raw, &pendingCancels)
+		}
+		if len(pendingCancels) != 0 {
+			w.Fatalf("%d pending card cancellations left on disk while hub is connected", len(pendingCancels))
+		}
 	}
 	for _, r := range w.requests {
 		ups := 0

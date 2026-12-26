@@ -1,6 +1,20 @@
 package node
 
-import "testing"
+import (
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/proto"
+)
 
 func TestSwitchRejectsMissingAuthorityAndUnlistedRuntime(t *testing.T) {
 	n := new(Node)
@@ -12,8 +26,8 @@ func TestSwitchRejectsMissingAuthorityAndUnlistedRuntime(t *testing.T) {
 		t.Fatal("unlisted runtime declared idle")
 	}
 	b.conns = nil
-	turn := &agyCompanionTurn{InFlight: 1}
-	b.agyWork = map[string]*agyCompanionTurn{"conversation": turn}
+	turn := &agy.WorkTurn{InFlight: 1}
+	b.agyWork = map[string]*agy.WorkTurn{"conversation": turn}
 	if b.switchPeers() != nil {
 		t.Fatal("unlisted AGY turn did not block")
 	}
@@ -43,5 +57,123 @@ func TestSwitchIgnoresOnlyQuiescentPackageOnlyConnections(t *testing.T) {
 	c.hello.Caps.CheckIdle = true
 	if p := b.switchPeers(); len(p) != 1 || p[c] != c.peer {
 		t.Fatal("ready peer omitted")
+	}
+}
+
+// stopHerdr leaves n with nothing going on, a herdr whose command says that no server runs, and the hosts others. It
+// returns that herdr's socket.
+func stopHerdr(t *testing.T, n *Node, others ...host.Host) (socket string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake herdr is a shell script")
+	}
+	dir := t.TempDir()
+	socket = filepath.Join(dir, "herdr.sock")
+	bin := writeExecutable(t, filepath.Join(dir, "herdr"), `#!/bin/sh
+echo '{"error":{"code":"server_not_running","message":"no herdr server is running"}}' >&2
+exit 1
+`)
+	n.hosts.Set(append(herdrHosts(&herdr.Client{Bin: bin, Socket: socket}).All(), others...)...)
+	n.stateReady = make(chan struct{})
+	close(n.stateReady)
+	n.runtimes = newRuntimeRegistry()
+	n.eng.botmuxSaid.Store(true)
+	n.resetSignals()
+	return socket
+}
+
+// Without a herdr server a computer has no herdr terminals and can say it is idle; work anywhere else counts as ever.
+func TestSwitchIdleWithoutAHerdrServer(t *testing.T) {
+	in := func(kind, pane, status string) *inventoryHost {
+		return &inventoryHost{bareHost: bareHost{kind: kind}, agents: []host.Agent{claudeIn(pane, sidB, status)}}
+	}
+	for _, tc := range []struct {
+		name   string
+		claude string            // what Claude Code's own record says of a claude process; "": there is none
+		env    map[string]string // the terminal it runs in; nil: one of the user's
+		other  *inventoryHost    // another terminal host of the computer
+		last   string            // what herdr last said of an agent, before it stopped
+		idle   bool
+	}{
+		{name: "nothing runs", idle: true},
+		{name: "a claude at rest in a terminal of the user's", claude: "idle", idle: true},
+		{name: "a claude at work in a terminal of the user's", claude: "busy"},
+		{name: "a claude at rest in tmux", claude: "idle", env: map[string]string{tmuxEnv: "/tmp/tmux-501/default,1,0"}, idle: true},
+		{name: "a claude at work in tmux", claude: "busy", env: map[string]string{tmuxEnv: "/tmp/tmux-501/default,1,0"}},
+		{name: "an agent at rest in herdr-core", other: in(host.HerdrCore, "herdr-core:t1", proto.StatusIdle), idle: true},
+		{name: "an agent at work in herdr-core", other: in(host.HerdrCore, "herdr-core:t1", proto.StatusWorking)},
+		{name: "an agent at rest in Orca", other: in(host.Orca, orcaPane, proto.StatusIdle), idle: true},
+		{name: "an agent at work in Orca", other: in(host.Orca, orcaPane, proto.StatusWorking)},
+		{name: "an agent waiting in Orca", other: in(host.Orca, orcaPane, proto.StatusBlocked)},
+		{name: "herdr stopped with an agent at rest", last: proto.StatusIdle, idle: true},
+		{name: "herdr stopped with an agent at work", last: proto.StatusWorking}, // the row stays until herdr runs again
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, _, cwd := codexHistoryNode(t)
+			var others []host.Host
+			if tc.other != nil {
+				others = append(others, tc.other)
+			}
+			stopHerdr(t, n, others...)
+			if tc.last != "" {
+				n.hostAgents = map[string][]host.Agent{host.Herdr: {claudeIn("w1:p1", sidB, tc.last)}}
+			}
+			if pid := os.Getpid(); tc.claude != "" {
+				writeTranscript(t, n.home, cwd, sidA, time.Now(), `{"type":"custom-title","customTitle":"x"}`)
+				writeFile(t, filepath.Join(mkdir(t, filepath.Join(n.home, ".claude", "sessions")), fmt.Sprintf("%d.json", pid)), fmt.Sprintf(
+					`{"pid":%d,"sessionId":%q,"cwd":%q,"entrypoint":"cli","kind":"interactive","status":%q,"statusUpdatedAt":%d}`,
+					pid, sidA, cwd, tc.claude, time.Now().UnixMilli()))
+			}
+			paneEnvOfPID = func(int) map[string]string { return tc.env } // herdrNode puts it back
+			if got := n.verifySwitchIdle(t.Context()); got != tc.idle {
+				t.Fatalf("idle = %t, want %t", got, tc.idle)
+			}
+		})
+	}
+}
+
+// The check only looks: a session the computer's restart cut off stays as it was listed, and holds nothing back.
+func TestSwitchIdleAfterARestartWithoutHerdr(t *testing.T) {
+	n, _, _ := restartedNode(t)
+	n.codices = newCodexRegistry()
+	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
+	fixtureCodexIndex(n.codices)
+	n.configureCodex(proto.CodexConfig{})
+	stopHerdr(t, n)
+	for range 2 {
+		if !n.verifySwitchIdle(t.Context()) {
+			t.Fatal("not idle")
+		}
+		notInterrupted(t, n, cachedSessions(n), "after the check")
+	}
+}
+
+// What cleans up after a session goes on refusing without a herdr server: a wrong "nothing runs there" deletes files
+// somebody still works on. And a server that only lost its socket file, which herdr calls stopped, is no idle computer.
+func TestNoHerdrServerIsNoEvidenceForCleanUp(t *testing.T) {
+	n, _, cwd := codexHistoryNode(t)
+	socket := stopHerdr(t, n)
+	if !n.verifySwitchIdle(t.Context()) {
+		t.Fatal("the idle check does not take it for no terminals")
+	}
+	if err := n.refreshHostInventory(t.Context(), true); err == nil || errors.Is(err, host.ErrNotRunning) {
+		t.Fatalf("the strict inventory: %v, want it refused", err)
+	}
+	if n.workspaceLaunchStopped(t.Context(), cwd, sidA, true) || (localWorkspaceHost{n}).Refresh(t.Context()) == nil {
+		t.Fatal("a launch was called stopped, or a workspace removal went on")
+	}
+	if runtime.GOOS != "linux" {
+		return // elsewhere the system is asked for herdr's processes, and this one is not called herdr
+	}
+	server, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	if err := os.Remove(socket); err != nil {
+		t.Fatal(err)
+	}
+	if n.verifySwitchIdle(t.Context()) {
+		t.Fatal("idle while a herdr server runs that nobody can ask")
 	}
 }

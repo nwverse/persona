@@ -706,6 +706,18 @@ func (c *Component) ResolveLauncherModel(ctx context.Context, machine, launcher,
 	if set[model] {
 		return model, true
 	}
+	managedLauncher, managed := c.ManagedNamed(ctx, launcher)
+	var aliases map[string]string
+	if managed {
+		managedLauncher = c.cachedGatewayLauncher(managedLauncher)
+		aliases, _ = c.LauncherModelResolution(ctx, machine, launcher)
+	}
+	catalogAllows := func(candidate string) bool {
+		if !managed {
+			return true
+		}
+		return gatewayCatalogAllowsCandidate(managedLauncher, candidate, aliases)
+	}
 	declared := c.declaredLauncherModels(ctx, machine, launcher)
 	base := proto.TrimModelWindow(model)
 	for _, d := range declared {
@@ -713,24 +725,27 @@ func (c *Component) ResolveLauncherModel(ctx context.Context, machine, launcher,
 			if c.isCustomModel(ctx, machine, launcher, model) {
 				return model, true
 			}
+			if !catalogAllows(d) {
+				continue
+			}
 			return d, true
 		}
 	}
-	if norm := proto.NormalizeSessionModel(model, declared); norm != model && set[norm] {
+	if norm := proto.NormalizeSessionModel(model, declared); norm != model && set[norm] && catalogAllows(norm) {
 		return norm, true
 	}
 	if c.isCustomModel(ctx, machine, launcher, model) {
 		return model, true
 	}
-	// Keep the logical base until the caller supplies the requested effort.
-	rows := c.cachedLauncherModelRows(ctx, machine, launcher)
-	if match := proto.ResolveCatalogModelEffort(rows, model, "", proto.CatalogResolveOptions{AllowDefaultEffort: true, AllowAliasMatch: true}); match.Matched {
-		return model, true
-	}
-	if l, managed := c.ManagedNamed(ctx, launcher); managed {
-		if matched, ok := c.resolveSyncedGatewayCatalogModel(ctx, l, model); ok {
+	if managed {
+		if matched, ok := c.resolveSyncedGatewayCatalogModel(ctx, managedLauncher, model); ok {
 			return matched, true
 		}
+	}
+	// Keep the logical base until the caller supplies the requested effort.
+	rows := c.cachedLauncherModelRows(ctx, machine, launcher)
+	if match := proto.ResolveCatalogModelEffort(rows, model, "", proto.CatalogResolveOptions{AllowDefaultEffort: true, AllowAliasMatch: true}); match.Matched && catalogAllows(cmp.Or(match.ConcreteModel, model)) {
+		return model, true
 	}
 	return "", false
 }

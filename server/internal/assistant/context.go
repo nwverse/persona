@@ -335,6 +335,8 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 	loc := zoneOf(cfg.Timezone)
 	out.Now = time.Now().In(loc)
 	out.Language = answerLanguage(s.hello(ctx).Locale)
+	out.Asked, out.AskedTotal = prompts.SelectSnapshotAsked(out.Asked, askSnapshotMax)
+	out.Asked = livesnapshot.MarkAskedBy(out.Asked, machine, self)
 	recentConv := cmp.Or(self, scope)
 	if recentConv == "" && (main || mainKnown) {
 		recentConv = cfg.Main
@@ -390,7 +392,6 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 		out.NoOverview = true
 	}
 	out = livesnapshot.Scope(out, scope)
-	out.Asked = livesnapshot.MarkAskedBy(out.Asked, machine, self)
 	if out.NoOverview && cs.phone.Active(machine, self, out.Now) && (!background || backgroundKeepsContext(cfg)) {
 		out.NoPhone, out.Apps = false, snap.Apps
 	}
@@ -494,7 +495,7 @@ func (s *Service) takeSnapshot(done chan struct{}) {
 	snap.OpenTodosLoaded = snap.OpenTodos != nil
 	snap.Approvals = s.snapshotApprovals(ctx, web)
 	snap.Unaccepted, snap.UnacceptedTotal = s.snapshotUnaccepted(ctx, loc)
-	snap.Asked = s.snapshotAsked(ctx)
+	snap.Asked, snap.AskedTotal = s.snapshotAskedWithTotal(ctx)
 	snap.FollowingEnabled = s.inboxConfig(ctx).Agent.Enabled && s.inboxReady(ctx) == nil
 	if snap.FollowingEnabled {
 		snap.Following, snap.FollowingTotal = s.snapshotFollowing(ctx, loc)
@@ -653,17 +654,6 @@ func snapshotChats(live []connector.SnapshotData) *prompts.SnapshotChats {
 }
 func snapshotCalendar(live []connector.SnapshotData, now time.Time) *prompts.SnapshotCalendar {
 	return livesnapshot.Calendar(live, now)
-}
-
-// followingInboxItems returns deep copies of open inbox matters waiting on follow-up without mutating state.
-func (s *Service) followingInboxItems(ctx context.Context) []InboxItem {
-	if s.inboxReady(ctx) != nil {
-		return nil
-	}
-	b := &s.inbox
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.followingItemsLocked()
 }
 
 // followingViews maps listed following copies to the read package's pure view.

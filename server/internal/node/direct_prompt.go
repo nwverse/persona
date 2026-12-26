@@ -6,6 +6,7 @@ import (
 
 	"mvdan.cc/sh/v3/syntax"
 
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -70,7 +71,7 @@ func (n *Node) directSession(session string) bool {
 func directDynamicName(cfg proto.AssistantLark, v larkVerdict, command string, held bool) bool {
 	return !held && v.Dynamic && v.Deny == "" && !v.Unparsed && !v.Unsure && !v.CliWrite && !v.SuspectOutbound &&
 		len(v.Calls) == 0 && len(v.Unread) == 0 && !v.NonCallMentionsGateOrCLI && !v.ExecutableEnv &&
-		!textMentionsGateOrCLI(cfg.Gates, command) && !shellDisallowsDirectDynamic(command)
+		!larkgate.TextMentionsGateOrCLI(cfg.Gates, command) && !shellDisallowsDirectDynamic(command)
 }
 
 // shellDisallowsDirectDynamic reports whether command holds anything directDynamicName must leave on the standard gate:
@@ -107,18 +108,18 @@ func shellDisallowsDirectDynamicAt(command string, depth int, disallowBareDynami
 			words := make([]string, len(n.Args))
 			dyn := make([]bool, len(n.Args))
 			for i, word := range n.Args {
-				words[i], dyn[i] = executionWord(word)
+				words[i], dyn[i] = larkgate.ExecutionWord(word)
 			}
 			rest := words
 			wrapped := false
 			for len(rest) > 0 {
 				rest[0] = strings.TrimPrefix(rest[0], "=")
-				if _, ok := commandWrappers[filepath.Base(rest[0])]; !ok {
+				if _, ok := larkgate.CommandWrappers[filepath.Base(rest[0])]; !ok {
 					break
 				}
 				wrapped = true
 				var parsed bool
-				rest, parsed = unwrapCommand(rest)
+				rest, parsed = larkgate.UnwrapCommand(rest)
 				if !parsed {
 					// Unknown wrapper flag (such as env -S "$C" or env --unknown "$C"): keep the gate card.
 					disallowed = true
@@ -129,7 +130,7 @@ func shellDisallowsDirectDynamicAt(command string, depth int, disallowBareDynami
 				return true // e.g. `command -v "$C"` (lookup only, runs nothing)
 			}
 			offset := len(words) - len(rest)
-			if (wrapped || disallowBareDynamic) && (dyn[offset] || dynamicCommandName(rest[0])) {
+			if (wrapped || disallowBareDynamic) && (dyn[offset] || larkgate.DynamicCommandName(rest[0])) {
 				disallowed = true
 				return false
 			}
@@ -139,20 +140,20 @@ func shellDisallowsDirectDynamicAt(command string, depth int, disallowBareDynami
 				disallowed = true
 			case base == "source" || base == ".":
 				for i, arg := range rest[1:] {
-					if dyn[offset+1+i] || dynamicCommandName(arg) {
+					if dyn[offset+1+i] || larkgate.DynamicCommandName(arg) {
 						disallowed = true
 						break
 					}
 				}
-			case shellScriptIndex(rest) >= 0:
-				idx := shellScriptIndex(rest)
+			case larkgate.ShellScriptIndex(rest) >= 0:
+				idx := larkgate.ShellScriptIndex(rest)
 				if dyn[offset+idx] || shellDisallowsDirectDynamicAt(rest[idx], depth+1, true) {
 					disallowed = true
 				}
 			case base == "ssh":
-				if remote, ok := sshRemoteCommand(rest[1:]); ok && remote != "" {
+				if remote, ok := larkgate.SshRemoteCommand(rest[1:]); ok && remote != "" {
 					for i := 1; i < len(rest); i++ {
-						if dyn[offset+i] || dynamicCommandName(rest[i]) {
+						if dyn[offset+i] || larkgate.DynamicCommandName(rest[i]) {
 							disallowed = true
 							break
 						}

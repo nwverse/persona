@@ -241,6 +241,35 @@ func TestPRWindowCrossSourceClassMismatchCollapses(t *testing.T) {
 	}
 }
 
+// TestPRWindowMultiSourceCancelledToFailureReplay replays the cross-channel sequence for a cancelled check that is
+// superseded by a later failed re-run: each channel's echo of the same announcement collapses, while the later
+// episode after the dedup horizon announces again. The durable outbox owns fine-grained episode identity; this window
+// only coalesces the announcement.
+func TestPRWindowMultiSourceCancelledToFailureReplay(t *testing.T) {
+	w := &coalesce.PRWindow{}
+	head := "abc123"
+
+	cancelledAt := prBase
+	if got := w.Decide(coalesce.NewPRObservation(prKey(), head, coalesce.PRClassCI, coalesce.PRSourceStatus, cancelledAt).
+		WithEventID("checks:go-tests#cancelled")); got != coalesce.VerdictEmit {
+		t.Fatalf("PR cancelled = %v, want emit", got)
+	}
+	inboxCancelAt := cancelledAt.Add(20 * time.Second)
+	if got := w.Decide(coalesce.NewPRObservation(prKey(), head, coalesce.PRClassCI, coalesce.PRSourceInbox, inboxCancelAt)); got != coalesce.VerdictDuplicate {
+		t.Fatalf("Inbox echo of cancelled = %v, want duplicate", got)
+	}
+
+	// Past the dedup horizon measured from the last claim, the failed re-run is a fresh episode.
+	failedAt := inboxCancelAt.Add(coalesce.PRDedupWindow + time.Second)
+	if got := w.Decide(coalesce.NewPRObservation(prKey(), head, coalesce.PRClassCI, coalesce.PRSourceStatus, failedAt).
+		WithEventID("checks:go-tests#failed")); got != coalesce.VerdictEmit {
+		t.Fatalf("PR failed re-run episode = %v, want emit", got)
+	}
+	if got := w.Decide(coalesce.NewPRObservation(prKey(), head, coalesce.PRClassCI, coalesce.PRSourceInbox, failedAt.Add(20*time.Second))); got != coalesce.VerdictDuplicate {
+		t.Fatalf("Inbox echo of failed episode = %v, want duplicate", got)
+	}
+}
+
 // TestPRWindowUrgentIncomingNotSwallowedByOtherClassClaim guarantees a fresh urgent transition is never collapsed
 // by an earlier non-urgent claim from the other channel on the same head.
 func TestPRWindowUrgentIncomingNotSwallowedByOtherClassClaim(t *testing.T) {

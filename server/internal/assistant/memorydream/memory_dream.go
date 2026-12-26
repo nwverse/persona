@@ -388,6 +388,8 @@ type dreamHost struct {
 	b Binding
 }
 
+var _ preferenceEvidenceHost = dreamHost{}
+
 func (h dreamHost) Recent(ctx context.Context, machine, session string) (Page, error) {
 	var page Page
 	err := h.c.host.Call(ctx, machine, assistantwire.DeviceSessionItems, map[string]any{"session_id": session, "turns": 8, "lazy_images": true}, &page)

@@ -248,6 +248,7 @@ func TestOutboundComposeAdaptVoiceCalibrationMessageSendInboxAndPrivacy(t *testi
 		host := &docBriefStubHost{stubHost: sh, docBriefMode: outboundcompose.ModeEnforce}
 		comp := New(
 			host,
+			WithDocPolicy(host),
 			WithClock(func() time.Time { return now }),
 			WithCompleter(&funcCompleter{fn: func(_ context.Context, req outboundcompose.CompletionRequest) (outboundcompose.CompletionResponse, error) {
 				gotSystem, gotUser = req.SystemPrompt(), req.UserPrompt()

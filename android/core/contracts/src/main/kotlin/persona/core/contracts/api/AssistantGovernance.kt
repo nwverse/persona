@@ -308,6 +308,7 @@ object AssistantGovernanceBounds {
     val READONLY_MODES = listOf("sandbox", "prompt")
     val DELIVERY_GATES = listOf("off", "merged", "live")
     val WORKSPACE_PREFERENCES = listOf("prefer-existing", "prefer-new")
+    val REPLY_WAKE_DEFAULTS = listOf("immediate", "deferred", "none")
     val TASK_WORKFLOWS = listOf("", "isolated", "shared_branch")
     val AUTO_NAMING_MAX = 1..1000
     val AUTO_NAMING_INTERVAL_HOURS = 0..8760

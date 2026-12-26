@@ -13,7 +13,20 @@ import Observation
     private var connection: Connection?
     private var available = false
     private var sessions: Int?
-    private var revision = UUID()
+    @ObservationIgnored private var revision: UInt64 = 0
+    @ObservationIgnored private var configuredSources: Set<String> = []
+    @ObservationIgnored private var sourcesReadAt: ContinuousClock.Instant?
+    @ObservationIgnored private var listRevision: String?
+    @ObservationIgnored private var knownSessionSources: [String: String] = [:]
+    @ObservationIgnored private var listHasMore = false
+    @ObservationIgnored private var listTotal: Int?
+    @ObservationIgnored private let sync: PersonalAgentSync?
+    @ObservationIgnored private let clock: (@Sendable () -> ContinuousClock.Instant)?
+
+    init(sync: PersonalAgentSync? = nil, clock: (@Sendable () -> ContinuousClock.Instant)? = nil) {
+        self.sync = sync
+        self.clock = clock
+    }
 
     func isAvailable(for api: APIClient?) -> Bool {
         guard let api, connection == Connection(api) else { return false }
@@ -28,44 +41,169 @@ import Observation
 
     /// Subscribe before loading so an account/session created during the first request is not missed.
     func watch(_ api: APIClient?) async {
-        guard let api else { connection = nil; available = false; return }
-        let changes = PersonalAgentSync.shared.changes()
+        guard let api else { reset(for: nil); return }
+        let changes = (sync ?? .shared).changes()
         await refresh(api)
-        for await _ in changes {
+        for await change in changes {
             guard !Task.isCancelled else { return }
-            await refresh(api)
+            await apply(change, api: api)
         }
     }
 
+    /// Full read (first load, pull to refresh, empty `agents` event, or reconnect): sources + base page.
     func refresh(_ api: APIClient) async {
+        await performRefresh(api, includeSources: true, incremental: false)
+    }
+
+    /// Responds to a hub `agents` event: empty events read sources and a fresh page; named-session events read only
+    /// changed rows from the last revision, refreshing sources alongside once they are a minute old.
+    func apply(_ change: PersonalAgentChange, api: APIClient) async {
+        if change.everything {
+            await performRefresh(api, includeSources: true, incremental: false)
+        } else {
+            await performRefresh(api, includeSources: false, incremental: true)
+        }
+    }
+
+    private func now() -> ContinuousClock.Instant { clock?() ?? .now }
+
+    private func sourcesAreStale(at time: ContinuousClock.Instant) -> Bool {
+        guard let readAt = sourcesReadAt else { return true }
+        return readAt.duration(to: time) >= PersonalAgentSync.sourcesFreshness
+    }
+
+    private func reset(for key: Connection?) {
+        connection = key
+        available = false
+        sessions = nil
+        configuredSources = []
+        sourcesReadAt = nil
+        clearListBaseline()
+    }
+
+    private func clearListBaseline() {
+        listRevision = nil
+        knownSessionSources = [:]
+        listHasMore = false
+        listTotal = nil
+    }
+
+    private static func configured(from sources: [PersonalAgentSourceStatus]) -> Set<String> {
+        Set(sources.filter {
+            $0.enabled && !["missing", "disabled", "no_accounts"].contains($0.setup ?? "")
+                && !($0.accounts ?? []).isEmpty
+        }.map(\.source))
+    }
+
+    private func performRefresh(_ api: APIClient, includeSources: Bool, incremental: Bool) async {
         let key = Connection(api)
-        if connection != key { connection = key; available = false; sessions = nil }
-        let request = UUID()
-        revision = request
+        let sameConnection = connection == key
+        if !sameConnection { reset(for: key) }
+        revision &+= 1
+        let request = revision
         do {
-            let sources = try await api.personalAgentSources()
-            let configured = Set(sources.filter {
-                $0.enabled && !["missing", "disabled", "no_accounts"].contains($0.setup ?? "")
-                    && !($0.accounts ?? []).isEmpty
-            }.map(\.source))
-            var shown = 0
-            var more = false
-            var total: Int?
-            if !configured.isEmpty {
-                let page = try await api.personalAgentListPage(SessionListQuery())
-                shown = page.sessions.filter { configured.contains($0.source) }.count
-                more = page.hasMore == true
-                total = page.total
+            let configured: Set<String>
+            if includeSources || !sameConnection || sourcesAreStale(at: now()) {
+                let sources = try await api.personalAgentSources()
+                let readAt = now()
+                let nextConfigured = Self.configured(from: sources)
+                guard !Task.isCancelled, connection == key, revision == request else { return }
+                configuredSources = nextConfigured
+                sourcesReadAt = readAt
+                configured = nextConfigured
+            } else {
+                configured = configuredSources
             }
+            if configured.isEmpty {
+                guard !Task.isCancelled, connection == key, revision == request else { return }
+                clearListBaseline()
+                available = false
+                sessions = 0
+                return
+            }
+            if incremental && sameConnection, let since = listRevision {
+                if try await refreshIncremental(api, since: since, configured: configured, key: key, request: request) {
+                    return
+                }
+            }
+            let page = try await api.personalAgentListPage(SessionListQuery())
             guard !Task.isCancelled, connection == key, revision == request else { return }
-            available = shown > 0
-            // A first page with more after it counts what the hub says there is in all.
-            sessions = more ? total.map { max($0, shown) } : shown
+            applyBasePage(page, configured: configured)
         } catch {
             guard !Task.isCancelled, connection == key, revision == request else { return }
+            clearListBaseline()
             available = false
             sessions = nil
         }
+    }
+
+    /// Fetches `since` delta pages and merges every upserted/removed row (including previously unknown new sessions)
+    /// into `knownSessionSources`. Returns `false` when a fresh base page read is needed (e.g., 409 expired revision
+    /// or all page-1 rows were removed while `total > 0`).
+    private func refreshIncremental(_ api: APIClient, since: String, configured: Set<String>,
+                                    key: Connection, request: UInt64) async throws -> Bool {
+        var next: String?
+        var cursors = Set<String>()
+        var upserts: [String: String] = [:]
+        var removals = Set<String>()
+        var target: String?
+        var deltaTotal: Int?
+        do {
+            repeat {
+                let page = try await api.personalAgentListPage(SessionListQuery(), cursor: next, since: since)
+                guard !Task.isCancelled, connection == key, revision == request else { return true }
+                if !page.isPaged {
+                    applyBasePage(page, configured: configured)
+                    return true
+                }
+                if let target, target != page.revision { throw APIError(status: 409, message: "List delta changed") }
+                target = page.revision
+                for row in page.sessions { upserts[row.id] = row.source }
+                removals.formUnion(page.remove ?? [])
+                deltaTotal = page.total ?? deltaTotal
+                if page.hasMore == true {
+                    guard let cursor = page.nextCursor, cursors.insert(cursor).inserted else {
+                        throw APIError(status: 409, message: "Invalid list cursor")
+                    }
+                    next = cursor
+                } else {
+                    next = nil
+                }
+            } while next != nil
+        } catch let error as APIError where error.status == 409 {
+            return false
+        }
+        guard !Task.isCancelled, connection == key, revision == request else { return true }
+        var updatedKnown = knownSessionSources
+        for id in removals { updatedKnown.removeValue(forKey: id) }
+        for (id, source) in upserts where !removals.contains(id) { updatedKnown[id] = source }
+        let updatedTotal = deltaTotal ?? listTotal
+        let shown = updatedKnown.values.filter { configured.contains($0) }.count
+        if shown == 0, let updatedTotal, updatedTotal > 0 {
+            return false
+        }
+        let unconfigured = updatedKnown.count - shown
+        let updatedHasMore = updatedTotal.map { $0 > updatedKnown.count } ?? listHasMore
+        knownSessionSources = updatedKnown
+        listRevision = target
+        listHasMore = updatedHasMore
+        listTotal = updatedTotal
+        available = shown > 0
+        sessions = updatedHasMore ? updatedTotal.map { max(shown, $0 - unconfigured) } : shown
+        return true
+    }
+
+    private func applyBasePage(_ page: SessionListPage<PersonalAgentSession>, configured: Set<String>) {
+        let known = Dictionary(page.sessions.map { ($0.id, $0.source) }, uniquingKeysWith: { _, latest in latest })
+        knownSessionSources = known
+        listRevision = page.isPaged ? page.revision : nil
+        listHasMore = page.hasMore == true
+        listTotal = page.total
+        let shown = known.values.filter { configured.contains($0) }.count
+        let unconfigured = known.count - shown
+        available = shown > 0
+        // A first page with more after it counts what the hub says there is in all, excluding known unconfigured rows.
+        sessions = listHasMore ? listTotal.map { max(shown, $0 - unconfigured) } : shown
     }
 }
 
@@ -75,8 +213,23 @@ import Observation
     private(set) var going: Set<String> = []
     /// What the folded Removed (N) section lists (GET /agents/hidden); empty on a hub without it.
     private(set) var removed: [PersonalAgentSession] = []
+    private(set) var sources: [PersonalAgentSourceStatus] = []
+    private(set) var error: String?
     private var configuration: ServerConfig?
     private var group: String?
+    @ObservationIgnored private var sourcesReadAt: ContinuousClock.Instant?
+    @ObservationIgnored private var sourcesSeq: UInt64 = 0
+    @ObservationIgnored private var activeSourceReads = 0
+    @ObservationIgnored private var removedSeq: UInt64 = 0
+    @ObservationIgnored private var metadataLoaded = false
+    @ObservationIgnored private let clock: (@Sendable () -> ContinuousClock.Instant)?
+    @ObservationIgnored private let waitForHints: (@MainActor () async throws -> Void)?
+
+    init(clock: (@Sendable () -> ContinuousClock.Instant)? = nil,
+         waitForHints: (@MainActor () async throws -> Void)? = nil) {
+        self.clock = clock
+        self.waitForHints = waitForHints
+    }
 
     func connect(_ api: APIClient) {
         guard configuration != api.config || group != api.group else { return }
@@ -84,14 +237,131 @@ import Observation
         configuration = api.config
         group = api.group
         removed = []
+        sources = []
+        error = nil
+        sourcesReadAt = nil
+        sourcesSeq &+= 1
+        activeSourceReads = 0
+        removedSeq &+= 1
+        metadataLoaded = false
+        let hintWait = waitForHints ?? { try await Task.sleep(for: .milliseconds(150)) }
         page = SessionListModel(id: { $0.id }, removalID: { $0 },
             fetch: { try await api.personalAgentListPage($0, cursor: $1, since: $2) },
-            counts: { try await api.sessionListCounts($0, personal: true) })
+            counts: { try await api.sessionListCounts($0, personal: true) },
+            waitForHints: hintWait)
         page?.changed = { PersonalAgentIndex.update($0) }
+        page?.published = { [weak self] in
+            guard let self, self.matches(api) else { return }
+            if self.page?.error == nil { self.error = nil }
+        }
+    }
+
+    private func now() -> ContinuousClock.Instant { clock?() ?? .now }
+
+    private func sourcesAreStale(at time: ContinuousClock.Instant) -> Bool {
+        guard let readAt = sourcesReadAt else { return true }
+        return readAt.duration(to: time) >= PersonalAgentSync.sourcesFreshness
+    }
+
+    private func matches(_ api: APIClient) -> Bool {
+        configuration == api.config && group == api.group
+    }
+
+    /// Full load (initial visit, query/connection change, empty `agents` event, reconnect): reads preferences,
+    /// source status, rows, and the removed list.
+    func load(_ api: APIClient, query: SessionListQuery, prefs: PersonalAgentPrefsStore = .shared) async {
+        connect(api)
+        async let p: Void = prefs.load(api)
+        async let st: Void = readSources(api)
+        await page?.select(query)
+        await st
+        guard !Task.isCancelled, matches(api) else {
+            _ = await p
+            return
+        }
+        if let failure = page?.error {
+            // Say it plainly instead of showing stale rows as if they were current (§6 step 1).
+            error = String(localized: "Can't connect to personal agents: \(failure)")
+        } else {
+            error = nil
+        }
+        await loadRemoved(api)
+        _ = await p
+        if !Task.isCancelled, matches(api) { metadataLoaded = true }
+    }
+
+    /// Pull-to-refresh: reloads rows from scratch and reads preferences, source status, and removed list.
+    func refresh(_ api: APIClient, query: SessionListQuery, prefs: PersonalAgentPrefsStore = .shared) async {
+        connect(api)
+        await page?.reload()
+        guard !Task.isCancelled, matches(api) else { return }
+        await load(api, query: query, prefs: prefs)
+    }
+
+    /// Handles a hub `agents` event: empty events read prefs, source status, removed list and rows; named-session
+    /// events re-read only the rows (from the last revision when paged), refreshing source status alongside once it
+    /// is a minute old.
+    func handle(_ change: PersonalAgentChange, api: APIClient, query: SessionListQuery,
+                prefs: PersonalAgentPrefsStore = .shared) async {
+        let reconnected = !matches(api)
+        let wasLoaded = !reconnected && page?.loaded == true
+        let wasLoading = !reconnected && page?.loading == true
+        if change.everything || reconnected || (!metadataLoaded && !wasLoaded && !wasLoading) {
+            await load(api, query: query, prefs: prefs)
+            guard !Task.isCancelled, matches(api) else { return }
+            if wasLoaded || wasLoading {
+                // a delta only updates rows already shown, so an empty page (a source that started answering) reads afresh
+                if page?.rows.isEmpty == true { await page?.reload() } else { page?.invalidate() }
+            }
+            return
+        }
+        let readStaleSources = activeSourceReads == 0 && sourcesAreStale(at: now())
+        async let st: Void = readStaleSources ? readSources(api) : ()
+        var awaitedRowRead = false
+        if page?.loaded != true && page?.loading != true {
+            await page?.select(query)
+            awaitedRowRead = true
+        } else if page?.rows.isEmpty == true && page?.loaded == true {
+            await page?.reload()
+            awaitedRowRead = true
+        } else {
+            page?.invalidate()
+        }
+        await st
+        if awaitedRowRead, !Task.isCancelled, matches(api) {
+            if let failure = page?.error {
+                error = String(localized: "Can't connect to personal agents: \(failure)")
+            } else {
+                error = nil
+            }
+        }
+    }
+
+    private func readSources(_ api: APIClient) async {
+        guard matches(api) else { return }
+        sourcesSeq &+= 1
+        let mine = sourcesSeq
+        activeSourceReads += 1
+        defer { if matches(api), activeSourceReads > 0 { activeSourceReads -= 1 } }
+        guard let fetched = try? await api.personalAgentSources() else { return }
+        let readAt = now()
+        guard !Task.isCancelled, matches(api), sourcesSeq == mine else { return }
+        sources = fetched
+        sourcesReadAt = readAt
     }
 
     func loadRemoved(_ api: APIClient) async {
-        removed = (try? await api.hiddenPersonalAgents()) ?? []
+        let startConfig = configuration
+        let startGroup = group
+        guard (startConfig == nil && startGroup == nil) || matches(api) else { return }
+        removedSeq &+= 1
+        let mine = removedSeq
+        let fetched = (try? await api.hiddenPersonalAgents()) ?? []
+        guard !Task.isCancelled, removedSeq == mine else { return }
+        // Accept when connected to the same hub, or when called standalone before `connect(_:)` (configuration still nil).
+        guard (startConfig == nil && configuration == nil && startGroup == nil && group == nil)
+            || matches(api) else { return }
+        removed = fetched
     }
 
     /// Remove from List: the row goes at once and stays gone while the list is pulled again (the returned task); a

@@ -233,7 +233,7 @@ func slimOutputs(t *testing.T, policy string, runtime, dedup, worker *bool) [4]s
 	}
 	f := claudeMDHub(Device{ID: "server", Name: "Server", Kind: "local"})
 	s := newTestService(t, f)
-	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: "<hub>/data"})
+	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: t.TempDir()})
 	f.setSessions("server", proto.Session{SessionID: "main-1", MachineID: "server", Assistant: true})
 	setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main-1", "server"; set(v) })
 	if _, err := s.prepare(t.Context(), "server"); err != nil {

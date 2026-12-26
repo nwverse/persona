@@ -71,22 +71,22 @@ func (b *Bridge) status(ctx context.Context) *orcart.Status {
 // takes Claude Code's chips, full access included at any time (bypass_available); another provider's chat lists the
 // permission modes Orca takes for it (capabilities.permission_modes: its approval as default, full access as
 // bypassPermissions, plan where it takes Orca's interaction mode) and the efforts its model has; a chat Orca cannot
-// rewind says so, and one it can whether the files can go back too.
-func orcaControls(row *orcawire.SessionRow, agent string, o *orcart.Options, st *orcart.Status) {
+// rewind says so, and one it can whether the files can go back too. An Orca that changes permission modes only in its
+// own apps (takes false, answers.go) leaves a chat, Claude's too, the one it runs in and plan.
+func orcaControls(row *orcawire.SessionRow, agent string, o *orcart.Options, st *orcart.Status, takes bool) {
 	caps := &orcawire.SessionCaps{Rewind: st.Has(orcart.CapChatRewind) && o != nil && o.Rewind}
 	caps.RewindCode = caps.Rewind && st.Has(orcart.CapChatRewindFiles)
+	if agent != "claude" || !takes {
+		for _, mode := range proto.PermissionModes {
+			if mode == "plan" && orcaTakesPlan(agent, o) ||
+				orcaTakes(agent, orcaModes[mode]) && (takes || o != nil && o.PermissionMode == orcaModes[mode]) {
+				caps.PermissionModes = append(caps.PermissionModes, mode)
+			}
+		}
+	}
 	if agent == "claude" {
 		row.BypassAvailable = true
 	} else {
-		var modes []string
-		for _, mode := range proto.PermissionModes {
-			if mode == "plan" && orcaTakesPlan(agent, o) || orcaTakes(agent, orcaModes[mode]) {
-				modes = append(modes, mode)
-			}
-		}
-		if len(modes) > 0 {
-			caps.PermissionModes = modes
-		}
 		if o != nil {
 			var efforts []string
 			for _, e := range o.Efforts[o.Model] {
@@ -121,7 +121,8 @@ func orcaRowMode(o *orcart.Options) string {
 
 // setModes is session.modes on chat orca of provider agent: the model first (the effort chosen with it is the new
 // model's), then the effort, then the permission mode. Plan is Orca's interaction mode; any other mode leaves plan
-// first. A mode Orca does not take for the chat is refused before anything changes.
+// first. A mode Orca does not take for the chat, or not from here, is refused before anything changes; the permission
+// mode the chat has already is not set again then, only left plan for.
 func (b *Bridge) setModes(ctx context.Context, orca, agent, mode, effort, model string) error {
 	var o *orcart.Options
 	b.mu.Lock()
@@ -129,7 +130,7 @@ func (b *Bridge) setModes(ctx context.Context, orca, agent, mode, effort, model 
 		o = h.opts
 	}
 	b.mu.Unlock()
-	theirs := ""
+	theirs, change := "", true // the permission mode in Orca's words, and whether it is to be set
 	switch {
 	case mode == "plan":
 		if !orcaTakesPlan(agent, o) {
@@ -138,6 +139,12 @@ func (b *Bridge) setModes(ctx context.Context, orca, agent, mode, effort, model 
 	case mode != "":
 		if theirs = orcaModes[mode]; !orcaTakes(agent, theirs) {
 			return orcaChatErr("unsupported", "orca_mode_unsupported", nil, mode)
+		}
+		if !b.takesAnswers(ctx) {
+			if o == nil || o.PermissionMode != theirs {
+				return orcaChatErr("unsupported", "orca_mode_in_orca", nil, "")
+			}
+			change = false
 		}
 	}
 	set := func(key, value string) error { return b.c.SetOption(ctx, b.write(orca, ""), key, value) }
@@ -153,12 +160,16 @@ func (b *Bridge) setModes(ctx context.Context, orca, agent, mode, effort, model 
 		case mode == "plan":
 			err = set("interactionMode", "plan")
 		case o != nil && o.InteractionMode == "plan":
-			if err = set("interactionMode", "default"); err == nil {
+			if err = set("interactionMode", "default"); err == nil && change {
 				err = set("permissionMode", theirs)
 			}
-		default:
+		case change:
 			err = set("permissionMode", theirs)
 		}
+	}
+	if orcart.PersonOnly(err) {
+		b.answersInOrca()
+		err = orcaChatErr("unsupported", "orca_mode_in_orca", nil, "")
 	}
 	b.reread(orca, false)
 	return err

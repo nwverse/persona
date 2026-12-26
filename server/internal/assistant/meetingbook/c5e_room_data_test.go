@@ -9,7 +9,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -33,13 +32,13 @@ func (m *c5eMaterial) MeetingRead(string) (recordingwire.Meeting, recordingwire.
 	return recordingwire.Meeting{}, m.rec, nil
 }
 
-var _ recordinghost.RoomMaterialReader = (*c5eMaterial)(nil)
+var _ RoomMaterialReader = (*c5eMaterial)(nil)
 
 func c5eBackend(material *c5eMaterial, readDoc func(bool) (recordingwire.CaptureDoc, bool, error)) *c5c2Backend {
 	ports := &Ports{
 		knowledge: c5eKnowledge{engine: &kb.Engine{}},
 		room: &roomHostPorts{
-			material: func(recordingwire.Core) recordinghost.RoomMaterialReader { return material },
+			material: func(*kb.Engine) RoomMaterialReader { return material },
 			lang:     func(context.Context) i18n.Lang { return i18n.En },
 			actionTodo: func(_ context.Context, id string) string {
 				if id == "a1" {

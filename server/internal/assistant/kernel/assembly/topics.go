@@ -49,6 +49,36 @@ type topicsPorts struct {
 
 // NewTopics constructs the conversation topics component on the root's narrow ports.
 func NewTopics(base platform.Base, routes platform.Routes, p TopicsPorts, opts ...topics.BridgeOption) *topics.Component {
+	requirePorts("NewTopics",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"ConversationLink", p.ConversationLink != nil},
+		portCheck{"AutoOn", p.AutoOn != nil},
+		portCheck{"ContextOn", p.ContextOn != nil},
+		portCheck{"ConversationEvent", p.ConversationEvent != nil},
+		portCheck{"HistoryEligible", p.HistoryEligible != nil},
+		portCheck{"HistorySession", p.HistorySession != nil},
+		portCheck{"IsBackgroundSession", p.IsBackgroundSession != nil},
+		portCheck{"IsGuest", p.IsGuest != nil},
+		portCheck{"KnowledgeModel", p.KnowledgeModel != nil},
+		portCheck{"LogicalChanged", p.LogicalChanged != nil},
+		portCheck{"LogicalConversationSpace", p.LogicalConversationSpace != nil},
+		portCheck{"LogicalFullItem", p.LogicalFullItem != nil},
+		portCheck{"LogicalHistoryPage", p.LogicalHistoryPage != nil},
+		portCheck{"NoteSpace", p.NoteSpace != nil},
+		portCheck{"Persistent", p.Persistent != nil},
+		portCheck{"PhysicalAliases", p.PhysicalAliases != nil},
+		portCheck{"PhysicalHistoryCall", p.PhysicalHistoryCall != nil},
+		portCheck{"PhysicalSameMachine", p.PhysicalSameMachine != nil},
+		portCheck{"RecoverySpace", p.RecoverySpace != nil},
+		portCheck{"RequestMachine", p.RequestMachine != nil},
+		portCheck{"SourceExecutionIdentity", p.SourceExecutionIdentity != nil},
+		portCheck{"SpaceConversationOnMachine", p.SpaceConversationOnMachine != nil},
+		portCheck{"TodoJourney", p.TodoJourney != nil},
+		portCheck{"TodoOpen", p.TodoOpen != nil},
+		portCheck{"TodoViews", p.TodoViews != nil},
+		portCheck{"WithRequestDeviceMemo", p.WithRequestDeviceMemo != nil},
+	)
 	return topics.New(topicsHost{Base: base, Routes: routes, topicsPorts: p}, opts...)
 }
 

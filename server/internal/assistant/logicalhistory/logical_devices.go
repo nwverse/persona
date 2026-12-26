@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"sync"
 	"time"
 
@@ -46,14 +47,10 @@ type LogicalDeviceState struct {
 	watches    map[[2]string]json.RawMessage
 	// subagentWatches and subagentFollows are bound by public id (logical_subagents.go).
 	subagentWatches, subagentFollows map[[2]string]subagentBinding
-	// handoffs holds back, for a while, a handoff for the defaults that failed (follow_handoff.go).
-	handoffs convswitch.FollowHandoffs
 	// recentStarts keeps newly started assistant conversations visible until the node's full sessions.list catches up.
 	recentStarts fleetinventory.RecentStarts
+	projCache    projectionCache
 }
-
-// FollowHandoffs is the shared follow-handoff book the root follow path passes to the switch planner.
-func (c *Component) FollowHandoffs() *convswitch.FollowHandoffs { return &c.logical.handoffs }
 
 // SetSessionWatch records (watch) or clears (unwatch) one session.watch payload under the state lock.
 func (c *Component) SetSessionWatch(machine, id string, raw json.RawMessage, watch bool) {
@@ -130,6 +127,7 @@ func (c *Component) ReadLogicalIndex(useLastGood bool, coalesce ...bool) ([]db.L
 
 func (c *Component) LogicalChanged() {
 	c.logical.index.Invalidate()
+	c.logical.projCache.Invalidate()
 	c.w.ForgetSearchRefusals()
 }
 
@@ -635,6 +633,73 @@ func (d *logicalDevices) Sessions(machine string) ([]proto.Session, bool) {
 	return list, found && err == nil
 }
 
+type sessionDeltaSource interface {
+	SessionDeltaSince(id string, sinceRev uint64) (devices.SessionDelta, bool)
+}
+
+// SessionDeltaSince forwards the underlying device delta and maps any changed or removed physical segment IDs
+// to their logical conversation IDs using the exact PhysicalAliases lookup used by projectSessions.
+// Cross-machine logical roots or non-canonical machine aliases conservatively fall back to a full delta.
+func (d *logicalDevices) SessionDeltaSince(machine string, sinceRev uint64) (devices.SessionDelta, bool) {
+	src, ok := d.Devices.(sessionDeltaSource)
+	if !ok {
+		return devices.NewFullSessionDelta(0), false
+	}
+	delta, found := src.SessionDeltaSince(machine, sinceRev)
+	if !found || delta.IsFull() {
+		return delta, found
+	}
+	if d.Devices.Canonical(machine) != machine {
+		return delta.AsFull(), true
+	}
+	rows, index, err := d.s.ReadLogicalIndex(true, true)
+	if err != nil {
+		return delta.AsFull(), true
+	}
+	// If this machine hosts any logical conversation with segments on another machine, fall back to full so
+	// cross-machine segment transitions are never missed. Always mark same-machine switched logical roots
+	// (Epoch > 1) dirty because their projected Revision can advance independently of physical rows.
+	for _, c := range rows {
+		if !d.sameMachine(c.MachineID, machine) {
+			continue
+		}
+		for _, seg := range c.Segments {
+			if !d.sameMachine(seg.MachineID, machine) {
+				return delta.AsFull(), true
+			}
+		}
+		if c.Epoch > 1 && c.SessionID != "" {
+			delta = delta.WithChanged(c.SessionID)
+		}
+	}
+	if len(delta.Changed()) == 0 && len(delta.Removed()) == 0 {
+		return delta, true
+	}
+	aliases := d.s.w.PhysicalAliases(machine)
+	lookup := conversationhistory.IndexLookup(index, func(string) []string { return aliases })
+	addLogical := func(physID string) bool {
+		c, lookupErr := lookup(machine, physID)
+		if lookupErr != nil {
+			return false
+		}
+		if c != nil && c.SessionID != "" {
+			delta = delta.WithChanged(c.SessionID)
+		}
+		return true
+	}
+	for id := range delta.Changed() {
+		if !addLogical(id) {
+			return delta.AsFull(), true
+		}
+	}
+	for id := range delta.Removed() {
+		if !addLogical(id) {
+			return delta.AsFull(), true
+		}
+	}
+	return delta, true
+}
+
 func (d *logicalDevices) readSessions(dst []proto.Session, machine string, useLastGood bool) ([]proto.Session, bool, error) {
 	list, found, _, _, err := d.ReadSessionsSnapshot(dst, machine, useLastGood, nil)
 	return list, found, err
@@ -665,6 +730,26 @@ func (d *logicalDevices) projectSessions(dst []proto.Session, machine string, ro
 }
 
 func (d *logicalDevices) projectSessionsState(dst []proto.Session, machine string, rows []db.LogicalConversation, index map[[2]string]*db.LogicalConversation, segments SegmentGenerations) ([]proto.Session, bool, bool, bool, bool) {
+	now := time.Now()
+	fleetVer := fleetinventory.FleetSessionsVersion(d.Devices)
+	var cacheKey projectionCacheKey
+	if fleetVer != 0 {
+		if indexVer := d.s.logical.index.CurrentVersion(rows); indexVer != 0 {
+			cacheKey = projectionCacheKey{
+				machine:   machine,
+				fleetVer:  fleetVer,
+				indexVer:  indexVer,
+				recentVer: d.s.logical.recentStarts.Version(),
+			}
+			if cached, ok := d.s.logical.projCache.get(cacheKey, segments != nil, now); ok {
+				out := append(dst, cached.list...)
+				if segments != nil && len(cached.segments) > 0 {
+					maps.Copy(segments, cached.segments)
+				}
+				return out, cached.known, cached.complete, cached.sourceListed, cached.sourceComplete
+			}
+		}
+	}
 	out, known, listed, complete := dst, false, true, true
 	// The canonical machine already lists the ordinary physical sessions of its aliases.
 	if d.Devices.Canonical(machine) == machine {
@@ -684,7 +769,7 @@ func (d *logicalDevices) projectSessionsState(dst []proto.Session, machine strin
 		clear(physical[len(out):])
 	} else if d.Devices.Has(machine) {
 		known = true
-		_, _, okListed, okComplete := fleetinventory.SnapshotDeviceSessionsState(d.Devices, nil, d.Devices.Canonical(machine))
+		_, okListed, okComplete := fleetinventory.DeviceSessionsState(d.Devices, d.Devices.Canonical(machine))
 		if !okListed {
 			listed = false
 		}
@@ -695,10 +780,12 @@ func (d *logicalDevices) projectSessionsState(dst []proto.Session, machine strin
 	sourceListed, sourceComplete := listed, complete
 	start := len(out)
 	checkedMachines := map[string]bool{machine: true}
+	var segMap map[string]*byte
+	needSegs := segments != nil || fleetVer != 0
 	for i := range rows {
 		c := &rows[i]
 		if c.MachineID == machine {
-			if a, ok := c.Active(); ok && (complete || segments != nil) {
+			if a, ok := c.Active(); ok && (complete || needSegs) {
 				am := d.Devices.Canonical(a.MachineID)
 				if am != "" && !checkedMachines[am] {
 					checkedMachines[am] = true
@@ -706,13 +793,21 @@ func (d *logicalDevices) projectSessionsState(dst []proto.Session, machine strin
 					// segment can restore the Hub's unknown rows. Keep only
 					// evidence read on the connection that produced the rows.
 					var generation *byte
-					if segments != nil {
+					if needSegs {
 						generation = PublicationGeneration(d.Devices, am)
 					}
-					if _, found, ready := fleetinventory.SnapshotDeviceSessions(d.Devices, nil, am); !ready {
+					if found, ready := fleetinventory.DeviceSessionsComplete(d.Devices, am); !ready {
 						complete = false
-					} else if segments != nil && found {
-						segments[am] = generation
+					} else if found && needSegs {
+						if segments != nil {
+							segments[am] = generation
+						}
+						if fleetVer != 0 {
+							if segMap == nil {
+								segMap = map[string]*byte{}
+							}
+							segMap[am] = generation
+						}
 					}
 				}
 			}
@@ -722,11 +817,41 @@ func (d *logicalDevices) projectSessionsState(dst []proto.Session, machine strin
 			}
 		}
 	}
+	hasPlaceholderSpace := false
+	for i := start; i < len(out); i++ {
+		if out[i].LogicalPlaceholder && out[i].Assistant && out[i].Space == "" {
+			hasPlaceholderSpace = true
+			break
+		}
+	}
 	d.s.FillPlaceholderSpaces(machine, out[start:], index)
 	beforeRecent := len(out)
-	out = d.s.logical.recentStarts.Merge(machine, out, time.Now(), d.sameMachine)
+	out = d.s.logical.recentStarts.Merge(machine, out, now, d.sameMachine)
 	if len(out) > beforeRecent {
 		known = true
+	}
+	if cacheKey.indexVer != 0 && !hasPlaceholderSpace &&
+		fleetinventory.FleetSessionsVersion(d.Devices) == cacheKey.fleetVer &&
+		d.s.logical.index.CurrentVersion(rows) == cacheKey.indexVer &&
+		d.s.logical.recentStarts.Version() == cacheKey.recentVer {
+		ttl := projectionCacheCompleteTTL
+		if !complete || !sourceListed || !sourceComplete {
+			ttl = projectionCacheIncompleteTTL
+		}
+		expiresAt := now.Add(ttl)
+		if nextExp := d.s.logical.recentStarts.NextExpiry(); !nextExp.IsZero() && nextExp.Before(expiresAt) {
+			expiresAt = nextExp
+		}
+		d.s.logical.projCache.put(cacheKey, projectionCacheEntry{
+			list:           out[len(dst):],
+			known:          known,
+			complete:       complete,
+			sourceListed:   sourceListed,
+			sourceComplete: sourceComplete,
+			segments:       segMap,
+			hasSegments:    true,
+			expiresAt:      expiresAt,
+		})
 	}
 	return out, known, complete, sourceListed, sourceComplete
 }
@@ -980,18 +1105,8 @@ func (s *Component) IdleSwitchTarget(ctx context.Context, c *db.LogicalConversat
 	}
 	// A batch owns its own settlement. In particular a usage-limit fallback
 	// must wait for the first real input, even on a pristine target.
-	state, _, err := book.Load(ctx)
-	if err != nil {
-		return false
-	}
-	for _, batch := range state.Batches {
-		for _, item := range batch.Items {
-			if item.Machine == c.MachineID && item.ConversationID == c.SessionID && item.OperationID == op.OperationID {
-				return false
-			}
-		}
-	}
-	return true
+	owned, err := book.BatchOwnsOperation(ctx, c.MachineID, c.SessionID, op.OperationID)
+	return err == nil && !owned
 }
 
 // CheckSwitchControl runs on the conversation read under the execution lease.

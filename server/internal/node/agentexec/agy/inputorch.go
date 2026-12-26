@@ -218,7 +218,7 @@ func (w *inputorchWords) over(ctx context.Context, d InputOrchDeps, p inputorchP
 		tasks := d.Tasks(w.root, w.conversation, w.now)
 		w.tasks = &tasks
 	}
-	if w.tasks.TaskOver(w.conversation+"/"+task, info.ModTime()) {
+	if w.tasks.taskOver(w.conversation+"/"+task, info.ModTime()) {
 		return true
 	}
 	if w.started == nil {

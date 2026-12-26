@@ -98,6 +98,7 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile, Todos
   start_requested_tasks?: boolean;
   workspace_naming_version?: string;
   task_workspace_preference?: "prefer-existing" | "prefer-new";
+  agent_reply_wake_default?: "immediate" | "deferred" | "none";
   workspace_cleanup_retention?: string;
   /** "Fold background rounds" (#4314, docs/assistant/assistant.md "Background rounds"): on by default; unset from a hub before it (on). */
   main_background_folded?: boolean;
@@ -392,6 +393,19 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
   const [permissionBusy, setPermissionBusy] = useState(false);
   const [readonlyBusy, setReadonlyBusy] = useState(false);
   const [workspaceBusy, setWorkspaceBusy] = useState(false);
+  const [replyWakeBusy, setReplyWakeBusy] = useState(false);
+  const setReplyWakeDefault = async (value: "immediate" | "deferred" | "none") => {
+    setReplyWakeBusy(true);
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { agent_reply_wake_default: value } });
+      if (r.manager !== manager || r.agent_reply_wake_default !== value) {
+        throw new Error(t("settings-assistantsettings.reply_wake_unconfirmed"));
+      }
+      setInfo((i) => i ? { ...i, agent_reply_wake_default: r.agent_reply_wake_default } : i);
+    } catch (e) {
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally { setReplyWakeBusy(false); }
+  };
   const [workspaceRetentionBusy, setWorkspaceRetentionBusy] = useState(false);
   const setWorkspacePreference = async (value: "prefer-existing" | "prefer-new") => {
     setWorkspaceBusy(true);
@@ -1239,6 +1253,17 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
             onChange={(e) => void setWorkspacePreference(e.target.value as "prefer-existing" | "prefer-new")}>
             <option value="prefer-existing">{t("settings-assistantsettings.workspace_prefer_existing")}</option>
             <option value="prefer-new">{t("settings-assistantsettings.workspace_prefer_new")}</option>
+          </select>
+        </Row>
+        <Row label={t("settings-assistantsettings.reply_wake_default")} hint={t("settings-assistantsettings.reply_wake_default_hint")} wrapHint stackOnNarrow anchor="reply-wake-default">
+          <select aria-label={t("settings-assistantsettings.reply_wake_default")}
+            value={info?.agent_reply_wake_default ?? "immediate"}
+            disabled={!info || info.manager !== manager || replyWakeBusy}
+            className={cx(settingsFieldClass, "w-full sm:w-auto")}
+            onChange={(e) => void setReplyWakeDefault(e.target.value as "immediate" | "deferred" | "none")}>
+            <option value="immediate">{t("settings-assistantsettings.reply_wake_immediate")}</option>
+            <option value="deferred">{t("settings-assistantsettings.reply_wake_deferred")}</option>
+            <option value="none">{t("settings-assistantsettings.reply_wake_none")}</option>
           </select>
         </Row>
         <WorkspaceCleanupRetentionRow

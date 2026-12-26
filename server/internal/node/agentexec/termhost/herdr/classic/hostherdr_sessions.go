@@ -264,6 +264,16 @@ func sameSocket(a, b string) bool {
 	return a != "" && b != "" && filepath.Clean(a) == filepath.Clean(b)
 }
 
+// SameSocket reports whether two socket paths identify the same listener.
+func SameSocket(a, b string) bool { return sameSocket(a, b) }
+
+// FromNamed asks every named session through the compatibility name used by the layout snapshot.
+func FromNamed[T any](ctx context.Context, until time.Time, sessions []*Session, get func(context.Context, *Session) (T, error), last func(*Session) (T, bool)) []T {
+	return fromNamed(ctx, until, sessions, get, last)
+}
+
+func normalizeHerdrAgent(name string) string { return NormalizeHerdrAgent(name) }
+
 func (ns *Session) LastLayout() (*host.Layout, bool) {
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
