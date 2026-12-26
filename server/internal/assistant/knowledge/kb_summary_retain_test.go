@@ -3,7 +3,9 @@ package knowledge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -179,4 +181,65 @@ func TestRetainProjectDecisionIsScopedAndCurrent(t *testing.T) {
 	if len(got) != 1 || !got[0].SharedWithWorkers || got[0].Project != "orchard" || got[0].Content != "Install drip irrigation." {
 		t.Fatalf("expected one isolated decision, got %d", len(got))
 	}
+}
+
+func TestSummarySettlementReasons(t *testing.T) {
+	c, e, store, h := newSourceEventHarness(t)
+	var logs []string
+	h.logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+	p := &submittedProvider{retainTestProvider: &retainTestProvider{configured: true, consumer: "writer", write: func(event kbwire.DurableEvent, m kbwire.RetainMaterial) error {
+		if event.Position != 3 {
+			t.Fatal("unsafe dispatch")
+		}
+		return &kbwire.RetainSubmitted{Operation: "pending-op", Provider: "remote-task"}
+	}}}
+	c.BindExtensions(p)
+	putRetainSummary(t, e, "restricted", "Hidden detail.", []string{"health", "finance"})
+	putRetainSummary(t, e, "orchard", "Old document.", nil)
+	putRetainSummary(t, e, "orchard", "Current document.", nil)
+	if n, err := consumeRetainTest(t, c, e, store, p.consumer, time.Now()); err != nil || n != 3 {
+		t.Fatalf("settled %d: %v", n, err)
+	}
+	c.memoryReceiptsLane().run(t.Context(), e)
+	got := strings.Join(logs, "\n")
+	for _, want := range []string{"position=1 status=sensitive", "position=2 status=superseded", "position=3 status=submitted", "position=3 status=complete"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %s", want)
+		}
+	}
+	for _, secret := range []string{"orchard", "health", "Hidden detail", "pending-op", "remote-task"} {
+		if strings.Contains(got, secret) {
+			t.Error("settlement disclosed source information")
+		}
+	}
+}
+
+type failedSummaryPoller struct{ *retainTestProvider }
+
+func (failedSummaryPoller) PollMemoryRetain(context.Context, kbwire.EventConsumer, kbwire.RetainSubmitted) (string, error) {
+	return "failed", nil
+}
+
+func TestSummaryRetryKeepsSameReceipt(t *testing.T) {
+	c, e, store, _ := newSourceEventHarness(t)
+	writes := 0
+	p := failedSummaryPoller{&retainTestProvider{configured: true, consumer: "writer", write: func(_ kbwire.DurableEvent, m kbwire.RetainMaterial) error {
+		writes++
+		return &kbwire.RetainSubmitted{Project: m.Project, Operation: "stable", Provider: "stable-task"}
+	}}}
+	c.BindExtensions(p)
+	putRetainSummary(t, e, "orchard", "Current document.", nil)
+	if n, err := consumeRetainTest(t, c, e, store, p.consumer, time.Now()); err != nil || n != 1 {
+		t.Fatal("submission failed")
+	}
+	poll := func(want int) {
+		c.memoryReceiptsLane().run(t.Context(), e)
+		var q receiptQueue
+		if _, err := store.Setting(t.Context(), receiptsKey(p.consumer), &q); err != nil || len(q) != want || writes != 2 {
+			t.Errorf("queue=%d writes=%d", len(q), writes)
+		}
+	}
+	poll(1)
+	putRetainSummary(t, e, "orchard", "Revised document.", nil)
+	poll(0)
 }

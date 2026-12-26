@@ -146,6 +146,7 @@ func (c *Component) settleMemoryRetainEvent(ctx context.Context, e *kb.Engine, s
 				if err := c.trackSubmission(ctx, consumer, event, progress.NextRef, material.Context, *submitted); err != nil {
 					return err
 				}
+				c.retainStatus(event.Position, "submitted")
 			case errors.Is(err, kbwire.ErrRetainClassificationChanged):
 				c.host.Logf("kb: skipped memory retain at position %d because the source classification or identity changed", event.Position)
 			case errors.Is(err, kbwire.ErrRetainRememberConflict):
@@ -153,7 +154,10 @@ func (c *Component) settleMemoryRetainEvent(ctx context.Context, e *kb.Engine, s
 			case errors.Is(err, kbwire.ErrRetainClassifiedConflict):
 				c.host.Logf("kb: skipped memory retain at position %d because the engine rejected the classified source identity", event.Position)
 			case err != nil:
+				c.retainStatus(event.Position, "dispatch_failed")
 				return err
+			case ref.Kind == kbwire.SourceSummary:
+				c.retainStatus(event.Position, "complete")
 			}
 		}
 		progress.NextRef++
@@ -174,7 +178,7 @@ func (c *Component) retainMaterial(ctx context.Context, e *kb.Engine, consumer k
 	case kbwire.SourceRemember:
 		return c.retainRememberMaterial(ctx, e, consumer, ref, pending)
 	case kbwire.SourceSummary:
-		return c.retainSummaryMaterial(ctx, e, consumer, ref, pending)
+		return c.retainSummaryMaterial(ctx, e, consumer, ref, pending, position)
 	}
 	chat, raw, status, err := e.Store.ReadSourceRef(ref)
 	if err != nil {
@@ -312,29 +316,48 @@ func (c *Component) retainRememberMaterial(ctx context.Context, e *kb.Engine, co
 	return &kbwire.RetainMaterial{Ref: ref, Context: kbwire.RetainContext("Document", title), Project: project, SharedWithWorkers: kb.SharedRemember(item), ArchiveSource: kbwire.SourceRemember, Categories: cats, Content: string(raw)}, nil
 }
 
-func (c *Component) retainSummaryMaterial(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, ref kbwire.DurableSourceRef, pending *kbwire.RetainPending) (*kbwire.RetainMaterial, error) {
+// Only opaque journal positions and fixed outcomes may enter diagnostics.
+func (c *Component) retainStatus(position kbwire.EventPosition, status string) {
+	c.host.Logf("kb: retain position=%d status=%s", position, status)
+}
+
+func (c *Component) retainSummaryMaterial(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, ref kbwire.DurableSourceRef, pending *kbwire.RetainPending, position kbwire.EventPosition) (*kbwire.RetainMaterial, error) {
 	material, status, err := e.Store.ReadSummaryRef(ref)
 	if err != nil {
 		return nil, err
 	}
 	switch status {
-	case kbwire.SourceUnavailable, kbwire.SourceSuperseded:
+	case kbwire.SourceUnavailable:
+		c.retainStatus(position, "unavailable")
+		return nil, nil
+	case kbwire.SourceSuperseded:
+		c.retainStatus(position, "superseded")
 		return nil, nil
 	case kbwire.SourceAvailable:
 	default:
 		return nil, kbwire.ErrSourceEventGap
 	}
 	if strings.ContainsRune(material.Content, 0) {
+		c.retainStatus(position, "invalid_content")
 		return nil, nil
 	}
 	cats, valid := retainCategories(material.Categories)
 	if !valid {
+		c.retainStatus(position, "invalid_classification")
 		return nil, nil
 	}
 	allowed, err := c.memoryRetainer.MemoryRetainAllowed(ctx, consumer, cats)
 	// Entity summary delivery is limited to non-sensitive material.
-	if err != nil || !allowed || len(cats) != 0 {
+	if err != nil {
 		return nil, err
+	}
+	if len(cats) != 0 {
+		c.retainStatus(position, "sensitive")
+		return nil, nil
+	}
+	if !allowed {
+		c.retainStatus(position, "denied")
+		return nil, nil
 	}
 	if pending != nil && (!pending.Ref.Equal(ref) || pending.Bytes != len(material.Content) ||
 		pending.ArchiveSource != material.ArchiveSource || !slices.Equal(pending.Categories, cats)) {
@@ -349,6 +372,7 @@ func (c *Component) retainSummaryMaterial(ctx context.Context, e *kb.Engine, con
 		grant, ok := c.memoryRetainer.(interface{ WorkerMemoryWritable() bool })
 		material.SharedWithWorkers = ok && grant.WorkerMemoryWritable() && (pending == nil || pending.SharedWithWorkers)
 		if pending != nil && pending.SharedWithWorkers != material.SharedWithWorkers {
+			c.retainStatus(position, "grant_changed")
 			return nil, nil
 		}
 	}

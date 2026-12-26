@@ -84,9 +84,16 @@ func (c *Component) memoryReceiptsLane() *Lane {
 			}
 			switch status {
 			case "complete", "cancelled":
+				c.retainStatus(s.Position, status)
 			case "failed":
+				c.retainStatus(s.Position, "failed")
 				if err := c.retrySubmission(ctx, e, consumer, s); err != nil {
-					continue
+					// A retry can return exactly the same operation and ticket.
+					// Its queue entry must survive cleanup of the failed attempt.
+					var next *kbwire.RetainSubmitted
+					if !errors.As(err, &next) || next.Operation == s.Operation {
+						continue
+					}
 				}
 			default:
 				continue
@@ -126,7 +133,14 @@ func (c *Component) retrySubmission(ctx context.Context, e *kb.Engine, consumer 
 	err = c.memoryRetainer.RetainMemorySource(ctx, consumer, event, *material, func() (func(), error) { return e.Store.ReserveRetainDispatch(*material) })
 	var next *kbwire.RetainSubmitted
 	if errors.As(err, &next) {
-		return c.trackSubmission(ctx, consumer, event, s.Index, s.Context, *next)
+		if err := c.trackSubmission(ctx, consumer, event, s.Index, s.Context, *next); err != nil {
+			return err
+		}
+		c.retainStatus(s.Position, "submitted")
+		return next
+	}
+	if err == nil {
+		c.retainStatus(s.Position, "complete")
 	}
 	return err
 }

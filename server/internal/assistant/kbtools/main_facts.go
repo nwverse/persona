@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -18,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const mainFactTimeout = memoryapp.MainReadTimeout
@@ -78,8 +80,8 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 	ctx, cancel := context.WithTimeout(ctx, mainFactTimeout)
 	defer cancel()
 	lookup := query
-	if factReference.MatchString(query) && !explicitFactTopic.MatchString(query) {
-		if len(recent) != 1 || recent[0] == nil {
+	if (factReference.MatchString(query) || followupIntent.MatchString(query) && !namedSubject.MatchString(query)) && !explicitFactTopic.MatchString(query) {
+		if !recentTurnAvailable(recent) {
 			return nil
 		}
 		historyCtx, stop := context.WithTimeout(ctx, 200*time.Millisecond)
@@ -216,10 +218,25 @@ func RecentMainTurns(read func(context.Context, string, string) ([]string, strin
 	}
 }
 
+// i18n-ignore: dependent clauses and names in the user's input.
+var followupIntent = lazyre.New(`^(?:.{1,14}(?:的时候|之后|以前|以后|了.{1,6}还|的能|的会|的要|的可不可以)|(?:之前|刚才|上次).{1,10}(?:如何|在哪|怎么|怎么办))`)
+var dependentDetail = lazyre.New(`^(?:重点|其中|需要|目前要|只要|接着|接下来|要区分|再确认|尤其|补充)`)
+var topicSwitch = lazyre.New(`^(?:换个|换到|切换到|另外|另一个|转到|再看|改看|再说|接着看)`)
+var namedSubject = lazyre.New(`\b[A-Z][A-Za-z0-9_-]{2,}\b`)
+
+// i18n-ignore: introductory phrases do not identify an entity.
+var topicLead = lazyre.New(`^(?:我们|现在|刚才|目前|刚|先|这件事|重点|正在|在|要|需要|讨论|核查|核对|复核|对照|排查|看|做|是|整理|区分)+`)
+
+func recentTurnAvailable(recent []func(context.Context) []string) bool {
+	return len(recent) == 1 && recent[0] != nil
+}
+
 func recentFactSubject(asks []string, query string) string {
 	if len(asks) > 0 && strings.TrimSpace(asks[len(asks)-1]) == query {
 		asks = asks[:len(asks)-1]
 	}
+	var latest string
+	var dependent bool
 	for i := len(asks) - 1; i >= max(0, len(asks)-2); i-- {
 		ask := strings.TrimSpace(asks[i])
 		if len(ask) > 360 || !memoryQueryAllowed(ask) || kb.AutomatedStatus(ask) {
@@ -228,12 +245,46 @@ func recentFactSubject(asks []string, query string) string {
 		if skipFactTurn(ask) {
 			continue
 		}
+		if topicSwitch.MatchString(ask) {
+			return ""
+		}
+		detail := dependentDetail.MatchString(ask)
+		ask = strings.TrimSpace(topicLead.ReplaceAllString(ask, ""))
 		if factReference.MatchString(ask) || !memoryapp.HasFactSubject(ask) {
 			return ""
 		}
-		return ask
+		if latest == "" {
+			latest = ask
+			dependent = detail
+			continue
+		}
+		first, last := namedSubject.FindString(ask), namedSubject.FindString(latest)
+		if first != "" && last != "" && !strings.EqualFold(first, last) {
+			return ""
+		}
+		if last != "" {
+			return latest
+		}
+		if !dependent || detail {
+			return ""
+		}
+		if first != "" {
+			// Retain the named object's adjacent description, not an entire earlier request.
+			_, tail, _ := strings.Cut(ask, first)
+			if end := strings.IndexFunc(tail, unicode.IsPunct); end >= 0 {
+				tail = tail[:end]
+			}
+			if len(tail) > 60 {
+				tail = ""
+			}
+			ask = first + " " + strings.TrimSpace(tail)
+		}
+		return ask + " " + latest
 	}
-	return ""
+	if dependent && !namedSubject.MatchString(latest) {
+		return ""
+	}
+	return latest
 }
 
 func localMainFacts(ctx context.Context, e *kb.Engine, query string) []memoryapp.Entry {
@@ -247,6 +298,7 @@ func localMainFacts(ctx context.Context, e *kb.Engine, query string) []memoryapp
 	// Keep current decisions in contention when process logs fill a mixed
 	// search page. Unused summary slots go back to logs and chat summaries.
 	const candidates, summaries = 36, 16
+	decisions := localDecisions(ctx, e, query)
 	projectSummary := func(path string) bool {
 		return strings.HasPrefix(path, kb.KindProject+"/") && strings.HasSuffix(path, "/summary.md")
 	}
@@ -256,10 +308,10 @@ func localMainFacts(ctx context.Context, e *kb.Engine, query string) []memoryapp
 	if ctx.Err() != nil {
 		return nil
 	}
-	hits = append(hits, e.SearchTieredHits(ctx, query, candidates-len(hits), func(path string) bool {
+	hits = append(hits, e.SearchTieredHits(ctx, query, candidates-len(hits)-len(decisions), func(path string) bool {
 		return skip(path) || projectSummary(path)
 	})...)
-	var out []memoryapp.Entry
+	out := decisions
 	for _, hit := range hits {
 		if ctx.Err() != nil {
 			return nil
@@ -290,4 +342,60 @@ func localMainFacts(ctx context.Context, e *kb.Engine, query string) []memoryapp
 		}
 	}
 	return out
+}
+
+// Consult a bounded set of current projects, preferring explicitly named
+// projects. Dispatch resolves retirements and superseded rows before selection.
+func localDecisions(ctx context.Context, e *kb.Engine, query string) []memoryapp.Entry {
+	projects, err := e.Store.ProjectsContext(ctx)
+	if err != nil {
+		return nil
+	}
+	lower := strings.ToLower(query)
+	named := func(p *kb.Project) bool { return len(p.Name) >= 3 && strings.Contains(lower, strings.ToLower(p.Name)) }
+	slices.SortStableFunc(projects, func(a, b *kb.Project) int {
+		if named(a) != named(b) {
+			if named(a) {
+				return -1
+			}
+			return 1
+		}
+		return b.Updated.Compare(a.Updated)
+	})
+	anchor := namedSubject.FindString(query)
+	var rows []memoryapp.Entry
+	for _, p := range projects[:min(len(projects), 12)] {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if p.Mode == "reference-only" || !searchEntityVisible(e, kb.KindProject, p.Slug) || e.ArchiveHidden(kb.KindProject, p.Slug) {
+			continue
+		}
+		records, _ := e.ProjectMemoryForDispatch(p.Slug, 0, 32, 0)
+		for _, r := range records.Decisions {
+			if r.Verification != kb.ProjectMemoryAccepted || r.ID == "" || strings.TrimSpace(r.Decision) == "" {
+				continue
+			}
+			text := strings.TrimSpace(r.Question + " " + r.Decision + " " + r.Reason)
+			if anchor != "" && !strings.Contains(strings.ToLower(text), strings.ToLower(anchor)) {
+				continue
+			}
+			if len(text) > memoryapp.HandoffFactMax || !memoryapp.EntryRelevant(proto.AssistantEntry{Text: text}, query) {
+				continue
+			}
+			if ctx.Err() != nil {
+				return nil
+			}
+			if !memoryQueryAllowed(text) || kb.AutomatedStatus(text) {
+				continue
+			}
+			path := kb.KindProject + "/" + p.Slug + "/memory.jsonl"
+			key := fmt.Sprintf("decision-%x", sha256.Sum256([]byte(path+"\x00"+r.ID)))
+			row, ok, _ := memoryapp.FromWire(wire.MemoryEntry{ID: key, Text: text, SourceRef: path, Layer: "fact", Status: "active"})
+			if ok {
+				rows = append(rows, row.AtSource("archive", true, true))
+			}
+		}
+	}
+	return memoryapp.FuseMainFacts(query, rows, nil)
 }

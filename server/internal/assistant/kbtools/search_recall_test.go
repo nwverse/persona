@@ -1116,3 +1116,114 @@ func TestMainFactsSummarySurvivesProcessFlood(t *testing.T) {
 		t.Error("reserved summary bypassed reclassification")
 	}
 }
+
+func TestMainFactsAcceptedDecisions(t *testing.T) {
+	h := newHost(t)
+	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: "Field plans."}}); err != nil {
+		t.Fatal(err)
+	}
+	for i, choice := range []string{"unverified", "old", "Thursday", "private key", "Friday"} {
+		r := kb.ProjectMemoryRecord{Type: kb.ProjectMemoryDecision, ID: fmt.Sprint(i), Question: "Orchard irrigation schedule?", Decision: choice, Verification: kb.ProjectMemoryAccepted}
+		if i == 0 {
+			r.Verification = ""
+		}
+		if i == 2 {
+			r.SupersedesID = "1"
+		}
+		if i == 4 {
+			r.Question = "Orchard irrigation maintenance?"
+		}
+		if err := h.e.AppendProjectMemory("orchard", r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult { return nil }))
+	recall := func() string {
+		var text string
+		for _, v := range c.MainFacts(WithMemoryPersonal(t.Context(), true), "orchard irrigation schedule", nil) {
+			text += v.Assistant("").Text
+		}
+		return text
+	}
+	text := recall()
+	if !strings.Contains(text, "Thursday") || !strings.Contains(text, "Friday") || strings.Contains(text, "unverified") || strings.Contains(text, "private key") || strings.Contains(text, "old") {
+		t.Error("missing active decisions or invalid record included")
+	}
+	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{SensitiveCategories: []string{"health"}}); err != nil {
+		t.Fatal(err)
+	}
+	if recall() != "" {
+		t.Error("reclassified decisions visible")
+	}
+}
+
+func TestMainFactsFollowupSubjectAndIntent(t *testing.T) {
+	h := newHost(t)
+	calls := 0
+	c := NewWithSync(h, semanticReadFunc(func(p wire.MemoryEntriesParams, _ bool) []wire.MemoryEntriesResult {
+		calls++
+		if p.Query != "那条怎么判定？" {
+			t.Error("history forwarded")
+		}
+		return nil
+	})) // i18n-ignore: reference fixture
+	for _, tc := range []struct {
+		previous, last string
+		want           bool
+	}{
+		{"先看 Atlas 入口", "要区分路由和构建", true}, {"先看 Atlas 入口", "再看 Boreal 的构建", false}, {"先看 Atlas 入口", "上条涉及验证码", false}, // i18n-ignore: reference fixtures
+	} {
+		got := make(chan string, 1)
+		c.mainFacts(WithMemoryPersonal(t.Context(), true), "那条怎么判定？", nil, func(_ context.Context, _ *kb.Engine, q string) []memoryapp.Entry { got <- q; return nil }, func(context.Context) []string { return []string{tc.previous, tc.last} }) // i18n-ignore: reference fixture
+		select {
+		case q := <-got:
+			if !tc.want || !strings.Contains(q, "Atlas") || !strings.Contains(q, "构建") {
+				t.Error("lost or conflicting subject")
+			}
+		default:
+			if tc.want {
+				t.Error("missing lookup")
+			}
+		}
+	}
+	if calls != 1 {
+		t.Errorf("provider attempts %d", calls)
+	}
+}
+
+func TestMainFactsComplementaryEvidence(t *testing.T) {
+	var rows []memoryapp.Entry
+	for i, s := range []string{"Orchard irrigation schedule starts Thursday.", "Thursday starts orchard irrigation schedule!", "Orchard irrigation schedule starts Thursday", "Orchard irrigation valves require inspection."} {
+		r, ok, _ := memoryapp.FromWire(wire.MemoryEntry{ID: fmt.Sprint(i), Text: s, SourceRef: "projects/example/summary.md", Layer: "fact", Status: "active"})
+		if !ok {
+			t.Fatal("fixture")
+		}
+		rows = append(rows, r.AtSource("archive", true, true))
+	}
+	out := memoryapp.FuseMainFacts("orchard irrigation schedule", rows, nil)
+	if len(out) != 2 || !strings.Contains(out[1].Assistant("").Text, "valves") {
+		t.Error("duplicate displacement")
+	}
+}
+
+func TestMainFactsConflictingOrMissingTopic(t *testing.T) {
+	for _, turns := range [][]string{{"先看北海项目", "再看南岭项目"}, {"需要区分故障和重试"}, {"先看 Atlas 入口", "切换到另一项目"}} { // i18n-ignore: conversation fixtures
+		if recentFactSubject(turns, "follow up") != "" {
+			t.Error("borrowed an ambiguous topic")
+		}
+	}
+}
+
+func TestMainFactsDistinctDecisionDirections(t *testing.T) {
+	var rows []memoryapp.Entry
+	for i, s := range []string{"Migrate orchard irrigation from east to west.", "Migrate orchard irrigation from west to east."} {
+		r, ok, _ := memoryapp.FromWire(wire.MemoryEntry{ID: fmt.Sprint(i), Text: s, SourceRef: "projects/example/memory.jsonl", Layer: "fact", Status: "active"})
+		if !ok {
+			t.Fatal("fixture")
+		}
+		rows = append(rows, r.AtSource("archive", true, true))
+	}
+	if got := memoryapp.FuseMainFacts("orchard irrigation", rows, nil); len(got) != 2 {
+		t.Error("different decisions collapsed")
+	}
+}

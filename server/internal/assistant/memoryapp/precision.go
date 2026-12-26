@@ -147,20 +147,41 @@ func HasFactSubject(query string) bool { return len(sceneTerms(query)) >= releva
 // overlap for local text than for a provider's semantic shortlist.
 func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 	terms := sceneTerms(query)
+	allTerms := splitTerms(query, true)
 	ids := recallNumber.FindAllString(query, -1)
 	scores := map[string]int{}
+	topics := map[string]string{}
 	var out []Entry
 	for i, e := range append(local, semantic...) {
 		text := e.evidenceText()
+		decision := i < len(local) && strings.HasSuffix(e.SourceRef(), "/memory.jsonl")
 		seen := map[string]bool{}
+		matched := map[string]bool{}
 		scanTerms(text, true, func(t string) bool {
+			if decision {
+				if _, ok := slices.BinarySearch(allTerms, t); ok {
+					matched[t] = true
+				}
+			}
 			if _, ok := slices.BinarySearch(terms, t); ok && !memrecall.EntityStopwords[t] {
 				seen[t] = true
 			}
 			return false
 		})
 		if i < len(local) {
-			if len(seen) < max(2, (len(terms)+4)/5) {
+			if e.SourceRef() != "" {
+				var matchedTerms []string
+				for _, term := range terms {
+					if seen[term] {
+						matchedTerms = append(matchedTerms, term)
+					}
+				}
+				topics[e.ID()] = e.SourceRef() + "\x00" + strings.Join(matchedTerms, " ")
+			}
+			// An accepted choice can name defaults and constraints that are
+			// common filler in ordinary prose. Require a specific anchor as well.
+			corroborated := decision && len(seen) > 0 && len(matched) >= max(4, (len(allTerms)+4)/5)
+			if len(seen) < max(2, (len(terms)+4)/5) && !corroborated {
 				continue
 			}
 			if len(ids) > 0 && !slices.ContainsFunc(ids, func(id string) bool { return slices.Contains(recallNumber.FindAllString(text, -1), id) }) {
@@ -169,7 +190,19 @@ func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 		} else if len(terms) >= 4 && len(seen) == 1 && !e.matchesRecallSubject(strings.ToLower(query)) && len(ids) == 0 {
 			continue
 		}
-		scores[e.ID()] = len(seen)
+		score := len(seen)
+		if decision {
+			score = len(matched) + 3
+		}
+		if i < len(local) {
+			for term := range seen {
+				if len(term) >= 3 && term[0] >= 'a' && term[0] <= 'z' && strings.Contains(query, strings.ToUpper(term[:1])+term[1:]) {
+					score += 3
+					break
+				}
+			}
+		}
+		scores[e.ID()] = score
 		out = append(out, e)
 	}
 	slices.SortStableFunc(out, func(a, b Entry) int {
@@ -182,13 +215,39 @@ func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 		return scores[b.ID()] - scores[a.ID()]
 	})
 	unique := map[string]bool{}
-	out = slices.DeleteFunc(out, func(e Entry) bool {
-		key := strings.ToLower(strings.Join(strings.Fields(e.evidenceText()), " "))
+	covered := map[string]bool{}
+	var primary, additional []Entry
+	for _, e := range out {
+		key := strings.TrimRight(strings.ToLower(strings.Join(strings.Fields(e.evidenceText()), " ")), ".!?。！？")
+		// For narrative summaries, collapse repeated word sets under the same
+		// source and query topic. Keep the order of accepted decisions intact:
+		// exchanging two arguments can reverse a constraint.
+		if topic := topics[e.ID()]; topic != "" && strings.HasSuffix(e.SourceRef(), "/summary.md") {
+			words := strings.Fields(key)
+			if len(words) >= 4 {
+				slices.Sort(words)
+				repeated := topic + "\x00" + strings.Join(words, " ")
+				if unique[repeated] {
+					continue
+				}
+				unique[repeated] = true
+			}
+		}
 		if unique[key] {
-			return true
+			continue
 		}
 		unique[key] = true
-		return false
-	})
-	return out[:min(len(out), FactCandidates)]
+		topic := topics[e.ID()]
+		if topic != "" && covered[topic] {
+			// Keep contradictory or additional evidence available after novel topics.
+			additional = append(additional, e)
+			continue
+		}
+		if topic != "" {
+			covered[topic] = true
+		}
+		primary = append(primary, e)
+	}
+	ranked := append(primary, additional...)
+	return ranked[:min(len(ranked), FactCandidates)]
 }
