@@ -123,9 +123,10 @@ func (d relaySendDevices) CallNode(ctx context.Context, machine, method string, 
 // which writes to chat. Both are direction leads, so they follow the default. Another gateway on a key, gw-key, is there.
 type relayRig struct {
 	*assistant.Service
-	st   *db.DB
-	hub  *relaySendHub
-	devs *lookupTestDevices
+	st          *db.DB
+	hub         *relaySendHub
+	devs        *lookupTestDevices
+	substitutes []string
 
 	mu    sync.Mutex
 	ahead time.Duration
@@ -136,7 +137,7 @@ type relayRig struct {
 func newRelayRig(t *testing.T, engine, def string, substitutes []string, pin string) *relayRig {
 	t.Helper()
 	ctx := t.Context()
-	r := &relayRig{hub: &relaySendHub{handoffTestHub: newHandoffTestHub()}}
+	r := &relayRig{hub: &relaySendHub{handoffTestHub: newHandoffTestHub()}, substitutes: substitutes}
 	r.hub.engines["gw-key"] = "claude"
 	r.st, _, _ = pooltest.OpenObserved(t, pooltest.Migrated(t, db.ManagerSet, true))
 	must(t, r.st.PutSetting(ctx, settings.ProfileKey, map[string]any{"machine_id": "server", "main": "main-chat", "main_machine_id": "server", "leaders": []string{"chat", "peer"}}))
@@ -159,7 +160,16 @@ func newRelayRig(t *testing.T, engine, def string, substitutes []string, pin str
 
 	r.devs = &lookupTestDevices{Devices: devices.New(devices.Options{}), rows: map[string][]proto.Session{}}
 	r.status(proto.StatusWorking)
-	r.Service = assistant.New(assistant.Options{Hub: recoveryRelayHub{r.hub, map[string][]string{"gw": substitutes}}, Devices: relaySendDevices{r.devs, r.hub},
+	r.start()
+	return r
+}
+
+// start starts the service, again after a stop: what it had only in memory is gone.
+func (r *relayRig) start() {
+	if r.Service != nil {
+		r.Close()
+	}
+	r.Service = assistant.New(assistant.Options{Hub: recoveryRelayHub{r.hub, map[string][]string{"gw": r.substitutes}}, Devices: relaySendDevices{r.devs, r.hub},
 		Store: func() assistant.Store { return r.st }, Modules: []modapi.Module{},
 		Logf: func(format string, args ...any) {
 			line := fmt.Sprintf(format, args...)
@@ -177,7 +187,6 @@ func newRelayRig(t *testing.T, engine, def string, substitutes []string, pin str
 			defer r.mu.Unlock()
 			return time.Now().Add(r.ahead)
 		}})
-	return r
 }
 
 type recoveryRelayHub struct {

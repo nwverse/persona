@@ -55,6 +55,13 @@ func (h *hub) holds() *supervisequeue.HeldQueues {
 	return supervisequeue.NewHeldQueues(&h.setup, &h.offline, &h.notified)
 }
 
+// waits reports whether a message waits at conv whose sender from hears of its fate.
+func (h *hub) waits(conv, from string) bool {
+	return slices.ContainsFunc(h.queues[conv], func(m queuedMessage) bool {
+		return m.from == from && from != "" && from != conv && strings.HasPrefix(m.tool, "conversation_")
+	})
+}
+
 // next is what follows for the message id after a refusal with code.
 func (h *hub) next(conv, id, code string, queued, now time.Time) (end string, delay time.Duration) {
 	if h.backoff == nil {
@@ -176,7 +183,8 @@ func TestPaceOfEveryRefusal(t *testing.T) {
 
 // Whatever happens to conversations on two computers, in whatever order and with restarts in between: the owner hears once of
 // the same problem on the same computer while a conversation it holds up still waits. A sender hears once that its messages
-// wait, and that they go in when none of those that were refused is left. Nobody is told of what passes before its time, and a
+// wait, and that they go in when none of those that were refused is left; when all of its messages there are gone some other
+// way, the next one is news to it again, and one that is taken at once is not. Nobody is told of what passes before its time, and a
 // message ends when, and only when, its conversation refused messages for a day for what passes by itself, without a pause of
 // more than three hours. After a day without any refusal, the next one is news.
 func TestHeldQueuesTellEverybodyOnce(t *testing.T) {
@@ -208,6 +216,11 @@ func TestHeldQueuesTellEverybodyOnce(t *testing.T) {
 		without := func(queue []queuedMessage, i int) []queuedMessage {
 			return slices.Delete(slices.Clone(queue), i, i+1)
 		}
+		// left is what the service notes when a message left conv's queue, and before one is queued there.
+		left := func(conv string, ended bool) {
+			supervisequeue.Left(h.holds(), conv, h.queues[conv], queuedMessage.sentBy, ended)
+			maps.DeleteFunc(state[conv].senders, func(key string, _ bool) bool { from, _, _ := strings.Cut(key, " "); return !h.waits(conv, from) })
+		}
 		fail := func(conv string, i int, code string) {
 			m, machine, queue := state[conv], chats[conv], h.queues[conv]
 			if i >= len(queue) {
@@ -234,7 +247,7 @@ func TestHeldQueuesTellEverybodyOnce(t *testing.T) {
 			}
 			if end != "" {
 				h.queues[conv] = without(queue, i)
-				if h.holds().Left(conv, true, len(queue)-1); len(queue) == 1 {
+				if left(conv, true); len(queue) == 1 {
 					*m = model{owner: map[problem]bool{}, senders: map[string]bool{}, refused: map[string]bool{}}
 				}
 				return
@@ -325,13 +338,24 @@ func TestHeldQueuesTellEverybodyOnce(t *testing.T) {
 				m.now, m.saved = nil, nil
 			}
 			h.queues[conv] = without(queue, i)
+			left(conv, false)
 		}
 		codes := slices.Sorted(maps.Keys(kinds))
 		for step := range rapid.IntRange(1, 60).Draw(rt, "steps") {
 			conv := rapid.SampledFrom(names).Draw(rt, "conversation")
 			m, i := state[conv], rapid.SampledFrom([]int{0, 0, 0, 1, 2}).Draw(rt, "message")
-			switch event := rapid.SampledFrom([]string{"send", "send", "send", "fail", "fail", "fail", "last", "last", "take", "pick", "wait", "restart"}).Draw(rt, "event"); event {
+			switch event := rapid.SampledFrom([]string{"send", "send", "send", "fail", "fail", "fail", "last", "last", "take", "refused for good", "taken back", "pick", "wait", "restart"}).Draw(rt, "event"); event {
+			case "refused for good":
+				if i < len(h.queues[conv]) {
+					h.queues[conv] = without(h.queues[conv], i)
+					left(conv, false)
+				}
+			case "taken back": // nothing is noted
+				if i < len(h.queues[conv]) {
+					h.queues[conv] = without(h.queues[conv], i)
+				}
 			case "send":
+				left(conv, false)
 				h.queues[conv] = append(h.queues[conv], queuedMessage{id: fmt.Sprint(step), queued: now, mayBeThere: rapid.IntRange(0, 4).Draw(rt, "in doubt") == 0,
 					from: rapid.SampledFrom([]string{"", "a", "b", "lead"}).Draw(rt, "from"),
 					tool: rapid.SampledFrom([]string{"conversation_send", "conversation_send", "conversation_new", "relay_refused"}).Draw(rt, "tool")})
@@ -368,8 +392,8 @@ func TestHeldQueuesTellEverybodyOnce(t *testing.T) {
 					for key := range state[name].senders {
 						told = told || strings.HasPrefix(key, from+" ")
 					}
-					if supervisequeue.Holding(h.notified, name, from) != told {
-						rt.Fatalf("%s was told that its messages wait at %s: %v; notified %v", from, name, told, h.notified)
+					if told = told && h.waits(name, from); supervisequeue.Holding(h.notified, name, from, h.queues[name], queuedMessage.sentBy) != told {
+						rt.Fatalf("%s was told that its messages wait at %s, where one does: %v; notified %v", from, name, told, h.notified)
 					}
 				}
 			}
@@ -412,7 +436,6 @@ func TestWhatStaysAfterItsDay(t *testing.T) {
 			if over++; own != 10*time.Minute {
 				t.Fatalf("after %v it is tried again in %v", now.Sub(start), own)
 			}
-			h.holds().Left("chat", false, 1)
 		}
 		_, owner, _, _ := h.fail("chat", "box", "1", "cursor_acp_unavailable", now)
 		owners += owner
@@ -457,20 +480,23 @@ func TestSupervisionModelHoldHasItsOwnCount(t *testing.T) {
 // Who sends to a conversation while it takes nothing hears so at once, and once.
 func TestSendingBehindAHeldMessage(t *testing.T) {
 	now := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
-	h := &hub{queues: map[string][]queuedMessage{"chat": {{id: "1", from: "lead", tool: "conversation_send", queued: now}}}}
-	if note := h.holds().Behind("chat", "other", now); note != "" {
+	h, saves := &hub{queues: map[string][]queuedMessage{"chat": {{id: "1", from: "lead", tool: "conversation_send", queued: now}}}}, 0
+	save := func() { saves++ }
+	if note := h.holds().Behind("chat", "other", now, save); note != "" {
 		t.Fatalf("nothing was refused there: %q", note)
 	}
 	h.fail("chat", "box", "1", "launcher_missing", now)
-	if note := h.holds().Behind("chat", "other", now.Add(time.Minute)); !strings.Contains(note, "(launcher_missing)") {
-		t.Fatalf("the note says %q", note)
+	for range 2 {
+		if note := h.holds().Behind("chat", "other", now.Add(time.Minute), save); !strings.Contains(note, "(launcher_missing)") || saves != 1 {
+			t.Fatalf("the note says %q, %d saves", note, saves)
+		}
 	}
 	h.queues["chat"] = append(h.queues["chat"], queuedMessage{id: "2", from: "other", tool: "conversation_send", queued: now.Add(time.Minute)})
 	if _, _, senders, _ := h.fail("chat", "box", "2", "launcher_missing", now.Add(time.Hour)); len(senders) != 0 {
 		t.Fatalf("told again: %v", senders)
 	}
 	h.fail("chat", "box", "1", "busy", now.Add(2*time.Hour))
-	if note := h.holds().Behind("chat", "third", now.Add(2*time.Hour)); note != "" {
+	if note := h.holds().Behind("chat", "third", now.Add(2*time.Hour), save); note != "" || saves != 1 {
 		t.Fatalf("a busy conversation is no hold: %q", note)
 	}
 }
@@ -501,9 +527,9 @@ func TestNoticeOfAnEarlierVersionCounts(t *testing.T) {
 	}
 }
 
-// A version from before the marks "on:", "told:" and "since:" finds the plain code beside them, by the same functions as then:
-// it does not tell the owner again, tells them of another problem, and drops all of a conversation's marks when a message goes
-// in there. Coming back to this version, nobody is told again either.
+// A version from before the marks "on:" and "since:" finds the plain code beside them, by the same functions as then: it does not
+// tell the owner again, tells them of another problem, and drops all of a conversation's marks when a message goes in there.
+// Coming back to this version, nobody is told again of what this one had told them.
 func TestEarlierVersionReadsTheMarks(t *testing.T) {
 	now := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
 	message := func(id string) []queuedMessage {

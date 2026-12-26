@@ -181,10 +181,11 @@ func NoticeState(about prompts.RelayRefused) string {
 	return ""
 }
 
-// Holding reports whether what conversation from was told still stands: that its messages wait at conversation at. A notice
-// of it that waits itself is not news once they went in there, or ended.
-func Holding(notified map[string][]string, at, from string) bool {
-	return slices.ContainsFunc(notified[at], func(mark string) bool { return strings.HasPrefix(mark, toldMark+from+":") })
+// Holding reports whether what conversation from was told still stands: that its messages wait at conversation at, where queue
+// is what waits. A notice of it that waits itself is not news once they went in there, ended or were taken back.
+func Holding[M any](notified map[string][]string, at, from string, queue []M, sentBy func(M) Sender) bool {
+	return slices.ContainsFunc(notified[at], func(mark string) bool { sender, isTold := toldSender(mark); return isTold && sender == from }) &&
+		slices.ContainsFunc(queue, func(msg M) bool { by := sentBy(msg); return by.from == from && by.hears(at) })
 }
 
 func NewHeldQueues(setup *SetupTracker, offline *OfflineTracker, notified *map[string][]string) *HeldQueues {
@@ -249,12 +250,23 @@ func (h *HeldQueues) Next(permanent *map[string]int, conv, id string, err error,
 	return "", delay
 }
 
-// Left notes that a message is leaving conv's queue, where waiting are left. Once the last one there ended of waiting, the next that
-// is not taken is news.
-func (h *HeldQueues) Left(conv string, ended bool, waiting int) {
-	if ended && waiting == 0 {
+// Left notes that queue is what waits for conversation conv, after a message left it for whatever reason and before another one is
+// queued. A sender with nothing there has nothing left to hear of what it was told: its next message that is not taken is news, and
+// one that is taken at once is not. The owner still knows of the problem, which may be there yet, unless the last message ended
+// of waiting (ended).
+func Left[M any](h *HeldQueues, conv string, queue []M, sentBy func(M) Sender, ended bool) {
+	waiting, over := map[string]bool{}, ended && len(queue) == 0
+	for _, msg := range queue {
+		if by := sentBy(msg); by.hears(conv) {
+			waiting[by.from] = true
+		}
+	}
+	h.keep(conv, func(mark string) bool {
+		from, isTold := toldSender(mark)
+		return !over && (!isTold || waiting[from])
+	})
+	if over {
 		h.setup.forget(conv)
-		h.keep(conv, func(string) bool { return false })
 	}
 }
 
@@ -325,6 +337,12 @@ func (p Pace) told() string {
 		return waitsPassing
 	}
 	return p.waitsFor
+}
+
+// toldSender is the sender that mark says was told, and whether it is such a mark.
+func toldSender(mark string) (from string, isTold bool) {
+	sent, isTold := strings.CutPrefix(mark, toldMark)
+	return sent[:max(0, strings.LastIndex(sent, ":"))], isTold
 }
 
 // tellOwner marks the problem code with launcher on computer on as one that the owner knows of, for conversation conv. due: they
@@ -460,8 +478,7 @@ func Took[M any](h *HeldQueues, conv, id string, queue []M, sentBy func(M) Sende
 		delete(h.setup.clocks, conv) // Delivered leaves it while the supervision model holds the conversation's supervision
 	}
 	for _, mark := range before {
-		sent, isTold := strings.CutPrefix(mark, toldMark)
-		from := sent[:max(0, strings.LastIndex(sent, ":"))]
+		from, isTold := toldSender(mark)
 		switch {
 		case isTold && !still[from]:
 			if waiting[from] && !slices.Contains(told, from) {
@@ -475,14 +492,16 @@ func Took[M any](h *HeldQueues, conv, id string, queue []M, sentBy func(M) Sende
 }
 
 // Behind notes that conversation from has a message queued at conv behind others, and is what it is told when conv does not
-// take messages now, "" when nothing is known of that. The mark is saved with the next one.
-func (h *HeldQueues) Behind(conv, from string, now time.Time) string {
+// take messages now, "" when nothing is known of that. save is called when there is a new mark.
+func (h *HeldQueues) Behind(conv, from string, now time.Time, save func()) string {
 	clock, held := h.setup.clocks[conv]
 	pace := PaceOf(clock.code)
 	if !held || !pace.together || now.Sub(clock.last) > unbroken {
 		return ""
 	}
-	h.mark(conv, toldMark+from+":"+pace.told())
+	if h.mark(conv, toldMark+from+":"+pace.told()) {
+		save()
+	}
 	return fmt.Sprintf(" It takes no messages now (%s). Yours goes in by itself once it does.", clock.code)
 }
 

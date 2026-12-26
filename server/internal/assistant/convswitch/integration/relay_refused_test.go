@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A computer that says that it did not take a message is believed, also in a switched conversation, where every refusal used
@@ -104,11 +106,66 @@ func TestRefusedMessageEndsAfterADay(t *testing.T) {
 			if sent, _ := r.hub.sentTo("active"); len(sent) != 0 || refused() != 13 {
 				t.Fatalf("after it ended: sent %+v, %d tries", sent, refused())
 			}
+
+			// Nothing is left of what they were told, neither in memory nor saved: it is news again.
+			r.start()
+			r.status(proto.StatusWorking)
+			r.hub.refuses("active", "cursor_acp_unavailable")
+			r.relay(t, "more words for chat")
+			for range 3 {
+				r.again(t, time.Hour, refused)
+			}
+			r.settle(t, "both are told anew", func() bool {
+				toSender, told := r.hub.sentTo("main-chat")
+				return len(toSender) == 3 && strings.Contains(toSender[2].Text, "has not been delivered yet") && told == 2
+			})
 		})
 	}
 }
 
-// The answer of conversation_send says that the message waits, so its sender is not told once more.
+// A sender that was told that its message waits, and then that it was refused for good, has nothing there any more. Its next
+// message is news to it when it waits too, and no news when it is taken at once. The owner has one notice of the problem.
+func TestMessageAfterOneRefusedForGood(t *testing.T) {
+	for next, last := range map[string]string{"node_outdated": "has not been delivered yet", "": "words for its sender"} {
+		t.Run("then "+next, func(t *testing.T) {
+			r := newRelayRig(t, "claude", "claude", nil, "")
+			refused := func() int { return r.hub.refused("active") }
+			toSender := func(n int, words string) func() bool {
+				return func() bool {
+					r.later(t, 0)
+					sent, _ := r.hub.sentTo("main-chat")
+					return len(sent) >= n && strings.Contains(sent[n-1].Text, words)
+				}
+			}
+			r.hub.refuses("active", "node_outdated")
+			r.relay(t, "words for chat")
+			r.again(t, time.Minute, refused)
+			r.settle(t, "the sender hears that it waits", toSender(1, "has not been delivered yet"))
+			r.hub.refuses("active", "conversation_deleted")
+			r.again(t, 2*time.Hour, refused)
+			r.settle(t, "the sender hears that it was refused", toSender(2, "conversation_deleted"))
+
+			r.start()
+			r.status(proto.StatusWorking)
+			r.hub.refuses("active", next)
+			r.relay(t, "more words for chat")
+			if next == "" {
+				r.later(t, time.Minute)
+				r.settle(t, "it goes in", func() bool { sent, _ := r.hub.sentTo("active"); return len(sent) == 1 })
+				r.relayFrom(t, "peer", "main-chat", "words for its sender")
+			} else {
+				r.again(t, time.Minute, refused)
+			}
+			r.settle(t, "what the sender reads next", toSender(3, last))
+			if sent, told := r.hub.sentTo("main-chat"); len(sent) != 3 || strings.Contains(sent[2].Text, "takes messages again") || told != 1 {
+				t.Fatalf("the sender reads %+v, the owner is told %d times", sent, told)
+			}
+		})
+	}
+}
+
+// The answer of conversation_send says that the message waits, so its sender is not told once more, also after a restart, nor
+// is one whose message only queued behind it.
 func TestRefusalOfADirectMessageIsItsAnswer(t *testing.T) {
 	r := newRelayRig(t, "claude", "claude", nil, "")
 	r.status("idle")
@@ -117,10 +174,19 @@ func TestRefusalOfADirectMessageIsItsAnswer(t *testing.T) {
 	if text := res.Content[0].Text; res.IsError || !strings.Contains(text, "could not take the message now") || !strings.Contains(text, "queued (1 waiting)") {
 		t.Fatalf("conversation_send: %+v", res)
 	}
-	r.again(t, 2*time.Hour, func() int { return r.hub.refused("active") })
+	res = r.relayFrom(t, "peer", "chat", "more words for chat")
+	if text := res.Content[0].Text; res.IsError || !strings.Contains(text, "It takes no messages now (node_outdated)") {
+		t.Fatalf("conversation_send behind it: %+v", res)
+	}
+	r.start()
+	for range 3 {
+		r.again(t, 2*time.Hour, func() int { return r.hub.refused("active") })
+	}
 	r.settle(t, "the owner is told", func() bool { _, told := r.hub.sentTo("chat"); return told == 1 })
-	if toSender, _ := r.hub.sentTo("main-chat"); len(toSender) != 0 {
-		t.Fatalf("the sender is told %+v", toSender)
+	for _, sender := range []string{"main-chat", "peer-active"} {
+		if toSender, _ := r.hub.sentTo(sender); len(toSender) != 0 {
+			t.Fatalf("%s is told %+v", sender, toSender)
+		}
 	}
 }
 

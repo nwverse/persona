@@ -317,7 +317,7 @@ func (s *Service) tellRelayRefused(ctx context.Context, machine, to string, msg 
 func (s *Service) behindHeld(to, from string) string {
 	s.relays.mu.Lock()
 	defer s.relays.mu.Unlock()
-	return s.relays.holdsLocked().Behind(to, from, s.relays.clock())
+	return s.relays.holdsLocked(&s.relays.st).Behind(to, from, s.relays.clock(), func() { s.saveRelayRowsLocked(to) })
 }
 
 // tellRelayResumed tells the conversations in told that what they sent conversation to goes in again, for their next turn.

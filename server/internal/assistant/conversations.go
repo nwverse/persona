@@ -523,7 +523,7 @@ func (s *Service) userSpoke(id string, clientMsgID ...string) {
 		return
 	}
 	b.ownerSpokeLocked(id, time.Now(), clientMsgID...)
-	b.holdsLocked().RetryNow(id)
+	b.holdsLocked(&b.st).RetryNow(id)
 	delete(b.msgBackoff, id)
 	delete(b.st.Hops, id)
 	delete(b.st.Handed, id)       // the owner is in it again: what they ask for there starts as they ask (relay_lead_hold.go)
@@ -813,6 +813,7 @@ func (s *Service) admitRelay(to string, msg relayMsg, durable bool) (int, error)
 	now := time.Now().UTC()
 	metaOf := func(m relayMsg) reconcile.WakeMeta { return relayWakeMeta(to, m, b.doubted) }
 	applyAdmit := func(rs *relayState) {
+		supervisequeue.Left(b.holdsLocked(rs), to, rs.Queue[to], b.sentByLocked(to), false) // however the earlier ones left
 		item := msg
 		item.QueuedAt, item.Depth = now, len(rs.Queue[to])+1
 		pinHead := b.draining[to] || len(rs.Queue[to]) > 0 && isRelayHeadPinned(rs.Queue[to][0])

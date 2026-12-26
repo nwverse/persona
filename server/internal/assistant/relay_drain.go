@@ -357,7 +357,7 @@ func (b *relayBook) endInflight() {
 func sameRelayHeadContent(a, b relayMsg) bool {
 	a.clearAttemptState()
 	b.clearAttemptState()
-	a.QueueAlerted, b.QueueAlerted = false, false
+	a.QueueAlerted, b.QueueAlerted, a.InterruptAttempted, b.InterruptAttempted = false, false, false, false
 	return sameRelayValue(a, b)
 }
 
@@ -674,7 +674,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			}
 			msg := q[0]
 			original := msg
-			over := msg.Tool == relayRefusedTool && msg.State == supervisequeue.HeldState && !supervisequeue.Holding(b.st.SetupNotified, msg.From, id)
+			over := msg.Tool == relayRefusedTool && msg.State == supervisequeue.HeldState && !supervisequeue.Holding(b.st.SetupNotified, msg.From, id, b.st.Queue[msg.From], b.sentByLocked(msg.From))
 			b.mu.Unlock()
 			fenced, unfence := s.writerLease.Bind(context.Background()) // what it sends ends with the lease fence
 			ctx, cancel := context.WithTimeout(fenced, 90*time.Second)
@@ -840,7 +840,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				} else if failure != relayFailedInDoubt && failure != relayFailedGone {
 					on = s.logicalExecutionMachine(context.Background(), machine, id)
 					b.mu.Lock()
-					end, delay := b.holdsLocked().Next(&b.permanentFails, id, relayMsgID(id, msg), err, failure, relayPermanentMaxRetries, msg.queuedSince(), relayRetryGap, b.msgBackoff[id][relayMsgID(id, msg)], b.clock())
+					end, delay := b.holdsLocked(&b.st).Next(&b.permanentFails, id, relayMsgID(id, msg), err, failure, relayPermanentMaxRetries, msg.queuedSince(), relayRetryGap, b.msgBackoff[id][relayMsgID(id, msg)], b.clock())
 					b.mu.Unlock()
 					if ended = end == supervisequeue.CodeExpired; end != "" {
 						s.logf("relay to %s: not taken for good (%s): %v", short(id), end, err)
@@ -928,7 +928,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				delete(b.msgFailedAt, id)
 				delete(b.msgBackoff, id)
 				delete(b.permanentFails, relayMsgID(id, msg))
-				if told, changed := supervisequeue.Took(b.holdsLocked(), id, relayMsgID(id, msg), b.st.Queue[id], b.sentByLocked(id), msg.holdsSupervisionTurn()); changed {
+				if told, changed := supervisequeue.Took(b.holdsLocked(&b.st), id, relayMsgID(id, msg), b.st.Queue[id], b.sentByLocked(id), msg.holdsSupervisionTurn()); changed {
 					then = supervisequeue.ChainCtxFunc(then, func(ctx context.Context) { s.tellRelayResumed(ctx, machine, id, told) })
 					if !leaves {
 						s.saveRelayRowsLocked(id)
@@ -972,8 +972,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			if leaves {
 				var headChanged bool
 				var saveErr error
-				b.holdsLocked().Left(id, ended, len(b.st.Queue[id])-1) // saved with the queue
-				taken, replay, headChanged, saveErr = s.retireRelayHeadLocked(id, msg, !landed && !refused && !suppressed && !confirmExhausted)
+				taken, replay, headChanged, saveErr = s.retireRelayHeadLocked(id, msg, !landed && !refused && !suppressed && !confirmExhausted, ended)
 				switch {
 				case saveErr != nil:
 					s.drainAfterLocked(machine, id, relayWriteBackoff)
@@ -1065,8 +1064,8 @@ func (s *Service) drainIfIdle(ctx context.Context, machine, id string) {
 		s.drainRelays(machine, []proto.Session{c})
 	}
 }
-func (b *relayBook) holdsLocked() *supervisequeue.HeldQueues {
-	return supervisequeue.NewHeldQueues(&b.setup, &b.offline, &b.st.SetupNotified)
+func (b *relayBook) holdsLocked(st *relayState) *supervisequeue.HeldQueues {
+	return supervisequeue.NewHeldQueues(&b.setup, &b.offline, &st.SetupNotified)
 }
 func (b *relayBook) sentByLocked(to string) func(relayMsg) supervisequeue.Sender {
 	return func(m relayMsg) supervisequeue.Sender {
@@ -1079,7 +1078,7 @@ func (b *relayBook) sentByLocked(to string) func(relayMsg) supervisequeue.Sender
 func (s *Service) recordFailedLocked(machine, on, id string, tried supervisequeue.Sender, err error, now time.Time, answered ...string) (failed supervisequeue.Failed[relayMsg], notify func(context.Context)) {
 	b := &s.relays
 	loaded := s.relayLocked(context.Background())
-	failed = supervisequeue.RecordFailed(b.holdsLocked(), short(id), id, machine, on, tried, err, b.st.Queue, b.sentByLocked(id), relayRetryGap, now)
+	failed = supervisequeue.RecordFailed(b.holdsLocked(&b.st), short(id), id, machine, on, tried, err, b.st.Queue, b.sentByLocked(id), relayRetryGap, now)
 	if !loaded || !failed.Changed() {
 		return failed, nil
 	}
@@ -1124,7 +1123,7 @@ func (s *Service) resumeSetupRelays(ctx context.Context, machine, sid string) {
 		return
 	}
 	loaded := sid != "" && s.relayLocked(ctx)
-	convs, machines, changed := b.holdsLocked().Resume(sid, machine, s.sameMachine)
+	convs, machines, changed := b.holdsLocked(&b.st).Resume(sid, machine, s.sameMachine)
 	if changed && loaded {
 		s.saveRelayBestEffortLocked()
 	}
