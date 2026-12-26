@@ -59,6 +59,10 @@ func privateFactText(text string) bool {
 // MainFacts is only for an authenticated owner turn in the main conversation.
 // Keep this read separate from shared scene reads and the standing cache.
 func (c *Component) MainFacts(ctx context.Context, query string, screen func(context.Context, string) bool, recent ...func(context.Context) []string) []memoryapp.Entry {
+	return c.mainFacts(ctx, query, screen, localMainFacts, recent...)
+}
+
+func (c *Component) mainFacts(ctx context.Context, query string, screen func(context.Context, string) bool, search func(context.Context, *kb.Engine, string) []memoryapp.Entry, recent ...func(context.Context) []string) []memoryapp.Entry {
 	reader, ok := c.memorySource.(memorySearchReader)
 	query = strings.TrimSpace(query)
 	if !ok || !reader.PrimaryMemoryConfigured() || c.host.OutwardReader(ctx) || ctx.Err() != nil {
@@ -101,11 +105,13 @@ func (c *Component) MainFacts(ctx context.Context, query string, screen func(con
 	}
 	// Conversation context stays on the hub. Never forward earlier turns.
 	version := e.Store.MutationVersion()
+	archiveCtx, stopArchive := context.WithTimeout(ctx, 850*time.Millisecond)
+	defer stopArchive()
 	var lexical <-chan []memoryapp.Entry
 	if personal, _ := ctx.Value(memoryPersonalKey{}).(bool); personal {
 		results := make(chan []memoryapp.Entry, 1)
 		lexical = results
-		go func() { results <- localMainFacts(ctx, e, lookup) }()
+		go func() { results <- search(archiveCtx, e, lookup) }()
 	}
 	params := wire.MemoryEntriesParams{Query: query, Layers: []string{"fact"}}
 	merged, ok := recallPrimary(ctx, reader, params, true, true)
@@ -146,18 +152,18 @@ func (c *Component) MainFacts(ctx context.Context, query string, screen func(con
 	if lexical == nil {
 		return out
 	}
+	var rows []memoryapp.Entry
 	select {
-	case rows := <-lexical:
-		if ctx.Err() != nil {
-			return nil
-		}
-		if version != e.Store.MutationVersion() {
-			return nil
-		}
-		return memoryapp.FuseMainFacts(lookup, rows, out)
-	case <-ctx.Done():
+	case rows = <-lexical:
+	case <-archiveCtx.Done():
+	}
+	if ctx.Err() != nil || version != e.Store.MutationVersion() {
 		return nil
 	}
+	if archiveCtx.Err() != nil {
+		rows = nil
+	}
+	return memoryapp.FuseMainFacts(lookup, rows, out)
 }
 
 // Match demonstrative follow-ups, never infer a topic from another session.
@@ -198,40 +204,34 @@ func localMainFacts(ctx context.Context, e *kb.Engine, query string) []memoryapp
 		parts := strings.Split(path, "/")
 		return len(parts) != 3 || !(parts[0] == kb.KindProject && (parts[2] == "summary.md" || parts[2] == "log.md") || parts[0] == kb.KindChat && parts[2] == "summary.md")
 	}
-	rows, reason, _, err := e.SearchTieredResultsContextOutcome(ctx, query, "", false, 12, skip, privateFactText)
-	if err != nil || reason != kbwire.SearchStopComplete {
-		return nil
-	}
 	var out []memoryapp.Entry
-	for _, row := range rows {
-		for _, hit := range row.Hits {
-			if ctx.Err() != nil {
-				return nil
-			}
-			if skip(hit.Path) {
+	for _, hit := range e.SearchTieredHits(ctx, query, 36, skip) {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if skip(hit.Path) {
+			continue
+		}
+		kind, rest, _ := strings.Cut(hit.Path, "/")
+		id, _, _ := strings.Cut(rest, "/")
+		if e.ArchiveHidden(kind, id) {
+			continue
+		}
+		if kind == kb.KindProject {
+			if !searchEntityVisible(e, kind, id) {
 				continue
 			}
-			kind, rest, _ := strings.Cut(hit.Path, "/")
-			id, _, _ := strings.Cut(rest, "/")
-			if e.ArchiveHidden(kind, id) {
-				continue
-			}
-			if kind == kb.KindProject {
-				if !searchEntityVisible(e, kind, id) {
-					continue
-				}
-			} else if !searchChatSourceNotSensitive(e, id, "") {
-				continue
-			}
-			text := strings.TrimSpace(hit.Line)
-			if text == "" || len(text) > memoryapp.HandoffFactMax || !memoryQueryAllowed(text) || kb.AutomatedStatus(text) {
-				continue
-			}
-			key := fmt.Sprintf("archive-%x", sha256.Sum256([]byte(hit.Path+"\x00"+text)))
-			entry, ok, _ := memoryapp.FromWire(wire.MemoryEntry{ID: key, Text: text, SourceRef: hit.Path, Layer: "fact", Status: "active"})
-			if ok {
-				out = append(out, entry.AtSource("archive", true, true))
-			}
+		} else if !searchChatSourceNotSensitive(e, id, "") {
+			continue
+		}
+		text := strings.TrimSpace(hit.Line)
+		if text == "" || len(text) > memoryapp.HandoffFactMax || !memoryQueryAllowed(text) || kb.AutomatedStatus(text) {
+			continue
+		}
+		key := fmt.Sprintf("archive-%x", sha256.Sum256([]byte(hit.Path+"\x00"+text)))
+		entry, ok, _ := memoryapp.FromWire(wire.MemoryEntry{ID: key, Text: text, SourceRef: hit.Path, Layer: "fact", Status: "active"})
+		if ok {
+			out = append(out, entry.AtSource("archive", true, true))
 		}
 	}
 	return out

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -992,5 +993,24 @@ func TestMainFactsFollowupUsesOnlyBoundRecentTurns(t *testing.T) {
 	}
 	if reads != 5 || calls != 2 {
 		t.Fatal("blocked query accessed history or provider")
+	}
+}
+
+func TestMainFactsSlowArchivePreservesSemantic(t *testing.T) {
+	h := newHost(t)
+	_, ref := archiveSemanticChat(t, h)
+	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "remote", Text: "Orchard irrigation schedule includes inspections.", SourceRef: ref, Layer: "fact", Status: "active"}}}}
+	}))
+	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
+	slow := func(ctx context.Context, _ *kb.Engine, _ string) []memoryapp.Entry { <-ctx.Done(); return nil }
+	const query = "orchard irrigation schedule"
+	if got := c.mainFacts(ctx, query, nil, slow); len(got) != 1 {
+		t.Error("slow archive discarded eligible semantic evidence")
+	}
+	expired, cancel := context.WithCancel(ctx)
+	cancel()
+	if got := c.mainFacts(expired, query, nil, slow); len(got) != 0 {
+		t.Error("returned evidence after cancellation")
 	}
 }

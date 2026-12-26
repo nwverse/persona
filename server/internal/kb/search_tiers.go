@@ -1269,3 +1269,28 @@ func (e *Engine) searchEntryVisible(kind, id string, skipPath func(string) bool,
 	}
 	return visibleSearchMetadata(rel, string(searchableReplayText(p, raw)), skips) != ""
 }
+
+// SearchTieredHits returns complete line evidence without joining entity
+// catalogs. The caller must authorize each hit before using its text.
+func (e *Engine) SearchTieredHits(ctx context.Context, query string, limit int, skipPath func(string) bool) []Hit {
+	if limit <= 0 || strings.TrimSpace(query) == "" {
+		return nil
+	}
+	revision := memorypurge.Revision()
+	stats := newSearchRunStats()
+	ctx, release, err := e.beginSearchContext(contextWithSearchStats(ctx, stats))
+	if err != nil {
+		return nil
+	}
+	defer release()
+	epoch := e.Store.search.purgeEpoch.Load()
+	rep := e.searchTieredCovered(ctx, nil, query, "", false, limit, skipPath)
+	if ctx.Err() != nil || stats.interrupted.Load() || epoch != e.Store.search.purgeEpoch.Load() || revision != memorypurge.Revision() {
+		return nil
+	}
+	hits := make([]Hit, 0, len(rep.Hits))
+	for _, h := range rep.Hits {
+		hits = append(hits, h.Hit)
+	}
+	return hits
+}
