@@ -85,6 +85,12 @@ final class HubLink: Identifiable {
         uiPlacements.recommendationChanged()
     }
 
+    /// Active read-only timeline policy for this hub's public layout owner under contract §2.3.
+    func activeTimelinePolicy(historySupportsFoldClasses: Bool) -> UIPlacementTimelinePolicy? {
+        guard placementsCredential == config.token else { return nil }
+        return uiPlacements.activeTimelinePolicy(historySupportsFoldClasses: historySupportsFoldClasses)
+    }
+
     func uiPlacementProjection(in region: UIPlacementRegionID) -> UIPlacementProjection? {
         guard placementsCredential == config.token else { return nil }
         return uiPlacements.currentProjection(in: region)
@@ -423,8 +429,12 @@ extension APIClient {
                              privateManager: UIPlacementManagerID? = nil) async throws -> Data {
         do {
             let path = try privateManager.map(UIPlacementHello.privatePath) ?? UIPlacementHello.path
-            let view = privateManager == nil ? hello?.publicView : nil
-            return try await request(patch == nil ? "GET" : "PATCH", path, query: view.map { ["view": $0] } ?? [:],
+            var query: [String: String] = [:]
+            if privateManager == nil {
+                if let view = hello?.publicView { query["view"] = view }
+                if hello?.advertisesTimeline == true { query["timeline"] = "1" }
+            }
+            return try await request(patch == nil ? "GET" : "PATCH", path, query: query,
                                      body: patch, followRedirects: false)
         } catch let error as APIError {
             throw UIPlacementReader.HTTPFailure(status: error.status, code: error.code)
