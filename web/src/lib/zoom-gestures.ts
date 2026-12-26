@@ -33,11 +33,12 @@ export function listenZoomGestures(el: HTMLElement, { pan, zoom }: ZoomGestures)
       dy = (sideways ? 0 : e.deltaY) * unit;
     if (pan(-dx, -dy) !== false) e.preventDefault();
   };
-  // Two fingers on an iPad's screen send these too, beside the pointer events that already zoom there.
+  // Two fingers on an iPad's screen send these too, beside the pointer events that already zoom there. One finger does
+  // not, and its end may never come here: a swipe to the next picture takes away what it touched.
   let touching = false,
     scale = 1;
   const touch = (e: TouchEvent) => {
-    touching = e.touches.length > 0;
+    touching = e.touches.length > 1;
   };
   const pinch = (e: Event) => {
     if (touching) return;

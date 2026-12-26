@@ -81,6 +81,8 @@ describe("a pinch", () => {
     pinch("gesturechange", 2);
     expect(zoom).not.toHaveBeenCalled();
     touch("touchend", 0);
+    // a trackpad again, also after one finger whose end was never heard
+    touch("touchstart", 1);
     pinch("gesturestart", 1);
     pinch("gesturechange", 2);
     expect(zoom).toHaveBeenCalledOnce();

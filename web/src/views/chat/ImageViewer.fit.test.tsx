@@ -146,6 +146,7 @@ it("moves a zoomed picture with a scroll and zooms it with a pinch, the page nev
     return e.defaultPrevented;
   };
   const at = () => picture().style.translate.split(" ").map(parseFloat);
+  expect(picture().style.transition, "each step is drawn at once, under Reduce Motion too").toBe("none");
   // at 1× a scroll does nothing, the page behind included
   expect(wheel(picture(), { deltaX: 20, deltaY: 40 })).toBe(true);
   expect([picture().style.scale, ...at()]).toEqual(["1", 0, 0]);
@@ -162,6 +163,7 @@ it("moves a zoomed picture with a scroll and zooms it with a pinch, the page nev
   const close = document.querySelector(`[aria-label="${t("chat-imageviewer.close")}"]`)!;
   expect(wheel(close, { deltaY: -10, ctrlKey: true })).toBe(true);
   expect(wheel(close, { deltaY: 40 })).toBe(false);
+  expect(wheel(close, { deltaX: 40, deltaY: 5 }), "no swipe back").toBe(true);
   expect(Number(picture().style.scale)).toBeCloseTo(Math.E);
 });
 

@@ -28,8 +28,10 @@ function clamp(value: number, min: number, max: number): number {
 const STEP = 1.25;
 /** Room kept around the drawing. */
 const INSET = 16;
-/** Mermaid's text is 16 px; the whole drawing opens at once only while that leaves at least 12. */
+/** Mermaid's text is 16 px. Shown whole, a drawing opens with at least 12; below that as wide as the window, where that
+ *  makes it clearly bigger. */
 const READABLE = 0.75;
+const BIGGER = 1.3;
 const KEY_PAN: Readonly<Record<string, Point>> = {
   ArrowLeft: { x: 48, y: 0 },
   ArrowRight: { x: -48, y: 0 },
@@ -90,12 +92,21 @@ export function MermaidViewer({ svg, onClose }: { svg: string; onClose: () => vo
       setView({ x: 0, y: 0, zoom: fitZoom });
     }
 
+    /** The drawing never leaves the window: longer than it, it covers it; shorter, it stays inside. */
+    function hold() {
+      const over = overflow();
+      const maxX = Math.abs(over.x);
+      const maxY = Math.abs(over.y);
+      setView({ x: clamp(view.x, -maxX, maxX), y: clamp(view.y, -maxY, maxY), zoom: view.zoom });
+    }
+
     /** The whole drawing while its text can be read; else as wide as the window (at most its own size), from its top. */
     function openAt(widthZoom: number) {
       fit();
-      if (fitZoom >= READABLE || widthZoom <= fitZoom) return;
-      setView({ x: 0, y: 0, zoom: Math.min(1, widthZoom) });
-      setView({ ...view, y: Math.max(0, overflow().y) });
+      const zoom = Math.min(1, widthZoom);
+      if (fitZoom >= READABLE || zoom < fitZoom * BIGGER) return;
+      setView({ x: 0, y: 0, zoom });
+      setView({ x: 0, y: Math.max(0, overflow().y), zoom });
     }
 
     function resize() {
@@ -110,15 +121,12 @@ export function MermaidViewer({ svg, onClose }: { svg: string; onClose: () => vo
         openAt(widthZoom);
         return;
       }
-      // Keep the established view and enough of the drawing in reach after a large size change.
-      const reach = (size: number, available: number) => (size + available) / 2 - Math.min(32, size, available);
-      const maxX = reach(width * view.zoom, x);
-      const maxY = reach(height * view.zoom, y);
-      setView({ x: clamp(view.x, -maxX, maxX), y: clamp(view.y, -maxY, maxY), zoom: view.zoom });
+      hold(); // the established view, without a gap that the new size would leave
     }
 
     function zoomFrom(from: Point, to: Point, factor: number) {
-      const zoom = clamp(view.zoom * factor, fitZoom / 4, fitZoom * 16);
+      // At least four times its own size, which a very tall drawing opens at: that can be past 16 times its fit.
+      const zoom = clamp(view.zoom * factor, fitZoom / 4, Math.max(fitZoom * 16, 4));
       if (zoom === view.zoom) {
         if (from.x !== to.x || from.y !== to.y) panBy({ x: to.x - from.x, y: to.y - from.y });
         return;
@@ -128,14 +136,10 @@ export function MermaidViewer({ svg, onClose }: { svg: string; onClose: () => vo
       setView({ x: to.x - (from.x - view.x) * ratio, y: to.y - (from.y - view.y) * ratio, zoom });
     }
 
-    /** A trackpad's or a wheel's zoom, held so the drawing never leaves the window: longer than it, it covers it; shorter,
-     *  it stays inside. */
+    /** A trackpad's, a wheel's or a button's zoom. */
     function zoomAt(point: Point, factor: number) {
       zoomFrom(point, point, factor);
-      const over = overflow();
-      const maxX = Math.abs(over.x);
-      const maxY = Math.abs(over.y);
-      setView({ x: clamp(view.x, -maxX, maxX), y: clamp(view.y, -maxY, maxY), zoom: view.zoom });
+      hold();
     }
 
     function local(e: At): Point {
@@ -171,7 +175,7 @@ export function MermaidViewer({ svg, onClose }: { svg: string; onClose: () => vo
     }
 
     const center = { x: 0, y: 0 };
-    controls.current = { fit, zoom: (factor) => zoomFrom(center, center, factor) };
+    controls.current = { fit, zoom: (factor) => zoomAt(center, factor) };
     resize();
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(resize);
     observer?.observe(area);

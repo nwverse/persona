@@ -227,8 +227,9 @@ export function ImageViewer({
     const el = area.current,
       viewer = box.current;
     if (!el || !viewer) return;
-    // over the bars a pinch zooms nothing, not the page; a scroll there is theirs (a note being written)
-    const stopPage = listenZoomGestures(viewer, { pan: () => false, zoom: () => {} });
+    // over the bars a pinch zooms nothing, not the page, and a sideways scroll does not go back; one down is theirs (a
+    // note being written)
+    const stopPage = listenZoomGestures(viewer, { pan: (dx, dy) => Math.abs(dx) > Math.abs(dy), zoom: () => {} });
     const stop = listenZoomGestures(el, {
       pan: (dx, dy) => update((v, fit, whole) => panView(v, dx, dy, fit, whole)),
       zoom: (factor, at) => {

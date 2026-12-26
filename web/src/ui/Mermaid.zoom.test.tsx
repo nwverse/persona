@@ -185,6 +185,61 @@ describe("Mermaid zoom", () => {
     expect(y).toBeCloseTo((3000 * 0.768 - 600) / 2 + 16);
   });
 
+  it("opens whole when the window's width would hardly make it bigger", () => {
+    // 1.2 times its fit, with text still under 12 px and its end cut off
+    expect(openStage(1200, 1062).view().zoom).toBeCloseTo(568 / 1062);
+  });
+
+  const press = (name: string) => act(() => dialog()!.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)!.click());
+
+  it("still zooms in, and drags at the same size, when a very tall drawing opens past sixteen times its fit", () => {
+    const { stage, view, wheel } = openStage(168, 16_776);
+    expect(view().zoom).toBe(1);
+    const pointer = (type: string, clientY: number) => stage.dispatchEvent(new PointerEvent(type, { pointerId: 1, button: 0, clientX: 400, clientY, bubbles: true }));
+    stage.setPointerCapture = () => {};
+    pointer("pointerdown", 300);
+    pointer("pointermove", 290);
+    pointer("pointerup", 290);
+    expect(view().zoom).toBe(1);
+    wheel({ ctrlKey: true, deltaY: -10 });
+    expect(view().zoom).toBeCloseTo(Math.exp(0.1));
+    press(t("ui-mermaid.zoom_in"));
+    expect(view().zoom).toBeCloseTo(Math.exp(0.1) * 1.25);
+  });
+
+  it("keeps a drawing that opened from its top in the window while − makes it smaller", () => {
+    const { view } = openStage(300, 3000);
+    for (let i = 0; i < 9; i++) {
+      press(t("ui-mermaid.zoom_out"));
+      const { y, zoom } = view();
+      const top = 300 + y - 1500 * zoom, bottom = 300 + y + 1500 * zoom;
+      if (3000 * zoom > 568) {
+        expect(top, `${i + 1} presses`).toBeLessThanOrEqual(16 + 1e-6);
+        expect(bottom, `${i + 1} presses`).toBeGreaterThanOrEqual(584 - 1e-6);
+      } else {
+        expect(top, `${i + 1} presses`).toBeGreaterThanOrEqual(16 - 1e-6);
+        expect(bottom, `${i + 1} presses`).toBeLessThanOrEqual(584 + 1e-6);
+      }
+    }
+  });
+
+  it("leaves no gap over a drawing that opened from its top when the window grows", () => {
+    let callback: ResizeObserverCallback | undefined;
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(cb: ResizeObserverCallback) { callback = cb; }
+      observe() {}
+      disconnect() {}
+    });
+    const { stage, view } = openStage(300, 3000);
+    Object.defineProperties(stage, { clientWidth: { value: 800 }, clientHeight: { value: 1100 } });
+    callback?.([], {} as ResizeObserver);
+    expect(view()).toEqual({ x: 0, y: (3000 - 1100) / 2 + 16, zoom: 1 });
+  });
+
+  it("draws each step at once, under Reduce Motion too", () => {
+    expect(openStage().drawing.style.transition).toBe("none");
+  });
+
   it("moves a tall drawing with a scroll, from its top to its end and no farther", () => {
     const { view, wheel } = openStage(300, 3000);
     const top = view();
