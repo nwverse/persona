@@ -260,12 +260,11 @@ internal fun AgentsScreen(
     var requestDetail by requestDetailState
     val nowState = remember(clock) { mutableStateOf(clock.instant()) }
     val now by nowState
-    val botsShown = directory.pinned(DirectoryBots)
-    SideEffect { model.setBotsShown(botsShown) }
+    SideEffect { model.setBotsShown(directory.pinned(DirectoryBots)) }
     AgentsScreenEffects(model, navigator, creationModel, creation, newAgentState, historyMachineState, historySessionState,
         cardRequests, everyRequest, allRequestsState, requestDetailState, nowState, page.machines, connection, feedback, toast,
-        archives, archiveState, showArchives, notice, clock, botsShown = botsShown)
-    val bots = page.bots?.takeIf { page.botsShown && botsShown }
+        archives, archiveState, showArchives, notice, clock, botsShown = directory.pinned(DirectoryBots))
+    val bots = page.bots?.takeIf { directory.pinned(DirectoryBots) }?.takeIf { page.botsShown }
     val nameWithGroup = stringResource(R.string.agents_machine_with_group)
     val names = AgentMachineNames(page, groups, nameWithGroup)
     val requests = remember(pending, page.sessions, page.preferences, page.settings, operations.sessions) {

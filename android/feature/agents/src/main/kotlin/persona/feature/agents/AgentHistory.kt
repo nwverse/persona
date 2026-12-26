@@ -55,7 +55,7 @@ private fun scopedRootAgentList(
         effective, todos, directions)
     if (preferences.range == AgentRange.Running)
         return projected(rows, settings)
-    val history = rows.filter { !it.session.isLive && !it.session.isCoveredBotHome(settings.coveredBotHomes) && !(preferences.range == AgentRange.All && (it.session.isCodexTask || settings.nativePinned(it.session))) && settings.admitsHistory(it.session) && !(settings.hideBotmux && it.session.isBotmux) }
+    val history = rows.filter { !it.session.isLive && !(preferences.range == AgentRange.All && (it.session.isCodexTask || settings.nativePinned(it.session))) && settings.admitsHistory(it.session) && !(settings.hideBotmux && it.session.isBotmux) }
     val filtered = history.filter { settings.quick.matches(it) }
     val groups = filtered.groupBy { it.session.machineId to if (it.session.isCodexTask) repoOf(it.session.cwd, it.session.repoRoot).repo else it.session.cwd }.map { (project, members) ->
         val id = "history/${project.first}/${project.second}"
@@ -98,5 +98,5 @@ private fun scopedRootAgentList(
 }
 
 private fun AgentListSettings.admitsHistory(s: persona.core.contracts.Session): Boolean =
-    !s.assistant && (machineFilter.isEmpty() || machineFilter == s.machineId) &&
+    !s.assistant && !s.isCoveredBotHome(coveredBotHomes) && (machineFilter.isEmpty() || machineFilter == s.machineId) &&
         (query.isEmpty() || s.key.path in queryAncestors || listOf(s.displayTitle, s.slotName, s.cwd, s.lastText, s.branch).any { it?.contains(query, true) == true })
