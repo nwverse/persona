@@ -124,6 +124,7 @@ const { setRoute } = await import("../../lib/feed");
 const { acceptOutgoing, checkOutbox, FAILED_RETENTION_MS, keepFailed, keepOutgoing, outboxKey, resetOutboxClaimsForTests, resetRestoredForTests, restoreOutbox, sendToSession, SENT_GRACE_MS, startOutboxRechecks } = await import("../../lib/outbox");
 const { setToken } = await import("../../lib/api");
 const { ApiError, credentialOwner } = await import("../../lib/api");
+const { chooseManager } = await import("../../lib/manager-choice");
 const { configureMessageFeedback, receiveMessageSend, resetMessageFeedback } = await import("../../lib/message-send");
 configureMessageFeedback({ getSession, send, onHubEvent, subscribe, receiptsAllowed: () => true }); // injected trusted transport
 const { SESSIONS_LOOKUP_FEATURE } = await import("../../lib/runtime-list");
@@ -667,6 +668,39 @@ describe("the working chat's outgoing queue", () => {
     expect(rows()).toEqual([]);
     expect(host.querySelector("[data-user-bubble], [data-outbox]")).toBeNull();
     expect(localStorage.getItem(`outbox-msg:hub/c1/${bodies[0].client_msg_id}`)).toBeNull();
+  });
+
+  it.each(["delete", "edit"])("honors %s pressed during a POST though another assistant is chosen before its answer", async (how) => {
+    await open();
+    editQueue.mockReturnValue(json({ queue: ["Remove this"] }));
+    const sent = sendFromBox({ text: "Remove this", images: [] });
+    await flush();
+    act(() => rows()[0].querySelector<HTMLButtonElement>(`[data-queue-${how}]`)!.click()); await flush();
+    try {
+      act(() => chooseManager("another")); await flush();
+      await finish(0, sent, json({ ok: true, queued: true }));
+      await pushQueue(["Remove this"]);
+      expect(editQueue).toHaveBeenCalledExactlyOnceWith([]);
+      await pushQueue([]);
+      expect(rows()).toEqual([]);
+      expect(host.querySelector("[data-user-bubble], [data-outbox]")).toBeNull();
+    } finally {
+      act(() => chooseManager(null));
+    }
+  });
+
+  it("shows a queued message that was refused after another assistant was chosen", async () => {
+    await open();
+    const sent = sendFromBox({ text: "Queue this", images: [] });
+    await flush();
+    try {
+      act(() => chooseManager("another")); await flush();
+      await finish(0, sent, json({ error: "Refused", delivered: "none" }, 400));
+      expect(rows()).toEqual([]);
+      expect(host.querySelector("[data-outbox]")?.textContent).toContain("Queue this");
+    } finally {
+      act(() => chooseManager(null));
+    }
   });
 
   it.each(["idle", "send now", "Codex steer"])("keeps direct sends in the transcript (%s)", async (mode) => {

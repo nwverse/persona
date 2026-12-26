@@ -2965,7 +2965,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           });
         });
         if (!flight.current()) {
-          notHeard();
+          if (!reply?.queued) notHeard(); // else the queue shows it, and a Delete pressed there waits for it
           return true;
         }
         assertDelivered(reply); // a bare operation receipt is no delivery: in doubt, with Check (#10194)
