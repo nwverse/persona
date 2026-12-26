@@ -64,9 +64,9 @@ ci_run_step() {
             hosted = (*normal, "core-node", "core-managers", "core-other")
             for expanded in (False, True):
                 if expanded:
-                    for module in ("office", "screen-share", "phone-extra", "recording", "lark"):
+                    for module in ("office", "screen-share", "phone-extra", "lark"):
                         (modules / module).mkdir()
-                    for extension in ("github", "imessage", "mail"):
+                    for extension in ("github", "imessage", "mail", "recording"):
                         (root / "server/extensions" / extension).mkdir()
                 with self.subTest(expanded=expanded):
                     together = actual_checks(trace("server.sh", "all"))

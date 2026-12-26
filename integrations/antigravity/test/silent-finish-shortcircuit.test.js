@@ -182,6 +182,61 @@ test('a sibling tool error or a later tool call invalidates silent tail-noise su
   assert.equal(stepsToItems(laterCall).turnError?.turn_error, 'response encountered a generation error')
 })
 
+test('unresolved sibling tool in the same planner batch keeps trailing generation errors visible', () => {
+  const unresolvedPlannerErr = [
+    explicitInput(0, 'supervision ping'),
+    {
+      ...silentFinishStep(1),
+      tool_calls: [
+        { name: 'mcp_persona_supervision_finish', args: { summary: 'All clear.', visibility: 'silent' } },
+        { name: 'mcp_persona_agent_send', args: { text: 'continue' } },
+      ],
+    },
+    receiptStep(2, receipt('silent')),
+    generationErrorStep(3),
+    generationErrorStep(4, '2026-12-21T11:20:10Z'),
+  ]
+  const mappedPlanner = stepsToItems(unresolvedPlannerErr)
+  assert.equal(mappedPlanner.turnError?.turn_error, 'response encountered a generation error')
+  assert.equal(mappedPlanner.items.some((it) => typeof it.text === 'string' && it.text.includes('API Error: response encountered a generation error')), true)
+  assert.equal(transcriptStateEvidence(unresolvedPlannerErr).last?.failed, true)
+
+  const unresolvedErrorMsg = [
+    explicitInput(0, 'supervision ping'),
+    {
+      ...silentFinishStep(1),
+      tool_calls: [
+        { name: 'mcp_persona_supervision_finish', args: { summary: 'All clear.', visibility: 'silent' } },
+        { name: 'mcp_persona_agent_send', args: { text: 'continue' } },
+      ],
+    },
+    receiptStep(2, receipt('silent')),
+    { step_index: 3, type: 'ERROR_MESSAGE', status: 'DONE', error: 'response encountered a generation error', created_at: '2026-12-21T11:20:09Z' },
+  ]
+  const mappedErrMsg = stepsToItems(unresolvedErrorMsg)
+  assert.equal(mappedErrMsg.turnError?.turn_error, 'response encountered a generation error')
+  assert.equal(transcriptStateEvidence(unresolvedErrorMsg).last?.failed, true)
+
+  // When the sibling tool resolves cleanly, trailing generation error noise still folds.
+  const resolvedSibling = [
+    explicitInput(0, 'supervision ping'),
+    {
+      ...silentFinishStep(1),
+      tool_calls: [
+        { name: 'mcp_persona_supervision_finish', args: { summary: 'All clear.', visibility: 'silent' } },
+        { name: 'mcp_persona_agent_send', args: { text: 'continue' } },
+      ],
+    },
+    receiptStep(2, receipt('silent')),
+    receiptStep(3, '{"ok":true}'),
+    generationErrorStep(4),
+  ]
+  const mappedResolved = stepsToItems(resolvedSibling)
+  assert.equal(mappedResolved.turnError, undefined)
+  assert.equal(mappedResolved.items.some((it) => typeof it.text === 'string' && it.text.includes('API Error')), false)
+  assert.equal(transcriptStateEvidence(resolvedSibling).last?.failed, false)
+})
+
 test('quota and other model errors after a silent receipt stay visible', () => {
   const quota = [
     explicitInput(0, 'supervision ping'),

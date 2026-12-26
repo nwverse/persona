@@ -57,6 +57,10 @@ type File struct {
 	idx *itemIndex
 	// Whether the persisted cold projection was already looked up for this version (cold_scan.go).
 	coldDiskChecked bool
+	// The transcript this one was started in place of (beforeReset), and whether there is one, once asked.
+	reset   *bool
+	old     *File
+	oldRoot string
 	// parsed is ParsedBytes, readable while a read holds mu.
 	parsed atomic.Int64
 }
@@ -252,6 +256,7 @@ func (f *File) refresh(strict bool) ([]proto.Item, Span, error) {
 	if edited || st.Size() < f.offset || (f.ino != 0 && ino != 0 && ino != f.ino) { // rewritten or replaced: start over
 		f.offset, f.lines, f.partial, f.items, f.refs, f.meta, f.tree = 0, 0, nil, nil, nil, Meta{Sidechain: f.meta.Sidechain}, nil
 		f.base, f.win, f.partialMeta = 0, nil, false
+		f.reset, f.old, f.oldRoot = nil, nil, ""
 		f.treeWhole, f.branchesEnd = false, 0
 		f.coldInputs = nil
 		f.coldHighlights = nil

@@ -22,6 +22,10 @@ import (
 // items. A row always gives the same items the same numbers (a call is n, its result n+1), so what a client merges by
 // id is one call and its one result, however often the row was written again in between.
 
+// itemsVersion is raised when rows an app may hold become other items, so that it reads its pages again: they had what
+// Orca writes around a message as the owner's words, and NO_REPLY as an answer.
+const itemsVersion = ".items2"
+
 // rowItemsMost keeps the numbers of rows written together (one sequence) apart: more than any row gives.
 const rowItemsMost = 10_000
 
@@ -112,8 +116,15 @@ func (w *itemWriter) notice(text string) {
 	w.add(proto.Item{Role: "system", Kind: proto.KindNotice, Text: text})
 }
 
-// message writes a message's words, and the tool calls and results older rows hold as its blocks.
+// message writes a message's words, and the tool calls and results older rows hold as its blocks. A reply that only says
+// there is nothing to say is the quiet end it is in a transcript (docs/integrations/orca.md "A quiet end").
 func (w *itemWriter) message(body orcart.JournalBody) {
+	if body.Role == journalwire.RoleAssistant {
+		if _, quiet := replyWords(body); quiet {
+			w.add(transcript.OrcaQuietReply(proto.Item{Role: "assistant", Kind: proto.KindText}))
+			return
+		}
+	}
 	for i, block := range body.Blocks {
 		switch block.Type {
 		case journalwire.BlockText:
@@ -155,11 +166,13 @@ func (w *itemWriter) words(body orcart.JournalBody, block orcart.JournalBlock) {
 	}
 }
 
-// reply is what the agent said, and after its words the pages it shows in them (visual.go). A page has the number after the
-// one before it and the words the first, also while a reply that begins with a page has none yet. While it was written, the
-// line that asks for its first page was words as far as it went: whoever has those has them taken back.
+// reply is what the agent said, without Orca's quiet marker, and after its words the pages it shows in them (visual.go). A
+// page has the number after the one before it and the words the first, also while a reply that begins with a page has none
+// yet. While it was written, the line that asks for its first page was words as far as it went, and so was the marker:
+// whoever has those has them taken back.
 func (w *itemWriter) reply(text string) {
 	words, pages := transcript.OrcaVisuals(text)
+	words, _ = transcript.ReadOrcaReply(words)
 	switch {
 	case words != "":
 		w.add(proto.Item{Role: "assistant", Kind: proto.KindText, Text: words})

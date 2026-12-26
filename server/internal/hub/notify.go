@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
+	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 )
 
 // When a "finished" push is worth sending (docs/server/server.md "Push policy"). Borrowed from Ovis (github.com/devswha/ovis,
@@ -142,14 +143,14 @@ type IslandPrefs struct {
 
 // Island slots: what one side can show.
 const (
-	SlotStatus    = "status"    // left: the most urgent count (needs you > working > finished); right: the next one
-	SlotTPM       = "tpm"       // output tokens per minute, every machine
-	SlotTokens    = "tokens"    // today's tokens
-	SlotRequests  = "requests"  // today's model requests
-	SlotAssistant = "assistant" // whether the assistant (chat tab) is answering
-	SlotLoad      = "load"      // a machine's load
-	SlotTimer     = "timer"     // how long the longest running turn has been going
-	SlotNone      = "none"
+	SlotStatus    = pushapp.IslandSlotStatus    // left: the most urgent count (needs you > working > finished); right: the next one
+	SlotTPM       = pushapp.IslandSlotTPM       // output tokens per minute, every machine
+	SlotTokens    = pushapp.IslandSlotTokens    // today's tokens
+	SlotRequests  = pushapp.IslandSlotRequests  // today's model requests
+	SlotAssistant = pushapp.IslandSlotAssistant // whether the assistant (chat tab) is answering
+	SlotLoad      = pushapp.IslandSlotLoad      // a machine's load
+	SlotTimer     = pushapp.IslandSlotTimer     // how long the longest running turn has been going
+	SlotNone      = pushapp.IslandSlotNone
 )
 
 var islandSlots = map[string]bool{SlotStatus: true, SlotTPM: true, SlotTokens: true, SlotRequests: true,

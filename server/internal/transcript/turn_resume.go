@@ -8,11 +8,13 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // TurnResumeReason says why an owner turn may or may not be resumed. It is a string alias, not a
@@ -78,10 +80,30 @@ func (b TurnResumeBoundary) FailedBefore() bool { return b.failedBefore }
 // It is zero when the transcript carries no time for any of these.
 func (b TurnResumeBoundary) LastActivity() time.Time { return b.lastActivity }
 
-// MatchesOwnerFailure ties a settled session's error to the owner's own
-// transcript segment. Runtimes can add an API Error prefix to the transcript.
+// MatchesOwnerFailure ties a settled session's error to the owner's own transcript segment. Runtimes can add an API
+// Error prefix to the transcript. Either side can be cut: a node that says the error only as the row's last words has
+// them as a preview on one line, and a page shortens a very long item. A cut text ends with an ellipsis.
 func (b TurnResumeBoundary) MatchesOwnerFailure(text string) bool {
-	return b.ownerFailure != "" && b.ownerFailure == resumeFailureText(text)
+	own, said := textfmt.OneLine(b.ownerFailure), textfmt.OneLine(resumeFailureText(text))
+	return own != "" && (own == said || cutFrom(own, said) || cutFrom(said, own))
+}
+
+// minCutFailure is how much of an error a cut text must hold to tell it from another one that starts alike.
+const minCutFailure = 100
+
+// cutFrom: short is the cut start of whole, which can be cut itself further on.
+func cutFrom(short, whole string) bool {
+	start, cut := strings.CutSuffix(short, "…")
+	return cut && utf8.RuneCountInString(start) >= minCutFailure && strings.HasPrefix(strings.TrimSuffix(whole, "…"), start)
+}
+
+// failureText is the error an item says, as MatchesOwnerFailure compares it.
+func failureText(it proto.Item) string {
+	text := resumeFailureText(Unclipped(it))
+	if it.FullSize > 0 {
+		text += "…"
+	}
+	return text
 }
 
 func resumeFailureText(text string) string {
@@ -282,7 +304,11 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 	answerEnded := false
 	continuationAnswered := false
 	silentFinish := false
-	for _, it := range items[ownerIndex+1:] {
+	reactionFinish := -1
+	if systemTurn {
+		reactionFinish = silentReactionIndex(items[ownerIndex:])
+	}
+	for offset, it := range items[ownerIndex+1:] {
 		if phase != phaseInserted && it.Kind == proto.KindNotice && it.Text == InterruptedNotice {
 			if ownerAnswered || continuationAnswered || silentFinish {
 				// A short-circuit cancel/interrupt emitted after a completed silent
@@ -358,7 +384,7 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 				// end_turn on most replies that broke off, too.
 				out.failedAfterAnswer = out.failedAfterAnswer || ownerAnswered && answerEnded
 				ownerAnswered = false
-				out.ownerFailure = resumeFailureText(it.Text)
+				out.ownerFailure = failureText(it)
 			case it.Kind == "turn_duration":
 				answerEnded = true
 			case it.Role == "assistant" || it.Kind == proto.KindToolResult:
@@ -385,7 +411,7 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 				}
 				results[it.ToolUseID] = it
 				if use, ok := uses[it.ToolUseID]; systemTurn && ok {
-					if name, _ := supervisionToolCall(use); silentSupervisionFinish(name, it) {
+					if name, _ := supervisionToolCall(use); silentSupervisionFinish(name, it) || offset+1 == reactionFinish {
 						silentFinish = true
 					}
 				}
@@ -412,7 +438,7 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 				}
 			case proto.KindToolResult:
 				if use, ok := contUses[it.ToolUseID]; systemTurn && ok {
-					if name, _ := supervisionToolCall(use); silentSupervisionFinish(name, it) {
+					if name, _ := supervisionToolCall(use); silentSupervisionFinish(name, it) || offset+1 == reactionFinish {
 						silentFinish = true
 					}
 				}
@@ -465,7 +491,7 @@ func failureBeforeInput(before []proto.Item, at time.Time) string {
 		case !isTurnFailure(it) || at.IsZero() || it.TS.Before(at):
 			return ""
 		}
-		return resumeFailureText(it.Text)
+		return failureText(it)
 	}
 	return ""
 }

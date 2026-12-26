@@ -244,6 +244,7 @@ struct ModelChanges {
 
             var latestItem: Item?
             var answerAnchor: Int?
+            var textAnswerAnchor: Int?
             var workAnchor: Int?
             var modelChangeIndex: Int?
             var exchangeIsLive = false
@@ -280,6 +281,10 @@ struct ModelChanges {
                 case .row(.assistant):
                     hasExchangeContent = true
                     answerAnchor = index
+                    textAnswerAnchor = index
+                case .row(.page):
+                    hasExchangeContent = true
+                    if textAnswerAnchor == nil { answerAnchor = index }
                 case .work(_, _, let live, _, _):
                     hasExchangeContent = true
                     if live { exchangeIsLive = true } else { workAnchor = index }

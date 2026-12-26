@@ -36,18 +36,18 @@ const (
 	idleMaxAgeGrace = time.Hour
 )
 
-// MaxIdleAge returns the upper idle-age bound for proactive idle sweeps.
-func MaxIdleAge(idleMinutes int) time.Duration {
+// maxIdleAge returns the upper idle-age bound for proactive idle sweeps.
+func maxIdleAge(idleMinutes int) time.Duration {
 	minIdle := time.Duration(idleMinutes) * time.Minute
 	return max(idleMaxAgeFloor, minIdle+idleMaxAgeGrace)
 }
 
-// PreInputDue reports whether an Antigravity conversation's context is close enough to its model's hard limit that
+// preInputDue reports whether an Antigravity conversation's context is close enough to its model's hard limit that
 // the next input must wait for a compaction first: tokens fill proto.ContextNearlyFullShare of window, the model's
 // window (the one agy reports with its usage, else the launcher's or the model catalog's). It is the share at which
 // compact_if_full and agent_send already compact an Agent ahead of a message, because the next turn would make the
 // runtime compact mid-turn or run out as it reads. An unknown window (0) is never close (#35565).
-func PreInputDue(tokens, window int) bool {
+func preInputDue(tokens, window int) bool {
 	return proto.ContextNearlyFull(tokens, window)
 }
 
@@ -55,13 +55,13 @@ func PreInputDue(tokens, window int) bool {
 // assistant.main_compact_window) is due its silent compaction. At a turn's end (atTurnEnd) it is, once the turn has
 // settled and while the conversation's last activity (endedAt) is at most WarmCompactMaxAge old, so a restart or a
 // lowered window does not wake old conversations. Before an input it is only when the context is close to the hard
-// limit (PreInputDue): below that the input is written right away and the end of its turn compacts (#35565).
+// limit (preInputDue): below that the input is written right away and the end of its turn compacts (#35565).
 func WarmDue(soft, tokens, window int, endedAt, now time.Time, atTurnEnd bool) bool {
 	if soft <= 0 || tokens < soft {
 		return false
 	}
 	if !atTurnEnd {
-		return PreInputDue(tokens, window)
+		return preInputDue(tokens, window)
 	}
 	age := now.Sub(endedAt)
 	return !endedAt.IsZero() && age >= 0 && age <= WarmCompactMaxAge
@@ -180,10 +180,10 @@ func RowSafeIdle(row proto.Session) bool {
 	return true
 }
 
-// SkipPreInputCommand reports whether the pre-input text is a bare control
+// skipPreInputCommand reports whether the pre-input text is a bare control
 // command (/compact, /clear, …) or carries images, which must not trigger the
 // idle compaction gate.
-func SkipPreInputCommand(text string, images int) bool {
+func skipPreInputCommand(text string, images int) bool {
 	if images > 0 {
 		return false
 	}

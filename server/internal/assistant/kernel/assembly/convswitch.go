@@ -36,6 +36,26 @@ type convSwitchPorts struct {
 // NewConvSwitch constructs the conversation switch book on the root's narrow ports.
 func NewConvSwitch(base platform.Base, routes platform.Routes, sameMachine func(string, string) bool, p ConvSwitchPorts,
 	policies ...convswitch.Policy) *convswitch.Component {
+	requirePorts("NewConvSwitch",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"SameMachine", sameMachine != nil},
+		portCheck{"AccessibleConversationOnMachine", p.AccessibleConversationOnMachine != nil},
+		portCheck{"AutoFresh", p.AutoFresh != nil},
+		portCheck{"ConversationSwitch", p.ConversationSwitch != nil},
+		portCheck{"ConfirmOutbound", p.ConfirmOutbound != nil},
+		portCheck{"ConversationSwitchBlocked", p.ConversationSwitchBlocked != nil},
+		portCheck{"DirectionMachine", p.DirectionMachine != nil},
+		portCheck{"HistoryWake", p.HistoryWake != nil},
+		portCheck{"KnownSpace", p.KnownSpace != nil},
+		portCheck{"LimitFallbackStatus", p.LimitFallbackStatus != nil},
+		portCheck{"LimitRestoreNodeOffline", p.LimitRestoreNodeOffline != nil},
+		portCheck{"LinkDown", p.LinkDown != nil},
+		portCheck{"LogicalChanged", p.LogicalChanged != nil},
+		portCheck{"MachineID", p.MachineID != nil},
+		portCheck{"Models", p.Models != nil},
+		portCheck{"Refusal", p.Refusal != nil},
+	)
 	return convswitch.NewWithMachines(convSwitchHost{Base: base, Routes: routes, convSwitchPorts: p}, sameMachine, policies...)
 }
 
@@ -82,23 +102,21 @@ func (h convSwitchHost) Refusal(ctx context.Context, code string) error {
 	return h.convSwitchPorts.Refusal(ctx, code)
 }
 
-// RegisterConvSwitch registers batch and logical-switch routes and the conversations_switch tool. The logical switch
-// callback stays in the root because it binds execution models and starts the same switch operation as the app paths.
-func RegisterConvSwitch(reg *seam.Registry, component *convswitch.Component,
-	begin func(context.Context, string, string, convswitch.LogicalSwitchRequest) (*convswitch.Receipt, error)) {
-	reg.Register(convSwitchModule{component: component, begin: begin})
+// RegisterConvSwitch registers batch and logical-switch routes and the conversations_switch tool.
+// Explicit switch starts and operation receipts go through Host.ConversationSwitch().
+func RegisterConvSwitch(reg *seam.Registry, component *convswitch.Component) {
+	reg.Register(convSwitchModule{component: component})
 }
 
 type convSwitchModule struct {
 	component *convswitch.Component
-	begin     func(context.Context, string, string, convswitch.LogicalSwitchRequest) (*convswitch.Receipt, error)
 }
 
 func (m convSwitchModule) Name() seam.ModuleName { return seam.NewModuleName("conversation-switch") }
 func (m convSwitchModule) Register(k seam.Kernel) {
 	routes := kernelRoutes{k}
 	m.component.RoutesOn(routes)
-	m.component.LogicalRoutesOn(routes, m.begin)
+	m.component.LogicalRoutesOn(routes)
 	k.Tool(seam.NewTool("conversations_switch", func(ctx context.Context, raw json.RawMessage) (string, error) {
 		machine, session := platform.ToolCallerFromContext(ctx)
 		return m.component.Tool(ctx, machine, session, raw)

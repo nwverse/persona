@@ -1027,18 +1027,18 @@ func TestSupervisionRelayWaitsForRecipientQuota(t *testing.T) {
 	}
 }
 
-func TestSupervisionRelayUsesDedicatedModelForOneTurn(t *testing.T) {
+// #41500: Main chat's pick serves supervision relays too, turn after turn, even with assistant.supervise set; that
+// the background supervisor runs the dedicated model is TestBackgroundSupervisorRunsTheDedicatedSupervisionModel's.
+func TestSupervisionRelayKeepsMainChatsPick(t *testing.T) {
 	s, f := pickFixture(t)
 	f.known["main"] = true
 	if r := putPick(t, s, "main", `{"launcher":"claude","model":"opus"}`); r.Code != 200 {
 		t.Fatal(r.Body.String())
 	}
-	for _, tc := range []struct{ tool, want string }{{superviseTool, "opus"}, {superviseTool, "haiku"}, {noticeTool, "opus"}} {
-		if tc.want == "haiku" {
-			setModel(t, s, models.PurposeSupervise, ModelBinding{Provider: "launcher.claude", Model: "haiku"})
-		}
-		if _, _, err := s.sendRelay(t.Context(), "server", "main", relayMsg{Tool: tc.tool, Text: "review"}); err != nil || f.lastSend(t)["model"] != tc.want {
-			t.Fatalf("%s should use %s: err=%v got=%v", tc.tool, tc.want, err, f.lastSend(t)["model"])
+	setModel(t, s, models.PurposeSupervise, ModelBinding{Provider: "launcher.claude", Model: "haiku"})
+	for i, tool := range []string{superviseTool, noticeTool, superviseTool} {
+		if _, _, err := s.sendRelay(t.Context(), "server", "main", relayMsg{Tool: tool, Text: "review"}); err != nil || f.sent() != i+1 || f.lastSend(t)["model"] != "opus" {
+			t.Fatalf("turn %d (%s) to Main chat: err=%v sends=%d model=%v, want send %d with its own opus", i, tool, err, f.sent(), f.lastSend(t)["model"], i+1)
 		}
 	}
 }

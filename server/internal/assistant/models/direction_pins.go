@@ -35,21 +35,8 @@ const DirectionPinsKey = "assistant.direction_model_pins"
 // DirectionPinBodyMax bounds PUT /api/v1/model-config/direction-pins/{direction}.
 const DirectionPinBodyMax = 1024
 
-// DirectionLeadHost says whether a conversation is a direction lead (Service.isLeader). A host without it has no
-// direction leads, so no pin can be set or applied.
-type DirectionLeadHost interface {
-	IsDirectionLead(ctx context.Context, sid string) bool
-}
-
-// DirectionLeadsHost lists the direction leads, so GET /api/v1/model-config/direction-pins can name the ones a client
-// may pin. A host without it lists none (the pins are still listed).
-type DirectionLeadsHost interface {
-	DirectionLeads(ctx context.Context) []string
-}
-
 func (c *Component) isDirectionLead(ctx context.Context, sid string) bool {
-	h, ok := c.host.(DirectionLeadHost)
-	return ok && sid != "" && h.IsDirectionLead(ctx, sid)
+	return c.directions != nil && sid != "" && c.directions.IsDirectionLead(ctx, sid)
 }
 
 func (c *Component) readDirectionPins(ctx context.Context) (map[string]assistantwire.ModelDirectionPin, int64, error) {
@@ -96,6 +83,15 @@ func (c *Component) DirectionPinLauncher(ctx context.Context, dir string) (launc
 
 // writeDirectionPin sets (pin non-nil) or removes dir's pin with a revision check, retried once on a race.
 func (c *Component) writeDirectionPin(ctx context.Context, dir string, pin *assistantwire.ModelDirectionPin) (bool, error) {
+	return c.updateDirectionPin(ctx, dir, pin, nil)
+}
+
+// deleteDirectionPinIf removes dir's pin only while match holds for the current stored pin at write time.
+func (c *Component) deleteDirectionPinIf(ctx context.Context, dir string, match func(assistantwire.ModelDirectionPin) bool) (bool, error) {
+	return c.updateDirectionPin(ctx, dir, nil, match)
+}
+
+func (c *Component) updateDirectionPin(ctx context.Context, dir string, pin *assistantwire.ModelDirectionPin, match func(assistantwire.ModelDirectionPin) bool) (bool, error) {
 	store, ok := c.host.Store().(overrideStore)
 	if !ok {
 		return false, i18n.Err("assistant-models.err_no_database")
@@ -105,8 +101,8 @@ func (c *Component) writeDirectionPin(ctx context.Context, dir string, pin *assi
 		if err != nil {
 			return false, err
 		}
-		_, had := pins[dir]
-		if pin == nil && !had {
+		cur, had := pins[dir]
+		if pin == nil && (!had || match != nil && !match(cur)) {
 			return false, nil
 		}
 		next := maps.Clone(pins)
@@ -167,26 +163,47 @@ func (c *Component) MigrateDirectionPin(ctx context.Context, from, to string) er
 	return ErrModelConflict
 }
 
-// pruneDirectionPinsForLauncher drops direction model pins whose launcher matches match (e.g. a deleted managed
-// launcher or disabled discovered launcher), even when the lead had no separate conversation pick in model_picks.
+// pruneDirectionPinsForLauncher drops direction model pins whose launcher still matches match at write time
+// (e.g. a deleted managed launcher or disabled discovered launcher), even when the lead had no separate conversation
+// pick in model_picks. Re-reads and revalidates inside a revision-checked CAS retry so a concurrent pin update to a
+// new valid launcher is never overwritten.
 func (c *Component) pruneDirectionPinsForLauncher(ctx context.Context, match func(machine, launcher string) bool) {
-	pins, _, err := c.readDirectionPins(ctx)
-	if err != nil || len(pins) == 0 {
+	store, ok := c.host.Store().(overrideStore)
+	if !ok {
 		return
 	}
 	machine := c.host.Settings(ctx).machineID
-	for dir, pin := range pins {
-		l, ok := strings.CutPrefix(pin.Provider, "launcher.")
-		if !ok || l == "" || proto.IsExternalLauncher(l) {
-			continue
+	for range 2 {
+		pins, revision, err := c.readDirectionPins(ctx)
+		if err != nil || len(pins) == 0 {
+			return
 		}
-		if !match(machine, l) {
-			continue
+		var next map[string]assistantwire.ModelDirectionPin
+		for dir, pin := range pins {
+			l, ok := strings.CutPrefix(pin.Provider, "launcher.")
+			if !ok || l == "" || proto.IsExternalLauncher(l) || !match(machine, l) {
+				continue
+			}
+			if next == nil {
+				next = maps.Clone(pins)
+			}
+			delete(next, dir)
 		}
-		if _, err := c.writeDirectionPin(ctx, dir, nil); err != nil {
-			c.host.Logf("prune stale direction pin (%s on %s): %v", dir, l, err)
+		if next == nil {
+			return
+		}
+		_, updated, err := store.CompareSettingsRevisions(ctx, map[string]int64{DirectionPinsKey: revision}, map[string]any{DirectionPinsKey: next})
+		if err != nil {
+			c.host.Logf("prune stale direction pins: %v", err)
+			return
+		}
+		if updated {
+			c.dropDirectionPinCache()
+			c.host.Publish(ctx)
+			return
 		}
 	}
+	c.host.Logf("prune stale direction pins: %v", ErrModelConflict)
 }
 
 func (c *Component) directionPinList(ctx context.Context) (assistantwire.ModelDirectionPins, error) {
@@ -201,9 +218,9 @@ func (c *Component) directionPinList(ctx context.Context) (assistantwire.ModelDi
 			out.Pins = append(out.Pins, pin)
 		}
 	}
-	if h, ok := c.host.(DirectionLeadsHost); ok {
+	if c.directions != nil {
 		out.Leads = []assistantwire.ModelDirectionLead{}
-		for _, id := range h.DirectionLeads(ctx) {
+		for _, id := range c.directions.DirectionLeads(ctx) {
 			title, _, _ := c.switchAllConversation(ctx, "", id)
 			out.Leads = append(out.Leads, assistantwire.ModelDirectionLead{DirectionID: wireids.SessionID(id), Title: cmp.Or(title, id),
 				Pinned: pins[id].Provider != ""})

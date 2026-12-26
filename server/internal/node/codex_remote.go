@@ -215,8 +215,6 @@ func validateCodexEndpoint(endpoint string) (string, *http.Client, error) {
 	return codexdaemon.ValidateEndpoint(endpoint, privateSocket)
 }
 
-func codexSocketPath(path string) (string, error) { return codexdaemon.SocketPath(path) }
-
 func (c *codexRemote) run() {
 	reached := false // the handshake went through: the endpoint's backoff ends (codex_backoff.go)
 	defer func() {
@@ -231,7 +229,7 @@ func (c *codexRemote) run() {
 	target, client, err := validateCodexEndpoint(c.spec.Endpoint)
 	if err != nil {
 		diag := codexDiagEndpointInvalid
-		if c.spec.Endpoint == codexhome.ControlEndpoint(c.spec.Home) && codexDaemonSocketGone(c.spec.Home) != nil {
+		if c.spec.Endpoint == codexhome.ControlEndpoint(c.spec.Home) && codexdaemon.SocketGone(c.spec.Home, nil) != nil {
 			diag = codexDiagSocketGone
 		}
 		c.n.codices.setRemoteDiag(c.spec.Endpoint, diag)
@@ -248,7 +246,7 @@ func (c *codexRemote) run() {
 			}
 		}
 		diag := codexDiagUnreachable
-		if c.spec.Endpoint == codexhome.ControlEndpoint(c.spec.Home) && codexDaemonSocketGone(c.spec.Home) != nil {
+		if c.spec.Endpoint == codexhome.ControlEndpoint(c.spec.Home) && codexdaemon.SocketGone(c.spec.Home, nil) != nil {
 			diag = codexDiagSocketGone
 		}
 		c.n.codices.setRemoteDiag(c.spec.Endpoint, diag)

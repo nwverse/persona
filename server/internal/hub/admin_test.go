@@ -772,10 +772,10 @@ func TestAdminDevicesPairIncludesViaForOnlineMember(t *testing.T) {
 		memberPublicURL = "https://member.example.test:18662"
 	)
 	h.public.id = centerID
-	setTestMeshView(h, map[string]*viewHub{
+	setTestMeshView(h, map[string]*topologyViewHub{
 		"member-1": {
-			reachable: true,
-			rec: &hubRecord{
+			Reachable: true,
+			Rec: &hubRecord{
 				HubID:     "member-1",
 				Center:    centerID,
 				Endpoints: []string{memberPublicURL},

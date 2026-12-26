@@ -125,7 +125,6 @@ var startOptOuts = map[string]string{
 	"Fork":                                "a checkpoint fork's candidate: the owner forks a turn from the app or with workspace_fork in a Main or Direction conversation, and adopts or discards it (checkpointfork)",
 	"StartReplacement":                    "the owner's direction handoff in the app opens the direction's replacement conversation, which leads the direction from then on (convpins/handoff.go)",
 	"assistant/ownerwords/progress.begin": "the owner's progress run's own conversation: the run serves its tools and ends it, and its card shows what it found (ownerwords/progress)",
-	"followupSend":                        "a follow-up question the owner asks on a meeting recording: the user's own conversation (modules/recording)",
 	// The hub's own routes, which call the node themselves (internal/hub).
 	"startSession":       "the apps' POST /api/v1/sessions: the user started the Agent by hand (an extension's or a scoped token's start has its origin recorded by the manager)",
 	"busReplayHeldStart": "a start the owner made in the app while its computer was away, played again once it is back: the user's own Agent",

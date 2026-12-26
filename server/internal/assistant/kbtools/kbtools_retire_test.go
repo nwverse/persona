@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/kb"
@@ -25,10 +26,14 @@ func retireHostWithMemory(t *testing.T) *fakeHost {
 	return h
 }
 
+func newRetireComponent(h *fakeHost) *Component {
+	return New(h, WithCallerAuthority(h))
+}
+
 // A retire_memory call writes the tombstone and reports it in the receipt.
 func TestKBUpdateRetireMemoryReceipt(t *testing.T) {
 	h := retireHostWithMemory(t)
-	out, err := New(h).Tool(context.Background(), "kb_update", json.RawMessage(
+	out, err := newRetireComponent(h).Tool(context.Background(), "kb_update", json.RawMessage(
 		`{"kind":"projects","id":"proj","retire_memory":[{"id":"pit-1","reason":"no longer true"}]}`))
 	if err != nil {
 		t.Fatal(err)
@@ -48,7 +53,7 @@ func TestKBUpdateRetireMemoryReceipt(t *testing.T) {
 func TestKBUpdateRetireMemoryLeaderTag(t *testing.T) {
 	h := retireHostWithMemory(t)
 	h.retireFacts = CallerFacts{conversation: "lead", isLeader: true, boundProject: "proj"}
-	if _, err := New(h).Tool(context.Background(), "kb_update", json.RawMessage(
+	if _, err := newRetireComponent(h).Tool(context.Background(), "kb_update", json.RawMessage(
 		`{"kind":"projects","id":"proj","retire_memory":[{"id":"pit-1"}]}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +66,7 @@ func TestKBUpdateRetireMemoryLeaderTag(t *testing.T) {
 // Unknown ids are listed per item under "Not retired" without failing the whole batch.
 func TestKBUpdateRetireMemoryListsMissing(t *testing.T) {
 	h := retireHostWithMemory(t)
-	out, err := New(h).Tool(context.Background(), "kb_update", json.RawMessage(
+	out, err := newRetireComponent(h).Tool(context.Background(), "kb_update", json.RawMessage(
 		`{"kind":"projects","id":"proj","retire_memory":[{"id":"pit-1"},{"id":"ghost"}]}`))
 	if err != nil {
 		t.Fatal(err)
@@ -76,7 +81,7 @@ func TestKBUpdateRetireMemoryListsMissing(t *testing.T) {
 func TestKBUpdateRetireMemoryScopeDenied(t *testing.T) {
 	h := retireHostWithMemory(t)
 	h.retireFacts = CallerFacts{conversation: "worker"} // neither main nor leader
-	if _, err := New(h).Tool(context.Background(), "kb_update", json.RawMessage(
+	if _, err := newRetireComponent(h).Tool(context.Background(), "kb_update", json.RawMessage(
 		`{"kind":"projects","id":"proj","retire_memory":[{"id":"pit-1"}]}`)); err == nil ||
 		!errors.Is(err, ErrRetireForbidden) {
 		t.Fatalf("denied scope error = %v", err)
@@ -90,7 +95,7 @@ func TestKBUpdateRetireMemoryScopeDenied(t *testing.T) {
 // retire_memory is projects-only and capped at ten items.
 func TestKBUpdateRetireMemoryValidation(t *testing.T) {
 	h := newHost(t)
-	if _, err := New(h).Tool(context.Background(), "kb_update", json.RawMessage(
+	if _, err := newRetireComponent(h).Tool(context.Background(), "kb_update", json.RawMessage(
 		`{"kind":"chats","id":"c1","retire_memory":[{"id":"x"}]}`)); err == nil ||
 		!strings.Contains(err.Error(), "only to kind=projects") {
 		t.Fatalf("non-project error = %v", err)
@@ -100,7 +105,7 @@ func TestKBUpdateRetireMemoryValidation(t *testing.T) {
 		items[i] = `{"id":"x"}`
 	}
 	args := `{"kind":"projects","id":"proj","retire_memory":[` + strings.Join(items, ",") + `]}`
-	if _, err := New(h).Tool(context.Background(), "kb_update", json.RawMessage(args)); err == nil ||
+	if _, err := newRetireComponent(h).Tool(context.Background(), "kb_update", json.RawMessage(args)); err == nil ||
 		!strings.Contains(err.Error(), "at most 10") {
 		t.Fatalf("cap error = %v", err)
 	}
@@ -109,7 +114,7 @@ func TestKBUpdateRetireMemoryValidation(t *testing.T) {
 // A mixed payload retires and still applies the ordinary entity fields, with both receipts.
 func TestKBUpdateRetireMemoryMixedWithFields(t *testing.T) {
 	h := retireHostWithMemory(t)
-	out, err := New(h).Tool(context.Background(), "kb_update", json.RawMessage(
+	out, err := newRetireComponent(h).Tool(context.Background(), "kb_update", json.RawMessage(
 		`{"kind":"projects","id":"proj","goal":"Ship it","retire_memory":[{"id":"pit-1"}]}`))
 	if err != nil {
 		t.Fatal(err)
@@ -224,7 +229,7 @@ func retireAttackHost(t *testing.T) *fakeHost {
 }
 
 func retireTool(h *fakeHost, slug, id string) (string, error) {
-	return New(h).Tool(context.Background(), "kb_update", json.RawMessage(
+	return newRetireComponent(h).Tool(context.Background(), "kb_update", json.RawMessage(
 		`{"kind":"projects","id":"`+slug+`","retire_memory":[{"id":"`+id+`"}]}`))
 }
 
@@ -253,7 +258,7 @@ func latestRetireTombstone(t *testing.T, e *kb.Engine, slug string) kb.ProjectMe
 // carries the itemized retire receipt, because the root turns the tool error into the model-visible failure text.
 func TestKBUpdateMixedPayloadFieldFailureKeepsRetireReceipt(t *testing.T) {
 	h := retireHostWithMemory(t)
-	out, err := New(h).Tool(context.Background(), "kb_update", json.RawMessage(
+	out, err := newRetireComponent(h).Tool(context.Background(), "kb_update", json.RawMessage(
 		`{"kind":"projects","id":"proj","merge_into":"no-such-project","retire_memory":[{"id":"pit-1"}]}`))
 	if err == nil {
 		t.Fatalf("expected the bad merge_into to fail, out=%q", out)
@@ -284,7 +289,7 @@ func TestKBUpdateMixedPayloadFieldFailureKeepsRetireReceipt(t *testing.T) {
 func TestKBUpdateMixedPayloadDeniedWritesNothing(t *testing.T) {
 	h := retireHostWithMemory(t)
 	h.retireFacts = CallerFacts{conversation: "worker"}
-	_, err := New(h).Tool(context.Background(), "kb_update", json.RawMessage(
+	_, err := newRetireComponent(h).Tool(context.Background(), "kb_update", json.RawMessage(
 		`{"kind":"projects","id":"proj","goal":"SMUGGLED","retire_memory":[{"id":"pit-1"}]}`))
 	if !errors.Is(err, ErrRetireForbidden) {
 		t.Fatalf("err = %v, want ErrRetireForbidden", err)
@@ -297,7 +302,7 @@ func TestKBUpdateMixedPayloadDeniedWritesNothing(t *testing.T) {
 // S2: retiring a tombstone's own id is reported as an idempotent no-op and writes no second tombstone.
 func TestKBUpdateRetireTombstoneIDIsIdempotent(t *testing.T) {
 	h := retireHostWithMemory(t)
-	first, err := New(h).Tool(context.Background(), "kb_update", json.RawMessage(
+	first, err := newRetireComponent(h).Tool(context.Background(), "kb_update", json.RawMessage(
 		`{"kind":"projects","id":"proj","retire_memory":[{"id":"pit-1"}]}`))
 	if err != nil {
 		t.Fatal(err)
@@ -306,7 +311,7 @@ func TestKBUpdateRetireTombstoneIDIsIdempotent(t *testing.T) {
 	if !strings.Contains(first, "Retired 1") {
 		t.Fatalf("first receipt wrong: %s", first)
 	}
-	out, err := New(h).Tool(context.Background(), "kb_update", json.RawMessage(
+	out, err := newRetireComponent(h).Tool(context.Background(), "kb_update", json.RawMessage(
 		`{"kind":"projects","id":"proj","retire_memory":[{"id":"`+tomb.ID+`"}]}`))
 	if err != nil {
 		t.Fatalf("retiring tombstone id: %v", err)
@@ -331,7 +336,7 @@ func TestKBUpdateRetireSupersededTargetIsIdempotent(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	out, err := New(h).Tool(context.Background(), "kb_update", json.RawMessage(
+	out, err := newRetireComponent(h).Tool(context.Background(), "kb_update", json.RawMessage(
 		`{"kind":"projects","id":"proj","retire_memory":[{"id":"pit-old"}]}`))
 	if err != nil {
 		t.Fatal(err)
@@ -346,6 +351,31 @@ func TestKBUpdateRetireSupersededTargetIsIdempotent(t *testing.T) {
 	if len(mem.Pitfalls) != 1 || mem.Pitfalls[0].ID != "pit-new" {
 		t.Fatalf("live version not preserved: %+v", mem.Pitfalls)
 	}
+}
+
+// TestKBUpdateRetireMemoryRequiresExplicitCallerAuthority verifies that retire_memory fails closed unless
+// WithCallerAuthority is explicitly wired (no implicit Host type assertion), including under concurrent calls.
+func TestKBUpdateRetireMemoryRequiresExplicitCallerAuthority(t *testing.T) {
+	h := retireHostWithMemory(t)
+	// h implements CallerAuthority, but New(h) omits WithCallerAuthority and must fail closed.
+	compNoAuth := New(h)
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for range 4 {
+		wg.Go(func() {
+			_, err := compNoAuth.Tool(t.Context(), "kb_update", json.RawMessage(
+				`{"kind":"projects","id":"proj","retire_memory":[{"id":"pit-1"}]}`))
+			if !errors.Is(err, ErrRetireForbidden) {
+				errs <- err
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("missing WithCallerAuthority must fail closed with ErrRetireForbidden, got: %v", err)
+	}
+	assertNoTombstone(t, h, "proj")
 }
 
 func rawMemory(t *testing.T, h *fakeHost, slug string) string {

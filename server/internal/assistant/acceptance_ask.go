@@ -179,6 +179,7 @@ func (s *Service) postAsk(ctx context.Context, t Todo, a acceptAsk) bool {
 	// must not leave it in memory only, gone with the next restart (#3804).
 	sctx, cancel := s.tasks.turns.judging.Detach(ctx, 30*time.Second)
 	defer cancel()
+	t = s.withReviewsNow(t)
 	b.mu.Lock()
 	if c := b.asks[t.ID]; c != nil && c.AskedAt.IsZero() {
 		a.Earlier = c.Earlier // the claim's: it also has a card of the round before that a retry posted meanwhile

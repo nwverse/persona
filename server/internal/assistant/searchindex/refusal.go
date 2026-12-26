@@ -28,8 +28,8 @@ type refusalSnapshot struct {
 }
 
 // NewWithOwners resolves physical aliases against one cached logical snapshot per sweep.
-func NewWithOwners(h Host, cached func() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation), aliases func(string) []string) *Component {
-	c := New(h)
+func NewWithOwners(h Host, cached func() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation), aliases func(string) []string, opts ...Option) *Component {
+	c := New(h, opts...)
 	c.search.owners = func() conversationhistory.LogicalLookup {
 		_, index := cached()
 		if index == nil {

@@ -86,7 +86,7 @@ func TestOutboundPromptsFitExistingBudget(t *testing.T) {
 	}
 	sizes["mcp_tools.assistant#message_send"] = len(tool)
 	s := newTestService(t, claudeMDHub(Device{ID: "server", Name: "服务器", Kind: "local"}))
-	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: "<hub>/data"})
+	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: t.TempDir()})
 	total := len(s.claudeMD(context.Background(), "server", true))
 	for key, size := range sizes {
 		if !strings.HasPrefix(key, "assistant_claude_md.lark_cli#") && !strings.HasPrefix(key, fixedPrefixKey) {

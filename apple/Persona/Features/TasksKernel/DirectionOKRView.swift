@@ -67,12 +67,15 @@ nonisolated enum DirectionOKRFormat {
     static func percent(_ ratio: Double?) -> String? {
         guard let ratio, ratio.isFinite else { return nil }
         let pct = (ratio * 100).rounded()
-        return "\(Int(pct))%"
+        guard pct.isFinite else { return nil }
+        let normalized = pct == 0 ? 0.0 : pct
+        return "\(normalized.formatted(.number.precision(.fractionLength(0)).grouping(.never)))%"
     }
 
     static func changeRate(_ rate: Double?) -> String? {
         guard let rate, rate.isFinite else { return nil }
         let pct = rate * 100
+        guard pct.isFinite else { return nil }
         if abs(pct) < 0.05 { return "0%" }
         let sign = pct > 0 ? "+" : "−"
         let absPct = abs(pct)
@@ -119,28 +122,12 @@ nonisolated enum DirectionOKRFormat {
         }
     }
 
-    static func targetStatusLook(_ status: DirectionOKRTargetStatus) -> Chip.Look {
-        switch status {
-        case .achieved: .tint(Theme.positive)
-        case .incomparable: .tint(Theme.softTint(Theme.caution), text: Theme.cautionText)
-        case .notAchieved, .noBaseline, .noMeasurement, .notConfigured, .unknown: .neutral
-        }
-    }
-
     static func budgetStatusLabel(_ status: DirectionOKRBudgetStatus) -> String? {
         switch status {
         case .within: String(localized: "Within Budget [Direction OKR]")
         case .exceeded: String(localized: "Over Budget [Direction OKR]")
         case .unknown: String(localized: "Budget Unknown [Direction OKR]")
         case .notConfigured, .other: nil
-        }
-    }
-
-    static func budgetStatusLook(_ status: DirectionOKRBudgetStatus) -> Chip.Look {
-        switch status {
-        case .within: .tint(Theme.positive)
-        case .exceeded: .tint(Theme.danger)
-        case .unknown, .notConfigured, .other: .neutral
         }
     }
 
@@ -165,28 +152,6 @@ nonisolated enum DirectionOKRFormat {
         }
     }
 
-    static func freshnessLook(
-        freshness: DirectionOKRFreshnessState?,
-        trust: DirectionOKRMeasurementTrust? = nil
-    ) -> Chip.Look {
-        if let trust {
-            switch trust {
-            case .definitionChanged, .provisional:
-                return .tint(Theme.softTint(Theme.caution), text: Theme.cautionText)
-            case .untrusted, .missing:
-                return .tint(Theme.danger)
-            case .trusted, .unknown:
-                break
-            }
-        }
-        switch freshness {
-        case .fresh: return .tint(Theme.positive)
-        case .stale: return .tint(Theme.softTint(Theme.caution), text: Theme.cautionText)
-        case .missing: return .tint(Theme.danger)
-        case .unknown, nil: return .neutral
-        }
-    }
-
     static func presentationKindLabel(_ kind: DirectionOKRPresentationKind?) -> String {
         switch kind {
         case .matrixGrid: String(localized: "Matrix [Direction OKR]")
@@ -207,7 +172,50 @@ nonisolated enum DirectionOKRFormat {
         let absVal = abs(value)
         let isWhole = value.rounded(.towardZero) == value
         let maxFrac = (absVal >= 100 || isWhole) ? 0 : (absVal >= 10 ? 1 : 2)
-        return value.formatted(.number.precision(.fractionLength(0...maxFrac)))
+        let normalized = (absVal < 0.005 && maxFrac == 2) || value == 0 ? 0.0 : value
+        return normalized.formatted(.number.precision(.fractionLength(0...maxFrac)))
+    }
+}
+
+/// MainActor-isolated chip look helpers that construct `Chip.Look` and read `Theme` colors.
+@MainActor
+extension DirectionOKRFormat {
+    static func targetStatusLook(_ status: DirectionOKRTargetStatus) -> Chip.Look {
+        switch status {
+        case .achieved: .tint(Theme.positive)
+        case .incomparable: .tint(Theme.softTint(Theme.caution), text: Theme.cautionText)
+        case .notAchieved, .noBaseline, .noMeasurement, .notConfigured, .unknown: .neutral
+        }
+    }
+
+    static func budgetStatusLook(_ status: DirectionOKRBudgetStatus) -> Chip.Look {
+        switch status {
+        case .within: .tint(Theme.positive)
+        case .exceeded: .tint(Theme.danger)
+        case .unknown, .notConfigured, .other: .neutral
+        }
+    }
+
+    static func freshnessLook(
+        freshness: DirectionOKRFreshnessState?,
+        trust: DirectionOKRMeasurementTrust? = nil
+    ) -> Chip.Look {
+        if let trust {
+            switch trust {
+            case .definitionChanged, .provisional:
+                return .tint(Theme.softTint(Theme.caution), text: Theme.cautionText)
+            case .untrusted, .missing:
+                return .tint(Theme.danger)
+            case .trusted, .unknown:
+                break
+            }
+        }
+        switch freshness {
+        case .fresh: return .tint(Theme.positive)
+        case .stale: return .tint(Theme.softTint(Theme.caution), text: Theme.cautionText)
+        case .missing: return .tint(Theme.danger)
+        case .unknown, nil: return .neutral
+        }
     }
 }
 
@@ -801,8 +809,8 @@ private struct DirectionOKRPresentationBody: View {
                             .lineLimit(1)
                     }
 
-                    if let rev = presentation.layoutRevision, rev > 0 {
-                        Text(String(localized: "Layout v\(Int(rev)) [Direction OKR]"))
+                    if let rev = presentation.layoutRevision, rev > 0, let safeRev = Int(exactly: rev) {
+                        Text(String(localized: "Layout v\(safeRev) [Direction OKR]"))
                             .font(Theme.Font.label.monospacedDigit())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)

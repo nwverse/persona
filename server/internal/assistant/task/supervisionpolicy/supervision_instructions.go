@@ -14,6 +14,20 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// PolicyForRole returns the fixed safety instruction a side role runs (#41245); main, leader and background keep
+// the configured manual. configured is the policy the settings select for role.
+func PolicyForRole(role supervisionrole.Role, configured string) string {
+	if role == supervisionrole.RoleSide() {
+		return prompts.RenderSupervisionSafety()
+	}
+	return configured
+}
+
+// PolicyForRole is the Component entry the root's direction notes call without naming this package.
+func (*Component) PolicyForRole(role supervisionrole.Role, configured string) string {
+	return PolicyForRole(role, configured)
+}
+
 // runtimeSessionSupportsSupervisionPolicy reports an explicit capability, never an inference from a launcher name.
 func runtimeSessionSupportsSupervisionPolicy(c proto.Session) bool {
 	return c.SourceKind == proto.SourceRuntime && c.Capabilities != nil && c.Capabilities.SupervisionPolicy
@@ -55,32 +69,39 @@ func (s *Component) supervisionInstructionsWithRole(ctx context.Context, machine
 	if id == "" {
 		return "", assistantwire.SupervisionRoleNone, nil
 	}
-	main := id == cfg.Main()
+	main := id == cfg.SupMain()
 	if main {
-		if machine != cfg.MainMachine() {
+		if machine != cfg.SupMainMachine() {
 			return "", assistantwire.SupervisionRoleNone, nil
 		}
-	} else if machine != cfg.Machine() && !(s.host.SupervisionRoleOf(ctx, id).IsLeader() && s.host.SameMachine(machine, s.host.DirectionMachine(ctx, cfg, id))) {
+	} else if machine != cfg.SupMachine() && !(s.host.SupervisionRoleOf(ctx, id).IsLeader() && s.host.SameMachine(machine, s.host.DirectionMachine(ctx, cfg, id))) {
 		return "", assistantwire.SupervisionRoleNone, nil
 	}
 	c, known := s.host.Session(ctx, machine, id)
 	if known && RuntimeLacks(c) {
 		return "", assistantwire.SupervisionRoleNone, nil
 	}
-	background := (id == cfg.Background() && cfg.BackgroundMachine() == machine) || s.host.IsBackgroundCallerOn(ctx, machine, id)
+	background := (id == cfg.SupBackground() && cfg.SupBackgroundMachine() == machine) || s.host.IsBackgroundCallerOn(ctx, machine, id)
 	leader := s.host.SupervisionRoleOf(ctx, id).IsLeader()
-	if !main && !background && !leader {
-		// Side chats genuinely supervise their own open tasks (#4669). Sharing the
-		// directory, a scheduled purpose, or the ability to plan is not a role.
+	side := !main && !background && !leader
+	if side {
+		// Side conversations carry the same fixed safety instruction when the conversation is a
+		// supervisor candidate: an open task, active direction notes, or a role already registered.
+		// Eligibility no longer flips when the last open task closes: the trusted channel keeps the
+		// constant bytes and the role fingerprint stable, while each supervision call is rechecked by
+		// the server's live authorization (#41245).
 		if known && !c.Assistant {
 			return "", assistantwire.SupervisionRoleNone, nil
 		}
-		owns, err := s.host.OwnsOpenSupervision(ctx, id)
+		eligible, err := s.host.SideEligible(ctx, machine, id)
 		if err != nil {
-			return "", assistantwire.SupervisionRoleNone, err // unknown ownership must not silently demote a side supervisor
+			return "", assistantwire.SupervisionRoleNone, err
 		}
-		if !owns {
-			return "", assistantwire.SupervisionRoleNone, nil
+		if !eligible {
+			// A role already recorded keeps the fixed safety instruction stable after the last task closes or moves.
+			if _, ok := s.host.WorkingSupervisionRole(ctx, machine, id); !ok {
+				return "", assistantwire.SupervisionRoleNone, nil
+			}
 		}
 	}
 	// Only a candidate supervisor needs this fail-closed check. An unreadable guest
@@ -121,7 +142,10 @@ func (s *Component) supervisionInstructionsWithRole(ctx context.Context, machine
 			return text, assistantwire.SupervisionRole(supervisionroleadapt.Store(role).Role), lerr
 		}
 	}
-	policy := cfg.PolicyFor(policyRole)
+	// The role this send's fingerprint is written for: the held role while a process works, else the proposed role.
+	// Side carries the fixed safety instruction, not the role manual: task facts ride the dynamic context and
+	// authority is rechecked per call. The manual remains for main, leader and background roles.
+	policy := PolicyForRole(policyRole, cfg.SupPolicyFor(policyRole))
 	// A leader's own direction notes and leader/side role changes follow its role policy (the root's direction_notes.go):
 	// both wait for an idle send and roll back together if that send is refused. Former leaders keep remaining tasks as
 	// side supervisors.
@@ -146,7 +170,7 @@ func (s *Component) PutInstructions(ctx context.Context, machine, id string, p m
 			if !ok {
 				return fmt.Errorf("invalid supervision startup role %T", startup)
 			}
-			text = s.host.Settings(ctx).PolicyFor(role)
+			text = PolicyForRole(role, s.host.Settings(ctx).SupPolicyFor(role))
 			wireRole = assistantwire.SupervisionRole(supervisionroleadapt.Store(role).Role)
 		}
 	}
@@ -195,7 +219,7 @@ func (s *Component) ToneSessionBlock(ctx context.Context, machine, id string, p 
 		}
 		guest, gerr := s.host.GuestOf(ctx, machine, id) // unreadable origins or guests: unknown, the node keeps its card
 		v = v.Known(known && c.Assistant && oerr == nil && gerr == nil).Origin(origin, ref, ext).Guest(guest).
-			Main(id == cfg.Main() && machine == cfg.MainMachine() || s.host.SupervisionRoleOf(ctx, id).IsLeader() && s.host.SameMachine(machine, s.host.DirectionMachine(ctx, cfg, id))).
+			Main(id == cfg.SupMain() && machine == cfg.SupMainMachine() || s.host.SupervisionRoleOf(ctx, id).IsLeader() && s.host.SameMachine(machine, s.host.DirectionMachine(ctx, cfg, id))).
 			Background(s.host.IsBackgroundSession(ctx, id) || s.host.IsBackgroundCallerOn(ctx, machine, id)).
 			Scheduled(origin == conversationhistory.OriginTask && s.host.RunsScheduledTask(ctx, id))
 		if place, first, known, busy := s.host.TwinPlace(id, origin == conversationhistory.OriginInbox); busy {

@@ -37,12 +37,13 @@ type FrameGate struct {
 	whole      int  // bytes of the last whole frame: what a screen costs on the wire
 	asked      bool // refresh asked, no whole frame since
 	refreshing bool // the host call requesting a whole frame is still in flight
+	counters   *gateCounters
 }
 
 // newFrameGate builds a gate that stops accepting and waiting when stop is closed and delivers merged frames
 // through send.
 func newFrameGate(stop <-chan struct{}, send func(host.Frame)) *FrameGate {
-	return &FrameGate{stop: stop, send: send}
+	return newFrameGateWithCounters(stop, send, &processGateCounters)
 }
 
 func (g *FrameGate) gap() time.Duration {
@@ -70,7 +71,12 @@ const replayLimit = 256 << 10
 func (g *FrameGate) Put(f host.Frame) {
 	g.mu.Lock()
 	// Keep at most this budget plus one input chunk queued, even if a redraw is unavailable or delayed.
+	waited := false
 	for !g.closed && !f.Full && g.pending != nil && g.pending.size() >= max(g.whole, replayLimit) {
+		if !waited && g.counters != nil {
+			g.counters.backlog.Add(1)
+			waited = true
+		}
 		if g.space == nil {
 			g.space = make(chan struct{})
 		}
@@ -118,7 +124,9 @@ func (g *FrameGate) refreshPendingLocked() {
 		waiting -= g.whole
 	}
 	if waiting > max(g.whole, gateBudget) {
-		g.requestRefreshLocked(g.refresh)
+		if g.requestRefreshLocked(g.refresh) && g.counters != nil {
+			g.counters.refresh.Add(1)
+		}
 	}
 }
 

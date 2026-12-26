@@ -1083,9 +1083,9 @@ func startOutboxManager(t *testing.T, h *outboxHub, out OutboxStore, ext ...Exte
 	if len(ext) > 0 {
 		o.Extensions = ext[0]
 	}
-	b := NewBusHub(o)
+	b, store := NewBusHub(o), &memStore{}
 	b.client.MaxBackoff = 100 * time.Millisecond
-	svc := New(Options{Hub: b, Store: func() Store { return &memStore{} }, Logf: testLogf(t)})
+	svc := New(Options{Hub: b, Store: func() Store { return store }, Logf: testLogf(t)})
 	ctx, cancel := context.WithCancel(context.Background())
 	served := make(chan error, 1)
 	go func() { served <- b.Serve(ctx, svc) }()

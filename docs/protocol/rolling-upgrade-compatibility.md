@@ -4,18 +4,27 @@
 
 ## Client protocol 2 (#30273)
 
-`client_protocol = 2` means the client no longer depends on the legacy `todos_v2`, `integrations_v2` or
-`settings_v2` wire fields. It handles runtime admission refusals and asks for confirmation before a Hub upgrade
-that would disconnect clients. Web, Android, HarmonyOS, iOS and native macOS all advertise protocol 2.
-The Apple declarations are in [RequestClientMetadata.swift](../../apple/Shared/RequestClientMetadata.swift)
-and [HubCompatibility.swift](../../apple/Mac/Sources/PersonaMacKit/HubCompatibility.swift).
+The [Hub policy](../../server/internal/proto/features_protocol.go) advertises `Protocol = 1` and requires
+`MinClientProtocol = 2`. [App admission](../../server/internal/upgrade/hub_checks.go) rejects a client
+that declares protocol 1 or omits either `client_protocol` or `min_hub_protocol`. For these clients,
+[the Hub](../../server/internal/hub/http.go) returns `409 app_too_old` on ordinary HTTP requests subject to admission.
+On the app WebSocket it sends a rejection hello and error, then closes with a policy violation.
+Recovery routes and Link connections have separate admission rules.
 
-`min_hub_protocol = 1` keeps these clients compatible with an N-1 Hub. The Hub still advertises `Protocol = 1`.
-The verified stable bridge `v0.20.0` carries protocol 2 on all five clients; the release that retires the legacy
-server shells therefore sets `MinClientProtocol = 2` and pins `recommended_bridge` to `v0.20.0`. A client that
-declares protocol 1 or omits the declaration is refused with `409 app_too_old`; protocol 2 is admitted. The
-database read/write generation floors and cutover declarations are unchanged and must not be raised in the same
-release.
+Protocol 2 meets the floor. It removed the dependency on the legacy `todos_v2`, `integrations_v2` and
+`settings_v2` fields and introduced admission handling and confirmation before a disconnecting Hub upgrade.
+
+The current clients declare `client_protocol = 3` and `min_hub_protocol = 1`. Check the declarations in
+[Web](../../web/src/lib/early-contract.ts),
+[Android](../../android/core/contracts/src/main/kotlin/persona/core/contracts/api/HubNotice.kt),
+[HarmonyOS](../../harmony/entry/src/main/ets/core/HubCompat.ts),
+[iOS](../../apple/Shared/RequestClientMetadata.swift) and
+[native macOS](../../apple/Mac/Sources/PersonaMacKit/HubCompatibility.swift).
+
+The [recommended bridge](../../server/internal/upgrade/candidate.go) remains `v0.20.0`. That stable release
+carries protocol 2 on all five clients. The [release policy](../../server/internal/upgrade/release_policy.go)
+forbids raising a client minimum in the same release as a higher database read or write minimum or a stricter
+cutover requirement.
 
 ## Retirement checks
 
@@ -29,8 +38,8 @@ UPGRADE_AUDIT_MIN_CLIENT=2 go test -count=1 -v ./internal/upgrade -run '^TestRet
 go test -count=1 ./internal/upgrade -run '^TestRetirementGuards$'
 ```
 
-The second command forecasts a higher minimum. Both checks enforce the compiled policy. A protocol 2
-forecast still requires a verified stable bridge, five-client coverage and evidence for historical versions
+The second command explicitly sets the [read-only forecast](../../server/internal/upgrade/retirement_test.go)
+to 2, which matches the current minimum. A protocol 2 forecast requires a verified stable bridge, five-client coverage and evidence for historical versions
 and external consumers. The two `expected_*` write checks also depend on their respective flag retirements.
 Keep the six `todos_v2_*` preferences, channel revision checks, saved Labs values and rollback decoding
 under `keep`. A provider can specify a Go type, field and exact count to distinguish a response from storage.
@@ -425,6 +434,19 @@ run under the unpacked original name, so the security boundary is unchanged.
 Registration and historical recognition are separate: transcript readers, task completion and supervision folding
 continue accepting `mcp__persona__*` and `mcp__jarvis__*` forever. Extension namespaces and their permission rules are
 unchanged. Guest allow lists remain restricted to their configured tools; namespace selection grants no extra tools.
+
+### Rewinds stored with the session (#40310)
+
+The session-state row gains `pending_rewind_anchor`, `pending_rewind_cut_uuid`, `pending_rewind_reset`, `pending_rewind_cut`, `rewind_cuts`
+and `rewind_held`, kept in the session's existing settings value: no table changes. A manager that stores them answers `state.load` with
+`keeps_rewinds: true`.
+
+| Mix | What happens |
+|---|---|
+| New node, older manager | The manager drops the fields, so a restarted node would show the rewound turns again and lose the messages that wait to go in again. The node therefore does not offer `rewind_any_point`, refuses the preview, takes only the owner's own messages as a target and does not stop a running turn. A pending rewind to one's own message is still forgotten when the node restarts before the next message, as before. |
+| Older node, new manager | The manager stores the fields the node sends. An older node that knows none of them leaves them out, which clears them: it cannot apply them, and a stale rewind must not come back later. |
+| Older node (from before `report_cut`), new manager | Its answer names only the point it cut at, or nothing. The branch begins at that point, or at the one asked for, and may miss the last lines of a turn that was stopped. |
+| Manager upgraded while the node stays connected | The node asks for `state.load` on the new connection and offers `rewind_any_point` from then on; what it still holds in memory is stored with its next `state.put`. |
 
 ### Agent third-party MCP exposure rollout (#29958)
 

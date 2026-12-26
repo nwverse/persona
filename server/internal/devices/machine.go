@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -128,6 +129,8 @@ type Machine struct {
 	lists               proto.SessionListDecoder // decodes the node's lists, only the sessions whose bytes changed (onEvent)
 	listBase            listBase                 // the node's last list as it wrote it: what its sessions.patch applies to
 	sessionRevision     uint64                   // advanced by sessions.changed, independent of node transcript revisions
+	deltaRevision       uint64                   // advanced on every mutation to m.sessions, separate from sessionRevision
+	deltaRing           [8]SessionDelta          // recent per-revision deltas indexed by deltaRevision % len(deltaRing), under mu
 	sessionListSeq      uint64                   // allocated in sessions.list request order
 	appliedListSeq      uint64                   // greatest request sequence accepted into sessions
 	sessionsUnforwarded bool                     // an accepted sessions.list response still needs a forwarding pass
@@ -1204,10 +1207,30 @@ func (m *Machine) forgetSeqLocked(id string) {
 
 // setSessionsEvent installs a sessions.changed list with its reported completeness without marking initial sessions.list done.
 func (m *Machine) setSessionsEvent(list []proto.Session, complete bool) bool {
-	return m.setSessionsState(list, false, complete)
+	return m.setSessionsStateDelta(list, false, complete, SessionDelta{full: true})
+}
+
+func (m *Machine) setSessionsPatchEvent(list []proto.Session, complete bool, delta SessionDelta) bool {
+	return m.setSessionsStateDelta(list, false, complete, delta)
 }
 
 func (m *Machine) setSessionsState(list []proto.Session, markInitial, complete bool) bool {
+	return m.setSessionsStateDelta(list, markInitial, complete, SessionDelta{full: true})
+}
+
+// recordDeltaLocked advances deltaRevision and stores delta in the ring buffer (m.mu held).
+// Every code path that mutates m.sessions must call recordDeltaLocked so SessionDeltaSince never misses a change.
+func (m *Machine) recordDeltaLocked(delta SessionDelta) {
+	m.deltaRevision++
+	if delta.full {
+		delta = SessionDelta{revision: m.deltaRevision, full: true}
+	} else {
+		delta.revision = m.deltaRevision
+	}
+	m.deltaRing[m.deltaRevision%uint64(len(m.deltaRing))] = delta
+}
+
+func (m *Machine) setSessionsStateDelta(list []proto.Session, markInitial, complete bool, delta SessionDelta) bool {
 	m.takeRows(list)
 	m.mu.Lock()
 	annotated, fences := m.reconcileRouteLeasesLocked(list)
@@ -1218,12 +1241,76 @@ func (m *Machine) setSessionsState(list []proto.Session, markInitial, complete b
 	}
 	m.sessionsComplete = complete
 	m.sessionRevision++
+	if !complete || annotated || delta.full {
+		m.recordDeltaLocked(SessionDelta{full: true})
+	} else {
+		m.recordDeltaLocked(delta)
+	}
 	m.sessionsUnforwarded = false
 	m.lastSeen = time.Now().UTC()
 	m.mu.Unlock()
+	m.d.bumpSessionsSeq()
 	m.lanes.observeSessions(list)
 	m.sendRouteFences(fences)
 	return annotated
+}
+
+// sessionDeltaSince returns the merged SessionDelta from sinceRev+1 through the machine's current deltaRevision.
+// When too many updates elapsed, or any intermediate update was a full snapshot, full is set to true.
+func (m *Machine) sessionDeltaSince(sinceRev uint64) SessionDelta {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur := m.deltaRevision
+	if cur == 0 || sinceRev == 0 || sinceRev > cur || cur-sinceRev > uint64(len(m.deltaRing)) {
+		return SessionDelta{revision: cur, full: true}
+	}
+	if sinceRev == cur {
+		return SessionDelta{revision: cur}
+	}
+	if cur == sinceRev+1 {
+		d := m.deltaRing[cur%uint64(len(m.deltaRing))]
+		if d.revision != cur || d.full {
+			return SessionDelta{revision: cur, full: true}
+		}
+		return SessionDelta{
+			revision:     cur,
+			changed:      maps.Clone(d.changed),
+			removed:      maps.Clone(d.removed),
+			orderChanged: d.orderChanged,
+		}
+	}
+	merged := SessionDelta{revision: cur}
+	for rev := sinceRev + 1; rev <= cur; rev++ {
+		d := m.deltaRing[rev%uint64(len(m.deltaRing))]
+		if d.revision != rev || d.full {
+			return SessionDelta{revision: cur, full: true}
+		}
+		if d.orderChanged {
+			merged.orderChanged = true
+		}
+		for id := range d.removed {
+			if merged.changed != nil {
+				delete(merged.changed, id)
+			}
+			if merged.removed == nil {
+				merged.removed = make(map[string]struct{}, len(d.removed))
+			}
+			merged.removed[id] = struct{}{}
+		}
+		for id := range d.changed {
+			if merged.removed != nil {
+				delete(merged.removed, id)
+			}
+			if merged.changed == nil {
+				merged.changed = make(map[string]struct{}, len(d.changed))
+			}
+			merged.changed[id] = struct{}{}
+		}
+	}
+	if len(m.sessions) > 0 && len(merged.changed)*2 >= len(m.sessions) {
+		return SessionDelta{revision: cur, full: true}
+	}
+	return merged
 }
 
 // takeRows makes a node's listed rows the manager's, in place, before they are kept: on this machine, and each title
@@ -1345,9 +1432,10 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 	}
 	var patchedList []proto.Session
 	var patchedRaws []string
+	var patchedDelta SessionDelta
 	patched := false
 	if event == nodeproto.EventSessionsPatch { // the rows that changed: taken as the whole list they make (session_list_patch.go)
-		full, list, raws, ask := m.listBase.apply(params)
+		full, list, raws, delta, ask := m.listBase.apply(params)
 		if full == nil {
 			if ask {
 				m.d.logf("[%s] a sessions.patch did not apply to the last list: asking the node for its whole list", m.cfg.ID)
@@ -1355,7 +1443,7 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 			}
 			return
 		}
-		event, params, patched, patchedList, patchedRaws = "sessions.changed", full, true, list, raws
+		event, params, patched, patchedList, patchedRaws, patchedDelta = "sessions.changed", full, true, list, raws, delta
 	}
 	m.noteClosed(event, params)
 	switch event {
@@ -1394,7 +1482,13 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 			} else {
 				m.listBase.take(list, raws, patched)
 			}
-			if m.setSessionsEvent(list, !incomplete) {
+			var annotated bool
+			if patched && !incomplete {
+				annotated = m.setSessionsPatchEvent(list, true, patchedDelta)
+			} else {
+				annotated = m.setSessionsEvent(list, !incomplete)
+			}
+			if annotated {
 				if raw, err := json.Marshal(sessionEventPayload(list, !incomplete)); err == nil {
 					params = raw
 				}
@@ -1408,12 +1502,23 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 		}
 		if json.Unmarshal(params, &p) == nil {
 			m.mu.Lock()
+			var changed map[string]struct{}
 			for i := range m.sessions {
-				if r, ok := p.Revs[m.sessions[i].SessionID]; ok {
+				if r, ok := p.Revs[m.sessions[i].SessionID]; ok && m.sessions[i].Rev != r {
 					m.sessions[i].Rev = r
+					if changed == nil {
+						changed = make(map[string]struct{}, len(p.Revs))
+					}
+					changed[m.sessions[i].SessionID] = struct{}{}
 				}
 			}
+			if len(changed) > 0 {
+				m.recordDeltaLocked(SessionDelta{changed: changed})
+			}
 			m.mu.Unlock()
+			if len(changed) > 0 {
+				m.d.bumpSessionsSeq()
+			}
 		}
 	case "session.items":
 		var p struct {
@@ -1591,7 +1696,7 @@ func (m *Machine) onRequest(ctx context.Context, method string, params json.RawM
 		if slErr != nil {
 			return nil, slErr
 		}
-		answer := map[string]any{"sessions": out, "stop_loss": slSnap}
+		answer := map[string]any{"sessions": out, "stop_loss": slSnap, "keeps_rewinds": true}
 		var request struct {
 			AgyIdleQuotas bool `json:"agy_idle_quotas"`
 		}

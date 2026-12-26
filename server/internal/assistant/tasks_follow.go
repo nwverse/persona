@@ -852,12 +852,12 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 	// Reserve first: resumed-work idle retraction may wait on the turn ledger, and a look must be able to observe this
 	// receipt while that ledger is held. The task's other work still happens before its receipt is written.
 	if missedStart {
-		started, ok := startMissedTurn(ctx, s, t.ID, last.Loop != nil || last.GoalTurn() || nativeLoopStart(items).NativeLoopID != "", items, last, reserved)
+		started, next, ok := startMissedTurn(ctx, s, t.ID, last.Loop != nil || last.GoalTurn() || nativeLoopStart(items).NativeLoopID != "", items, last, reserved)
 		if !ok {
 			s.releaseReceiptOnly(t.ID, reserved)
 			return settleRefused
 		}
-		t, _ = s.todoNow(t.ID)
+		t = next
 		s.tasks.mu.Lock()
 		if since, worked = s.tasks.working[t.ID]; reserved.Before(started) && s.tasks.receipted[t.ID].Equal(started) {
 			reserved = started
@@ -1076,8 +1076,8 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 	// A paged reply may have lost its tail (the file lines and the closeout are there): read the whole item.
 	text = s.taskAnswer(cctx, last.MachineID, last.SessionID, items, text)
 	current, ok := s.todoNow(t.ID)
-	if !ok || current.Cancelled() || current.AgentAborted(machine, sid) {
-		s.logf("task %s: cancelled or agent %s/%s aborted: not issuing done receipt", t.ID, machine, sid)
+	if !ok || current.Cancelled() || current.AgentAborted(machine, sid) || missedStart && named && t.Supervision != nil && current.Supervision != nil && !roundbind.SameReviewTimes(current.Supervision.Reviews, t.Supervision.Reviews, func(r TaskReview) time.Time { return r.At }) {
+		s.logf("task %s: cancelled, reviewed, or agent %s/%s aborted: not issuing done receipt", t.ID, machine, sid)
 		return settleRefused
 	}
 	fire := nativeLoopStart(items)
@@ -1498,6 +1498,7 @@ func (s *Service) routeToTaskAs(ctx context.Context, conversation, todoID, text,
 			s.endTaskStart(todoID, st, proto.Session{})
 			return FeedItem{}, agentUnavailable("assistant-tasks.route_no_agent")
 		}
+		chosen := false // the owner chose the engine that goes on, and nothing of the stopped Agent came up again
 		if ownerAnswer && (relay != "" || guard != nil) {
 			owner, _ := ownerAnswerContext(ctx)
 			owner.relay, owner.answer = relay, answer
@@ -1514,10 +1515,12 @@ func (s *Service) routeToTaskAs(ctx context.Context, conversation, todoID, text,
 			// A definite refusal started nothing. Record why before the original fallback: a decision answer goes to
 			// its supervisor; verification feedback may start a successor below.
 			s.noteAnswerTakeover(ctx, conversation, todoID, last, resumeErr)
+			runtime, _ := ctx.Value(successorRuntimeKey{}).(string)
+			chosen = runtime != "" && stoppedAgent(last) && agentdelivery.NothingResumed(resumeErr)
 		}
-		if relay != "" || agentdelivery.HasDecisionProbe(ctx) {
-			// A decision answer never starts a successor on its own. Without a handoff already starting, it is
-			// recorded for the supervisor instead.
+		if relay != "" || !chosen && agentdelivery.HasDecisionProbe(ctx) {
+			// A decision answer never starts a successor on its own, only the one the owner chose. Without a handoff
+			// already starting, it is recorded for the supervisor instead.
 			s.endTaskStart(todoID, st, proto.Session{})
 			return FeedItem{}, agentUnavailable("assistant-tasks.route_agents_stopped")
 		}
@@ -1537,7 +1540,7 @@ func (s *Service) routeToTaskAs(ctx context.Context, conversation, todoID, text,
 		}
 		s.endTaskStart(todoID, st, started)
 		if err != nil {
-			return FeedItem{}, err
+			return FeedItem{}, agentdelivery.SuccessorStarted(ctx, err)
 		}
 		it, err := s.appendFeed(ctx, conversation, feedRouted, todoID, taskapp.RoutedSuccessorBody(text, started))
 		if err != nil { // the new agent has the text as its first message
@@ -1672,8 +1675,7 @@ func (s *Service) sendToTaskAgent(ctx context.Context, conversation, todoID stri
 	}
 	_, ownerAns := ownerAnswerContext(ctx)
 	if (ownerAns || devicewire.IsOwnerAnswer(ctx)) && s.autonomyEngine().DetectExternalDataTurn(text, nil, false) == "" {
-		s.autonomyEngine().ClearSessionContentTaint(s.canonical(c.MachineID), c.SessionID, time.Now())
-		s.autonomyEngine().AttachOwnerClearParam(params, text)
+		s.autonomyEngine().PrepareOwnerSend(s.canonical(c.MachineID), c.SessionID, clientMsgID, text, params, time.Now())
 	} else {
 		todo, _ := s.todoNow(todoID)
 		s.autonomyEngine().PutContentTaint(params, s.autonomyEngine().PropagateTaskTaint(ctx, "", conversation, todo.InboxItem, "", text, time.Now()))

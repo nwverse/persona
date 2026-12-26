@@ -13,10 +13,10 @@ import (
 )
 
 const (
-	// DefaultIdleMaxConcurrent bounds how many automatic idle compactions can run
+	// defaultIdleMaxConcurrent bounds how many automatic idle compactions can run
 	// concurrently across a node so a cold start or periodic sweep does not spawn
 	// an unbounded storm of Antigravity ACP workers at once.
-	DefaultIdleMaxConcurrent = 2
+	defaultIdleMaxConcurrent = 2
 
 	agyIdleAgentName = "agy"
 	agyIdleRuntimeID = "agy"
@@ -307,7 +307,7 @@ type idleAdopt struct {
 type IdleCompactor struct {
 	mu            sync.Mutex
 	nowFn         func() time.Time
-	maxConcurrent int // <= 0 uses DefaultIdleMaxConcurrent
+	maxConcurrent int // <= 0 uses defaultIdleMaxConcurrent
 	inFlight      int
 	attemptSeq    uint64
 	sessions      map[string]*idleSession
@@ -340,7 +340,7 @@ func (c *IdleCompactor) Now() time.Time {
 
 // SetMaxConcurrent overrides the maximum number of concurrent automatic idle
 // compactions for this compactor. Non-positive values restore
-// DefaultIdleMaxConcurrent.
+// defaultIdleMaxConcurrent.
 func (c *IdleCompactor) SetMaxConcurrent(limit int) {
 	c.mu.Lock()
 	c.maxConcurrent = limit
@@ -359,7 +359,7 @@ func (c *IdleCompactor) maxConcurrentLocked() int {
 	if c.maxConcurrent > 0 {
 		return c.maxConcurrent
 	}
-	return DefaultIdleMaxConcurrent
+	return defaultIdleMaxConcurrent
 }
 
 // InFlight returns the number of concurrency slots currently held.
@@ -490,7 +490,7 @@ func (c *IdleCompactor) SessionSafe(host IdleCompactHost, h IdleHost, row proto.
 // UpdateState records one observation of row. settled reports that it began a
 // safe-idle period on a session already observed: the end of a turn (or of
 // whatever kept the session busy) that this node saw happen.
-func (c *IdleCompactor) UpdateState(host IdleCompactHost, h IdleHost, row proto.Session, safe bool, limits IdleThresholds, now time.Time) (idleSince time.Time, settled bool) {
+func (c *IdleCompactor) updateState(host IdleCompactHost, h IdleHost, row proto.Session, safe bool, limits IdleThresholds, now time.Time) (idleSince time.Time, settled bool) {
 	markers := host.PersistedMarkers(row.SessionID)
 	var clearPersisted, clearCompacted bool
 
@@ -537,7 +537,7 @@ func applyObservationLocked(st *idleSession, known bool, markers IdlePersistedMa
 			tokenThreshold = min(tokenThreshold, limits.warmTokens)
 		}
 	}
-	if st.explicit && (st.attemptToken != 0 || PreInputDue(int(row.ContextTokens), int(row.ContextWindow))) {
+	if st.explicit && (st.attemptToken != 0 || preInputDue(int(row.ContextTokens), int(row.ContextWindow))) {
 		// A small model can be full below the automatic idle threshold.
 		tokenThreshold = 0
 	}
@@ -677,7 +677,7 @@ func (c *IdleCompactor) beginAttempt(host IdleCompactHost, h IdleHost, id string
 // RecordSuccess applies a successful compaction result, rolling back on a stale
 // owner or advancing and persisting the compacted row watermark for the active
 // owner.
-func (c *IdleCompactor) RecordSuccess(host IdleCompactHost, h IdleHost, id string, attempt IdleAttempt, rowUpdatedAt time.Time) {
+func (c *IdleCompactor) recordSuccess(host IdleCompactHost, h IdleHost, id string, attempt IdleAttempt, rowUpdatedAt time.Time) {
 	staleOwner := hostClosed(h) || !ownsSession(host, id, h)
 	quotaFinish(host, attempt.quota, id, c.Now(), !staleOwner, false)
 	watermark := rowUpdatedAt
@@ -716,7 +716,7 @@ func (c *IdleCompactor) RecordSuccess(host IdleCompactHost, h IdleHost, id strin
 // cleanly; permanent unreadable failures latch and persist uncompactable;
 // quota/probe failures defer to the account cooldown; transient failures
 // advance exponential session backoff.
-func (c *IdleCompactor) RecordFailure(host IdleCompactHost, h IdleHost, id string, now time.Time, attempt IdleAttempt, permanent, quota bool, rowUpdatedAt time.Time) {
+func (c *IdleCompactor) recordFailure(host IdleCompactHost, h IdleHost, id string, now time.Time, attempt IdleAttempt, permanent, quota bool, rowUpdatedAt time.Time) {
 	staleOwner := hostClosed(h) || !ownsSession(host, id, h)
 	quotaFinish(host, attempt.quota, id, now, false, quota && !staleOwner)
 	probe := attempt.quota != nil && attempt.quota.IsProbe()
@@ -760,11 +760,11 @@ func (c *IdleCompactor) RecordFailure(host IdleCompactHost, h IdleHost, id strin
 // A rejected send and a later settlement must drive the same retry policy.
 func (c *IdleCompactor) completeAttempt(host IdleCompactHost, h IdleHost, id string, rowUpdatedAt time.Time, attempt IdleAttempt, err error, trigger string) {
 	if err == nil {
-		c.RecordSuccess(host, h, id, attempt, rowUpdatedAt)
+		c.recordSuccess(host, h, id, attempt, rowUpdatedAt)
 		return
 	}
 	permanent := UnreadableError(err)
-	c.RecordFailure(host, h, id, c.Now(), attempt, permanent, QuotaFailure(err), rowUpdatedAt)
+	c.recordFailure(host, h, id, c.Now(), attempt, permanent, QuotaFailure(err), rowUpdatedAt)
 	if permanent {
 		host.Logf("agy %s: %s auto-compact skipped until activity (unreadable session): %v", id, trigger, err)
 	} else {
@@ -785,7 +785,7 @@ func (c *IdleCompactor) Ready(host IdleCompactHost, h IdleHost, row proto.Sessio
 	if policy.skipIdleBackstop && proactive && !warm {
 		return IdleMatch{}
 	}
-	maxAge := MaxIdleAge(policy.thresholds.IdleMinutes)
+	maxAge := maxIdleAge(policy.thresholds.IdleMinutes)
 	// Skip dormant sessions (or rows with unknown last activity) before running disk I/O in
 	// SessionSafe on every periodic sweep. Pre-input compaction (proactive == false)
 	// still runs when the session is explicitly woken by a new message.
@@ -807,7 +807,7 @@ func (c *IdleCompactor) Ready(host IdleCompactHost, h IdleHost, row proto.Sessio
 	if h.Closed() || !ownsSession(host, row.SessionID, h) {
 		return IdleMatch{}
 	}
-	idleSince, _ := c.UpdateState(host, h, row, safe, policy, now)
+	idleSince, _ := c.updateState(host, h, row, safe, policy, now)
 	if !safe || idleSince.IsZero() {
 		return IdleMatch{}
 	}
@@ -870,7 +870,7 @@ func (c *IdleCompactor) ObserveSessions(host IdleCompactHost, h IdleHost, list [
 			continue
 		}
 		// A turn that ended at or above the soft window compacts now, not before the next input (#35565).
-		if _, settled := c.UpdateState(host, h, row, safe, thresholds, now); settled && thresholds.thresholds.Enabled && thresholds.assistant &&
+		if _, settled := c.updateState(host, h, row, safe, thresholds, now); settled && thresholds.thresholds.Enabled && thresholds.assistant &&
 			WarmDue(thresholds.warmTokens, int(row.ContextTokens), 0, row.UpdatedAt, now, true) {
 			ended = append(ended, row.SessionID)
 		}
@@ -949,7 +949,9 @@ func (c *IdleCompactor) RunCompaction(ctx context.Context, host IdleCompactHost,
 		c.completeAttempt(host, h, id, rowUpdatedAt, attempt, err, "idle")
 		return
 	}
-	host.Logf("agy %s: idle %s with %d tokens (>= %d), auto-compacting", id, match.idleFor.Round(time.Second), row.ContextTokens, match.threshold)
+	host.Logf("agy %s: idle %s with %d tokens (>= %d), auto-compacting warm=%t warm_window_expired=%t",
+		id, match.idleFor.Round(time.Second), row.ContextTokens, match.threshold, match.warm,
+		!match.warm && now.Sub(row.UpdatedAt) > WarmCompactMaxAge)
 	handOffSlot = true
 	go func() {
 		defer c.ReleaseSlot()
@@ -973,7 +975,7 @@ func (c *IdleCompactor) compactAtTurnEnd(ctx context.Context, host IdleCompactHo
 // compaction in flight, for example one the idle sweep started right before
 // this input. A warm compaction started at a turn's end does not hold input
 // unless the context is close to the hard limit.
-func (c *IdleCompactor) AwaitSilentCompaction(ctx context.Context, host IdleCompactHost, h IdleHost, id string) error {
+func (c *IdleCompactor) awaitSilentCompaction(ctx context.Context, host IdleCompactHost, h IdleHost, id string) error {
 	active := host.ActiveCompaction(id)
 	if active == nil || !active.Silent() {
 		return nil
@@ -983,7 +985,7 @@ func (c *IdleCompactor) AwaitSilentCompaction(ctx context.Context, host IdleComp
 	warm := st != nil && st.attemptToken != 0 && st.warmAttempt
 	c.mu.Unlock()
 	if h != nil {
-		if row, _ := h.Row(id); warm && !PreInputDue(int(row.ContextTokens), host.HardLimit(row)) {
+		if row, _ := h.Row(id); warm && !preInputDue(int(row.ContextTokens), host.HardLimit(row)) {
 			return nil
 		}
 	}
@@ -1001,10 +1003,10 @@ func (c *IdleCompactor) AwaitSilentCompaction(ctx context.Context, host IdleComp
 // close to its model's hard limit—is compacted before delivering new input.
 // Failures are logged and never block delivering the caller's message.
 func (c *IdleCompactor) CompactBeforeInput(ctx context.Context, host IdleCompactHost, h IdleHost, id, text string, images []proto.Image, isAssistant, lockHeld bool) error {
-	if h == nil || h.Agent() != agyIdleAgentName || id == "" || (strings.TrimSpace(text) == "" && len(images) == 0) || SkipPreInputCommand(text, len(images)) {
+	if h == nil || h.Agent() != agyIdleAgentName || id == "" || (strings.TrimSpace(text) == "" && len(images) == 0) || skipPreInputCommand(text, len(images)) {
 		return nil
 	}
-	if err := c.AwaitSilentCompaction(ctx, host, h, id); err != nil {
+	if err := c.awaitSilentCompaction(ctx, host, h, id); err != nil {
 		return err
 	}
 	if !lockHeld {
@@ -1013,7 +1015,7 @@ func (c *IdleCompactor) CompactBeforeInput(ctx context.Context, host IdleCompact
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err := c.AwaitSilentCompaction(ctx, host, h, id); err != nil {
+		if err := c.awaitSilentCompaction(ctx, host, h, id); err != nil {
 			return err
 		}
 	}
@@ -1059,7 +1061,7 @@ func (c *IdleCompactor) CompactIdleTask(ctx context.Context, host IdleCompactHos
 	if !ok || !live() || !c.EligibleExplicitCompact(host, h, row) {
 		return "", host.CompactFailed(ctx, "a running, idle local task is required")
 	}
-	if !PreInputDue(int(row.ContextTokens), host.HardLimit(row)) {
+	if !preInputDue(int(row.ContextTokens), host.HardLimit(row)) {
 		return "", nil
 	}
 

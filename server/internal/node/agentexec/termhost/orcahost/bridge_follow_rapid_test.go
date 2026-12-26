@@ -93,7 +93,10 @@ func (m *liveModel) writes(r *pagedReply, at int) {
 		}
 		at -= len(line.text) + 1
 	}
-	r.row.name = strings.Join(words, "\n")
+	r.row.kind, r.row.name = "pages", strings.Join(words, "\n")
+	if r.row.name == "NO_REPLY" { // whole, and all there is: until then its first letters are words
+		r.row.kind, r.row.name = "quiet end", ""
+	}
 	b := said("assistant", r.text()[:r.at])
 	if r.row.place > 0 {
 		r.row.late = r.row.late || m.questions >= r.row.asked+2
@@ -107,7 +110,11 @@ func (m *liveModel) writes(r *pagedReply, at int) {
 func (m *liveModel) replies(t *rapid.T) {
 	if m.paged == nil {
 		r := &pagedReply{row: &modelRow{id: m.next("paged"), kind: "pages"}}
-		for range rapid.IntRange(1, 4).Draw(t, "lines") {
+		lines := rapid.IntRange(0, 4).Draw(t, "lines")
+		if lines == 0 { // nothing to say
+			r.lines = []visualLine{{text: "NO_REPLY"}}
+		}
+		for range lines {
 			line := visualLine{text: m.next("words")}
 			if rapid.IntRange(0, 2).Draw(t, "page") > 0 {
 				line.page = m.next("p") + ".html"

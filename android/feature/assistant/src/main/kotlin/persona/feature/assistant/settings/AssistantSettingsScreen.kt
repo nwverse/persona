@@ -272,6 +272,7 @@ private fun AssistantSettingsDetails(
             scope.launch { val _ = controller.setAcceptLandingGuard(guard, on, expectedOwner = owner) }
         },
         onWorkspacePreference = { pref -> scope.launch { val _ = controller.setTaskWorkspacePreference(pref) } },
+        onReplyWakeDefault = { mode -> scope.launch { val _ = controller.setAgentReplyWakeDefault(mode) } },
         onTaskLessons = { on -> scope.launch { val _ = controller.setTaskLessons(on, expectedOwner = owner) } },
         onAgentTasks = { on -> scope.launch { val _ = controller.setAgentTasks(on) } },
         onWaitUntil = { on -> scope.launch { val _ = controller.setWaitUntil(on) } },

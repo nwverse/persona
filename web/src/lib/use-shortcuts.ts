@@ -63,10 +63,29 @@ export function invalidateOverviewPanel(mid: string, sid: string) {
 /** The narrow layout's sidebar drawer's label (App.tsx): a modal dialog the page's shortcuts don't stand aside for. */
 export const SIDEBAR_LABEL = t("lib-use-shortcuts.sidebar");
 
-/** A dialog or the palette is open: the shortcuts that act on the page stand aside. */
-export function overlayOpen(doc: Pick<Document, "querySelector"> = document): boolean {
-  return Boolean(doc.querySelector(`[data-shortcut-layer], [role="dialog"][aria-modal="true"]:not([aria-label=${JSON.stringify(SIDEBAR_LABEL)}])`));
+/** What stands over the page for the shortcut dispatcher: the sidebar drawer is exempt from overlay gating (as
+ *  before); the narrow side panel is a modal overlay that only its own panel/sidebar toggle commands may act on; a
+ *  palette, another modal dialog or a menu over the panel blocks every command without `overlay: true`. */
+export type OverlayState = "none" | "drawer" | "panel" | "blocked";
+
+const openOverlay = (el: Element) => !el.closest("[data-closing], [inert]");
+
+export function overlayState(doc: Pick<Document, "querySelector" | "querySelectorAll"> = document): OverlayState {
+  if (doc.querySelector("[data-shortcut-layer]")) return "blocked";
+  const modals = [...doc.querySelectorAll('[role="dialog"][aria-modal="true"]')].filter(openOverlay);
+  const panels = modals.filter((el) => el.matches("aside[data-side-panel]"));
+  const others = modals.filter((el) => !el.matches("aside[data-side-panel]") && el.getAttribute("aria-label") !== SIDEBAR_LABEL);
+  if (others.length) return "blocked";
+  if (!panels.length) return modals.length ? "drawer" : "none";
+  if (panels.length !== 1) return "blocked";
+  // A menu, alertdialog or native dialog above the panel blocks even the panel's own toggles.
+  if ([...doc.querySelectorAll('[role="menu"], [role="alertdialog"], dialog[open]')].some(openOverlay)) return "blocked";
+  return "panel";
 }
+
+/** Commands that still run while the narrow side panel is the active modal overlay: Mod+B closes it, Mod+Alt+B
+ *  hands off to the drawer. Everything else waits for the panel to close, as over any other modal. */
+const PANEL_OVERLAY_EXEMPT = ["right-panel", "left-sidebar"] as const;
 
 const visible = (el: Element) => el.getClientRects().length > 0 && !el.closest("[inert]") && getComputedStyle(el).visibility !== "hidden";
 const enabledInput = (el: HTMLElement) => !el.matches(":disabled,[aria-disabled=true]") && !el.closest("fieldset:disabled") && visible(el);
@@ -187,7 +206,13 @@ export function useShortcuts(ctx: ShortcutContext) {
       if (!to) return false;
       navigate(withWorkView(to, inWorkView(at.current.route)));
     }
-    const key = (e: KeyboardEvent) => void dispatchKey(e, { overlay: overlayOpen() });
+    const key = (e: KeyboardEvent) => {
+      const state = overlayState();
+      void dispatchKey(e, {
+        overlay: state !== "none" && state !== "drawer",
+        overlayExempt: state === "panel" ? PANEL_OVERLAY_EXEMPT : undefined,
+      });
+    };
     addEventListener("keydown", key);
     return () => {
       removeEventListener("keydown", key);
