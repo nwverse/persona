@@ -81,9 +81,46 @@ export function selectPrimarySeries(metricBoard: OkrMetricBoard): OkrSeriesState
   return primary ?? metricBoard.series[0] ?? null;
 }
 
+/**
+ * Returns true only when the series carries a real current measurement rather than an absent
+ * value (or a legacy server's baseline/zero fallback when no comparable current observation exists).
+ */
+export function hasOkrCurrentMeasurement(seriesState: OkrSeriesState | null): boolean {
+  if (!seriesState) return false;
+  if (seriesState.current == null || !Number.isFinite(seriesState.current)) return false;
+  if (seriesState.measurement_trust === "missing") return false;
+  if (seriesState.target_status === "no_measurement" || seriesState.target_status === "no_baseline") {
+    return false;
+  }
+  if (
+    (seriesState.measurement_trust === "untrusted" ||
+      seriesState.measurement_trust === "definition_changed") &&
+    !seriesState.current_observation_id &&
+    (seriesState.recent_entries?.length ?? 0) === 0
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Returns true when the metric/series has a configured baseline, a recorded baseline observation,
+ * or a settled current measurement (otherwise baseline 0 is an uninitialized fallback).
+ */
+export function hasOkrBaselineValue(
+  metric: OkrMetricSpec,
+  seriesState: OkrSeriesState | null,
+): boolean {
+  if (!seriesState) return metric.baseline !== undefined && Number.isFinite(metric.baseline);
+  if (seriesState.target_status === "no_baseline") return false;
+  if (metric.baseline !== undefined && Number.isFinite(metric.baseline)) return true;
+  if (seriesState.baseline_observation_id) return true;
+  return hasOkrCurrentMeasurement(seriesState);
+}
+
 /** Formats a numeric metric value cleanly with its unit (handles %, ms, MB, LOC, ratios). */
-export function formatOkrValue(value: number, unit?: string): string {
-  if (!Number.isFinite(value)) return "—";
+export function formatOkrValue(value: number | null | undefined, unit?: string): string {
+  if (value == null || !Number.isFinite(value)) return "—";
   const abs = Math.abs(value);
   const maxFrac = abs >= 100 || Number.isInteger(value) ? 0 : abs >= 10 ? 1 : 2;
   const formatted = formatNumber(value, { maximumFractionDigits: maxFrac });
@@ -93,8 +130,8 @@ export function formatOkrValue(value: number, unit?: string): string {
 }
 
 /** Formats a signed delta with explicit + / − sign (Unicode minus for crisp typography). */
-export function formatOkrDelta(delta: number, unit?: string): string {
-  if (!Number.isFinite(delta)) return "—";
+export function formatOkrDelta(delta: number | null | undefined, unit?: string): string {
+  if (delta == null || !Number.isFinite(delta)) return "—";
   if (Object.is(delta, -0) || Math.abs(delta) < 1e-9) {
     return unit === "%" ? "0%" : unit ? `0 ${unit}` : "0";
   }
@@ -136,8 +173,18 @@ export function isDeltaRegression(delta: number, direction: OkrMetricDirection):
 }
 
 /** Computes remaining distance to target (0 when already achieved or exceeded). */
-export function remainingToTarget(metric: OkrMetricSpec, current: number): number | null {
-  if (metric.target === undefined || !Number.isFinite(metric.target) || !Number.isFinite(current)) return null;
+export function remainingToTarget(
+  metric: OkrMetricSpec,
+  current: number | null | undefined,
+): number | null {
+  if (
+    metric.target === undefined ||
+    !Number.isFinite(metric.target) ||
+    current == null ||
+    !Number.isFinite(current)
+  ) {
+    return null;
+  }
   if (metric.direction === "lower_is_better") {
     return Math.max(0, current - metric.target);
   }
@@ -159,6 +206,10 @@ export function buildTrendPoints(
   evidence: readonly OkrEvidence[] = [],
 ): OkrTrendPoint[] {
   const entries = seriesState.recent_entries ?? [];
+  const hasCurrent = hasOkrCurrentMeasurement(seriesState);
+  if (!hasCurrent && entries.length === 0) {
+    return [];
+  }
   const timeByChangeId = new Map<string, string>();
   for (const item of evidence) {
     if (item.change?.id && item.occurred_at) {
@@ -170,7 +221,8 @@ export function buildTrendPoints(
   // If recent_entries covers the full cycle, anchor == baseline; if truncated to recent N entries,
   // back-calculate from current minus sum of recent deltas so the last point always equals current.
   const entriesSum = entries.reduce((acc, e) => acc + e.delta, 0);
-  const startValue = entries.length > 0 ? seriesState.current - entriesSum : seriesState.baseline;
+  const currentNum = seriesState.current ?? seriesState.baseline;
+  const startValue = entries.length > 0 ? currentNum - entriesSum : seriesState.baseline;
   const migrationFromId = seriesState.migration?.from_obs_id;
 
   const points: OkrTrendPoint[] = [
@@ -209,13 +261,19 @@ export function buildTrendPoints(
   });
 
   // When there is a settled current measurement but no interval entries yet, emit the current point.
-  if (entries.length === 0 && seriesState.current_observation_id && seriesState.current_observation_id !== seriesState.baseline_observation_id) {
+  if (
+    hasCurrent &&
+    entries.length === 0 &&
+    seriesState.current_observation_id &&
+    seriesState.current_observation_id !== seriesState.baseline_observation_id &&
+    seriesState.current != null
+  ) {
     points.push({
       id: seriesState.current_observation_id,
       index: 1,
       label: "#1",
       value: seriesState.current,
-      eventDelta: seriesState.net_change,
+      eventDelta: seriesState.net_change ?? 0,
       state: "unverified",
       sourceRefs: [],
       occurredAt: seriesState.last_measured_at,
@@ -308,6 +366,18 @@ export function resolveOkrWindowValues(
   window: OkrTimeWindow,
 ): OkrWindowValues {
   const summary = windowSummary(seriesState, window);
+  if (!hasOkrCurrentMeasurement(seriesState)) {
+    return {
+      available: false,
+      hasTimestamps: false,
+      delta: null,
+      verifiedSelf: null,
+      verifiedExternal: null,
+      unverified: null,
+      eventCount: null,
+      authoritative: Boolean(summary),
+    };
+  }
   const hasTimestamps =
     seriesState.has_timestamps !== false && summary?.has_timestamps !== false;
 
@@ -315,7 +385,7 @@ export function resolveOkrWindowValues(
     return {
       available: true,
       hasTimestamps: summary?.has_timestamps ?? seriesState.has_timestamps ?? false,
-      delta: summary ? summary.delta : seriesState.net_change,
+      delta: summary ? summary.delta : (seriesState.net_change ?? null),
       verifiedSelf: summary ? summary.verified_self : seriesState.verified_self,
       verifiedExternal: summary ? summary.verified_external : seriesState.verified_external,
       unverified: summary ? summary.unverified : seriesState.unverified,
@@ -380,9 +450,15 @@ export function deriveThreeAxisStatus(
     };
   }
 
+  const hasCurrent = hasOkrCurrentMeasurement(seriesState);
   const business: OkrBusinessHealth = seriesState.budget_status;
   let budgetExcess: number | null = null;
-  if (business === "exceeded" && metric.budget_limit !== undefined) {
+  if (
+    hasCurrent &&
+    business === "exceeded" &&
+    metric.budget_limit !== undefined &&
+    seriesState.current != null
+  ) {
     budgetExcess = Math.max(0, seriesState.current - metric.budget_limit);
   }
 
@@ -409,10 +485,14 @@ export function deriveThreeAxisStatus(
   let freshness: OkrDataFreshness;
   if (seriesState.measurement_trust === "definition_changed" || seriesState.migration) {
     freshness = "definition_changed";
-  } else if (seriesState.measurement_trust === "missing" || serverFreshness === "missing") {
-    freshness = "missing";
   } else if (seriesState.measurement_trust === "untrusted") {
     freshness = "untrusted";
+  } else if (
+    seriesState.measurement_trust === "missing" ||
+    serverFreshness === "missing" ||
+    !hasCurrent
+  ) {
+    freshness = "missing";
   } else if (serverFreshness === "stale" || legacyOverdue) {
     freshness = "stale";
   } else if (seriesState.measurement_trust === "provisional") {

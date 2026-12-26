@@ -1123,6 +1123,10 @@ func UpdateModes(ctx context.Context, id, mode, effort string, pending, changed 
 				}
 				return p.RuntimeAwayError(ctx, label)
 			}
+			if !isGuest && mode != "" && p.IsDispatchReadonly(id) {
+				return p.RefuseI18n(ctx, "modes_unsupported", "rpc-errors.session_modes_unavailable",
+					rawJSON(refusalData{Delivered: "none", Reason: "session_modes_unavailable"}))
+			}
 			if h != nil {
 				if isGuest && !p.RuntimeSupportsGuest(h) {
 					return p.GuestAgentError()
@@ -1156,10 +1160,6 @@ func UpdateModes(ctx context.Context, id, mode, effort string, pending, changed 
 					}
 				} else if env := p.AssistantEnv(h, cwd, id); env != nil {
 					params["env"] = rawJSON(env)
-				}
-				if p.RuntimeAgent(h) == "agy" && p.IsDispatchReadonly(id) && mode != "" {
-					return p.RefuseI18n(ctx, "modes_unsupported", "rpc-errors.session_modes_unavailable",
-						rawJSON(refusalData{Delivered: "none", Reason: "session_modes_unavailable"}))
 				}
 				augmented, err := p.ApplyAgySessionParams(ctx, h, id, st.Launcher(), rawJSON(params))
 				if err != nil {
@@ -1206,6 +1206,12 @@ func UpdateModes(ctx context.Context, id, mode, effort string, pending, changed 
 				if isInbox && err != nil {
 					return err
 				}
+				if err != nil {
+					var rpcErr *rpc.Error
+					if errors.As(err, &rpcErr) && (rpcErr.Code == "readonly_unsupported" || rpcErr.Code == proto.CodeModesUnsupported) {
+						return err
+					}
+				}
 				if err == nil && isGuest && guestModeEscalation(permMode) {
 					p.RevokeGuest(id, guestKind)
 					p.CloseUnattested(ctx, h, id)
@@ -1214,12 +1220,28 @@ func UpdateModes(ctx context.Context, id, mode, effort string, pending, changed 
 				if err == nil {
 					mode, autoDegraded = reconcileRuntimeMode(permMode, requestedMode, mode, isInbox, isGuest)
 				}
+				if !isGuest && p.IsDispatchReadonly(id) {
+					// Drop any ack left before the read-only binding: a stale bypass ack must not survive a refused
+					// escalation or an effort-only default reply.
+					p.ClearPendingPlan(h, id)
+					p.SetRuntimeModeAck(id, h, "")
+					if requestedMode != "" || (mode != "" && mode != proto.ModeDefault) || (permMode != "" && permMode != proto.ModeDefault) {
+						return p.RefuseI18n(ctx, "modes_unsupported", "rpc-errors.session_modes_unavailable",
+							rawJSON(refusalData{Delivered: "none", Reason: "session_modes_unavailable"}))
+					}
+					// Effort-only update with a default/empty reply must never cache or overwrite AppMode.
+					mode = ""
+				}
 				if err == nil && mode != "" {
 					p.ClearPendingPlan(h, id)
 					if !isGuest {
 						p.SetRuntimeModeAck(id, h, mode) // what the runtime answered it applies (#25843)
 					}
 				}
+			}
+			if !isGuest && (requestedMode != "" || (mode != "" && mode != proto.ModeDefault)) && p.IsDispatchReadonly(id) {
+				return p.RefuseI18n(ctx, "modes_unsupported", "rpc-errors.session_modes_unavailable",
+					rawJSON(refusalData{Delivered: "none", Reason: "session_modes_unavailable"}))
 			}
 		}
 		p.PreservePlanThen(id, prevMode, mode)

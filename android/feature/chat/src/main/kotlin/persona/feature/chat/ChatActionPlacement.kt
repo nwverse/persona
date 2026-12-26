@@ -37,7 +37,11 @@ enum class MessageFooterAction(
 
     companion object {
         val actions: List<PlacementAction> = entries + SecondaryPlacementRegion.MessageFooter.actions
-        val region = UIPlacementRegion(UIPlacementRegionID("core/message.footer"), actions.mapTo(linkedSetOf()) { it.id })
+        val region = UIPlacementRegion(
+            UIPlacementRegionID("core/message.footer"),
+            actions.mapTo(linkedSetOf()) { it.id },
+            nativeVisibility = actions.associate { it.id to it.defaultVisibility },
+        )
     }
 }
 
@@ -52,8 +56,9 @@ enum class ComposerTool(val id: UIPlacementID, @StringRes val label: Int, val de
 
     companion object {
         val region = UIPlacementRegion(
-            UIPlacementRegionID("core/composer.actions"), entries.mapTo(mutableSetOf()) { it.id },
+            UIPlacementRegionID("core/composer.actions"), entries.mapTo(linkedSetOf()) { it.id },
             entryVariants = mapOf(Model.id to ComposerModelVariant.entries.mapTo(mutableSetOf()) { it.id }),
+            nativeVisibility = entries.associate { it.id to it.defaultVisibility },
         )
     }
 }

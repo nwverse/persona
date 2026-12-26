@@ -102,7 +102,7 @@ describe("the chip (#5324)", () => {
 
   it("is bare until hovered, renders Full access as a calm neutral badge with tooltip, and highlights red only when action is pending", () => {
     const cls = chip().className.split(/\s+/);
-    expect(cls).toEqual(expect.arrayContaining(["h-[30px]", "rounded-full", "border-transparent", "hover:border-line-strong", "hover:bg-hover", "min-w-0", "text-ink"]));
+    expect(cls).toEqual(expect.arrayContaining(["h-composer-tool", "rounded-full", "border-transparent", "hover:border-line-strong", "hover:bg-hover", "min-w-0", "text-ink"]));
     expect(cls).not.toContain("bg-field");
     const bypass = renderToStaticMarkup(<PermissionPicker session={{ ...session, permission_mode: "bypassPermissions" }} assistant />);
     expect(bypass).toMatch(/data-testid="permission-picker"[^>]*class="[^"]*bg-field/);
@@ -139,8 +139,8 @@ describe("the chip (#5324)", () => {
       expect(html).toContain(`title="${label(mode)}`);
       if (mode === "bypassPermissions") {
         expect(html).toContain(drawn("warning"));
-        expect(html).toContain("bg-orange-tint");
-        expect(html).toContain("text-orange");
+        expect(html).toContain("bg-field");
+        expect(html).not.toContain("orange");
         expect(html).toContain(t("lib-session-actions.bypass_warning"));
       }
     }
@@ -154,12 +154,12 @@ describe("the chip (#5324)", () => {
     expect(pendingCompact).toContain("bg-danger-wash");
     expect(pendingCompact).toContain("text-red");
 
-    // Default label variant degrades Full access too at narrow composer width, with warning tint surface
+    // Default label variant degrades Full access too at narrow composer width, as calm as with its words
     const bypassLabel = renderToStaticMarkup(<PermissionPicker session={{ ...session, permission_mode: "bypassPermissions" }} assistant />);
     expect(bypassLabel).toContain("@max-[600px]/composer:hidden");
     expect(bypassLabel).toContain("@max-[600px]/composer:aspect-square");
-    expect(bypassLabel).toContain("@max-[600px]/composer:bg-orange-tint");
-    expect(bypassLabel).toContain("@max-[600px]/composer:text-orange");
+    expect(bypassLabel).toContain("bg-field");
+    expect(bypassLabel).not.toContain("orange");
   });
 
   it("shows Plan mode while the session plans, which has no row of its own", () => {
@@ -536,7 +536,7 @@ describe("the pick drawn before the hub answers (#6476)", () => {
 });
 
 // #8261: a session of an agent that is not Claude Code lists the modes it takes (Paseo's Grok): the chip names its own
-// approval "Launcher default" (no mode reported is it), the menu offers that and Full access alone, and a pick goes to
+// approval "Computer's setting" (no mode reported is it), the menu offers that and Full access alone, and a pick goes to
 // the session as any mode does.
 describe("a session that lists its modes (#8261)", () => {
   const grok = (permission_mode?: string) => ({ machine_id: "mac", session_id: "g1", agent: "paseo", agent_label: "Grok", source_kind: "runtime", status: "idle",

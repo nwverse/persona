@@ -43,6 +43,7 @@ import { canInterruptAgentRow, getSession, getState, hubHas, listenSession, mark
 import type { ChatRecoveryScope, EchoInput } from "../../chat/transcript-catch-up";
 import { useStoreRows } from "../../../lib/store-rows";
 import { usePublicUIPlacements, usePublicUIPlacementsReadOnly } from "../../../lib/ui-placements-client";
+import { resolvedRegionsOf } from "../../../lib/ui-placements-resolve";
 import type { TimelineReadPolicy } from "../../../lib/timeline-policy";
 import { useCodexThread, waitsForFirstMessage } from "../../../lib/codex-waiting";
 import { useManualRead } from "../../../lib/manual-read";
@@ -277,7 +278,8 @@ import { BASE } from "../../../lib/base";
 import { usageLimitLabel } from "../../../lib/usage-limit";
 import { usePlainMainChat } from "../../../lib/looks";
 import { plainChatLines, plainFeed } from "../../../lib/plain-chat";
-import { displayLines, feedClearFloorAt, getFeedState, hasRestartNotice, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, onFeedClearFloor, preloadRoutedAnswer, retainFeedConversation, routeTodoId, sendRouted, setFeedClearFloor, setRoute, startOfDay, useEarlierFeed, useFeed, type DisplayLine, type FeedItem } from "../../../lib/feed";
+import { applyFeedBranchRewind, displayLines, feedCardRetiredByBranchRewind, feedClearFloorAt, getFeedState, hasRestartNotice, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, onFeedClearFloor, preloadRoutedAnswer, retainFeedConversation, routeTodoId, sendRouted, setFeedClearFloor, setFeedClearFloorSeq, setRoute, startOfDay, useEarlierFeed, useFeed, useFeedClearFloorSeq, type DisplayLine, type FeedBranchRewind, type FeedItem } from "../../../lib/feed";
+import { u7ClearFloorInclusive, u7WebItemCausalSeq } from "../../../lib/chat-timeline-u7";
 import { useBackgroundActivityFolded, useMessageDisplayMode } from "./message-display-mode";
 import { useSessionFullLog } from "./use-session-full-log";
 import { splitBackgroundActivity } from "../../../lib/quiet-activity";
@@ -873,6 +875,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const skillManager = useStore((s) => rawSession?.manager ?? assistantManager ?? s.machines.find((m) => m.id === mid)?.manager) ?? shownManager;
   const collaborationRoles = collaborationRolesEnabled(assistantInfo, skillManager);
   const taskFeed = useFeed((s) => (assistant ? (s.feeds[sid] ?? NO_FEED) : NO_FEED));
+  const feedFloorSeq = useFeedClearFloorSeq(sid);
   const decisionPlans = useFeed((s) => assistant ? s.plans : undefined);
   const decisionSlots = useFeed((s) => assistant ? s.taskCards[sid] : undefined);
   const routedDecisions = useStoreRows((s) => assistant && decisionPlans && s.interactions.length ? taskDecisionCards({
@@ -1004,6 +1007,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     !session.unlisted && !s.readOnlySession && hubHas(s.features, DIRECTION_CLEAR_FEATURE)));
   const directionClear = useDirectionClear(mid, sid, directionClearEligible, live.history, (receipt) => {
     setFeedClearFloor(sid, receipt.clear_floor_at);
+    setFeedClearFloorSeq(sid, receipt.clear_floor_seq);
     applyConversationClear(mid, sid, receipt.history, receipt.clear_floor_seq);
     void loadFeed(sid);
   }, () => {
@@ -1197,7 +1201,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   useLayoutEffect(() => {
     previousStatus.current = { ...status, priorWorking, priorExit, outcomeSince };
   });
-  const turnFailure = session?.failure_reason || session?.turn_error || lastSeg?.cut ? { since: outcomeSince } : undefined;
+  const turnFailureActive = Boolean(session?.failure_reason || session?.turn_error || lastSeg?.cut);
+  const turnFailure = useMemo(() => (turnFailureActive ? { since: outcomeSince } : undefined), [turnFailureActive, outcomeSince]);
   const hubStateAt = Date.parse(outcomeSince ?? "");
   const [observedInput, setObservedInput] = useState<{ key: string; hubStateAt: number; seenAt: number }>();
   const observedKey = observedInput?.key;
@@ -3487,6 +3492,49 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const stateUnknown = !detached && state === "unknown" && !turnFailure;
   const displayItems = reCtl?.items ?? earlier.liveItems;
   const displayFeed = reCtl?.feed ?? feed;
+  const displayFeedNow = useRef(displayFeed);
+  displayFeedNow.current = displayFeed;
+  const feedRewindScope = `${mid}/${sid}`;
+  const [feedRewindState, setFeedRewindState] = useState<{ scope: string; rewind: FeedBranchRewind }>();
+  const feedRewindTrack = useRef<{ scope: string; epoch: number; history: string; order: string[]; anchors: Map<string, number> } | undefined>(undefined);
+  useEffect(() => {
+    if (!assistant) return;
+    const anchors = new Map<string, number>();
+    const order: string[] = [];
+    for (const item of displayItems) {
+      anchors.set(item.id, u7WebItemCausalSeq(item));
+      order.push(item.id);
+    }
+    const previous = feedRewindTrack.current;
+    feedRewindTrack.current = { scope: feedRewindScope, epoch: live.replaceEpoch ?? 0, history: live.history ?? "", order, anchors };
+    if (!previous || previous.scope !== feedRewindScope || previous.order.length === 0) return;
+    const previousIndex = new Map(previous.order.map((id, index) => [id, index]));
+    const removed = new Set(previous.order.filter((id) => !anchors.has(id)));
+    if (!removed.size) return;
+    let lastRetained = -1;
+    for (const id of anchors.keys()) {
+      const index = previousIndex.get(id);
+      if (index !== undefined && index > lastRetained) lastRetained = index;
+    }
+    const removedTail = [...removed].every((id) => (previousIndex.get(id) ?? -1) > lastRetained);
+    const epochChanged = (live.replaceEpoch ?? 0) !== previous.epoch;
+    const historyChanged = previous.history !== "" && live.history !== "" && previous.history !== live.history;
+    if (!epochChanged && !historyChanged && !removedTail) return;
+    let toTurn = 0;
+    for (const [id, seq] of previous.anchors) if (anchors.has(id)) toTurn = Math.max(toTurn, seq);
+    const baseRewind: FeedBranchRewind = {
+      toTurn,
+      anchorCausalSeqs: previous.anchors,
+      removedItemIds: removed,
+      visibleItemIds: new Set(anchors.keys()),
+    };
+    const retiredCardIds = new Set(displayFeedNow.current.filter((card) => feedCardRetiredByBranchRewind(card, baseRewind)).map((card) => card.id));
+    const rewind: FeedBranchRewind = { ...baseRewind, retiredCardIds };
+    applyFeedBranchRewind(sid, rewind);
+    setFeedRewindState({ scope: feedRewindScope, rewind });
+    void loadFeed(sid, { main: isMain });
+  }, [assistant, displayItems, feedRewindScope, isMain, live.history, live.replaceEpoch, sid]);
+  const activeFeedRewind = feedRewindState?.scope === feedRewindScope ? feedRewindState.rewind : undefined;
   const compactingTail = compactingOnly && !detached && !viewingHistory;
   // Historical windows use their own transcript evidence for model footers.
   const liveModelState = !viewingHistory && !detached;
@@ -3874,11 +3922,20 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [stopGlide, clearKeptPlace, foldKey]);
   const assistantLines = useMemo(() => {
     if (!assistant || holdUnanchoredFeed) return NO_DISPLAY_LINES;
-    const rows = displayLines(lines, plain ? plainFeed(quiet.timelineFeed) : quiet.timelineFeed, feedFrom);
+    const u7ClearFloor = u7ClearFloorInclusive(live.clearFloorSeq ?? feedFloorSeq);
+    const rows = displayLines(lines, plain ? plainFeed(quiet.timelineFeed) : quiet.timelineFeed, feedFrom, {
+      items: displayItems,
+      settled: settledTranscript || viewingHistory || turnFailureActive,
+      error: turnFailureActive,
+      hasMore: Boolean(tr.hasMore),
+      clearFloor: u7ClearFloor,
+      branchRewind: activeFeedRewind,
+    });
     return section
       ? section.insertDivider(rows, oldestSectionSeq, section, collapsed, earlierExpanded ? collapse : undefined)
       : rows;
-  }, [assistant, holdUnanchoredFeed, lines, plain, quiet.timelineFeed, feedFrom, section, oldestSectionSeq, collapsed, earlierExpanded, collapse]);
+  }, [assistant, holdUnanchoredFeed, lines, plain, quiet.timelineFeed, feedFrom, section, oldestSectionSeq, collapsed, earlierExpanded, collapse,
+    live.clearFloorSeq, feedFloorSeq, displayItems, settledTranscript, viewingHistory, turnFailureActive, tr.hasMore, activeFeedRewind]);
   const groupedAssistantLines = useMemo(
     () => (assistant
       ? groupAssistantLines(assistantLines, {
@@ -6643,7 +6700,7 @@ export const Header = memo(function Header({
   }, []);
   const publicPlacements = usePublicUIPlacements();
   const projectedPlacements = useMemo(() => publicPlacements &&
-    projectConversationHeaderPlacements(publicPlacements.layout, publicPlacements.recommendation, publicPlacements.effective), [publicPlacements]);
+    projectConversationHeaderPlacements(publicPlacements.layout, publicPlacements.recommendation, publicPlacements.effective, resolvedRegionsOf(publicPlacements)), [publicPlacements]);
   // A rail and a phone drawer have no assistant head beside the page. Older hubs have a product head instead.
   const headBesidePage = !narrow && sidebarShown(layout) && !sidebarRail(layout) && identity !== null;
   const compactHeaderWidth = logicalWidth > 0 && logicalWidth < 640;

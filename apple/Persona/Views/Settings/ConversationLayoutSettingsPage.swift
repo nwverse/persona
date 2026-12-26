@@ -34,6 +34,10 @@ struct ConversationLayoutSettingsPage: View {
                 }
                 if let editor, editor.status == .ready, editor.feedback != nil {
                     LayoutPlacementStatus(editor: editor, id: "layout-recommendation-status")
+                } else if let reader, let editor, editor.canRetry {
+                    LayoutPlacementStatus(editor: editor, id: "layout-recommendation-status")
+                    Button("Try Again") { reader.retry() }
+                        .accessibilityIdentifier("layout-recommendation-retry")
                 }
                 if let undoNotice {
                     Text(verbatim: undoNotice)

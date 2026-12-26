@@ -42,6 +42,8 @@ export class PromptSession {
   #observer?: Request;
   #wake?: () => void;
   #settle?: (observe: boolean) => void;
+  #finish?: () => void;
+  #waiting?: () => boolean;
 
   constructor(acp: PromptTransport, sessionId: string) {
     this.acp = acp;
@@ -53,8 +55,19 @@ export class PromptSession {
     return !!this.#observer && this.acp.proc === this.#child;
   }
 
+  /** The turn waits for an answer of agy, which has got every message of it. Not once its foreground has settled, also
+   *  when the turn itself goes on behind a background command: finish() has nothing to end then. */
+  get canFinish() {
+    return !!this.#waiting?.();
+  }
+
   wake() {
     this.#wake?.();
+  }
+
+  /** The turn is over though agy left a request of it unanswered: it goes on as if every request had been answered. */
+  finish() {
+    this.#finish?.();
   }
 
   settle(observe = true) {
@@ -120,6 +133,17 @@ export class PromptSession {
         onSent: () => { request.sent = true; latest = request; steer?.onSent(); },
       }).then(reply => completed(reply), failure => completed(undefined, failure));
     };
+    this.#waiting = () => [...pending].every(request => request.sent);
+    this.#finish = () => {
+      this.#observer?.controller.abort();
+      this.#observer = undefined;
+      for (const request of pending) {
+        request.detached = true;
+        request.controller.abort();
+      }
+      pending.clear();
+      resolve({ result: { stopReason: "end_turn" } });
+    };
     this.#settle = observe => {
       // Keep one native receipt for the open session. Only this foreground owns the other requests.
       if (observe) this.#observer ??= [...pending].find(request => request.sent);
@@ -138,7 +162,7 @@ export class PromptSession {
       outcome = await promise;
       return outcome;
     } finally {
-      this.#settle = undefined;
+      this.#settle = this.#finish = this.#waiting = undefined;
       options.stopSteering();
       // A cancelled turn owes its remaining prompts nothing: they belong to the turn that is over. Abort them at once
       // instead of draining them, which used to hold a Stop for up to 2 s after the reply had already ended.

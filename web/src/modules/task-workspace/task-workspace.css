@@ -2663,6 +2663,11 @@ button.tw-metric-card:focus-visible {
   color: var(--ink-2);
 }
 
+.tw-okr-current-val[data-empty="true"] {
+  color: var(--ink-3);
+  font-weight: 500;
+}
+
 .tw-okr-ratios {
   display: flex;
   align-items: flex-end;

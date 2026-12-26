@@ -13,6 +13,7 @@ import {
   explicitInput,
   explicitInputs,
   isRelevantTurnStep,
+  joinedTurnFailure,
   lastRelevantStep,
   reconcileExportedInputOrdinal,
   replyMatchesStep,
@@ -39,7 +40,7 @@ import {
 } from "./start-gate.js";
 import{createTurnLiveTracker,turnOutputTokensFromSteps,turnRetryFromSteps}from"./live-tps.js";import{createSessionStateStore}from"./session-state.js";import{createPendingModels,PENDING_MODEL}from"./pending-model.js";import{createSummaryStateStore,isAgentIntroducedHead,isOrcaWorkerHead,isScheduledHead,resolveEffectiveContextWindow}from"./summary-db.js";import{createFileVersions}from"./file-versions.js";import{fileMtimeMs,historyMs,scanBrainIds}from"./history.js";import{backgroundNotice,backgroundRow,backgroundStart,extractBackground,isFailedPlannerStep,isServerRestartNotice,toolName}from"./background.js";import{daemonBinary,mcpServers,contextOpening,fileTagPattern}from"./compat.js";import{MCP_SERVER_NAMES,wirePackageName}from"../../runtime-sdk/lib/compat.js";import{createHash,randomBytes}from"node:crypto";import{closeSync,constants,existsSync,fstatSync,lstatSync,mkdirSync,openSync,readdirSync,readFileSync,readSync,realpathSync,statSync,writeFileSync}from"node:fs";import{homedir}from"node:os";import{isAbsolute,basename,join,resolve}from"node:path";import"node:sqlite";import{setTimeout as delay}from"node:timers/promises";import{pathToFileURL}from"node:url";import{createRuntime,installCurrent,interactionId,isPagePrompt,page,RpcError,snippet,summaryOf,verifyPackage}from"../../runtime-sdk/index.js";import{isAssistantDir,stateDir}from"../../runtime-sdk/lib/identity.js";import{AgyAcpClient,isPidDead,sweepOrphanLaunchDirs}from"./acp.js";import{createCompatProbe,incompatibleError}from"./probe.js";import{readMediaImage}from"./media.js";import{discoverModels,EFFORT_SUFFIX,findConfiguredModel,isOrchestratorModel,mapModels,SIGNIN_TIMEOUT}from"./models.js";import{acpErrorLog,acpModelId,isAuthenticationRequired,isInlineMediaBudgetError,isInterruptedErrorText,nativeErrorStep,streamedErrorInfo}from"./errors.js";import{clearMediaBudget,GUARD_PLUGIN}from"./media-guard.js";import{credentialStampReader}from"./sign-in.js";import { usageAccountFromQuota } from "./usage.js";
 import { createUsageWindows } from "./usage-windows.js";
-import{API_KEY_METHOD,discoverProviderModels,geminiKeyMode,redactLog}from"./provider.js";import{AgyAcpPool,isNativeOAuthChannel,NativeOAuthRecovery,NATIVE_UNSET,normalizeChannel}from"./pool.js";import{isPolicyDir,parsePolicyVersion,POLICY_DIR_NAME,policyDigest,policyDirOf,policyTemplateKey,readPolicy,readPolicyMeta,removePolicy,splitPolicy,splitPolicyNotes,SUPERVISION_ERROR_CODE,sweepOrphanPolicies,syncPolicy}from"./policy.js";import{buildInboxAgyArgs,GUEST_POLICY_ERROR_CODE,INBOX_ORIGIN,INBOX_PERMISSION_MODES,INBOX_POLICY_ERROR_CODE,isGuestToolAllowed,isInboxKnowledgeReadAllowed,isInboxOwnStepsReadAllowed,isInboxPersonaMcpAllowed,isInboxPersonaMcpEnvelope,isInboxToolPermissionDenied,isIsolatedPersonaMcpSchemaReadAllowed,normalizeGuestPolicy,normalizeInboxPolicy,removeInboxSettings,SAFE_TOKEN_RE,writeGuestSettings,writeInboxSettings}from"./inbox-policy.js";import{HUGE_TRANSCRIPT_READ_BYTES,agyModeToPersona,applyHandoffIdentities,captureTranscriptCursor,cleanAssistantText,cleanUserText,clearCheckpointIndexes,clearExtOutputSizeCache,clearItemsStateCache,completedReply,repeatedStreamTimeout,stalledContextError,externalOutputMetaOf,finishTurnDuration,forkReplyPosition,forkStepIndex,getCachedTranscriptSteps,getCheckpointIndex,getTranscriptRawCheckpoints,hasCachedItems,hasCachedTranscript,hydrateExternalSizesAsync,hydrateExternalSizesSync,insertTurnDuration,isCompactCommand,isObservedWake,isUpdateStepsTool,itemWeight,itemsStateCacheStats,LABEL,LIVE_TOOL_USE_ID,MAX_TRANSCRIPT_CACHE_BYTES,abortErr,beginHighWork,clearPagingBrain,makeWorkCtrl,mapElicitationAnswer,mapElicitationRequest,mapPermissionToolCall,markImmutableSteps,hasExternalOutput,nativeWorking,normalizePriority,personaModeToAgy,pinPagingBrain,promoteWorkCtrl,lookupCachedItem,PREFIX,protectActiveTranscript,protectBrainDir,readCheckpointSliceAsync,readTranscript,readTranscriptAsync,readTranscriptDeltaAsync,readTranscriptDeltaSync,releaseColdTranscriptCaches,rememberObservedWake,RUNTIME,saveCheckpointIndex,isSilentFinishTailNoise,silentFinishDisposition,captureStepIds,STEP_IDENTITY,copyStepSymbols,handoffReceiptKey,rememberHandoffIdentities,stepIdentity,stepWeight,stepsMaxSeq,stepsPrefixMatchesIds,stepsToItems,stepsToItemsAsync,stepsWeightRange,transcriptState,transcriptStateEvidence,transcriptStateFromEvidence,transcriptVersion,touchTranscriptRevision,verifiedTranscriptVersion,workspacePathOf}from"./map.js";const UNKNOWN_MODEL=/\bunknown model\b|\bmodel_not_found\b/i,SIGNED_IN_AGAIN="the Antigravity CLI signed in again",SIGN_IN_ERROR="agy reported a sign-in error",SIGNED_OUT=/\b(?:signed out|logged out|not signed in|not logged in|(?:log|sign)[ -]?in required|please (?:sign|log)[ -]?in|invalid_grant|re-?authenticat\w*|refresh[ _-]?token\b.*\b(?:expired|revoked|invalid)|(?:expired|revoked|invalid) refresh[ _-]?token|revoked\b.*\b(?:log[ -]?in|credentials?))\b/i,AUTO_REFUSAL_NOTICE="agy \u62D2\u7EDD\u4E86 Auto \u6A21\u5F0F\uFF0C\u5DF2\u6539\u7531 Persona \u81EA\u52A8\u6279\u51C6\u6743\u9650\u8BF7\u6C42",AUTO_MODE_REFUSAL=/\bauto(?:\s+mode)?\b.*\b(?:not available|unavailable|unsupported|disabled|not rolled out|sandbox)\b|\b(?:invalid|unknown|unsupported)\s+mode(?:\s*id)?\b/i,AGY_NO_AUTO_MODES=["default","acceptEdits","plan","bypassPermissions"],MODE_NOTICE_STEP="PERSONA_MODE_NOTICE",HISTORY_EPOCH=".persona-history-epoch",STEERED_INPUTS=".persona-steered-inputs",SESSION_MODE=".persona-permission-mode",SESSION_MODEL=".persona-model",PERSONA_DRIVEN=".persona-driven",PERSONA_TITLE=".persona-title",VALID_MODES=new Set(["default","acceptEdits","plan","auto","bypassPermissions"]),RUNTIME_ID_RE=/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/,LAUNCHER_RE=/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/,PREFIX_RE=/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/,ASSISTANT_FOR_RE=/^[A-Za-z_][A-Za-z0-9_-]*$/,newToken=()=>randomBytes(4).toString("hex");function previewTitle(preview){const line=cleanUserText(preview).split(/\s*\n/)[0];if(/^Content of \S+:$/.test(line)||contextOpening(line))return"";const chars=[...line];return chars.length>60?chars.slice(0,60).join("").trimEnd()+"\u2026":chars.join("")}
+import{API_KEY_METHOD,discoverProviderModels,geminiKeyMode,redactLog}from"./provider.js";import{AgyAcpPool,isNativeOAuthChannel,NativeOAuthRecovery,NATIVE_UNSET,normalizeChannel}from"./pool.js";import{isPolicyDir,parsePolicyVersion,POLICY_DIR_NAME,policyDigest,policyDirOf,policyDirsOf,policyTemplateKey,readPolicy,readPolicyMeta,removePolicy,splitPolicyChunks,splitPolicyNotes,SUPERVISION_ERROR_CODE,sweepOrphanPolicies,syncPolicy}from"./policy.js";import{buildInboxAgyArgs,GUEST_POLICY_ERROR_CODE,INBOX_ORIGIN,INBOX_PERMISSION_MODES,INBOX_POLICY_ERROR_CODE,isGuestToolAllowed,isInboxKnowledgeReadAllowed,isInboxOwnStepsReadAllowed,isInboxPersonaMcpAllowed,isInboxPersonaMcpEnvelope,isInboxToolPermissionDenied,isIsolatedPersonaMcpSchemaReadAllowed,normalizeGuestPolicy,normalizeInboxPolicy,removeInboxSettings,SAFE_TOKEN_RE,writeGuestSettings,writeInboxSettings}from"./inbox-policy.js";import{HUGE_TRANSCRIPT_READ_BYTES,agyModeToPersona,applyHandoffIdentities,captureTranscriptCursor,cleanAssistantText,cleanUserText,clearCheckpointIndexes,clearExtOutputSizeCache,clearItemsStateCache,completedReply,repeatedStreamTimeout,stalledContextError,externalOutputMetaOf,finishTurnDuration,forkReplyPosition,forkStepIndex,getCachedTranscriptSteps,getCheckpointIndex,getTranscriptRawCheckpoints,hasCachedItems,hasCachedTranscript,hydrateExternalSizesAsync,hydrateExternalSizesSync,insertTurnDuration,isCompactCommand,isObservedWake,isUpdateStepsTool,itemWeight,itemsStateCacheStats,LABEL,LIVE_TOOL_USE_ID,MAX_TRANSCRIPT_CACHE_BYTES,abortErr,beginHighWork,clearPagingBrain,makeWorkCtrl,mapElicitationAnswer,mapElicitationRequest,mapPermissionToolCall,markImmutableSteps,hasExternalOutput,nativeWorking,normalizePriority,personaModeToAgy,pinPagingBrain,promoteWorkCtrl,lookupCachedItem,PREFIX,protectActiveTranscript,protectBrainDir,readCheckpointSliceAsync,readTranscript,readTranscriptAsync,readTranscriptDeltaAsync,readTranscriptDeltaSync,releaseColdTranscriptCaches,rememberObservedWake,RUNTIME,saveCheckpointIndex,isSilentFinishTailNoise,silentFinishDisposition,captureStepIds,STEP_IDENTITY,copyStepSymbols,handoffReceiptKey,rememberHandoffIdentities,stepIdentity,stepWeight,stepsMaxSeq,stepsPrefixMatchesIds,stepsToItems,stepsToItemsAsync,stepsWeightRange,transcriptState,transcriptStateEvidence,transcriptStateFromEvidence,transcriptVersion,touchTranscriptRevision,verifiedTranscriptVersion,workspacePathOf}from"./map.js";const UNKNOWN_MODEL=/\bunknown model\b|\bmodel_not_found\b/i,SIGNED_IN_AGAIN="the Antigravity CLI signed in again",SIGN_IN_ERROR="agy reported a sign-in error",SIGNED_OUT=/\b(?:signed out|logged out|not signed in|not logged in|(?:log|sign)[ -]?in required|please (?:sign|log)[ -]?in|invalid_grant|re-?authenticat\w*|refresh[ _-]?token\b.*\b(?:expired|revoked|invalid)|(?:expired|revoked|invalid) refresh[ _-]?token|revoked\b.*\b(?:log[ -]?in|credentials?))\b/i,AUTO_REFUSAL_NOTICE="agy \u62D2\u7EDD\u4E86 Auto \u6A21\u5F0F\uFF0C\u5DF2\u6539\u7531 Persona \u81EA\u52A8\u6279\u51C6\u6743\u9650\u8BF7\u6C42",AUTO_MODE_REFUSAL=/\bauto(?:\s+mode)?\b.*\b(?:not available|unavailable|unsupported|disabled|not rolled out|sandbox)\b|\b(?:invalid|unknown|unsupported)\s+mode(?:\s*id)?\b/i,AGY_NO_AUTO_MODES=["default","acceptEdits","plan","bypassPermissions"],MODE_NOTICE_STEP="PERSONA_MODE_NOTICE",HISTORY_EPOCH=".persona-history-epoch",STEERED_INPUTS=".persona-steered-inputs",SESSION_MODE=".persona-permission-mode",SESSION_MODEL=".persona-model",PERSONA_DRIVEN=".persona-driven",PERSONA_TITLE=".persona-title",VALID_MODES=new Set(["default","acceptEdits","plan","auto","bypassPermissions"]),RUNTIME_ID_RE=/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/,LAUNCHER_RE=/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/,PREFIX_RE=/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/,ASSISTANT_FOR_RE=/^[A-Za-z_][A-Za-z0-9_-]*$/,newToken=()=>randomBytes(4).toString("hex");function previewTitle(preview){const line=cleanUserText(preview).split(/\s*\n/)[0];if(/^Content of \S+:$/.test(line)||contextOpening(line))return"";const chars=[...line];return chars.length>60?chars.slice(0,60).join("").trimEnd()+"\u2026":chars.join("")}
 const AGY_FAILED_STEP_STATUSES = new Set(["ERROR", "CANCELLED", "CANCELED", "CORTEX_STEP_STATUS_ERROR", "CORTEX_STEP_STATUS_CANCELLED", "CORTEX_STEP_STATUS_CANCELED"]);
 function isPlannerErrorStepMeta(step) {
   if (step?.type !== "PLANNER_RESPONSE") return false;
@@ -300,20 +301,13 @@ function envMoved(l,n){const a=cleanEnv(l)||{},b=cleanEnv(n)||{},C="PERSONA_CATE
   const activeKey = sandbox && profileKey ? profileKey : "";
   return { profile: { sandbox, profileKey: activeKey, key: JSON.stringify([sandbox ?? [], activeKey]) }, generation };
 }
-function workerWriteProfile(acp) {
-  if (!acp?.isAsst || acp.inbox || acp.guest || !Array.isArray(acp.writeProfile?.sandbox) || !acp.writeProfile.sandbox.length) return "";
-  return acp.writeProfile.profileKey || "";
-}
-function isWorkerWriteSandboxed(acp, rawId) {
-  if (!acp?.isAsst || acp.inbox || acp.guest || !Array.isArray(acp.writeProfile?.sandbox) || !acp.writeProfile.sandbox.length) return false;
-  const expected = assistantWriteProfiles.get(rawId);
-  return !expected || expected.profile?.key === acp.writeProfile.key;
-}
-function reportAssistantWorker(acp, rawId, worker = acp?.proc?.pid || 0) {
-  if (!acp?.isAsst || !rawId) return;
-  if (worker && ((acp.inbox && !isAttestedInboxAcp(acp)) || (acp.guest && !isAttestedGuestAcp(acp)))) return;
-  const sandboxed = !!worker && isWorkerWriteSandboxed(acp, rawId);
-  rt.assistantPid(toPersonaId(rawId), worker || 0, { writeSandboxed: sandboxed, writeProfile: sandboxed ? workerWriteProfile(acp) : "" });
+function reportAssistantWorker(acp, rawId, worker) {
+  if (!acp.isAsst || !rawId) return;
+  if (worker && (acp.inbox && !isAttestedInboxAcp(acp) || acp.guest && !isAttestedGuestAcp(acp))) return;
+  const profile = acp.writeProfile, expected = assistantWriteProfiles.get(rawId);
+  const writeSandboxed = !!worker && !acp.inbox && !acp.guest && Array.isArray(profile?.sandbox) &&
+    profile.sandbox.length > 0 && (!expected || expected.profile?.key === profile.key);
+  rt.assistantPid(toPersonaId(rawId), worker, { writeSandboxed, writeProfile: writeSandboxed ? profile.profileKey || "" : "" });
 }
 function rememberAssistantWriteProfile(rawId, update) {
   if (!update) return;
@@ -1833,36 +1827,19 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     "guest_token", "inbox_policy", "guest_policy"]);
   // Keys that always force Edit/resend because the snapshot cannot restore the value.
   const RESUME_HARD_REVIEW_PARAM_KEYS = new Set(["orchestrator"]);
-  function resumeSettingsFingerprintV1(rawId, entry) {
+  function resumeSettingsFingerprint(rawId, entry, legacy = false) {
     const { params, cwd, isAsst, nextPolicy } = entry;
-    // Exact #31491 encoding: six elements, no channel. Keep accepting these stored keys so an
-    // upgrade does not invalidate queues that already resumed correctly.
-    return policyHash(JSON.stringify([cwd, isAsst, nextPolicy,
-      params.mode || effectiveModeOf(rawId), params.model || readStoredModel(rawId),
-      params.effort || readStoredMode(rawId)?.effort]));
-  }
-  function resumeSettingsFingerprint(rawId, entry) {
-    // Current canonical encoding adds the managed-profile channel id (non-secret identity).
-    // Runtime env is rebuilt by the ACP layer / Node resume block and is intentionally excluded.
-    return policyHash(JSON.stringify([...resumeSettingsFingerprintParts(rawId, entry), profileChannelOf(rawId) || ""]));
-  }
-  function resumeSettingsFingerprintParts(rawId, entry) {
-    const { params, cwd, isAsst, nextPolicy } = entry;
-    return [cwd, isAsst, nextPolicy,
+    // Keep the original six fields (#31491) in order. Only the current format
+    // adds the managed profile channel (#34537). Neither stores the worker environment.
+    const parts = [cwd, isAsst, nextPolicy,
       params.mode || effectiveModeOf(rawId), params.model || readStoredModel(rawId),
       params.effort || readStoredMode(rawId)?.effort];
-  }
-  function storedFingerprintMatches(rawId, entry, storedKey) {
-    if (typeof storedKey !== "string" || !storedKey) return false;
-    // Current seven-element encoding (#34537) and the original six-element encoding (#31491).
-    return storedKey === resumeSettingsFingerprint(rawId, entry) ||
-      storedKey === resumeSettingsFingerprintV1(rawId, entry);
+    if (!legacy) parts.push(profileChannelOf(rawId) || "");
+    return policyHash(JSON.stringify(parts));
   }
   function hasActiveWriteAuthority(rawId, params) {
-    // Only an actually enabled/blocked/sandboxed policy is authority the journal cannot keep.
-    // `assistant_write_boundary:false` is the normal disabled state; its generation is just a
-    // policy version and must not veto recovery (the Node permission layer still enforces the
-    // current policy on every write tool call).
+    // A disabled policy's generation alone cannot block recovery. The node
+    // checks the current policy on every write.
     return params.assistant_write_boundary === true || params.assistant_write_blocked === true ||
       params.assistant_sandbox !== undefined || params.assistant_write_profile !== undefined || !!assistantWriteProfiles.get(rawId)?.profile ||
       params.enforce_readonly === true || params.readonly_sandbox !== undefined || isReadonlySession(rawId);
@@ -1897,14 +1874,10 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     if (isInboxSession(rawId) || isGuestSession(rawId)) return;
     // A per-turn orchestrator override is not persisted or re-derivable: distinct review marker.
     if (Object.keys(params).some(k => RESUME_HARD_REVIEW_PARAM_KEYS.has(k))) return RESUME_REVIEW_ORCH_KEY;
-    // Keep enqueue classification conservative (#31491): the live `context` snapshot and versioned
-    // write authority are not journaled, so an entry carrying them is marked for review. Send Now
-    // may clear that marker only on the owner's explicit action and when the Node's persisted
-    // write-boundary record proves the policy is off (see historicalWriteOff in sendNow).
+    // Context and policy generations are absent from the journal. Require
+    // explicit review even for a disabled profile (#31491).
     if (params.context !== undefined || params.assistant_write_generation !== undefined ||
-        params.assistant_sandbox !== undefined || params.assistant_write_profile !== undefined || params.assistant_write_blocked === true ||
-        params.assistant_write_boundary === true || assistantWriteProfiles.get(rawId)?.profile ||
-        params.enforce_readonly === true || params.readonly_sandbox !== undefined || isReadonlySession(rawId)) {
+        hasActiveWriteAuthority(rawId, params)) {
       return RESUME_REVIEW_KEY;
     }
     // `env`/channel are accepted but never fingerprinted or journaled: env carries no credentials
@@ -2031,6 +2004,18 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     turn.settledBackground = { ref: new WeakRef(tasks), key };
     if (previous && previous.key !== key) rt.sessionsChanged(0);
   }
+  function joinedTurnFailed(rawId, turn, exported, now) {
+    const native = joinedTurnFailure(turn, exported) && readConversationStates().get(rawId), last = maxStepIndex(exported.steps);
+    if (native?.status !== "CASCADE_RUN_STATUS_IDLE" || native.killed || native.not_fully_idle || !(native.step_count > last) ||
+        permissionAsks.get(rawId)?.size || !activeTurns.get(toPersonaId(rawId))?.nativePrompt?.canFinish) {
+      turn.joinedFailure = undefined;
+      return false;
+    }
+    // agy can go on after an error. The turn is over when nothing more is written or streamed for a while.
+    const seen = `${last}|${native.step_count}`;
+    if (turn.joinedFailure?.seen !== seen) turn.joinedFailure = { seen, at: now };
+    return now - Math.max(turn.joinedFailure.at, turn.foregroundAt) >= bgWaitGraceMs;
+  }
   function pollForegroundTurn(rawId, pid, turn, acp, exported, now) {
     const runner = activeTurns.get(pid), native = runner.nativePrompt;
     if (turn.cancelled || turn.compactStopping) {
@@ -2049,6 +2034,14 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
         void recoverStuckIdleSession(rawId, "settled_poll", { acp });
       }
       return;
+    }
+    if (joinedTurnFailed(rawId, turn, exported, now)) {
+      if (!ownedTasks(acp, rawId, backgroundTasks(rawId, exported.steps)).length) {
+        log(JSON.stringify({ event: "agy_joined_turn_failed", session: rawId }));
+        native.finish(); // a late answer finds nobody waiting
+        return;
+      }
+      turn.joinedFailure = undefined; // a command that ends can bring agy back
     }
     const verdict = work.foreground(acp, rawId, turn, exported, now, readConversationStates,
       () => backgroundTasks(rawId, exported.steps));
@@ -5464,7 +5457,7 @@ function applyMemory(acp, rawId, params, dirs) {
 function extraDirsFor(rawId) {
   const dirs = [];
   try {
-    if (readPolicy(policyRoot, rawId)) dirs.push(policyDirOf(policyRoot, rawId));
+    dirs.push(...policyDirsOf(policyRoot, rawId));
     if (memorySessions.has(rawId) && !isGuestSession(rawId) && !isInboxSession(rawId))
       dirs.push(policyDirOf(memoryRoot, rawId));
   } catch {}
@@ -5475,9 +5468,9 @@ function requireAdditionalDirectories(acp){if(!acp.supportsAdditionalDirectories
   assertInboxAttested(acp);if(acp.isAsst)for(const pooled of acpPool.values())pooled.isSessionLoaded(rawId)&&await withAcp(pooled,()=>pooled.closeSession(rawId),!1,signal);const res=await acp.ensureSessionLoaded(rawId,cwd,servers,additionalDirectories,pin??(signal?{signal}:void 0));if(signal?.aborted)throw signal.reason instanceof Error?signal.reason:new RpcError("request cancelled","cancelled",{delivered:"none"});return sessionConfiguration(acp,rawId,res),!!res}async function rollbackUndeliveredSession(acp,rawId,{isLate=!1}={}){if(rawId){assistantWriteProfiles.delete(rawId);readonlySessions.delete(rawId);readonlyProfiles.delete(rawId);const pid=toPersonaId(rawId);if(personaSessions.has(rawId))try{persistPersonaSession(rawId,{closed:!0,deferred:!1})}catch{}inboxSessions.delete(rawId),guestSessions.delete(rawId),a2aTokens.delete(toPersonaId(rawId)),acp.isAsst&&rt.assistantPid(pid,0),removePolicy(policyRoot,rawId),clearMemory(rawId),createdAt.delete(rawId),sessionCwds.delete(rawId),sessionModels.delete(rawId),explicitModels.delete(rawId),sessionModes.delete(rawId),sessionAvailableModes.delete(rawId),sessionWindows.delete(rawId),deferredStarts.delete(rawId),assistants.delete(pid),acpPool.sessionPools.delete(rawId),archived.add(rawId),unreadableSessions.delete(rawId),clearSummaryLag(rawId),personaSessions.delete(rawId),checkedPersonaSessions.delete(rawId),acp.evictSession(rawId);if(acp.proc&&!acp.closed){try{await acp.cancel(rawId,"aborted_start")}catch{}}if(acp.proc&&!acp.closed){try{await acp.closeSession(rawId,{noSpawn:!0})}catch{}}rt.sessionsChanged()}if(isLate){if(acp.isAsst)await retireAssistantAcp(acp,void 0,"aborted_start");else await cleanupAbortedSharedAcp(acp,{retireIdle:!0})}}async function cleanupAbortedSharedAcp(acp,{retireIdle=!1}={}){if(!acp||acp.isAsst||acp.recycling)return;for(;acp.startFlights?.size>0&&!acp.startFlightState;)await Promise.all([...acp.startFlights].map(f=>f.catch(()=>{})));if(acp.recycling)return;if(!acp.proc){for(;acp.dying?.size>0;)await Promise.all([...acp.dying]);if(acp.proc||acp.recycling||acp.startFlight||acp.startFlights?.size>0||acp.startFlightState||acp.sharedSlot||acpBusy(acp,0)||acp.hasLoadedSessions()){pumpSharedStarts();return}if(acp.poolKey!==acpPool.defaultKey&&![...acpPool.sessionPools.values()].includes(acp.poolKey)){acpPool.delete(acp.poolKey,acp),clients.delete(acp),acp.closed=!0}pumpSharedStarts();return}if(retireIdle&&!acp.hasLoadedSessions()&&!acp.startFlight&&!(acp.startFlights?.size>0)&&!acp.startFlightState&&!acpBusy(acp,0)&&!sharedBusy(acp.poolKey)){retireShared(acp.poolKey,acp,"","aborted_start");if(acp.recycling)await acp.recycling}}async function openSession(acp,params,cwd,ctx,onLateSession,onCreate){const signal=ctx?.signal,checkAborted=()=>{if(signal?.aborted)throw signal.reason instanceof Error?signal.reason:new RpcError("request cancelled","cancelled",{delivered:"none"})},raceAbort=p=>signal?(p.catch(()=>{}),awaitWithAbort(p,signal)):p,{policy}=validatePolicyParam(params);checkAborted(),await acp.ensureStarted(0,{signal}),checkAborted();
 const verdict = compat?.currentVerdict(acp.binaryGen, acp.agentVersion || "");
 if (verdict && !verdict.ok) throw incompatibleError(verdict);
-policy&&(requireAdditionalDirectories(acp),splitPolicy(policy));const remForNew=ctx?.remainingMs?.(),newSessionTimeout=remForNew!==void 0?Math.max(1e3,Math.min(3e4,remForNew)):3e4;
+policy&&(requireAdditionalDirectories(acp),splitPolicyChunks(policy));const remForNew=ctx?.remainingMs?.(),newSessionTimeout=remForNew!==void 0?Math.max(1e3,Math.min(3e4,remForNew)):3e4;
 onCreate();
-const res=await acp.newSession({cwd,mcpServers:[]},{timeoutMs:newSessionTimeout,signal,onLateSession}),rawId=res.sessionId;if(!rawId)throw new Error("Antigravity returned no session id");claimIndexedSession(rawId, acp.channelSpec);if(acp.enforceReadonly&&acp.readonlyProfile)rememberReadonlySession(rawId,acp.readonlyProfile);brainCandidateCache.delete(rawId),acp.isAsst&&(acp.assistantId=rawId),createdAt.set(rawId,Date.now());const pid=toPersonaId(rawId),defer=params.defer_mcp===!0&&!!(params.prompt||params.images?.some(img=>img?.data));sessionCwds.set(rawId,cwd);try{checkAborted();if(acp.guest||params.guest_policy){if(!acp.guest||!acp.proc||!acp.proc.pid||!hasToken(params.guest_token))throw new RpcError("Guest session requires isolated worker and valid guest_token",GUEST_POLICY_ERROR_CODE);const gp=normalizeGuestPolicy(params.guest_policy),procBefore=acp.proc,pidBefore=procBefore.pid;await rt.attestGuest({session_id:pid,kind:gp.kind,tools:gp.tools,guest_token:params.guest_token,worker_pid:pidBefore},{signal});if(!acp.proc||acp.proc!==procBefore||acp.proc.pid!==pidBefore)throw new RpcError("Guest worker exited or changed during guest attestation",GUEST_POLICY_ERROR_CODE);acp.attestedProc=procBefore,acp.attestedPid=pidBefore,assistants.add(pid),rt.assistantPid(pid,pidBefore),guestSessions.set(rawId,{policy:gp,rawPolicy:params.guest_policy,settingsPath:acp.inboxSettingsPath})}else if(acp.inbox||params.origin===INBOX_ORIGIN){if(!acp.inbox||!acp.proc||!acp.proc.pid||!hasToken(params.origin_token))throw new RpcError("Inbox session requires isolated worker and valid origin_token",INBOX_POLICY_ERROR_CODE);const procBefore=acp.proc,pidBefore=procBefore.pid,originToken=params.origin_token;params.origin_token="";await rt.attestOrigin({session_id:pid,origin:INBOX_ORIGIN,origin_token:originToken,worker_pid:pidBefore},{signal});if(!acp.proc||acp.proc!==procBefore||acp.proc.pid!==pidBefore)throw new RpcError("Inbox worker exited or changed during origin attestation",INBOX_POLICY_ERROR_CODE);acp.attestedProc=procBefore,acp.attestedPid=pidBefore,assistants.add(pid),rt.assistantPid(pid,pidBefore),inboxSessions.set(rawId,{policy:normalizeInboxPolicy(params.inbox_policy,agyDir,home),rawPolicy:params.inbox_policy,settingsPath:acp.inboxSettingsPath})}checkAborted(),sessionConfiguration(acp,rawId,res);let extraDirs=[];if(policy&&!acp.guest){rememberPolicyTemplate(policy,params?.supervision_role);const dir=syncPolicy(policyRoot,rawId,policy,void 0,{role:params?.supervision_role});dir&&(extraDirs=[dir])}
+const res=await acp.newSession({cwd,mcpServers:[]},{timeoutMs:newSessionTimeout,signal,onLateSession}),rawId=res.sessionId;if(!rawId)throw new Error("Antigravity returned no session id");claimIndexedSession(rawId, acp.channelSpec);if(acp.enforceReadonly&&acp.readonlyProfile)rememberReadonlySession(rawId,acp.readonlyProfile);brainCandidateCache.delete(rawId),acp.isAsst&&(acp.assistantId=rawId),createdAt.set(rawId,Date.now());const pid=toPersonaId(rawId),defer=params.defer_mcp===!0&&!!(params.prompt||params.images?.some(img=>img?.data));sessionCwds.set(rawId,cwd);try{checkAborted();if(acp.guest||params.guest_policy){if(!acp.guest||!acp.proc||!acp.proc.pid||!hasToken(params.guest_token))throw new RpcError("Guest session requires isolated worker and valid guest_token",GUEST_POLICY_ERROR_CODE);const gp=normalizeGuestPolicy(params.guest_policy),procBefore=acp.proc,pidBefore=procBefore.pid;await rt.attestGuest({session_id:pid,kind:gp.kind,tools:gp.tools,guest_token:params.guest_token,worker_pid:pidBefore},{signal});if(!acp.proc||acp.proc!==procBefore||acp.proc.pid!==pidBefore)throw new RpcError("Guest worker exited or changed during guest attestation",GUEST_POLICY_ERROR_CODE);acp.attestedProc=procBefore,acp.attestedPid=pidBefore,assistants.add(pid),rt.assistantPid(pid,pidBefore),guestSessions.set(rawId,{policy:gp,rawPolicy:params.guest_policy,settingsPath:acp.inboxSettingsPath})}else if(acp.inbox||params.origin===INBOX_ORIGIN){if(!acp.inbox||!acp.proc||!acp.proc.pid||!hasToken(params.origin_token))throw new RpcError("Inbox session requires isolated worker and valid origin_token",INBOX_POLICY_ERROR_CODE);const procBefore=acp.proc,pidBefore=procBefore.pid,originToken=params.origin_token;params.origin_token="";await rt.attestOrigin({session_id:pid,origin:INBOX_ORIGIN,origin_token:originToken,worker_pid:pidBefore},{signal});if(!acp.proc||acp.proc!==procBefore||acp.proc.pid!==pidBefore)throw new RpcError("Inbox worker exited or changed during origin attestation",INBOX_POLICY_ERROR_CODE);acp.attestedProc=procBefore,acp.attestedPid=pidBefore,assistants.add(pid),rt.assistantPid(pid,pidBefore),inboxSessions.set(rawId,{policy:normalizeInboxPolicy(params.inbox_policy,agyDir,home),rawPolicy:params.inbox_policy,settingsPath:acp.inboxSettingsPath})}checkAborted(),sessionConfiguration(acp,rawId,res);let extraDirs=[];if(policy&&!acp.guest){rememberPolicyTemplate(policy,params?.supervision_role);const dir=syncPolicy(policyRoot,rawId,policy,void 0,{role:params?.supervision_role});dir&&(extraDirs=policyDirsOf(policyRoot,rawId))}
       applyMemory(acp, rawId, params, extraDirs);
       // Create the session ID before ordinary turns discover its scoped tools.
       if(!defer&&(!options.verifyPersonaMcp||acp.inbox||acp.guest)){const servers=await raceAbort(mcpServersFor(pid,acp.isAsst,!!acp.guest));checkAborted(),await raceAbort(loadSession(acp,rawId,cwd,servers,extraDirs,signal)),checkAborted()}const explicitStartModel=typeof params.model=="string"&&!!params.model.trim(),startDefault=explicitStartModel?{}:resolveSettingsModel(acp,acp.channelSpec,rawId);await raceAbort(applySessionOptions(acp,rawId,{model:explicitStartModel?configuredModel(params.model,acp.channelSpec):startDefault.model,settings_model:!explicitStartModel&&!!startDefault.model,permission_mode:acp.guest||acp.enforceReadonly?"default":params.permission_mode||(acp.inbox?"default":configuredMode()),effort:params.effort,orchestrator:params.orchestrator,settings_mode:!params.permission_mode&&!acp.inbox&&!acp.guest&&!acp.enforceReadonly,readonly:params.readonly===!0,signal})),checkAborted(),defer&&deferredStarts.set(rawId,!0),rememberPersonaSession(rawId,cwd,acp,params.readonly===!0?{readonly:!0}:{}),checkAborted()}catch(err){throw await rollbackUndeliveredSession(acp,rawId),err}return acp.isAsst&&bindAssistant(acp,rawId),rawId}async function start(params,_onEarlyId,ctx={}){const signal=ctx?.signal,checkAborted=()=>{if(signal?.aborted)throw signal.reason instanceof Error?signal.reason:new RpcError("request cancelled","cancelled",{delivered:"none"})};if(want)throw new RpcError("Antigravity is restarting to apply an update; try again shortly","agy_upgrading",{delivered:"none",retryable:!0});const spec=params.channel?resolveChannel(params.channel):defaultChannel;checkAborted();await awaitWithAbort(Promise.resolve(checkCredentials(false,spec)),signal);checkAborted();const cwd=resolve(params.cwd||home),isAsst=params.assistant===!0||isAssistantDir(cwd,home,baseEnv),isInbox=params.origin===INBOX_ORIGIN,isGuest=wantGuestOf("",params.guest_policy,params.origin);if((isInbox||isGuest)&&params.enforce_readonly===!0)throw readonlyUnsupportedError("Enforced read-only cannot combine with inbox or guest isolation");const roProfile=!isInbox&&!isGuest?resolveEnforceReadonly(params,"",{requireExplicitSandbox:!0}):null,roScope=readonlyPoolScope(roProfile),boundary=roProfile?null:assistantWriteProfile(params,isAsst&&!isInbox&&!isGuest);let inboxWritten,guestWritten;if(isGuest){if(!isAsst||!hasToken(params.guest_token))throw new RpcError("Guest session requires assistant mode and a valid guest_token",GUEST_POLICY_ERROR_CODE);if(params.permission_mode&&params.permission_mode!=="default")throw modeErr(1);guestWritten=writeGuestSettings(agyDir,`guest-start-${newToken()}${newToken()}`,{channelSpec:spec,guestPolicy:params.guest_policy,home}),activeInboxSettings.add(guestWritten.policyDir)}else if(isInbox){if(!isAsst||!hasToken(params.origin_token))throw new RpcError("Inbox session requires assistant mode and a valid origin_token",INBOX_POLICY_ERROR_CODE);if(params.permission_mode==="auto"||params.permission_mode==="plan")throw modeErr();inboxWritten=writeInboxSettings(agyDir,`inbox-start-${newToken()}${newToken()}`,{channelSpec:spec,inboxPolicy:params.inbox_policy,home}),activeInboxSettings.add(inboxWritten.policyDir)}if(roProfile&&params.permission_mode&&params.permission_mode!=="default")throw new RpcError("Enforced read-only sessions only support default permission mode","modes_unsupported");let acp;try{acp=isGuest?makeAcp(!0,params.env,spec,spec.key,{guest:!0,inboxPolicyDir:guestWritten.policyDir,inboxSettingsPath:guestWritten.filePath,inboxGeminiDir:guestWritten.geminiDir,inboxAgyConfigDir:guestWritten.agyConfigDir,guestPolicyKey:JSON.stringify(guestWritten.policy),guestTools:guestWritten.policy.tools}):isInbox?makeAcp(!0,params.env,spec,spec.key,{inbox:!0,inboxPolicyDir:inboxWritten.policyDir,inboxSettingsPath:inboxWritten.filePath,inboxGeminiDir:inboxWritten.geminiDir,inboxAgyConfigDir:inboxWritten.agyConfigDir,inboxPolicyKey:JSON.stringify(inboxWritten.policy),inboxDenyPatterns:inboxWritten.policy.denyPaths}):isAsst?makeAcp(!0,params.env,spec,spec.key,{writeProfile:boundary?.profile,readonlyProfile:roProfile}):acpPool.get(spec,cwd,roProfile?{scope:roScope,readonlyProfile:roProfile}:void 0)}catch(err){const w=guestWritten||inboxWritten;if(w)activeInboxSettings.delete(w.policyDir),removeInboxSettings(agyDir,w.policyDir);throw err}if(roProfile&&acp.readonlyProfile?.key!==roProfile.key)throw readonlyUnsupportedError();!isAsst&&syncReaper();let creationAttempted = false;
@@ -5959,8 +5952,9 @@ function recoveryOptionsChanged(selected) {
 let retried = false, steered = false, recovery;
 for (let attempt = 0;; attempt++) {
   let resumed = false, rejectedOptions, replaySent = false;
-try{const runSetup=async()=>{resumed=!1;if(acp.guest&&!isAttestedGuestAcp(acp)&&(!hasToken(params.guest_token))){await retireAssistantAcp(acp,void 0,"attestation_failed");throw new RpcError("Guest worker requires valid guest_token attestation",GUEST_POLICY_ERROR_CODE)}if(acp.inbox&&!isAttestedInboxAcp(acp)&&(!hasToken(params.origin_token))){await retireAssistantAcp(acp,void 0,"attestation_failed");throw new RpcError("Inbox worker requires valid origin_token attestation",INBOX_POLICY_ERROR_CODE)}try{if (pin) pin.assertLoaded(); else await acp.ensureStarted();markEntry(entry,"process"),!acp.guest&&nextPolicy&&requireAdditionalDirectories(acp);if(acp.guest&&!isAttestedGuestAcp(acp)){if(!acp.proc||!acp.proc.pid||!hasToken(params.guest_token))throw new RpcError("Guest worker requires valid guest_token attestation",GUEST_POLICY_ERROR_CODE);const gp=guestPolicyFor(rawId,params.guest_policy);if(!gp)throw new RpcError("Guest session requires a valid guest_policy",GUEST_POLICY_ERROR_CODE);const procBefore=acp.proc,pidBefore=procBefore.pid;await rt.attestGuest({session_id:pid,kind:gp.kind,tools:gp.tools,guest_token:params.guest_token,worker_pid:pidBefore});if(!acp.proc||acp.proc!==procBefore||acp.proc.pid!==pidBefore)throw new RpcError("Guest worker exited or changed during guest attestation",GUEST_POLICY_ERROR_CODE);acp.attestedProc=procBefore,acp.attestedPid=pidBefore,rt.assistantPid(pid,pidBefore),guestSessions.set(rawId,{policy:gp,rawPolicy:params.guest_policy??guestSessions.get(rawId)?.rawPolicy??gp,settingsPath:acp.inboxSettingsPath})}if(acp.inbox&&!isAttestedInboxAcp(acp)){if(!acp.proc||!acp.proc.pid||!hasToken(params.origin_token))throw new RpcError("Inbox worker requires valid origin_token attestation",INBOX_POLICY_ERROR_CODE);const procBefore=acp.proc,pidBefore=procBefore.pid,originToken=params.origin_token;params.origin_token="";await rt.attestOrigin({session_id:pid,origin:INBOX_ORIGIN,origin_token:originToken,worker_pid:pidBefore});if(!acp.proc||acp.proc!==procBefore||acp.proc.pid!==pidBefore)throw new RpcError("Inbox worker exited or changed during origin attestation",INBOX_POLICY_ERROR_CODE);acp.attestedProc=procBefore,acp.attestedPid=pidBefore,rt.assistantPid(pid,pidBefore)}acp.inbox&&(params.origin_token="")}catch(err){if(acp.inbox&&!isAttestedInboxAcp(acp)||acp.guest&&!isAttestedGuestAcp(acp))await retireAssistantAcp(acp,void 0,"attestation_failed");throw err}let extraDirs=[];if(!acp.guest&&(nextPolicy||prevPolicy)){const dir=syncPolicy(policyRoot,rawId,nextPolicy,void 0,{role:params?.supervision_role||readPolicyMeta(policyRoot,rawId)?.role||""});dir&&(extraDirs=[dir])}
+try{const runSetup=async()=>{resumed=!1;if(acp.guest&&!isAttestedGuestAcp(acp)&&(!hasToken(params.guest_token))){await retireAssistantAcp(acp,void 0,"attestation_failed");throw new RpcError("Guest worker requires valid guest_token attestation",GUEST_POLICY_ERROR_CODE)}if(acp.inbox&&!isAttestedInboxAcp(acp)&&(!hasToken(params.origin_token))){await retireAssistantAcp(acp,void 0,"attestation_failed");throw new RpcError("Inbox worker requires valid origin_token attestation",INBOX_POLICY_ERROR_CODE)}try{if (pin) pin.assertLoaded(); else await acp.ensureStarted();markEntry(entry,"process"),!acp.guest&&nextPolicy&&requireAdditionalDirectories(acp);if(acp.guest&&!isAttestedGuestAcp(acp)){if(!acp.proc||!acp.proc.pid||!hasToken(params.guest_token))throw new RpcError("Guest worker requires valid guest_token attestation",GUEST_POLICY_ERROR_CODE);const gp=guestPolicyFor(rawId,params.guest_policy);if(!gp)throw new RpcError("Guest session requires a valid guest_policy",GUEST_POLICY_ERROR_CODE);const procBefore=acp.proc,pidBefore=procBefore.pid;await rt.attestGuest({session_id:pid,kind:gp.kind,tools:gp.tools,guest_token:params.guest_token,worker_pid:pidBefore});if(!acp.proc||acp.proc!==procBefore||acp.proc.pid!==pidBefore)throw new RpcError("Guest worker exited or changed during guest attestation",GUEST_POLICY_ERROR_CODE);acp.attestedProc=procBefore,acp.attestedPid=pidBefore,rt.assistantPid(pid,pidBefore),guestSessions.set(rawId,{policy:gp,rawPolicy:params.guest_policy??guestSessions.get(rawId)?.rawPolicy??gp,settingsPath:acp.inboxSettingsPath})}if(acp.inbox&&!isAttestedInboxAcp(acp)){if(!acp.proc||!acp.proc.pid||!hasToken(params.origin_token))throw new RpcError("Inbox worker requires valid origin_token attestation",INBOX_POLICY_ERROR_CODE);const procBefore=acp.proc,pidBefore=procBefore.pid,originToken=params.origin_token;params.origin_token="";await rt.attestOrigin({session_id:pid,origin:INBOX_ORIGIN,origin_token:originToken,worker_pid:pidBefore});if(!acp.proc||acp.proc!==procBefore||acp.proc.pid!==pidBefore)throw new RpcError("Inbox worker exited or changed during origin attestation",INBOX_POLICY_ERROR_CODE);acp.attestedProc=procBefore,acp.attestedPid=pidBefore,rt.assistantPid(pid,pidBefore)}acp.inbox&&(params.origin_token="")}catch(err){if(acp.inbox&&!isAttestedInboxAcp(acp)||acp.guest&&!isAttestedGuestAcp(acp))await retireAssistantAcp(acp,void 0,"attestation_failed");throw err}let extraDirs=[];if(!acp.guest&&(nextPolicy||prevPolicy)){const dir=syncPolicy(policyRoot,rawId,nextPolicy,void 0,{role:params?.supervision_role||readPolicyMeta(policyRoot,rawId)?.role||""});dir&&(extraDirs=policyDirsOf(policyRoot,rawId))}
       applyMemory(acp, rawId, params, extraDirs);
+      if (acp.bound && acp.proc?.pid && !acp.inbox && !acp.guest) reportAssistantWorker(acp, rawId, acp.proc.pid);
       const storedModel=params.model?void 0:readStoredModel(rawId),previousModel=storedModel||(params.model?void 0:sessionModels.get(rawId)),previousEffort=readStoredMode(rawId)?.effort,reloaded=await loadSession(acp,rawId,cwd,await mcpServersFor(pid,acp.isAsst,!!acp.guest),extraDirs,undefined,pin);pin?.assertLoaded();if(cancelled())return;markEntry(entry,"session");resumed=!0,unreadableSessions.delete(rawId);
 if (recovery?.options) {
   const selected = recovery.options;
@@ -5990,7 +5984,8 @@ const runPromptPollTick = (snapshotOverride) => {
     if (!snapshot) {
       const delta = !probe && turn.liveSteps.length && pollTurnExportDeltaSync(rawId, turn);
       const candidate = due && delta && lastRelevantStep(delta.steps, turn.exportedBaseMax);
-      const verifyTail = candidate && (completedReply(candidate) || candidate.type === "ERROR_MESSAGE");
+      const verifyTail = candidate && (completedReply(candidate) || candidate.type === "ERROR_MESSAGE") ||
+        delta && joinedTurnFailed(rawId, turn, { steps: delta.steps, branch: turn.exportBranch }, now);
       if (delta && !verifyTail) {
         snapshot = { exported: { steps: delta.steps, branch: turn.exportBranch } };
       } else if (isUncachedHugeTranscript(rawId)) {
@@ -6010,7 +6005,8 @@ const runPromptPollTick = (snapshotOverride) => {
     const at = exportProgress(turn, snapshot.exported, now, workEpoch);
     if (at !== undefined) markForeground(rawId, pid, turn, at);
     observeCompaction(rawId, pid, turn, steps, params, acp, snapshot.exported.branch);
-    const settledDue = due || completionDue(turn, elapsed, bgWaitGraceMs, quietSettleMs);
+    const settledDue = due || completionDue(turn, elapsed, bgWaitGraceMs, quietSettleMs) ||
+      joinedTurnFailed(rawId, turn, snapshot.exported, now);
     if (settledDue && snapshot.raw || now >= turn.cancelDeadline) {
       pollForegroundTurn(rawId, pid, turn, acp, snapshot.exported, now);
     }
@@ -6235,13 +6231,11 @@ function editQueue({ session_id, keep, expected_queue, expected_unconfirmed }) {
   return { queue, ...(images.some(Boolean) ? { images } : {}) };
 }
 async function sendNow(params) {
-  const { session_id, stop_background, assistant_write_boundary: writeBoundary, assistant_write_generation: writeGeneration, assistant_sandbox: writeSandbox, assistant_write_profile: writeProfile, assistant_write_blocked: writeBlocked, _afterStuckRecovery: afterStuckRecovery } = params;
+  const { session_id, stop_background, assistant_write_boundary: writeBoundary, _afterStuckRecovery: afterStuckRecovery } = params;
   const rawId = ownedId(session_id), pid = toPersonaId(rawId), runner = activeTurns.get(pid);
   if (stop_background) return runner?.waiting && cancelPrompt(rawId, runner.turn); // Stop them and send: head goes next
-  // On the idle/recovery path a direct Send Now may arrive before the session list restored this
-  // conversation. Reload persisted identity first so inbox/guest/channel/cwd checks and the resume
-  // fingerprint are authoritative and getQueue reads the restored queue. Never on a live runner:
-  // restoreQueue must not replace an active queue.
+  // Send Now can precede the session list. Restore identity and cwd before
+  // checking the saved queue, but never overwrite a live worker's queue.
   if (!runner) restorePersonaSession(rawId);
   const queue = getQueue(pid), head = queue.find(sendable);
   if (!head) throw queueRejected(pid, "send_now", "no_sendable_head", unconfirmedQueue());
@@ -6250,26 +6244,19 @@ async function sendNow(params) {
     if (hasLiveWork(pid) || isNativeBusy(rawId)) {
       throw queueRejected(pid, "send_now", "live_work", queuedPromptBusy("agy_prompt_busy"), "agy_prompt_busy");
     }
-    // Node-injected current verified profile (positive generation; omitted for seed/unverified
-    // snapshots). Fresh off/enforce both clear stale markers; execution still gates when active.
-    // Missing field => older Node: fall back to the persisted-record proof (#34785).
-    const nodeProfilePresent = writeBoundary !== undefined;
-    let freshVerifiedAuthority = false;
-    if (nodeProfilePresent) {
-      const update = assistantWriteProfile({ assistant_write_boundary: writeBoundary, assistant_write_generation: writeGeneration, assistant_sandbox: writeSandbox, assistant_write_profile: writeProfile, assistant_write_blocked: writeBlocked }, isAssistant(rawId) && !isInboxSession(rawId) && !isGuestSession(rawId));
-      if (update) {
-        rememberAssistantWriteProfile(rawId, update);
-        freshVerifiedAuthority = Number.isSafeInteger(update.generation) && update.generation > 0;
-      }
-    }
-    const markerAuthorityOK = nodeProfilePresent ? freshVerifiedAuthority : persistedWriteBoundaryOff();
+  }
+  // Refresh the worker profile before a live handoff or a restored queue.
+  const update = writeBoundary === undefined ? undefined :
+    assistantWriteProfile(params, isAssistant(rawId) && !isInboxSession(rawId) && !isGuestSession(rawId));
+  if (update) rememberAssistantWriteProfile(rawId, update);
+  if (!runner) {
+    // Older nodes need proof that writes are unrestricted (#34785).
+    const freshVerifiedAuthority = Number.isSafeInteger(update?.generation) && update.generation > 0;
+    const markerAuthorityOK = writeBoundary === undefined ? persistedWriteBoundaryOff() : freshVerifiedAuthority;
     const changed = detail => queueRejected(pid, "send_now", detail,
       new RpcError(queueNotice("review"), "queue_changed", { delivered: "none" }));
-    // Validate every recovered entry before mutating any persisted resume marker. This map only
-    // computes the prospective key; it must not write entry.input.resumeKey. If a later entry throws
-    // (orchestrator marker / settings drift / authority), no earlier entry has lost its review
-    // marker, so a subsequent queue.edit -> replaceQueue cannot persist a half-migrated queue. Keys
-    // are committed in a second pass only once the whole queue passes.
+    // Commit resume keys only after the entire queue passes validation.
+    // Otherwise a later edit could persist a partial migration and lose review markers.
     const planned = queue.map(entry => {
       if (!entry.recovered || !sendable(entry)) return { entry };
       // Isolated sessions need fresh attestation tokens the journal never stores: never auto-resume.
@@ -6280,30 +6267,15 @@ async function sendNow(params) {
       // The journal stores only text/images/id/key. Rebuild the session-scoped params.
       const next = prepareEntry(rawId, pid, { ...entry.params });
       if (Object.keys(next.params).some(k => RESUME_HARD_REVIEW_PARAM_KEYS.has(k))) throw changed("protected_params");
-      // An in-memory protected write profile is authority the snapshot cannot preserve. A fresh
-      // verified profile injected on this very Send Now is the current authority itself, so it
-      // supersedes that check; execution still gates writes when the injected profile is active.
+      // A saved queue cannot prove write authority. Only a fresh profile can replace it.
       if (!freshVerifiedAuthority && hasActiveWriteAuthority(rawId, next.params)) throw changed("write_authority");
-      // Persistent-settings fingerprint excludes the non-journaled env/context dimensions. Accepts
-      // both the original six-element (#31491) and #34537 seven-element encodings.
-      const fingerprint = resumeSettingsFingerprint(rawId, next);
-      let commitKey;
-      if (storedFingerprintMatches(rawId, next, storedKey)) {
-        commitKey = fingerprint; // canonicalize older encoding
-      } else if (storedKey === RESUME_REVIEW_KEY) {
-        // #34537 marked entries conservatively for context/env/write-generation/unknown causes.
-        // The live context is derived and its durable envelopes are in the message text; env is
-        // rebuilt by ACP. Clear this opaque marker only with an explicit off write-boundary record.
+      const commitKey = resumeSettingsFingerprint(rawId, next);
+      if (storedKey === RESUME_REVIEW_KEY) {
         if (!markerAuthorityOK) throw changed("review_key");
-        commitKey = fingerprint;
-      } else if (typeof storedKey === "string" && storedKey) {
-        // A present fingerprint matching neither encoding is a real settings/channel drift.
-        throw changed("fingerprint_mismatch");
-      } else {
-        // Keyless journals predate resume keys and may hide an authority dimension. Migrate once only
-        // on fresh verified authority (or the persisted off record for an older Node); else gate.
+      } else if (typeof storedKey !== "string" || !storedKey) {
         if (!markerAuthorityOK) throw changed("keyless_boundary_unknown");
-        commitKey = fingerprint;
+      } else if (storedKey !== commitKey && storedKey !== resumeSettingsFingerprint(rawId, next, true)) {
+        throw changed("fingerprint_mismatch");
       }
       return { entry, next, commitKey };
     });
@@ -6322,9 +6294,6 @@ async function sendNow(params) {
       remaining: queuedTurns.get(pid)?.length ?? 0,
     }));
     return startQueue(rawId, pid, first);
-  }
-  if (writeBoundary !== undefined) {
-    rememberAssistantWriteProfile(rawId, assistantWriteProfile({ assistant_write_boundary: writeBoundary, assistant_write_generation: writeGeneration, assistant_sandbox: writeSandbox, assistant_write_profile: writeProfile, assistant_write_blocked: writeBlocked }, isAssistant(rawId) && !isInboxSession(rawId) && !isGuestSession(rawId)));
   }
   if (runner.acp && detectStuckIdleSession(rawId, runner.acp)) {
     const recovered = await recoverStuckIdleSession(rawId, "send_now", { acp: runner.acp });

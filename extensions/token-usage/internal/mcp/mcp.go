@@ -237,8 +237,40 @@ func (s *server) call(params json.RawMessage) (any, *rpcError) {
 	return toolResult(res), nil
 }
 
+// checkFields enforces the exact property names advertised by tools/list. Decoding
+// straight into a Go struct can silently turn a misspelled or null model into
+// an omitted model, which targets the global budget.
+func checkFields(name string, args json.RawMessage) error {
+	if len(args) == 0 {
+		return nil // The tool handles missing required arguments.
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(args, &fields); err != nil || fields == nil {
+		return errors.New("tool arguments must be an object")
+	}
+	for _, tool := range Tools() {
+		if tool.Name != name {
+			continue
+		}
+		props := tool.Schema["properties"].(map[string]any)
+		for key, value := range fields {
+			if _, ok := props[key]; !ok {
+				return fmt.Errorf("%s has no argument %q", name, key)
+			}
+			if bytes.Equal(value, []byte("null")) {
+				return fmt.Errorf("%s argument %q cannot be null", name, key)
+			}
+		}
+		break
+	}
+	return nil
+}
+
 // run does one tool's work.
 func (s *server) run(name string, args json.RawMessage) (any, error) {
+	if err := checkFields(name, args); err != nil {
+		return nil, err
+	}
 	switch name {
 	case "usage_summary":
 		return s.summary(args)

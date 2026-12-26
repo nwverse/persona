@@ -450,6 +450,7 @@ type larkGrantHub struct {
 	nextCard int
 	nextSess int
 	posting  func() // runs while a card is being sent
+	pushes   int
 }
 
 func newLarkGrantHub() *larkGrantHub {
@@ -603,7 +604,10 @@ func (h *larkGrantHub) AppCall(_ context.Context, call w.AppCall) (json.RawMessa
 }
 
 func (*larkGrantHub) CredentialRevoked(context.Context, string) (bool, error) { return false, nil }
-func (*larkGrantHub) NotifyRequest(context.Context, assistant.NotifyRequest) (assistant.NotifyResult, error) {
+func (h *larkGrantHub) NotifyRequest(context.Context, assistant.NotifyRequest) (assistant.NotifyResult, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.pushes++
 	return assistant.NotifyResult{}, nil
 }
 func (*larkGrantHub) Broadcast(context.Context, assistant.Broadcast) {}
