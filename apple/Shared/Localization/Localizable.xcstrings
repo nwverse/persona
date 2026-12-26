@@ -288406,18 +288406,18 @@
         }
       }
     },
-    "Will be handed to %@ automatically · not marked done yet": {
+    "Will be handed to %@ automatically · not marked done": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Will be handed to %1$@ automatically · not marked done yet"
+            "value": "Will be handed to %1$@ automatically · not marked done"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "あとで自動的に%1$@に任せます · まだ完了にしていません"
+            "value": "あとで自動的に%1$@に任せます · 完了にはしていません"
           }
         },
         "zh-Hans": {

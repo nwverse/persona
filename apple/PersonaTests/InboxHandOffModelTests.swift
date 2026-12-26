@@ -206,7 +206,7 @@ struct InboxHandOffModelTests {
         #expect(m.goesLater && calls.done == 0)
         let later = m.sentNotice(to: "Weekly")
         #expect(later.style == .later)
-        #expect(later.words == String(localized: "Will be handed to \("Weekly") automatically · not marked done yet"))
+        #expect(later.words == String(localized: "Will be handed to \("Weekly") automatically · not marked done"))
         calls.agentKept = false
         #expect(await m.send(ask: "b"))
         let sent = m.sentNotice(to: "Weekly")

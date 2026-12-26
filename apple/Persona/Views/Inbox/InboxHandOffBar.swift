@@ -137,7 +137,7 @@ struct InboxHandOffBar: View {
             if was, !now, handOff.sent == nil, let typed, text.isEmpty { text = typed }
             #endif
             guard was, !now, let sent = handOff.sent else { return }
-            Haptics.success()
+            if handOff.goesLater { Haptics.tap() } else { Haptics.success() }
             justSent = true
             #if os(iOS)
             handOff.route?.rememberSource(sent.target)
