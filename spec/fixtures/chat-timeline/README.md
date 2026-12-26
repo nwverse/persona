@@ -143,8 +143,8 @@ evidence is truncated, a turn-only card that is not a `postRewriteReplacement` a
 alive by an authoritative surviving turn or item must never default to `keep`: with
 `earlier_history_pending === false` it fails closed to `retire`; with `earlier_history_pending === true` it
 fails closed to `defer` (hidden from active state, no proof while pending, and retired once pending becomes
-false without proof). A card that names neither an item nor a turn stays `keep`: a rewind does not retire it by
-either, and nothing could ever prove it alive. A genuinely surviving older turn-only card converges to `keep` when the older
+false without proof). A card that names neither an item nor a turn stays `keep`: the client has no evidence about it
+either way. A genuinely surviving older turn-only card converges to `keep` when the older
 transcript page that proves its turn identity loads. Truncation never resurrects an evicted retracted card
 on a stale replay, including chained rewinds.
 

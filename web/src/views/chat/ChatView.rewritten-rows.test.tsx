@@ -34,10 +34,10 @@ let hub: FeedItem[] = [];
 
 beforeEach(() => {
   vi.useFakeTimers({ now: Date.parse(at(3_000)) });
-  // every read of the feed gives all the cards the hub has
+  // the hub keeps all of its cards; a read gives those that are new since the last one
   vi.stubGlobal("fetch", vi.fn(async (input: string) => {
     const url = new URL(input, "http://localhost"), since = url.searchParams.get("since");
-    const body = JSON.stringify(url.pathname.endsWith("/feed") ? { items: hub.filter((card) => !since || card.at > since), watermark: at(0), next_cursor: "" } : {});
+    const body = JSON.stringify(url.pathname.endsWith("/feed") ? { items: hub.filter((card) => !since || card.at > since), watermark: hub.at(-1)?.at ?? at(0), next_cursor: "" } : {});
     return { ok: true, status: 200, headers: new Headers(), text: async () => body, json: async () => JSON.parse(body) };
   }));
 });
