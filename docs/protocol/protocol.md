@@ -5952,7 +5952,8 @@ Claude Code Assistant conversations with `capabilities.rewind_any_point: true`. 
   target on (`assistant.rewinds`) and takes them off again when the computer refuses it. The rest is settled from the transcript, not from
   the answer, so a lost answer, a restart or the same request again change nothing, and what the owner cleared is not taken for rewound.
   The task signals a rewound supervision message told are raised once more while they stand, with the task's title, the signal and the link
-  and never the message's words. The conversation that sent a relayed message gets a quiet notice with its next message.
+  and never the message's words. One about an Agent, or about a direction's leader, is settled when that one worked since, not another one,
+  or when the direction ended. The conversation that sent a relayed message gets a quiet notice with its next message.
   `assistant.rewind_told` keeps the last 500 signals told, for 30 days, each with the one message that told it last: a signal another
   message told since, in any conversation, is not raised.
 - **How a held message ends.** Every one ends once, as delivered or as not delivered, and the delivered ones in their order, with nobody
