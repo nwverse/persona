@@ -15,7 +15,7 @@ import {
   latestWarning, recordTitle, recordTone, runningChannelOf, shouldAutoCheckAfterSourceSwitch, shouldAutoCheckOnOpen, startLatestHubUpdate, updateFinished,
   updateGuidance, updateView, updateWorking, type UpdateGuidance,
 } from "../../lib/hub-update-settings";
-import { pausedByUpdate, type PausedFeature } from "../../lib/handoff-review";
+import { pausedByUpdate, type PausedFeature } from "../../lib/update-pauses";
 import { machineDeployment } from "../../lib/machine-deploy";
 import { BUILTIN_MANAGER } from "../../lib/manager-choice";
 import { managerOf, multiManager, useRoster } from "../../lib/managers";

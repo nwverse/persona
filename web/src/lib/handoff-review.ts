@@ -1,7 +1,6 @@
 // The features built into Persona that move to their marketplace package only once the owner confirms
-// (docs/extensions/extensions.md "Built-ins moving to the marketplace"). The hub decides which ones wait, why, and
-// which ones a newer Persona leaves out; this reads that answer and confirms through the marketplace's own preview and
-// upgrade routes.
+// (docs/extensions/extensions.md "Built-ins moving to the marketplace"). The hub decides which ones wait and why;
+// this reads that answer and confirms through the marketplace's own preview and upgrade routes.
 import { t } from "../i18n";
 import { errorText } from "./api";
 import { extRoot } from "./extension-api";
@@ -25,38 +24,13 @@ export interface HandoffReviewItem {
   added_permissions?: ExtensionPermission[];
 }
 
-/** A feature in use that the newer Persona no longer carries (Go extmgr.pausedBuiltin). */
-export interface PausedFeature {
-  id: string;
-  name: string;
-}
-
 interface UpgradesAnswer {
   handoff_review?: HandoffReviewItem[];
-  pauses?: PausedFeature[];
 }
 
 /** The features waiting for the owner; none from a hub that does not list them. Reading changes nothing. */
 export const readHandoffReview = (client: ScopedAssistantClient): Promise<HandoffReviewItem[]> =>
   client.read<UpgradesAnswer>(`${extRoot()}/-/upgrades`, { fresh: true }).then((r) => r?.handoff_review ?? []);
-
-/** How long starting an update waits for the reminder: it never holds the update back. */
-export const PAUSES_WAIT_MS = 3000;
-
-/**
- * The features in use that stop when Persona updates to a release carrying only `carried`. None when the release does
- * not say, or when the hub does not answer in time: this is a reminder, not a gate.
- */
-export async function pausedByUpdate(carried: readonly string[] | undefined, client: ScopedAssistantClient): Promise<PausedFeature[]> {
-  if (!carried) return [];
-  try {
-    const query = new URLSearchParams({ carried: carried.join(",") });
-    const answer = await client.read<UpgradesAnswer>(`${extRoot()}/-/upgrades?${query}`, { timeout: PAUSES_WAIT_MS });
-    return answer?.pauses ?? [];
-  } catch {
-    return [];
-  }
-}
 
 /** Reads the official marketplace again, for features it could not offer. */
 export async function rereadOfficialMarket(client: ScopedAssistantClient): Promise<void> {

@@ -1,9 +1,6 @@
 import { t } from "../../i18n";
 import { errorText } from "../../lib/api";
-import { pausedByUpdate } from "../../lib/handoff-review";
-import { BUILTIN_MANAGER } from "../../lib/manager-choice";
 import { navigate } from "../../lib/router";
-import { bindScopedAssistant, ownedAssistant } from "../../lib/scoped-assistant-api";
 import { dismissHubNotice, extractConflictUpdateStatus, hubNoticeKey, hubNoticeText, hubNoticeTitle, setHubUpdateSettings, startHubUpdate, type HubNotice, type HubUpdateStatus } from "../../lib/hub-update";
 import { Spinner, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
@@ -34,8 +31,8 @@ export default function HubNoticeView({ notice, onNavigate, onStatus, onDismiss 
   }
   // Features that would pause are listed in Settings' confirmation, so an update that has any starts there.
   async function startOrList(carried?: string): Promise<HubUpdateStatus | null> {
-    const client = bindScopedAssistant(ownedAssistant(BUILTIN_MANAGER), { kind: "extension-market", id: "update" });
-    if ((await pausedByUpdate(carried?.split(","), client)).length === 0) return startHubUpdate(false);
+    const paused = carried === undefined ? [] : await import("../../lib/update-pauses").then((m) => m.pausedByNotice(carried)).catch(() => []);
+    if (paused.length === 0) return startHubUpdate(false);
     openSettings();
     return null;
   }

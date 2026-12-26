@@ -19,7 +19,7 @@ import {
   type HubUpgradeSeverity,
   type HubUpgradeStatus,
 } from "../../lib/hub-update";
-import type { PausedFeature } from "../../lib/handoff-review";
+import type { PausedFeature } from "../../lib/update-pauses";
 import { Button, cx, Dialog, Spinner } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { PausedFeatures } from "./HandoffReviewCard";

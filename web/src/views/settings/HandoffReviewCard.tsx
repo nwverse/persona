@@ -1,8 +1,9 @@
 import { Suspense, useCallback, useEffect, useState } from "react";
 import { t } from "../../i18n";
-import { readHandoffReview, type HandoffReviewItem, type PausedFeature } from "../../lib/handoff-review";
+import { readHandoffReview, type HandoffReviewItem } from "../../lib/handoff-review";
 import { lazyPage } from "../../lib/lazy-page";
 import type { ScopedAssistantClient } from "../../lib/scoped-assistant-api";
+import type { PausedFeature } from "../../lib/update-pauses";
 import { Button } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 
