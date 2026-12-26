@@ -45,13 +45,13 @@ export function detectTableDelimiter(name: string, sample: string): string {
   const dot = clean.lastIndexOf('.');
   const ext = dot >= 0 ? clean.slice(dot + 1).toLowerCase() : '';
   if (ext === 'tsv' || ext === 'tab') return '\t';
-  const limit = Math.min(sample.length, 4096);
+  const limit = Math.min(sample.length, 65536);
   let semicolons = 0;
   let commas = 0;
   let tabs = 0;
   let inQuotes = false;
   let fieldStart = true;
-  let rows = 0;
+  let hasContent = false;
   const start = limit > 0 && sample.charCodeAt(0) === 0xfeff ? 1 : 0;
   for (let i = start; i < limit; i++) {
     const ch = sample[i];
@@ -65,6 +65,13 @@ export function detectTableDelimiter(name: string, sample: string): string {
       }
       continue;
     }
+    if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && i + 1 < limit && sample[i + 1] === '\n') i++;
+      if (hasContent) break;
+      fieldStart = true;
+      continue;
+    }
+    hasContent = true;
     if (ch === '"' && fieldStart) {
       inQuotes = true;
       fieldStart = false;
@@ -79,11 +86,6 @@ export function detectTableDelimiter(name: string, sample: string): string {
     } else if (ch === '\t') {
       tabs++;
       fieldStart = true;
-    } else if (ch === '\n' || ch === '\r') {
-      if (ch === '\r' && i + 1 < limit && sample[i + 1] === '\n') i++;
-      fieldStart = true;
-      rows++;
-      if (rows >= 5) break;
     } else {
       fieldStart = false;
     }
