@@ -85,7 +85,7 @@ const ANCHORED_CATEGORIES = {
     "triage-wake", "triage-tool-loop", "triage-closeout", "triage-closeout-ask", "triage-reply-reminder",
   ],
   safety: [
-    "default-permissions", "outward-confirmation", "readonly-mode", "approval-mirror-main", "owner-reply-approval",
+    "default-permissions", "outward-confirmation", "readonly-mode", "approval-mirror-main", "rule-suggestions", "owner-reply-approval",
     "standing-authorizations", "assistant-write-boundary", "coding-agent-permission", "coding-agent-role-permissions", "agent-approval-routing",
   ],
   "background-ai": [],

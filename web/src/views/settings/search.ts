@@ -285,6 +285,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "persona", group: t("settings-assistantsettings.default_permissions"), hint: words(t("settings-directionnotes.title"), t("settings-directionnotes.permissions")), anchor: "default-permissions" },
   { tab: "persona", group: t("settings-assistantsettings.readonly_mode"), anchor: "readonly-mode" },
   { tab: "persona", group: t("settings-assistantsettings.approval_mirror_main"), anchor: "approval-mirror-main" },
+  { tab: "persona", group: t("settings-assistantsettings.rule_suggestions"), hint: t("assistant-rulesuggestion.label"), anchor: "rule-suggestions" },
   {
     tab: "persona",
     group: t("settings-assistantsettings.owner_approval_title"),
