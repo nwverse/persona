@@ -858,7 +858,10 @@ func TestDistBudget(t *testing.T) {
 	// borrowed-model switch/restore, dirty-state and BORROWED_MODEL_CONTEXT machinery. Main measures 520,805 B at
 	// 671c26f025b under zstd, and this change measures 515,847 B on Linux with Go 1.27.3, a net 4,958 B decrease,
 	// so the ceiling drops to the measured size.
-	const budget = 515_847
+	// Multi-part per-session policy directories (`p2/`, `p3/`, ..., up to 16 parts / 768 KB, <=24 KB per file)
+	// in `integrations/antigravity/lib/{policy,runtime}.js` for per-conversation opening freeze (#42159) add
+	// 490 B packed over main at 8798e558aad (516,024 B -> 516,514 B, measured on Linux with Go 1.27.3).
+	const budget = 516_514
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
