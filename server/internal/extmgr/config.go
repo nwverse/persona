@@ -165,7 +165,7 @@ func loadConfig(dir, file string) (*Config, error) {
 		}
 		return cfg, fmt.Errorf("%s: connector_auto_confirm: %w", where, err)
 	}
-	if err := cfg.ExtensionMemoryEngines.validate(); err != nil {
+	if err := cfg.ExtensionMemoryEngines.Validate(); err != nil {
 		return cfg, fmt.Errorf("extension_memory_engines: %w", err)
 	}
 	cfg.Bots.Feishu.checkTokenSource(&cfg.warnings)

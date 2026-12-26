@@ -1,4 +1,4 @@
-package extmgr
+package memoryengine
 
 import (
 	"encoding/json"

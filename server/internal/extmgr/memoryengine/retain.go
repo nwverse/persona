@@ -1,4 +1,4 @@
-package extmgr
+package memoryengine
 
 import (
 	"context"
@@ -23,9 +23,9 @@ import (
 
 const methodMemoryRetain = ext.MemoryRetainMethod
 
-var errMemoryRetainPending = errors.New("memory retain receipt is pending")
+var ErrRetainPending = errors.New("memory retain receipt is pending")
 
-func (c *memoryEngineConfig) archiveWriter() *memoryEngineBinding {
+func (c *Config) ArchiveWriter() *Binding {
 	if c == nil || c.Primary == nil {
 		return nil
 	}
@@ -37,58 +37,45 @@ func (c *memoryEngineConfig) archiveWriter() *memoryEngineBinding {
 	return b
 }
 
-// MemoryRetainConfigured is checked when the archive's lanes are built.
-// Configuration is loaded before either manager starts its worker loops.
-func (h *Manager) MemoryRetainConfigured() bool {
-	if h == nil {
-		return false
-	}
-	if h.startedNow() && h.extensions != nil {
-		return h.MemoryRetainConsumer() != ""
-	}
-	return h.cfg != nil && h.cfg.ExtensionMemoryEngines.archiveWriter() != nil
-}
-
-func (h *Manager) WorkerMemoryWritable() bool {
-	g, ok := h.memoryRetainGrant()
+func (h *Service) WorkerMemoryWritable() bool {
+	g, ok := h.RetainGrant()
 	return ok && g.binding.allowsWrite(kbwire.RetainWorkerVisibility)
 }
 
-type memoryRetainGrant struct {
-	config   *memoryEngineConfig
-	binding  *memoryEngineBinding
-	target   assistantwire.PurgeTarget
+type RetainGrant struct {
+	config   *Config
+	binding  *Binding
+	Target   assistantwire.PurgeTarget
 	epoch    uint64
 	consumer kbwire.EventConsumer
 }
 
-func (h *Manager) memoryRetainGrant() (memoryRetainGrant, bool) {
-	if h == nil || !h.startedNow() || h.extensions == nil || h.isMember() {
-		return memoryRetainGrant{}, false
+func (h *Service) RetainGrant() (RetainGrant, bool) {
+	if h == nil || h.Tracker == nil || h.IsMember() {
+		return RetainGrant{}, false
 	}
-	ps := h.extensions
-	cfg := ps.memory.engineConfig()
-	b := cfg.archiveWriter()
+	cfg := h.Tracker.EngineConfig()
+	b := cfg.ArchiveWriter()
 	if b == nil {
-		return memoryRetainGrant{}, false
+		return RetainGrant{}, false
 	}
-	p, epoch := ps.reg.SnapshotExactWithSettingsEpoch(b.Extension)
-	if !b.matches(p) || epoch&1 != 0 || p.Manifest == nil || !slices.Contains(p.Manifest.Items("memory_sources"), b.Contribution) {
-		return memoryRetainGrant{}, false
+	p, epoch := h.Registry.SnapshotExactWithSettingsEpoch(b.Extension)
+	if !b.Matches(p) || epoch&1 != 0 || p.Manifest == nil || !slices.Contains(p.Manifest.Items("memory_sources"), b.Contribution) {
+		return RetainGrant{}, false
 	}
 	// A read-only contribution, including one from an older peer, must
 	// never be probed with private source text to discover retain support.
 	if !slices.ContainsFunc(p.Manifest.MemorySources(), func(source extension.MemorySourceItem) bool {
 		return source.ID == b.Contribution && slices.Contains(source.Methods, extension.MemorySourceRetainMethod)
 	}) {
-		return memoryRetainGrant{}, false
+		return RetainGrant{}, false
 	}
 	target := assistantwire.PurgeTarget{
 		Installation: db.ExtensionInstallationScope(p.Record.StorageKey(), p.Record.InstalledAt),
 		Dataset:      b.Dataset,
 	}
 	consumer := kbwire.EventConsumer("memory-retain:" + retainIdentity(target.Installation, b.Contribution, b.Dataset, b.OwnerID))
-	return memoryRetainGrant{config: cfg, binding: b, target: target, epoch: epoch, consumer: consumer}, true
+	return RetainGrant{config: cfg, binding: b, Target: target, epoch: epoch, consumer: consumer}, true
 }
 
 func retainIdentity(parts ...string) string {
@@ -96,30 +83,30 @@ func retainIdentity(parts ...string) string {
 	return fmt.Sprintf("%x", sha256.Sum256(raw))
 }
 
-func (h *Manager) MemoryRetainConsumer() kbwire.EventConsumer {
-	grant, ok := h.memoryRetainGrant()
+func (h *Service) MemoryRetainConsumer() kbwire.EventConsumer {
+	grant, ok := h.RetainGrant()
 	if !ok {
 		return ""
 	}
 	return grant.consumer
 }
 
-func (h *Manager) MemoryRetainAllowed(ctx context.Context, consumer kbwire.EventConsumer, categories []string) (bool, error) {
-	grant, ok := h.memoryRetainGrant()
+func (h *Service) MemoryRetainAllowed(ctx context.Context, consumer kbwire.EventConsumer, categories []string) (bool, error) {
+	grant, ok := h.RetainGrant()
 	if !ok || grant.consumer != consumer {
-		return false, errMemorySourceChanged
+		return false, ErrSourceChanged
 	}
 	return h.retainCategoriesAllowed(ctx, grant.binding.Extension, categories)
 }
 
-func (h *Manager) retainCategoriesAllowed(ctx context.Context, extensionID string, categories []string) (bool, error) {
+func (h *Service) retainCategoriesAllowed(ctx context.Context, extensionID string, categories []string) (bool, error) {
 	if categories == nil || slices.ContainsFunc(categories, func(category string) bool { return !kbwire.IsSensitiveCategory(category) }) {
 		return false, nil
 	}
 	if len(categories) == 0 {
 		return true, nil
 	}
-	store, ok := h.store.(interface {
+	store, ok := h.Store.(interface {
 		ExtensionTrusts(context.Context) (map[string]db.ExtensionTrust, error)
 	})
 	if !ok {
@@ -151,7 +138,7 @@ func legacyRetainScope(project string, shared bool) memoryRetainScope {
 	return memoryRetainScope{Kind: "global", ID: "main"}
 }
 
-func retainParams(grant memoryRetainGrant, event kbwire.DurableEvent, material kbwire.RetainMaterial) memoryRetainParams {
+func RetainParams(grant RetainGrant, event kbwire.DurableEvent, material kbwire.RetainMaterial) memoryRetainParams {
 	ref := material.Ref
 	b := grant.binding
 	visibility := kbwire.RetainArchiveVisibility
@@ -170,7 +157,7 @@ func retainParams(grant memoryRetainGrant, event kbwire.DurableEvent, material k
 	if slug, ok := strings.CutPrefix(source, "entity:topics:"); ok {
 		topic = slug
 	}
-	coordinate := retainSourceCoordinate(event.StreamID, ref.SourceID, ref.SourceEpoch, ref.Day, event.Position)
+	coordinate := RetainSourceCoordinate(event.StreamID, ref.SourceID, ref.SourceEpoch, ref.Day, event.Position)
 	// Each authorized timeline entry is independent of the replaceable summary.
 	if ref.Kind == kbwire.SourceSummary && strings.HasPrefix(string(ref.SourceRevision), "log-") {
 		coordinate.Segment = retainIdentity(coordinate.Segment, string(ref.SourceRevision))
@@ -189,23 +176,23 @@ func retainParams(grant memoryRetainGrant, event kbwire.DurableEvent, material k
 	}
 }
 
-func retainSourceCoordinate(stream kbwire.EventStreamID, source kbwire.SourceID, epoch kbwire.SourceEpoch, day string, position kbwire.EventPosition) memoryRetainSourceRef {
+func RetainSourceCoordinate(stream kbwire.EventStreamID, source kbwire.SourceID, epoch kbwire.SourceEpoch, day string, position kbwire.EventPosition) memoryRetainSourceRef {
 	return memoryRetainSourceRef{ID: string(source), Segment: retainIdentity(string(stream), string(epoch), day), Revision: uint64(position)}
 }
 
 // RetainMemorySource is called only with a staged source revision. Recheck
 // the grant and the purge policy before the process receives any text.
-func (h *Manager) RetainMemorySource(ctx context.Context, consumer kbwire.EventConsumer, event kbwire.DurableEvent, material kbwire.RetainMaterial, reserve func() (func(), error)) error {
-	grant, ok := h.memoryRetainGrant()
+func (h *Service) RetainMemorySource(ctx context.Context, consumer kbwire.EventConsumer, event kbwire.DurableEvent, material kbwire.RetainMaterial, reserve func() (func(), error)) error {
+	grant, ok := h.RetainGrant()
 	if !ok || consumer != grant.consumer {
-		return errMemorySourceChanged
+		return ErrSourceChanged
 	}
 	if material.SharedWithWorkers {
 		ref := material.Ref
 		remember := ref.Kind == kbwire.SourceRemember && strings.HasPrefix(string(ref.SourceID), "shared:")
 		summary := ref.Kind == kbwire.SourceSummary && material.Project != "" && string(ref.SourceID) == "project:"+material.Project
 		if (!remember && !summary) || len(material.Categories) > 0 || !grant.binding.allowsWrite(kbwire.RetainWorkerVisibility) {
-			return errMemoryReadNotGranted
+			return ErrReadNotGranted
 		}
 	}
 	if reserve == nil || event.Position <= 0 || event.StreamID == "" || event.EventID == "" || !slices.ContainsFunc(event.SourceRefs, material.Ref.Equal) ||
@@ -213,11 +200,11 @@ func (h *Manager) RetainMemorySource(ctx context.Context, consumer kbwire.EventC
 		fmt.Sprintf("%x", sha256.Sum256([]byte(material.Content))) != material.Ref.Digest {
 		return ErrMemoryRequestInvalid
 	}
-	st := memorypurge.StoreOf(h.store)
+	st := memorypurge.StoreOf(h.Store)
 	if st == nil {
 		return memorypurge.ErrUnavailable
 	}
-	ctx, err := memorypurge.CaptureWork(ctx, h.store)
+	ctx, err := memorypurge.CaptureWork(ctx, h.Store)
 	if err != nil {
 		return err
 	}
@@ -225,17 +212,17 @@ func (h *Manager) RetainMemorySource(ctx context.Context, consumer kbwire.EventC
 	if err != nil {
 		return err
 	}
-	if memorypurge.ArchiveBlocked(ledger) || memorypurge.TargetBlocked(ledger, grant.target) {
+	if memorypurge.ArchiveBlocked(ledger) || memorypurge.TargetBlocked(ledger, grant.Target) {
 		return memorypurge.ErrRevoked
 	}
-	ps, b := h.extensions, grant.binding
-	hp := ps.runtimeAt(b.Extension)
+	b := grant.binding
+	hp := h.RuntimeAt(b.Extension)
 	if !memoryRuntimeEpoch(hp, grant.epoch) {
-		return errMemorySourceChanged
+		return ErrSourceChanged
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(b.TimeoutMS)*time.Millisecond)
 	defer cancel()
-	caller, gen, _, err := ps.memory.processCaller(hp, b.Extension, ctx)
+	caller, gen, _, err := h.Tracker.processCaller(hp, b.Extension, ctx)
 	if err != nil {
 		return err
 	}
@@ -244,39 +231,39 @@ func (h *Manager) RetainMemorySource(ctx context.Context, consumer kbwire.EventC
 		var stop context.CancelFunc
 		ctx, stop, bound = process.proc.BindRun(ctx)
 		if !bound {
-			return errMemorySourceChanged
+			return ErrSourceChanged
 		}
 		defer stop()
 	}
 	current := func() bool {
-		return ps.memory.engineConfig() == grant.config && ps.memorySourceCurrent(b.Extension, hp, grant.epoch, gen) && !h.isMember()
+		return h.Tracker.EngineConfig() == grant.config && h.memorySourceCurrent(b.Extension, hp, grant.epoch, gen) && !h.IsMember()
 	}
-	params := retainParams(grant, event, material)
+	params := RetainParams(grant, event, material)
 	var raw json.RawMessage
 	var release, finish func()
 	err = memorypurge.CommitWork(ctx, func() error {
 		if !current() {
-			return errMemorySourceChanged
+			return ErrSourceChanged
 		}
 		allowed, err := h.retainCategoriesAllowed(ctx, b.Extension, params.Categories)
 		if err != nil {
 			return err
 		}
 		if !allowed {
-			return errMemoryReadNotGranted
+			return ErrReadNotGranted
 		}
 		release, err = reserve()
 		if err != nil {
 			return err
 		}
 
-		if material.Ref.ChatID != "" && !slices.Contains(ledger.Installations, grant.target) {
-			if err := memorypurge.RegisterDispatch(ctx, grant.target); err != nil {
+		if material.Ref.ChatID != "" && !slices.Contains(ledger.Installations, grant.Target) {
+			if err := memorypurge.RegisterDispatch(ctx, grant.Target); err != nil {
 				release()
 				return err
 			}
 		}
-		finish = memorypurge.BeginDispatch(grant.target)
+		finish = memorypurge.BeginDispatch(grant.Target)
 		return nil
 	})
 	if err != nil {
@@ -306,7 +293,7 @@ func (h *Manager) RetainMemorySource(ctx context.Context, consumer kbwire.EventC
 		return err
 	}
 	if !current() {
-		return errMemorySourceChanged
+		return ErrSourceChanged
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -326,7 +313,7 @@ func verifyRetainReceipt(raw json.RawMessage, params memoryRetainParams) error {
 		return &kbwire.RetainSubmitted{Project: params.Project, Shared: params.Visibility == kbwire.RetainWorkerVisibility, Operation: receipt.OperationID, Provider: receipt.ProviderOperation}
 	}
 	if receipt.Status == "pending" {
-		return errMemoryRetainPending
+		return ErrRetainPending
 	}
 	if receipt.Status != "complete" || receipt.DocumentID == "" || receipt.Revision != params.SourceRef.Revision || len(receipt.Pending) != 0 {
 		return ErrMemoryResponseInvalid
@@ -336,24 +323,24 @@ func verifyRetainReceipt(raw json.RawMessage, params memoryRetainParams) error {
 
 // PollMemoryRetain checks a previously accepted operation without sending
 // text, and cannot switch to a replacement installation after a restart.
-func (h *Manager) PollMemoryRetain(ctx context.Context, consumer kbwire.EventConsumer, r kbwire.RetainSubmitted) (string, error) {
-	g, ok := h.memoryRetainGrant()
+func (h *Service) PollMemoryRetain(ctx context.Context, consumer kbwire.EventConsumer, r kbwire.RetainSubmitted) (string, error) {
+	g, ok := h.RetainGrant()
 	if !ok || g.consumer != consumer {
-		return "", errMemorySourceChanged
+		return "", ErrSourceChanged
 	}
-	b, ps := g.binding, h.extensions
-	hp := ps.runtimeAt(b.Extension)
+	b := g.binding
+	hp := h.RuntimeAt(b.Extension)
 	if !memoryRuntimeEpoch(hp, g.epoch) {
-		return "", errMemorySourceChanged
+		return "", ErrSourceChanged
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(b.TimeoutMS)*time.Millisecond)
 	defer cancel()
-	caller, gen, _, err := ps.memory.processCaller(hp, b.Extension, ctx)
+	caller, gen, _, err := h.Tracker.processCaller(hp, b.Extension, ctx)
 	if err != nil {
 		return "", err
 	}
 	current := func() bool {
-		return ps.memory.engineConfig() == g.config && ps.memorySourceCurrent(b.Extension, hp, g.epoch, gen) && !h.isMember()
+		return h.Tracker.EngineConfig() == g.config && h.memorySourceCurrent(b.Extension, hp, g.epoch, gen) && !h.IsMember()
 	}
 	visibility := kbwire.RetainArchiveVisibility
 	if r.Shared {

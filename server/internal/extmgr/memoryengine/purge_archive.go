@@ -1,4 +1,4 @@
-package extmgr
+package memoryengine
 
 import (
 	"context"
@@ -14,8 +14,8 @@ import (
 )
 
 type archiveMemoryPurge struct {
-	manager *Manager
-	grant   memoryRetainGrant
+	manager *Service
+	grant   RetainGrant
 }
 
 func (a archiveMemoryPurge) Purge(ctx context.Context, t assistantwire.PurgeTombstone, target assistantwire.PurgeTarget) (assistantwire.PurgeReceipt, error) {
@@ -31,10 +31,10 @@ func (a archiveMemoryPurge) Readback(ctx context.Context, t assistantwire.PurgeT
 
 func (a archiveMemoryPurge) run(ctx context.Context, t assistantwire.PurgeTombstone, target assistantwire.PurgeTarget, readback bool) (int, int, error) {
 	h, grant := a.manager, a.grant
-	if grant.target != target {
+	if grant.Target != target {
 		return 0, 0, memorypurge.ErrConflict
 	}
-	l, err := memorypurge.Load(ctx, memorypurge.StoreOf(h.store))
+	l, err := memorypurge.Load(ctx, memorypurge.StoreOf(h.Store))
 	if err != nil {
 		return 0, 0, err
 	}
@@ -56,7 +56,7 @@ func (a archiveMemoryPurge) documents(ctx context.Context, chats []kbwire.Retain
 	if len(chats) == 0 {
 		return nil, nil
 	}
-	store, ok := a.manager.store.(interface {
+	store, ok := a.manager.Store.(interface {
 		KBRetainPurgeCandidates(context.Context, kbwire.EventConsumer, []string) ([]kbwire.RetainPurgeCandidate, error)
 	})
 	if !ok {
@@ -80,24 +80,24 @@ func (a archiveMemoryPurge) documents(ctx context.Context, chats []kbwire.Retain
 	docs := make([]memoryRetainSourceRef, 0, len(candidates))
 	for _, c := range candidates {
 		if selected[c.RetainPurgeChat] {
-			docs = append(docs, retainSourceCoordinate(c.StreamID, c.SourceID, c.SourceEpoch, c.Day, c.Revision))
+			docs = append(docs, RetainSourceCoordinate(c.StreamID, c.SourceID, c.SourceEpoch, c.Day, c.Revision))
 		}
 	}
 	return docs, nil
 }
 
 func (a archiveMemoryPurge) runDocuments(ctx context.Context, t assistantwire.PurgeTombstone, docs []memoryRetainSourceRef, readback bool) (int, int, error) {
-	ps, b := a.manager.extensions, a.grant.binding
-	hp := ps.runtimeAt(b.Extension)
+	ps, b := a.manager, a.grant.binding
+	hp := ps.RuntimeAt(b.Extension)
 	if !memoryRuntimeEpoch(hp, a.grant.epoch) {
-		return 0, 0, errMemorySourceChanged
+		return 0, 0, ErrSourceChanged
 	}
-	caller, gen, _, err := ps.memory.processCaller(hp, b.Extension, ctx)
+	caller, gen, _, err := ps.Tracker.processCaller(hp, b.Extension, ctx)
 	if err != nil {
 		return 0, 0, err
 	}
 	current := func() bool {
-		return !a.manager.isMember() && ps.memory.engineConfig() == a.grant.config && ps.memorySourceCurrent(b.Extension, hp, a.grant.epoch, gen)
+		return !a.manager.IsMember() && ps.Tracker.EngineConfig() == a.grant.config && ps.memorySourceCurrent(b.Extension, hp, a.grant.epoch, gen)
 	}
 	// Bound each RPC independently so an installed engine can resume pending work.
 	ctx = host.WithCallTimeout(ctx, 30*time.Second)
@@ -118,7 +118,16 @@ func (a archiveMemoryPurge) runDocuments(ctx context.Context, t assistantwire.Pu
 		}
 	}
 	if !current() {
-		return 0, 0, errMemorySourceChanged
+		return 0, 0, ErrSourceChanged
 	}
 	return len(docs), 0, nil
+}
+
+// ResolvePurgeEngine only admits the exact live installation and dataset granted to the archive writer.
+func (h *Service) ResolvePurgeEngine(target assistantwire.PurgeTarget) memorypurge.Engine {
+	grant, ok := h.RetainGrant()
+	if !ok || grant.Target != target {
+		return nil
+	}
+	return archiveMemoryPurge{manager: h, grant: grant}
 }

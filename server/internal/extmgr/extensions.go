@@ -34,6 +34,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 	"github.com/nwverse/persona/server/internal/extmgr/mailhost"
+	"github.com/nwverse/persona/server/internal/extmgr/memoryengine"
 	"github.com/nwverse/persona/server/internal/extmgr/storage"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/githubwire"
@@ -168,17 +169,16 @@ var extensionIDPattern = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
 // hubExtension is one plugin as the hub runs it now.
 type hubExtension struct {
-	recordUpdatedAt        time.Time
-	settingsEpoch          *uint64
-	contributionsMu        sync.Mutex
-	contributions          map[string][]extension.ExportedContribution
-	invalid                invalidations
-	modelChannel           modelChannelDebouncer
-	memChangedWarned       atomic.Bool
-	legacyMemoryGeneration atomic.Pointer[uint64]
-	webBundleActions       checkLimiter
-	webBundleQueries       checkLimiter
-	reviewTickets          sync.Map
+	recordUpdatedAt  time.Time
+	settingsEpoch    *uint64
+	contributionsMu  sync.Mutex
+	contributions    map[string][]extension.ExportedContribution
+	invalid          invalidations
+	modelChannel     modelChannelDebouncer
+	memoryState      memoryengine.RuntimeState
+	webBundleActions checkLimiter
+	webBundleQueries checkLimiter
+	reviewTickets    sync.Map
 
 	id     string
 	kind   string
@@ -306,7 +306,7 @@ type extensions struct {
 	// messaging coalesces the messaging sources' changes before they reach the apps (extension_messaging.go).
 	messaging messagingChanges
 	// memory tracks per-source memory.changed invalidations and targeted single-source refreshes (memory_sources.go).
-	memory memorySourcesTracker
+	memory memoryengine.Tracker
 	// dropLogs folds repeated contribution-mismatch drop lines per (extension, gate, target)
 	// (drop_log_ratelimit.go); it only aggregates log output, the drop gates themselves are unchanged.
 	dropLogs dropLogLimiter
@@ -756,7 +756,7 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	ps.reg = reg
 	ps.mu.Unlock()
 	if h.cfg != nil && h.cfg.ExtensionMemoryEngines != nil {
-		ps.memory.replaceEngines(h.cfg.ExtensionMemoryEngines)
+		ps.memory.ReplaceEngines(h.cfg.ExtensionMemoryEngines)
 	}
 	h.reconcileClaimedModuleEvidenceAfterLoad(ctx)
 	// Adopt the host and proxy before either program can ask for a credential.

@@ -1,4 +1,4 @@
-package extmgr
+package memoryengine
 
 import (
 	"context"
@@ -53,24 +53,27 @@ func (f *fakeMemoryMethodCaller) snapshot() []memoryMethodCall {
 }
 
 type memoryMethodFixture struct {
-	manager    *Manager
+	manager    *Service
+	runtimes   map[string]Runtime
+	mu         sync.Mutex
 	callers    map[string]*fakeMemoryMethodCaller
 	generation uint64
 }
 
 func newMemoryMethodFixture(t *testing.T, contributions map[string]string) *memoryMethodFixture {
 	t.Helper()
-	h := newTestManager(t)
-	h.extensions = newExtensions(t.TempDir(), nil, h.logf)
-	h.extensions.reg = memorySourceRegistry(t, contributions)
+	h := testService(t)
+	h.Registry = memorySourceRegistry(t, contributions)
 	f := &memoryMethodFixture{manager: h, callers: map[string]*fakeMemoryMethodCaller{}, generation: 1}
-	h.extensions.memory.caller = func(id string) memoryCaller {
+	f.runtimes = map[string]Runtime{}
+	h.RuntimeAt = func(id string) Runtime { f.mu.Lock(); defer f.mu.Unlock(); return f.runtimes[id] }
+	h.Tracker.Caller = func(id string) Caller {
 		if caller := f.callers[id]; caller != nil {
 			return caller
 		}
 		return nil
 	}
-	h.extensions.memory.procGen = func(*hubExtension) uint64 { return f.generation }
+	h.Tracker.ProcGen = func(Runtime) uint64 { return f.generation }
 	return f
 }
 
@@ -80,15 +83,11 @@ func (f *memoryMethodFixture) caller(id string) *fakeMemoryMethodCaller {
 	return c
 }
 
-func (f *memoryMethodFixture) replaceRuntime(id string) *hubExtension {
-	runtime := &hubExtension{id: id}
-	ps := f.manager.extensions
-	ps.mu.Lock()
-	if ps.byID == nil {
-		ps.byID = map[string]*hubExtension{}
-	}
-	ps.byID[id] = runtime
-	ps.mu.Unlock()
+func (f *memoryMethodFixture) replaceRuntime(id string) Runtime {
+	runtime := &fakeRuntime{id: id}
+	f.mu.Lock()
+	f.runtimes[id] = runtime
+	f.mu.Unlock()
 	return runtime
 }
 
@@ -393,9 +392,9 @@ func TestMemorySourceMethodsManifestValidation(t *testing.T) {
 }
 
 func TestMemoryMethodCacheRejectsZeroGenerationAndRuntimeCollision(t *testing.T) {
-	tracker := &memorySourcesTracker{}
-	runtimeA := &hubExtension{id: "provider-a"}
-	runtimeB := &hubExtension{id: "provider-a"}
+	tracker := &Tracker{}
+	runtimeA := &fakeRuntime{id: "provider-a"}
+	runtimeB := &fakeRuntime{id: "provider-a"}
 	target := memoryMethodTarget{extension: "provider-a", runtime: runtimeA, generation: 1}
 	tracker.rememberMethod(target, extwire.MethodMemoryTensionBrief, false, true)
 	if got := tracker.cachedMethod(runtimeA, "provider-a", extwire.MethodMemoryTensionBrief, 1); !got.unknown {
@@ -404,9 +403,9 @@ func TestMemoryMethodCacheRejectsZeroGenerationAndRuntimeCollision(t *testing.T)
 	if got := tracker.cachedMethod(runtimeB, "provider-a", extwire.MethodMemoryTensionBrief, 1); got.unknown {
 		t.Fatal("a replacement runtime reused the old negative cache")
 	}
-	tracker.dropExtension("provider-a")
+	tracker.DropExtension("provider-a")
 	if got := tracker.cachedMethod(runtimeA, "provider-a", extwire.MethodMemoryTensionBrief, 1); got.unknown {
-		t.Fatal("dropExtension did not clear the method cache")
+		t.Fatal("DropExtension did not clear the method cache")
 	}
 
 	zero := memoryMethodTarget{extension: "provider-a", runtime: runtimeA}
@@ -683,7 +682,7 @@ func TestMemoryMethodProviderSelectionAdditionalCases(t *testing.T) {
 		if _, err := f.manager.MemoryLedgerFeedback(t.Context(), "contribution-a", validFeedbackParams()); !errors.Is(err, ErrMemoryProviderMissing) {
 			t.Fatalf("contribution id matched provider: %v", err)
 		}
-		if err := f.manager.extensions.reg.SetContribution(t.Context(), "provider-a", "memory_sources", "contribution-a", false, ""); err != nil {
+		if err := f.manager.Registry.SetContribution(t.Context(), "provider-a", "memory_sources", "contribution-a", false, ""); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := f.manager.MemoryLedgerFeedback(t.Context(), "provider-a", validFeedbackParams()); !errors.Is(err, ErrMemoryProviderMissing) {
