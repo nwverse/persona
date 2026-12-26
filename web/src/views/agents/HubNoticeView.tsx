@@ -18,9 +18,10 @@ export default function HubNoticeView({ notice, onNavigate, onStatus, onDismiss 
     navigate("/settings?tab=hub");
     onNavigate?.();
   }
-  async function update(request: Promise<HubUpdateStatus>) {
+  async function update(request: Promise<HubUpdateStatus | null>) {
     try {
-      onStatus(await request);
+      const status = await request;
+      if (status) onStatus(status);
     } catch (error) {
       const conflict = extractConflictUpdateStatus(error);
       if (conflict) {
@@ -32,10 +33,11 @@ export default function HubNoticeView({ notice, onNavigate, onStatus, onDismiss 
     }
   }
   // Features that would pause are listed in Settings' confirmation, so an update that has any starts there.
-  async function start(carried?: string) {
+  async function startOrList(carried?: string): Promise<HubUpdateStatus | null> {
     const client = bindScopedAssistant(ownedAssistant(BUILTIN_MANAGER), { kind: "extension-market", id: "update" });
-    if ((await pausedByUpdate(carried?.split(","), client)).length > 0) openSettings();
-    else await update(startHubUpdate(false));
+    if ((await pausedByUpdate(carried?.split(","), client)).length === 0) return startHubUpdate(false);
+    openSettings();
+    return null;
   }
   const warn =
     notice.kind === "rolled_back"
@@ -78,7 +80,7 @@ export default function HubNoticeView({ notice, onNavigate, onStatus, onDismiss 
         <button type="button" data-testid="hub-notice-review" onClick={openSettings} className={action}>{t("lib-hub-update.notice_review")}</button>
       )}
       {notice.kind === "available" && (
-        <button type="button" data-testid="hub-notice-update" onClick={() => void start(notice.carried)} className={action}>{t("lib-hub-update.notice_update")}</button>
+        <button type="button" data-testid="hub-notice-update" onClick={() => void update(startOrList(notice.carried))} className={action}>{t("lib-hub-update.notice_update")}</button>
       )}
       {key && (
         <button
