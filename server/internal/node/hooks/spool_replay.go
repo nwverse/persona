@@ -388,15 +388,28 @@ type Replay struct {
 }
 
 // WithStopLoss holds the replay until state's directives are here, and asks them about every entry. lookup says what a
-// session belongs to. A notification names none: it is about the one that asked for it.
-func (n *Replay) WithStopLoss(state *stoploss.NodeState, lookup func(session string) (workflow, direction, launcher, model string), paneSession func(pane string) string) *Replay {
+// session belongs to; its workflow is the task of the workspace that the session shares. A notification names no session:
+// it is about the one that asked for it, and about the task (todo) which that one was started for.
+func (n *Replay) WithStopLoss(state *stoploss.NodeState, lookup func(session string) (workflow, direction, launcher, model string), paneSession, todo func(string) string) *Replay {
 	n.paneSession = paneSession
 	return n.WithControlBarrier(state.ControlReady(), func(kind string, req nodeclient.Request) bool {
+		if !state.AllowSpoolInput(kind, req.Input, lookup) {
+			return false
+		}
 		session := req.SessionID // which Notify wrote down
 		if session == "" && kind == "notify" {
 			session = paneSession(n.ownPane(req.Pane)) // standby knows only the pane
 		}
-		return state.AllowSpoolInput(kind, req.Input, session, lookup)
+		if session == "" {
+			return true
+		}
+		shared, direction, launcher, model := lookup(session)
+		about := stoploss.NewTarget().WithSession(session).WithRootWorkflow(shared).WithDirection(direction).WithLauncher(launcher).WithModel(model)
+		if id := todo(session); id != "" {
+			about = about.WithWorkflow("todo:" + id)
+		}
+		_, stopped := state.CancelsActive(about)
+		return !stopped
 	})
 }
 

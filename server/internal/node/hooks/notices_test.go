@@ -36,7 +36,8 @@ type noticeRun struct {
 }
 
 // noticeStop is a stop by the user, and when it is lifted again (never: it is not). The notification comes from a session
-// of task "mine" (launcher "claude", model "opus") in a pane that is closed when something is stopped.
+// started for task "mine" in the workspace of task "leader" (launcher "claude", model "opus"), in a pane that is closed
+// when something is stopped.
 type noticeStop struct {
 	at, lifted time.Duration
 	scope      proto.StopLossScope
@@ -165,11 +166,16 @@ func (run noticeRun) play(t *testing.T, stop noticeStop) (end noticeEnd) {
 		state.Reset()
 		state.ObserveManagerSync(true)
 		if stop.at != never {
-			time.AfterFunc(stop.at, func() {
+			begin := func() {
 				state.ApplySync(proto.StopLossSnapshot{Revision: 1, MachineID: "box", Directives: []proto.StopLossDirective{
 					{ID: "sl-1", Scope: stop.scope, Target: stop.target, Action: proto.StopLossActionCancel, State: proto.StopLossStateActive, Revision: 1},
 				}})
-			})
+			}
+			if stop.at == 0 {
+				begin()
+			} else {
+				time.AfterFunc(stop.at, begin)
+			}
 			if stop.lifted != never {
 				time.AfterFunc(stop.lifted, func() { state.ApplySync(proto.StopLossSnapshot{Revision: 2, MachineID: "box"}) })
 			}
@@ -179,7 +185,7 @@ func (run noticeRun) play(t *testing.T, stop noticeStop) (end noticeEnd) {
 				if session != "s-mine" {
 					return "", "", "", ""
 				}
-				return "todo:mine", "", "claude", "opus"
+				return "todo:leader", "", "claude", "opus"
 			}, func(p string) string {
 				if p != "resolved" {
 					t.Errorf("asked for the session of pane %q", p)
@@ -188,7 +194,7 @@ func (run noticeRun) play(t *testing.T, stop noticeStop) (end noticeEnd) {
 					return ""
 				}
 				return "s-mine"
-			})
+			}, func(session string) string { return map[string]string{"s-mine": "mine"}[session] })
 		var o Observer
 		input := json.RawMessage(`{"title":"Build done"}`)
 		sent := nodeclient.Request{Kind: "notify", Input: input, Pane: "as it came"}
@@ -213,6 +219,9 @@ func (run noticeRun) play(t *testing.T, stop noticeStop) (end noticeEnd) {
 }
 
 func (e noticeEnd) check(fail func(string, ...any), run noticeRun, stop noticeStop) {
+	if e.tries == 0 && run.leave != 0 && run.ended != 0 {
+		fail("no try was made")
+	}
 	if len(e.late) > 0 {
 		fail("stopped after %s, and tried after %v", stop.at, e.late)
 	}
@@ -312,6 +321,7 @@ func TestAStoppedNotificationIsNotTriedAgain(t *testing.T) {
 		"everything, before":           {away, noticeStop{0, never, all.scope, all.target}, 1, 0, 0},
 		"everything, for a moment":     {away, noticeStop{10 * s, 20 * s, all.scope, all.target}, 2, 0, 0},
 		"its task":                     {away, noticeStop{10 * s, never, proto.StopLossScopeWorkflow, "todo:mine"}, 1, 0, 0},
+		"its leader's task":            {away, noticeStop{10 * s, never, proto.StopLossScopeWorkflow, "todo:leader"}, 1, 0, 0},
 		"its launcher":                 {away, noticeStop{10 * s, never, proto.StopLossScopeLauncher, "claude"}, 1, 0, 0},
 		"its model":                    {away, noticeStop{10 * s, never, proto.StopLossScopeModel, "opus"}, 1, 0, 0},
 		"another task":                 {away, noticeStop{10 * s, never, proto.StopLossScopeWorkflow, "todo:other"}, 2, 0, 0},
@@ -348,10 +358,10 @@ func TestNoticeInAnyOrderOfEvents(t *testing.T) {
 		stop := noticeStop{at: at("stopped", 0)}
 		if stop.lifted = never; stop.at != never {
 			stop.lifted = at("lifted", stop.at)
-			stop.scope = rapid.SampledFrom([]proto.StopLossScope{proto.StopLossScopeMachine, proto.StopLossScopeWorkflow, proto.StopLossScopeLauncher, proto.StopLossScopeModel, "another task"}).Draw(r, "scope")
-			stop.target = map[proto.StopLossScope]string{proto.StopLossScopeMachine: "*", proto.StopLossScopeWorkflow: "todo:mine", proto.StopLossScopeLauncher: "claude", proto.StopLossScopeModel: "opus"}[stop.scope]
-			if stop.target == "" {
-				stop.scope, stop.target = proto.StopLossScopeWorkflow, "todo:other"
+			stop.scope = rapid.SampledFrom([]proto.StopLossScope{proto.StopLossScopeMachine, proto.StopLossScopeWorkflow, proto.StopLossScopeLauncher, proto.StopLossScopeModel}).Draw(r, "scope")
+			stop.target = map[proto.StopLossScope]string{proto.StopLossScopeMachine: "*", proto.StopLossScopeLauncher: "claude", proto.StopLossScopeModel: "opus"}[stop.scope]
+			if stop.scope == proto.StopLossScopeWorkflow {
+				stop.target = rapid.SampledFrom([]string{"todo:mine", "todo:leader", "todo:other"}).Draw(r, "task")
 			}
 		}
 		end := run.play(t, stop)

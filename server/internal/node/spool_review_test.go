@@ -123,9 +123,7 @@ func TestReplayKeepsWhatCouldNotBeHandedOver(t *testing.T) {
 
 // Replay waits for the session state (takesReport needs it), and only a resident node's connection replays at all.
 func TestReplayWaitsForTheSessionState(t *testing.T) {
-	n, _ := testNode(t)
-	rec := newReplayHub(t, n)
-	sp := hooks.OpenSpool(filepath.Join(t.TempDir(), hooks.SpoolFile))
+	n, rec, sp := newReplayNode(t)
 	_, _ = sp.Add(hooks.NewEntry("h1", time.Now(), "hook", hookReq("Stop", "", func(r *sockRequest) { r.ReportOnly = true })))
 	n.replayed, n.stateReady = make(chan struct{}), make(chan struct{})
 	n.state.Sessions[reportSession] = sessionState{} // Persona's own session: its report-only events are not taken
@@ -155,10 +153,7 @@ func TestReplayWaitsForTheSessionState(t *testing.T) {
 // untried, and the replay runs when a later try brings the state. Then it drops the kept events of a session that had a
 // new hook meanwhile, and binds no pane a new hook bound back to an older session.
 func TestReplayHoldsUntilTheStateComes(t *testing.T) {
-	n, _ := testNode(t)
-	n.panes = map[string]string{}
-	rec := newReplayHub(t, n)
-	sp := hooks.OpenSpool(filepath.Join(t.TempDir(), hooks.SpoolFile))
+	n, rec, sp := newReplayNode(t)
 	const moved, quiet, fresh = "aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-000000000002", "aaaaaaaa-0000-4000-8000-000000000003"
 	kept := func(id, session, event, pane string) {
 		b, _ := json.Marshal(hookInput{HookEventName: event, SessionID: wireids.SessionID(session), Cwd: "/work/project"})

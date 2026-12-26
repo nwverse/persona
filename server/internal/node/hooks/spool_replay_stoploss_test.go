@@ -184,7 +184,7 @@ func TestSpoolReplayWiredDirectlyWithStopLossNodeStateFiltersHookAndNotify(t *te
 	}
 
 	for _, which := range []string{"drop", "keep"} { // as `personad notify` asks: standby knows only its pane
-		req := nodeclient.Request{Kind: "notify", Input: json.RawMessage(`{"title":"Build done"}`), Pane: "p-" + which}
+		req := nodeclient.Request{Kind: "notify", Input: json.RawMessage(`{"title":"Build done"}`), Pane: which}
 		if _, err := sp.Add(NewEntry("pane-"+which, now, "notify", req)); err != nil {
 			t.Fatal(err)
 		}
@@ -194,7 +194,7 @@ func TestSpoolReplayWiredDirectlyWithStopLossNodeStateFiltersHookAndNotify(t *te
 	r := (&Replay{
 		ahead:     &ReplayAhead{},
 		questions: &Questions{},
-		ownPane:   func(s string) string { return s },
+		ownPane:   func(pane string) string { return "own-" + pane },
 		observe:   func(nodeclient.Request, hookwire.Input, time.Time) (string, bool) { return "", true },
 		send: func(e event) error {
 			sentHooks = append(sentHooks, e.SpoolID)
@@ -205,7 +205,7 @@ func TestSpoolReplayWiredDirectlyWithStopLossNodeStateFiltersHookAndNotify(t *te
 			return nodeclient.NotifyReply{}, nil
 		},
 		logf: func(string, ...any) {},
-	}).WithStopLoss(&ns, lookup, func(pane string) string { return map[string]string{"p-drop": "s-drop", "p-keep": "s-keep"}[pane] })
+	}).WithStopLoss(&ns, lookup, func(pane string) string { return map[string]string{"own-drop": "s-drop", "own-keep": "s-keep"}[pane] }, func(string) string { return "" })
 
 	stateReady := make(chan struct{})
 	close(stateReady)

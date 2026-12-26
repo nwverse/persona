@@ -81,25 +81,21 @@ func TestNodeStateSyncEventAndSpoolFiltering(t *testing.T) {
 	}
 	rawCancel := json.RawMessage(`{"session_id":"s-cancel","hook_event_name":"Stop"}`)
 	rawOK := json.RawMessage(`{"session_id":"s-ok","hook_event_name":"Stop"}`)
-	if st.AllowSpoolInput("hook", rawCancel, "", lookup) {
+	if st.AllowSpoolInput("hook", rawCancel, lookup) {
 		t.Fatal("cancelled workflow hook spool entry must be rejected")
 	}
-	if !st.AllowSpoolInput("hook", rawOK, "", lookup) {
+	if !st.AllowSpoolInput("hook", rawOK, lookup) {
 		t.Fatal("unaffected workflow hook spool entry must be allowed")
 	}
 	// Notify spool entries also parse session_id/todo_id/launcher/model and filter matching cancel directives.
-	if st.AllowSpoolInput("notify", rawCancel, "", lookup) {
+	if st.AllowSpoolInput("notify", rawCancel, lookup) {
 		t.Fatal("cancelled workflow notify spool entry must be rejected")
 	}
-	if st.AllowSpoolInput("notify", json.RawMessage(`{"todo_id":"t-cancel"}`), "", nil) {
+	if st.AllowSpoolInput("notify", json.RawMessage(`{"todo_id":"t-cancel"}`), nil) {
 		t.Fatal("cancelled todo_id notify spool entry must be rejected")
 	}
-	if !st.AllowSpoolInput("notify", rawOK, "", lookup) {
+	if !st.AllowSpoolInput("notify", rawOK, lookup) {
 		t.Fatal("unaffected notify spool entry must be allowed")
-	}
-	// `personad notify` names no session: the caller of the check says which one asked for it.
-	if raw := json.RawMessage(`{"title":"Build done"}`); st.AllowSpoolInput("notify", raw, "s-cancel", lookup) || !st.AllowSpoolInput("notify", raw, "s-ok", lookup) {
-		t.Fatal("a notify spool entry without a session must be judged by the one that asked for it")
 	}
 
 	// CheckStart blocks new starts matching active directives.
