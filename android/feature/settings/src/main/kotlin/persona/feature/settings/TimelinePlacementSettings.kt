@@ -34,15 +34,12 @@ import persona.core.contracts.generated.UIPlacementClearTimelineOverride
 import persona.core.contracts.generated.UIPlacementOp
 import persona.core.contracts.generated.UIPlacementScope
 import persona.core.contracts.generated.UIPlacementSetTimelinePosition
-import persona.core.contracts.generated.UIPlacementSetTimelineScene
 import persona.core.contracts.generated.UIPlacementTakeOverTimeline
 import persona.core.contracts.generated.UIPlacementTimelineBucket
+import persona.core.contracts.generated.UIPlacementTimelineCatalogEntry
 import persona.core.contracts.generated.UIPlacementTimelineClassID
-import persona.core.contracts.generated.UIPlacementTimelineDisclosure
-import persona.core.contracts.generated.UIPlacementTimelineGrouping
 import persona.core.contracts.generated.UIPlacementTimelineLeaf
 import persona.core.contracts.generated.UIPlacementTimelinePosition
-import persona.core.contracts.generated.UIPlacementTimelineStyle
 import persona.core.designsystem.GroupPosition
 import persona.core.designsystem.JAction
 import persona.core.designsystem.JActionSheet
@@ -66,13 +63,6 @@ private val TimelineNarrowScopes = listOf(
     UIPlacementScope("android:regular"),
 )
 
-private sealed interface TimelineEditingTarget {
-    data class ClassPosition(val classId: UIPlacementTimelineClassID) : TimelineEditingTarget
-    data object Disclosure : TimelineEditingTarget
-    data object Grouping : TimelineEditingTarget
-    data object Style : TimelineEditingTarget
-}
-
 private data class PendingTimelineTakeover(
     val title: String,
     val beforeLabel: String,
@@ -80,22 +70,22 @@ private data class PendingTimelineTakeover(
     val operations: List<UIPlacementOp>,
 )
 
-private data class InactiveTimelineChoice(
+private data class InactiveTimelinePositionChoice(
     val key: String,
-    val classId: UIPlacementTimelineClassID? = null,
-    val position: UIPlacementTimelinePosition? = null,
-    val disclosure: UIPlacementTimelineDisclosure? = null,
-    val grouping: UIPlacementTimelineGrouping? = null,
-    val style: UIPlacementTimelineStyle? = null,
+    val classId: UIPlacementTimelineClassID,
+    val position: UIPlacementTimelinePosition,
 )
 
 /**
  * Native Android timeline layout editor (#37328).
  *
- * Visible only when the Hub negotiates `ui_placements_timeline_v2` and advertises a timeline recommendation catalog.
+ * Visible only when the Hub negotiates `ui_placements_timeline_v2` and advertises an Android timeline catalog.
+ * Android currently renders only per-category inside/outside folding (scene options `initial_disclosure`,
+ * `grouping`, and `style` are not yet supported on Android and are intentionally omitted).
+ *
  * On the first edit while `layout.timeline.adopted` is not yet true, a confirmation dialog explains that the public
- * timeline layout applies to all assistants, previews the pending edit and any inactive saved choices, and submits
- * `take_over_timeline` as the first operation followed by the edit in one atomic PATCH.
+ * timeline layout applies to all assistants, previews the pending edit and any inactive saved position choices, and
+ * submits `take_over_timeline` as the first operation followed by the edit in one atomic PATCH.
  */
 @Composable
 fun TimelinePlacementSettings(
@@ -112,16 +102,7 @@ fun TimelinePlacementSettings(
             "android" in entry.hosts && entry.classId !is UIPlacementTimelineClassID.Unknown
         }
     }
-    val disclosures = remember(timelineRec) {
-        timelineRec.disclosures.filter { it !is UIPlacementTimelineDisclosure.Unknown }
-    }
-    val groupings = remember(timelineRec) {
-        timelineRec.groupings.filter { it !is UIPlacementTimelineGrouping.Unknown }
-    }
-    val styles = remember(timelineRec) {
-        timelineRec.styles.filter { it !is UIPlacementTimelineStyle.Unknown }
-    }
-    if (catalog.isEmpty() && disclosures.isEmpty() && groupings.isEmpty() && styles.isEmpty()) return
+    if (catalog.isEmpty()) return
 
     val form = if (LocalWindowLayout.current.regular) UIPlacementFormFactor.Regular else UIPlacementFormFactor.Compact
     val formScope = UIPlacementScope(if (form == UIPlacementFormFactor.Regular) "regular" else "compact")
@@ -137,29 +118,22 @@ fun TimelinePlacementSettings(
         effectiveTimelineBucket(snapshot.effectiveTimeline, scopeChain)
     }
     val effectivePositions = remember(snapshot, catalog, effectiveBucket) {
-        resolveDisplayedPositions(snapshot, catalog, effectiveBucket)
-    }
-    val effectiveDisclosure = remember(snapshot, effectiveBucket) {
-        effectiveBucket?.initialDisclosure
-            ?: recommendedSceneBucket(snapshot, scopeChain)?.initialDisclosure
-            ?: UIPlacementTimelineDisclosure.Collapsed
-    }
-    val effectiveGrouping = remember(snapshot, effectiveBucket) {
-        effectiveBucket?.grouping
-            ?: recommendedSceneBucket(snapshot, scopeChain)?.grouping
-            ?: UIPlacementTimelineGrouping.Single
-    }
-    val effectiveStyle = remember(snapshot, effectiveBucket) {
-        effectiveBucket?.style
-            ?: recommendedSceneBucket(snapshot, scopeChain)?.style
-            ?: UIPlacementTimelineStyle.Card
+        resolveDisplayedPositions(catalog, effectiveBucket)
     }
     val inactiveChoices = remember(snapshot, adopted) {
-        if (adopted) emptyList() else collectInactiveTimelineChoices(snapshot)
+        if (adopted) emptyList() else collectInactiveTimelinePositionChoices(snapshot)
+    }
+    val hasAnyInactiveOverrides = remember(snapshot, adopted) {
+        !adopted && snapshot.layout.timeline?.overrides.orEmpty().any { bucket ->
+            bucket.entries.orEmpty().any { it.position != null } ||
+                bucket.initialDisclosure != null ||
+                bucket.grouping != null ||
+                bucket.style != null
+        }
     }
 
     val coroutineScope = rememberCoroutineScope()
-    var editing by remember(editor, form) { mutableStateOf<TimelineEditingTarget?>(null) }
+    var editingClass by remember(editor, form) { mutableStateOf<UIPlacementTimelineClassID?>(null) }
     var pendingTakeover by remember(editor, form) { mutableStateOf<PendingTimelineTakeover?>(null) }
     var keepInactive by remember(pendingTakeover) { mutableStateOf(false) }
     var saving by remember(editor) { mutableStateOf(false) }
@@ -194,8 +168,8 @@ fun TimelinePlacementSettings(
         }
     }
 
-    val resetOps = remember(snapshot, adopted, form) {
-        if (!adopted) emptyList() else buildTimelineSectionResetOps(snapshot, form.clientScope)
+    val resetOps = remember(snapshot, adopted) {
+        if (!adopted) emptyList() else buildTimelinePositionResetOps(snapshot)
     }
 
     Column {
@@ -231,62 +205,29 @@ fun TimelinePlacementSettings(
         }
 
         val stacked = LocalDensity.current.fontScale >= 1.3f
-        val sceneRows = buildList {
-            if (disclosures.isNotEmpty()) add(TimelineEditingTarget.Disclosure)
-            if (groupings.isNotEmpty()) add(TimelineEditingTarget.Grouping)
-            if (styles.isNotEmpty()) add(TimelineEditingTarget.Style)
-        }
-        val totalRows = sceneRows.size + catalog.size + if (resetOps.isNotEmpty()) 1 else 0
+        val totalRows = catalog.size + if (resetOps.isNotEmpty()) 1 else 0
         if (totalRows > 0) Spacer(Modifier.height(Tokens.Space.s))
 
-        var rowIndex = 0
-        sceneRows.forEach { target ->
-            val currentIndex = rowIndex++
-            val rowTitle = when (target) {
-                TimelineEditingTarget.Disclosure -> stringResource(R.string.settings_layout_timeline_leaf_disclosure)
-                TimelineEditingTarget.Grouping -> stringResource(R.string.settings_layout_timeline_leaf_grouping)
-                TimelineEditingTarget.Style -> stringResource(R.string.settings_layout_timeline_leaf_style)
-                is TimelineEditingTarget.ClassPosition -> ""
-            }
-            val rowValue = when (target) {
-                TimelineEditingTarget.Disclosure -> timelineDisclosureLabel(effectiveDisclosure)
-                TimelineEditingTarget.Grouping -> timelineGroupingLabel(effectiveGrouping)
-                TimelineEditingTarget.Style -> timelineStyleLabel(effectiveStyle)
-                is TimelineEditingTarget.ClassPosition -> ""
-            }
-            JGroupItem(GroupPosition.of(currentIndex, totalRows)) {
-                JRow(
-                    rowTitle,
-                    value = rowValue.takeUnless { stacked },
-                    subtitle = rowValue.takeIf { stacked },
-                    titleLines = Int.MAX_VALUE,
-                    enabled = ready,
-                    onClick = { editing = target },
-                )
-            }
-        }
-
-        catalog.forEach { entry ->
-            val currentIndex = rowIndex++
+        catalog.forEachIndexed { index, entry ->
             key(entry.classId.raw) {
                 val position = effectivePositions[entry.classId] ?: entry.defaultPosition
                 val rowTitle = timelineEditableClassLabel(entry.classId)
                 val rowValue = timelineEditablePositionLabel(position)
-                JGroupItem(GroupPosition.of(currentIndex, totalRows)) {
+                JGroupItem(GroupPosition.of(index, totalRows)) {
                     JRow(
                         rowTitle,
                         value = rowValue.takeUnless { stacked },
                         subtitle = rowValue.takeIf { stacked },
                         titleLines = Int.MAX_VALUE,
                         enabled = ready,
-                        onClick = { editing = TimelineEditingTarget.ClassPosition(entry.classId) },
+                        onClick = { editingClass = entry.classId },
                     )
                 }
             }
         }
 
         if (resetOps.isNotEmpty()) {
-            JGroupItem(GroupPosition.of(rowIndex, totalRows)) {
+            JGroupItem(GroupPosition.of(catalog.size, totalRows)) {
                 JRow(
                     stringResource(R.string.settings_layout_restore_section),
                     titleLines = 2,
@@ -298,208 +239,56 @@ fun TimelinePlacementSettings(
         }
     }
 
-    val activeTarget = editing
-    if (activeTarget != null && ready) {
-        when (activeTarget) {
-            is TimelineEditingTarget.ClassPosition -> {
-                val classId = activeTarget.classId
-                val classTitle = timelineEditableClassLabel(classId)
-                val currentPosition = effectivePositions[classId] ?: UIPlacementTimelinePosition.Outside
-                val currentLabel = timelineEditablePositionLabel(currentPosition)
-                val overrideScopes = timelinePositionOverrideScopes(snapshot, classId)
-                val insideLabel = timelineEditablePositionLabel(UIPlacementTimelinePosition.Inside)
-                val outsideLabel = timelineEditablePositionLabel(UIPlacementTimelinePosition.Outside)
-                JActionSheet(
-                    title = classTitle,
-                    onDismiss = { editing = null },
-                    multilineActions = true,
-                    actions = buildList {
-                        for ((choice, label) in listOf(
-                            UIPlacementTimelinePosition.Inside to insideLabel,
-                            UIPlacementTimelinePosition.Outside to outsideLabel,
-                        )) {
-                            add(
-                                JAction(
-                                    label,
-                                    checked = currentPosition == choice,
-                                    enabled = currentPosition != choice || (adopted && overrideScopes.isNotEmpty()),
-                                    onClick = {
-                                        val ops = buildTimelinePositionOps(snapshot, classId, choice)
-                                        requestEdit(classTitle, currentLabel, label, ops)
-                                    },
-                                ),
-                            )
-                        }
-                        if (adopted) {
-                            add(
-                                JAction(
-                                    stringResource(R.string.settings_layout_restore),
-                                    enabled = overrideScopes.isNotEmpty(),
-                                    separatorBefore = true,
-                                    onClick = {
-                                        val clears = overrideScopes.map { scope ->
-                                            UIPlacementClearTimelineOverride(
-                                                scope = scope,
-                                                leaf = UIPlacementTimelineLeaf.Position,
-                                                classId = classId,
-                                            )
-                                        }
-                                        submitOperations(clears)
-                                    },
-                                ),
-                            )
-                        }
-                    },
-                )
-            }
-
-            TimelineEditingTarget.Disclosure -> {
-                val sheetTitle = stringResource(R.string.settings_layout_timeline_leaf_disclosure)
-                val currentLabel = timelineDisclosureLabel(effectiveDisclosure)
-                val hasOverride = hasTimelineSceneOverride(snapshot, form.clientScope, UIPlacementTimelineLeaf.InitialDisclosure)
-                val choiceLabels = disclosures.map { it to timelineDisclosureLabel(it) }
-                JActionSheet(
-                    title = sheetTitle,
-                    onDismiss = { editing = null },
-                    multilineActions = true,
-                    actions = buildList {
-                        choiceLabels.forEach { (choice, label) ->
-                            add(
-                                JAction(
-                                    label,
-                                    checked = effectiveDisclosure == choice,
-                                    enabled = effectiveDisclosure != choice || (adopted && hasOverride),
-                                    onClick = {
-                                        val op = UIPlacementSetTimelineScene(
-                                            scope = form.clientScope,
-                                            initialDisclosure = choice,
-                                        )
-                                        requestEdit(sheetTitle, currentLabel, label, listOf(op))
-                                    },
-                                ),
-                            )
-                        }
-                        if (adopted) {
-                            add(
-                                JAction(
-                                    stringResource(R.string.settings_layout_restore),
-                                    enabled = hasOverride,
-                                    separatorBefore = true,
-                                    onClick = {
-                                        submitOperations(
-                                            listOf(
-                                                UIPlacementClearTimelineOverride(
-                                                    scope = form.clientScope,
-                                                    leaf = UIPlacementTimelineLeaf.InitialDisclosure,
-                                                ),
-                                            ),
-                                        )
-                                    },
-                                ),
-                            )
-                        }
-                    },
-                )
-            }
-
-            TimelineEditingTarget.Grouping -> {
-                val sheetTitle = stringResource(R.string.settings_layout_timeline_leaf_grouping)
-                val currentLabel = timelineGroupingLabel(effectiveGrouping)
-                val hasOverride = hasTimelineSceneOverride(snapshot, form.clientScope, UIPlacementTimelineLeaf.Grouping)
-                val choiceLabels = groupings.map { it to timelineGroupingLabel(it) }
-                JActionSheet(
-                    title = sheetTitle,
-                    onDismiss = { editing = null },
-                    multilineActions = true,
-                    actions = buildList {
-                        choiceLabels.forEach { (choice, label) ->
-                            add(
-                                JAction(
-                                    label,
-                                    checked = effectiveGrouping == choice,
-                                    enabled = effectiveGrouping != choice || (adopted && hasOverride),
-                                    onClick = {
-                                        val op = UIPlacementSetTimelineScene(
-                                            scope = form.clientScope,
-                                            grouping = choice,
-                                        )
-                                        requestEdit(sheetTitle, currentLabel, label, listOf(op))
-                                    },
-                                ),
-                            )
-                        }
-                        if (adopted) {
-                            add(
-                                JAction(
-                                    stringResource(R.string.settings_layout_restore),
-                                    enabled = hasOverride,
-                                    separatorBefore = true,
-                                    onClick = {
-                                        submitOperations(
-                                            listOf(
-                                                UIPlacementClearTimelineOverride(
-                                                    scope = form.clientScope,
-                                                    leaf = UIPlacementTimelineLeaf.Grouping,
-                                                ),
-                                            ),
-                                        )
-                                    },
-                                ),
-                            )
-                        }
-                    },
-                )
-            }
-
-            TimelineEditingTarget.Style -> {
-                val sheetTitle = stringResource(R.string.settings_layout_timeline_leaf_style)
-                val currentLabel = timelineStyleLabel(effectiveStyle)
-                val hasOverride = hasTimelineSceneOverride(snapshot, form.clientScope, UIPlacementTimelineLeaf.Style)
-                val choiceLabels = styles.map { it to timelineStyleLabel(it) }
-                JActionSheet(
-                    title = sheetTitle,
-                    onDismiss = { editing = null },
-                    multilineActions = true,
-                    actions = buildList {
-                        choiceLabels.forEach { (choice, label) ->
-                            add(
-                                JAction(
-                                    label,
-                                    checked = effectiveStyle == choice,
-                                    enabled = effectiveStyle != choice || (adopted && hasOverride),
-                                    onClick = {
-                                        val op = UIPlacementSetTimelineScene(
-                                            scope = form.clientScope,
-                                            style = choice,
-                                        )
-                                        requestEdit(sheetTitle, currentLabel, label, listOf(op))
-                                    },
-                                ),
-                            )
-                        }
-                        if (adopted) {
-                            add(
-                                JAction(
-                                    stringResource(R.string.settings_layout_restore),
-                                    enabled = hasOverride,
-                                    separatorBefore = true,
-                                    onClick = {
-                                        submitOperations(
-                                            listOf(
-                                                UIPlacementClearTimelineOverride(
-                                                    scope = form.clientScope,
-                                                    leaf = UIPlacementTimelineLeaf.Style,
-                                                ),
-                                            ),
-                                        )
-                                    },
-                                ),
-                            )
-                        }
-                    },
-                )
-            }
-        }
+    val activeClass = editingClass
+    if (activeClass != null && ready) {
+        val classTitle = timelineEditableClassLabel(activeClass)
+        val currentPosition = effectivePositions[activeClass] ?: UIPlacementTimelinePosition.Outside
+        val currentLabel = timelineEditablePositionLabel(currentPosition)
+        val overrideScopes = timelinePositionOverrideScopes(snapshot, activeClass)
+        val insideLabel = timelineEditablePositionLabel(UIPlacementTimelinePosition.Inside)
+        val outsideLabel = timelineEditablePositionLabel(UIPlacementTimelinePosition.Outside)
+        JActionSheet(
+            title = classTitle,
+            onDismiss = { editingClass = null },
+            multilineActions = true,
+            actions = buildList {
+                for ((choice, label) in listOf(
+                    UIPlacementTimelinePosition.Inside to insideLabel,
+                    UIPlacementTimelinePosition.Outside to outsideLabel,
+                )) {
+                    add(
+                        JAction(
+                            label,
+                            checked = currentPosition == choice,
+                            enabled = currentPosition != choice || (adopted && overrideScopes.isNotEmpty()),
+                            onClick = {
+                                val ops = buildTimelinePositionOps(snapshot, activeClass, choice)
+                                requestEdit(classTitle, currentLabel, label, ops)
+                            },
+                        ),
+                    )
+                }
+                if (adopted) {
+                    add(
+                        JAction(
+                            stringResource(R.string.settings_layout_restore),
+                            enabled = overrideScopes.isNotEmpty(),
+                            separatorBefore = true,
+                            onClick = {
+                                val clears = overrideScopes.map { scope ->
+                                    UIPlacementClearTimelineOverride(
+                                        scope = scope,
+                                        leaf = UIPlacementTimelineLeaf.Position,
+                                        classId = activeClass,
+                                    )
+                                }
+                                submitOperations(clears)
+                            },
+                        ),
+                    )
+                }
+            },
+        )
     }
 
     val pending = pendingTakeover
@@ -523,26 +312,27 @@ fun TimelinePlacementSettings(
                         style = PersonaTheme.type.callout,
                         color = PersonaTheme.palette.ink,
                     )
-                    if (inactiveChoices.isNotEmpty()) {
+                    if (hasAnyInactiveOverrides) {
                         Spacer(Modifier.height(Tokens.Space.m))
-                        Text(
-                            stringResource(
-                                R.string.settings_layout_timeline_takeover_inactive_heading,
-                                inactiveChoices.size,
-                            ),
-                            style = PersonaTheme.type.callout,
-                            color = PersonaTheme.palette.ink2,
-                        )
-                        Spacer(Modifier.height(Tokens.Space.s))
-                        inactiveChoices.forEach { item ->
-                            val summary = inactiveChoiceSummary(item)
+                        if (inactiveChoices.isNotEmpty()) {
                             Text(
-                                summary,
+                                stringResource(
+                                    R.string.settings_layout_timeline_takeover_inactive_heading,
+                                    inactiveChoices.size,
+                                ),
                                 style = PersonaTheme.type.callout,
                                 color = PersonaTheme.palette.ink2,
                             )
+                            Spacer(Modifier.height(Tokens.Space.s))
+                            inactiveChoices.forEach { item ->
+                                Text(
+                                    "${timelineEditableClassLabel(item.classId)}: ${timelineEditablePositionLabel(item.position)}",
+                                    style = PersonaTheme.type.callout,
+                                    color = PersonaTheme.palette.ink2,
+                                )
+                            }
+                            Spacer(Modifier.height(Tokens.Space.s))
                         }
-                        Spacer(Modifier.height(Tokens.Space.s))
                         JGroupItem(GroupPosition.Single) {
                             JRow(
                                 stringResource(R.string.settings_layout_timeline_takeover_keep_inactive),
@@ -571,7 +361,7 @@ fun TimelinePlacementSettings(
                     val takeover = UIPlacementTakeOverTimeline(
                         revision = preview.layout.revision,
                         recommendationDigest = preview.recommendation.digest,
-                        keepInactiveChoices = if (inactiveChoices.isEmpty()) null else keepInactive,
+                        keepInactiveChoices = if (hasAnyInactiveOverrides) keepInactive else null,
                     )
                     val ops = listOf(takeover) + pending.operations
                     pendingTakeover = null
@@ -585,8 +375,7 @@ fun TimelinePlacementSettings(
 }
 
 private fun resolveDisplayedPositions(
-    snapshot: UIPlacementSnapshot,
-    catalog: List<persona.core.contracts.generated.UIPlacementTimelineCatalogEntry>,
+    catalog: List<UIPlacementTimelineCatalogEntry>,
     effectiveBucket: UIPlacementTimelineBucket?,
 ): Map<UIPlacementTimelineClassID, UIPlacementTimelinePosition> {
     val result = LinkedHashMap<UIPlacementTimelineClassID, UIPlacementTimelinePosition>()
@@ -602,19 +391,7 @@ private fun resolveDisplayedPositions(
     return result
 }
 
-private fun recommendedSceneBucket(
-    snapshot: UIPlacementSnapshot,
-    scopeChain: List<UIPlacementScope>,
-): UIPlacementTimelineBucket? {
-    val baseline = snapshot.recommendation.timeline?.baseline.orEmpty()
-    for (scope in scopeChain) {
-        val bucket = baseline.firstOrNull { it.scope == scope }
-        if (bucket != null) return bucket
-    }
-    return null
-}
-
-private fun collectInactiveTimelineChoices(snapshot: UIPlacementSnapshot): List<InactiveTimelineChoice> {
+private fun collectInactiveTimelinePositionChoices(snapshot: UIPlacementSnapshot): List<InactiveTimelinePositionChoice> {
     val overrides = snapshot.layout.timeline?.overrides.orEmpty()
     return buildList {
         for (bucket in overrides) {
@@ -622,22 +399,13 @@ private fun collectInactiveTimelineChoices(snapshot: UIPlacementSnapshot): List<
                 val position = entry.position
                 if (position != null && position !is UIPlacementTimelinePosition.Unknown) {
                     add(
-                        InactiveTimelineChoice(
+                        InactiveTimelinePositionChoice(
                             key = "${bucket.scope.raw}:${entry.classId.raw}",
                             classId = entry.classId,
                             position = position,
                         ),
                     )
                 }
-            }
-            bucket.initialDisclosure?.takeIf { it !is UIPlacementTimelineDisclosure.Unknown }?.let {
-                add(InactiveTimelineChoice(key = "${bucket.scope.raw}:disclosure", disclosure = it))
-            }
-            bucket.grouping?.takeIf { it !is UIPlacementTimelineGrouping.Unknown }?.let {
-                add(InactiveTimelineChoice(key = "${bucket.scope.raw}:grouping", grouping = it))
-            }
-            bucket.style?.takeIf { it !is UIPlacementTimelineStyle.Unknown }?.let {
-                add(InactiveTimelineChoice(key = "${bucket.scope.raw}:style", style = it))
             }
         }
     }
@@ -684,62 +452,22 @@ private fun buildTimelinePositionOps(
     }
 }
 
-private fun hasTimelineSceneOverride(
-    snapshot: UIPlacementSnapshot,
-    scope: UIPlacementScope,
-    leaf: UIPlacementTimelineLeaf,
-): Boolean {
-    val bucket = snapshot.layout.timeline?.overrides.orEmpty().firstOrNull { it.scope == scope } ?: return false
-    return when (leaf) {
-        UIPlacementTimelineLeaf.InitialDisclosure -> bucket.initialDisclosure != null
-        UIPlacementTimelineLeaf.Grouping -> bucket.grouping != null
-        UIPlacementTimelineLeaf.Style -> bucket.style != null
-        else -> false
-    }
-}
-
-private fun buildTimelineSectionResetOps(
-    snapshot: UIPlacementSnapshot,
-    clientScope: UIPlacementScope,
-): List<UIPlacementOp> {
+private fun buildTimelinePositionResetOps(snapshot: UIPlacementSnapshot): List<UIPlacementOp> {
     val overrides = snapshot.layout.timeline?.overrides.orEmpty()
-    val scopesToClear = listOf(TimelineGlobalScope, clientScope) + TimelineNarrowScopes
-    val seen = LinkedHashSet<Triple<UIPlacementScope, UIPlacementTimelineLeaf, UIPlacementTimelineClassID?>>()
+    val scopesToClear = listOf(TimelineGlobalScope) + TimelineNarrowScopes
+    val seen = LinkedHashSet<Pair<UIPlacementScope, UIPlacementTimelineClassID>>()
     return buildList {
         for (bucket in overrides) {
             if (bucket.scope !in scopesToClear) continue
             for (entry in bucket.entries.orEmpty()) {
-                if (entry.position != null) {
-                    val key = Triple(bucket.scope, UIPlacementTimelineLeaf.Position, entry.classId)
-                    if (seen.add(key)) {
-                        add(
-                            UIPlacementClearTimelineOverride(
-                                scope = bucket.scope,
-                                leaf = UIPlacementTimelineLeaf.Position,
-                                classId = entry.classId,
-                            ),
-                        )
-                    }
-                }
-            }
-            if (bucket.scope == clientScope) {
-                if (bucket.initialDisclosure != null) {
-                    val key = Triple(bucket.scope, UIPlacementTimelineLeaf.InitialDisclosure, null)
-                    if (seen.add(key)) {
-                        add(UIPlacementClearTimelineOverride(scope = bucket.scope, leaf = UIPlacementTimelineLeaf.InitialDisclosure))
-                    }
-                }
-                if (bucket.grouping != null) {
-                    val key = Triple(bucket.scope, UIPlacementTimelineLeaf.Grouping, null)
-                    if (seen.add(key)) {
-                        add(UIPlacementClearTimelineOverride(scope = bucket.scope, leaf = UIPlacementTimelineLeaf.Grouping))
-                    }
-                }
-                if (bucket.style != null) {
-                    val key = Triple(bucket.scope, UIPlacementTimelineLeaf.Style, null)
-                    if (seen.add(key)) {
-                        add(UIPlacementClearTimelineOverride(scope = bucket.scope, leaf = UIPlacementTimelineLeaf.Style))
-                    }
+                if (entry.position != null && seen.add(bucket.scope to entry.classId)) {
+                    add(
+                        UIPlacementClearTimelineOverride(
+                            scope = bucket.scope,
+                            leaf = UIPlacementTimelineLeaf.Position,
+                            classId = entry.classId,
+                        ),
+                    )
                 }
             }
         }
@@ -747,45 +475,10 @@ private fun buildTimelineSectionResetOps(
 }
 
 @Composable
-private fun inactiveChoiceSummary(item: InactiveTimelineChoice): String = when {
-    item.classId != null && item.position != null ->
-        "${timelineEditableClassLabel(item.classId)}: ${timelineEditablePositionLabel(item.position)}"
-    item.disclosure != null ->
-        "${stringResource(R.string.settings_layout_timeline_leaf_disclosure)}: ${timelineDisclosureLabel(item.disclosure)}"
-    item.grouping != null ->
-        "${stringResource(R.string.settings_layout_timeline_leaf_grouping)}: ${timelineGroupingLabel(item.grouping)}"
-    item.style != null ->
-        "${stringResource(R.string.settings_layout_timeline_leaf_style)}: ${timelineStyleLabel(item.style)}"
-    else -> item.key
-}
-
-@Composable
 private fun timelineEditablePositionLabel(position: UIPlacementTimelinePosition): String = when (position) {
     UIPlacementTimelinePosition.Inside -> stringResource(R.string.settings_layout_timeline_position_inside)
     UIPlacementTimelinePosition.Outside -> stringResource(R.string.settings_layout_timeline_position_outside)
     is UIPlacementTimelinePosition.Unknown -> position.raw
-}
-
-@Composable
-private fun timelineDisclosureLabel(value: UIPlacementTimelineDisclosure): String = when (value) {
-    UIPlacementTimelineDisclosure.Collapsed -> stringResource(R.string.settings_layout_timeline_disclosure_collapsed)
-    UIPlacementTimelineDisclosure.Expanded -> stringResource(R.string.settings_layout_timeline_disclosure_expanded)
-    is UIPlacementTimelineDisclosure.Unknown -> value.raw
-}
-
-@Composable
-private fun timelineGroupingLabel(value: UIPlacementTimelineGrouping): String = when (value) {
-    UIPlacementTimelineGrouping.Adjacent -> stringResource(R.string.settings_layout_timeline_grouping_adjacent)
-    UIPlacementTimelineGrouping.SameClass -> stringResource(R.string.settings_layout_timeline_grouping_same_class)
-    UIPlacementTimelineGrouping.Single -> stringResource(R.string.settings_layout_timeline_grouping_single)
-    is UIPlacementTimelineGrouping.Unknown -> value.raw
-}
-
-@Composable
-private fun timelineStyleLabel(value: UIPlacementTimelineStyle): String = when (value) {
-    UIPlacementTimelineStyle.Compact -> stringResource(R.string.settings_layout_timeline_style_compact)
-    UIPlacementTimelineStyle.Card -> stringResource(R.string.settings_layout_timeline_style_card)
-    is UIPlacementTimelineStyle.Unknown -> value.raw
 }
 
 @Composable

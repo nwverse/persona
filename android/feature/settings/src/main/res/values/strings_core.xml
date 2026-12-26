@@ -615,16 +615,6 @@
     <string name="settings_layout_timeline_hint">Choose which background updates fold into a quiet group and which stay separate on the timeline. Failures, pending confirmations, unfinished work, and unknown categories always stay visible.</string>
     <string name="settings_layout_timeline_position_inside">Background group</string>
     <string name="settings_layout_timeline_position_outside">On timeline</string>
-    <string name="settings_layout_timeline_leaf_disclosure">Default state</string>
-    <string name="settings_layout_timeline_leaf_grouping">Grouping</string>
-    <string name="settings_layout_timeline_leaf_style">Appearance</string>
-    <string name="settings_layout_timeline_disclosure_collapsed">Collapsed</string>
-    <string name="settings_layout_timeline_disclosure_expanded">Expanded</string>
-    <string name="settings_layout_timeline_grouping_adjacent">Merge adjacent</string>
-    <string name="settings_layout_timeline_grouping_same_class">Same type only</string>
-    <string name="settings_layout_timeline_grouping_single">Keep separate</string>
-    <string name="settings_layout_timeline_style_compact">Compact</string>
-    <string name="settings_layout_timeline_style_card">Card</string>
     <string name="settings_layout_timeline_takeover_title">Apply timeline layout to all assistants?</string>
     <string name="settings_layout_timeline_takeover_body">This will apply to all assistants on your Persona server. Your first change will be saved together, and you can adjust it or undo anytime.</string>
     <string name="settings_layout_timeline_takeover_preview">Pending change: %1$s (%2$s → %3$s)</string>

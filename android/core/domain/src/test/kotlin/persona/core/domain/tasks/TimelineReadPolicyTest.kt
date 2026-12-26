@@ -136,8 +136,25 @@ class TimelineReadPolicyTest {
     }
 
     @Test
-    fun unknownSceneLeafFailsClosedWithoutRevertingToLegacy() {
-        val snap = snapshot(
+    fun blankScopeFailsClosedWhileUnsupportedSceneFieldsDoNotBreakPositionFolding() {
+        val invalidScope = snapshot(
+            effectiveTimeline = listOf(
+                UIPlacementTimelineBucket(
+                    scope = UIPlacementScope(""),
+                    entries = listOf(
+                        UIPlacementTimelineEntry(UIPlacementTimelineClassID.PatrolFollowup, UIPlacementTimelinePosition.Inside),
+                    ),
+                ),
+            ),
+        )
+        val blank = resolveTimelineReadPolicy(invalidScope, listOf(UIPlacementScope("")), historySupportsTimeline = true)!!
+        assertFalse(blank.valid)
+        assertTrue(blank.insideClasses.isEmpty())
+        assertEquals("", blank.foldClasses)
+
+        // Android only consumes per-class inside/outside positions; unknown scene values from other platforms do not
+        // break position resolution.
+        val unknownScene = snapshot(
             effectiveTimeline = listOf(
                 UIPlacementTimelineBucket(
                     scope = UIPlacementScope("global"),
@@ -148,10 +165,10 @@ class TimelineReadPolicyTest {
                 ),
             ),
         )
-        val policy = resolveTimelineReadPolicy(snap, compactScopes, historySupportsTimeline = true)!!
-        assertFalse(policy.valid)
-        assertTrue(policy.insideClasses.isEmpty())
-        assertEquals("", policy.foldClasses)
+        val policy = resolveTimelineReadPolicy(unknownScene, compactScopes, historySupportsTimeline = true)!!
+        assertTrue(policy.valid)
+        assertEquals(setOf(TimelineEntryClass.PatrolFollowup), policy.insideClasses)
+        assertEquals("patrol_followup", policy.foldClasses)
     }
 
     @Test

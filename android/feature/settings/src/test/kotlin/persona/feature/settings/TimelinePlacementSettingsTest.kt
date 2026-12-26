@@ -33,7 +33,6 @@ import persona.core.contracts.generated.UIPlacementRecommendation
 import persona.core.contracts.generated.UIPlacementRevision
 import persona.core.contracts.generated.UIPlacementScope
 import persona.core.contracts.generated.UIPlacementSetTimelinePosition
-import persona.core.contracts.generated.UIPlacementSetTimelineScene
 import persona.core.contracts.generated.UIPlacementTakeOverTimeline
 import persona.core.contracts.generated.UIPlacementTimelineBucket
 import persona.core.contracts.generated.UIPlacementTimelineCatalogEntry
@@ -94,6 +93,8 @@ class TimelinePlacementSettingsTest {
                         defaultPosition = UIPlacementTimelinePosition.Outside,
                     ),
                 ),
+                // Even when the server advertises scene options for other platforms, Android does not render them yet
+                // and must not expose ineffective controls.
                 disclosures = listOf(UIPlacementTimelineDisclosure.Collapsed, UIPlacementTimelineDisclosure.Expanded),
                 groupings = listOf(UIPlacementTimelineGrouping.Adjacent, UIPlacementTimelineGrouping.Single),
                 styles = listOf(UIPlacementTimelineStyle.Compact, UIPlacementTimelineStyle.Card),
@@ -146,14 +147,25 @@ class TimelinePlacementSettingsTest {
         assertTrue(editor.patches.isEmpty())
     }
 
+    @Test fun editorOmitsUnsupportedSceneControlsAndShowsOnlyPerCategoryPositions() {
+        val editor = FakeEditor(timelineSnapshot(adopted = true))
+        render(editor)
+
+        rule.onNodeWithText("Timeline").performClick()
+        rule.onNodeWithText("Supervision updates").assertExists()
+        rule.onNodeWithText("Mode changes").assertExists()
+        // Web-only class and unsupported Android scene options must not appear.
+        rule.onNodeWithText("Today's briefing").assertDoesNotExist()
+        rule.onNodeWithText("Default state").assertDoesNotExist()
+        rule.onNodeWithText("Grouping").assertDoesNotExist()
+        rule.onNodeWithText("Appearance").assertDoesNotExist()
+    }
+
     @Test fun firstEditShowsAllAssistantsNoticeAndSubmitsTakeOverFirst() {
         val editor = FakeEditor(timelineSnapshot(adopted = false))
         render(editor)
 
         rule.onNodeWithText("Timeline").performClick()
-        // Web-only class is excluded from Android settings.
-        rule.onNodeWithText("Today's briefing").assertDoesNotExist()
-        rule.onNodeWithText("Supervision updates").assertExists()
         rule.onNodeWithText("Mode changes").performClick()
 
         choice("Background group").performClick()
@@ -193,8 +205,8 @@ class TimelinePlacementSettingsTest {
         render(editor)
 
         rule.onNodeWithText("Timeline").performClick()
-        rule.onNodeWithText("Default state").performClick()
-        choice("Expanded").performClick()
+        rule.onNodeWithText("Mode changes").performClick()
+        choice("Background group").performClick()
 
         rule.onNodeWithText("Previously saved choices not yet active (1)").assertExists()
         rule.onNodeWithTag("timeline-keep-inactive-row").performClick()
@@ -204,9 +216,10 @@ class TimelinePlacementSettingsTest {
         val patch = editor.patches.single()
         val takeover = patch.operations[0] as UIPlacementTakeOverTimeline
         assertEquals(true, takeover.keepInactiveChoices)
-        val setScene = patch.operations[1] as UIPlacementSetTimelineScene
-        assertEquals(phone, setScene.scope)
-        assertEquals(UIPlacementTimelineDisclosure.Expanded, setScene.initialDisclosure)
+        val setPos = patch.operations[1] as UIPlacementSetTimelinePosition
+        assertEquals(global, setPos.scope)
+        assertEquals(UIPlacementTimelineClassID.ModeChange, setPos.classId)
+        assertEquals(UIPlacementTimelinePosition.Inside, setPos.position)
     }
 
     @Test fun subsequentEditsAfterAdoptionSubmitDirectlyWithoutTakeoverDialog() {
@@ -216,7 +229,6 @@ class TimelinePlacementSettingsTest {
                 entries = listOf(
                     UIPlacementTimelineEntry(UIPlacementTimelineClassID.Supervision, UIPlacementTimelinePosition.Inside),
                 ),
-                initialDisclosure = UIPlacementTimelineDisclosure.Expanded,
             ),
         )
         val editor = FakeEditor(timelineSnapshot(adopted = true, overrides = existingOverrides))

@@ -8,10 +8,7 @@ import persona.core.contracts.generated.TimelineEntryMeta
 import persona.core.contracts.generated.TimelineSourceKind
 import persona.core.contracts.generated.UIPlacementScope
 import persona.core.contracts.generated.UIPlacementTimelineBucket
-import persona.core.contracts.generated.UIPlacementTimelineDisclosure
-import persona.core.contracts.generated.UIPlacementTimelineGrouping
 import persona.core.contracts.generated.UIPlacementTimelinePosition
-import persona.core.contracts.generated.UIPlacementTimelineStyle
 
 /** Fail-closed disposition for a timeline entry under an adopted read policy (#37328). */
 enum class TimelineDisposition { Inside, Outside }
@@ -45,16 +42,15 @@ data class TimelineAssessment(
  * 3. Target conversation's history manager supports `fold_classes` (`assistant_timeline_v1`);
  * 4. An exact effective timeline bucket exists for the host scope chain (no client-side inheritance merge).
  *
- * When [valid] is false (for example, an unknown future scene leaf), [insideClasses] and [foldClasses] are empty so
- * every entry fails visible without reverting to legacy `fold_background=1`.
+ * When [valid] is false (for example, an empty scope), [insideClasses] and [foldClasses] are empty so every entry
+ * fails visible without reverting to legacy `fold_background=1`. Android currently consumes only per-class
+ * inside/outside positions; timeline scene options (`initial_disclosure`, `grouping`, `style`) are not yet rendered
+ * on Android and are intentionally not parsed here.
  */
 data class TimelineReadPolicy(
     val scope: UIPlacementScope,
     val insideClasses: Set<TimelineEntryClass>,
     val foldClasses: String,
-    val disclosure: UIPlacementTimelineDisclosure = UIPlacementTimelineDisclosure.Collapsed,
-    val grouping: UIPlacementTimelineGrouping = UIPlacementTimelineGrouping.Single,
-    val style: UIPlacementTimelineStyle = UIPlacementTimelineStyle.Card,
     val valid: Boolean = true,
 ) {
     fun includes(classId: TimelineEntryClass?): Boolean =
@@ -94,51 +90,18 @@ internal fun resolveTimelineBucket(bucket: UIPlacementTimelineBucket): TimelineR
     if (bucket.scope.raw.isBlank()) {
         return TimelineReadPolicy(bucket.scope, emptySet(), "", valid = false)
     }
-    var valid = true
-    val disclosure = when (val value = bucket.initialDisclosure) {
-        null -> UIPlacementTimelineDisclosure.Collapsed
-        UIPlacementTimelineDisclosure.Collapsed, UIPlacementTimelineDisclosure.Expanded -> value
-        is UIPlacementTimelineDisclosure.Unknown -> {
-            valid = false
-            UIPlacementTimelineDisclosure.Collapsed
-        }
-    }
-    val grouping = when (val value = bucket.grouping) {
-        null -> UIPlacementTimelineGrouping.Single
-        UIPlacementTimelineGrouping.Adjacent,
-        UIPlacementTimelineGrouping.SameClass,
-        UIPlacementTimelineGrouping.Single,
-        -> value
-        is UIPlacementTimelineGrouping.Unknown -> {
-            valid = false
-            UIPlacementTimelineGrouping.Single
-        }
-    }
-    val style = when (val value = bucket.style) {
-        null -> UIPlacementTimelineStyle.Card
-        UIPlacementTimelineStyle.Compact, UIPlacementTimelineStyle.Card -> value
-        is UIPlacementTimelineStyle.Unknown -> {
-            valid = false
-            UIPlacementTimelineStyle.Card
-        }
-    }
     val inside = LinkedHashSet<TimelineEntryClass>()
-    if (valid) {
-        for (entry in bucket.entries.orEmpty()) {
-            if (entry.position != UIPlacementTimelinePosition.Inside) continue
-            val classId = TimelineEntryClass.of(entry.classId.raw)
-            if (isMovableTimelineClass(classId)) inside += classId
-        }
+    for (entry in bucket.entries.orEmpty()) {
+        if (entry.position != UIPlacementTimelinePosition.Inside) continue
+        val classId = TimelineEntryClass.of(entry.classId.raw)
+        if (isMovableTimelineClass(classId)) inside += classId
     }
     val foldClasses = inside.map { it.raw }.sorted().joinToString(",")
     return TimelineReadPolicy(
         scope = bucket.scope,
         insideClasses = inside,
         foldClasses = foldClasses,
-        disclosure = disclosure,
-        grouping = grouping,
-        style = style,
-        valid = valid,
+        valid = true,
     )
 }
 
