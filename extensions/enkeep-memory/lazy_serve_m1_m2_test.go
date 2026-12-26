@@ -83,6 +83,14 @@ func TestServeLazyMode_ZeroEvidenceDiskReadsOnPagingAndGraphHotIndex(t *testing.
 	}
 	defer a.Close()
 
+	// Wait for startup boot workers, publish refresh, and initial recall index
+	// build in dependency order before asserting idle state and zero paging reads:
+	// boot workers may publish, publish triggers recall index build, and the
+	// background recall builder resolves entry evidence once during startup.
+	a.bootWG.Wait()
+	a.DrainPublish()
+	a.waitRecallIndexBuild()
+
 	// Serve mode must open with LazyEvidence and LazyLedgers active.
 	if !a.c.St.LazyLedgersActive() {
 		t.Fatalf("expected LazyLedgersActive=true in serve mode")
@@ -99,13 +107,6 @@ func TestServeLazyMode_ZeroEvidenceDiskReadsOnPagingAndGraphHotIndex(t *testing.
 	if len(a.c.St.S.Runs) != 1 || a.c.St.S.Runs[0].Report != "" {
 		t.Fatalf("expected header-only Runs in serve mode")
 	}
-
-	// Wait for startup publish refresh and initial recall index build to complete
-	// before sampling EvidenceDiskReads: the background recall builder resolves
-	// entry evidence once during startup projection, whereas steady-state
-	// memory.entries paging must perform zero evidence disk lookups.
-	a.DrainPublish()
-	a.waitRecallIndexBuild()
 
 	// Regular memory.entries paging must execute with ZERO evidence sidecar disk lookups.
 	beforeLookups := a.c.St.S.EvidenceDiskReads()
@@ -369,6 +370,13 @@ func TestServeLazyMode_HotReadParity_QuoteHintRecallToolsAndLegacyFallback(t *te
 		t.Fatalf("app.init: %v", err)
 	}
 	defer a.Close()
+
+	// Wait for startup boot workers, publish refresh, and initial recall index
+	// build in dependency order before checking idle state, sampling
+	// EvidenceDiskReads, or calling non-blocking TryCheckProfileCapability.
+	a.bootWG.Wait()
+	a.DrainPublish()
+	a.waitRecallIndexBuild()
 
 	// Verify idle serve state has SeenSessions, Graph, Proposals, Applied unloaded.
 	if len(a.c.St.S.SeenSessions) != 0 || a.c.St.S.Graph != nil || len(a.c.St.S.Proposals) != 0 || len(a.c.St.S.Applied) != 0 {
