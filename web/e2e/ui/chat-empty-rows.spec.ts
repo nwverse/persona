@@ -13,6 +13,9 @@ const items: Item[] = Array.from({ length: TURNS }, (_, i) => [
   { id: `a${i}#0`, seq: i * 2 + 2, role: "assistant", kind: "text", text: `Answer ${i}\n\nA second paragraph gives the exchange some height.`, ts: at(i * 10 + 1) } as Item,
 ]).flat();
 
+/** Sends a message to the open page, as the hub does. */
+let push: (message: unknown) => void = () => {};
+
 /** A chat with these cards of the feed, each after the exchange before its time. */
 async function open(page: Page, feed: Record<string, unknown>[]) {
   await page.addInitScript(() => {
@@ -36,6 +39,7 @@ async function open(page: Page, feed: Record<string, unknown>[]) {
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(data) });
   });
   await page.routeWebSocket("**/api/v1/ws**", (ws) => {
+    push = (message) => ws.send(JSON.stringify(message));
     ws.send(JSON.stringify({ type: "hello", server_version: "demo", hub_name: "Demo hub", features: [] }));
     ws.send(JSON.stringify({ type: "machines", machines: [MACHINE] }));
     ws.send(JSON.stringify({ type: "sessions", machine_id: MACHINE.id, sessions: [MAIN_SESSION] }));
@@ -158,4 +162,33 @@ test("rows that draw nothing are nowhere: no gap, no stop for the keyboard or a 
   await expect(page.getByText(`Question ${TURNS - 1}`, { exact: true })).toBeVisible();
   await expect.poll(async () => (await look()).empty).toBe(3);
   await expect(async () => expect({ ...await look(), spoken: await spoken() }).toEqual({ ...without, empty: 3 })).toPass({ timeout: 10_000 });
+});
+
+for (const [what, first, then] of [
+  ["is put with its plan", { kind: "task", ref: "todo_1", body: { title: "Check the itinerary" } }, undefined],
+  ["is a draft that is sent", { kind: "message", ref: "todo_2", body: { text: "Hello" } }, { sent: "Hello", sent_at: at(56) }],
+] as const) test(`the text stays when a card far above that nobody saw ${what}`, async ({ page }) => {
+  await open(page, [{ ...first, at: at(55) }]);
+  await expect(page.getByText(`Question ${TURNS - 1}`, { exact: true })).toBeVisible();
+  const line = page.getByText("Question 40", { exact: true });
+  await expect(async () => {
+    await page.evaluate(() => {
+      const view = document.querySelector<HTMLElement>("[data-chat-scroll]")!;
+      view.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, bubbles: true }));
+      view.scrollTop -= 300;
+    });
+    await page.waitForTimeout(60);
+    await expect(line).toBeInViewport({ timeout: 100 });
+  }).toPass({ intervals: [0], timeout: 20_000 });
+  await page.waitForTimeout(1_300); // what is on screen has its height by then
+  await expect(row(page, "feed-f0")).toHaveCount(0);
+  const [held, tall] = [await top(page, "Question 40"), await page.evaluate(() => document.querySelector<HTMLElement>("[data-virtual-transcript]")!.style.height)];
+  const card = { id: "f0", conversation: MAIN_ID, at: at(55), ...first };
+  push(then ? { type: "assistant_feed", manager: "assistant", item: { ...card, body: { ...first.body, ...then } } }
+    : { type: "task_plan", plan: { id: "p1", conversation: MAIN_ID, state: "started", updated_at: at(600), tasks: [{ title: "Check the itinerary", prompt: "", machine: MACHINE.id, cwd: "/w", todo_id: "todo_1" }] } });
+  for (let i = 0; i < 12; i++) {
+    await page.waitForTimeout(80);
+    expect(Math.abs(await top(page, "Question 40") - held)).toBeLessThan(2);
+  }
+  expect(await page.evaluate(() => document.querySelector<HTMLElement>("[data-virtual-transcript]")!.style.height)).toBe(tall);
 });

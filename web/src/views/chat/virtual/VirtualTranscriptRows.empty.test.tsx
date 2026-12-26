@@ -114,6 +114,37 @@ describe("a row that draws nothing", () => {
     resize(TALL);
     expect(between()).toBe(place(TALL));
     expect(changes).toEqual([{ was: -TRANSCRIPT_ROW_GAP, now: TALL }]);
+    changes = [];
+    bucket = 13; // nor is it taken for an empty one at another width
+    draw(<p>card</p>, ["a", "b", "c"], undefined, 0);
+    expect(between()).toBe(place(TALL));
+    expect(changes).not.toContainEqual({ was: -TRANSCRIPT_ROW_GAP, now: TALL });
+  });
+
+  it("keeps the place it was given until somebody sees it, however often that changes", () => {
+    // Row b is far from what is on screen: nothing measures it, and above it nothing would put the text back.
+    const far = ["a", "c", ...Array.from({ length: 40 }, (_, i) => `r${i}`), "b"];
+    const room = () => { const { start, end } = controller.current!.rangeOfKey("b")!; return end - start; };
+    for (const [first, then, kept] of [[ESTIMATE, 0, ESTIMATE], [0, ESTIMATE, -TRANSCRIPT_ROW_GAP]] as const) {
+      act(() => root.unmount());
+      root = createRoot(scroller.firstElementChild!);
+      draw(null, far, undefined, first);
+      expect(scroller.querySelector('[data-virtual-key="b"]')).toBeNull();
+      expect(room()).toBe(kept);
+      draw(null, far, undefined, then);
+      expect(room()).toBe(kept);
+    }
+  });
+
+  it("forgets the height of another visit when it is known to draw nothing now", () => {
+    size.b = TALL;
+    draw();
+    expect(between()).toBe(place(TALL));
+    act(() => root.unmount());
+    root = createRoot(scroller.firstElementChild!);
+    size.b = 0;
+    draw(null, ["a", "b", "c"], undefined, 0);
+    expect(between()).toBe(TRANSCRIPT_ROW_GAP);
   });
 
   it("gives up the height it had as every row does when it is known only then", () => {

@@ -3934,13 +3934,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       hasMore: Boolean(tr.hasMore),
       clearFloor: u7ClearFloor,
       branchRewind: activeFeedRewind,
-      drawn: { plans: assistantPlans, later: assistantLater },
     });
     return section
       ? section.insertDivider(rows, oldestSectionSeq, section, collapsed, earlierExpanded ? collapse : undefined)
       : rows;
   }, [assistant, holdUnanchoredFeed, lines, plain, quiet.timelineFeed, feedFrom, section, oldestSectionSeq, collapsed, earlierExpanded, collapse,
-    live.clearFloorSeq, feedFloorSeq, displayItems, settledTranscript, viewingHistory, turnFailureActive, tr.hasMore, activeFeedRewind, assistantPlans, assistantLater]);
+    live.clearFloorSeq, feedFloorSeq, displayItems, settledTranscript, viewingHistory, turnFailureActive, tr.hasMore, activeFeedRewind]);
   const groupedAssistantLines = useMemo(
     () => (assistant
       ? groupAssistantLines(assistantLines, {

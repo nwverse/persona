@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // lib/feed.ts feedItemDrawn says which feed items draw nothing in the chat. It has to agree with what FeedLineView draws: a
-// card it does not know of would have no place until it is measured, and a day it is alone on no day line.
+// card it does not know of would have no place until it is measured.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
@@ -16,8 +16,7 @@ vi.mock("../../ui/AssistantCard", async (orig) => ({ ...(await orig<typeof impor
 vi.mock("./MessageDraft", () => ({ default: () => <div>message</div> }));
 vi.mock("./HandoffCard", async (orig) => ({ ...(await orig<typeof import("./HandoffCard")>()), HandoffCard: () => <div>suggestion</div> }));
 
-import { displayLines, feedItemDrawn } from "../../lib/feed";
-import type { ChatLine } from "../../lib/turns";
+import { feedItemDrawn } from "../../lib/feed";
 import { FeedLineView } from "./Tasks";
 
 beforeAll(() => loadPages(), 60_000);
@@ -68,14 +67,4 @@ it.each<[string, boolean, FeedItem, { plans?: Record<string, TaskPlan>; later?: 
     expect(host.childNodes.length > 0, host.innerHTML.slice(0, 200)).toBe(drawn);
   });
   expect(feedItemDrawn(it, state.plans, state.later)).toBe(drawn);
-});
-
-it("names a day only over a line that draws something", () => {
-  const draft = (id: string, at: string): FeedItem => ({ id, conversation: "c", kind: "message", ref: id, at }); // not sent: its card is elsewhere
-  const notice = (id: string, at: string): FeedItem => ({ id, conversation: "c", kind: "notice", at, body: { text: "Good morning" } });
-  const days = (items: FeedItem[], drawn?: object, lines: ChatLine[] = []) => displayLines(lines, items, undefined, { drawn }).map((l) => (l.kind === "day" ? l.id.slice(4) : l.id));
-  const feedOf = [draft("r1", "2026-12-01T08:00:00Z"), draft("r2", "2026-12-02T08:00:00Z"), notice("w", "2026-12-02T09:00:00Z"), draft("r3", "2026-12-03T08:00:00Z")];
-  expect(days(feedOf, {}).filter((id) => id.startsWith("2026"))).toEqual(["2026-12-02"]);
-  expect(days(feedOf, {}).indexOf("2026-12-02")).toBe(days(feedOf, {}).findIndex((id) => id.includes("w")) - 1);
-  expect(days(feedOf).filter((id) => id.startsWith("2026"))).toHaveLength(3); // nobody said what is drawn
 });

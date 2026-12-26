@@ -271,19 +271,29 @@ export function VirtualTranscriptRows({
     return [...out].sort((a, b) => a - b);
   }, [pinnedIndexes, rowIndexes]);
 
+  // The estimate a row was first here with. It stands until the row is measured: were it to change for a row nobody has
+  // seen yet (a card that is known to draw nothing only later), the text below would move with nothing to put it back.
+  const estimatesRef = useRef(new Map<string, number>());
+  const firstEstimate = useCallback(({ key, estimate = 40 }: VirtualTranscriptRow) => {
+    const first = estimatesRef.current.get(key);
+    if (first === undefined) estimatesRef.current.set(key, estimate);
+    return first ?? estimate;
+  }, []);
+
   const estimateSize = useCallback((index: number) => {
     const row = rowsRef.current[index];
     if (!row) return 0;
-    // What it has now, while the chat was drawn whole; then that it was found empty, which wins over an older height here.
+    // What it has now, while the chat was drawn whole; then that it draws nothing, known or found, which wins over an
+    // older height here.
+    if (!preview.has(row.key) && !row.segment && firstEstimate(row) === 0) return slotOf(0);
     const cached = preview.get(row.key) ?? getMeasuredHeight(emptyKeysRef.current[index]!) ?? getMeasuredHeight(keysRef.current[index]!);
     if (cached !== undefined) return slotOf(cached);
-    if (row.estimate === 0) return slotOf(0);
     if (row.segment) {
       // Short chats and measured rows never need to rebuild a segment's work groups for an estimate.
       return Math.max(1, row.estimate ?? estimateSegmentHeight(row.segment.seg, row.segment.collaborationRoles));
     }
-    return Math.max(1, row.estimate ?? 40);
-  }, [preview]);
+    return Math.max(1, firstEstimate(row));
+  }, [preview, firstEstimate]);
 
   const getItemKey = useCallback((index: number) => itemKeyFor(rows[index], keys[index]), [rows, keys]);
 
@@ -347,6 +357,7 @@ export function VirtualTranscriptRows({
       setMeasuredHeight(keep.height, height);
       if (height > 0) forgetMeasuredHeight(keep.empty);
       else setMeasuredHeight(keep.empty, 0);
+      if (height > 0 && estimatesRef.current.get(row.key) === 0) estimatesRef.current.set(row.key, height); // it draws something after all
     }
     let was: number | undefined;
     if (previousSlot === undefined) {
