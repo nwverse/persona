@@ -53,6 +53,22 @@ export async function agyProcesses(node: string, program: string, execFile: Exec
   }
 }
 
+/**
+ * ask with one answer for all that wait for it. After a time that it could not tell it is left alone, for twice as long each
+ * time and an hour at most: some systems can never tell, and each try starts a program.
+ */
+export function askSparingly(ask: () => Promise<Processes | undefined>, pauseMs = 60_000): () => Promise<Processes | undefined> {
+  let asking: ReturnType<typeof ask> | undefined, pause = 0, until = 0;
+  return async () => {
+    if (Date.now() < until) return;
+    return asking ??= ask().then(found => {
+      pause = found ? 0 : Math.min(pause * 2 || pauseMs, 60 * pauseMs);
+      until = Date.now() + pause;
+      return found;
+    }).finally(() => { asking = undefined; });
+  };
+}
+
 export type CommandLeft = "running" | "ended" | "unknown";
 
 /**

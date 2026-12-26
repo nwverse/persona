@@ -2,7 +2,7 @@ import { isMemoryNote, memoryPrompt } from "../../runtime-sdk/lib/assistant-memo
 import { AGY_RULE_MAX_BYTES } from "./policy.js";
 import { execFile } from "node:child_process";
 import { createQueuedInputs, queueNotice } from "./queued-inputs.js";
-import { agyProcesses, bootedAt, commandLeft, createDeadConversations, cutCommandText } from "./dead-conversations.js";
+import { agyProcesses, askSparingly, bootedAt, commandLeft, createDeadConversations, cutCommandText } from "./dead-conversations.js";
 import { CONVERSATION_ID, createWorkProgress, CUT_TURN, exportProgress, FOREGROUND_LIMIT_MS, ownedTasks, parseStaleWorking, promptProbeMs, STALE_WORKING, unknownOutcomeText } from "./work-progress.js";
 import { atOrAfter, buildPromptBlocks, capturePendingInput, comparableInput, createPromptRetries, EMPTY_RESPONSE, exportedWork, promptWork, PromptSession } from "./prompt-session.js";
 import { promptTextDigest, readPromptNotices, readPromptRetries, writePromptNotices, writePromptRetries } from "./prompt-notice.js";
@@ -884,8 +884,7 @@ function markStaleWorking(rawId, count = nativeStateOf(rawId)?.step_count, opts)
   writeStaleWorking(rawId, String(mark), opts?.cut);
 }
 const cutCommands = new Map(); // by conversation: running, ended or unknown; undefined while it is looked up, or when it waited for none
-let processLook; // one look at the processes answers for all that wait for it
-const processes = () => processLook ??= (options.processes ?? agyProcesses)(personadBin, agyBin, execFile).finally(() => { processLook = void 0; });
+const processes = askSparingly(() => (options.processes ?? agyProcesses)(personadBin, agyBin, execFile), options.cutCommandMs);
 // Nobody is left to go on when the command of a cut turn ends. Its row says that the session stopped, and whether the
 // command still runs, so that it is not started twice. An error of its own says more, and stays.
 async function lookAtCutTurn(rawId, mark, before) {

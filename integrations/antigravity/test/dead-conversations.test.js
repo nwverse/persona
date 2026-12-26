@@ -2,14 +2,14 @@ import assert from 'node:assert/strict'
 import { uptime } from 'node:os'
 import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { agyProcesses, bootedAt, commandLeft, createDeadConversations } from '../lib/dead-conversations.js'
+import { agyProcesses, askSparingly, bootedAt, commandLeft, createDeadConversations } from '../lib/dead-conversations.js'
 
 const ID = 'bbbbbbbb-1111-4222-8333-444444444444'
 const QUIET = 40, BETWEEN = 25, TIMES = { quietMs: QUIET, betweenMs: BETWEEN, restMs: 40 }
 
 // Conversations, by the time since their last write, looked at for a while. oldest: how long before now the agy started that
 // runs longest, by how often it was asked (undefined: that cannot be told, null: none runs); lives: whether it still runs.
-async function look({ wrote = { a: 60_000 }, oldest = () => 500, lives = () => true, meanwhile = () => {} }) {
+async function look({ wrote = { a: 60_000 }, oldest = () => 500, lives = () => true, meanwhile = () => {}, lasts = 12 * BETWEEN }) {
   const began = Date.now(), dead = [], said = []
   const all = new Map(Object.entries(wrote).map(([id, ago]) => [id, { id, waits: false, steps: 7, writtenAt: began - ago }]))
   let asked = 0
@@ -17,7 +17,7 @@ async function look({ wrote = { a: 60_000 }, oldest = () => 500, lives = () => t
     suspects: () => [...all.values()].map((s) => ({ ...s })),
     dead: (s) => { dead.push({ id: s.id, after: Date.now() - began }); all.delete(s.id) },
     processes: async () => {
-      const ago = oldest(++asked)
+      const ago = oldest(++asked, all)
       if (ago instanceof Error) throw ago
       return ago === undefined ? undefined : { oldest_agy: ago === null ? null : { pid: asked, at: began - ago }, commands: null }
     },
@@ -25,7 +25,7 @@ async function look({ wrote = { a: 60_000 }, oldest = () => 500, lives = () => t
   }, TIMES)
   lookSoon()
   setTimeout(meanwhile, 1.5 * BETWEEN, all) // after the first look, before the second
-  await sleep(12 * BETWEEN)
+  await sleep(lasts)
   all.clear() // it ends
   return { dead: dead.map((d) => d.id).sort(), after: dead[0]?.after, asked, said }
 }
@@ -58,11 +58,29 @@ test('once the agy that held a verdict up has ended, it is asked again', async (
 })
 
 test('what runs is asked again when the answer is older than the quiet time, whatever waits for its second look', async () => {
-  // Others that died become quiet one after the other, so there is always one to be looked at again.
+  // Others that died become quiet one after the other, so there is always one to be looked at again. h is written to just
+  // when the first answer is given, however late that is: by the time it is quiet, that answer says nothing about it.
   const wrote = Object.fromEntries([...'abcdefgh'].map((id, n) => [id, QUIET - n * BETWEEN]))
-  const { dead, asked } = await look({ wrote, oldest: (n) => (n === 1 ? null : 90_000) })
+  const oldest = (n, all) => {
+    if (n > 1) return 90_000
+    all.get('h').writtenAt = Date.now()
+    return null
+  }
+  const { dead, asked } = await look({ wrote, oldest, lasts: 30 * BETWEEN })
   assert.ok(asked >= 2, `asked ${asked} times`)
   assert.ok(!dead.includes('h'), `${dead}`)
+})
+
+test('where it can never be told, it is asked less and less', async () => {
+  const answers = [undefined, undefined, { oldest_agy: null, commands: null }], asked = []
+  const began = Date.now()
+  const processes = askSparingly(async () => { asked.push(Date.now() - began); return answers[asked.length - 1] }, 50)
+  assert.deepEqual(await Promise.all([processes(), processes()]), [undefined, undefined])
+  assert.equal(asked.length, 1, 'one answer is for all that wait for it')
+  while (asked.length < 3 && Date.now() - began < 5000) { await processes(); await sleep(5) }
+  assert.ok(asked[1] >= 49 && asked[2] - asked[1] >= 99, `asked after ${asked} ms`)
+  await processes()
+  assert.equal(asked.length, 4, 'an answer ends the pause')
 })
 
 test('it is dead when no agy runs at all', async () => {

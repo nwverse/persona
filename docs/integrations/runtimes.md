@@ -1262,7 +1262,8 @@ Antigravity does not correct a status when the process that worked on the conver
   Persona's node program (`node agy-processes`, `agentexec/agy/agyprocs`), which the companion starts only when a
   conversation has been at work without a write for a minute, or when a turn is found cut. It asks once a minute at most
   for each conversation, and for ten minutes not again while the `agy` that runs longest lives. No answer within five
-  seconds counts as not known.
+  seconds counts as not known. After each time without an answer it waits twice as long, up to an hour, since some
+  systems can never tell (`askSparingly`).
 - **A background command that a cut turn waited for** has nobody left to report to. The row then carries a turn error
   (`foreground_unconfirmed`) that says that the session stopped, and whether the command still runs, is gone, or may still
   run (`cutCommandText`; the list says it in the reader's language, `fleetview.LocalizeSession`). On Linux it is found by

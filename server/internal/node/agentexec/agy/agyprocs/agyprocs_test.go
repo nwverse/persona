@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -84,30 +86,38 @@ func eventually(t *testing.T, what string, ok func() bool) {
 	}
 }
 
-// On the real system: a program by the name that Antigravity is started with.
+const sleeps = "AGYPROCS_TEST_SLEEPS="
+
+// On the real system: a program by the name that Antigravity is started with. It is this test itself, since a sleep that
+// is one program for many commands does not run under another name.
 func TestWriteFindsTheProgram(t *testing.T) {
+	if os.Getenv(strings.TrimSuffix(sleeps, "=")) != "" {
+		time.Sleep(time.Minute)
+		return
+	}
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		if Write(&bytes.Buffer{}, "agy") == nil {
 			t.Fatal("something is claimed where nothing is known")
 		}
 		return
 	}
-	sleep, err := exec.LookPath("sleep")
+	self, err := os.Executable()
 	if err != nil {
-		t.Skip("no sleep")
-	}
-	program := filepath.Join(t.TempDir(), "started-as")
-	if err := os.Symlink(sleep, program); err != nil {
 		t.Fatal(err)
 	}
-	before := written(t, program).OldestAgy // an agy of whoever runs the test may run too: then only that one is told
-	agy := start(t, "X=1", program, "60")
+	program := filepath.Join(t.TempDir(), "started-as")
+	if err := os.Symlink(self, program); err != nil {
+		t.Fatal(err)
+	}
+	agy := start(t, sleeps+"1", program, "-test.run=^TestWriteFindsTheProgram$")
 	eventually(t, "it is not found", func() bool {
-		l := written(t, program)
-		if (l.Commands == nil) != (runtime.GOOS == "darwin") {
-			t.Fatalf("commands %v", l.Commands)
+		all, commands, err := read()
+		if err != nil || commands != (runtime.GOOS == "linux") {
+			t.Fatalf("commands %v, %v", commands, err)
 		}
-		return l.OldestAgy != nil && (l.OldestAgy.PID == agy.Process.Pid || before != nil && l.OldestAgy.PID == before.PID)
+		own := slices.IndexFunc(all, func(p process) bool { return p.pid == agy.Process.Pid && p.names[0] == program })
+		oldest := written(t, program).OldestAgy // or an older one, such as this test by its own name
+		return own >= 0 && oldest != nil && oldest.At <= all[own].at && isAgy(all[own].names, program)
 	})
 }
 
