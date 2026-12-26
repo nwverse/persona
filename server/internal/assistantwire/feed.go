@@ -5,7 +5,14 @@ import (
 	"time"
 )
 
-// FeedItem is one item the hub inserted into an assistant conversation. Clients merge it with the transcript by At.
+// FeedTurnID names the conversation turn a feed card causally belongs to.
+type FeedTurnID string
+
+// FeedAnchorItemID names the transcript item after which a feed card causally renders (U7 after_item_id).
+type FeedAnchorItemID string
+
+// FeedItem is one item the hub inserted into an assistant conversation. Clients merge it with the transcript by At,
+// or by its optional U7 causal anchor when one is present.
 type FeedItem struct {
 	ID           string    `json:"id"`
 	Conversation string    `json:"conversation"`
@@ -15,6 +22,15 @@ type FeedItem struct {
 	// TodoWriteSeq is the to-do write high-water mark when this task or plan item was published; older hubs omit it.
 	TodoWriteSeq uint64          `json:"todo_write_seq,omitempty"`
 	Body         json.RawMessage `json:"body,omitempty"`
+	// TurnID identifies the conversation turn this card belongs to when the server can prove it. Older hubs omit it.
+	TurnID FeedTurnID `json:"turn_id,omitempty"`
+	// AfterItemID is the transcript item after which this card renders (U7 causal anchor). It shares the historical
+	// branch after_item_id field's meaning; legacy rows and older hubs omit it.
+	AfterItemID FeedAnchorItemID `json:"after_item_id,omitempty"`
+	// CausalSeq is the positive server-assigned causal sequence of this card; 0/absent for legacy rows.
+	CausalSeq int64 `json:"causal_seq,omitempty"`
+	// CausalEpoch is the positive conversation causal generation that wrote this card; 0/absent for legacy rows.
+	CausalEpoch int64 `json:"causal_epoch,omitempty"`
 }
 
 // FeedView identifies a live view card. Ref is the view ID.

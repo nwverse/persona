@@ -276,10 +276,27 @@ func (d *DB) HealthStrengthWorkoutLatest(ctx context.Context, from, until time.T
 	return &v, err
 }
 
-func strengthCreateCard(ctx context.Context, tx pgx.Tx, c StrengthCard) error {
-	return createAssistantViewTx(ctx, tx, AssistantViewRow{ID: c.ID, Conversation: c.Conversation, MachineID: c.MachineID, View: c.View, Version: c.Version, CreatedAt: c.At, UpdatedAt: c.At}, FeedRow{ID: c.FeedID, Conversation: c.Conversation, At: c.At, Kind: "view", Ref: c.ID})
+func strengthCreateCard(ctx context.Context, tx pgx.Tx, c *StrengthCard) error {
+	row := AssistantViewRow{ID: c.ID, Conversation: c.Conversation, MachineID: c.MachineID, View: c.View, Version: c.Version, CreatedAt: c.At, UpdatedAt: c.At}
+	feed := FeedRow{ID: c.FeedID, Conversation: c.Conversation, At: c.At, Kind: "view", Ref: c.ID}
+	if err := createAssistantViewTx(ctx, tx, row, &feed); err != nil {
+		return err
+	}
+	c.TurnID = assistantwire.FeedTurnID(feed.TurnID)
+	c.AfterItemID = assistantwire.FeedAnchorItemID(feed.AfterItemID)
+	c.CausalSeq, c.CausalEpoch = feed.CausalSeq, feed.CausalEpoch
+	return nil
 }
 func (d *DB) HealthStrengthDraftCreate(ctx context.Context, v StrengthDraft, c StrengthCard) error {
+	return d.healthStrengthDraftCreate(ctx, v, &c)
+}
+
+// HealthStrengthDraftCreateCard writes the allocated causal feed anchor back into c.
+func (d *DB) HealthStrengthDraftCreateCard(ctx context.Context, v StrengthDraft, c *StrengthCard) error {
+	return d.healthStrengthDraftCreate(ctx, v, c)
+}
+
+func (d *DB) healthStrengthDraftCreate(ctx context.Context, v StrengthDraft, c *StrengthCard) error {
 	if v.CardID != c.ID || v.CardVersion != c.Version || v.Conversation != c.Conversation || v.MachineID != c.MachineID {
 		return ErrHealthStrengthDraftStale
 	}
@@ -386,7 +403,7 @@ func (d *DB) strengthDraftChange(ctx context.Context, id string, rev int64, body
 			v.SettledAt = &at
 		}
 		if move != nil {
-			if err := strengthCreateCard(ctx, tx, *move); err != nil {
+			if err := strengthCreateCard(ctx, tx, move); err != nil {
 				return err
 			}
 			v.Conversation, v.MachineID, v.CardID, v.CardVersion = move.Conversation, move.MachineID, move.ID, move.Version
@@ -408,6 +425,11 @@ func (d *DB) HealthStrengthDraftDiscard(ctx context.Context, id string, rev int6
 	return v, c, err
 }
 func (d *DB) HealthStrengthDraftMove(ctx context.Context, id string, rev int64, oldView json.RawMessage, card StrengthCard) (StrengthDraft, error) {
-	v, _, _, err := d.strengthDraftChange(ctx, id, rev, nil, oldView, card.At, "open", nil, &card)
+	return d.HealthStrengthDraftMoveCard(ctx, id, rev, oldView, &card)
+}
+
+// HealthStrengthDraftMoveCard writes the new card's allocated causal feed anchor back into card.
+func (d *DB) HealthStrengthDraftMoveCard(ctx context.Context, id string, rev int64, oldView json.RawMessage, card *StrengthCard) (StrengthDraft, error) {
+	v, _, _, err := d.strengthDraftChange(ctx, id, rev, nil, oldView, card.At, "open", nil, card)
 	return v, err
 }

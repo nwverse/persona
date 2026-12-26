@@ -8,7 +8,7 @@ import (
 
 // PendingMachineHandoffs lists the durable jobs that still have work to do.
 func (d *DB) PendingMachineHandoffs(ctx context.Context) ([]FeedRow, error) {
-	rows, err := d.pool.Query(ctx, `SELECT id, conversation, at, kind, ref, body FROM assistant_feed
+	rows, err := d.pool.Query(ctx, `SELECT `+feedColumns+` FROM assistant_feed
 		WHERE kind = 'machine_handoff' AND body->>'state' = 'pending' ORDER BY at, id`)
 	if err != nil {
 		return nil, err

@@ -1,10 +1,10 @@
-// One row of the model panel's list (#5032, after Cindy's UnifiedModelRow), up to three lines. The first: the Agent's mark
+// One row of the model panel's list (#5032, after Cindy's UnifiedModelRow), up to two lines. The first: the Agent's mark
 // (#5497), the model's name for people, a star and Customize that show under the pointer (or on keyboard focus, or always
 // on a touch screen), its reference price where known and where the row has room left for it ("$4 / $20"), and on the
 // right what a pick applies: the effort and speed. The second: where it comes from (All, Recent, Favorites) or a line on
-// what the model is (a provider's own view; the columns too, #26534). The third: the real model id, small, in monospace,
-// on every screen (#26534). The model that runs now has a whole-row fill. Enter or Space picks it, ← or a right-click
-// opens its setup flyout.
+// what the model is (a provider's own view; the columns too, #26534). When the real model id differs from the displayed
+// name, it stays available in the tooltip and details without adding a third line (#42079). The model that runs now has
+// a whole-row fill. Enter or Space picks it, ← or a right-click opens its setup flyout.
 import { useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type KeyboardEvent, type MouseEvent } from "react";
 import { t } from "../../i18n";
 import { shownEffort, speedLabel, type PanelRow } from "../../lib/model-panel";
@@ -106,7 +106,7 @@ export function Row({ row, stack, second, describes, asButton, dense, showPrice,
   // is not announced as disabled (its pick is a no-op anyway, and Enter does nothing while blocked)
   const ariaOff = off && !(row.current && customizable && !frozen);
   const starOff = Boolean(frozen) || (Boolean(blocked) && !starRemoves) || row.kind === "typed";
-  // the name is cut short (measured again as the panel resizes): its second line becomes the whole ID
+  // the name is cut short (measured again as the panel resizes): reveal the full name in its tooltip
   const nameEl = useRef<HTMLSpanElement>(null);
   const [cut, setCut] = useState(false);
   useLayoutEffect(() => {
@@ -122,10 +122,12 @@ export function Row({ row, stack, second, describes, asButton, dense, showPrice,
     ro.observe(el);
     return () => ro.disconnect();
   }, [name]);
-  // the real model id, small and in monospace under the name and the description (#26534): what the row sends, the
+  // the real model id for tooltip inspection when it differs from the displayed name (#42079): what the row sends, the
   // model a provider's default entry runs now; none for a typed ID's row (its name is the ID) or a preset
   const realId = row.kind === "typed" || row.kind === "preset" ? "" : model.providerDefault ? (model.resolved ?? "") : model.id;
-  const idLine = !saved && realId && realId.toLowerCase() !== name.toLowerCase() ? realId : "";
+  const distinctId = realId && realId.toLowerCase() !== name.toLowerCase() ? realId : "";
+  const nameTitle = blocked?.reason ? undefined : row.kind === "typed" ? model.id : cut ? (distinctId ? `${name} (${distinctId})` : name) : distinctId || undefined;
+  const rowTitle = blocked?.reason || (dense && describes && shownSecond) || distinctId || undefined;
   const key = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.target !== e.currentTarget || e.nativeEvent.isComposing) return;
     if (e.key === "ArrowLeft") {
@@ -147,7 +149,7 @@ export function Row({ row, stack, second, describes, asButton, dense, showPrice,
       aria-disabled={ariaOff || undefined}
       aria-keyshortcuts={customizable ? "ArrowLeft" : undefined}
       tabIndex={ariaOff ? -1 : 0}
-      title={blocked?.reason || (dense && describes && shownSecond) || undefined}
+      title={rowTitle}
       aria-description={blocked?.reason || undefined}
       data-panel-row={row.key}
       data-current={row.current || undefined}
@@ -176,7 +178,7 @@ export function Row({ row, stack, second, describes, asButton, dense, showPrice,
         <span className="flex size-[18px] shrink-0 items-center justify-center text-ink-2">
           <ProviderMark engine={provider.engine} label={provider.engineLabel} direct={provider.direct} size={16} />
         </span>
-        <span ref={nameEl} title={row.kind === "typed" ? model.id : cut ? name : undefined} className={cx("min-w-0 truncate leading-5 font-medium", model.custom && stars && "font-mono")}>{name}</span>
+        <span ref={nameEl} title={nameTitle} className={cx("min-w-0 truncate leading-5 font-medium", model.custom && stars && "font-mono")}>{name}</span>
         {row.latest && <span data-row-latest className="shrink-0 text-submeta leading-5 text-ink-3">{t("ui-modelpanel.latest")}</span>}
         {row.kind === "model" && (model.edgeTier === "bridged_stable" || model.edgeTier === "bridged_experimental") && (
           <span
@@ -263,11 +265,6 @@ export function Row({ row, stack, second, describes, asButton, dense, showPrice,
       {(!saved || model.owner) && shownSecond && (
         <div data-row-description title={shownSecond} className="min-w-0 truncate pt-px pl-[26px] text-[12px] leading-[1.4] text-ink-2">
           {shownSecond}
-        </div>
-      )}
-      {idLine && (
-        <div data-row-id title={idLine} className="min-w-0 truncate pl-[26px] font-mono text-submeta leading-[1.4] text-ink-3">
-          {idLine}
         </div>
       )}
       {row.current && model.effortUnavailable && (

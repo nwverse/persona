@@ -13,31 +13,67 @@ struct SourceMessage: View, Equatable {
     var compactLabel: String? = nil
     /// The lifted copy: open, with all of its words there to select.
     var whole = false
+    /// That copy's text of a message the page cut, when the row has read it.
+    private var known: String?
     @State private var open = false
     @State private var loadedText: (key: String, text: String)?
     private var renderKey: String { RowMemo.renderKey(memoScope, item) }
-    private var fullText: String? { loadedText?.key == renderKey ? loadedText?.text : nil }
+    private var fullText: String? { known ?? liftWhole ?? (loadedText?.key == renderKey ? loadedText?.text : nil) }
     @State private var loadError: String?
     @Environment(\.loadFullText) private var loadFullText
+    @Environment(\.liftWhole) private var liftWhole
     @Environment(\.rowMemoScope) private var memoScope
     @Environment(\.chatPin) private var pin
     @Environment(MessageMenu.self) private var menu: MessageMenu?
 
+    init(item: Item, source: MessageSource, showsSource: Bool = true, hidesPrompt: Bool = false, compactLabel: String? = nil) {
+        self.item = item
+        self.source = source
+        self.showsSource = showsSource
+        self.hidesPrompt = hidesPrompt
+        self.compactLabel = compactLabel
+    }
+
     nonisolated static func == (a: Self, b: Self) -> Bool {
         a.item == b.item && a.source == b.source && a.showsSource == b.showsSource && a.hidesPrompt == b.hidesPrompt &&
-            a.compactLabel == b.compactLabel
+            a.compactLabel == b.compactLabel && a.whole == b.whole && a.known == b.known
     }
 
     private var pinKey: String { "source-" + item.id }
     private var omitsPrompt: Bool { hidesPrompt && compactLabel == nil }
     private var rawText: String {
         if omitsPrompt { return Injected.of(item)?.line ?? "" }
-        guard let fullText else { return MessageSource.body(item) }
+        return fullText.map { Self.body(item, full: $0) } ?? MessageSource.body(item)
+    }
+
+    /// The message's words, when `full` is its whole text.
+    private static func body(_ item: Item, full: String) -> String {
         var whole = item
-        whole.text = fullText
+        whole.text = full
         whole.fullSize = nil
         whole.injected = nil
         return MessageSource.body(whole)
+    }
+
+    /// The page cut its text and the rest is not read yet.
+    private var cut: Bool { item.fullSize != nil && !omitsPrompt && fullText == nil }
+
+    /// What its menu's actions wait for then.
+    private var rest: MessageRest? {
+        guard cut else { return nil }
+        return MessageRest(read: { try await readWhole() },
+                           words: { [item] in ContextRef.parse(Self.body(item, full: $0)).rest })
+    }
+
+    /// Also for its menu's actions, the row closed: then nothing opens, and the chat goes on following, or stays where it
+    /// is read. Under the open row the rest comes in place, once however many asked for it.
+    private func readWhole() async throws -> String {
+        // The chat's handlers answer with nothing once its page has gone.
+        guard let text = try await loadFullText?(item.id), !text.isEmpty else { throw URLError(.resourceUnavailable) }
+        guard loadedText?.key != renderKey || loadedText?.text != text else { return text }
+        func keep() { loadedText = (renderKey, text); loadError = nil }
+        if open { toggleInPlace(pin, pinKey, animation: Theme.Motion.state, keep) } else { keep() }
+        return text
     }
     private var text: String { ContextRef.parse(rawText).rest }
     private var folds: Bool {
@@ -46,32 +82,36 @@ struct SourceMessage: View, Equatable {
     }
 
     var body: some View {
+        if whole { content } else { row }
+    }
+
+    private var row: some View {
         content
             // Its menu holds Rewind, so it opens only where the conversation goes back to any turn.
-            .messageLongPress(id: item.id, opens: { menu?.rewindsToPoint(item.id, item) == nil }) { lifted.content }
+            .messageLongPress(id: item.id, opens: { menu?.rewindsToPoint(item.id, item) == nil }) { lifted }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.trailing, Theme.Space.xxl)
             .chatPinned(pinKey)
-            .messageActionBar(id: item.id, text: text, isUser: false, date: item.ts, from: source.displayLabel, starItem: item)
+            .messageActionBar(id: item.id, text: text, isUser: false, date: item.ts, from: source.displayLabel, starItem: item, rest: rest)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("message-source-" + item.id)
             .task(id: open ? renderKey : nil) {
-                guard open, item.fullSize != nil, fullText == nil, let loadFullText else { return }
+                guard open, cut, loadFullText != nil else { return }
                 do {
-                    let loaded = try await loadFullText(item.id)
-                    guard !Task.isCancelled, open else { return }
-                    toggleInPlace(pin, pinKey, animation: Theme.Motion.state) { loadedText = (renderKey, loaded); loadError = nil }
+                    _ = try await readWhole()
                 } catch {
                     guard !Task.isCancelled, open else { return }
-                    loadError = error.shown
+                    loadError = MessageRest.failure(error)
                 }
             }
     }
 
+    /// A new view, not a copy of this one: a copy keeps the environment this one was drawn in, and never gets `liftWhole`.
     private var lifted: Self {
-        var copy = self
-        copy.whole = true
-        return copy
+        var view = Self(item: item, source: source, showsSource: showsSource, hidesPrompt: hidesPrompt, compactLabel: compactLabel)
+        view.whole = true
+        view.known = fullText
+        return view
     }
 
     private var content: some View {
@@ -145,7 +185,7 @@ struct SourceMessage: View, Equatable {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityIdentifier("message-source-body")
         }
-        if open, item.fullSize != nil, fullText == nil {
+        if open, cut {
             if let loadError {
                 Text(loadError).font(Theme.Font.caption).foregroundStyle(Theme.danger)
             } else if loadFullText != nil {

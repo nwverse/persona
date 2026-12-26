@@ -186,7 +186,7 @@ func TestDisablingDiscoveredLauncherPrunesStaleModelPicks(t *testing.T) {
 	}
 }
 
-func TestInheritSendModelFallsBackWhenSideRowLauncherDeleted(t *testing.T) {
+func TestInheritSendModelKeepsALauncherMissingFromTheList(t *testing.T) {
 	ctx := t.Context()
 	s, f := profileFixture(t)
 	// Machine has gw-b (API-key Claude gateway) and cx (Codex). "removed-gw" is gone from both managed and shell lists.
@@ -198,12 +198,12 @@ func TestInheritSendModelFallsBackWhenSideRowLauncherDeleted(t *testing.T) {
 	f.mu.Unlock()
 	setModel(t, s, "assistant", assistantwire.ModelBinding{Provider: "launcher.gw-b", Model: "claude-sonnet-5-5"})
 
-	t.Run("same-engine default replaces deleted side row launcher", func(t *testing.T) {
+	t.Run("same-engine default never silently replaces it", func(t *testing.T) {
 		row := proto.Session{SessionID: "side-deleted", Assistant: true, Agent: "claude", Launcher: "removed-gw", Model: "old-model", Effort: "low"}
 		p := map[string]any{"text": "continue"}
 		l, inherited, err := s.InheritSendModel(ctx, "server", s.DefaultOf("assistant"), row, p, false, false)
-		if err != nil || inherited || l != "" || p["launcher"] != nil {
-			t.Fatalf("got l=%q inherited=%v err=%v p=%v, want empty launcher so default applies", l, inherited, err, p)
+		if err != nil || inherited || l != "removed-gw" || p["launcher"] != "removed-gw" {
+			t.Fatalf("got l=%q inherited=%v err=%v p=%v, want removed-gw for the recovery to judge", l, inherited, err, p)
 		}
 	})
 
@@ -253,7 +253,7 @@ func TestResetLogicalPickRecoversDeletedLauncherForSideConversation(t *testing.T
 		}
 	})
 
-	t.Run("confirmed gone launcher recovers on explicit reset without prune context", func(t *testing.T) {
+	t.Run("a launcher only missing from the list stays on explicit reset", func(t *testing.T) {
 		h := newLogicalUnlockHost()
 		h.launcherList = []proto.Launcher{
 			{Name: "claude", Source: "zshrc", Agent: "claude"},
@@ -268,8 +268,8 @@ func TestResetLogicalPickRecoversDeletedLauncherForSideConversation(t *testing.T
 		got := c.ResetLogicalPick(ctx, "assistant", false, "server", "server", "removed-gw", "claude", "claude", "removed-gw", func(string) (string, error) {
 			return "claude", nil
 		})
-		if got.Launcher != "gw-new" || got.Runtime != "claude" || got.Channel != "gw-new" {
-			t.Fatalf("ResetLogicalPick = %+v, want launcher=gw-new runtime=claude channel=gw-new", got)
+		if got.Launcher != "removed-gw" || got.Runtime != "claude" || got.Channel != "removed-gw" {
+			t.Fatalf("ResetLogicalPick = %+v, want launcher=removed-gw runtime=claude channel=removed-gw", got)
 		}
 	})
 
@@ -329,70 +329,22 @@ func TestResetLogicalPickRecoversDeletedLauncherForSideConversation(t *testing.T
 	})
 }
 
-func TestApplyLogicalSegmentDefaultFallsBackWhenSegmentLauncherDeleted(t *testing.T) {
-	ctx := t.Context()
-	s, f := profileFixture(t)
-	f.mu.Lock()
-	f.launcherList = []proto.Launcher{
-		{Name: "claude", Agent: "claude", Source: "zshrc"},
-		{Name: "cx", Agent: "codex", Source: "zshrc"},
-	}
-	f.mu.Unlock()
-	setModel(t, s, "assistant", assistantwire.ModelBinding{Provider: "launcher.gw-b", Model: "claude-sonnet-5-5"})
-
-	checkEngine := func(l string) (string, error) {
-		if l == "cx" {
-			return "codex", nil
-		}
-		return "claude", nil
-	}
-
-	t.Run("same-engine default replaces deleted segment launcher on unpicked send", func(t *testing.T) {
+// A managed launcher that can't run on the computer gives way to the first substitute in its private profile. Without
+// one it stays the segment's, and the send says why itself.
+func TestApplyLogicalSegmentDefaultWithAManagedLauncherOutOfScope(t *testing.T) {
+	for want, substitutes := range map[string][]string{"gw-key": {"claude"}, "gw-b": {"claude", "gw-b"}} {
+		s, f := profileFixture(t)
+		f.hello.Models.LauncherRecovery = map[string]assistantwire.LauncherRecovery{"server": {Fallbacks: map[string][]string{"gw-key": substitutes}}}
+		s.host = segmentHost{resetHost: resetHost{profileHost{f}}} // no switch is on its way
+		setModel(t, s, "assistant", assistantwire.ModelBinding{Provider: "launcher.claude"})
 		p := map[string]any{"text": "continue"}
-		launcher, done, err := s.ApplyLogicalSegmentDefault(ctx, "assistant", "server", "side-logical", "server",
-			"removed-gw", "claude", "claude", "removed-gw", "old-model", "high", "plan",
-			"", "", false, p, checkEngine)
-		if err != nil || !done || launcher != "gw-b" {
-			t.Fatalf("got launcher=%q done=%v err=%v p=%v, want gw-b done=true", launcher, done, err, p)
-		}
-		if p["launcher"] != "gw-b" || p["model"] != "claude-sonnet-5-5" || p["permission_mode"] != "plan" {
-			t.Fatalf("resolved params = %v, want launcher=gw-b model=claude-sonnet-5-5 permission_mode=plan", p)
-		}
-	})
-
-	t.Run("cross-engine default never replaces deleted segment launcher", func(t *testing.T) {
-		setModel(t, s, "assistant", assistantwire.ModelBinding{Provider: "launcher.cx", Model: "gpt-5"})
-		t.Cleanup(func() {
-			setModel(t, s, "assistant", assistantwire.ModelBinding{Provider: "launcher.gw-b", Model: "claude-sonnet-5-5"})
-		})
-		p := map[string]any{"text": "continue"}
-		launcher, done, err := s.ApplyLogicalSegmentDefault(ctx, "assistant", "server", "side-logical", "server",
-			"removed-gw", "claude", "claude", "removed-gw", "old-model", "high", "",
-			"", "", false, p, checkEngine)
-		if err != nil || done || launcher != "removed-gw" || p["launcher"] != "removed-gw" {
-			t.Fatalf("cross-engine fallback unexpectedly dropped removed-gw: launcher=%q done=%v err=%v p=%v", launcher, done, err, p)
-		}
-	})
-
-	t.Run("existing managed launcher stays inherited for explicit refusal", func(t *testing.T) {
-		p := map[string]any{"text": "continue"}
-		launcher, done, err := s.ApplyLogicalSegmentDefault(ctx, "assistant", "server", "side-own", "server",
+		launcher, _, err := s.ApplyLogicalSegmentDefault(t.Context(), "assistant", "server", "side-own", "server",
 			"gw-key", "claude", "claude", "gw-key", "old-model", "", "",
-			"", "", false, p, checkEngine)
-		if err != nil || done || launcher != "gw-key" || p["launcher"] != "gw-key" {
-			t.Fatalf("configured managed launcher was not kept: launcher=%q done=%v err=%v p=%v", launcher, done, err, p)
+			"", "", false, false, p, func(string) (string, error) { return "claude", nil })
+		if err != nil || launcher != want || p["launcher"] != want {
+			t.Fatalf("with the substitutes %v: launcher=%q err=%v p=%v, want %s", substitutes, launcher, err, p, want)
 		}
-	})
-
-	t.Run("explicit asked model with gone segment launcher falls back launcher to same-engine default", func(t *testing.T) {
-		p := map[string]any{"text": "continue", "model": "claude-opus-5-5"}
-		launcher, done, err := s.ApplyLogicalSegmentDefault(ctx, "assistant", "server", "side-logical", "server",
-			"removed-gw", "claude", "claude", "removed-gw", "old-model", "high", "",
-			"", "claude-opus-5-5", false, p, checkEngine)
-		if err != nil || done || launcher != "gw-b" || p["launcher"] != "gw-b" {
-			t.Fatalf("asked model fallback got launcher=%q done=%v err=%v p=%v, want launcher=gw-b done=false", launcher, done, err, p)
-		}
-	})
+	}
 }
 
 type logicalPruneStore struct {

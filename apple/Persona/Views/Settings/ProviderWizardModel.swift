@@ -190,8 +190,17 @@ enum LauncherName {
     /// The new flow: the hub offers built-in presets and takes `assign` (an older hub keeps the wizard as it was).
     var presetsFlow: Bool { isNew && deps.features().contains(Self.presetsFeature) }
     var preset: LauncherPreset? { presets.first { $0.id == presetID } }
-    /// "Where to get a model": the built-in providers that say where to sign up.
-    var signupPresets: [LauncherPreset] { presets.filter { $0.isBuiltin && $0.runsClaude && $0.signup != nil } }
+    /// The picker's rows: one per provider group at its first preset's place; ungrouped presets and groups of one stay one row each.
+    var presetGroups: [LauncherPresetGroup] { LauncherPresetGroup.rows(presets) }
+    /// "Where to get a model": the built-in providers that say where to sign up, one row per provider group.
+    var signupPresets: [LauncherPreset] {
+        var seen = Set<String>()
+        return presets.filter { p in
+            guard p.isBuiltin && p.runsClaude && p.signup != nil else { return false }
+            let g = p.group?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return g.isEmpty || seen.insert(g).inserted
+        }
+    }
     var presetNameProblem: String? { LauncherName.problem(presetName) }
     private var trimmedKey: String { presetKey.trimmingCharacters(in: .whitespacesAndNewlines) }
     /// A key long enough to be worth testing on its own: a test costs a request, so not on every keystroke.

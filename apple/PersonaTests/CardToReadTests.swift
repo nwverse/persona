@@ -483,7 +483,7 @@ struct CardToReadTests {
         let approveSession = try decodeSession(#","agent":"claude","capabilities":{"read":true,"send":true,"approve":true}"#)
         model.applySessions([MachineRef(group: "", id: "box"): [approveSession]])
 
-        // Locked multi-step screen card: answerScreen and walkScreen refuse before touching screenTrails / screenMoves.
+        // Locked multi-step screen card: answerScreen and walkScreen refuse without touching screenTrails / screenMoves.
         let screenLocked = try decodeInteraction(#"""
         {"id":"ix-screen-locked","machine_id":"box","session_id":"s1","kind":"screen","terminal_only":true,
          "screen":"Step 1\n1. Yes\n2. No",
@@ -500,9 +500,11 @@ struct CardToReadTests {
 
         model.replaceInteractions("", [screenLocked, heldPerm, lockedWithSuggestion])
 
+        // The card's arrival alone starts its dialog's trail (`noteScreenCard`): a refused answer leaves it as it was.
+        let arrived = try #require(model.screenTrails[screenLocked.sessionKey])
         await model.answerScreen(screenLocked, Resolution(option: "1"), move: 1, answer: "Yes")
         await model.walkScreen(screenLocked, to: 0)
-        #expect(model.screenTrails[screenLocked.sessionKey] == nil)
+        #expect(model.screenTrails[screenLocked.sessionKey] == arrived)
         #expect(model.screenMoves[screenLocked.sessionKey] == nil)
         #expect(hub.sent("POST", "/api/v1/interactions/ix-screen-locked/resolve").isEmpty)
 

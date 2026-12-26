@@ -1,5 +1,11 @@
 # larkx changelog
 
+## 0.12.0 - 2026-12-26
+
+- Add optional `allow_bot` boolean (default `false`) to `agent_trusted_rules` so an explicitly opted-in rule can authorize a specific bot/agent sender (`sender_type` `"bot"`/`"agent"` or a group member marked as `bot`)—including in a 1:1 bot chat—to trigger the full `/agent` assistant.
+- Keep `allow_bot` fail-closed by default: non-opt-in rules continue rejecting bot/agent senders and bot chats, unknown non-`user` sender types and `official`/`system` chats stay blocked, mixed rules for the same `sender_id` match bot senders against `allow_bot: true` rules only, and all anti-loop guards (AI reply suffixes, recalled/deleted/system/old/hook/outgoing messages, chat filters, `scope`, `chat_id`, `prefixes`, `allow_mention`, and `require_mention`) remain strictly enforced.
+- Add `en`, `zh-Hans`, and `ja` localization entries for `agent_trusted_rules.allow_bot`.
+
 ## 0.11.0 - 2026-12-25
 
 - Set guest triggers, topics and replies per visitor and restrict them by group. Update the hub before adding rules. Both lists start empty.

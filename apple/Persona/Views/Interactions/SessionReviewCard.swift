@@ -110,7 +110,6 @@ struct SessionReviewCard: View {
 
                 footer(question: q, sendOption: pair.send, dismissOption: pair.dismiss)
             }
-            .accessibilityElement(children: .contain) // else its name goes over those of its buttons
             .accessibilityIdentifier("session-review-card")
         } else {
             QuestionForm(interaction: interaction)

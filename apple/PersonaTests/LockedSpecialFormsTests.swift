@@ -51,12 +51,13 @@ struct LockedSpecialFormsTests {
         let card = try decodeObject(payload)
         let hub = FakeHub()
         let result = try await renderLockedPanel(card, hub: hub) { elements in
-            elements.contains { $0.id == "session-review-card.send" }
-                && elements.contains { $0.id == "session-review-card.dismiss" }
+            hasButton("Send to agent", in: elements) && hasButton("Dismiss", in: elements)
         }
+        // The card's own identifier replaces its footer buttons' (#42080), so they are found by label.
         assertLocked(
             result,
-            requiredDisabledIDs: ["session-review-card.send", "session-review-card.dismiss"],
+            requiredDisabledIDs: [],
+            requiredDisabledLabels: ["Send to agent", "Dismiss"],
             allowedEnabledIDs: ["interaction-fold", "session-review-card.toggle"]
         )
         #expect(hub.sent("POST", "/api/v1/interactions/ix-lock-review/resolve").isEmpty)
@@ -88,18 +89,18 @@ struct LockedSpecialFormsTests {
         let card = try decodeObject(payload)
         let hub = FakeHub()
         hub.on("GET", "/api/v1/artifacts/config", json: Self.webPublishConfigJSON)
+        // The card's own identifier replaces its footer buttons' (#42080), so they are found by label.
+        let publish = String(localized: "Publish [Web Publishing]")
+        let decline = String(localized: "Don't Publish [Web Publishing]")
         let result = try await renderLockedPanel(card, hub: hub) { elements in
-            elements.contains { $0.id == "web-publish.confirm" }
-                && elements.contains { $0.id == "web-publish.decline" }
+            hasButton(publish, in: elements)
+                && hasButton(decline, in: elements)
                 && elements.contains { $0.id == "web-publish.auto-update-toggle" }
         }
         assertLocked(
             result,
-            requiredDisabledIDs: [
-                "web-publish.confirm",
-                "web-publish.decline",
-                "web-publish.auto-update-toggle",
-            ],
+            requiredDisabledIDs: ["web-publish.auto-update-toggle"],
+            requiredDisabledLabels: [publish, decline],
             allowedEnabledIDs: ["interaction-fold", "web-publish.open-preview"]
         )
         #expect(hub.sent("POST", "/api/v1/artifact-drafts/draft_1/publish").isEmpty)
@@ -418,6 +419,9 @@ struct LockedSpecialFormsTests {
     private struct RenderResult {
         var elements: [RuntimeCLI.Element]
         var enabledControlIDs: [String]
+        /// The selected segment of each segmented control. UIKit leaves it without the "not enabled" trait when the
+        /// control is disabled (#42080); whether the control is enabled shows in `enabledControlIDs`.
+        var selectedSegments: Set<ObjectIdentifier>
     }
 
     private func decodeJSON(_ json: String) throws -> Interaction {
@@ -487,7 +491,10 @@ struct LockedSpecialFormsTests {
         let enabledControls = allControls(in: window)
             .filter(\.isEnabled)
             .map { $0.accessibilityIdentifier ?? String(describing: type(of: $0)) }
-        return RenderResult(elements: elements, enabledControlIDs: enabledControls)
+        let selectedSegments = elements
+            .filter { $0.traits.contains(.selected) && isInSegmentedControl($0) }
+            .map { ObjectIdentifier($0.object) }
+        return RenderResult(elements: elements, enabledControlIDs: enabledControls, selectedSegments: Set(selectedSegments))
     }
 
     private func renderView<V: View>(
@@ -540,12 +547,24 @@ struct LockedSpecialFormsTests {
                 #expect(match.traits.contains(.notEnabled), "Button \(label) must be disabled when locked")
             }
         }
-        // The chosen segment of a disabled segmented control comes without the not-enabled trait; that the control itself is
-        // disabled is checked by `enabledControlIDs`.
-        for el in elements where el.traits.contains(.button) && !el.traits.contains(.selected) && !allowedEnabledIDs.contains(el.id) {
+        for el in elements where el.traits.contains(.button) && !allowedEnabledIDs.contains(el.id)
+            && !result.selectedSegments.contains(ObjectIdentifier(el.object)) {
             #expect(el.traits.contains(.notEnabled), "Unexpected enabled button: id=\(el.id) label=\(el.label)")
         }
         #expect(result.enabledControlIDs.isEmpty, "Unexpected enabled UIControls: \(result.enabledControlIDs)")
+    }
+
+    private func hasButton(_ label: String, in elements: [RuntimeCLI.Element]) -> Bool {
+        elements.contains { $0.traits.contains(.button) && $0.label == label }
+    }
+
+    private func isInSegmentedControl(_ element: RuntimeCLI.Element) -> Bool {
+        var view = RuntimeCLI.view(of: element.object)
+        while let current = view {
+            if current is UISegmentedControl { return true }
+            view = current.superview
+        }
+        return false
     }
 
     private func allControls(in view: UIView) -> [UIControl] {
