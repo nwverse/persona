@@ -137,6 +137,7 @@ internal fun InterfaceLayoutSettingsPage(
                     item("conversation-header-placement") { ConversationHeaderPlacementSettings(editor, collapsible = true) }
                     item("message-footer-placement") { MessagePlacementSettings(editor) }
                     item("message-process-block-placement") { MessageProcessBlockPlacementSettings(editor) }
+                    item("timeline-placement") { TimelinePlacementSettings(editor) }
                 }
                 if (hasPrompts) item("saved-prompt-placement") { SavedPromptPlacementSettings(assistantName, collapsible = true) }
             }
@@ -1015,7 +1016,7 @@ private fun PlacementMoveButtons(title: String, moves: PlacementMoves, ready: Bo
 }
 
 @Composable
-private fun PlacementDisclosure(title: String): Boolean {
+internal fun PlacementDisclosure(title: String): Boolean {
     var open by rememberSaveable { mutableStateOf(false) }
     val description = stringResource(if (open) R.string.settings_src_quota_expanded else R.string.settings_src_quota_collapsed)
     JGroupItem(GroupPosition.Single) {

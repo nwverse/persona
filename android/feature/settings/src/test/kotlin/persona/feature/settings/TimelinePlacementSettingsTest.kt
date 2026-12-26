@@ -1,0 +1,266 @@
+package persona.feature.settings
+
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import persona.core.contracts.UIPlacementAccess
+import persona.core.contracts.UIPlacementEdit
+import persona.core.contracts.UIPlacementEditResult
+import persona.core.contracts.UIPlacementEditor
+import persona.core.contracts.UIPlacementEditorState
+import persona.core.contracts.UIPlacementSnapshot
+import persona.core.contracts.generated.UIPlacementClearTimelineOverride
+import persona.core.contracts.generated.UIPlacementLayout
+import persona.core.contracts.generated.UIPlacementManagerID
+import persona.core.contracts.generated.UIPlacementOwnerKind
+import persona.core.contracts.generated.UIPlacementOwnerRef
+import persona.core.contracts.generated.UIPlacementPatch
+import persona.core.contracts.generated.UIPlacementRecommendation
+import persona.core.contracts.generated.UIPlacementRevision
+import persona.core.contracts.generated.UIPlacementScope
+import persona.core.contracts.generated.UIPlacementSetTimelinePosition
+import persona.core.contracts.generated.UIPlacementSetTimelineScene
+import persona.core.contracts.generated.UIPlacementTakeOverTimeline
+import persona.core.contracts.generated.UIPlacementTimelineBucket
+import persona.core.contracts.generated.UIPlacementTimelineCatalogEntry
+import persona.core.contracts.generated.UIPlacementTimelineClassID
+import persona.core.contracts.generated.UIPlacementTimelineDisclosure
+import persona.core.contracts.generated.UIPlacementTimelineEntry
+import persona.core.contracts.generated.UIPlacementTimelineGrouping
+import persona.core.contracts.generated.UIPlacementTimelineLeaf
+import persona.core.contracts.generated.UIPlacementTimelinePosition
+import persona.core.contracts.generated.UIPlacementTimelineRecommendation
+import persona.core.contracts.generated.UIPlacementTimelineSection
+import persona.core.contracts.generated.UIPlacementTimelineStyle
+import persona.core.designsystem.PersonaTheme
+
+@RunWith(AndroidJUnit4::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35], qualifiers = "en-w360dp-h960dp-xhdpi")
+class TimelinePlacementSettingsTest {
+    @get:Rule val rule = createComposeRule()
+
+    private val owner = UIPlacementOwnerRef(
+        UIPlacementOwnerKind.HubPublic, "hub", UIPlacementManagerID("layout-owner"),
+    )
+    private val global = UIPlacementScope("global")
+    private val phone = UIPlacementScope("android:compact")
+
+    private fun timelineSnapshot(
+        timelineV2: Boolean = true,
+        adopted: Boolean = false,
+        overrides: List<UIPlacementTimelineBucket> = emptyList(),
+        effective: List<UIPlacementTimelineBucket>? = null,
+    ): UIPlacementSnapshot = UIPlacementSnapshot(
+        layout = UIPlacementLayout(
+            owner = owner,
+            revision = UIPlacementRevision("rev-1"),
+            timeline = UIPlacementTimelineSection(
+                adopted = adopted,
+                overrides = overrides,
+            ),
+        ),
+        recommendation = UIPlacementRecommendation(
+            digest = "timeline-digest-1",
+            timeline = UIPlacementTimelineRecommendation(
+                catalog = listOf(
+                    UIPlacementTimelineCatalogEntry(
+                        classId = UIPlacementTimelineClassID.Supervision,
+                        hosts = listOf("android", "web"),
+                        defaultPosition = UIPlacementTimelinePosition.Inside,
+                    ),
+                    UIPlacementTimelineCatalogEntry(
+                        classId = UIPlacementTimelineClassID.ModeChange,
+                        hosts = listOf("android"),
+                        defaultPosition = UIPlacementTimelinePosition.Outside,
+                    ),
+                    UIPlacementTimelineCatalogEntry(
+                        classId = UIPlacementTimelineClassID.TodayBriefing,
+                        hosts = listOf("web"),
+                        defaultPosition = UIPlacementTimelinePosition.Outside,
+                    ),
+                ),
+                disclosures = listOf(UIPlacementTimelineDisclosure.Collapsed, UIPlacementTimelineDisclosure.Expanded),
+                groupings = listOf(UIPlacementTimelineGrouping.Adjacent, UIPlacementTimelineGrouping.Single),
+                styles = listOf(UIPlacementTimelineStyle.Compact, UIPlacementTimelineStyle.Card),
+            ),
+        ),
+        effectiveTimeline = effective ?: listOf(
+            UIPlacementTimelineBucket(
+                scope = phone,
+                entries = listOf(
+                    UIPlacementTimelineEntry(UIPlacementTimelineClassID.Supervision, UIPlacementTimelinePosition.Inside),
+                    UIPlacementTimelineEntry(UIPlacementTimelineClassID.ModeChange, UIPlacementTimelinePosition.Outside),
+                ),
+                initialDisclosure = UIPlacementTimelineDisclosure.Collapsed,
+                grouping = UIPlacementTimelineGrouping.Single,
+                style = UIPlacementTimelineStyle.Card,
+            ),
+        ),
+        timelineV2 = timelineV2,
+    )
+
+    private class FakeEditor(
+        snapshot: UIPlacementSnapshot,
+        access: UIPlacementAccess = UIPlacementAccess.Ready,
+    ) : UIPlacementEditor {
+        override val state = MutableStateFlow(UIPlacementEditorState(snapshot, access))
+        val patches = mutableListOf<UIPlacementPatch>()
+
+        override fun refresh() = Unit
+
+        override suspend fun edit(preview: UIPlacementSnapshot, change: UIPlacementEdit): UIPlacementEditResult {
+            patches += change.patch(preview)
+            return UIPlacementEditResult.Saved
+        }
+    }
+
+    private fun render(editor: UIPlacementEditor) {
+        rule.setContent {
+            PersonaTheme(reduceMotion = true) {
+                InterfaceLayoutSettingsPage(editor, "Assistant", null, emptyList(), {}, {})
+            }
+        }
+    }
+
+    private fun choice(label: String) = rule.onNode(hasText(label) and hasAnyAncestor(isDialog()))
+
+    @Test fun oldHubWithoutTimelineV2HidesTimelineSection() {
+        val editor = FakeEditor(timelineSnapshot(timelineV2 = false))
+        render(editor)
+        rule.onNodeWithText("Timeline").assertDoesNotExist()
+        assertTrue(editor.patches.isEmpty())
+    }
+
+    @Test fun firstEditShowsAllAssistantsNoticeAndSubmitsTakeOverFirst() {
+        val editor = FakeEditor(timelineSnapshot(adopted = false))
+        render(editor)
+
+        rule.onNodeWithText("Timeline").performClick()
+        // Web-only class is excluded from Android settings.
+        rule.onNodeWithText("Today's briefing").assertDoesNotExist()
+        rule.onNodeWithText("Supervision updates").assertExists()
+        rule.onNodeWithText("Mode changes").performClick()
+
+        choice("Background group").performClick()
+        // Confirmation dialog must explain that timeline layout applies to all assistants.
+        rule.onNodeWithText("Apply timeline layout to all assistants?").assertExists()
+        rule.onNodeWithText("apply to all assistants", substring = true).assertExists()
+        rule.onNodeWithText("Pending change: Mode changes (On timeline → Background group)").assertExists()
+        // No PATCH has been sent before confirmation.
+        assertTrue(editor.patches.isEmpty())
+
+        rule.onNodeWithText("Apply to all assistants").performClick()
+        rule.waitForIdle()
+
+        val patch = editor.patches.single()
+        assertEquals(UIPlacementRevision("rev-1"), patch.revision)
+        assertEquals(2, patch.operations.size)
+        val takeover = patch.operations[0] as UIPlacementTakeOverTimeline
+        assertEquals(UIPlacementRevision("rev-1"), takeover.revision)
+        assertEquals("timeline-digest-1", takeover.recommendationDigest)
+        assertNull(takeover.keepInactiveChoices)
+        val setPos = patch.operations[1] as UIPlacementSetTimelinePosition
+        assertEquals(global, setPos.scope)
+        assertEquals(UIPlacementTimelineClassID.ModeChange, setPos.classId)
+        assertEquals(UIPlacementTimelinePosition.Inside, setPos.position)
+    }
+
+    @Test fun firstEditWithInactiveChoicesLetsUserKeepOrDiscardThem() {
+        val inactive = listOf(
+            UIPlacementTimelineBucket(
+                scope = phone,
+                entries = listOf(
+                    UIPlacementTimelineEntry(UIPlacementTimelineClassID.Supervision, UIPlacementTimelinePosition.Outside),
+                ),
+            ),
+        )
+        val editor = FakeEditor(timelineSnapshot(adopted = false, overrides = inactive))
+        render(editor)
+
+        rule.onNodeWithText("Timeline").performClick()
+        rule.onNodeWithText("Default state").performClick()
+        choice("Expanded").performClick()
+
+        rule.onNodeWithText("Previously saved choices not yet active (1)").assertExists()
+        rule.onNodeWithTag("timeline-keep-inactive-row").performClick()
+        rule.onNodeWithText("Apply to all assistants").performClick()
+        rule.waitForIdle()
+
+        val patch = editor.patches.single()
+        val takeover = patch.operations[0] as UIPlacementTakeOverTimeline
+        assertEquals(true, takeover.keepInactiveChoices)
+        val setScene = patch.operations[1] as UIPlacementSetTimelineScene
+        assertEquals(phone, setScene.scope)
+        assertEquals(UIPlacementTimelineDisclosure.Expanded, setScene.initialDisclosure)
+    }
+
+    @Test fun subsequentEditsAfterAdoptionSubmitDirectlyWithoutTakeoverDialog() {
+        val existingOverrides = listOf(
+            UIPlacementTimelineBucket(
+                scope = phone,
+                entries = listOf(
+                    UIPlacementTimelineEntry(UIPlacementTimelineClassID.Supervision, UIPlacementTimelinePosition.Inside),
+                ),
+                initialDisclosure = UIPlacementTimelineDisclosure.Expanded,
+            ),
+        )
+        val editor = FakeEditor(timelineSnapshot(adopted = true, overrides = existingOverrides))
+        render(editor)
+
+        rule.onNodeWithText("Timeline").performClick()
+        rule.onNodeWithText("Supervision updates").performClick()
+        choice("On timeline").performClick()
+        rule.waitForIdle()
+
+        // No takeover dialog when already adopted.
+        rule.onNodeWithText("Apply timeline layout to all assistants?").assertDoesNotExist()
+        val patch = editor.patches.single()
+        assertTrue(patch.operations.none { it is UIPlacementTakeOverTimeline })
+        val setPos = patch.operations[0] as UIPlacementSetTimelinePosition
+        assertEquals(global, setPos.scope)
+        assertEquals(UIPlacementTimelineClassID.Supervision, setPos.classId)
+        assertEquals(UIPlacementTimelinePosition.Outside, setPos.position)
+        // Narrow shadow override on android:compact is cleared atomically.
+        val clear = patch.operations[1] as UIPlacementClearTimelineOverride
+        assertEquals(phone, clear.scope)
+        assertEquals(UIPlacementTimelineLeaf.Position, clear.leaf)
+        assertEquals(UIPlacementTimelineClassID.Supervision, clear.classId)
+    }
+
+    @Test fun readOnlyHubDisablesTimelineEdits() {
+        val editor = FakeEditor(timelineSnapshot(adopted = true), access = UIPlacementAccess.ReadOnly)
+        render(editor)
+
+        rule.onNodeWithText("Timeline").performClick()
+        rule.onNodeWithText("Mode changes").performClick()
+        rule.onNodeWithText("Apply timeline layout to all assistants?").assertDoesNotExist()
+        assertTrue(editor.patches.isEmpty())
+    }
+
+    @Config(sdk = [35], qualifiers = "zh-rCN-w360dp-h960dp-xhdpi")
+    @Test fun chineseFirstEditShowsExactAllAssistantsExplanation() {
+        val editor = FakeEditor(timelineSnapshot(adopted = false))
+        render(editor)
+
+        rule.onNodeWithText("时间线").performClick()
+        rule.onNodeWithText("模式切换提示").performClick()
+        choice("收进后台组").performClick()
+
+        rule.onNodeWithText("将应用到所有助手", substring = true).assertExists()
+    }
+}
