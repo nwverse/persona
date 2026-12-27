@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import * as replay from '../entry/src/main/ets/core/XiaoYiA2AReplay.ts';
 import * as actions from '../entry/src/main/ets/core/XiaoYiActions.ts';
@@ -57,7 +57,11 @@ const service = ark('xiaoyi/HeadlessHubService', 'HeadlessHubService, HeadlessHu
   loadAgentSetups: JSON.parse, setTimeout: (fn) => setTimeout(fn, 0)
 });
 const { HeadlessHubService, HeadlessHubFailure } = service;
-const tr = key => key;
+const element = 'resources/base/element/';
+const deliveryCopy = new Map(readdirSync(new URL(element, main))
+  .filter(file => file === 'xiaoyi_delivery.json')
+  .flatMap(file => JSON.parse(read(element + file)).string.map(row => [row.name, row.value])));
+const tr = key => deliveryCopy.get(key) ?? key;
 const { XiaoYiRuntimeContext } = ark('xiaoyi/XiaoYiRuntimeContext', 'XiaoYiRuntimeContext', { ...service, ...actions, tr });
 const runtime = { ...service, ...actions, ...catalog, ...routes, tr, XiaoYiRuntimeContext,
   Strings: { bind() {} }, insightIntent: { AppIntentEntity: class {}, QueryType: { BY_PROPERTY: 1 } },
