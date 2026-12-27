@@ -537,8 +537,8 @@ describe("sidebar placement pure projections", () => {
     expect(unadopted.showRecentSection).toBe(true);
     expect(unadopted.showDirectionTodos).toBe(true);
     expect(unadopted.showDirectionDetails).toBe(true);
-    // Unadopted layout keeps released fallback (directionBadge=pinned) for upgrade stability.
-    expect(unadopted.rowDisplay).toEqual({ ...DEFAULT_ROW_DISPLAY, directionBadge: true });
+    // Unadopted layout shows the released values, which are Web's defaults (#44011).
+    expect(unadopted.rowDisplay).toEqual(DEFAULT_ROW_DISPLAY);
 
     // Adopted snapshot reordering Recent before Pinned and hiding waiting + direction details + origin/secondary hints.
     const customized = makeSnapshot(
@@ -1575,6 +1575,8 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
             { id: uIPlacementID(NAV_CONVERSATION_WAITING_SECTION), visibility: "hidden" },
             { id: uIPlacementID(NAV_CONVERSATION_ROW_MACHINE), visibility: "hidden" },
             { id: uIPlacementID(NAV_CONVERSATION_ROW_ORIGIN), visibility: "hidden" },
+            // Differs from the defaults, so there is something to reset.
+            { id: uIPlacementID(NAV_CONVERSATION_ROW_SECONDARY_HINTS), visibility: "hidden" },
           ],
         },
       ],

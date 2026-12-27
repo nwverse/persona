@@ -277,7 +277,6 @@ describe("core/navigation.sidebar-conversation-menu projection", () => {
     expect(items.map((i) => i.key)).toEqual([
       "open-tab",
       "rename",
-      "move-to-direction",
       "copy",
       "move-up",
       "move-down",
