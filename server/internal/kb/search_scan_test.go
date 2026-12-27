@@ -427,3 +427,75 @@ func TestKnownFloorUnderMetadataPressure(t *testing.T) {
 		t.Fatal("metadata displaced known entries or lost a charge")
 	}
 }
+
+func TestRankedDirectoryRechecksVisibilityAndInvalidation(t *testing.T) {
+	e := scanFixture(t, 6)
+	search := func(skip func(string) bool) (string, bool) {
+		text, _, _, _, _, partial, err := e.SearchCoverageScopedContext(t.Context(), "reed ledger", "", true, 10, skip, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return text, partial
+	}
+	for range 2 {
+		if text, partial := search(nil); partial || !strings.Contains(text, "early.json") {
+			t.Fatalf("initial page %q partial=%t", text, partial)
+		}
+	}
+	c := &e.find
+	c.walkMu.Lock()
+	cached := c.ranked
+	if cached != nil && (cached.bytes > c.walkBytes || c.dirCharge.held.Load() != c.dirBytes+c.walkBytes) {
+		c.walkMu.Unlock()
+		t.Fatal("directory order retained without a full charge")
+	}
+	c.walkMu.Unlock()
+	if text, partial := search(func(rel string) bool { return rel == "docs/early.json" }); partial || strings.Contains(text, "early.json") {
+		t.Fatalf("visibility was reused: %q partial=%t", text, partial)
+	}
+	// An addition during the scan invalidates a synchronous view. Filesystems
+	// without that facility still have to see the new file on the next walk.
+	var write sync.Once
+	change := func(rel string) bool {
+		if rel == "docs/early.json" {
+			write.Do(func() {
+				if err := os.WriteFile(filepath.Join(e.Store.Dir, "docs", "later.md"), []byte("reed ledger"), 0600); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		return false
+	}
+	if _, partial := search(change); cached != nil && !partial {
+		t.Fatal("a changed order was reported complete")
+	}
+	if text, partial := search(nil); partial || !strings.Contains(text, "later.md") {
+		t.Fatalf("lost the new file: %q partial=%t", text, partial)
+	}
+}
+
+func TestRankedDirectoryDropsWithListings(t *testing.T) {
+	e := scanFixture(t, 6)
+	for range 2 {
+		e.searchTieredCoveredWithScrub(t.Context(), nil, "cedar harbor", "", true, 10, nil, nil, true)
+	}
+	var use directoryUse
+	ctx := context.WithValue(t.Context(), directoryUseKey{}, &use)
+	order := e.rankedFilesContext(ctx, "", true)
+	if len(order.days) != 7 {
+		t.Fatalf("got %d days", len(order.days))
+	}
+	c := &e.find
+	c.walkMu.Lock()
+	cached := c.ranked
+	c.walkMu.Unlock()
+	if cached != nil && (use.checkWalk == nil || use.stale(e.Store)) {
+		t.Fatal("stable watch was not reused")
+	}
+	e.SetFindDirsCacheBytes(1)
+	c.walkMu.Lock()
+	defer c.walkMu.Unlock()
+	if c.ranked != nil || c.walkBytes != 0 || c.dirBytes != 0 || c.dirCharge.held != nil && c.dirCharge.held.Load() != 0 {
+		t.Fatal("eviction left a charged or referenced order")
+	}
+}
