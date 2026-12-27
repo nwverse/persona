@@ -139,19 +139,26 @@ func TestReadKBPSI(t *testing.T) {
 
 func TestKBLaneSetMarksHeavyLanes(t *testing.T) {
 	c := &Component{}
-	lanes := c.LaneSet(&Rounds{})
 	want := map[string]bool{
-		"archive": true, "source-events": false, "chat-compression": true, "topics": true, "organize": true,
+		"archive": true, "chat-compression": true, "topics": true, "organize": true,
 		"titles": true, "minutes": true, "recap": true, "index": false,
 	}
-	if len(lanes.lanes) != len(want) {
-		t.Fatalf("lane count = %d, want %d", len(lanes.lanes), len(want))
-	}
-	for _, l := range lanes.lanes {
-		if expected, ok := want[l.name]; !ok || l.heavy != expected {
-			t.Errorf("%s heavy = %v, want %v", l.name, l.heavy, expected)
+	check := func() {
+		t.Helper()
+		lanes := c.LaneSet(&Rounds{})
+		if len(lanes.lanes) != len(want) {
+			t.Fatalf("lane count = %d, want %d", len(lanes.lanes), len(want))
+		}
+		for _, l := range lanes.lanes {
+			if expected, ok := want[l.name]; !ok || l.heavy != expected {
+				t.Errorf("%s heavy = %v, want %v", l.name, l.heavy, expected)
+			}
 		}
 	}
+	check()
+	c.BindExtensions(&retainTestProvider{configured: true})
+	want["source-events"], want["memory-retain"], want["memory-receipts"] = false, false, false
+	check()
 }
 
 func TestKBLaneGlobalCapDoesNotDropDueWork(t *testing.T) {
