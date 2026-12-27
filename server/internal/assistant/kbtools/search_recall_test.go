@@ -1468,3 +1468,71 @@ func TestMainFactsSlowLogPreservesVisibleSummary(t *testing.T) {
 		t.Fatal("returned evidence after parent cancellation")
 	}
 }
+
+func TestMainFactsNamedProjectOverview(t *testing.T) {
+	h := newHost(t)
+	p := &kb.Project{Slug: "orchard", Name: "Copper Orchard", Status: "active"}
+	if err := h.e.Store.PutProject(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.e.AppendProjectMemory(p.Slug, kb.ProjectMemoryRecord{ID: "choice", Type: kb.ProjectMemoryDecision, Question: "Which valve?", Decision: "Use the northern valve.", Verification: kb.ProjectMemoryAccepted}); err != nil {
+		t.Fatal(err)
+	}
+	const query = "Copper Orchard latest decisions"
+	got := localDecisions(t.Context(), h.e, query)
+	if len(got) != 1 || !strings.Contains(got[0].Assistant("").Text, "northern valve") {
+		t.Error("missing scoped decision")
+	}
+	for _, q := range []string{"Copper Orchard invoice totals", "Copper Orchardist latest decisions"} {
+		if len(localDecisions(t.Context(), h.e, q)) != 0 {
+			t.Error("unrelated request matched project title")
+		}
+	}
+	if _, err := h.e.ApplyUser(kb.KindProject, p.Slug, kb.UserUpdate{SensitiveCategories: []string{"health"}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(localDecisions(t.Context(), h.e, query)) != 0 {
+		t.Error("reclassified project disclosed")
+	}
+}
+
+func TestMainWorkingRuleBrowserAndReview(t *testing.T) {
+	ctx := WithMainWorkingRules(t.Context(), func(context.Context) string {
+		return "Inspect web pages in the sandbox browser.\nBrowser updates run weekly.\nKeep draft changes pending until approval to merge.\nMerge sorted arrays."
+	})
+	for _, q := range []string{"Which browser for prototype verification?", "Can a draft merge without approval?"} {
+		if got := mainWorkingFacts(ctx, q); len(got) != 1 {
+			t.Errorf("expected one applicable policy, got %d", len(got))
+		}
+	}
+	for _, q := range []string{"When is the browser update?", "How do I merge a sorted array?"} {
+		if len(mainWorkingFacts(ctx, q)) != 0 {
+			t.Error("incidental policy")
+		}
+	}
+}
+
+func TestMainFactsIncidentLogRequiresProjectAnchor(t *testing.T) {
+	h := newHost(t)
+	for slug, body := range map[string]string{"orchard": "Orchard exports daily reports.", "valley": "Orchardist exports nightly reports."} {
+		if _, err := h.e.ApplyUser(kb.KindProject, slug, kb.UserUpdate{Update: kb.Update{Summary: body}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const query = "Orchard 数据导出上次失败的原因是什么" // i18n-ignore: synthetic incident
+	const component = "数据导出"               // i18n-ignore: synthetic component
+	search := func(_ context.Context, q string, _ int, skip func(string) bool) []kb.Hit {
+		if q != component || skip("projects/orchard/log.md") {
+			return nil
+		}
+		return []kb.Hit{
+			{Path: "projects/valley/log.md", Line: "数据导出失败，原因是缺少目录。"},  // i18n-ignore: synthetic incident
+			{Path: "projects/orchard/log.md", Line: "数据导出失败，原因是容量不足。"}, // i18n-ignore: synthetic incident
+		}
+	}
+	rows := collectMainFacts(t.Context(), h.e, query, search)
+	got := memoryapp.FuseMainFacts(query, rows, nil)
+	if len(got) != 1 || got[0].SourceRef() != "projects/orchard/log.md" {
+		t.Fatalf("incident scope: %d results", len(got))
+	}
+}
