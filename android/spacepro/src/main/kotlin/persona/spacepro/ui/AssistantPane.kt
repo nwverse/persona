@@ -57,6 +57,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
@@ -348,6 +349,12 @@ private fun AssistantStarters(onSend: (String) -> Unit) {
     }
 }
 
+/** Leave space for the editor, action row, jump control and at least one message at ordinary heights. */
+internal fun expandedThreadHeaderLimit(height: Dp): Dp {
+    val reserve = SpatialTokens.HitMin * 4 + SpatialTokens.GapMin * 3
+    return minOf(height * 0.48f, height - reserve).coerceAtLeast(SpatialTokens.HitMin)
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ConversationPane(
@@ -558,6 +565,7 @@ fun ConversationPane(
         var starsOpen by remember(hubGen, session.key) { mutableStateOf(false) }
         val boardOpen = state.swarmBoard.isOpenFor(session)
         val compactHeader = !starsOpen && !boardOpen && maxWidth >= SpatialTokens.CompactThreadWidth
+        val headerLimit = expandedThreadHeaderLimit(maxHeight)
         val narrow = maxWidth < SpatialTokens.WideThreadWidth
         val inset = if (narrow) SpatialTokens.CardInset else SpatialTokens.WindowContentInset
         Column(
@@ -568,9 +576,13 @@ fun ConversationPane(
         ) {
             if (starredActions != null || swarmBoardActions != null) {
                 SpatialInterface {
+                    // An expanded panel is independently scrollable, including in the short detached pane.
+                    val panelViewport = if (starsOpen || boardOpen) {
+                        Modifier.heightIn(max = headerLimit).verticalScroll(rememberScrollState())
+                    } else Modifier
                     FlowRow(
                         modifier = Modifier.widthIn(max = SpatialTokens.ReadingWidth).fillMaxWidth()
-                            .align(Alignment.CenterHorizontally),
+                            .align(Alignment.CenterHorizontally).then(panelViewport),
                         maxItemsInEachRow = if (compactHeader) 2 else 1,
                         horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
                         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),

@@ -29,6 +29,8 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import persona.core.contracts.SwarmSummary
 import persona.spacepro.ui.SpatialInterface
+import persona.spacepro.ui.SpatialTokens
+import persona.spacepro.ui.expandedThreadHeaderLimit
 import persona.spacepro.ui.SpatialSwarmBoardTriggerRow
 
 @RunWith(RobolectricTestRunner::class)
@@ -41,6 +43,12 @@ class SpaceProHeaderUiTest {
     }
 
     @get:Rule val rule = createComposeRule()
+
+    @Test fun aShortDetachedPaneKeepsTheEditorReachableWhenTheBoardOpens() {
+        assertEquals(SpatialTokens.HitMin, expandedThreadHeaderLimit(300.dp))
+        assertEquals(112.dp, expandedThreadHeaderLimit(400.dp))
+        assertEquals(288.dp, expandedThreadHeaderLimit(600.dp))
+    }
 
     @Test fun aWeightedProgressControlCanBeMeasuredAndActivatedAtLargeType() {
         val summary = SwarmSummary(present = true, title = "Trip plan", active = true, workerCount = 3, workingCount = 1)
