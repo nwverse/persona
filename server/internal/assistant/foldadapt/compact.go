@@ -67,9 +67,10 @@ func surface(scene toolfold.Scene, tools []proto.Tool, lang string, dispatch pro
 		out = append(out, t)
 	}
 	for _, tool := range tools {
-		// Keep the review pair folded under their own names. In particular, task_update
-		// does not accept the ask_valid and ask_unknown evidence used by todo_update.
-		if toolfold.LegacyTaskTool(tool.Name) && tool.Name != "todo_get" && tool.Name != "todo_update" {
+		if toolfold.LegacyTaskTool(tool.Name) {
+			// The compact surface advertises the atomic task_* tools. Older clients and sessions
+			// can still call the todo_* aliases through dispatch, but listing both names would
+			// spend startup bytes and telemetry rows on the same capability.
 			continue
 		}
 		switch tool.Name {
