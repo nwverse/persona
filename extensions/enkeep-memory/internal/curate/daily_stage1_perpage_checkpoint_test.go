@@ -745,13 +745,13 @@ func TestStage1SourceCheckpointEndToEndRunDailyReuseAndExactMatch(t *testing.T) 
 
 	c2, retryModel := makeCurator(retryDir, srv)
 	var (
-		s1HookFired        bool
-		s1SourcesRemoved   bool
-		s1ConvListCnt      int32
-		s1TodoListCnt      int32
-		s1TodoDetCnt       int32
-		s1DropCalls        int
-		s1KeepCalls        int
+		s1HookFired      bool
+		s1SourcesRemoved bool
+		s1ConvListCnt    int32
+		s1TodoListCnt    int32
+		s1TodoDetCnt     int32
+		s1DropCalls      int
+		s1KeepCalls      int
 	)
 	c2.DailyStageHook = func(stage string) {
 		if stage == DailyStageS1 {
