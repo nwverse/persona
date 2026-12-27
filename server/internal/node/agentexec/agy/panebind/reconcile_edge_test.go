@@ -11,33 +11,6 @@ import (
 	"pgregory.net/rapid"
 )
 
-func TestIsSubagentHeadCortexStepTypeUserInput(t *testing.T) {
-	if !IsSubagentHead("CORTEX_STEP_TYPE_USER_INPUT", "SUBAGENT") {
-		t.Fatal("IsSubagentHead(CORTEX_STEP_TYPE_USER_INPUT, SUBAGENT) = false, want true")
-	}
-	if !IsSubagentHead("CORTEX_STEP_TYPE_USER_INPUT", "CORTEX_STEP_SOURCE_SUBAGENT") {
-		t.Fatal("IsSubagentHead(CORTEX_STEP_TYPE_USER_INPUT, CORTEX_STEP_SOURCE_SUBAGENT) = false, want true")
-	}
-	if !IsSubagentHead(" cortex_step_type_user_input ", " cortex_step_source_agent ") {
-		t.Fatal("IsSubagentHead(lowercase prefixed, prefixed AGENT) = false, want true")
-	}
-	for _, src := range []string{
-		"",
-		"USER_EXPLICIT",
-		"SYSTEM",
-		"CORTEX_STEP_SOURCE_USER_EXPLICIT",
-		"CORTEX_STEP_SOURCE_SYSTEM",
-		" cortex_step_source_user_explicit ",
-	} {
-		if IsSubagentHead("CORTEX_STEP_TYPE_USER_INPUT", src) {
-			t.Fatalf("IsSubagentHead(CORTEX_STEP_TYPE_USER_INPUT, %q) = true, want false", src)
-		}
-		if IsSubagentHead("USER_INPUT", src) {
-			t.Fatalf("IsSubagentHead(USER_INPUT, %q) = true, want false", src)
-		}
-	}
-}
-
 func TestProbeTranscriptFileBOMNilSymlinkAndBoundedRead(t *testing.T) {
 	if kind, sender := ProbeTranscriptFile(nil, TranscriptPath); kind != TranscriptMissing || sender != "" {
 		t.Fatalf("ProbeTranscriptFile(nil) = (%v, %q), want (TranscriptMissing, \"\")", kind, sender)
@@ -149,21 +122,26 @@ func TestReconcileReportsMixedCaseUUIDAgreement(t *testing.T) {
 	}
 }
 
-func TestRapidPanebindCortexPrefixAndCaseInvariance(t *testing.T) {
+func TestRapidPanebindBOMAndCaseInvariance(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
-		typ := rapid.SampledFrom([]string{"SYSTEM_MESSAGE", "USER_INPUT", "PLANNER_RESPONSE", "ERROR_MESSAGE", "GENERIC"}).Draw(rt, "typ")
-		src := rapid.SampledFrom([]string{"", "USER_EXPLICIT", "SYSTEM", "SUBAGENT", "AGENT", "SWARM"}).Draw(rt, "src")
-		prefixedTyp := "CORTEX_STEP_TYPE_" + typ
-		prefixedSrc := src
-		if src != "" {
-			prefixedSrc = "CORTEX_STEP_SOURCE_" + src
+		id := rapid.SampledFrom([]string{
+			"11111111-aaaa-4333-8444-555555555555",
+			"abcdef01-2345-4678-89ab-cdef01234567",
+		}).Draw(rt, "id")
+		a := id
+		b := id
+		if rapid.Bool().Draw(rt, "upperA") {
+			a = strings.ToUpper(a)
 		}
-		if rapid.Bool().Draw(rt, "lowerWrap") {
-			prefixedTyp = " " + strings.ToLower(prefixedTyp) + " "
-			prefixedSrc = " " + strings.ToLower(prefixedSrc) + " "
+		if rapid.Bool().Draw(rt, "upperB") {
+			b = strings.ToUpper(b)
 		}
-		if IsSubagentHead(prefixedTyp, prefixedSrc) != IsSubagentHead(typ, src) {
-			rt.Fatalf("IsSubagentHead(%q, %q) != IsSubagentHead(%q, %q)", prefixedTyp, prefixedSrc, typ, src)
+		single, ok := NewRawReports(a, b).Single()
+		if !ok || !strings.EqualFold(single, id) {
+			rt.Fatalf("RawReports(%q, %q).Single() = (%q, %v), want agreement with %q", a, b, single, ok, id)
+		}
+		if !hasFoldKey(map[string]bool{a: true}, b) {
+			rt.Fatalf("hasFoldKey({%q: true}, %q) = false, want true", a, b)
 		}
 	})
 
@@ -173,7 +151,8 @@ func TestRapidPanebindCortexPrefixAndCaseInvariance(t *testing.T) {
 		const parent = "11111111-2222-4333-8444-555555555555"
 		body := rapid.SampledFrom([]string{
 			fmt.Sprintf(`{"type":"SYSTEM_MESSAGE","content":"sender=%s"}`+"\n", parent),
-			`{"type":"CORTEX_STEP_TYPE_USER_INPUT","source":"SUBAGENT","content":"hi"}` + "\n",
+			`{"type":"CORTEX_STEP_TYPE_SYSTEM_MESSAGE","content":"hi"}` + "\n",
+			`{"type":"USER_INPUT","source":"SUBAGENT","content":"hi"}` + "\n",
 			`{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"hi"}` + "\n",
 		}).Draw(rt, "body")
 		writeTestTranscript(t, dir, id, TranscriptPath, body)

@@ -194,9 +194,9 @@ func (e Env) parentInfo(dir, parent string) (bool, map[string]bool) {
 // IsSubagentHead reports whether a conversation's opening step indicates a built-in
 // subagent conversation rather than a user-initiated or system-wake session.
 func IsSubagentHead(stepType, stepSource string) bool {
-	typ := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(stepType)), "CORTEX_STEP_TYPE_")
-	src := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(stepSource)), "CORTEX_STEP_SOURCE_")
-	if typ == "SYSTEM_MESSAGE" {
+	typ := strings.ToUpper(strings.TrimSpace(stepType))
+	src := strings.ToUpper(strings.TrimSpace(stepSource))
+	if typ == "SYSTEM_MESSAGE" || typ == "CORTEX_STEP_TYPE_SYSTEM_MESSAGE" {
 		return true
 	}
 	// Do not classify source=="SYSTEM" alone (e.g. SYSTEM-sourced USER_INPUT wake/background
