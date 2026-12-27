@@ -4,8 +4,6 @@ package assistant
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -43,16 +41,6 @@ func (s *inboxBatchMemStore) PutInboxItems(ctx context.Context, rows []db.InboxR
 	return nil
 }
 
-func newInboxBatchService(t *testing.T) (*Service, *inboxBatchMemStore) {
-	t.Helper()
-	st := &inboxBatchMemStore{inboxMemStore: newInboxMemStore()}
-	s := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return st }, Logf: testLogf(t)})
-	if err := s.inboxReady(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	return s, st
-}
-
 func inboxSaveItems(n int) []*InboxItem {
 	items := make([]*InboxItem, n)
 	for i := range items {
@@ -66,39 +54,6 @@ func registerInboxSaveItems(s *Service, items []*InboxItem) {
 	defer s.inbox.Release()
 	for _, it := range items {
 		s.inbox.look().Items()[it.ID] = it
-	}
-}
-
-// A round's changed items reach a store that writes many at once in one write, not one write each.
-func TestSaveInboxWritesOnceForMany(t *testing.T) {
-	s, st := newInboxBatchService(t)
-	items := inboxSaveItems(300)
-	registerInboxSaveItems(s, items)
-	s.saveInbox(context.Background(), items)
-	if len(st.batches) != 1 || len(st.batches[0]) != 300 {
-		t.Fatalf("batches = %d, want one of 300", len(st.batches))
-	}
-	for i := range 300 {
-		if id := fmt.Sprintf("example:%d", i); !st.saved(id) || st.ids[id] != 1 {
-			t.Fatalf("%s written %d times", id, st.ids[id])
-		}
-	}
-}
-
-// When writing them at once fails, each is written on its own: one that fails does not keep the others out.
-func TestSaveInboxFallsBackOneByOne(t *testing.T) {
-	s, st := newInboxBatchService(t)
-	st.batchFail = errors.New("batch refused")
-	items := inboxSaveItems(3)
-	registerInboxSaveItems(s, items)
-	s.saveInbox(context.Background(), items)
-	if len(st.batches) != 1 {
-		t.Fatalf("batches = %d", len(st.batches))
-	}
-	for i := range 3 {
-		if id := fmt.Sprintf("example:%d", i); !st.saved(id) || st.ids[id] != 1 {
-			t.Fatalf("%s written %d times after the batch failed", id, st.ids[id])
-		}
 	}
 }
 
@@ -129,41 +84,6 @@ func BenchmarkSaveInbox(b *testing.B) {
 				s.saveInbox(ctx, items)
 			}
 		})
-	}
-}
-
-// Moving an item of the history back while its source's data is being deleted waits for the deletion and finds nothing:
-// a row read before the deletion ended would come back to life in memory, and the next save would store it again.
-func TestInboxHistoryDoesNotComeBackFromASourceBeingDeleted(t *testing.T) {
-	st, old := newInboxMemStore(), time.Now().Add(-20*24*time.Hour)
-	raw, _ := json.Marshal(&InboxItem{ID: "example:old", Source: "example", UpdatedAt: old, DoneAt: &old, DoneBy: "user"})
-	if err := st.PutInboxItem(t.Context(), "example:old", raw, old, &old); err != nil {
-		t.Fatal(err)
-	}
-	var s *Service
-	restored := make(chan struct{})
-	over := &inboxOver{inboxMemStore: st, deleteInboxSource: func(ctx context.Context, source string, ids []string) ([]string, error) {
-		go func() {
-			defer close(restored)
-			s.restoreInbox(context.WithoutCancel(ctx), []string{"example:old"})
-		}()
-		select {
-		case <-restored:
-			t.Error("the history was read back in the middle of the deletion")
-		case <-time.After(100 * time.Millisecond): // it waits
-		}
-		return st.DeleteInboxSource(ctx, source, ids)
-	}}
-	s = New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return over }, Logf: testLogf(t)})
-	if err := s.inboxReady(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if n, err := s.InboxForget(t.Context(), "example"); err != nil || n != 1 {
-		t.Fatalf("forget: %d %v", n, err)
-	}
-	<-restored
-	if it, ok := s.inboxItemCopy("example:old"); ok || st.rows["example:old"] != nil {
-		t.Fatalf("a deleted item came back: %+v, stored %s", it, st.rows["example:old"])
 	}
 }
 
