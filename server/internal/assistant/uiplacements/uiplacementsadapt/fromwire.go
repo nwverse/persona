@@ -2,7 +2,6 @@ package uiplacementsadapt
 
 import (
 	"errors"
-	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -25,28 +24,6 @@ type decoder struct {
 
 func isLegacyBackgroundTarget(t *assistantwire.UIPlacementTarget) bool {
 	return t != nil && t.RegionID == legacyBackgroundRegion && t.ID == legacyBackgroundEntry
-}
-
-func validLegacyFoldScope(scope assistantwire.UIPlacementScope) bool {
-	s := scope.String()
-	switch s {
-	case "global", "compact", "regular":
-		return true
-	}
-	client, form, ok := strings.Cut(s, ":")
-	if !ok || (form != "compact" && form != "regular") || client == "" {
-		return false
-	}
-	if client[0] < 'a' || client[0] > 'z' {
-		return false
-	}
-	for i := 0; i < len(client); i++ {
-		c := client[i]
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
-			return false
-		}
-	}
-	return true
 }
 
 func requestTouchesLegacyFold(operations []assistantwire.UIPlacementOp) bool {
@@ -359,19 +336,7 @@ func (d *decoder) command(w assistantwire.UIPlacementOp) uiplacements.Command {
 	switch w.Op {
 	case assistantwire.UIPlacementOpSetVisibility:
 		if d.timelineAdopted && isLegacyBackgroundTarget(w.Target) {
-			if !validLegacyFoldScope(w.Target.Scope) {
-				d.err = errors.New("UI placements: invalid background-activity scope")
-				return nil
-			}
-			switch w.Visibility {
-			case assistantwire.UIPlacementVisibilityHidden:
-				return uiplacements.NewApplyLegacyFold(legacyFoldStateDomain(true))
-			case assistantwire.UIPlacementVisibilityPinned:
-				return uiplacements.NewApplyLegacyFold(legacyFoldStateDomain(false))
-			default:
-				d.err = errors.New("UI placements: unsupported background-activity visibility")
-				return nil
-			}
+			return uiplacements.NewSetLegacyFoldVisibility(target, uiplacements.ParseVisibility(string(w.Visibility)))
 		}
 		return uiplacements.NewSetVisibility(target, uiplacements.ParseVisibility(string(w.Visibility)))
 	case assistantwire.UIPlacementOpMoveBefore:

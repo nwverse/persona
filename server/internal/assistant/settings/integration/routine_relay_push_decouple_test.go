@@ -629,6 +629,15 @@ func TestRoutineRelayPushDecoupledFromBackgroundFoldAndLayout(t *testing.T) {
 			PresetID: "compact_focus",
 			Operations: []assistantwire.UIPlacementOp{
 				{
+					Op:                   assistantwire.UIPlacementOpAdoptRecommendation,
+					Revision:             curState.Layout.Revision,
+					RecommendationDigest: curState.Recommendation.Digest,
+					Confirmed: []assistantwire.UIPlacementConfirmation{{
+						Target: assistantwire.UIPlacementTarget{Scope: "global", RegionID: "core/message.process-blocks", ID: "core/message.background-activity"},
+						Leaf:   assistantwire.UIPlacementLeafBinding,
+					}},
+				},
+				{
 					Op:         assistantwire.UIPlacementOpSetVisibility,
 					Target:     &assistantwire.UIPlacementTarget{Scope: "global", RegionID: "core/message.process-blocks", ID: "core/message.background-activity"},
 					Visibility: assistantwire.UIPlacementVisibilityHidden,

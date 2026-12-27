@@ -1,6 +1,7 @@
 package uiplacementshttp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -445,7 +446,7 @@ func TestAdoptedApplyPlanMixedFoldAndTimelineHTTP(t *testing.T) {
 func TestAdoptedMixedFoldAndTimelineNonCheckedStore(t *testing.T) {
 	const timelinePath = assistantwire.UIPlacementsPath + "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1&timeline=1"
 
-	newNonChecked := func(t *testing.T, initFold bool) (*http.ServeMux, *nonCheckedMemStore, *atomic.Bool, assistantwire.UIPlacementState) {
+	newNonChecked := func(t *testing.T, initFold bool, initialPublic func() []assistantwire.UIPlacementBucket) (*http.ServeMux, *nonCheckedMemStore, *atomic.Bool, assistantwire.UIPlacementState) {
 		t.Helper()
 		rawStore := &platformtest.MemStore{}
 		st := &nonCheckedMemStore{inner: rawStore}
@@ -461,7 +462,7 @@ func TestAdoptedMixedFoldAndTimelineNonCheckedStore(t *testing.T) {
 			"carrier",
 			func() Store { return st },
 			func(context.Context, assistantwire.UIPlacementInvalidation) {},
-			UpgradeBaseline,
+			initialPublic,
 			WithReleasedCatalog(uiplacementscatalog.DefaultReleasedSource()),
 			WithBackgroundActivityBridge(bridge),
 		)
@@ -510,7 +511,7 @@ func TestAdoptedMixedFoldAndTimelineNonCheckedStore(t *testing.T) {
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				mux, st, folded, before := newNonChecked(t, tc.initFold)
+				mux, st, folded, before := newNonChecked(t, tc.initFold, nil)
 				rec := response[assistantwire.UIPlacementReceipt](t, uiPlacementRequest(mux, http.MethodPatch, timelinePath, "non-checked-hub", "full",
 					encode(t, assistantwire.UIPlacementPatch{
 						Owner: before.Layout.Owner, Revision: before.Layout.Revision,
@@ -551,7 +552,7 @@ func TestAdoptedMixedFoldAndTimelineNonCheckedStore(t *testing.T) {
 	})
 
 	t.Run("non_checked_apply_plan_non_timeline_legacy_leaf_and_undo", func(t *testing.T) {
-		mux, st, folded, before := newNonChecked(t, false)
+		mux, st, folded, before := newNonChecked(t, false, UpgradeBaseline)
 		const legacyQuery = "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1"
 		planURL := assistantwire.UIPlacementsPlanPath + "?scope=web:regular&source=preset&preset=" + string(CompactFocusPresetID) + "&view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1"
 		plan := response[assistantwire.UIPlacementPlan](t, uiPlacementRequest(mux, http.MethodGet, planURL, "non-checked-hub", "full", nil), http.StatusOK)
@@ -678,4 +679,112 @@ func TestSettingAdoptedMultiOpResetAndRestorePreservesTimeline(t *testing.T) {
 	}
 	assertMirroredFold(t, st, owner, false)
 	_ = before
+}
+
+// TestAdoptedFoldScopeAndValueAcceptanceMatchesPreTakeover verifies that set_visibility and clear_override on
+// core/message.background-activity accept and reject the exact same scopes and values before and after timeline
+// takeover, and that rejected requests leave both the layout row and profile row byte-for-byte unchanged.
+func TestAdoptedFoldScopeAndValueAcceptanceMatchesPreTakeover(t *testing.T) {
+	const path = assistantwire.UIPlacementsPath + "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&timeline=1"
+
+	newFixture := func(t *testing.T, adopted bool) (*atomicFixture, assistantwire.UIPlacementState) {
+		t.Helper()
+		st := &platformtest.MemStore{}
+		seedProfile(t, st, `{"main_background_folded":true}`)
+		f := newMemAtomicFixture(t, st)
+		first := f.getPath(t, path)
+		if !adopted {
+			return f, first
+		}
+		f.patchPathRec(t, path, first.Layout.Revision, takeOverOp(first, false))
+		return f, f.getPath(t, path)
+	}
+
+	scopes := []string{"global", "regular", "web:regular", "ios:compact", "macos:compact", "foo:regular", "web:tiny", "WEB:regular", ""}
+	for _, scope := range scopes {
+		t.Run("scope="+scope, func(t *testing.T) {
+			// set_visibility acceptance parity
+			fPre, sPre := newFixture(t, false)
+			setOp := backgroundOp(pinned)
+			tg := *setOp.Target
+			tg.Scope = assistantwire.UIPlacementScope(scope)
+			setOp.Target = &tg
+			preLayoutBefore := append(json.RawMessage(nil), fPre.raw(t, settingKey(fPre.owner))...)
+			preProfileBefore := append(json.RawMessage(nil), fPre.raw(t, backgroundActivityProfileKey)...)
+			preSetCode := fPre.patchPath(t, path, sPre.Layout.Revision, setOp).StatusCode
+
+			fPost, sPost := newFixture(t, true)
+			postLayoutBefore := append(json.RawMessage(nil), fPost.raw(t, settingKey(fPost.owner))...)
+			postProfileBefore := append(json.RawMessage(nil), fPost.raw(t, backgroundActivityProfileKey)...)
+			postSetCode := fPost.patchPath(t, path, sPost.Layout.Revision, setOp).StatusCode
+
+			if postSetCode != preSetCode {
+				t.Fatalf("set_visibility scope=%q status mismatch: pre=%d post=%d", scope, preSetCode, postSetCode)
+			}
+			if preSetCode != http.StatusOK {
+				if !bytes.Equal(fPre.raw(t, settingKey(fPre.owner)), preLayoutBefore) ||
+					!bytes.Equal(fPre.raw(t, backgroundActivityProfileKey), preProfileBefore) {
+					t.Fatalf("rejected pre-takeover set_visibility scope=%q mutated storage", scope)
+				}
+				if !bytes.Equal(fPost.raw(t, settingKey(fPost.owner)), postLayoutBefore) ||
+					!bytes.Equal(fPost.raw(t, backgroundActivityProfileKey), postProfileBefore) {
+					t.Fatalf("rejected post-takeover set_visibility scope=%q mutated storage", scope)
+				}
+			}
+
+			// clear_override acceptance parity
+			fClearPre, sClearPre := newFixture(t, false)
+			clearOp := clearBackgroundOp(assistantwire.UIPlacementScope(scope))
+			clearPreLayoutBefore := append(json.RawMessage(nil), fClearPre.raw(t, settingKey(fClearPre.owner))...)
+			clearPreProfileBefore := append(json.RawMessage(nil), fClearPre.raw(t, backgroundActivityProfileKey)...)
+			preClearCode := fClearPre.patchPath(t, path, sClearPre.Layout.Revision, clearOp).StatusCode
+
+			fClearPost, sClearPost := newFixture(t, true)
+			clearPostLayoutBefore := append(json.RawMessage(nil), fClearPost.raw(t, settingKey(fClearPost.owner))...)
+			clearPostProfileBefore := append(json.RawMessage(nil), fClearPost.raw(t, backgroundActivityProfileKey)...)
+			postClearCode := fClearPost.patchPath(t, path, sClearPost.Layout.Revision, clearOp).StatusCode
+
+			if postClearCode != preClearCode {
+				t.Fatalf("clear_override scope=%q status mismatch: pre=%d post=%d", scope, preClearCode, postClearCode)
+			}
+			if preClearCode != http.StatusOK {
+				if !bytes.Equal(fClearPre.raw(t, settingKey(fClearPre.owner)), clearPreLayoutBefore) ||
+					!bytes.Equal(fClearPre.raw(t, backgroundActivityProfileKey), clearPreProfileBefore) {
+					t.Fatalf("rejected pre-takeover clear_override scope=%q mutated storage", scope)
+				}
+				if !bytes.Equal(fClearPost.raw(t, settingKey(fClearPost.owner)), clearPostLayoutBefore) ||
+					!bytes.Equal(fClearPost.raw(t, backgroundActivityProfileKey), clearPostProfileBefore) {
+					t.Fatalf("rejected post-takeover clear_override scope=%q mutated storage", scope)
+				}
+			}
+		})
+	}
+
+	// Unsupported visibility values must be rejected identically before and after takeover with zero storage mutation.
+	for _, badVis := range []assistantwire.UIPlacementVisibility{"more", "bogus", ""} {
+		t.Run("bad_visibility="+string(badVis), func(t *testing.T) {
+			op := backgroundOp(badVis)
+			fPre, sPre := newFixture(t, false)
+			preLayoutBefore := append(json.RawMessage(nil), fPre.raw(t, settingKey(fPre.owner))...)
+			preProfileBefore := append(json.RawMessage(nil), fPre.raw(t, backgroundActivityProfileKey)...)
+			preCode := fPre.patchPath(t, path, sPre.Layout.Revision, op).StatusCode
+
+			fPost, sPost := newFixture(t, true)
+			postLayoutBefore := append(json.RawMessage(nil), fPost.raw(t, settingKey(fPost.owner))...)
+			postProfileBefore := append(json.RawMessage(nil), fPost.raw(t, backgroundActivityProfileKey)...)
+			postCode := fPost.patchPath(t, path, sPost.Layout.Revision, op).StatusCode
+
+			if preCode != http.StatusBadRequest || postCode != preCode {
+				t.Fatalf("visibility=%q status pre=%d post=%d, want 400/400", badVis, preCode, postCode)
+			}
+			if !bytes.Equal(fPre.raw(t, settingKey(fPre.owner)), preLayoutBefore) ||
+				!bytes.Equal(fPre.raw(t, backgroundActivityProfileKey), preProfileBefore) {
+				t.Fatalf("rejected pre-takeover visibility=%q mutated storage", badVis)
+			}
+			if !bytes.Equal(fPost.raw(t, settingKey(fPost.owner)), postLayoutBefore) ||
+				!bytes.Equal(fPost.raw(t, backgroundActivityProfileKey), postProfileBefore) {
+				t.Fatalf("rejected post-takeover visibility=%q mutated storage", badVis)
+			}
+		})
+	}
 }

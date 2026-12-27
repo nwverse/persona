@@ -1134,6 +1134,36 @@ func (c applyLegacyFold) edit(layout *Layout, recommendation Recommendation) Fai
 	return nil
 }
 
+type setLegacyFoldVisibility struct {
+	target Target
+	value  Visibility
+}
+
+// NewSetLegacyFoldVisibility validates target and visibility with the exact same domain rules as NewSetVisibility
+// (knownRegion, accepted entry/host binding, and EntryChoices), then applies the legacy fold rule to the adopted
+// timeline in place.
+func NewSetLegacyFoldVisibility(target Target, value Visibility) Command {
+	return setLegacyFoldVisibility{target: target, value: value}
+}
+
+func (c setLegacyFoldVisibility) edit(layout *Layout, recommendation Recommendation) Fail {
+	t := c.target
+	pres := EntryPresentation{visibility: opt.Some(c.value)}
+	if !t.knownRegion(recommendation) || !t.accepted(*layout, recommendation) || !recommendation.choicesFor(t).allows(pres) {
+		return bad("visibility")
+	}
+	fold, ok := visibilityToLegacyFold(opt.Some(c.value))
+	if !ok {
+		return bad("visibility")
+	}
+	next, failure := outcome.Unpack(applyLegacyFoldTimeline(layout.timeline, recommendation.timeline, fold))
+	if failure != nil {
+		return failure
+	}
+	layout.timeline = next
+	return nil
+}
+
 type clearLegacyFoldOverride struct{ confirmation Confirmation }
 
 // NewClearLegacyFoldOverride clears a legacy background-activity visibility override and, when the timeline is
@@ -1143,21 +1173,17 @@ func NewClearLegacyFoldOverride(confirmation Confirmation) Command {
 }
 
 func (c clearLegacyFoldOverride) edit(layout *Layout, recommendation Recommendation) Fail {
-	if c.confirmation.leaf.leaf != "visibility" || !c.confirmation.target.knownRegion(recommendation) || c.confirmation.target.key.IsNone() {
+	if c.confirmation.leaf.leaf != "visibility" || !c.confirmation.valid(*layout, recommendation) {
 		return bad("override")
 	}
-	id := c.confirmation.target.entryID()
-	if c.confirmation.valid(*layout, recommendation) {
-		if failure := clearLeaf(layout, recommendation, c.confirmation); failure != nil {
-			return failure
-		}
-	} else if !layout.timeline.adoption.IsAdopted() || c.confirmation.target.active(recommendation).entry(id).binding.IsNone() {
-		return bad("override")
+	if failure := clearLeaf(layout, recommendation, c.confirmation); failure != nil {
+		return failure
 	}
 	if !layout.timeline.adoption.IsAdopted() {
 		return nil
 	}
 	loc := c.confirmation.target.location
+	id := c.confirmation.target.entryID()
 	vis := combine(loc, layout.baseline.layers(loc)).entry(id).presentation.visibility
 	if vis.IsNone() {
 		vis = c.confirmation.target.active(recommendation).entry(id).presentation.visibility
