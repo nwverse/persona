@@ -5,6 +5,20 @@ This doc explains how Lark and email data become a knowledge base with **files a
 (Direction decided 2026-10-30: all data ultimately settles in `.persona`; files first, database for indexing; text retained 365 days, attachments 30 days.)
 Since 2026-11-04 the knowledge base belongs to the manager (the assistant process `personad assistant`); since 2026-11-05 sources (connectors) also belong to the manager and feed the knowledge base in the same process (`server/internal/extmgr`, `docs/extensions/extensions.md` ("Who owns what")); see below.
 
+## Where to keep memories
+
+Keep lasting behavior rules, preferences and frequent constraints in the small local `MEMORY.md` startup index.
+Reading it needs no provider round trip. Store facts, project decisions, troubleshooting and history in the
+knowledge base for on-demand recall through the primary memory engine (for example, Hindsight).
+
+With worker sharing authorized, non-sensitive project summaries, log entries and accepted decisions are
+`shared` only with workers bound to that project. Approved global engineering rules published for workers
+are `shared` without a project. For a new main-session `memory_remember` write, automatic global
+sharing requires the exact text of a permanent, active, owner-authored system rule in a general main
+rulebook, without personal, machine or project scope. Explicit private visibility wins. Existing private
+revisions are never promoted by retrying them. Private conversations, mail, personal notes and sensitive material remain
+`private` or excluded. Marking a project sensitive blocks worker reads, including previously shared records.
+
 ## Who owns what
 
 As part of moving hub business logic into managers (`docs/assistant/assistant.md` ("Boundary with hub")), the entire knowledge base moved into the manager (currently there is just one, the assistant):
@@ -190,11 +204,11 @@ sharing a deduplication set across the conversation. A failed optional read leav
 
 | Recipient and source | Limit | When the primary is off |
 | --- | --- | --- |
-| Direct main conversation, private local working rules and general ledger | 8,192 bytes together, local first | Both remain available |
+| Direct main conversation, general rulebooks | 8,192 bytes | Available |
 | Direction and space supervisors, rulebooks | 12,288 bytes per book, hard rules may exceed it | Unchanged |
 | Standard owner conversations, standing entries | Configured cache budget up to 4,096 bytes | Legacy cache |
 | Related entries and contact styles | Main 1,536 bytes, space 2,560 bytes, two contact styles | Legacy matching |
-| Main conversation, automatic facts | Six candidates, three whole lines within 1,536 rendered bytes, 1.2 seconds shared with related entries | No primary call |
+| Owner main and eligible direction conversations, automatic facts | Six candidates, three whole lines within 1,536 rendered bytes, 1.2 seconds total including up to 525 ms for local search | No primary call |
 | Direction, project cache and knowledge | 1,536 bytes, five decisions and three pitfalls | Legacy cache and knowledge |
 | Direction, owner decisions | 12 decisions within 1,536 bytes | Unchanged |
 | Topic and space anchors | 1,024 and 600 bytes respectively | Unchanged |
@@ -205,7 +219,7 @@ sharing a deduplication set across the conversation. A failed optional read leav
 | Explicit knowledge search | 6,144 JSON bytes in 1.5 seconds, two direct results and one inference per source | Lexical search |
 | Worker search and background | Five results in 2 KiB, 1.5 seconds, 20 attempts per task, background up to 8 KiB | Rules and enabled background |
 | Explicit decision recall | 3,072 bytes | Legacy recall |
-| Runtime instructions and local memory index | Writer policy disables automatic local memory | Original instructions |
+| Runtime instructions and local memory index | Local index follows the owner setting independently of the writer | Original instructions |
 
 The Go SDK exposes `memory.entries` and optional `memory.retain`, `memory.forget` and asynchronous
 `memory.receipt`. Each version 2 read acknowledges the selected dataset. The host supplies `scope`

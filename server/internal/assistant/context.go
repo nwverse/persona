@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/clientapps"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
@@ -786,9 +787,9 @@ func (s *Service) taskConversationContext(ctx context.Context, p ContextParams) 
 func (s *Service) longContext(ctx context.Context, p ContextParams, snapshot string, dedup *memrecall.TurnDedup, direct, foreground bool) string {
 	machine, session := p.MachineID, p.SessionID
 	personal := s.canReadPersonalMemory(ctx, machine, session)
-	main := personal && foreground && p.Query != "" && s.isMain(ctx, session) && memoryapp.SceneConfigured(s.memoryExtension)
+	dynamic := personal && foreground && p.Query != "" && memoryapp.SceneConfigured(s.memoryExtension) && (s.isMain(ctx, session) || s.supervisionRoleOf(ctx, session).IsLeader())
 	readCtx := ctx
-	if main {
+	if dynamic {
 		var cancel context.CancelFunc
 		readCtx, cancel = context.WithTimeout(ctx, memoryapp.MainReadTimeout)
 		defer cancel()
@@ -798,41 +799,59 @@ func (s *Service) longContext(ctx context.Context, p ContextParams, snapshot str
 		add(s.rulebooks().DirectSection(ctx, true, machine, session, dedup, s.ownersPersonal, func(context.Context, string, string) bool { return personal }, normalizeMemoryLine))
 		add(s.leaderDecisionsSection(ctx, machine, session))
 	} else {
-		snapshot = s.conversationMemory(ctx, readCtx, p, snapshot, dedup, personal)
+		if dynamic && !s.isMain(ctx, session) && s.assembleForConversation(ctx, session, memoryapp.RoleRecall).Scene.CallerScene() == wire.MemoryCallerSceneOwnerLeader {
+			// MainFacts owns the per-question read, including privacy preflight.
+			snapshot = s.withStandingMemoryWith(ctx, machine, session, snapshot, dedup, personal)
+		} else {
+			snapshot = s.conversationMemory(ctx, readCtx, p, snapshot, dedup, personal)
+		}
 		snapshot = s.withLeaderMemoryWith(ctx, machine, session, snapshot, dedup)
 		if foreground {
 			add(s.topics().Section(ctx, machine, session, ""))
 		}
 	}
-	if main && readCtx.Err() == nil {
-		add(s.mainFactsSection(readCtx, p, dedup))
+	if dynamic && readCtx.Err() == nil {
+		add(s.mainFactsSection(readCtx, p, snapshot, dedup))
 	}
 	return snapshot
 }
 
-func (s *Service) mainFactsSection(ctx context.Context, p ContextParams, dedup *memrecall.TurnDedup) string {
+func (s *Service) mainFactsSection(ctx context.Context, p ContextParams, snapshot string, dedup *memrecall.TurnDedup) string {
 	if s.meetingHooks().JustMeNow(p.MachineID, p.SessionID) || s.sessionSpacePolicyBlocked(ctx, p.MachineID, p.SessionID) {
 		return ""
 	}
 	f := s.assembleForConversation(ctx, p.SessionID, memoryapp.RoleRecall)
-	if !f.MemoryMain || f.Scene.InSpace() || !f.TopicKnown {
+	leader := f.MemoryRole == "leader" && f.Scene.CallerScene() == wire.MemoryCallerSceneOwnerLeader && len(f.Topic) == 0
+	if (!f.MemoryMain && !leader) || f.Scene.InSpace() || !f.TopicKnown {
 		return ""
 	}
 	personal := kbtools.WithMemoryPersonal(ctx, true)
-	personal = kbtools.WithMainWorkingRules(personal, func(read context.Context) string {
-		if !s.settings(read).directPromptOn() {
-			return ""
-		}
-		return s.rulebooks().MainWorkingText(read, p.MachineID, p.SessionID, s.canReadPersonalMemory)
-	})
+	project := ""
+	if leader {
+		project, _ = s.leaderBoundProject(ctx, p.SessionID)
+		personal = kbtools.WithMemoryProject(personal, project)
+	} else {
+		personal = kbtools.WithMainWorkingRules(personal, func(read context.Context) string {
+			if !s.settings(read).directPromptOn() {
+				return ""
+			}
+			return s.rulebooks().MainWorkingText(read, p.MachineID, p.SessionID, s.canReadPersonalMemory)
+		})
+	}
 	facts := kbtools.NewWithSync(kbToolsHost{s}, s.ext).MainFacts(personal, p.Query, infoTagOf(s).MainQueryScreen(f.Topic, !s.noInfoTag), kbtools.RecentMainTurns(s.recentTurns, p.MachineID, p.SessionID))
 	if len(facts) == 0 {
 		return ""
 	}
 	visible := s.nonSensitiveExtensionEntries(ctx, p.SessionID, memoryExtensionBatch{Entries: facts, Tagged: true}, f)
+	if leader {
+		if current, _ := s.leaderBoundProject(ctx, p.SessionID); current != project || !s.supervisionRoleOf(ctx, p.SessionID).IsLeader() {
+			return ""
+		}
+		visible = memoryapp.WithoutSnapshotFacts(snapshot, visible, normalizeMemoryLine)
+	}
 	section, sent := memoryapp.MainFacts(visible, f.MemoryLang, dedup, normalizeMemoryLine)
 	contextbudget.TurnOnly(ctx, section)
-	s.journalMemory(ctx, p.SessionID, "", "entity", sent)
+	s.journalMemory(ctx, p.SessionID, f.MemoryRole, "entity", sent, project)
 	return section
 }
 

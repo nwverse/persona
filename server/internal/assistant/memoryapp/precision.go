@@ -152,7 +152,7 @@ var mainQuestions = strings.NewReplacer("哪个", " ", "哪种", " ", "哪款", 
 
 // FuseMainFacts ranks direct, authorized evidence together. Require stronger
 // overlap for local text than for a provider's semantic shortlist.
-func FuseMainFacts(query string, local, semantic []Entry) []Entry {
+func FuseMainFacts(query string, local, semantic []Entry, binding ...string) []Entry {
 	requested := evidenceFor(query)
 	diagnosis := incidentQuestion.MatchString(query)
 	answers := map[string]bool{}
@@ -219,6 +219,9 @@ func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 		score := len(seen)
 		if decision {
 			score = len(matched) + 3
+		}
+		if len(binding) == 1 && binding[0] != "" && (e.SourceRef() == "project:"+binding[0] || strings.HasPrefix(e.SourceRef(), "projects/"+binding[0]+"/") || e.where != nil && e.WorkerFact(binding[0])) {
+			score += 5
 		}
 		// A named topic carries the same weight across both sources.
 		for term := range seen {

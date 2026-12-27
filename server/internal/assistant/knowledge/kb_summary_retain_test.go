@@ -243,3 +243,46 @@ func TestSummaryRetryKeepsSameReceipt(t *testing.T) {
 	putRetainSummary(t, e, "orchard", "Revised document.", nil)
 	poll(0)
 }
+
+func TestAcceptedDecisionSharedOnlyWhileCurrent(t *testing.T) {
+	c, e, store, _ := newSourceEventHarness(t)
+	var got []kbwire.RetainMaterial
+	p := sharedSummaryWriter{&retainTestProvider{configured: true, consumer: "writer", write: func(_ kbwire.DurableEvent, m kbwire.RetainMaterial) error { got = append(got, m); return nil }}}
+	c.BindExtensions(p)
+	for _, slug := range []string{"orchard", "restricted"} {
+		var cats []string
+		if slug == "restricted" {
+			cats = []string{"health"}
+		}
+		if _, err := e.ApplyUser(kb.KindProject, slug, kb.UserUpdate{Update: kb.Update{Log: "Initial setup"}, SensitiveCategories: cats}); err != nil {
+			t.Fatal(err)
+		}
+		in := kb.NewAcceptedProjectMemoryInput("sample", "", time.Now(), "Done", nil, nil)
+		in.AddDecision("Water supply", "Install drip irrigation", "Reduce waste")
+		for range 2 {
+			if err := e.SettleAcceptedProjectMemory(slug, in); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.Store.PublishAcceptedDecisions(slug, in); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := consumeRetainTest(t, c, e, store, p.consumer, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Project != "orchard" || !got[0].SharedWithWorkers || !strings.Contains(got[0].Content, "Install drip irrigation") {
+		t.Fatalf("expected one shared decision, got %d", len(got))
+	}
+
+	records, _ := e.ProjectMemoryForDispatch("orchard", 0, 1, 0)
+	if len(records.Decisions) != 1 {
+		t.Fatal("decision missing")
+	}
+	if _, err := e.RetireProjectMemory("orchard", records.Decisions[0].ID, "outdated", "owner", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, status, err := e.Store.ReadSummaryRef(got[0].Ref); err != nil || status == kbwire.SourceAvailable {
+		t.Fatal("retired decision replayable", status, err)
+	}
+}

@@ -2,6 +2,7 @@ package memoryapp
 
 import (
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -73,5 +74,24 @@ func TestMainFactsQuestionWordAlone(t *testing.T) {
 	got := MainFactCandidates(query, []Entry{row})
 	if len(got) != 0 || len(FuseMainFacts(query, nil, []Entry{row})) != 0 {
 		t.Error("question word alone admitted unrelated evidence")
+	}
+}
+
+func TestLeaderProjectPriorityAndSnapshotDedup(t *testing.T) {
+	var entries []Entry
+	for i, ref := range []string{"projects/other/summary.md", "projects/orchard/memory.jsonl"} {
+		row, ok, _ := FromWire(wire.MemoryEntry{ID: strconv.Itoa(i + 1), SourceRef: ref, Layer: "fact", Status: "active", Text: []string{"Water supply uses a well", "Water supply Install drip irrigation Reduce waste"}[i]})
+		if !ok {
+			t.Fatal("invalid fixture")
+		}
+		entries = append(entries, row)
+	}
+	got := FuseMainFacts("Water supply", nil, entries, "orchard")
+	if len(got) < 1 || got[0].ID() != "2" {
+		t.Fatal("bound project did not win")
+	}
+	snapshot := "[decision|accepted] Water supply -> Install drip irrigation (reason: Reduce waste)"
+	if rows := WithoutSnapshotFacts(snapshot, entries, strings.ToLower); len(rows) != 1 || rows[0].ID() != "1" {
+		t.Fatal("static evidence repeated")
 	}
 }

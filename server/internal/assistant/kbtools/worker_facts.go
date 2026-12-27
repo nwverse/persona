@@ -90,13 +90,13 @@ func workerProject(e *kb.Engine, slug string) bool {
 		return false
 	}
 	p, ok, err := e.Store.ProjectStrict(slug)
-	return err == nil && ok && p.Slug == slug && !p.LocalOnly && p.Live() && p.Status != "ignored" && len(p.SensitiveCategories) == 0
+	return err == nil && ok && p.Slug == slug && !p.LocalOnly && p.Mode != "reference-only" && p.Live() && p.Status != "ignored" && len(p.SensitiveCategories) == 0
 }
 
 // Require an explicit grant for the current document. Older shared coordinates may predate revision digests.
 func workerSource(e *kb.Engine, ref, project string) bool {
 	if kind, id, ok := kb.SummarySourceEntity(ref); ok {
-		return kind == kb.KindProject && id == project && workerProject(e, id) && !e.ArchiveHidden(kind, id) && strings.TrimSpace(e.Store.Summary(kind, id)) != ""
+		return kind == kb.KindProject && id == project && workerProject(e, id) && !e.ArchiveHidden(kind, id) && e.Store.HasProjectEvidence(id)
 	}
 	// Imported Markdown has no host document. The negotiated worker read
 	// enforces its live visibility and purge state in the provider ledger.

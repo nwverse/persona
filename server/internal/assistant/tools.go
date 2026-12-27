@@ -393,6 +393,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		policy := s.trackPolicy(ctx, space)
 		if guest && guestErr == nil && name == "kb_search" {
 			ctx = kbtools.WithGuestMemory(ctx, self)
+		} else if name == "memory_remember" && spaceKnown && space == "" && guestErr == nil && !guest && s.isMain(ctx, self) && s.canReadPersonalMemory(ctx, machine, self) {
+			ctx = kbtools.WithGlobalRuleCheck(ctx, s.rulebooks().ApprovedGlobalRule)
 		} else if (name == "kb_search" || name == "memory_remember") && !guest && guestErr == nil && !s.isMain(ctx, self) && memoryapp.SceneConfigured(s.memoryExtension) && s.isLeader(ctx, self) {
 			project, _ := s.leaderBoundProject(ctx, self)
 			ctx = kbtools.WithMemoryProject(ctx, project)

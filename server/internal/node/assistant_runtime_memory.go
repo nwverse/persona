@@ -44,7 +44,7 @@ func (n *Node) sessionAllowsMemoryTools(session string) (string, bool) {
 	return nodeassistant.SessionAllowsMemoryTools(w123MemoryDeps{n}, session)
 }
 
-// localMemoryOff applies both the owner's assistant.auto_memory switch and the primary writer policy.
+// localMemoryOff applies the owner's assistant.auto_memory switch.
 func (n *Node) localMemoryOff(ctx context.Context, cwd string) bool {
 	return oneMemory(cwd) && n.sharedMemoryOff(ctx)
 }

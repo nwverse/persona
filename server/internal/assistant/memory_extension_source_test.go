@@ -486,15 +486,7 @@ func TestContextTurnDedupAndLeaderFallback(t *testing.T) {
 	s.directions.mu.Lock()
 	s.directions.loaded, s.directions.m = true, map[string]*direction{"qa-lead": {Project: "proj-alpha"}}
 	s.directions.mu.Unlock()
-	portrait := "portrait:dim:guardrails:01234567"
-	page := wire.MemoryEntriesResult{Tagged: true, Entries: []wire.MemoryEntry{
-		{ID: portrait, Text: "preferred style", Subjects: []string{"track:portrait"}, Rank: 620, Status: "active"},
-		{ID: "qa-stand", Text: "deploy standing baseline rule", Standing: true, Rank: 950, Status: "active"},
-		{ID: "qa-ent", Text: "deploy proj-alpha bare note", Subjects: []string{"proj-alpha"}, Rank: 850, Status: "active"},
-		{ID: "qa-alpha-pref", Text: "deploy proj-alpha scoped rule", Subjects: []string{"scope:project:proj-alpha"}, Rank: 800, Status: "active"},
-		{ID: "qa-beta", Text: "deploy proj-beta scoped rule", Subjects: []string{"scope:project:proj-beta"}, Rank: 900, Status: "active"},
-		{ID: "qa-global", Text: "deploy global checklist", Subjects: []string{"scope:global"}, Rank: 700, Status: "active"},
-	}}
+	page, portrait := kbtoolstest.DirectionPage()
 	s.memoryExtension = &memExtensionSource{batch: memoryExtensionTestBatch([]wire.MemoryEntriesResult{page})}
 	queryIDs := func(session, args string) []string {
 		t.Helper()
@@ -522,14 +514,14 @@ func TestContextTurnDedupAndLeaderFallback(t *testing.T) {
 	if got := queryIDs("qa-main", `{"tag":"deploy"}`); !slices.Contains(got, "qa-beta") {
 		t.Fatalf("main recall unexpectedly excluded qa-beta: %v", got)
 	}
-	// Main Context() starts turn 1, seeds standing + entity; Ack and RecoveryOnly keep turnGen unchanged.
+	// Only standing is seeded here. Unconfigured non-space turns never inject legacy entities.
 	s.Context(ctx, ContextParams{MachineID: "qa-machine", SessionID: "qa-main", Query: "check proj-alpha"})
 	s.Context(ctx, ContextParams{MachineID: "qa-machine", SessionID: "qa-main", Ack: []assistantwire.ViewErrorReceipt{{ItemID: "v1"}}})
 	s.Context(ctx, ContextParams{MachineID: "qa-machine", SessionID: "qa-main", RecoveryOnly: true, RecoveryID: "r1"})
 	if gen := s.live.turnRecall.SessionGen("qa-main"); gen != 1 {
 		t.Fatalf("main turnGen = %d, want 1", gen)
 	}
-	if got, want := queryIDs("qa-main", `{"tag":"deploy"}`), []string{"qa-beta", "qa-alpha-pref", "qa-global"}; !slices.Equal(got, want) {
+	if got, want := queryIDs("qa-main", `{"tag":"deploy"}`), []string{"qa-beta", "qa-ent", "qa-alpha-pref", "qa-global"}; !slices.Equal(got, want) {
 		t.Fatalf("main turn 1 recall = %v, want %v", got, want)
 	}
 	if got := queryIDs("qa-main", `{"tag":"deploy"}`); len(got) != 0 {
@@ -850,4 +842,15 @@ func TestLongContextOffAndSharedDeadline(t *testing.T) {
 		t.Fatal("disabled or unauthorized engine called")
 	}
 	kbtoolstest.AssertTurnDeadline(t, r, func() string { return turn("qa-main", false) })
+}
+
+func TestLeaderDynamicTurn(t *testing.T) {
+	s, _ := notesEnv(t)
+	s.noteConversationSpaces(t.Context(), []db.ConversationSpace{{MachineID: "server", SessionID: "conv_lead"}})
+	r := &kbtoolstest.TurnReader{}
+	s.ext = r
+	s.setMemorySources(r)
+	kbtoolstest.AssertLeaderTurn(t, r, kbEng(t, s), func(q string) string {
+		return s.longContext(t.Context(), ContextParams{MachineID: "server", SessionID: "conv_lead", Query: q}, "", memrecall.NewTurnDedup(), true, true)
+	})
 }

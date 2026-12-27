@@ -143,7 +143,6 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("managers/*/report-outbox/", "excluded", False, False, "manager_worker_report_outbox", "Worker reports a local Manager's Node has not delivered yet; never restored over newer reports."),
     RuntimePathSpec("managers/*/start-requests/", "excluded", False, False, "manager_start_requests", "Agent start reservations and receipts of a local Manager's Node."),
     RuntimePathSpec("managers/*/finished-terminal-tails/", "excluded", False, False, "manager_finished_terminal_tails", "Terminal tails a local Manager's Node saved before reclaiming finished Agent panes."),
-    RuntimePathSpec("managers/*/main-rules.md", "excluded", False, False, "manager_main_rules", "Owner-maintained working rules read by the Manager for the direct main conversation."),
     RuntimePathSpec("managers/*/manager.json.tmp-*", "excluded", False, False, "manager_config_staging", "An unfinished atomic write of the Manager configuration."),
     RuntimePathSpec("managers/*/.lock", "excluded", False, False, "manager_config_lock", "The Manager configuration lock file on Windows."),
     RuntimePathSpec("managers/*/.manager-update.lock", "excluded", False, False, "manager_update_lock", "Process lock used by the Manager updater."),

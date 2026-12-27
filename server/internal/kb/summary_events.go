@@ -163,6 +163,16 @@ func (s *Store) currentSummaryLocked(ref kbwire.DurableSourceRef) (kbwire.Retain
 	if kind, id, ok := SummarySourceEntity(string(ref.SourceID)); ok && kind == KindProject && strings.HasPrefix(string(ref.SourceRevision), "log-") {
 		return s.projectLogMaterialLocked(id, "", ref.SourceRevision)
 	}
+	if kind, id, ok := SummarySourceEntity(string(ref.SourceID)); ok && kind == KindProject && strings.HasPrefix(string(ref.SourceRevision), "decision-") {
+		var current kbwire.RetainMaterial
+		err := s.visitDecisionsLocked(id, func(_ string, m kbwire.RetainMaterial) error {
+			if m.Ref.SourceRevision == ref.SourceRevision {
+				current = m
+			}
+			return nil
+		})
+		return current, err
+	}
 	return s.readSummaryLocked(string(ref.SourceID))
 }
 
@@ -198,4 +208,78 @@ func (s *Store) projectLogMaterialLocked(id, tail string, revision kbwire.Source
 		return kbwire.RetainMaterial{Ref: ref, ArchiveSource: kbwire.SourceSummary, Categories: p.SensitiveCategories, Content: body, Context: kbwire.RetainContext("Project timeline", p.Name)}, nil
 	}
 	return kbwire.RetainMaterial{}, nil
+}
+
+// PublishAcceptedDecisions publishes only this authorized settlement. Repeating
+// the settlement repairs missing receipts without reviving retired choices.
+func (s *Store) PublishAcceptedDecisions(slug string, in AcceptedProjectMemoryInput) error {
+	if !s.recordEvents() || in.todoID == "" || in.doneAt.IsZero() {
+		return nil
+	}
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	prefix := in.settlementID() + "/"
+	return s.visitDecisionsLocked(slug, func(id string, m kbwire.RetainMaterial) error {
+		if strings.HasPrefix(id, prefix) {
+			return s.publishSummaryRef(m.Ref)
+		}
+		return nil
+	})
+}
+
+func (s *Store) visitDecisionsLocked(slug string, visit func(string, kbwire.RetainMaterial) error) error {
+	p, ok, err := s.ProjectStrict(slug)
+	if err != nil || !ok || p.Slug != slug || !p.Live() || p.Status == "ignored" || p.referenceOnly() || p.LocalOnly || len(p.SensitiveCategories) != 0 {
+		return err
+	}
+	s.mu.Lock()
+	rows, _, err := s.projectMemoryRecordsLocked(slug)
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	hidden := map[string]bool{}
+	for _, r := range rows {
+		hidden[r.SupersedesID] = true
+	}
+	source := "project:" + slug
+	for _, r := range rows {
+		if hidden[r.ID] || r.Type != ProjectMemoryDecision || r.Verification != ProjectMemoryAccepted || strings.TrimSpace(r.Decision) == "" {
+			continue
+		}
+		stamp, err := time.Parse(time.RFC3339Nano, r.RecordedAt)
+		if err != nil {
+			continue
+		}
+		text := strings.TrimSpace(r.Question + " " + r.Decision + " " + r.Reason)
+		ref := kbwire.DurableSourceRef{Kind: kbwire.SourceSummary, SourceID: kbwire.SourceID(source), SourceEpoch: kbwire.SourceEpoch(p.Created.UTC().Format(time.RFC3339Nano)), ChatID: kbwire.ArchiveChatID("kb-summary-" + sourceDigest([]byte(source))), SourceRevision: kbwire.SourceRevision("decision-" + sourceDigest([]byte(r.ID))), Digest: sourceDigest([]byte(text)), ObservedAt: stamp.UTC()}
+		if err := visit(r.ID, kbwire.RetainMaterial{Ref: ref, ArchiveSource: kbwire.SourceSummary, Content: text, Context: kbwire.RetainContext("Project decision", p.Name)}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// HasProjectEvidence covers projects with published decisions or timeline entries but no summary.
+func (s *Store) HasProjectEvidence(slug string) bool {
+	if strings.TrimSpace(s.Summary(KindProject, slug)) != "" {
+		return true
+	}
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	if m, err := s.projectLogMaterialLocked(slug, "", ""); err == nil && m.Ref.SourceID != "" {
+		if known, err := s.hasSourceRef(m.Ref); err == nil && known {
+			return true
+		}
+	}
+	found := false
+	err := s.visitDecisionsLocked(slug, func(_ string, m kbwire.RetainMaterial) error {
+		if !found {
+			known, err := s.hasSourceRef(m.Ref)
+			found = known && err == nil
+			return err
+		}
+		return nil
+	})
+	return err == nil && found
 }

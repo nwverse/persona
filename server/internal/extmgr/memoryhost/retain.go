@@ -172,7 +172,7 @@ func retainParams(grant retainGrant, event kbwire.DurableEvent, material kbwire.
 	}
 	coordinate := retainSourceCoordinate(event.StreamID, ref.SourceID, ref.SourceEpoch, ref.Day, event.Position)
 	// Each authorized timeline entry is independent of the replaceable summary.
-	if ref.Kind == kbwire.SourceSummary && strings.HasPrefix(string(ref.SourceRevision), "log-") {
+	if ref.Kind == kbwire.SourceSummary && (strings.HasPrefix(string(ref.SourceRevision), "log-") || strings.HasPrefix(string(ref.SourceRevision), "decision-")) {
 		coordinate.Segment = retainIdentity(coordinate.Segment, string(ref.SourceRevision))
 	}
 	// Providers bind a document's visibility to (source ID, segment). A new

@@ -121,3 +121,28 @@ func TestMainSectionPutsHardLinesFirstWithinItsSize(t *testing.T) {
 		t.Fatalf("hard lines alone: %d bytes:\n%s", len(text), text)
 	}
 }
+
+func TestApprovedGlobalRulesExcludePersonalAndScopedEntries(t *testing.T) {
+	base := platformtest.NewBase(t)
+	base.SetHello(assistantwire.Hello{Locale: "en"})
+	rule := mainSectionRule("general", "policy", 90, "Check deployment receipts.")
+	rule.By, rule.Trust, rule.Scope.Executor = "user", "user_verbatim", "system"
+	rules := map[string][]proto.AssistantEntry{"general": {rule}}
+	base.SetStore(leaderStore{MemStore: &platformtest.MemStore{}, kept: &leaderKept{}, rules: rules})
+	book := assistantwire.RulebookConfig{Slug: "general", Title: "General", Audience: assistantwire.RulebookAudience{Roles: []string{"main"}, InjectSnapshot: true}}
+	c := New(mainHost{fakeHost{FakeBase: base, installed: true, rulebooks: []assistantwire.RulebookConfig{book}}})
+	owner := func(context.Context, string, string) bool { return true }
+	if !c.ApprovedGlobalRule(t.Context(), rule.Text) || c.ApprovedGlobalRule(t.Context(), rule.Text+" extra") || c.MainWorkingText(t.Context(), "own-box", "main-1", owner) != rule.Text || c.MainWorkingText(t.Context(), "own-box", "side", owner) != "" {
+		t.Fatal("approved scope or text mismatch")
+	}
+	for _, change := range []func(*proto.AssistantEntry){
+		func(e *proto.AssistantEntry) { e.Scope.Personal = true }, func(e *proto.AssistantEntry) { e.Scope.Project = []string{"alpha"} }, func(e *proto.AssistantEntry) { e.Scope.Executor = "assistant" }, func(e *proto.AssistantEntry) { e.Category = []string{"health"} }, func(e *proto.AssistantEntry) { e.Status = "superseded" }, func(e *proto.AssistantEntry) { e.Trust = "agent" },
+	} {
+		row := rule
+		change(&row)
+		rules["general"][0] = row
+		if c.ApprovedGlobalRule(t.Context(), rule.Text) {
+			t.Fatal("ineligible rule approved")
+		}
+	}
+}

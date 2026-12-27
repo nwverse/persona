@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/answerlang"
@@ -35,20 +36,27 @@ func (c *Component) DirectSection(ctx context.Context, direct bool, machine, ses
 	return c.MainSection(ctx, machine, session, dedup, ownersOnly, normalizeMemoryLine)
 }
 
-// MainSection is the snapshot section of the general rulebooks the direct main conversation session on machine reads:
-// the local working rules followed by rulebooks whose audience names main, asks for the snapshot and is for no
-// project. Both sources work without a memory extension. ownersOnly gates both reads. Ledger rules go in by priority
-// within the remaining section space and each rulebook's snapshot_max_bytes. Rules left out are counted, and rules
-// kept from the ledger go into dedup as LeaderSection's do.
+// MainWorkingText selects the same active rules as the snapshot without its prompt markup.
+func (c *Component) MainWorkingText(ctx context.Context, machine, session string, owner func(context.Context, string, string) bool) string {
+	var lines []string
+	c.selectMainRules(ctx, machine, session, owner, func(e proto.AssistantEntry) { lines = append(lines, cmp.Or(e.Rule.CompactText, e.Text)) })
+	return strings.Join(lines, "\n")
+}
+
+// MainSection renders the active general rules approved for this main conversation.
 func (c *Component) MainSection(ctx context.Context, machine, session string, dedup *memrecall.TurnDedup,
 	ownersOnly func(ctx context.Context, machine, session string) bool, normalizeMemoryLine func(string) string) string {
+	return c.selectMainRules(ctx, machine, session, ownersOnly, func(e proto.AssistantEntry) {
+		dedup.Add(string(e.ID), normalizeMemoryLine(e.Text))
+		if e.Rule.CompactText != "" {
+			dedup.Add("", normalizeMemoryLine(e.Rule.CompactText))
+		}
+	})
+}
+
+func (c *Component) selectMainRules(ctx context.Context, machine, session string, ownersOnly func(context.Context, string, string) bool, keep func(proto.AssistantEntry)) string {
 	if session == "" || session != c.host.MainConversation(ctx) || !ownersOnly(ctx, machine, session) {
 		return ""
-	}
-	local := c.localMainRules()
-	budget := mainRulebooksMaxBytes
-	if local != "" {
-		budget -= len(local) + 1 // leave a newline between the local rules and the ledger
 	}
 	now := time.Now()
 	var books []assistantwire.RulebookConfig
@@ -92,12 +100,9 @@ func (c *Component) MainSection(ctx context.Context, machine, session string, de
 		cfg, before := books[r.book], kept[r.book]
 		kept[r.book] = append(slices.Clip(before), r.entry)
 		if Render(cfg, kept[r.book], now).ActiveBytes <= cmp.Or(cfg.SnapshotMaxBytes, rulebookSnapshotMaxBytes) {
-			if try := section(); len(try) <= budget {
+			if try := section(); len(try) <= mainRulebooksMaxBytes {
 				text = try
-				dedup.Add(string(r.entry.ID), normalizeMemoryLine(r.entry.Text))
-				if r.entry.Rule.CompactText != "" {
-					dedup.Add("", normalizeMemoryLine(r.entry.Rule.CompactText))
-				}
+				keep(r.entry)
 				continue
 			}
 		}
@@ -108,12 +113,6 @@ func (c *Component) MainSection(ctx context.Context, machine, session string, de
 			c.host.Logf("rulebooks: none of the %d rules of %s fit the main conversation's context", total[i], cfg.Slug)
 		}
 	}
-	if text == "" {
-		return local
-	}
-	if local != "" {
-		return local + "\n" + text
-	}
 	return text
 }
 
@@ -123,4 +122,24 @@ func generalRule(e proto.AssistantEntry, machine string) bool {
 	return e.OriginSpace == "" && len(e.Scope.Project) == 0 &&
 		(len(e.Scope.Machine) == 0 || slices.Contains(e.Scope.Machine, machine)) &&
 		!slices.ContainsFunc(e.Category, kbwire.IsSensitiveCategory)
+}
+
+// ApprovedGlobalRule checks exact owner-approved wording. A personal book,
+// a machine constraint or a conversation-only executor never confers sharing.
+func (c *Component) ApprovedGlobalRule(ctx context.Context, text string) bool {
+	for _, cfg := range c.LoadRulebooks(ctx) {
+		if cfg.Scope.Personal || len(cfg.Scope.Project)+len(cfg.Scope.Machine) != 0 || cfg.Audience.Project != "" || !slices.Contains(cfg.Audience.Roles, "main") {
+			continue
+		}
+		entries, err := c.Entries(ctx, cfg.Slug, false)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.Text == text && e.By == "user" && e.Trust == "user_verbatim" && e.Scope.Executor == "system" && !e.Scope.Personal && len(e.Scope.Machine) == 0 && len(e.Category) == 0 && generalRule(e, "") && Active(e, time.Now()) && e.ExpiresAt.IsZero() {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -642,8 +642,8 @@ func TestInboxReadOnlyPolicyWireOmitZero(t *testing.T) {
 	}
 }
 
-func TestPrimaryWriterDisablesAutoMemory(t *testing.T) {
-	if !(AssistantLark{}).WithPrimaryMemoryWriter(true).AutoMemoryOff || !(AssistantLark{AutoMemoryOff: true}).WithPrimaryMemoryWriter(false).AutoMemoryOff {
+func TestPrimaryWriterPreservesLocalMemoryPolicy(t *testing.T) {
+	if (AssistantLark{}).WithPrimaryMemoryWriter(true).AutoMemoryOff || !(AssistantLark{AutoMemoryOff: true}).WithPrimaryMemoryWriter(true).AutoMemoryOff {
 		t.Fatal("local memory policy lost")
 	}
 }

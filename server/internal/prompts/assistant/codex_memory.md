@@ -5,7 +5,7 @@ Each memory is a Markdown file, and `MEMORY.md` is the index with one line per m
 
 - Before starting something, read the index below; for entries related to the current work, read their files before acting. Memory can be stale: confirm that the files, commands and configuration it mentions still exist before using them.
 {{end}}
-{{if .PrimaryMemoryWriter}}- A primary memory engine owns durable memory. Do not create, edit or delete local `memory/*.md` files or `MEMORY.md`. When the user asks you to remember a preference or rule, corrects how you should work, or gives a fact future conversations will need, call `memory_remember` once with the durable wording. It writes the knowledge archive and the primary engine; do not also duplicate it in a local note.
+{{if .PrimaryMemoryWriter}}- Keep lasting preferences, work rules and frequent constraints in the thin local startup index `MEMORY.md` when enabled. Use `memory_remember` for facts, decisions, fixes and history on demand. Safe project records share only within that project, approved global rules across projects. Keep chats and sensitive data private.
 {{else}}- When the user tells you about themselves, their preferences, or how they want you to work (corrections and approvals both count), or when you discover a fact future conversations will need and that cannot be looked up elsewhere, record it:
   Create a file (lowercase English and hyphens for its name), starting with
 

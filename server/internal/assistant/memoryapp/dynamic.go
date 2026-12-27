@@ -270,3 +270,89 @@ func MainFacts(entries []Entry, lang string, dedup *memrecall.TurnDedup, norm fu
 	}
 	return section, sent
 }
+
+// WithoutSnapshotFacts compares only rendered evidence, not undisclosed project records.
+func WithoutSnapshotFacts(snapshot string, entries []Entry, norm func(string) string) []Entry {
+	if snapshot == "" {
+		return entries
+	}
+	static := norm(strings.NewReplacer(" -> ", " ", " (reason: ", " ", ")", " ").Replace(snapshot))
+	var out []Entry
+	for _, entry := range entries {
+		if key := norm(entry.record.Text); key != "" && !strings.Contains(static, key) {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+// LeaderProjectEntries shares a single byte and deduplication budget across
+// static extension blocks and the visible project pool.
+func LeaderProjectEntries(slug, name, lang string, left int, extBlocks []prompts.ExtensionContext, visible []Entry, checkDedup *memrecall.TurnDedup, normalize func(string) string, tail func(Entry) string) (entries []prompts.RecoveryEntry, delivered []proto.AssistantEntry) {
+	seenNorm := map[string]bool{}
+	addLine := func(source, raw string, whole ...bool) bool {
+		line := textfmt.OneLine(prompts.ContextBody(raw))
+		if line == "" || left <= 0 {
+			return false
+		}
+		norm := normalize(line)
+		if norm == "" || seenNorm[norm] || checkDedup.Has("", norm) {
+			return false
+		}
+		if len(line) > left {
+			if len(whole) > 0 && whole[0] || left < 32 {
+				return false
+			}
+			line = textfmt.ClipBytes(line, left)
+			if line == "" {
+				return false
+			}
+		}
+		seenNorm[norm] = true
+		left -= len(line)
+		entries = append(entries, prompts.RecoveryEntry{Source: source, Text: line})
+		return true
+	}
+
+	// 1. Extension prompts/projects blocks.
+	if len(extBlocks) > 0 {
+		for _, blk := range extBlocks {
+			src := "project/" + slug + "/extension"
+			if blk.Name != "" {
+				src += "/" + blk.Name
+			}
+			for _, ln := range strings.Split(strings.ReplaceAll(blk.Text, "\r\n", "\n"), "\n") {
+				ln = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ln), "- "))
+				if ln == "" {
+					continue
+				}
+				if addLine(src, ln) {
+					checkDedup.Add("", normalize(ln))
+				}
+				if left == 0 {
+					return entries, delivered
+				}
+			}
+		}
+	}
+
+	// 2. memory_sources entries bound to this project via unified memrecall.EntryProjectMatch.
+	if len(visible) == 0 || left <= 0 {
+		return entries, delivered
+	}
+	for _, entry := range ProjectHits(visible, slug, name, checkDedup, normalize) {
+		e := entry.Assistant(lang)
+		text := e.Text
+		if tail != nil {
+			text += tail(entry)
+		}
+		if addLine("project/"+slug+"/memory/"+entry.ID(), text, tail != nil) {
+			checkDedup.Add(string(e.ID), normalize(e.Text))
+			delivered = append(delivered, proto.AssistantEntry{ID: e.ID, MemoryExtension: e.MemoryExtension})
+		}
+		if left == 0 {
+			break
+		}
+	}
+	return entries, delivered
+}

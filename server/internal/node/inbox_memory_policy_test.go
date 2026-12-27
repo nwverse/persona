@@ -63,13 +63,13 @@ func TestInboxClaudeDisablesAutoMemoryAndOrdinaryKeepsIt(t *testing.T) {
 	}
 	checkMemory(t, n, "inbox-claude", baseSettings, true)
 	checkMemory(t, n, "ordinary-claude", "", false)
-	t.Run("primary writer suppresses inherited local memory", func(t *testing.T) {
+	t.Run("primary writer preserves the local index", func(t *testing.T) {
 		writer := newOneMemoryNode(t)
-		writer.setPolicy(proto.AssistantLark{PrimaryMemoryWriter: true}, time.Now())
-		checkMemory(t, writer, "ordinary-claude", baseSettings, true)
+		writer.setPolicy(proto.AssistantLark{}.WithPrimaryMemoryWriter(true), time.Now())
+		checkMemory(t, writer, "ordinary-claude", baseSettings, false)
 		writer.state.put("owner", sessionState{Cwd: writer.cwd, Origin: "user", OriginKnown: true})
-		if _, ok := writer.sessionAllowsMemoryTools("owner"); ok {
-			t.Fatal("primary writer left local memory tools available")
+		if _, ok := writer.sessionAllowsMemoryTools("owner"); !ok {
+			t.Fatal("primary writer disabled the owner index")
 		}
 		if !strings.Contains(writer.runtimeInstructionsWithTools(writer.cwd, "", false), "memory_remember") {
 			t.Fatal("first turn omitted the primary writer")

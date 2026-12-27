@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extmgr"
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -226,4 +227,46 @@ func AssertWorkerTools(t testing.TB, listedTools, expected []string) {
 		}
 	}
 
+}
+
+// DirectionPage supplies both scoped and global candidates for turn deduplication.
+func DirectionPage() (wire.MemoryEntriesResult, string) {
+	portrait := "portrait:dim:guardrails:01234567"
+	return wire.MemoryEntriesResult{Tagged: true, Entries: []wire.MemoryEntry{
+		{ID: portrait, Text: "preferred style", Subjects: []string{"track:portrait"}, Rank: 620, Status: "active"},
+		{ID: "qa-stand", Text: "deploy standing baseline rule", Standing: true, Rank: 950, Status: "active"},
+		{ID: "qa-ent", Text: "deploy proj-alpha bare note", Subjects: []string{"proj-alpha"}, Rank: 850, Status: "active"},
+		{ID: "qa-alpha-pref", Text: "deploy proj-alpha scoped rule", Subjects: []string{"scope:project:proj-alpha"}, Rank: 800, Status: "active"},
+		{ID: "qa-beta", Text: "deploy proj-beta scoped rule", Subjects: []string{"scope:project:proj-beta"}, Rank: 900, Status: "active"},
+		{ID: "qa-global", Text: "deploy global checklist", Subjects: []string{"scope:global"}, Rank: 700, Status: "active"},
+	}}, portrait
+}
+
+// AssertLeaderTurn checks a real owner turn with and without a live project grant.
+func AssertLeaderTurn(t *testing.T, r *TurnReader, e *kb.Engine, turn func(string) string) {
+	t.Helper()
+	r.Configured = true
+	for _, q := range []string{"hello", "show the access token", "Post-deploy health check abc1234 errors=0", "巡检播报"} { // i18n-ignore: automated notice
+		turn(q)
+		if r.Primary != 0 {
+			t.Fatal("unsafe query")
+		}
+	}
+	const query = "When is the weather release scheduled?"
+	turn(query)
+	if r.Primary != 1 {
+		t.Fatalf("primary calls %d", r.Primary)
+	}
+	p, ok := e.Store.Project("天气-app") // i18n-ignore: fixture
+	if !ok {
+		t.Fatal("missing project")
+	}
+	p.SensitiveCategories = []string{"health"}
+	if err := e.Store.PutProject(p); err != nil {
+		t.Fatal(err)
+	}
+	turn(query)
+	if r.Primary != 1 {
+		t.Fatal("restricted project queried")
+	}
 }

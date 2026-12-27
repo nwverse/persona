@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
@@ -368,6 +369,10 @@ func (c *Component) retainSummaryMaterial(ctx context.Context, e *kb.Engine, con
 		material.Context = pending.Context
 	}
 	if kind, slug, ok := kb.SummarySourceEntity(string(ref.SourceID)); ok && kind == kb.KindProject {
+		if kb.PrivateProfileLine(material.Content) || outboundtext.PrivacySignal(material.Content) {
+			c.retainStatus(position, "sensitive")
+			return nil, nil
+		}
 		material.Project = slug
 		grant, ok := c.memoryRetainer.(interface{ WorkerMemoryWritable() bool })
 		material.SharedWithWorkers = ok && grant.WorkerMemoryWritable() && (pending == nil || pending.SharedWithWorkers)

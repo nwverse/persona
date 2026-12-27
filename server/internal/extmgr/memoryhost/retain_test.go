@@ -57,3 +57,19 @@ func TestRetainSourceLabels(t *testing.T) {
 		}
 	}
 }
+
+func TestSharedProjectSegmentsKeepDecisionsSeparate(t *testing.T) {
+	grant := retainGrant{consumer: "writer", binding: &Binding{Contribution: "memory", OwnerID: "test-owner", Dataset: "default"}}
+	seen := map[string]bool{}
+	for _, rev := range []string{"summary", "log-first", "decision-one", "decision-two"} {
+		event, m := retainEvent(1, rev, "sample")
+		m.Ref.Kind, m.Ref.SourceID, m.Ref.Day = kbwire.SourceSummary, "project:orchard", ""
+		m.SharedWithWorkers = true
+		params := retainParams(grant, event, m)
+		segment := string(params.SourceRef.Segment)
+		if params.Visibility != "shared" || params.Project != "orchard" || params.Scope.Kind != "project" || seen[segment] {
+			t.Fatal("invalid project scope or segment collision", rev)
+		}
+		seen[segment] = true
+	}
+}

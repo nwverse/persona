@@ -27,7 +27,7 @@ const mainFactTimeout = memoryapp.MainReadTimeout
 // Match whole conversational turns only. A short name or a ticket number
 // remains useful even when it has no surrounding words.
 // i18n-ignore: matches conversational filler in the original user query.
-var factFiller = lazyre.New(`^(嗯+|哦+|啊+|在吗|嗨|哈+|好的呢|可以|没问题|明白了?|知道了|对[的啊]?|进展呢?|有进展吗|有结果吗|说说|接着说|再说说|还有吗|好[的啊吧呀]?|行|是的|收到|谢谢|你好|继续[吧呢]?|然后呢?|[这那](个|事)?呢|[咋怎]么?样了?|如何了?|还有呢?|ok(ay)?|hi|hello|thanks|continue|goon|whatnext|howisitgoing)+$`)
+var factFiller = lazyre.New(`^(嗯+|哦+|啊+|在吗|嗨|哈+|好的呢|可以|没问题|明白了?|知道了|对[的啊]?|进展呢?|有进展吗|有结果吗|说说|接着说|再说说|还有吗|好[的啊吧呀]?|行|是的|收到|谢谢|你好|继续[吧呢]?|然后呢?|[这那](个|事)?呢|[咋怎]么?样了?|如何了?|还有呢?|巡检(播报|通知|报告|结果)?|ok(ay)?|hi|hello|thanks|continue|goon|whatnext|howisitgoing)+$`)
 
 // i18n-ignore: matches credential requests in the original user query.
 var credentialTopic = lazyre.New(`密[码鑰钥碼]|秘[钥鑰]|令牌|凭[证据]|口令|私钥|助记词|验证码|pass(word|code|phrase)|(api|private|secret|access)key|(access|refresh|bearer|api|auth)token|clientsecret|recoverycode|one(timepassword|timecode)|seedphrase`)
@@ -109,6 +109,10 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 	}
 	// Conversation context stays on the hub. Never forward earlier turns.
 	version := e.Store.MutationVersion()
+	project, _ := ctx.Value(memoryProjectKey{}).(string)
+	if project != "" && (!workerProject(e, project) || e.ArchiveHidden(kb.KindProject, project)) {
+		return nil
+	}
 	deadline, _ := ctx.Deadline()
 	// Leave room for final authorization and fusion even if a reader ignores cancellation.
 	deadline = deadline.Add(-50 * time.Millisecond)
@@ -134,7 +138,7 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 		}
 	}
 	if personal {
-		out = memoryapp.FuseMainFacts(lookup, rows, out)
+		out = memoryapp.FuseMainFacts(lookup, rows, out, project)
 	}
 	if ctx.Err() != nil || version != e.Store.MutationVersion() {
 		return nil
@@ -164,6 +168,12 @@ func readMainBranch[T any](ctx context.Context, read func() []T) <-chan []T {
 
 func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchReader, query, lookup string, personal bool) []memoryapp.Entry {
 	params := wire.MemoryEntriesParams{Query: query, Layers: []string{"fact"}}
+	if project, leader := ctx.Value(memoryProjectKey{}).(string); leader {
+		params.CallerScene = wire.MemoryCallerSceneOwnerLeader
+		if project != "" {
+			params.Projects = []string{project}
+		}
+	}
 	merged, ok := recallPrimaryFacts(ctx, reader, params, personal)
 	if !ok {
 		return nil
@@ -437,7 +447,16 @@ func localDecisions(ctx context.Context, e *kb.Engine, query string) []memoryapp
 	}
 	lower := strings.ToLower(query)
 	named := func(p *kb.Project) bool { return len(p.Name) >= 3 && strings.Contains(lower, strings.ToLower(p.Name)) }
+	bound, _ := ctx.Value(memoryProjectKey{}).(string)
 	slices.SortStableFunc(projects, func(a, b *kb.Project) int {
+		if bound != "" && a.Slug != b.Slug {
+			if a.Slug == bound {
+				return -1
+			}
+			if b.Slug == bound {
+				return 1
+			}
+		}
 		if named(a) != named(b) {
 			if named(a) {
 				return -1

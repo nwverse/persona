@@ -757,3 +757,55 @@ func TestWorkerGlobalRuleNeedsSpecificObject(t *testing.T) {
 		t.Errorf("specific results=%d", len(got))
 	} // i18n-ignore: fixture
 }
+
+func TestDecisionOnlyProjectWorkerBoundary(t *testing.T) {
+	h := newHost(t)
+	h.e.Store.RecordSourceEvents = func() bool { return true }
+	p := &kb.Project{Slug: "orchard", Name: "Orchard", Status: "active"}
+	if err := h.e.Store.PutProject(p); err != nil {
+		t.Fatal(err)
+	}
+	in := kb.NewAcceptedProjectMemoryInput("sample", "", time.Now(), "Done", nil, nil)
+	in.AddDecision("Water supply", "Install drip irrigation", "Reduce waste")
+	if err := h.e.SettleAcceptedProjectMemory(p.Slug, in); err != nil {
+		t.Fatal(err)
+	}
+	allowed := func(slug string) bool { return workerSource(h.e, "project:orchard", slug) }
+	if allowed("orchard") {
+		t.Fatal("unpublished decision visible")
+	}
+	if err := h.e.Store.PublishAcceptedDecisions(p.Slug, in); err != nil {
+		t.Fatal(err)
+	}
+	if !allowed("orchard") || allowed("other") || allowed("") {
+		t.Fatal("wrong project grant")
+	}
+	p.SensitiveCategories = []string{"health"}
+	if err := h.e.Store.PutProject(p); err != nil {
+		t.Fatal(err)
+	}
+	if allowed("orchard") {
+		t.Fatal("revoked worker grant")
+	}
+}
+
+func TestApprovedGlobalRuleDefaultsShared(t *testing.T) {
+	h := newHost(t)
+	c := NewWithSync(h, workerWriter{nil, true})
+	ctx := WithWriteInspect(WithMemoryPersonal(rememberCtx(), true), func(string) ([]string, error) { return nil, nil })
+	ctx = WithGlobalRuleCheck(ctx, func(_ context.Context, text string) bool { return strings.HasPrefix(text, "Approved") })
+	for i, a := range []rememberArgs{{Text: "Approved review rule"}, {Text: "Approved private rule", Visibility: "private"}, {Text: "Personal note"}, {Text: "Approved wording", Title: "Private title"}} {
+		raw, _ := json.Marshal(a)
+		if _, err := c.Tool(ctx, "memory_remember", raw); err != nil {
+			t.Fatal(err)
+		}
+		events, err := h.e.Store.SourceEventReceipts(kbwire.EventPosition(i), 1)
+		if err != nil || len(events) != 1 {
+			t.Fatal(err)
+		}
+		doc, _, _, err := h.e.Store.ReadRememberRef(events[0].SourceRefs[0])
+		if err != nil || kb.SharedRemember(doc) != (i == 0) || len(doc.Projects) != 0 {
+			t.Fatal("wrong global visibility", i, err)
+		}
+	}
+}

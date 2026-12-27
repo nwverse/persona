@@ -26,6 +26,13 @@ const (
 
 var rememberOperationIDRe = lazyre.New(`^[A-Za-z0-9._-]{8,128}$`)
 
+type globalRuleCheckKey struct{}
+
+// WithGlobalRuleCheck binds the main owner's managed ledger, never tool-provided labels.
+func WithGlobalRuleCheck(ctx context.Context, approved func(context.Context, string) bool) context.Context {
+	return context.WithValue(ctx, globalRuleCheckKey{}, approved)
+}
+
 type rememberArgs struct {
 	Visibility  string `json:"visibility"`
 	Text        string `json:"text"`
@@ -140,7 +147,9 @@ func (c *Component) remember(ctx context.Context, e *kb.Engine, raw json.RawMess
 	}
 	// Personal notes stay private. A project binding comes only from the host.
 	// An edit without an explicit visibility never promotes a private revision.
-	if visibility == ext.MemoryShared || visibility == "" && project != "" && (!exists || kb.SharedRemember(old)) {
+	approved, _ := ctx.Value(globalRuleCheckKey{}).(func(context.Context, string) bool)
+	global := visibility == "" && project == "" && !exists && approved != nil && a.Title == rememberTitle(a.Text) && approved(ctx, a.Text)
+	if visibility == ext.MemoryShared || global || visibility == "" && project != "" && (!exists || kb.SharedRemember(old)) {
 		grant, ok := c.memorySource.(interface{ WorkerMemoryWritable() bool })
 		share := ok && grant.WorkerMemoryWritable() && kbrel.CallerFromContext(ctx) != nil && ctx.Value(memoryPersonalKey{}) == true && WriteInspectOf(ctx) != nil && len(cats) == 0 && !privateFactText(a.Text+" "+a.Title) &&
 			(project == "" || workerProject(e, project)) && (!exists || len(old.SensitiveCategories) == 0 && !kb.DocSensitive(kb.SensitivityOfItem(old)))

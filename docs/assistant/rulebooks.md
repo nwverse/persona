@@ -98,8 +98,7 @@ memory may.
 Under the direct prompt profile (`docs/assistant/assistant.md` "Prompt profiles"), a rulebook whose
 `audience.inject_snapshot` is on, whose `audience.roles` name `main` and that has no `audience.project` goes into the
 main conversation's `<persona-context>` snapshot (`assistant/rulebooks/main_rulebooks.go`), rendered like a leader's.
-The ledger and the optional local working rules both remain available when the memory extension is off, slow or
-unreachable.
+The ledger remains available even when the memory extension is unavailable.
 
 - **Who**: the main conversation on the owner's own computer. A guest's, outward-writing, side or space conversation,
   a clean scheduled round and the standard profile do not get it.
@@ -108,13 +107,6 @@ unreachable.
 - **Size**: the whole section is at most 8192 bytes. Rules go in by priority across the rulebooks, so hard lines
   (priority 90 or more) come first, and each rulebook also keeps to its `snapshot_max_bytes`. Unlike in a leader's
   context, hard lines cannot go past the size. A line says how many rules were left out.
-
-To add local working rules, keep `main-rules.md` next to the Assistant Manager's `manager.json`. The built-in Manager's
-path is `~/.persona/managers/assistant/main-rules.md`. Use UTF-8 Markdown with mode `0600` or `0400` and include only
-general instructions intended for the owner and the model in the direct main conversation. The Manager reads the
-file on each eligible turn and gives it first use of the same 8192-byte budget. The file is skipped when it is a link,
-when its body or rendered section exceeds the budget, or when it contains a recognized privacy signal or private
-profile marker.
 
 ## A read-only copy on a computer
 

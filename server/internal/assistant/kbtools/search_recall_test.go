@@ -1567,3 +1567,26 @@ func TestMainFactsIncidentLogRequiresProjectAnchor(t *testing.T) {
 		t.Fatalf("incident scope: %d results", len(got))
 	}
 }
+
+func TestLeaderFactsPassAuthenticatedProject(t *testing.T) {
+	h := newHost(t)
+	p := &kb.Project{Slug: "orchard", Name: "Orchard", Status: "active"}
+	if err := h.e.Store.PutProject(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.e.Store.PutSummary(kb.KindProject, p.Slug, "Water supply uses drip irrigation."); err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithMemoryProject(WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true), p.Slug)
+	calls := 0
+	c := NewWithSync(h, semanticReadFunc(func(params wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
+		calls++
+		if !private || params.CallerScene != wire.MemoryCallerSceneOwnerLeader || strings.Join(params.Projects, ",") != p.Slug {
+			t.Error("missing authorized leader scope")
+		}
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "a", Layer: "fact", Status: "active", SourceRef: "project:orchard", Text: "Water supply uses drip irrigation."}}}}
+	}))
+	if rows := c.MainFacts(ctx, "Water supply irrigation", nil); len(rows) == 0 || calls != 1 {
+		t.Fatalf("calls=%d rows=%d", calls, len(rows))
+	}
+}

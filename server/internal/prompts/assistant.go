@@ -76,10 +76,9 @@ type AssistantClaudeMD struct {
 
 	// WriteBoundary adds the delegation rule for a protected main conversation.
 	WriteBoundary bool
-	// AutoMemoryOff: local auto-memory is off, either by manager.json's assistant.auto_memory or because a primary
-	// memory writer owns durable remembers. The memory line changes accordingly.
+	// AutoMemoryOff reflects the owner’s local index setting.
 	AutoMemoryOff bool
-	// PrimaryMemoryWriter points lasting preferences at memory_remember while the primary engine is enabled.
+	// PrimaryMemoryWriter points durable facts at memory_remember while the primary engine is enabled.
 	PrimaryMemoryWriter bool
 
 	// CompactMode selects the optional compaction block embedded in CLAUDE.md (#32648, #42266). Default and none emit
