@@ -10,10 +10,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compaction"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/echomatch"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The assistant's live snapshot (the time, agents waiting, unread chats, today's meetings…) goes at the start of each
@@ -175,7 +175,6 @@ type contextAnswer struct {
 	Revision            int64                        `json:"revision,omitempty"` // the hub's order of its snapshots (assistantwire.ContextResult)
 	ViewErrors          string                       `json:"view_errors"`
 	Receipts            json.RawMessage              `json:"view_error_receipts"`
-	MemoryInjections    proto.TurnMemoryInjections   `json:"memory_injections,omitempty"`
 }
 
 // assistantContext asks the hub for the live snapshot (prompts.AssistantContext) and the view errors to report. The
@@ -202,8 +201,12 @@ func (n *Node) assistantContextForCwd(id, cwd, query string, clientMsgID ...stri
 	st, _ := n.state.get(id)
 	res := contextAnswer{requested: true, requestedRecoveryID: st.RecoveryPending}
 	params := map[string]any{"session_id": id, "recovery_id": st.RecoveryPending, "prepare_recovery": true}
-	if len(clientMsgID) > 0 && strings.TrimSpace(clientMsgID[0]) != "" {
-		params["client_msg_id"] = strings.TrimSpace(clientMsgID[0])
+	cid := ""
+	if len(clientMsgID) > 0 {
+		cid = strings.TrimSpace(clientMsgID[0])
+		if cid != "" {
+			params["client_msg_id"] = cid
+		}
 	}
 	if st.RecoveryPending != "" {
 		params["checkpoint"] = compaction.Recovery(n.dir, id, st.CompactProfile, st.DiscussionLedger)
@@ -220,10 +223,16 @@ func (n *Node) assistantContextForCwd(id, cwd, query string, clientMsgID ...stri
 		}
 		params["query"] = q
 	}
-	if err := n.peer.Call(ctx, "assistant.context", params, &res); err != nil {
+	var raw json.RawMessage
+	if err := n.peer.Call(ctx, "assistant.context", params, &raw); err != nil {
 		n.logger.Printf("assistant context: %v", err)
 		return contextAnswer{requested: true, requestedRecoveryID: st.RecoveryPending}
 	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		n.logger.Printf("assistant context decode: %v", err)
+		return contextAnswer{requested: true, requestedRecoveryID: st.RecoveryPending}
+	}
+	echomatch.RememberContextMemories(cid, raw)
 	if res.CompactInstructions != nil {
 		n.state.update(id, func(v *sessionState) bool {
 			if v.CompactProfile == res.CompactProfile && v.CompactInstructions == *res.CompactInstructions {

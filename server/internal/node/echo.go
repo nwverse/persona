@@ -61,9 +61,6 @@ type echoRecord struct {
 	// version reads: docs/protocol/rolling-upgrade-compatibility.md) and hands it back to a node that started again,
 	// which marks the message again without another look.
 	Withdrawn time.Time `json:"withdrawn,omitzero"`
-	// MemoryInjections holds the sanitized reference memories delivered for this send's turn, attached onto the
-	// echoed user text item so live WebSocket pushes render them without an extra request.
-	MemoryInjections proto.TurnMemoryInjections `json:"memory_injections,omitempty"`
 	// scanned: lines through this seq were looked at for it and did not fit (a line stays as it was parsed).
 	scanned     int
 	ownerSerial int
@@ -492,7 +489,6 @@ func (l *echoLog) tag(id, in string, items []proto.Item) []proto.Item {
 
 func (l *echoLog) tagIfOwned(id string, serial int, gen uint64, in string, items []proto.Item, allow func() bool) []proto.Item {
 	var tags echomatch.Bindings
-	var memByClient map[string][]proto.TurnMemoryInjection
 	l.mu.Lock()
 	if runtimeextras.ScopeStale(id, l.minGen) || (serial > 0 && gen < l.minGen[serial]) || (allow != nil && !allow()) {
 		l.mu.Unlock()
@@ -502,30 +498,9 @@ func (l *echoLog) tagIfOwned(id string, serial int, gen uint64, in string, items
 		if r.ownedBy(serial, gen) && r.foundIn(in) {
 			tags.Bind(r.Line, r.Parts, r.ClientMsgID, r.Source, r.StartInput)
 		}
-		if r.ownedBy(serial, gen) && r.ClientMsgID != "" && len(r.MemoryInjections) > 0 {
-			if memByClient == nil {
-				memByClient = make(map[string][]proto.TurnMemoryInjection)
-			}
-			memByClient[r.ClientMsgID] = r.MemoryInjections
-		}
 	}
 	l.mu.Unlock()
-	items = tags.Apply(items)
-	return echomatch.ApplyMemoryInjections(items, memByClient)
-}
-
-func (l *echoLog) setMemoryInjections(id, clientMsgID string, mem proto.TurnMemoryInjections) {
-	if id == "" || clientMsgID == "" || len(mem) == 0 {
-		return
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	for _, r := range l.recs[id] {
-		if r.ClientMsgID == clientMsgID {
-			r.MemoryInjections = mem.Clone()
-			return
-		}
-	}
+	return echomatch.ApplyRecordedMemoryInjections(tags.Apply(items))
 }
 
 // tagReadOnly applies already-bound echo metadata without mutating Line/scanned or emitting session.echo.

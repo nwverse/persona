@@ -1,7 +1,9 @@
 package echomatch
 
 import (
+	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -67,5 +69,29 @@ func TestApplyMemoryInjections(t *testing.T) {
 	}
 	if len(page[1].MemoryInjections) != 0 {
 		t.Fatal("mutated input slice")
+	}
+}
+
+func TestRecordedTurnMemoriesStoreAndOverlay(t *testing.T) {
+	var st turnMemoryStore
+	now := time.Now()
+	st.rememberContext("c-live", json.RawMessage(`{"text":"snap","memory_injections":[{"summary":"Use targeted tests","source":"local_kb"}]}`), now)
+
+	page := []proto.Item{
+		{ID: "u1#0", Role: "user", Kind: proto.KindText, ClientMsgID: "c-live", Text: "status?"},
+		{ID: "a1#0", Role: "assistant", Kind: proto.KindText, Text: "ok"},
+	}
+	got := st.apply(page, now.Add(time.Second))
+	if len(got[0].MemoryInjections) != 1 || got[0].MemoryInjections[0].Summary != "Use targeted tests" || got[0].MemoryInjections[0].Source != proto.MemoryInjectionSourceLocalKB {
+		t.Fatalf("unexpected overlaid memories: %+v", got[0].MemoryInjections)
+	}
+	if len(page[0].MemoryInjections) != 0 {
+		t.Fatal("mutated input slice")
+	}
+	// Empty re-read clears stale memories for that client_msg_id.
+	st.rememberContext("c-live", json.RawMessage(`{"text":"snap"}`), now.Add(2*time.Second))
+	cleared := st.apply(page, now.Add(3*time.Second))
+	if &cleared[0] != &page[0] || len(cleared[0].MemoryInjections) != 0 {
+		t.Fatalf("expected cleared entry to leave page untouched: %+v", cleared[0].MemoryInjections)
 	}
 }

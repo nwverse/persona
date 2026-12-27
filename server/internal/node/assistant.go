@@ -2084,14 +2084,6 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			answer = n.assistantContextForCwd(id, cwd, text, clientID)
 		}
 		live, commit = n.turnContext(id, answer)
-		if len(answer.MemoryInjections) > 0 && clientID != "" {
-			prevCommit := commit
-			memInjections := answer.MemoryInjections
-			commit = func() {
-				prevCommit()
-				n.echoes.setMemoryInjections(id, clientID, memInjections)
-			}
-		}
 		text, commit = p.supervisionInput(text, ctx.Value(supervisionDeliveryKey{}) == true && recovery == nil, commit)
 		if len(stoppedBackgroundTasks) > 0 {
 			stoppedNote = prompts.RenderAssistantStoppedTasks(prompts.AssistantStoppedTasks{

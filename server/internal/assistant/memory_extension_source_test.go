@@ -825,8 +825,7 @@ func TestLongContextOffAndSharedDeadline(t *testing.T) {
 	s.ext = r
 	s.setMemorySources(r)
 	turn := func(id string, direct bool) string {
-		text, _ := s.longContext(ctx, ContextParams{MachineID: "qa-machine", SessionID: id, Query: "deliver"}, "fixed snapshot", memrecall.NewTurnDedup(), direct, true)
-		return text
+		return s.longContext(ctx, ContextParams{MachineID: "qa-machine", SessionID: id, Query: "deliver"}, "fixed snapshot", memrecall.NewTurnDedup(), direct, true)
 	}
 	if turn("qa-main", true) != "fixed snapshot" || turn("qa-main", false) != "fixed snapshot" || turn("qa-lead", false) != "fixed snapshot" {
 		t.Fatal("disabled context changed")
@@ -853,7 +852,6 @@ func TestLeaderDynamicTurn(t *testing.T) {
 	s.ext = r
 	s.setMemorySources(r)
 	kbtoolstest.AssertLeaderTurn(t, r, kbEng(t, s), func(q string) string {
-		text, _ := s.longContext(t.Context(), ContextParams{MachineID: "server", SessionID: "conv_lead", Query: q}, "", memrecall.NewTurnDedup(), true, true)
-		return text
+		return s.longContext(t.Context(), ContextParams{MachineID: "server", SessionID: "conv_lead", Query: q}, "", memrecall.NewTurnDedup(), true, true)
 	})
 }

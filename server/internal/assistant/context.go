@@ -114,7 +114,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 			return s.tierLookup(ctx, p.MachineID, p.SessionID, background)
 		})
 		contextbudget.Step(ctx, "memory")
-		snapshot, injectedMemories = s.longContext(ctx, p, snapshot, dedup, direct || leaderDirect, !background && mainKnown)
+		snapshot = s.longContext(ctx, p, snapshot, dedup, direct || leaderDirect, !background && mainKnown, &injectedMemories)
 	}
 	s.beginRecallTurn(ctx, p, dedup)
 	contextbudget.Step(ctx, "directions")
@@ -782,7 +782,7 @@ func (s *Service) taskConversationContext(ctx context.Context, p ContextParams) 
 
 // longContext composes the main and direction profiles in delivery order.
 // Keep local sections outside the provider deadline, even after a timeout.
-func (s *Service) longContext(ctx context.Context, p ContextParams, snapshot string, dedup *memrecall.TurnDedup, direct, foreground bool) (string, []proto.TurnMemoryInjection) {
+func (s *Service) longContext(ctx context.Context, p ContextParams, snapshot string, dedup *memrecall.TurnDedup, direct, foreground bool, injectedOut ...*[]proto.TurnMemoryInjection) string {
 	machine, session := p.MachineID, p.SessionID
 	personal := s.canReadPersonalMemory(ctx, machine, session)
 	dynamic := personal && foreground && p.Query != "" && memoryapp.SceneConfigured(s.memoryExtension) && (s.isMain(ctx, session) || s.supervisionRoleOf(ctx, session).IsLeader())
@@ -808,13 +808,14 @@ func (s *Service) longContext(ctx context.Context, p ContextParams, snapshot str
 			add(s.topics().Section(ctx, machine, session, ""))
 		}
 	}
-	var injected []proto.TurnMemoryInjection
 	if dynamic && readCtx.Err() == nil {
-		var section string
-		section, injected = s.mainFactsSection(readCtx, p, snapshot, dedup)
+		section, injected := s.mainFactsSection(readCtx, p, snapshot, dedup)
 		add(section)
+		if len(injectedOut) > 0 && injectedOut[0] != nil {
+			*injectedOut[0] = injected
+		}
 	}
-	return snapshot, injected
+	return snapshot
 }
 
 func (s *Service) mainFactsSection(ctx context.Context, p ContextParams, snapshot string, dedup *memrecall.TurnDedup) (string, []proto.TurnMemoryInjection) {
