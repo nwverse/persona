@@ -407,11 +407,10 @@ export function SidebarPagesEditor({
                   const isPending = pendingOmissionKeys.has(page.k);
                   const omittedEntry = sharedOmittedByKey.get(page.k);
                   const isOmitted = Boolean(omittedEntry);
-                  const canToggleHide = isBuiltInSidebarPage(page.k) || sidebarVisibilitySupported;
                   const canDrag = !isOmitted;
                   const rowChoices = [
                     ...navGroupOptions,
-                    ...(isOmitted || (canToggleHide && !isProtected)
+                    ...(isOmitted || ((sidebarVisibilitySupported || isBuiltInSidebarPage(page.k)) && !isProtected)
                       ? [{ id: OMITTED_DESTINATION, label: t("settings-ui-layout.nav_dest_omit") }]
                       : []),
                   ];
@@ -551,7 +550,7 @@ export function SidebarPagesEditor({
                                 <Icon name="lock" size={11} />
                                 <span>{t("settings-ui-layout.nav_protected_short")}</span>
                               </span>
-                            ) : canToggleHide ? (
+                            ) : sidebarVisibilitySupported ? (
                               <button
                                 type="button"
                                 className="uil-nav-omit-btn"

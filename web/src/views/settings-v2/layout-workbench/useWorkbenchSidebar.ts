@@ -200,10 +200,9 @@ export function useWorkbenchSidebar(sidebarPrefs: SidebarPrefs, applyLocalEdit: 
   const sharedOmittedEntries = useMemo<HiddenNavEntry[]>(() => {
     // Unchosen Core candidates and default-hidden built-in pages not opted into `sidebar_enabled`
     // appear as hidden in-place rows so users can enable them directly.
-    const unchosen = purePages.filter(
-      (p) =>
-        (!sidebarPageEnabled(p, sidebarPrefs) || (isBuiltInSidebarPage(p.k) && !effectiveEnabledPages.has(p.k))) &&
-        !projectedSharedOmitted.has(p.k),
+    const unchosen = purePages.filter((p) => !sidebarPageEnabled(p, sidebarPrefs) && !combinedHiddenPages.has(p.k));
+    const defaultHiddenBuiltIns = purePages.filter(
+      (p) => sidebarPageEnabled(p, sidebarPrefs) && isBuiltInSidebarPage(p.k) && !effectiveEnabledPages.has(p.k) && !projectedSharedOmitted.has(p.k),
     );
     const orderedKeys: string[] = [];
     const seen = new Set<string>();
@@ -227,12 +226,12 @@ export function useWorkbenchSidebar(sidebarPrefs: SidebarPrefs, applyLocalEdit: 
         ...(page ? {} : { dormant: true }),
       };
     });
-    for (const page of unchosen) {
+    for (const page of [...defaultHiddenBuiltIns, ...unchosen]) {
       const dest = destinationOfIn(unmaskedArrangement, page.k);
       entries.push({ page, source: "default", returnDestination: dest.id, returnLabel: dest.label });
     }
     return entries;
-  }, [canonicalLocalHidden, pagesByKey, projectedSharedOmitted, unmaskedArrangement, purePages, sidebarPrefs, effectiveEnabledPages]);
+  }, [canonicalLocalHidden, combinedHiddenPages, pagesByKey, projectedSharedOmitted, unmaskedArrangement, purePages, sidebarPrefs, effectiveEnabledPages]);
 
   // In-place editor arrangement: keeps Hub-synced omitted pages (and unchosen/dormant entries)
   // in their true group and order position so hiding/restoring never jumps rows to a bottom section,

@@ -223,8 +223,9 @@ export function toggleNavPageHidden(key: string, currentlyHidden?: boolean) {
   setNavPageHidden(key, !isHidden);
 }
 
-export function restoreHiddenNavPages(keys: readonly string[]) {
+export function restoreHiddenNavPages(keys: readonly string[], enabledKeys?: readonly string[]) {
   saveHiddenNavPages(keys);
+  if (enabledKeys !== undefined) saveLocalEnabledNavPages(enabledKeys);
 }
 
 export function resetHiddenNavPages(): string[] {

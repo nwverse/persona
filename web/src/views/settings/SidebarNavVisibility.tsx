@@ -12,7 +12,6 @@ import {
   resetHiddenNavPages,
   resetLocalEnabledNavPages,
   restoreHiddenNavPages,
-  restoreLocalEnabledNavPages,
   setLocalEnabledNavPage,
   toggleNavPageHidden,
 } from "../../lib/sidebar-display";
@@ -50,12 +49,14 @@ function PageCheck({ page, shown, pending, onToggle }: { page: NavPage; shown: b
 }
 
 export function SidebarNavVisibilityGroup() {
-  const { all, hiddenNavPages: hidden, enabledBuiltInPages: enabledBuiltIns, syncedVisibility, syncedVisibilityV2 } = useNavPages();
+  const { all, hiddenNavPages: rawHidden, enabledBuiltInPages: enabledBuiltIns, syncedVisibility, syncedVisibilityV2 } = useNavPages();
   const [pending, setPending] = useState(false);
   const scope = feedCacheScope();
   const prefs = useSidebarPrefs();
   const builtIn = all.filter((p) => isBuiltInSidebarPage(p.k));
   const extensions = all.filter((p) => !isBuiltInSidebarPage(p.k));
+  const extensionOmitted = [...rawHidden].filter((k) => !isBuiltInSidebarPage(k));
+  const hidden = new Set([...enabledBuiltIns, ...extensionOmitted]);
 
   const saveOmit = async (keys: string[], hide: boolean) => {
     setPending(true);
@@ -98,18 +99,18 @@ export function SidebarNavVisibilityGroup() {
   const renderPage = (page: NavPage) => {
     const builtInPage = isBuiltInSidebarPage(page.k);
     const eligible = sidebarPageEnabled(page, prefs);
-    const shown = eligible && isSidebarPageVisible(page.k, enabledBuiltIns, hidden);
+    const shown = eligible && isSidebarPageVisible(page.k, enabledBuiltIns, rawHidden);
     const toggle = async () => {
       if (builtInPage) {
         const nextShown = !shown;
         if (syncedVisibilityV2) {
           if (!await saveEnabled([page.k], nextShown) || scope !== feedCacheScope()) return;
-          if (nextShown && hidden.has(page.k) && syncedVisibility) {
+          if (nextShown && rawHidden.has(page.k) && syncedVisibility) {
             if (!await saveOmit([page.k], false) || scope !== feedCacheScope()) return;
           }
         } else {
           setLocalEnabledNavPage(page.k, nextShown);
-          if (nextShown && hidden.has(page.k)) {
+          if (nextShown && rawHidden.has(page.k)) {
             if (syncedVisibility) {
               if (!await saveOmit([page.k], false) || scope !== feedCacheScope()) return;
             } else {
@@ -123,7 +124,7 @@ export function SidebarNavVisibilityGroup() {
         }
         return;
       }
-      if (eligible || hidden.has(page.k)) {
+      if (eligible || rawHidden.has(page.k)) {
         if (syncedVisibility) {
           if (!await saveOmit([page.k], shown) || scope !== feedCacheScope()) return;
         } else toggleNavPageHidden(page.k, !shown);
@@ -133,46 +134,36 @@ export function SidebarNavVisibilityGroup() {
     return <PageCheck key={page.k} page={page} shown={shown} pending={pending} onToggle={toggle} />;
   };
 
-  const extensionOmitted = [...hidden].filter((k) => !isBuiltInSidebarPage(k));
-  const hasCustomVisibility = enabledBuiltIns.size > 0 || extensionOmitted.length > 0;
-
   const reset = async () => {
     const beforeEnabled = [...enabledBuiltIns];
-    const beforeHidden = [...hidden];
-    if (syncedVisibilityV2 || syncedVisibility) {
-      setPending(true);
-      try {
-        const change: { sidebar_enabled?: string[]; sidebar_omitted?: string[] } = {};
-        if (syncedVisibilityV2 && beforeEnabled.length > 0) change.sidebar_enabled = [];
-        if (syncedVisibility && beforeHidden.length > 0) change.sidebar_omitted = [];
-        if (Object.keys(change).length > 0) {
-          const result = scope === feedCacheScope() && await putSidebarVisibility(change);
+    const before = syncedVisibility ? [...rawHidden] : resetHiddenNavPages();
+    const save = async (keys: string[], restore: boolean) => {
+      if (syncedVisibilityV2 && beforeEnabled.length > 0) {
+        setPending(true);
+        try {
+          const result = scope === feedCacheScope() && await putSidebarVisibility({
+            sidebar_enabled: restore ? beforeEnabled : [],
+            ...(keys.length > 0 ? { sidebar_omitted: restore ? keys : [] } : {}),
+          });
           if (result !== "saved") {
             toast(t("sidebar-display.save_failed"), "error");
-            return;
+            return false;
           }
+          return true;
+        } catch {
+          toast(t("sidebar-display.save_failed"), "error");
+          return false;
+        } finally {
+          setPending(false);
         }
-      } catch {
-        toast(t("sidebar-display.save_failed"), "error");
-        return;
-      } finally {
-        setPending(false);
       }
-    }
+      return saveOmit(keys, restore);
+    };
+    if (syncedVisibility && !await save(before, false)) return;
     if (!syncedVisibilityV2) resetLocalEnabledNavPages();
-    if (!syncedVisibility) resetHiddenNavPages();
     toast(t("sidebar-display.nav_reset_done"), "info", {
       label: t("sidebar-display.undo"),
-      run: () => {
-        if (syncedVisibilityV2 || syncedVisibility) {
-          const restore: { sidebar_enabled?: string[]; sidebar_omitted?: string[] } = {};
-          if (syncedVisibilityV2 && beforeEnabled.length > 0) restore.sidebar_enabled = beforeEnabled;
-          if (syncedVisibility && beforeHidden.length > 0) restore.sidebar_omitted = beforeHidden;
-          if (Object.keys(restore).length > 0) void putSidebarVisibility(restore);
-        }
-        if (!syncedVisibilityV2) restoreLocalEnabledNavPages(beforeEnabled);
-        if (!syncedVisibility) restoreHiddenNavPages(beforeHidden);
-      },
+      run: () => syncedVisibility ? void save(before, true) : restoreHiddenNavPages(before, beforeEnabled),
     });
   };
 
@@ -180,7 +171,7 @@ export function SidebarNavVisibilityGroup() {
     <Group
       anchor="sidebar-visibility"
       title={t("sidebar-display.nav_header")}
-      right={hasCustomVisibility ? <Button tone="quiet" disabled={pending} onClick={reset} className="-mb-1 h-6 px-2 text-submeta">{t("sidebar-display.reset")}</Button> : undefined}
+      right={hidden.size > 0 ? <Button tone="quiet" disabled={pending} onClick={reset} className="-mb-1 h-6 px-2 text-submeta">{t("sidebar-display.reset")}</Button> : undefined}
     >
       {builtIn.map(renderPage)}
       {extensions.length > 0 && (

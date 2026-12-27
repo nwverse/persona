@@ -223,43 +223,37 @@ export function PreviewSidebar({
 
   const handlePreviewRestoreNav = async (entry: PreviewHiddenNavEntry) => {
     const key = entry.page.k;
-    if (isBuiltInSidebarPage(key) && !effectiveEnabledPages.has(key)) {
-      if (sidebarVisibilityV2Supported) {
-        setRestorePending(key, true);
-        try {
-          const res = await patchSidebarEnabled("enable_page", key);
-          if (res === "unsupported") {
-            toast(t("settings-ui-layout.nav_omit_error_unsupported"), "info");
-            return;
-          }
-          if (sharedOmittedPages.has(key) && sidebarVisibilitySupported) {
-            await patchSidebarVisibility("restore_page", key);
-          }
-          toast(t("settings-ui-layout.nav_restored_done", { name: entry.page.label }), "ok");
-        } catch (err) {
-          const serverMsg = err instanceof ApiError && typeof err.body?.error === "string" ? err.body.error.trim() : "";
-          toast(serverMsg || t("settings-ui-layout.nav_omit_error_generic"), "error");
-        } finally {
-          setRestorePending(key, false);
-        }
-        return;
-      }
-      setLocalEnabledNavPage(key, true);
-      if (localHiddenPages.has(key)) clearLocalPageKey(key);
-      toast(t("settings-ui-layout.nav_local_restore_page_done", { name: entry.page.label }), "ok", {
-        label: t("settings-ui-layout.nav_local_clear_undo"),
-        run: () => setLocalEnabledNavPage(key, false),
-      });
-      return;
-    }
+    const builtInDefaultHidden = isBuiltInSidebarPage(key) && !effectiveEnabledPages.has(key);
     if (entry.source === "local" || (entry.source === "both" && !sidebarVisibilitySupported)) {
       const cleared = clearLocalPageKey(key);
+      if (builtInDefaultHidden) setLocalEnabledNavPage(key, true);
       toast(t("settings-ui-layout.nav_local_restore_page_done", { name: entry.page.label }), "ok", {
         label: t("settings-ui-layout.nav_local_clear_undo"),
         run: () => {
+          if (builtInDefaultHidden) setLocalEnabledNavPage(key, false);
           for (const raw of cleared) setNavPageHidden(raw, true);
         },
       });
+      return;
+    }
+    if (builtInDefaultHidden && sidebarVisibilityV2Supported) {
+      setRestorePending(key, true);
+      try {
+        const res = await patchSidebarEnabled("enable_page", key);
+        if (res === "unsupported") {
+          toast(t("settings-ui-layout.nav_omit_error_unsupported"), "info");
+          return;
+        }
+        if (sharedOmittedPages.has(key) && sidebarVisibilitySupported) {
+          await patchSidebarVisibility("restore_page", key);
+        }
+        toast(t("settings-ui-layout.nav_restored_done", { name: entry.page.label }), "ok");
+      } catch (err) {
+        const serverMsg = err instanceof ApiError && typeof err.body?.error === "string" ? err.body.error.trim() : "";
+        toast(serverMsg || t("settings-ui-layout.nav_omit_error_generic"), "error");
+      } finally {
+        setRestorePending(key, false);
+      }
       return;
     }
     if (!sidebarVisibilitySupported) return;
