@@ -131,8 +131,7 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 	if role != "" && role != roleFull {
 		snapshot, err = build(ctx)
 	} else {
-		source := s.todoListSource(ctx).WithTaskChanges(s.trevision.writes.Load(), moves)
-		snapshot, pinnedToken, pin, err = s.todoListResponses.tasks.ReadOrCursor(ctx, source, page.CursorSnapshot(), page.BaseCacheKey(),
+		snapshot, pinnedToken, pin, err = s.todoListResponses.tasks.ReadOrCursor(ctx, s.todoListSource(ctx).WithTaskChanges(s.trevision.writes.Load(), moves), page.CursorSnapshot(), page.BaseCacheKey(),
 			func(snap routes.ListSnapshot) bool { return !page.NeedsColdDetails() || snap.HasFullNotes() },
 			routes.ListSnapshot.DedupKey, routes.ListSnapshot.SizeBytes, build)
 	}
