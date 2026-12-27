@@ -1373,6 +1373,7 @@ web web/src/pages/direction-outline core
 web web/src/pages/related-tasks core
 web web/src/pages/rewind core
 web web/src/pages/staged-new-agent core
+web web/src/pages/workspace-project-groups core
 web web/src/sharing core
 web web/src/showcase core
 web web/src/showcase/images core
