@@ -15,30 +15,44 @@ import (
 	"unicode"
 
 	"github.com/nwverse/persona-extensions/extensions/whatsapp/internal/connector"
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
 )
 
 // TestInboxReplySingleflightProperty exercises the two-phase inbox reply deduplication
 // protocol under seeded sequential and concurrent workloads with anti-vacuity gates.
 func TestInboxReplySingleflightProperty(t *testing.T) {
 	var (
-		distinctOverlaps   atomic.Int64
-		coalescedWaiters   atomic.Int64
-		mismatchErrors     atomic.Int64
-		cancelledWaiters   atomic.Int64
-		failedRetrySuccess atomic.Int64
-		panicRecoveries    atomic.Int64
-		accountCacheClears atomic.Int64
+		distinctOverlaps    atomic.Int64
+		coalescedWaiters    atomic.Int64
+		mismatchErrors      atomic.Int64
+		cancelledWaiters    atomic.Int64
+		failedRetrySuccess  atomic.Int64
+		panicRecoveries     atomic.Int64
+		accountCacheClears  atomic.Int64
+		crossGenSamePayload atomic.Int64
+		crossGenDiffPayload atomic.Int64
+		crossGenOldErrors   atomic.Int64
+		crossGenOldPanics   atomic.Int64
+		postGenLogoutBlocks atomic.Int64
+		postGenSwitchBlocks atomic.Int64
 	)
 
 	const numSeeds = 5
-	const roundsPerSeed = 10
+	const roundsPerSeed = 24
 
 	for seed := uint64(1); seed <= numSeeds; seed++ {
 		rng := rand.New(rand.NewPCG(seed, seed^0xa5a5a5a5a5a5a5a5))
-		conn, be, _, _ := setupSeededConn(t, DefaultConfig())
+		conn, be, st, _ := setupSeededConn(t, DefaultConfig())
+		acctSeq := 0
 
 		for round := range roundsPerSeed {
-			mode := rng.IntN(5)
+			mode := rng.IntN(7)
 			cidA := fmt.Sprintf("s%d-r%d-a", seed, round)
 			cidB := fmt.Sprintf("s%d-r%d-b", seed, round)
 
@@ -243,6 +257,227 @@ func TestInboxReplySingleflightProperty(t *testing.T) {
 					t.Fatalf("reply after clearSessionCaches failed: %v", err)
 				}
 				accountCacheClears.Add(1)
+
+			case 5:
+				// In-flight reply across account generation switch: old SendText stays blocked while
+				// clearSessionCaches advances replyGen; new generation sends with the same ClientID
+				// (same or different payload), and old completion (success/error/panic) must neither
+				// coalesce with, reject, delete, nor pollute the new generation.
+				samePayload := rng.IntN(2) == 0
+				oldOutcome := rng.IntN(3) // 0=success, 1=error, 2=panic
+				oldEntered := make(chan struct{})
+				oldRelease := make(chan struct{})
+				newEntered := make(chan struct{})
+				newRelease := make(chan struct{})
+				waiterQueued := make(chan struct{}, 1)
+				var calls atomic.Int32
+				be.mu.Lock()
+				be.onSendTextWith = func(_, _, _ string, _ *Message) (SendReceipt, error) {
+					n := calls.Add(1)
+					if n == 1 {
+						close(oldEntered)
+						<-oldRelease
+						switch oldOutcome {
+						case 1:
+							return SendReceipt{}, errors.New("old gen transport failed")
+						case 2:
+							panic("old gen send panic")
+						default:
+							return SendReceipt{ID: "OLD-" + cidA, At: conn.now()}, nil
+						}
+					}
+					if n == 2 {
+						close(newEntered)
+						<-newRelease
+						return SendReceipt{ID: "NEW-" + cidA, At: conn.now()}, nil
+					}
+					return SendReceipt{ID: "EXTRA-" + cidA, At: conn.now()}, nil
+				}
+				be.mu.Unlock()
+				conn.replyMu.Lock()
+				conn.onReplyWait = func() { waiterQueued <- struct{}{} }
+				conn.replyMu.Unlock()
+
+				oldBody := "gen-old-" + cidA
+				newBody := oldBody
+				if !samePayload {
+					newBody = "gen-new-" + cidA
+				}
+				oldReq := connector.InboxReply{Thread: "12025550101@s.whatsapp.net", Text: oldBody, ClientID: cidA}
+				newReq := connector.InboxReply{Thread: "12025550101@s.whatsapp.net", Text: newBody, ClientID: cidA}
+
+				oldDone := make(chan error, 1)
+				go func() {
+					defer func() {
+						if r := recover(); r != nil {
+							oldDone <- errReplyAborted
+						}
+					}()
+					oldDone <- conn.Reply(context.Background(), oldReq)
+				}()
+				<-oldEntered
+
+				conn.clearSessionCaches()
+
+				newLeaderErr := make(chan error, 1)
+				go func() { newLeaderErr <- conn.Reply(context.Background(), newReq) }()
+
+				select {
+				case <-newEntered:
+				case err := <-newLeaderErr:
+					close(oldRelease)
+					<-oldDone
+					conn.replyMu.Lock()
+					conn.onReplyWait = nil
+					conn.replyMu.Unlock()
+					t.Fatalf("seed=%d round=%d samePayload=%v: new generation Reply failed before sending: %v", seed, round, samePayload, err)
+				case <-time.After(2 * time.Second):
+					close(oldRelease)
+					close(newRelease)
+					<-oldDone
+					conn.replyMu.Lock()
+					conn.onReplyWait = nil
+					conn.replyMu.Unlock()
+					t.Fatalf("seed=%d round=%d samePayload=%v: new generation Reply coalesced onto old in-flight call", seed, round, samePayload)
+				}
+
+				// Finish old generation while new generation is still in flight.
+				close(oldRelease)
+				gotOldErr := <-oldDone
+				switch oldOutcome {
+				case 0:
+					if gotOldErr != nil {
+						close(newRelease)
+						t.Fatalf("old success returned unexpected err: %v", gotOldErr)
+					}
+				case 1:
+					if gotOldErr == nil {
+						close(newRelease)
+						t.Fatal("old error returned nil")
+					}
+					crossGenOldErrors.Add(1)
+				case 2:
+					if !errors.Is(gotOldErr, errReplyAborted) {
+						close(newRelease)
+						t.Fatalf("old panic returned %v, want errReplyAborted", gotOldErr)
+					}
+					crossGenOldPanics.Add(1)
+				}
+
+				// New-generation duplicate waiter must still coalesce onto newLeader.
+				newWaiterErr := make(chan error, 1)
+				go func() { newWaiterErr <- conn.Reply(context.Background(), newReq) }()
+				select {
+				case <-waiterQueued:
+				case <-time.After(2 * time.Second):
+					close(newRelease)
+					t.Fatalf("seed=%d round=%d: new-generation waiter did not coalesce after old cleanup", seed, round)
+				}
+
+				close(newRelease)
+				if err := <-newLeaderErr; err != nil {
+					t.Fatalf("new leader Reply: %v", err)
+				}
+				if err := <-newWaiterErr; err != nil {
+					t.Fatalf("new waiter Reply: %v", err)
+				}
+				conn.replyMu.Lock()
+				conn.onReplyWait = nil
+				conn.replyMu.Unlock()
+
+				if calls.Load() != 2 {
+					t.Fatalf("seed=%d round=%d: cross-gen calls = %d, want 2", seed, round, calls.Load())
+				}
+				// Verify new generation cache holds newReq (not polluted by oldReq).
+				if err := conn.Reply(context.Background(), newReq); err != nil {
+					t.Fatalf("seed=%d round=%d: post-switch dedup retry failed: %v", seed, round, err)
+				}
+				if calls.Load() != 2 {
+					t.Fatalf("seed=%d round=%d: post-switch dedup retry sent again (calls=%d)", seed, round, calls.Load())
+				}
+				if samePayload {
+					crossGenSamePayload.Add(1)
+				} else {
+					if err := conn.Reply(context.Background(), oldReq); !errors.Is(err, errReplyClientMismatch) {
+						t.Fatalf("seed=%d round=%d: old payload after new completion got %v, want mismatch", seed, round, err)
+					}
+					crossGenDiffPayload.Add(1)
+				}
+
+			case 6:
+				// Post-sameGen / pre-recordSentMessage TOCTOU window: pause Reply right after
+				// replyMu unlock and run full Logout or switchAccount before releasing store write.
+				useLogout := rng.IntN(2) == 0
+				withCID := rng.IntN(2) == 0
+				staleID := fmt.Sprintf("STALE-%d-%d", seed, round)
+				hookEntered := make(chan struct{})
+				hookRelease := make(chan struct{})
+				be.mu.Lock()
+				be.onSendTextWith = func(_, _, _ string, _ *Message) (SendReceipt, error) {
+					return SendReceipt{ID: staleID, At: conn.now()}, nil
+				}
+				be.mu.Unlock()
+				conn.replyMu.Lock()
+				conn.onBeforeReplyRecord = func() {
+					close(hookEntered)
+					<-hookRelease
+				}
+				conn.replyMu.Unlock()
+
+				req := connector.InboxReply{Thread: "12025550101@s.whatsapp.net", Text: "post-gen-stale"}
+				if withCID {
+					req.ClientID = cidA
+				}
+				replyErr := make(chan error, 1)
+				go func() { replyErr <- conn.Reply(context.Background(), req) }()
+				<-hookEntered
+
+				acctSeq++
+				nextAcct := fmt.Sprintf("1202555%04d@s.whatsapp.net", 2000+acctSeq)
+				if useLogout {
+					if err := conn.Logout(context.Background()); err != nil {
+						close(hookRelease)
+						<-replyErr
+						t.Fatalf("seed=%d round=%d: Logout: %v", seed, round, err)
+					}
+				} else {
+					conn.switchAccount(nextAcct, "")
+					conn.mu.Lock()
+					conn.selfJID = nextAcct
+					conn.mu.Unlock()
+				}
+				close(hookRelease)
+				if err := <-replyErr; err != nil {
+					t.Fatalf("seed=%d round=%d: Reply: %v", seed, round, err)
+				}
+				conn.replyMu.Lock()
+				conn.onBeforeReplyRecord = nil
+				conn.replyMu.Unlock()
+
+				if _, ok, err := st.GetMessage("12025550101@s.whatsapp.net", staleID); err != nil || ok {
+					t.Fatalf("seed=%d round=%d useLogout=%v: stale reply %s wrote into cleaned store (ok=%v err=%v)", seed, round, useLogout, staleID, ok, err)
+				}
+				chats, _, err := st.ListChats(10, false, true, "all")
+				if err != nil {
+					t.Fatalf("seed=%d round=%d: ListChats: %v", seed, round, err)
+				}
+				if len(chats) != 0 {
+					t.Fatalf("seed=%d round=%d useLogout=%v: stale reply resurrected %d chat(s)", seed, round, useLogout, len(chats))
+				}
+				if useLogout {
+					postGenLogoutBlocks.Add(1)
+					be.mu.Lock()
+					be.hasSession = true
+					be.connected = true
+					be.jid = nextAcct
+					be.account = "Reconnected"
+					be.mu.Unlock()
+					conn.mu.Lock()
+					conn.selfJID = nextAcct
+					conn.mu.Unlock()
+				} else {
+					postGenSwitchBlocks.Add(1)
+				}
 			}
 
 			conn.replyMu.Lock()
@@ -282,10 +517,14 @@ func TestInboxReplySingleflightProperty(t *testing.T) {
 
 	if distinctOverlaps.Load() < 3 || coalescedWaiters.Load() < 3 || mismatchErrors.Load() < 3 ||
 		cancelledWaiters.Load() < 3 || failedRetrySuccess.Load() < 3 || panicRecoveries.Load() < 3 ||
-		accountCacheClears.Load() < 3 {
-		t.Fatalf("anti-vacuity failure: distinct=%d coalesced=%d mismatch=%d cancelled=%d failedRetry=%d panic=%d clear=%d",
+		accountCacheClears.Load() < 3 || crossGenSamePayload.Load() < 2 || crossGenDiffPayload.Load() < 2 ||
+		crossGenOldErrors.Load() < 2 || crossGenOldPanics.Load() < 2 ||
+		postGenLogoutBlocks.Load() < 2 || postGenSwitchBlocks.Load() < 2 {
+		t.Fatalf("anti-vacuity failure: distinct=%d coalesced=%d mismatch=%d cancelled=%d failedRetry=%d panic=%d clear=%d crossGenSame=%d crossGenDiff=%d crossGenOldErr=%d crossGenOldPanic=%d postGenLogout=%d postGenSwitch=%d",
 			distinctOverlaps.Load(), coalescedWaiters.Load(), mismatchErrors.Load(),
-			cancelledWaiters.Load(), failedRetrySuccess.Load(), panicRecoveries.Load(), accountCacheClears.Load())
+			cancelledWaiters.Load(), failedRetrySuccess.Load(), panicRecoveries.Load(), accountCacheClears.Load(),
+			crossGenSamePayload.Load(), crossGenDiffPayload.Load(), crossGenOldErrors.Load(), crossGenOldPanics.Load(),
+			postGenLogoutBlocks.Load(), postGenSwitchBlocks.Load())
 	}
 }
 
@@ -454,15 +693,19 @@ func (g *gatedLoginBackend) StartLogin(ctx context.Context) (LoginSession, error
 
 // TestConnLifecycleGenerationProperty tests session generation fencing and login
 // cancellation invariants across seeded sequences of connect, logout, remote logout,
-// login races, and stale callbacks, with anti-vacuity gates.
+// account switch, concurrent backend history-sync/LID-canonicalize, login races,
+// and stale callbacks, with anti-vacuity gates.
 func TestConnLifecycleGenerationProperty(t *testing.T) {
 	var (
-		connectEvents     int
-		localLogouts      int
-		remoteLogouts     int
-		staleDropped      int
-		supersededLogins  int
-		closedStreamFails int
+		connectEvents         int
+		localLogouts          int
+		remoteLogouts         int
+		staleDropped          int
+		supersededLogins      int
+		closedStreamFails     int
+		historySyncFenced     int
+		canonicalizeLIDFenced int
+		activeBackendWrites   int
 	)
 
 	ctx := context.Background()
@@ -471,11 +714,13 @@ func TestConnLifecycleGenerationProperty(t *testing.T) {
 		conn, be, st, now := setupSeededConn(t, DefaultConfig())
 		gbe := &gatedLoginBackend{fakeBackend: be}
 		conn.backend = gbe
+		wc := &waClient{store: st}
 		var staleCBs []BackendCallbacks
 		signedIn := true
+		acctCounter := 0
 
-		for step := range 25 {
-			op := rng.IntN(6)
+		for step := range 36 {
+			op := rng.IntN(8)
 			switch op {
 			case 0:
 				// Fresh connection for current generation.
@@ -528,6 +773,8 @@ func TestConnLifecycleGenerationProperty(t *testing.T) {
 				chatsBefore, _, _ := st.ListChats(100, false, true, "all")
 				scb.OnDisconnected(errors.New("stale disconnect"))
 				scb.OnContact(Contact{JID: "12025550999@s.whatsapp.net", FullName: "Ghost"})
+				scb.OnChat(Chat{JID: "12025550998@s.whatsapp.net", Kind: "dm", Name: "Ghost History"})
+				scb.OnLIDMapping(LIDPair{LID: "998000111@lid", PN: "12025550998@s.whatsapp.net"})
 				scb.OnMessage(Message{
 					ChatJID:   "12025550999@s.whatsapp.net",
 					ID:        fmt.Sprintf("GHOST-%d-%d", seed, step),
@@ -609,14 +856,161 @@ func TestConnLifecycleGenerationProperty(t *testing.T) {
 					t.Fatalf("seed=%d step=%d: closed login stream gave prompt=%+v err=%v", seed, step, p, err)
 				}
 				closedStreamFails++
+
+			case 6:
+				// Concurrent processHistorySync paused before UpsertChat while Logout or switchAccount wipes store.
+				useLogout := rng.IntN(2) == 0
+				histChat := fmt.Sprintf("1202555%04d@s.whatsapp.net", 5000+step)
+				histLID := fmt.Sprintf("5000%04d@lid", step)
+				acctCounter++
+				curAcct := fmt.Sprintf("1202555%04d@s.whatsapp.net", 7000+acctCounter)
+				conn.mu.Lock()
+				if conn.selfJID == "" {
+					conn.selfJID = curAcct
+				}
+				selfJID := conn.selfJID
+				conn.mu.Unlock()
+				selfParsed, _ := ParseCanonicalJID(selfJID)
+				cli := whatsmeow.NewClient(&store.Device{ID: &selfParsed}, waLog.Noop)
+
+				baseCB := conn.callbacks()
+				staleCBs = append(staleCBs, baseCB)
+				entered := make(chan struct{})
+				release := make(chan struct{})
+				var once sync.Once
+				wrapped := baseCB
+				wrapped.OnLIDMapping = func(pair LIDPair) {
+					once.Do(func() { close(entered) })
+					<-release
+					baseCB.OnLIDMapping(pair)
+				}
+				evt := &events.HistorySync{
+					Data: &waHistorySync.HistorySync{
+						Conversations: []*waHistorySync.Conversation{{
+							ID:          proto.String(histChat),
+							PnJID:       proto.String(histChat),
+							LidJID:      proto.String(histLID),
+							DisplayName: proto.String("Stale History"),
+							UnreadCount: proto.Uint32(2),
+						}},
+					},
+				}
+
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					wc.processHistorySync(ctx, cli, evt, wrapped)
+				}()
+				<-entered
+
+				if useLogout {
+					if err := conn.Logout(ctx); err != nil {
+						close(release)
+						<-done
+						t.Fatalf("seed=%d step=%d: Logout: %v", seed, step, err)
+					}
+					signedIn = false
+				} else {
+					acctCounter++
+					nextAcct := fmt.Sprintf("1202555%04d@s.whatsapp.net", 7000+acctCounter)
+					conn.switchAccount(nextAcct, "")
+					conn.mu.Lock()
+					conn.selfJID = nextAcct
+					conn.mu.Unlock()
+					signedIn = true
+				}
+				close(release)
+				<-done
+
+				if _, ok, err := st.GetChat(histChat); err != nil || ok {
+					t.Fatalf("seed=%d step=%d useLogout=%v: stale processHistorySync wrote chat %s (ok=%v err=%v)", seed, step, useLogout, histChat, ok, err)
+				}
+				if pn, ok := st.ResolveLIDToPN(histLID); ok {
+					t.Fatalf("seed=%d step=%d useLogout=%v: stale processHistorySync wrote LID %s -> %s", seed, step, useLogout, histLID, pn)
+				}
+				historySyncFenced++
+
+			case 7:
+				// Concurrent canonicalize PutLIDMapping vs Logout/switchAccount, plus active-gen write check.
+				useLogout := rng.IntN(2) == 0
+				lidNum := fmt.Sprintf("6000%04d", step)
+				lidStr := lidNum + "@lid"
+				pnJID := types.NewJID(fmt.Sprintf("1202555%04d", 6000+step), types.DefaultUserServer)
+
+				acctCounter++
+				curAcct := fmt.Sprintf("1202555%04d@s.whatsapp.net", 8000+acctCounter)
+				conn.mu.Lock()
+				if conn.selfJID == "" {
+					conn.selfJID = curAcct
+				}
+				selfJID := conn.selfJID
+				conn.mu.Unlock()
+				selfParsed, _ := ParseCanonicalJID(selfJID)
+
+				// First verify active session write works (positive control).
+				activeCB := conn.callbacks()
+				activeLIDNum := fmt.Sprintf("6100%04d", step)
+				activeCli := whatsmeow.NewClient(&store.Device{
+					ID:   &selfParsed,
+					LIDs: &gatedLIDStore{pn: pnJID},
+				}, waLog.Noop)
+				if got := wc.canonicalize(activeCli, types.NewJID(activeLIDNum, types.HiddenUserServer), activeCB); got != pnJID.String() {
+					t.Fatalf("seed=%d step=%d: active canonicalize got %q, want %q", seed, step, got, pnJID.String())
+				}
+				if pn, ok := st.ResolveLIDToPN(activeLIDNum + "@lid"); !ok || pn != pnJID.String() {
+					t.Fatalf("seed=%d step=%d: active canonicalize did not persist LID mapping: (%q, %v)", seed, step, pn, ok)
+				}
+				activeBackendWrites++
+
+				// Now fence concurrent canonicalize against Logout or switchAccount.
+				entered := make(chan struct{})
+				release := make(chan struct{})
+				cli := whatsmeow.NewClient(&store.Device{
+					ID:   &selfParsed,
+					LIDs: &gatedLIDStore{pn: pnJID, entered: entered, release: release},
+				}, waLog.Noop)
+				cb := conn.callbacks()
+				staleCBs = append(staleCBs, cb)
+
+				done := make(chan string, 1)
+				go func() {
+					done <- wc.canonicalize(cli, types.NewJID(lidNum, types.HiddenUserServer), cb)
+				}()
+				<-entered
+
+				if useLogout {
+					if err := conn.Logout(ctx); err != nil {
+						close(release)
+						<-done
+						t.Fatalf("seed=%d step=%d: Logout: %v", seed, step, err)
+					}
+					signedIn = false
+				} else {
+					acctCounter++
+					nextAcct := fmt.Sprintf("1202555%04d@s.whatsapp.net", 8000+acctCounter)
+					conn.switchAccount(nextAcct, "")
+					conn.mu.Lock()
+					conn.selfJID = nextAcct
+					conn.mu.Unlock()
+					signedIn = true
+				}
+				close(release)
+				<-done
+
+				if pn, ok := st.ResolveLIDToPN(lidStr); ok {
+					t.Fatalf("seed=%d step=%d useLogout=%v: stale canonicalize wrote LID %s -> %s", seed, step, useLogout, lidStr, pn)
+				}
+				canonicalizeLIDFenced++
 			}
 		}
 	}
 
-	if connectEvents < 8 || localLogouts < 6 || remoteLogouts < 6 || staleDropped < 8 ||
-		supersededLogins < 6 || closedStreamFails < 6 {
-		t.Fatalf("anti-vacuity failure: connect=%d localLogout=%d remoteLogout=%d stale=%d superseded=%d closedStream=%d",
-			connectEvents, localLogouts, remoteLogouts, staleDropped, supersededLogins, closedStreamFails)
+	if connectEvents < 6 || localLogouts < 4 || remoteLogouts < 4 || staleDropped < 6 ||
+		supersededLogins < 4 || closedStreamFails < 4 ||
+		historySyncFenced < 4 || canonicalizeLIDFenced < 4 || activeBackendWrites < 4 {
+		t.Fatalf("anti-vacuity failure: connect=%d localLogout=%d remoteLogout=%d stale=%d superseded=%d closedStream=%d historySyncFenced=%d canonicalizeLIDFenced=%d activeBackendWrites=%d",
+			connectEvents, localLogouts, remoteLogouts, staleDropped, supersededLogins, closedStreamFails,
+			historySyncFenced, canonicalizeLIDFenced, activeBackendWrites)
 	}
 }
 

@@ -410,6 +410,11 @@ a late release response cannot overwrite a development selection or active insta
 
 Ordinary automatic/manual updates wait for the shared Hub idle check before backup and switching:
 working turns, conversations awaiting blocking user input, and active redeploys can hold the update.
+A local runtime can report `capabilities.independent_turn` on a working session when it observes a turn
+that runs independently of Persona. The session still shows as working. An update can proceed only when the runtime
+confirms that observation again during the native idle check. A missing launch record alone cannot clear a blocker.
+Assistant turns, Persona launches, queued input, outstanding approvals and separate background work still hold the update.
+The companion, node and Hub must all support this check. Older versions continue to wait.
 Non-waiting `ask_user` cards and persistent exact owner-action proposal cards alone do not hold it;
 running turns, blocked terminals and other approvals still do.
 A computer whose terminal app is not running, or not installed, has no terminals to wait for; one whose terminal app
@@ -986,27 +991,20 @@ its one footer line. The upload dialog reuses existing web patterns: LookUpload'
 check's progress in its place), ProviderImport's preview card and Cancel/primary footer, and `ErrorNotice` for a refused
 package.
 
-Curated synthetic captures, actually inspected in a browser (not production assets):
+Curated synthetic captures were visually inspected in a browser (not production assets; the historical review PNGs and
+manifest were removed from the repository under the screenshots-in-PR rule, #44845):
 
-| Capture | Light | Dark |
-| --- | --- | --- |
-| Desktop, standard text | [Light](../web/screenshots/skill-zip/preview-light.png) | [Dark, keyboard focus](../web/screenshots/skill-zip/preview-dark.png) |
-| 390 px, largest supported text setting | [Light](../web/screenshots/skill-zip/narrow-light-large.png) | [Dark, keyboard focus](../web/screenshots/skill-zip/narrow-dark-large.png) |
-| 390 px, Simplified Chinese | [Light](../web/screenshots/skill-zip/zh-preview.png) | [Dark](../web/screenshots/skill-zip/zh-preview-dark.png) |
-| 390 px, Japanese | [Light](../web/screenshots/skill-zip/ja-preview.png) | [Dark](../web/screenshots/skill-zip/ja-preview-dark.png) |
-| Skills group, Simplified Chinese | [Light](../web/screenshots/skill-zip/zh-group-light.png) | [Dark](../web/screenshots/skill-zip/zh-group-dark.png) |
-| Choosing a ZIP | [Light](../web/screenshots/skill-zip/zh-choose-light.png) | [Dark, a file dragged over](../web/screenshots/skill-zip/zh-drop-dark.png) |
-| Checking the ZIP | [Light](../web/screenshots/skill-zip/zh-checking-light.png) | [Dark](../web/screenshots/skill-zip/zh-checking-dark.png) |
-| Refused package | [Light](../web/screenshots/skill-zip/zh-refused-light.png) | [Dark](../web/screenshots/skill-zip/zh-refused-dark.png) |
-| Installed | [Light](../web/screenshots/skill-zip/zh-installed-light.png) | [Dark](../web/screenshots/skill-zip/zh-installed-dark.png) |
-| Undone, recovery retained | [Light](../web/screenshots/skill-zip/zh-undone-light.png) | [Dark](../web/screenshots/skill-zip/zh-undone-dark.png) |
-| Post-install Undo row, 390 px Large | [Light](../web/screenshots/skill-zip/zh-undo-row-light.png) | [Dark](../web/screenshots/skill-zip/zh-undo-row-dark.png) |
+- Desktop, standard text (light; dark with keyboard focus)
+- 390 px, largest supported text setting (light; dark with keyboard focus)
+- 390 px, Simplified Chinese and Japanese previews (light and dark)
+- Simplified Chinese flow states: Skills group, choosing a ZIP (light; dark with file dragged over), checking the ZIP,
+  refused package, installed, undone with recovery retained, and post-install Undo row at 390 px Large (light and dark)
 
-The 2026-11-15 capture run uses `web/e2e/skill-zip-visual.py` through Browser Use against the opt-in Go fixture above
-and Vite. Its 22 captures were opened and visually inspected by Codex: text and status marks remain readable in both
-appearances, the long install and recovery paths wrap, localized buttons stay on one line, and the dark preview has a
-visible keyboard focus ring. `docs/web/screenshots/skill-zip/verification.json` records the source commit, source and
-PNG hashes, viewport checks and inspection observations. The evidence commit changes no application source.
+The 2026-11-15 capture run used `web/e2e/skill-zip-visual.py` through Browser Use against the opt-in Go fixture above
+and Vite. Its 22 captures were opened and visually inspected: text and status marks remained readable in both
+appearances, the long install and recovery paths wrapped, localized buttons stayed on one line, and the dark preview had
+a visible keyboard focus ring. Re-running the script writes fresh captures and a `verification.json` report (source
+commit, hashes, viewport checks and inspection observations) to `PERSONA_SKILL_ZIP_SHOTS` outside the repository.
 
 All Skills actions use `touch-hit`: the drawn buttons remain 32 px tall while their targets expand to at least
 44 x 44 px on coarse-pointer devices. The browser run measures the pseudo-element's target bounds and hit-tests

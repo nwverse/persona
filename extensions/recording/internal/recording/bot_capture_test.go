@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -23,6 +24,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/audioport"
+	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/docwriter"
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/kbport"
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/meetingroom"
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/sessionport"
@@ -48,7 +50,19 @@ type captureHost struct {
 	delivered          []sessionport.DeliverRequest // every notice, as the host gets it
 	answers            func(slot string) string     // the model's, by slot; outside mu, as it may take its time
 	broken             string                       // requests that end so fail
-	room               *roomHost                    // the assistant's part for meetings' rooms; nil: a host without it
+	kbAnswer           kbAnswer                     // its answer while the knowledge base takes no writes; zero: it takes them
+	phone              string                       // what becomes of a notice for the phone, "sent" when empty
+	todos              []sessionport.EnsureSourceTodoRequest
+	asked              []string  // what the model was given
+	room               *roomHost // the assistant's part for meetings' rooms; nil: a host without it
+}
+
+// kbAnswer is what a host answers about its knowledge base, word for word, and whether it is still read.
+type kbAnswer struct {
+	status int
+	body   string
+	reads  bool
+	times  int // how many requests it answers so, 0: every one
 }
 
 type hostRecord struct {
@@ -94,9 +108,13 @@ func (h *captureHost) start(t *testing.T) *runtimeApp {
 func (h *captureHost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.answers != nil && strings.HasSuffix(r.URL.Path, "/session/assigned-model") {
 		var in struct {
-			Slot string `json:"slot"`
+			Slot  string                         `json:"slot"`
+			Input sessionport.ModelCompleteInput `json:"input"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&in)
+		h.mu.Lock()
+		h.asked = append(h.asked, in.Input.System+"\n"+in.Input.Messages[0].Content)
+		h.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{"text": h.answers(in.Slot), "model": "m", "stop_reason": "end_turn"})
 		return
 	}
@@ -113,6 +131,15 @@ func (h *captureHost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	refuse := func(status int, code kbdoc.ErrorCode) {
 		w.WriteHeader(status)
 		answer(map[string]any{"error": code, "message": "no"})
+	}
+	reads := strings.Contains(r.URL.Path, "/read") || strings.HasSuffix(r.URL.Path, "/list") || strings.HasSuffix(r.URL.Path, "/get-asset")
+	if h.kbAnswer.status != 0 && strings.HasPrefix(r.URL.Path, "/recording/kbdoc/") && !(reads && h.kbAnswer.reads) {
+		w.WriteHeader(h.kbAnswer.status)
+		_, _ = io.WriteString(w, h.kbAnswer.body)
+		if h.kbAnswer.times--; h.kbAnswer.times == 0 {
+			h.kbAnswer = kbAnswer{}
+		}
+		return
 	}
 	if r.URL.Path == transcribeport.PathInfo {
 		if h.transcribesNothing {
@@ -146,6 +173,9 @@ func (h *captureHost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Kind     kbdoc.DocKind `json:"kind"`
 		Data     []byte        `json:"data"`
 		Key      string        `json:"occurrence_key"`
+
+		ExpectedSHA string `json:"expected_sha256"`
+		CreateOnly  bool   `json:"create_only"`
 	}
 	_ = json.Unmarshal(body, &in)
 	id := kbdoc.DomainID(in.DomainID + in.ID)
@@ -161,9 +191,20 @@ func (h *captureHost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.delivered = append(h.delivered, notice)
 		results := []map[string]string{}
 		for _, to := range notice.Destinations {
-			results = append(results, map[string]string{"destination": to, "state": "sent"})
+			state := "sent"
+			if to == sessionport.DestinationPhone {
+				state = cmp.Or(h.phone, state)
+			}
+			results = append(results, map[string]string{"destination": to, "state": state})
 		}
 		answer(map[string]any{"accepted": true, "results": results})
+	case "/session/source-todo/ensure":
+		var todo sessionport.EnsureSourceTodoRequest
+		_ = json.Unmarshal(body, &todo)
+		h.todos = append(h.todos, todo)
+		id := cmp.Or(todo.PriorTodoID, fmt.Sprintf("todo_%032x", len(h.todos)))
+		answer(sessionport.EnsureSourceTodoResult{ID: id, State: sessionport.SourceTodoCreated,
+			Item: &sessionport.SourceTodoItem{ID: id, Title: todo.Title, Notes: todo.Notes, DueDate: todo.DueDate}})
 	case "/list":
 		h.lists++
 		page := kbdoc.ListPage{}
@@ -202,6 +243,9 @@ func (h *captureHost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rec.rev++
 		for _, p := range c.Docs {
 			rec.parts[p.Kind] = p.Content
+			if p.Kind == kbdoc.DocMeeting {
+				rec.parts[p.Kind] = coreMeeting(p.Content)
+			}
 		}
 		answer(kbdoc.CommitReceipt{DomainID: c.DomainID, Revision: rec.rev})
 	case "/aux/read", "/aux/write":
@@ -210,6 +254,11 @@ func (h *captureHost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if strings.HasSuffix(r.URL.Path, "/write") {
+			held, exists := rec.files[in.File]
+			if in.CreateOnly && exists || in.ExpectedSHA != "" && in.ExpectedSHA != fmt.Sprintf("%x", sha256.Sum256(held)) {
+				refuse(http.StatusConflict, kbdoc.CodeConflict)
+				return
+			}
 			rec.files[in.File] = in.Data
 		}
 		data, found := rec.files[in.File]
@@ -242,6 +291,38 @@ func (h *captureHost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		refuse(http.StatusNotFound, kbdoc.CodeNotFound)
 	}
+}
+
+// coreMeeting is meeting.json as the core stores it: it decodes the document into recordingwire.Meeting, and a field
+// that type does not have is gone (kb.replaceMeetingLocked). TestTheCoreKeepsTheTranscriptionTheExtensionWrites, on the
+// server's side, holds the fields the extension writes against the real one.
+func coreMeeting(raw []byte) []byte {
+	keep := func(raw []byte, fields ...string) (map[string]json.RawMessage, bool) {
+		var doc map[string]json.RawMessage
+		if json.Unmarshal(raw, &doc) != nil || doc == nil {
+			return nil, false
+		}
+		maps.DeleteFunc(doc, func(field string, _ json.RawMessage) bool { return !slices.Contains(fields, field) })
+		return doc, true
+	}
+	doc, ok := keep(raw, "room", "private", "followup", "transcription", "handoffs", "speakers", "capture", "revs")
+	if !ok {
+		return raw
+	}
+	if tr, ok := keep(doc["transcription"], "mode", "state", "problem", "fallback", "timeline", "end", "complete_at", "final_from",
+		"final_at", "final_tries", "final_unreachable", "final_done", "gaps", "audio_gone_at", "release_audio", "usage_seconds"); ok {
+		doc["transcription"], _ = json.Marshal(tr)
+	}
+	raw, _ = json.Marshal(doc)
+	return raw
+}
+
+// asCoreKeeps is tr read back from the core.
+func asCoreKeeps(tr docwriter.TranscriptionInfo) docwriter.TranscriptionInfo {
+	raw, _ := json.Marshal(map[string]any{"transcription": tr})
+	var doc struct{ Transcription docwriter.TranscriptionInfo }
+	_ = json.Unmarshal(coreMeeting(raw), &doc)
+	return doc.Transcription
 }
 
 // doc is one stored document of recording id, decoded.

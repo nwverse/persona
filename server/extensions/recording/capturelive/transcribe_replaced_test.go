@@ -100,3 +100,121 @@ func TestAChosenServiceOutOfReachHasThePhonesTextFillIn(t *testing.T) {
 	r.pass(time.Second)
 	r.wantFallback(t, true)
 }
+
+// toBrokenService has another service chosen that is out of reach: its problem stands from now on.
+func (r *liveRig) toBrokenService(t *testing.T) (old *providerSession) {
+	t.Helper()
+	old = r.replace(t, 0)
+	r.p.mu.Lock()
+	r.p.dialErr = errors.New("503")
+	r.p.mu.Unlock()
+	r.hear(1)
+	r.wantProblem(t, problemUnavailable)
+	return old
+}
+
+// A sentence that waited for the end of an answer, and is stored once its service is no longer the chosen one, says
+// nothing of the one chosen now.
+func TestAHeldSentenceOfTheServiceBeforeEndsNoProblem(t *testing.T) {
+	r := newLiveRig(t, &liveProvider{silent: true})
+	r.hear(2)
+	r.s.Speaking(context.Background(), "rec", r, true, 0, "Noted.")
+	r.job(t, 0).frames <- sentence(1, 2, "said before the change")
+	r.toBrokenService(t)
+	r.s.Speaking(context.Background(), "rec", r, false, 0.5, "")
+	if ev := r.w.waitEvent(t, "line"); ev.Text != "said before the change" {
+		t.Fatalf("line = %+v", ev)
+	}
+	if problem, _, _ := r.docs.standing(); problem != problemUnavailable {
+		t.Fatalf("problem = %q, want the one of the service chosen now", problem)
+	}
+	r.pass(30 * time.Second)
+	r.wantFallback(t, true)
+}
+
+// The service is replaced while a sentence of its own ends a problem that stood: the next one's, of the same kind, comes
+// after that and stands.
+func TestAProblemOfTheNextServiceComesAfterWhatIsBeingCleared(t *testing.T) {
+	p := &liveProvider{dialErr: errors.New("503")}
+	r := newLiveRig(t, p)
+	r.hear(1)
+	r.wantProblem(t, problemUnavailable)
+	p.mu.Lock()
+	p.dialErr, p.silent = nil, true
+	p.mu.Unlock()
+	r.clock.add(liveRedialWait)
+	r.hear(1)
+	r.job(t, 0)
+	r.s.Speaking(context.Background(), "rec", r, true, 1, "Noted.")
+	p.session(t, 0).frames <- sentence(1, 2, "said before the change")
+	failed := make(chan struct{})
+	r.docs.clearing = func() {
+		go func() {
+			defer close(failed)
+			r.replace(t, 0)
+			p.mu.Lock()
+			p.dialErr = errors.New("503")
+			p.mu.Unlock()
+			r.hear(1)
+		}()
+		select {
+		case <-failed:
+		case <-time.After(50 * time.Millisecond): // its problem waits for the clearing
+		}
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; <-time.After(time.Millisecond) { // the sentence waits
+		unlock := r.s.lockSentences("rec")
+		n := len(r.s.openSpan("rec").held)
+		unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the sentence does not wait for the end of the answer")
+		}
+	}
+	r.s.Speaking(context.Background(), "rec", r, false, 1.5, "")
+	<-failed
+	r.wantProblem(t, "")
+	r.wantProblem(t, problemUnavailable)
+	if problem, on, _ := r.docs.standing(); problem != problemUnavailable || on {
+		t.Fatalf("problem = %q, fallback = %v; want the next service's problem alone", problem, on)
+	}
+	r.pass(30 * time.Second)
+	r.wantFallback(t, true)
+}
+
+// Nor does one that could not be stored take the place of the problem that stands.
+func TestALostSentenceOfTheServiceBeforeIsNoProblemOfTheNext(t *testing.T) {
+	r := newLiveRig(t, &liveProvider{silent: true})
+	r.hear(2)
+	old := r.toBrokenService(t)
+	r.docs.mu.Lock()
+	r.docs.cmdErr = errors.New("disk full")
+	r.docs.mu.Unlock()
+	old.frames <- sentence(1, 2, "lost")
+	old.frames <- wire.TranscriptionFrame{Type: wire.TFDone}
+	waitClosed(t, old)
+	if problem, _, _ := r.docs.standing(); problem != problemUnavailable {
+		t.Fatalf("problem = %q, want the one of the service chosen now", problem)
+	}
+}
+
+// How the service before ends is not held against the one chosen now: no problem, and no wait before it is dialed.
+func TestAFailureOfTheServiceBeforeIsNotTheNextOnes(t *testing.T) {
+	r := newLiveRig(t, &liveProvider{silent: true})
+	r.hear(1)
+	old := r.replace(t, 0)
+	old.frames <- wire.TranscriptionFrame{Type: wire.TFError, Code: wire.TEUpstreamBusy, Fatal: true}
+	waitClosed(t, old)
+	r.hear(2)
+	if dials, _, _ := r.p.counts(); dials != 2 {
+		t.Fatalf("dials = %d, want the service chosen now dialed at once", dials)
+	}
+	if got := r.job(t, 1).heard(); got != 2*audioRate {
+		t.Fatalf("the service chosen now heard %d samples, want 2 seconds", got)
+	}
+	if problem, on, _ := r.docs.standing(); problem != "" || on {
+		t.Fatalf("problem = %q, fallback = %v; want neither", problem, on)
+	}
+}

@@ -45,6 +45,8 @@ type Service struct {
 	hubRefs    HubSegmentsLoader
 	liveHints  LiveHints
 
+	speechChanged func(id string)
+
 	openCaptures func(ctx context.Context) ([]string, error)
 	stopped      func(ctx context.Context, id string) bool
 
@@ -139,6 +141,7 @@ func New(opts ...Option) (*Service, error) {
 		eventSink:       cfg.eventSink,
 		hubRefs:         cfg.hubSegments,
 		liveHints:       cfg.liveHints,
+		speechChanged:   cfg.speechChanged,
 		openCaptures:    cfg.openCaptures,
 		stopped:         cfg.stopped,
 		now:             time.Now,
@@ -242,6 +245,16 @@ func (s *Service) Drain(ctx context.Context) error {
 		return s.EndLiveTranscriptions(ctx)
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+// DropFeeds closes the connections of the open capture feeds, as the end of
+// the process does.
+func (s *Service) DropFeeds() {
+	s.feedMu.Lock()
+	defer s.feedMu.Unlock()
+	for f := range s.feeds {
+		go func() { _ = f.conn.CloseNow() }()
 	}
 }
 

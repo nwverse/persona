@@ -213,7 +213,9 @@ func (s *Service) setLiveProblem(id, code string, noWait bool) {
 	s.markMu.Unlock()
 	if !told {
 		if docs, err := s.liveDocs(); docs != nil && err == nil {
+			unlock := s.lockRecording(id)                           // after a sentence that is clearing the one before
 			_ = docs.SetLiveProblem(context.Background(), id, code) // the listeners know it either way
+			unlock()
 		}
 		s.broadcast(id, feedEvent{Type: "problem", Code: code})
 	}
@@ -233,16 +235,24 @@ func (s *Service) fallBackNow(id string) {
 	s.checkFallback(context.Background(), id, s.now(), true)
 }
 
-// liveIsBack says the hub's sentences of recording id come again, and reports
-// whether the listeners were told of a problem.
-func (s *Service) liveIsBack(id string) (told bool) {
+// liveIsBack takes a sentence of run's as the hub's sentences of recording id
+// coming again, unless run's service is no longer the chosen one. told reports
+// whether the listeners were told of a problem. A run is marked replaced before
+// the next service is dialed, and not while this holds its lock: a problem of
+// the next one's comes after what is cleared here.
+func (s *Service) liveIsBack(id string, run *LiveTranscriber) (back, told bool) {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.replaced {
+		return false, false
+	}
 	s.markMu.Lock()
 	defer s.markMu.Unlock()
 	m := s.liveMarks[id]
 	told = m.problem != ""
 	m.problem, m.failedAt, m.noWait, m.fallback = "", time.Time{}, false, false
 	s.liveMarks[id] = m
-	return told
+	return true, told
 }
 
 // fallbackDue reports whether the phone's text is to start filling recording
@@ -420,6 +430,39 @@ func (s *Service) closeLiveRun(ctx context.Context, id string) error {
 		s.liveMu.Unlock()
 	}
 	return errors.Join(errs...)
+}
+
+// Transcribing reports whether recording id has a live job.
+func (s *Service) Transcribing(id string) bool {
+	s.liveMu.Lock()
+	defer s.liveMu.Unlock()
+	return s.liveRuns[id] != nil
+}
+
+// DropLiveTranscription closes the live job of a recording that is gone, also
+// one that was just being opened or is saying its last sentences: there is
+// nothing left to write them to.
+func (s *Service) DropLiveTranscription(id string) {
+	drop := func() {
+		s.liveMu.Lock()
+		lt := s.liveRuns[id]
+		s.liveMu.Unlock()
+		if lt != nil {
+			_ = lt.Close()
+		}
+	}
+	drop()
+	unlock := s.lockRecording("transcribe:" + id)
+	defer unlock()
+	drop()
+	s.liveMu.Lock()
+	if lt := s.liveRuns[id]; lt != nil && lt.doneClosed() {
+		delete(s.liveRuns, id)
+	}
+	s.liveMu.Unlock()
+	s.markMu.Lock()
+	delete(s.liveMarks, id)
+	s.markMu.Unlock()
 }
 
 // end sends the end frame, once, and waits until the job said its last sentences
@@ -740,7 +783,7 @@ func (lt *LiveTranscriber) handleFrame(frame wire.TranscriptionFrame) {
 		lt.mu.Lock()
 		exact := lt.exact
 		lt.mu.Unlock()
-		lt.s.takeSentence(lt.id, sg, exact)
+		lt.s.takeSentence(lt.id, heldSentence{sg, exact, lt})
 	case wire.TFUsage:
 		if more := frame.Seconds - lt.billed; more > 0 {
 			lt.billed = frame.Seconds
@@ -782,11 +825,12 @@ func (lt *LiveTranscriber) drop() {
 }
 
 // markDegraded records that the run broke and when the next one may be opened,
-// and reports whether it was the first to do so. The audio ranges already
+// and reports whether it was the first to do so. How the run of a service no
+// longer chosen ends says nothing of the one chosen now. The audio ranges already
 // persisted through AudioStore remain the source for the final pass.
 func (lt *LiveTranscriber) markDegraded(code string, redialAt time.Time) bool {
 	lt.mu.Lock()
-	if lt.closed || lt.degraded {
+	if lt.closed || lt.degraded || lt.replaced {
 		lt.mu.Unlock()
 		return false
 	}
@@ -843,43 +887,53 @@ func (s *Service) attendedNow(id string) bool {
 // its sentences are back, when they were told otherwise, then the line, at its
 // position in the live log. There is no line for one the phone's text said
 // already, one said while the role was off and Persona's echo; assumed are
-// speaking spans the timeline does not have. The caller holds the sentence lock.
+// speaking spans the timeline does not have. One of a service no longer chosen
+// is only kept: the problem and the fallback are about the one chosen now. The
+// caller holds the sentence lock.
 func (s *Service) storeSentence(id string, h heldSentence, assumed ...docwriter.SpokenSpan) {
 	sg := h.liveSegment
-	at, back, err := s.appendLiveLine(context.Background(), id, h, assumed)
-	if back {
-		s.broadcast(id, feedEvent{Type: "problem"})
-	}
+	at, err := s.appendLiveLine(context.Background(), id, h, assumed)
 	if at >= 0 {
 		s.broadcast(id, feedEvent{Type: "line", N: at, Start: sg.Start, End: sg.End, Text: sg.Text})
 	}
-	if err != nil {
+	if err != nil && !h.run.wasReplaced() {
 		s.setLiveProblem(id, problemPersist, false)
 	}
 }
 
 // appendLiveLine adds sg to the stored live log and publishes what is stored
 // then. The per-recording lock keeps this write ordered with HTTP live appends
-// and uploads.
-func (s *Service) appendLiveLine(ctx context.Context, id string, h heldSentence, assumed []docwriter.SpokenSpan) (at int, back bool, err error) {
+// and uploads, and what it clears, with the listeners' word of it, before the
+// problem of a service chosen meanwhile.
+func (s *Service) appendLiveLine(ctx context.Context, id string, h heldSentence, assumed []docwriter.SpokenSpan) (at int, err error) {
 	unlock := s.lockRecording(id)
 	defer unlock()
 	docs, err := s.liveDocs()
 	if err != nil {
-		return -1, false, err
+		return -1, err
+	}
+	told := false
+	isBack := func() bool {
+		back, was := s.liveIsBack(id, h.run)
+		told = told || was
+		return back
 	}
 	var l docwriter.Live
+	back := false
 	if docs == nil {
 		l.Segments = append(toStored(s.liveLines(id)), docwriter.LiveSegment(h.liveSegment))
 		at = len(l.Segments) - 1
-	} else if l, at, back, err = docs.AppendHubLive(ctx, id, docwriter.LiveSegment(h.liveSegment), h.exact, assumed...); at < 0 && err != nil {
-		return at, false, err
+	} else if l, at, back, err = docs.AppendHubLive(ctx, id, docwriter.LiveSegment(h.liveSegment), h.exact, isBack, assumed...); at < 0 && err != nil {
+		return at, err
 	}
 	s.publishLive(id, l)
 	if err == nil {
-		back = s.liveIsBack(id) || back
+		isBack()
 	}
-	return at, back, err
+	if back || told {
+		s.broadcast(id, feedEvent{Type: "problem"})
+	}
+	return at, err
 }
 
 // broadcast tells everybody who follows recording id of one event.

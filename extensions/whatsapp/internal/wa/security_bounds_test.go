@@ -19,7 +19,12 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/whatsapp/internal/connector"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waAdv"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
 )
 
 type blockingSecrets struct {
@@ -227,6 +232,680 @@ func TestInboxReplySingleflightAndPayloadMismatch(t *testing.T) {
 	if err := conn.Reply(ctx, replyConflict); err == nil {
 		t.Fatal("reused completed ClientID with different text succeeded instead of failing")
 	}
+}
+
+func TestInboxReplyInFlightScopedToAccountGeneration(t *testing.T) {
+	ctx := context.Background()
+	chat := "12025550101@s.whatsapp.net"
+
+	t.Run("same_payload_after_account_switch_sends_on_new_account_without_old_pollution", func(t *testing.T) {
+		conn, be, st, _ := setupSeededConn(t, DefaultConfig())
+		oldEntered := make(chan struct{})
+		oldRelease := make(chan struct{})
+		newEntered := make(chan struct{})
+		var sendCalls atomic.Int32
+		be.mu.Lock()
+		be.onSendTextWith = func(_, _, _ string, _ *Message) (SendReceipt, error) {
+			n := sendCalls.Add(1)
+			if n == 1 {
+				close(oldEntered)
+				<-oldRelease
+				return SendReceipt{ID: "R_OLD_ACCT", At: conn.now()}, nil
+			}
+			if n == 2 {
+				close(newEntered)
+				return SendReceipt{ID: "R_NEW_ACCT", At: conn.now()}, nil
+			}
+			return SendReceipt{ID: "R_EXTRA", At: conn.now()}, nil
+		}
+		be.mu.Unlock()
+
+		req := connector.InboxReply{Thread: chat, Text: "same-payload", ClientID: "cid-gen-same"}
+		oldErr := make(chan error, 1)
+		go func() { oldErr <- conn.Reply(ctx, req) }()
+		<-oldEntered
+
+		// Switch account while old SendText is blocked in flight.
+		conn.switchAccount("12025550288@s.whatsapp.net", "")
+		conn.mu.Lock()
+		conn.selfJID = "12025550288@s.whatsapp.net"
+		conn.mu.Unlock()
+
+		newErr := make(chan error, 1)
+		go func() { newErr <- conn.Reply(ctx, req) }()
+
+		select {
+		case <-newEntered:
+		case <-time.After(2 * time.Second):
+			close(oldRelease)
+			<-oldErr
+			t.Fatal("new generation same-payload Reply coalesced onto old account in-flight SendText instead of sending")
+		}
+		if err := <-newErr; err != nil {
+			close(oldRelease)
+			<-oldErr
+			t.Fatalf("new generation Reply: %v", err)
+		}
+
+		// Now let the old account's blocked SendText finish.
+		close(oldRelease)
+		if err := <-oldErr; err != nil {
+			t.Fatalf("old generation Reply: %v", err)
+		}
+		if got := sendCalls.Load(); got != 2 {
+			t.Fatalf("sendCalls = %d, want 2", got)
+		}
+
+		// Old generation completion must not write into the new account's store.
+		if _, ok, err := st.GetMessage(chat, "R_OLD_ACCT"); err != nil || ok {
+			t.Fatalf("old generation reply polluted new account store: ok=%v err=%v", ok, err)
+		}
+		if _, ok, err := st.GetMessage(chat, "R_NEW_ACCT"); err != nil || !ok {
+			t.Fatalf("new generation reply missing from store: ok=%v err=%v", ok, err)
+		}
+		// New generation cache must still deduplicate identical retry and reject conflicting text.
+		if err := conn.Reply(ctx, req); err != nil {
+			t.Fatalf("new generation dedup retry: %v", err)
+		}
+		if got := sendCalls.Load(); got != 2 {
+			t.Fatalf("new generation dedup retry triggered extra send: sendCalls=%d", got)
+		}
+		conflict := connector.InboxReply{Thread: chat, Text: "other-payload", ClientID: "cid-gen-same"}
+		if err := conn.Reply(ctx, conflict); !errors.Is(err, errReplyClientMismatch) {
+			t.Fatalf("new generation conflicting retry = %v, want errReplyClientMismatch", err)
+		}
+	})
+
+	t.Run("different_payload_after_clear_has_no_mismatch_and_old_cleanup_preserves_new_flight", func(t *testing.T) {
+		conn, be, _, _ := setupSeededConn(t, DefaultConfig())
+		oldEntered := make(chan struct{})
+		oldRelease := make(chan struct{})
+		newEntered := make(chan struct{})
+		newRelease := make(chan struct{})
+		waiterQueued := make(chan struct{}, 2)
+		var sendCalls atomic.Int32
+		be.mu.Lock()
+		be.onSendTextWith = func(_, _, text string, _ *Message) (SendReceipt, error) {
+			n := sendCalls.Add(1)
+			if n == 1 {
+				close(oldEntered)
+				<-oldRelease
+				return SendReceipt{}, errors.New("old account disconnected")
+			}
+			if n == 2 {
+				close(newEntered)
+				<-newRelease
+				return SendReceipt{ID: "R_NEW_DIFF_" + text, At: conn.now()}, nil
+			}
+			return SendReceipt{ID: "R_UNEXPECTED", At: conn.now()}, nil
+		}
+		be.mu.Unlock()
+		conn.replyMu.Lock()
+		conn.onReplyWait = func() { waiterQueued <- struct{}{} }
+		conn.replyMu.Unlock()
+		defer func() {
+			conn.replyMu.Lock()
+			conn.onReplyWait = nil
+			conn.replyMu.Unlock()
+		}()
+
+		oldReq := connector.InboxReply{Thread: chat, Text: "old-body", ClientID: "cid-gen-diff"}
+		newReq := connector.InboxReply{Thread: chat, Text: "new-body", ClientID: "cid-gen-diff"}
+
+		oldLeaderErr := make(chan error, 1)
+		go func() { oldLeaderErr <- conn.Reply(ctx, oldReq) }()
+		<-oldEntered
+
+		// Waiter joins old generation before clearSessionCaches.
+		oldWaiterErr := make(chan error, 1)
+		go func() { oldWaiterErr <- conn.Reply(ctx, oldReq) }()
+		<-waiterQueued
+
+		conn.clearSessionCaches()
+
+		// Different payload on same ClientID in new generation must NOT fail with mismatch.
+		newLeaderErr := make(chan error, 1)
+		go func() { newLeaderErr <- conn.Reply(ctx, newReq) }()
+		select {
+		case <-newEntered:
+		case err := <-newLeaderErr:
+			close(oldRelease)
+			<-oldLeaderErr
+			<-oldWaiterErr
+			t.Fatalf("new generation different-payload Reply failed instead of sending: %v", err)
+		case <-time.After(2 * time.Second):
+			close(oldRelease)
+			close(newRelease)
+			<-oldLeaderErr
+			<-oldWaiterErr
+			t.Fatal("new generation different-payload Reply stalled")
+		}
+
+		// Complete old generation (error) while new generation is still in flight.
+		close(oldRelease)
+		if err := <-oldLeaderErr; err == nil {
+			close(newRelease)
+			t.Fatal("expected old leader error")
+		}
+		if err := <-oldWaiterErr; err == nil {
+			close(newRelease)
+			t.Fatal("expected old waiter error")
+		}
+
+		// A new-generation waiter must still coalesce onto newLeader (proving old cleanup did not delete new entry).
+		newWaiterErr := make(chan error, 1)
+		go func() { newWaiterErr <- conn.Reply(ctx, newReq) }()
+		select {
+		case <-waiterQueued:
+		case <-time.After(2 * time.Second):
+			close(newRelease)
+			t.Fatal("new-generation waiter did not coalesce onto active new-generation flight")
+		}
+
+		close(newRelease)
+		if err := <-newLeaderErr; err != nil {
+			t.Fatalf("new leader Reply: %v", err)
+		}
+		if err := <-newWaiterErr; err != nil {
+			t.Fatalf("new waiter Reply: %v", err)
+		}
+		if got := sendCalls.Load(); got != 2 {
+			t.Fatalf("sendCalls = %d, want 2", got)
+		}
+		if err := conn.Reply(ctx, oldReq); !errors.Is(err, errReplyClientMismatch) {
+			t.Fatalf("reusing cid with old payload in new generation = %v, want errReplyClientMismatch", err)
+		}
+	})
+
+	t.Run("old_completion_before_new_send_does_not_populate_new_cache", func(t *testing.T) {
+		conn, be, _, _ := setupSeededConn(t, DefaultConfig())
+		oldEntered := make(chan struct{})
+		oldRelease := make(chan struct{})
+		var sendCalls atomic.Int32
+		be.mu.Lock()
+		be.onSendTextWith = func(_, _, _ string, _ *Message) (SendReceipt, error) {
+			if sendCalls.Add(1) == 1 {
+				close(oldEntered)
+				<-oldRelease
+			}
+			return SendReceipt{ID: "R_LATE", At: conn.now()}, nil
+		}
+		be.mu.Unlock()
+
+		req := connector.InboxReply{Thread: chat, Text: "late-body", ClientID: "cid-gen-late"}
+		oldErr := make(chan error, 1)
+		go func() { oldErr <- conn.Reply(ctx, req) }()
+		<-oldEntered
+
+		conn.clearSessionCaches()
+		close(oldRelease)
+		if err := <-oldErr; err != nil {
+			t.Fatalf("old Reply: %v", err)
+		}
+
+		if err := conn.Reply(ctx, req); err != nil {
+			t.Fatalf("new generation Reply: %v", err)
+		}
+		if got := sendCalls.Load(); got != 2 {
+			t.Fatalf("old completion populated new cache: sendCalls = %d, want 2", got)
+		}
+	})
+
+	t.Run("old_inflight_panic_after_clear_does_not_corrupt_new_flight", func(t *testing.T) {
+		conn, be, _, _ := setupSeededConn(t, DefaultConfig())
+		oldEntered := make(chan struct{})
+		oldRelease := make(chan struct{})
+		newEntered := make(chan struct{})
+		newRelease := make(chan struct{})
+		waiterQueued := make(chan struct{}, 1)
+		var sendCalls atomic.Int32
+		be.mu.Lock()
+		be.onSendTextWith = func(_, _, _ string, _ *Message) (SendReceipt, error) {
+			if sendCalls.Add(1) == 1 {
+				close(oldEntered)
+				<-oldRelease
+				panic("old gen send panic")
+			}
+			close(newEntered)
+			<-newRelease
+			return SendReceipt{ID: "R_NEW_OK", At: conn.now()}, nil
+		}
+		be.mu.Unlock()
+		conn.replyMu.Lock()
+		conn.onReplyWait = func() { waiterQueued <- struct{}{} }
+		conn.replyMu.Unlock()
+		defer func() {
+			conn.replyMu.Lock()
+			conn.onReplyWait = nil
+			conn.replyMu.Unlock()
+		}()
+
+		oldReq := connector.InboxReply{Thread: chat, Text: "old-panic", ClientID: "cid-gen-panic"}
+		newReq := connector.InboxReply{Thread: chat, Text: "new-ok", ClientID: "cid-gen-panic"}
+
+		oldDone := make(chan struct{})
+		go func() {
+			defer close(oldDone)
+			defer func() { _ = recover() }()
+			_ = conn.Reply(ctx, oldReq)
+		}()
+		<-oldEntered
+
+		conn.clearSessionCaches()
+
+		newLeaderErr := make(chan error, 1)
+		go func() { newLeaderErr <- conn.Reply(ctx, newReq) }()
+		select {
+		case <-newEntered:
+		case err := <-newLeaderErr:
+			close(oldRelease)
+			<-oldDone
+			t.Fatalf("new generation Reply failed before entering SendText: %v", err)
+		case <-time.After(2 * time.Second):
+			close(oldRelease)
+			close(newRelease)
+			<-oldDone
+			t.Fatal("new generation Reply stalled")
+		}
+
+		// Panic in old generation while new generation is in flight must not clear new entry.
+		close(oldRelease)
+		<-oldDone
+
+		newWaiterErr := make(chan error, 1)
+		go func() { newWaiterErr <- conn.Reply(ctx, newReq) }()
+		select {
+		case <-waiterQueued:
+		case <-time.After(2 * time.Second):
+			close(newRelease)
+			t.Fatal("new-generation waiter did not coalesce after old-generation panic")
+		}
+
+		close(newRelease)
+		if err := <-newLeaderErr; err != nil {
+			t.Fatalf("new leader Reply: %v", err)
+		}
+		if err := <-newWaiterErr; err != nil {
+			t.Fatalf("new waiter Reply: %v", err)
+		}
+		if got := sendCalls.Load(); got != 2 {
+			t.Fatalf("sendCalls = %d, want 2", got)
+		}
+		conn.replyMu.Lock()
+		leaked := len(conn.replyRunning)
+		conn.replyMu.Unlock()
+		if leaked != 0 {
+			t.Fatalf("leaked %d in-flight replies", leaked)
+		}
+	})
+}
+
+type gatedActionBackend struct {
+	*fakeBackend
+	onFetchAvatar  func(jid string) (*AvatarData, error)
+	onSendReaction func(chatJID, messageID, senderJID string, fromMe bool, emoji string) error
+	onMarkRead     func(chatJID string, bySender map[string][]string) error
+}
+
+func (g *gatedActionBackend) FetchAvatar(ctx context.Context, jid string) (*AvatarData, error) {
+	if g.onFetchAvatar != nil {
+		return g.onFetchAvatar(jid)
+	}
+	return g.fakeBackend.FetchAvatar(ctx, jid)
+}
+
+func (g *gatedActionBackend) SendReaction(ctx context.Context, chatJID, messageID, senderJID string, fromMe bool, emoji string) error {
+	if g.onSendReaction != nil {
+		return g.onSendReaction(chatJID, messageID, senderJID, fromMe, emoji)
+	}
+	return g.fakeBackend.SendReaction(ctx, chatJID, messageID, senderJID, fromMe, emoji)
+}
+
+func (g *gatedActionBackend) MarkRead(ctx context.Context, chatJID string, bySender map[string][]string, readAt time.Time) error {
+	if g.onMarkRead != nil {
+		return g.onMarkRead(chatJID, bySender)
+	}
+	return g.fakeBackend.MarkRead(ctx, chatJID, bySender, readAt)
+}
+
+func TestReplyPostGenCheckCleanupDoesNotPolluteStore(t *testing.T) {
+	ctx := context.Background()
+	chat := "12025550101@s.whatsapp.net"
+
+	t.Run("reply_after_samegen_before_record_vs_logout", func(t *testing.T) {
+		conn, be, st, _ := setupSeededConn(t, DefaultConfig())
+		entered := make(chan struct{})
+		releaseSend := make(chan struct{})
+		waiterQueued := make(chan struct{}, 1)
+		beforeRecordEntered := make(chan struct{})
+		beforeRecordRelease := make(chan struct{})
+		be.mu.Lock()
+		be.onSendTextWith = func(_, _, _ string, _ *Message) (SendReceipt, error) {
+			close(entered)
+			<-releaseSend
+			return SendReceipt{ID: "R_STALE_LOGOUT", At: conn.now()}, nil
+		}
+		be.mu.Unlock()
+		conn.replyMu.Lock()
+		conn.onReplyWait = func() { waiterQueued <- struct{}{} }
+		conn.onBeforeReplyRecord = func() {
+			close(beforeRecordEntered)
+			<-beforeRecordRelease
+		}
+		conn.replyMu.Unlock()
+		defer func() {
+			conn.replyMu.Lock()
+			conn.onReplyWait = nil
+			conn.onBeforeReplyRecord = nil
+			conn.replyMu.Unlock()
+		}()
+
+		req := connector.InboxReply{Thread: chat, Text: "old-account-reply", ClientID: "cid-toctou-logout"}
+		leaderErr := make(chan error, 1)
+		go func() { leaderErr <- conn.Reply(ctx, req) }()
+		<-entered
+
+		waiterErr := make(chan error, 1)
+		go func() { waiterErr <- conn.Reply(ctx, req) }()
+		<-waiterQueued
+
+		close(releaseSend)
+		<-beforeRecordEntered
+		if err := <-waiterErr; err != nil {
+			close(beforeRecordRelease)
+			<-leaderErr
+			t.Fatalf("waiter Reply: %v", err)
+		}
+
+		// Trigger real Logout (cache clear + Store.Wipe) strictly after sameGen==true and before recordSentMessage.
+		if err := conn.Logout(ctx); err != nil {
+			close(beforeRecordRelease)
+			<-leaderErr
+			t.Fatalf("Logout: %v", err)
+		}
+		close(beforeRecordRelease)
+
+		if err := <-leaderErr; err != nil {
+			t.Fatalf("leader Reply: %v", err)
+		}
+		if _, ok, err := st.GetMessage(chat, "R_STALE_LOGOUT"); err != nil || ok {
+			t.Fatalf("stale reply resurrected message into wiped store: ok=%v err=%v", ok, err)
+		}
+		chats, _, err := st.ListChats(10, false, true, "all")
+		if err != nil {
+			t.Fatalf("ListChats: %v", err)
+		}
+		if len(chats) != 0 {
+			t.Fatalf("stale reply resurrected %d chat(s) into wiped store", len(chats))
+		}
+		if got := conn.Status(ctx).State; got != connector.StateNotSignedIn {
+			t.Fatalf("status after Logout = %q, want not_signed_in", got)
+		}
+	})
+
+	t.Run("reply_after_samegen_before_record_vs_switch_account", func(t *testing.T) {
+		conn, be, st, now := setupSeededConn(t, DefaultConfig())
+		beforeRecordEntered := make(chan struct{})
+		beforeRecordRelease := make(chan struct{})
+		be.mu.Lock()
+		be.onSendTextWith = func(_, _, _ string, _ *Message) (SendReceipt, error) {
+			return SendReceipt{ID: "R_STALE_SWITCH", At: conn.now()}, nil
+		}
+		be.mu.Unlock()
+		conn.replyMu.Lock()
+		conn.onBeforeReplyRecord = func() {
+			close(beforeRecordEntered)
+			<-beforeRecordRelease
+		}
+		conn.replyMu.Unlock()
+		defer func() {
+			conn.replyMu.Lock()
+			conn.onBeforeReplyRecord = nil
+			conn.replyMu.Unlock()
+		}()
+
+		req := connector.InboxReply{Thread: chat, Text: "old-account-reply", ClientID: "cid-toctou-switch"}
+		leaderErr := make(chan error, 1)
+		go func() { leaderErr <- conn.Reply(ctx, req) }()
+		<-beforeRecordEntered
+
+		// Switch to Account B and seed a clean Account B chat before releasing old Account A's store write.
+		conn.switchAccount("12025550288@s.whatsapp.net", "")
+		conn.mu.Lock()
+		conn.selfJID = "12025550288@s.whatsapp.net"
+		conn.mu.Unlock()
+		newChat := "12025550333@s.whatsapp.net"
+		if _, err := st.UpsertMessage(Message{
+			ChatJID:   newChat,
+			ID:        "ACCT_B_MSG",
+			SenderJID: newChat,
+			Type:      "TEXT",
+			Text:      "welcome B",
+			At:        now,
+		}, Chat{Kind: "dm", Name: "Bob"}, true); err != nil {
+			close(beforeRecordRelease)
+			<-leaderErr
+			t.Fatalf("seed Account B: %v", err)
+		}
+		close(beforeRecordRelease)
+
+		if err := <-leaderErr; err != nil {
+			t.Fatalf("leader Reply: %v", err)
+		}
+		if _, ok, err := st.GetMessage(chat, "R_STALE_SWITCH"); err != nil || ok {
+			t.Fatalf("stale reply wrote message into Account B store: ok=%v err=%v", ok, err)
+		}
+		if _, ok, err := st.GetChat(chat); err != nil || ok {
+			t.Fatalf("stale reply resurrected Account A chat into Account B store: ok=%v err=%v", ok, err)
+		}
+		if _, ok, err := st.GetMessage(newChat, "ACCT_B_MSG"); err != nil || !ok {
+			t.Fatalf("Account B message missing after blocked stale write: ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("reply_without_client_id_after_samegen_vs_logout", func(t *testing.T) {
+		conn, be, st, _ := setupSeededConn(t, DefaultConfig())
+		beforeRecordEntered := make(chan struct{})
+		beforeRecordRelease := make(chan struct{})
+		be.mu.Lock()
+		be.onSendTextWith = func(_, _, _ string, _ *Message) (SendReceipt, error) {
+			return SendReceipt{ID: "R_STALE_NOCID", At: conn.now()}, nil
+		}
+		be.mu.Unlock()
+		conn.replyMu.Lock()
+		conn.onBeforeReplyRecord = func() {
+			close(beforeRecordEntered)
+			<-beforeRecordRelease
+		}
+		conn.replyMu.Unlock()
+		defer func() {
+			conn.replyMu.Lock()
+			conn.onBeforeReplyRecord = nil
+			conn.replyMu.Unlock()
+		}()
+
+		req := connector.InboxReply{Thread: chat, Text: "no-cid-reply"}
+		leaderErr := make(chan error, 1)
+		go func() { leaderErr <- conn.Reply(ctx, req) }()
+		<-beforeRecordEntered
+
+		if err := conn.Logout(ctx); err != nil {
+			close(beforeRecordRelease)
+			<-leaderErr
+			t.Fatalf("Logout: %v", err)
+		}
+		close(beforeRecordRelease)
+		if err := <-leaderErr; err != nil {
+			t.Fatalf("leader Reply: %v", err)
+		}
+		chats, _, err := st.ListChats(10, false, true, "all")
+		if err != nil {
+			t.Fatalf("ListChats: %v", err)
+		}
+		if len(chats) != 0 {
+			t.Fatalf("stale no-ClientID reply resurrected %d chat(s) into wiped store", len(chats))
+		}
+	})
+
+	t.Run("actions_do_and_media_during_logout_do_not_pollute_store_or_cache", func(t *testing.T) {
+		// 1. Do(whatsapp_send) during Logout.
+		conn, be, st, _ := setupSeededConn(t, DefaultConfig())
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		be.mu.Lock()
+		be.onSendTextWith = func(_, _, _ string, _ *Message) (SendReceipt, error) {
+			close(entered)
+			<-release
+			return SendReceipt{ID: "R_DO_STALE", At: conn.now()}, nil
+		}
+		be.mu.Unlock()
+
+		doErr := make(chan error, 1)
+		go func() {
+			_, err := conn.Do(ctx, "whatsapp_send", json.RawMessage(`{"chat":"`+chat+`","text":"stale action send"}`))
+			doErr <- err
+		}()
+		<-entered
+
+		if err := conn.Logout(ctx); err != nil {
+			close(release)
+			t.Fatalf("Logout: %v", err)
+		}
+		close(release)
+		if err := <-doErr; err != nil {
+			t.Fatalf("Do(whatsapp_send): %v", err)
+		}
+		if _, ok, err := st.GetMessage(chat, "R_DO_STALE"); err != nil || ok {
+			t.Fatalf("stale Do(whatsapp_send) polluted wiped store: ok=%v err=%v", ok, err)
+		}
+		chats, _, err := st.ListChats(10, false, true, "all")
+		if err != nil {
+			t.Fatalf("ListChats: %v", err)
+		}
+		if len(chats) != 0 {
+			t.Fatalf("stale Do(whatsapp_send) resurrected %d chat(s) in wiped store", len(chats))
+		}
+
+		// 2. Do(whatsapp_react), Do(whatsapp_mark_read), and Media during switchAccount / Logout.
+		conn2, be2, st2, now2 := setupSeededConn(t, DefaultConfig())
+		gbe := &gatedActionBackend{fakeBackend: be2}
+		conn2.backend = gbe
+
+		reactIn := make(chan struct{})
+		reactRel := make(chan struct{})
+		gbe.onSendReaction = func(_, _, _ string, _ bool, _ string) error {
+			close(reactIn)
+			<-reactRel
+			return nil
+		}
+		reactErr := make(chan error, 1)
+		go func() {
+			_, err := conn2.Do(ctx, "whatsapp_react", json.RawMessage(`{"chat":"`+chat+`","id":"DM1","emoji":"👍"}`))
+			reactErr <- err
+		}()
+		<-reactIn
+		conn2.switchAccount("12025550288@s.whatsapp.net", "")
+		conn2.mu.Lock()
+		conn2.selfJID = "12025550288@s.whatsapp.net"
+		conn2.mu.Unlock()
+		// Seed a message with the same chat+ID under Account B; old reaction must not apply to it.
+		if _, err := st2.UpsertMessage(Message{
+			ChatJID:   chat,
+			ID:        "DM1",
+			SenderJID: chat,
+			Type:      "TEXT",
+			Text:      "acct-b message",
+			At:        now2,
+		}, Chat{Kind: "dm", Name: "Alice B"}, true); err != nil {
+			close(reactRel)
+			t.Fatalf("seed Account B msg: %v", err)
+		}
+		close(reactRel)
+		if err := <-reactErr; err != nil {
+			t.Fatalf("Do(whatsapp_react): %v", err)
+		}
+		mB, ok, err := st2.GetMessage(chat, "DM1")
+		if err != nil || !ok {
+			t.Fatalf("GetMessage Account B: ok=%v err=%v", ok, err)
+		}
+		if len(mB.Reactions) != 0 {
+			t.Fatalf("stale Do(whatsapp_react) polluted Account B reactions: %v", mB.Reactions)
+		}
+
+		// MarkRead during switchAccount must not clear Account B's unread count.
+		readIn := make(chan struct{})
+		readRel := make(chan struct{})
+		gbe.onMarkRead = func(string, map[string][]string) error {
+			close(readIn)
+			<-readRel
+			return nil
+		}
+		readErr := make(chan error, 1)
+		go func() {
+			_, err := conn2.Do(ctx, "whatsapp_mark_read", json.RawMessage(`{"chat":"`+chat+`","ids":["DM1"]}`))
+			readErr <- err
+		}()
+		<-readIn
+		conn2.switchAccount("12025550399@s.whatsapp.net", "")
+		conn2.mu.Lock()
+		conn2.selfJID = "12025550399@s.whatsapp.net"
+		conn2.mu.Unlock()
+		if _, err := st2.UpsertMessage(Message{
+			ChatJID:   chat,
+			ID:        "DM_C",
+			SenderJID: chat,
+			Type:      "TEXT",
+			Text:      "acct-c unread",
+			At:        now2,
+		}, Chat{Kind: "dm", Name: "Alice C"}, true); err != nil {
+			close(readRel)
+			t.Fatalf("seed Account C msg: %v", err)
+		}
+		close(readRel)
+		if err := <-readErr; err != nil {
+			t.Fatalf("Do(whatsapp_mark_read): %v", err)
+		}
+		chC, ok, err := st2.GetChat(chat)
+		if err != nil || !ok {
+			t.Fatalf("GetChat Account C: ok=%v err=%v", ok, err)
+		}
+		if chC.UnreadCount == 0 {
+			t.Fatal("stale Do(whatsapp_mark_read) cleared Account C unread counter")
+		}
+
+		// Media avatar fetch during Logout must not repopulate conn.avatars or wiped store.
+		avIn := make(chan struct{})
+		avRel := make(chan struct{})
+		gbe.onFetchAvatar = func(string) (*AvatarData, error) {
+			close(avIn)
+			<-avRel
+			return &AvatarData{ID: "AV_STALE", URL: "https://pps.whatsapp.net/v/stale.jpg", Mime: "image/jpeg", Data: []byte("jpeg-bytes")}, nil
+		}
+		ref := avatarRef(chat, "AV_STALE")
+		avErr := make(chan error, 1)
+		go func() {
+			_, err := conn2.Media(ctx, ref)
+			avErr <- err
+		}()
+		<-avIn
+		if err := conn2.Logout(ctx); err != nil {
+			close(avRel)
+			t.Fatalf("Logout during Media: %v", err)
+		}
+		close(avRel)
+		if err := <-avErr; err != nil {
+			t.Fatalf("Media: %v", err)
+		}
+		conn2.avatarMu.Lock()
+		_, cached := conn2.avatars[ref]
+		conn2.avatarMu.Unlock()
+		if cached {
+			t.Fatal("stale Media fetch repopulated cleared avatar cache after Logout")
+		}
+		if _, ok, err := st2.GetChat(chat); err != nil || ok {
+			t.Fatalf("stale Media fetch wrote avatar metadata into wiped store: ok=%v err=%v", ok, err)
+		}
+	})
 }
 
 // Repro Defect 3A: Store methods called after Close must return an error instead of nil-deref panicking;
@@ -769,4 +1448,275 @@ func TestWALoginSessionPumpAbortsOnCancelWithoutFlushingVault(t *testing.T) {
 	if saves != 0 {
 		t.Fatalf("cancelled login session flushed %d time(s) to Hub secrets", saves)
 	}
+}
+
+type gatedLIDStore struct {
+	pn      types.JID
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (g *gatedLIDStore) PutManyLIDMappings(context.Context, []store.LIDMapping) error { return nil }
+func (g *gatedLIDStore) PutLIDMapping(context.Context, types.JID, types.JID) error    { return nil }
+func (g *gatedLIDStore) GetLIDForPN(context.Context, types.JID) (types.JID, error) {
+	return types.EmptyJID, nil
+}
+func (g *gatedLIDStore) GetManyLIDsForPNs(context.Context, []types.JID) (map[types.JID]types.JID, error) {
+	return nil, nil
+}
+func (g *gatedLIDStore) GetPNForLID(context.Context, types.JID) (types.JID, error) {
+	if g.entered != nil {
+		g.once.Do(func() { close(g.entered) })
+	}
+	if g.release != nil {
+		<-g.release
+	}
+	return g.pn, nil
+}
+
+// Repro P1: Backend processHistorySync (UpsertChat) and LID canonicalize (PutLIDMapping)
+// must be fenced by Conn's account lifecycle lock and generation check so concurrent Logout
+// or switchAccount never leaves stale chats or LID mappings in a wiped or new-account Store.
+func TestBackendHistorySyncAndCanonicalizeFencedAgainstAccountCleanup(t *testing.T) {
+	ctx := context.Background()
+	acctAJID := types.NewJID("12025550199", types.DefaultUserServer)
+	acctBJIDStr := "12025550288@s.whatsapp.net"
+	staleChatPN := "12025550777@s.whatsapp.net"
+	staleChatLID := "777000111@lid"
+
+	makeHistoryEvent := func() *events.HistorySync {
+		return &events.HistorySync{
+			Data: &waHistorySync.HistorySync{
+				Conversations: []*waHistorySync.Conversation{
+					{
+						ID:                    proto.String(staleChatPN),
+						PnJID:                 proto.String(staleChatPN),
+						LidJID:                proto.String(staleChatLID),
+						DisplayName:           proto.String("Account A Secret Chat"),
+						UnreadCount:           proto.Uint32(4),
+						ConversationTimestamp: proto.Uint64(uint64(time.Date(2026, 4, 15, 10, 0, 0, 0, time.UTC).Unix())),
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("processHistorySync_vs_logout", func(t *testing.T) {
+		conn, _, st, _ := setupSeededConn(t, DefaultConfig())
+		cli := whatsmeow.NewClient(&store.Device{ID: &acctAJID}, waLog.Noop)
+		wc := &waClient{store: st}
+
+		baseCB := conn.callbacks()
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		wrappedCB := baseCB
+		wrappedCB.OnLIDMapping = func(pair LIDPair) {
+			once.Do(func() { close(entered) })
+			<-release
+			baseCB.OnLIDMapping(pair)
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			wc.processHistorySync(ctx, cli, makeHistoryEvent(), wrappedCB)
+		}()
+		<-entered
+
+		if err := conn.Logout(ctx); err != nil {
+			close(release)
+			<-done
+			t.Fatalf("Logout: %v", err)
+		}
+		close(release)
+		<-done
+
+		if ch, ok, err := st.GetChat(staleChatPN); err != nil || ok {
+			t.Fatalf("stale processHistorySync polluted wiped store with chat: ok=%v err=%v chat=%+v", ok, err, ch)
+		}
+		if pn, ok := st.ResolveLIDToPN(staleChatLID); ok {
+			t.Fatalf("stale processHistorySync polluted wiped store with LID mapping: %s -> %s", staleChatLID, pn)
+		}
+	})
+
+	t.Run("processHistorySync_vs_switchAccount", func(t *testing.T) {
+		conn, _, st, _ := setupSeededConn(t, DefaultConfig())
+		cli := whatsmeow.NewClient(&store.Device{ID: &acctAJID}, waLog.Noop)
+		wc := &waClient{store: st}
+
+		baseCB := conn.callbacks()
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		wrappedCB := baseCB
+		wrappedCB.OnLIDMapping = func(pair LIDPair) {
+			once.Do(func() { close(entered) })
+			<-release
+			baseCB.OnLIDMapping(pair)
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			wc.processHistorySync(ctx, cli, makeHistoryEvent(), wrappedCB)
+		}()
+		<-entered
+
+		conn.switchAccount(acctBJIDStr, "")
+		conn.mu.Lock()
+		conn.selfJID = acctBJIDStr
+		conn.mu.Unlock()
+		close(release)
+		<-done
+
+		if ch, ok, err := st.GetChat(staleChatPN); err != nil || ok {
+			t.Fatalf("stale processHistorySync polluted Account B store with chat: ok=%v err=%v chat=%+v", ok, err, ch)
+		}
+		if pn, ok := st.ResolveLIDToPN(staleChatLID); ok {
+			t.Fatalf("stale processHistorySync polluted Account B store with LID mapping: %s -> %s", staleChatLID, pn)
+		}
+	})
+
+	t.Run("canonicalize_PutLIDMapping_vs_logout", func(t *testing.T) {
+		conn, _, st, _ := setupSeededConn(t, DefaultConfig())
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		lids := &gatedLIDStore{
+			pn:      types.NewJID("12025550888", types.DefaultUserServer),
+			entered: entered,
+			release: release,
+		}
+		cli := whatsmeow.NewClient(&store.Device{ID: &acctAJID, LIDs: lids}, waLog.Noop)
+		wc := &waClient{store: st}
+		cb := conn.callbacks()
+		lidJID := types.NewJID("888000222", types.HiddenUserServer)
+
+		done := make(chan string, 1)
+		go func() {
+			done <- wc.canonicalize(cli, lidJID, cb)
+		}()
+		<-entered
+
+		if err := conn.Logout(ctx); err != nil {
+			close(release)
+			<-done
+			t.Fatalf("Logout: %v", err)
+		}
+		close(release)
+		<-done
+
+		if pn, ok := st.ResolveLIDToPN("888000222@lid"); ok {
+			t.Fatalf("stale canonicalize polluted wiped store with LID mapping: 888000222@lid -> %s", pn)
+		}
+	})
+
+	t.Run("canonicalize_PutLIDMapping_vs_switchAccount", func(t *testing.T) {
+		conn, _, st, _ := setupSeededConn(t, DefaultConfig())
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		lids := &gatedLIDStore{
+			pn:      types.NewJID("12025550888", types.DefaultUserServer),
+			entered: entered,
+			release: release,
+		}
+		cli := whatsmeow.NewClient(&store.Device{ID: &acctAJID, LIDs: lids}, waLog.Noop)
+		wc := &waClient{store: st}
+		cb := conn.callbacks()
+		lidJID := types.NewJID("888000222", types.HiddenUserServer)
+
+		done := make(chan string, 1)
+		go func() {
+			done <- wc.canonicalize(cli, lidJID, cb)
+		}()
+		<-entered
+
+		conn.switchAccount(acctBJIDStr, "")
+		conn.mu.Lock()
+		conn.selfJID = acctBJIDStr
+		conn.mu.Unlock()
+		close(release)
+		<-done
+
+		if pn, ok := st.ResolveLIDToPN("888000222@lid"); ok {
+			t.Fatalf("stale canonicalize polluted Account B store with LID mapping: 888000222@lid -> %s", pn)
+		}
+	})
+
+	t.Run("active_session_persists_history_chat_and_lid_mapping", func(t *testing.T) {
+		conn, _, st, _ := setupSeededConn(t, DefaultConfig())
+		lids := &gatedLIDStore{
+			pn: types.NewJID("12025550888", types.DefaultUserServer),
+		}
+		cli := whatsmeow.NewClient(&store.Device{ID: &acctAJID, LIDs: lids}, waLog.Noop)
+		wc := &waClient{store: st}
+		cb := conn.callbacks()
+
+		wc.processHistorySync(ctx, cli, makeHistoryEvent(), cb)
+		ch, ok, err := st.GetChat(staleChatPN)
+		if err != nil || !ok || ch.Name != "Account A Secret Chat" || ch.UnreadCount != 4 {
+			t.Fatalf("active processHistorySync failed to persist chat: ok=%v err=%v chat=%+v", ok, err, ch)
+		}
+		if pn, ok := st.ResolveLIDToPN(staleChatLID); !ok || pn != staleChatPN {
+			t.Fatalf("active processHistorySync failed to persist LID mapping: got (%q, %v)", pn, ok)
+		}
+
+		got := wc.canonicalize(cli, types.NewJID("888000222", types.HiddenUserServer), cb)
+		if got != "12025550888@s.whatsapp.net" {
+			t.Fatalf("canonicalize returned %q, want 12025550888@s.whatsapp.net", got)
+		}
+		if pn, ok := st.ResolveLIDToPN("888000222@lid"); !ok || pn != "12025550888@s.whatsapp.net" {
+			t.Fatalf("active canonicalize failed to persist LID mapping: got (%q, %v)", pn, ok)
+		}
+	})
+
+	t.Run("stale_client_handleEvent_and_OnConnected_fenced_after_swap_and_logout", func(t *testing.T) {
+		conn, _, st, _ := setupSeededConn(t, DefaultConfig())
+		sec := &blockingSecrets{}
+		vault, err := OpenDeviceVault(ctx, sec)
+		if err != nil {
+			t.Fatalf("OpenDeviceVault: %v", err)
+		}
+		defer vault.Close(ctx)
+		pairTestVaultDevice(t, vault)
+		vault.SetMeta("AccountB", acctBJIDStr, "999000222@lid", "AccountB")
+		if err := vault.Flush(ctx, true); err != nil {
+			t.Fatalf("vault Flush: %v", err)
+		}
+
+		cliOld := whatsmeow.NewClient(&store.Device{ID: &acctAJID}, waLog.Noop)
+		acctBJID := types.NewJID("12025550288", types.DefaultUserServer)
+		cliNew := whatsmeow.NewClient(&store.Device{ID: &acctBJID}, waLog.Noop)
+		wc := &waClient{vault: vault, store: st, cli: cliNew, connected: true}
+
+		staleCB := conn.callbacks()
+		if err := conn.Logout(ctx); err != nil {
+			t.Fatalf("Logout: %v", err)
+		}
+		// Late OnConnected from stale callback must not re-stamp account_jid or LID mapping into wiped store.
+		staleCB.OnConnected("AccountA", "12025550199@s.whatsapp.net", "111222333@lid")
+		if pn, ok := st.ResolveLIDToPN("111222333@lid"); ok {
+			t.Fatalf("stale OnConnected repopulated LID mapping after Logout: %s", pn)
+		}
+		if got := conn.Status(ctx).State; got != connector.StateNotSignedIn {
+			t.Fatalf("stale OnConnected clobbered status to %q", got)
+		}
+
+		// Late LoggedOut from replaced cliOld must neither flip wc.connected nor clear Account B's vault.
+		var finishedErr error
+		wc.handleEvent(ctx, cliOld, true, staleCB, &events.LoggedOut{}, func(err error) { finishedErr = err })
+		if finishedErr == nil {
+			t.Fatal("stale LoggedOut did not signal finish for old client")
+		}
+		wc.mu.Lock()
+		stillConnected := wc.connected && wc.cli == cliNew
+		wc.mu.Unlock()
+		if !stillConnected {
+			t.Fatal("stale cliOld LoggedOut clobbered active cliNew connected flag")
+		}
+		if !vault.HasPairedDevice(ctx) {
+			t.Fatal("stale cliOld LoggedOut cleared Account B's paired vault")
+		}
+	})
 }
