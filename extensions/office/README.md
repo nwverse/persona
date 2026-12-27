@@ -24,7 +24,7 @@ The official `persona-office` skill creates Word, PowerPoint and Excel files fro
 
 ## Commands
 
-The program is `<skill dir>/bin/office` (`bin/office.exe` on Windows; write the path with forward slashes there, `C:/…`, since Git Bash eats backslashes), with the same commands and flags as `personad office`:
+The program is `<skill dir>/bin/office` (`bin/office.exe` on Windows; write the path with forward slashes there, `C:/…`, since Git Bash eats backslashes). Use this bundled command for the features below. An older `personad office` may have fewer options.
 
 | Command | What it does |
 | --- | --- |
@@ -32,6 +32,8 @@ The program is `<skill dir>/bin/office` (`bin/office.exe` on Windows; write the 
 | `office pptx <file.md> [-o out.pptx] [--title T]` | 16:9 presentation |
 | `office xlsx <file.json\|file.csv> [-o out.xlsx]` | Excel workbook; formulas are computed into the file so previews show them |
 | `office check <file.docx\|.xlsx\|.pptx>` | Reads the structure back: title, sheets, slide titles, tables, formula counts |
+| `office notes-template talk.md` | Print an empty JSON speaker script with one row per slide |
+| `office pptx talk.md --speaker-notes talk.notes.json` | Include the selected speaker notes in a newly generated deck |
 | `office notes deck.pptx` | Locate speaker notes without displaying the text |
 | `office compare old.xlsx new.xlsx` | Compare saved worksheet data, formulas and visibility |
 
@@ -104,6 +106,38 @@ Adding `--excerpts` can reveal a stored address, property name or other
 private text. Do this only when you need to check the wording. Excerpts
 for a deletion stop at the end of that deletion even if its enclosing
 hidden run contains more text.
+
+## Write a presentation with speaker notes
+
+From Office 1.8, keep the text for the audience in Markdown and put speaking
+cues in a separate JSON file. The ordinary `pptx` command still creates a deck
+without notes.
+
+1. Finalize the Markdown and local pictures. Run `office notes-template talk.md`.
+   Save the printed JSON in a new private file such as `talk.notes.json`. The
+   command itself writes no file. The template follows the real slide boundaries
+   and contains empty rows, with no titles or body text.
+2. Edit only the `text` values in `slides`. For example, a row could become
+   `{"slide":2,"text":"Pause for questions.\nShow the sample."}`.
+   Use one-based positions. Leave other rows blank or omit them. Each newline
+   starts a paragraph. Links and Markdown remain plain text.
+3. Run `office pptx talk.md --speaker-notes talk.notes.json -o speaker.pptx`.
+   The program checks the source revision, writes native notes pages and reads
+   each full note back before replacing the output. The result reports
+   `speaker_note_pages` without quoting your script. Inspect positions with
+   `office notes speaker.pptx`.
+
+**Notes travel with the deck.** Anyone receiving the file can inspect them.
+To make a separate audience copy, run `office pptx talk.md -o audience.pptx`.
+On systems with Unix permissions, new decks with notes are owner-only.
+Replacing a writable regular output preserves its previous permissions.
+
+A change to the Markdown or an included image invalidates the template.
+Regenerate it and check assignments before copying cues across. Changing the
+output name leaves the template usable. The JSON file must contain a nonempty
+note and fit in 2 MiB. Each page permits 8,000 Unicode code points and 200
+paragraphs, with 128,000 code points and 4,096 paragraphs across the script.
+Duplicate positions, invalid XML characters and unknown fields stop the write.
 
 ## Find PowerPoint speaker notes
 
@@ -187,6 +221,60 @@ cell text and formulas. A shared string counts at every reference. Shared,
 array and data-table formulas, ambiguous addresses and unresolved worksheet
 parts stop the comparison. A successful exit means the comparison ran.
 Read `different` to see whether it found changes in the supported content.
+
+### Match records after a sort
+
+From Office 1.9, compare a table by a stable key when rows or columns
+have moved. For an order number in A and a line number in C, run
+
+```sh
+office compare original.xlsx update.xlsx --sheet Orders --key A,C
+```
+
+The letters come from the **first** workbook. Columns in the second are
+matched by exact, unique text headers. A later version can put the line
+number in column F. For a single identifier use `--key A`. Use one to
+four distinct letters or column names like `AA`, separated by commas
+without spaces. The same sheet name must exist in both files.
+
+- Headers default to row 1. Set `--header 3` for both files. Add
+  `--after-header 4` if the revised header moved to row 4. Saved cells
+  above the header are counted separately and excluded. Every populated
+  row below it must belong to the table, including any totals row.
+- Each key component must be a nonblank constant. Duplicate identifiers,
+  formulas or saved errors in keys, ambiguous headers and fields without
+  headers stop the comparison. Diagnostics identify workbook and
+  coordinates without quoting private cells. Choose a reliable key or
+  compare by address if the sheet lacks one.
+- Case and whitespace in text matter. The text `001` differs from the
+  number `1`. Numeric spellings such as `1.00` and `1e0` match. Compound
+  keys compare each typed part separately. Changing a key removes one
+  record and adds another. Renaming a non-key header removes one column
+  and adds another.
+
+Start with `rows` and `columns`. A matched row can be both `moved` and
+`edited`. A move means its absolute row number changed, including shifts
+after an insertion. `unchanged` counts matched rows without field edits.
+`content_changed` includes added and removed headers, even empty columns.
+`layout_changed` covers moved rows and columns, header position and sheet
+position or visibility. `different` also includes `date_system_changed`.
+Numeric dates compare as stored numbers. Check the date systems before
+interpreting them.
+
+`totals` counts changed data cells. `entry_count` also includes added or
+removed headers and, with `--moves`, individual moves. Header changes
+come first, then original rows, then new rows. A field identifies the
+old and new coordinates where they exist, even for a previously blank
+field, and whether its record was matched, added or removed. A formula
+whose references were rewritten after sorting still counts as a raw
+formula change. The tool never infers equivalent expressions.
+
+Use `--values` only for an authorized content review. It reveals header
+text, key components and changed values or formulas on that page.
+Matched keys use the first file's spelling. The same preview limits as
+the coordinate comparison apply. Keep the key order, header rows and
+`--moves` setting unchanged when continuing with `--offset` and
+`--revision`.
 
 ## Hidden Excel sheets
 
