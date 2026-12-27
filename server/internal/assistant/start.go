@@ -401,7 +401,7 @@ func (s *Service) refreshInstructions(ctx context.Context) {
 		spaces = append(spaces, s.spaceTracks(ctx)...) // a node that keeps no track directory gets none (prepareSpaceIf)
 	}
 	targets := map[string][]string{machine: spaces}
-	archived, known := s.archivedSet()
+	archived, known := s.archive().Machines()
 	for _, m := range s.strictFleetMachines() {
 		if open, _ := s.nodeSessionsWhere(m.ID, func(c *proto.Session) bool {
 			return sessionauth.OpenInAssistantDir(c, m.assistantCwd(), m.manager, archived)
@@ -1229,7 +1229,9 @@ func (s *Service) startRoutes() {
 			launch := p
 			launch.Start.StartOpID = opID
 			execCtx, attempt := startops.Track(execCtx, store)
+			started := time.Now()
 			result, err := s.launchAppConversation(execCtx, launch)
+			attempt.LogFailure(execCtx, s.logf, started, err)
 			if launch.Start.Task && result.Session.SessionID != "" && err != nil {
 				return taskapp.ConversationFailure(lang, result.Session, err)
 			}

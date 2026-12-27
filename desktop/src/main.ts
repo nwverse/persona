@@ -1,4 +1,4 @@
-import { ActiveRouteController, HubViewManager, SessionHandlerOwners } from "./hub-views.js";
+import { ActiveRouteController, HubViewManager, SessionHandlerOwners, setHubViewLive } from "./hub-views.js";
 import { hubViewWindow } from "./hub-view-window.js";
 import { HubSwitcher, extractHubsHandoff, savedHubRoutes, type HubConnection, type HubHandoffEntry } from "./hub-switch.js";
 import { networkInterfaces } from "node:os";
@@ -91,9 +91,20 @@ const multiHub = new MultiHubShellAggregator(({ needsYou, working, unread }) =>
     .replace("{needsYou}", String(needsYou)).replace("{working}", String(working)).replace("{unread}", String(unread)));
 const hubLabels = new Map<string, string>();
 const shellOwners = new Map<string, KeptHub>();
+let lastHubBadgesJSON = "{}";
 
 function syncBadge(): void {
   setBadge(mainWindow, multiHub.totalBadge());
+  const hubBadges = multiHub.badgeSnapshot();
+  const hubBadgesJSON = JSON.stringify(hubBadges, Object.keys(hubBadges).sort());
+  if (hubBadgesJSON !== lastHubBadgesJSON) {
+    lastHubBadgesJSON = hubBadgesJSON;
+    for (const kept of shellOwners.values()) {
+      if (kept.usable() && !kept.window.webContents.isDestroyed() && inHub(kept.owner, kept.window.webContents.getURL())) {
+        kept.window.webContents.send("desktop:hub-badges-changed", hubBadges);
+      }
+    }
+  }
 }
 
 function syncHubShell(): void {
@@ -279,14 +290,14 @@ const island = new NotchIsland(route => {
   const target = multiHub.resolveIslandRoute(route);
   const kept = target && hubViews.get(target.hubKey);
   if (kept) void focusHub(kept, target.route);
-}, (action, ringId) => {
+}, (action, targetKind) => {
   if (action === "answer" || action === "decline") {
-    const target = ringId ? multiHub.resolveRingTarget(ringId) : undefined;
+    const target = targetKind ? multiHub.resolveRingTarget(targetKind) : undefined;
     if (target) hubViews.get(target.hubKey)?.ringer.act(target.ringId, action);
     return;
   }
   if (action === "open") {
-    const key = multiHub.liveActionTarget(action);
+    const key = multiHub.liveActionTarget(action, targetKind);
     const kept = key === undefined ? undefined : hubViews.get(key);
     if (kept) void focusHub(kept);
     return;
@@ -435,9 +446,10 @@ async function rerouteTo(target: HubAddress, signal: AbortSignal, reason: "laten
     const network = routeNetwork();
     if (reason === "latency") {
       const owner = mainWindow;
+      if (owner !== hubViews.active?.window) return false;
       if (!await confirmRouteSession(target, signal, applySessionPin).catch(() => false)) return false;
-      if (signal.aborted || quitting || hubRoute !== route || mainWindow !== owner || owner.isDestroyed() ||
-          !owner.isVisible() || screenLocked || live.busy() || (setupWindow && !setupWindow.isDestroyed()) ||
+      if (signal.aborted || quitting || hubRoute !== route || mainWindow !== owner || hubViews.active?.window !== owner || owner.isDestroyed() ||
+          !owner.isVisible() || screenLocked || Boolean(hubViews.active && multiHub.hubBusy(hubViews.active.key)) || (setupWindow && !setupWindow.isDestroyed()) ||
           routeNetwork() !== network) return false;
     }
     const replacement = replaceMainWindow(target, window => window.destroy());
@@ -484,7 +496,7 @@ function syncRouteController(): void {
         allowLoopbackHTTP: allowLoopbackVia(),
         preferences: preferencesFor(hubRoute),
         network: routeNetwork,
-        canRecheck: () => !quitting && !screenLocked && !live.busy() && (!setupWindow || setupWindow.isDestroyed()) &&
+        canRecheck: () => !quitting && !screenLocked && !(hubViews.active && multiHub.hubBusy(hubViews.active.key)) && (!setupWindow || setupWindow.isDestroyed()) &&
           Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()),
         onReroute: (target, signal, reason) => rerouteTo(target.hub, signal, reason),
       });
@@ -690,7 +702,6 @@ async function createHubView(owner: HubAddress, route: SavedHubRoute | undefined
       nodeIntegrationInWorker: false,
       nodeIntegrationInSubFrames: false,
       webviewTag: false,
-      backgroundThrottling: false,
       spellcheck: true,
       ...(owner ? { partition: hubPartition(owner) } : {}),
     },
@@ -819,7 +830,7 @@ async function createHubView(owner: HubAddress, route: SavedHubRoute | undefined
         multiHub.setHubLabel(kept.key, deriveHubLabel(owner, hubLabels, undefined, kept.key));
         multiHub.setBadge(kept.key, initialBadge);
         multiHub.setIsland(kept.key, initialIsland);
-        multiHub.setLive(kept.key, initialLive);
+        setHubViewLive(multiHub, kept.key, current.webContents, initialLive);
         initialBadge = 0;
         initialIsland = initialLive = undefined;
       }
@@ -850,7 +861,7 @@ async function createHubView(owner: HubAddress, route: SavedHubRoute | undefined
   current.webContents.on("did-finish-load", () => { kept.crashed = false; });
   function setLive(value: unknown): void {
     if (!ownsShellState()) { initialLive = value; return; }
-    multiHub.setLive(kept.key, value);
+    setHubViewLive(multiHub, kept.key, current.webContents, value);
     live.set(multiHub.liveSnapshot());
   }
   const removeIPC = installDesktopIPC(current, {
@@ -868,6 +879,7 @@ async function createHubView(owner: HubAddress, route: SavedHubRoute | undefined
       multiHub.setBadge(kept.key, value);
       syncBadge();
     },
+    hubBadges: () => multiHub.badgeSnapshot(),
     switchHub: raw => current === mainWindow && !current.isDestroyed() ? switchHub(raw) : Promise.resolve({ ok: false, error: desktopStrings.switch_hub_unavailable! }),
     routes,
     island: {
@@ -923,7 +935,7 @@ async function createHubView(owner: HubAddress, route: SavedHubRoute | undefined
     initialIsland = EMPTY_ISLAND;
     if (ownsShellState()) {
       multiHub.setIsland(kept.key, EMPTY_ISLAND);
-      multiHub.setLive(kept.key, undefined);
+      setHubViewLive(multiHub, kept.key, current.webContents, undefined);
       ringer.stopAll();
     }
     if (!quitting && !current.isDestroyed() && current !== mainWindow) {

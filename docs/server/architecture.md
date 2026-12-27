@@ -1951,6 +1951,15 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   compiles unchanged through a one-line forwarder. The root's restart tests run the durable cards through a whole
   `Service` and stay in the root, unchanged; the component's own tests run on a `platformtest.FakeBase` with an
   in-memory `prepared_approvals` store.
+- **The active cards** are still the root's (`fleetBook.interactions`, #42495): this is a transitional state, and only
+  their reads are narrowed. Code outside the card files reads copies, `cardView`, `sessionCardViews` and
+  `activeCardViews` (`fleet_ix.go`, projected to `fleetstate.ActiveCardView`), or asks the fleet book a question; no
+  reader gets a live card or the map. What decides a claim, an answer right, a wait's identity or a handover, every
+  write, and the list publishing keep their own section under `fleet.mu`. Each function that touches the map is listed
+  by name in `server/internal/archguard/testdata/card_access.txt`, which only shrinks (`TestCardAccessOnlyShrinks`).
+  The schedule names a wait itself (`schedule.WaitKey`) from facts the fleet book reads at one moment
+  (`schedule.CardWaits`), and asks the questions' own book for a conversation's own question
+  (`schedule.OwnQuestions`): the two keep different cards and match machines differently, so they are not one count.
 - **The Inbox's chat visibility boundary on tool calls** is `assistant/inboxvisibility` (#7891): which source a chat
   tool reads, the veto before an Inbox conversation's call that would read an excluded chat or one the boundary cannot
   verify, and the filter after a global search or chat list, which keeps only the rows the boundary can show.
@@ -2014,9 +2023,9 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   settings keep storing the selection under the same fields and own its commit; `main_chat.go` has the one conversion
   (`setMain`, `mainSelection`), and archguard's `TestMainSelectionHasOneWriter` lists who may write those fields. The
   same file adapts the root's providers to the package's narrow ports. A rotation still commits the profile, the
-  archive and the handoff in one write, in the adapter's `CommitArchived`, because the archive's book is the root's.
+  archive and the handoff in one write, the adapter's `CommitArchived`, to which the archive's owner adds its row.
   What stays in the root is not the main conversation's: the conversation start, the session lookup, the machine a
-  legacy selection is confirmed on (`confirmedMainMachine`, which many readers share), the rename and archive, and
+  legacy selection is confirmed on (`confirmedMainMachine`, which many readers share), the rename, and
   the transfer of to-dos, schedules and grants (`main_handover.go`), which writes the to-do table. The start op
   receipts serve every conversation's start and live in `sessionauth.Starts`.
 - **What may leave a conversation** is `assistant/outboundonce` (#43445). `Gate` decides whether a hand-off, a task
@@ -2036,6 +2045,16 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   channel (the walk back to a visitor's root is `requestrole.VisitorTree`); `larkx_dm.go` is the Lark private-DM
   adapter in one block, which tells two facts of its own (`visitorGuest`, `visitorKept`). `guest.go` imports nothing of
   Lark's, which the same test checks.
+- **The archived conversations** are `assistant/conversation/archive` (#43445). `Archive` owns the book, its lock, its
+  loading and its settings row (`assistant.archived`), and what may not be archived. Readers get a `Snapshot`; an
+  unreadable book is an error, never an empty one. `Archive.Set` archives and brings back, then runs what follows in
+  order: the space's or the direction's end, the seen mark, the runtime cache, the hand-over of its open tasks, the
+  shares. A flow that archives inside its own write stages an `Edit`: a direction's replacement (`StageEntry`) and the
+  idle rotation (`SaveBeside`). The edit adds the archive's row to that write and takes effect once it is saved. After
+  a failed save `Set` reads the book again, and the other two keep the one in memory. The settings own the commit and
+  the lock that orders changes; the archive's lock is innermost and is not held while the store writes.
+  `conversations.go` adapts the root's providers. Archguard's `TestConversationArchiveHasOneOwner` lists who else may
+  name the row and who may stage an edit. Pins read the archive through the owner (`convpins`).
 - **The idle fresh_segment rotation** is `assistant/autofresh` (#7891): the minute loop over the main conversation and
   the direction leaders the policy names, the fences a conversation passes before it rotates (idle long enough, no
   turn, card, queued input, compaction or switch), the probe of its active segment's compactions and items, the

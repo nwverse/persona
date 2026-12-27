@@ -270,7 +270,7 @@ func indexReview(index *assistantwire.WeeklyReviewList, week string, raw json.Ra
 }
 
 func adoptBooking(ctx context.Context, tx pgx.Tx, row extension.Record, review assistantwire.WeeklyReview, clock *meetingClock, legacyCall assistantwire.UrgentCallID, zone *time.Location) error {
-	due, err := db.LockPersonalTodoDueTx(ctx, tx, string(review.Meeting.TodoID))
+	due, err := db.LockTodoDueTx(ctx, tx, string(review.Meeting.TodoID))
 	if errors.Is(err, db.ErrTodoNotFound) {
 		return nil
 	}

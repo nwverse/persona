@@ -348,6 +348,14 @@ func TestSettingMapReleaseOrdersLeaseBeforeProtection(t *testing.T) {
 	}
 }
 
+func TestTodoStagesByIDEmptySelection(t *testing.T) {
+	for _, got := range []map[string]string{nil, {"stale": "old"}} {
+		if err := (*DB)(nil).TodoStagesByID(t.Context(), nil, &got); err != nil || got == nil || len(got) != 0 {
+			t.Fatalf("empty selection: %v, %v", got, err)
+		}
+	}
+}
+
 func TestTodoStagesByIDLargeLegacyMap(t *testing.T) {
 	d := open(t)
 	// Force a toasted document. Per-ID extraction repeatedly decompresses
@@ -386,7 +394,13 @@ func TestTodoStagesByIDStorageFormats(t *testing.T) {
 		if err := d.PutSetting(ctx, TodoStagesKey, map[string]any{"a": "selected", "b": "hidden", "c": nil}); err != nil {
 			t.Fatal(err)
 		}
-		var got map[string]any
+		for id, want := range map[string]map[string]any{"a": {"a": "selected"}, "missing": {}, "c": {"c": nil}} {
+			var one map[string]any
+			if err := d.TodoStagesByID(ctx, []string{id}, &one); err != nil || one == nil || !maps.Equal(one, want) {
+				t.Fatalf("single %s: got %v, %v", id, one, err)
+			}
+		}
+		got := map[string]any{"stale": true}
 		if err := d.TodoStagesByID(ctx, []string{"a", "missing", "a", "c"}, &got); err != nil {
 			t.Fatal(err)
 		}

@@ -89,42 +89,38 @@ type Source struct {
 	// Dump, when set, is given every unit day this package makes (replays keep them beside their reports).
 	Dump func(ref, day string, lines []string)
 
-	mu             sync.Mutex
-	day            string // the day the pass reads (Begin)
-	switches       map[string]entry.SwitchSetting
-	cursors        map[string]string // committed (State.Cursors)
-	pending        map[string]string // advanced by this pass, committed at End
-	status         map[string]*entry.SourceStatus
-	counted        map[string]bool // "<code>|<ref>@<day>": a unit counted once per pass
-	sessions       map[string]hubapi.Session
-	seen           map[string]store.SeenSession // sessions known before this pass (State.SeenSessions, cursors, admitted units)
-	listed         map[string]store.SeenSession // sessions this pass found in the hub's list: kept at End
-	first          map[string]string            // the day of a session's first item, read from the start this pass
-	diag           map[string]sessionDiag       // per-session v0.5 read diagnostics and classification this pass
-	fromHist       map[string]bool              // sessions only the hub's session history listed this pass
-	hist           *store.HistoryRead           // how this pass could list the day's sessions from history (nil: not asked)
-	histAt         time.Time                    // the window's start history was asked for
-	folds          map[string]*foldPage
-	foldCache      map[string]*foldCacheEntry      // cross-day fold cache reused across Backfill/Rerun passes
-	foldCacheOrder []string                        // insertion order for bounded foldCache eviction
-	cards          map[string][]hubapi.Interaction // day → the cards of the day
-	cardErr        map[string]error
-	todos          map[string]hubapi.Todo
-	decided        map[string][]hubapi.Decision
-	about          string
-	memories       map[string]hubapi.MemoryFile
-	ledgers        map[string][]hubapi.LedgerEntry
-	sentSeen       map[int64]bool
-	sentNoID       map[string]bool
-	private        map[string]bool // recordings marked private
-	srcOf          map[string]string
-	days           map[string]wire.KBDayResult
-}
-
-type foldPage struct {
-	base      int // the after_seq it was read from
-	items     []hubapi.Item
-	truncated bool
+	mu         sync.Mutex
+	day        string // the day the pass reads (Begin)
+	switches   map[string]entry.SwitchSetting
+	cursors    map[string]string // committed (State.Cursors)
+	pending    map[string]string // advanced by this pass, committed at End
+	status     map[string]*entry.SourceStatus
+	counted    map[string]bool // "<code>|<ref>@<day>": a unit counted once per pass
+	sessions   map[string]hubapi.Session
+	seen       map[string]store.SeenSession // sessions known before this pass (State.SeenSessions, cursors, admitted units)
+	listed     map[string]store.SeenSession // sessions this pass found in the hub's list: kept at End
+	first      map[string]string            // the day of a session's first item, read from the start this pass
+	diag       map[string]sessionDiag       // per-session v0.5 read diagnostics and classification this pass
+	fromHist   map[string]bool              // sessions only the hub's session history listed this pass
+	hist       *store.HistoryRead           // how this pass could list the day's sessions from history (nil: not asked)
+	histAt     time.Time                    // the window's start history was asked for
+	folds      map[string]*ItemsView
+	items      *ItemsCache                     // shared with CloneForFast; not part of a pass
+	reader     ItemsReader                     // what the passes of this source are
+	itemsStats ItemsStats                      // read since the last LogItemReads
+	agents     AgentFilter                     // SetAgents
+	cards      map[string][]hubapi.Interaction // day → the cards of the day
+	cardErr    map[string]error
+	todos      map[string]hubapi.Todo
+	decided    map[string][]hubapi.Decision
+	about      string
+	memories   map[string]hubapi.MemoryFile
+	ledgers    map[string][]hubapi.LedgerEntry
+	sentSeen   map[int64]bool
+	sentNoID   map[string]bool
+	private    map[string]bool // recordings marked private
+	srcOf      map[string]string
+	days       map[string]wire.KBDayResult
 }
 
 type sessionDiag struct {
@@ -358,35 +354,20 @@ func MergeSessionClass(prev, next store.SeenSession, meta SessionMergeMeta) (sto
 	return merged, nil
 }
 
-type foldCacheEntry struct {
-	cursor  string
-	updated time.Time
-	page    *foldPage
-}
-
-const maxFoldCacheEntries = 64
-
-// ClearFoldCache clears the in-memory cross-day folded page cache.
-func (s *Source) ClearFoldCache() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.foldCache = map[string]*foldCacheEntry{}
-	s.foldCacheOrder = nil
-}
-
 // With adds the hub's other sources to src.
 func With(src kbsrc.Source, hub hubapi.Hub, loc *time.Location) *Source {
 	if loc == nil {
 		loc = time.UTC
 	}
-	s := &Source{Source: src, Hub: hub, Loc: loc}
+	s := &Source{Source: src, Hub: hub, Loc: loc, items: NewItemsCache(), reader: ReadDaily}
 	s.reset()
 	return s
 }
 
 // CloneForFast returns an independent *Source sharing the underlying kbsrc.Source and hubapi.Hub
 // with fresh per-pass scratch maps so RunFast can read today's units concurrently with RunDaily/RunWeekly
-// without contending on or overwriting the background pass's cursors and session buffers.
+// without contending on or overwriting the background pass's cursors and session buffers. The two share only the
+// session items cache, which has its own lock.
 func (s *Source) CloneForFast() *Source {
 	if s == nil {
 		return nil
@@ -394,7 +375,20 @@ func (s *Source) CloneForFast() *Source {
 	cp := With(s.Source, s.Hub, s.Loc)
 	cp.Logf = s.Logf
 	cp.Machine = maps.Clone(s.Machine)
+	cp.items, cp.reader = s.items, ReadFast
 	return cp
+}
+
+// SessionItems is the cache the sessions' items are read through, for the signals to share what the pass read.
+func (s *Source) SessionItems() *ItemsCache { return s.items }
+
+// LogItemReads logs how much was read of the agent sessions' items since the last call.
+func (s *Source) LogItemReads(day string) {
+	s.mu.Lock()
+	stats := s.itemsStats
+	s.itemsStats = ItemsStats{}
+	s.mu.Unlock()
+	stats.Log(s.logf, s.reader, day)
 }
 
 func (s *Source) reset() {
@@ -407,10 +401,7 @@ func (s *Source) reset() {
 	s.diag = map[string]sessionDiag{}
 	s.fromHist = map[string]bool{}
 	s.hist = nil
-	s.folds = map[string]*foldPage{}
-	if s.foldCache == nil {
-		s.foldCache = map[string]*foldCacheEntry{}
-	}
+	s.folds = map[string]*ItemsView{}
 	s.cards = map[string][]hubapi.Interaction{}
 	s.cardErr = map[string]error{}
 	s.todos = map[string]hubapi.Todo{}
@@ -727,6 +718,9 @@ func (s *Source) bounds(day string) (time.Time, time.Time, error) {
 	return start, start.AddDate(0, 0, 1), nil
 }
 
+// PerRPCBoundedRecent marks Source as bounding each source/RPC individually via kbsrc.ReadHooks.
+func (*Source) PerRPCBoundedRecent() {}
+
 // Recent adds, to what the knowledge base and the conversations list, the units of this package active in
 // [since, until): agent sessions, the day's cards, to-dos, and "about me" and memory files new or changed since
 // last read. Recordings follow K11 and their private mark. Nothing here fails the day.
@@ -764,27 +758,7 @@ func (s *Source) RecentForKinds(ctx context.Context, since, until time.Time, kin
 
 	var out []wire.KBEntry
 	if all || len(kbKinds) > 0 {
-		var (
-			in  []wire.KBEntry
-			err error
-		)
-		if all {
-			in, err = s.Source.Recent(ctx, since, until)
-		} else if kr, ok := s.Source.(interface {
-			RecentForKinds(context.Context, time.Time, time.Time, []string) ([]wire.KBEntry, error)
-		}); ok {
-			in, err = kr.RecentForKinds(ctx, since, until, kbKinds)
-		} else {
-			raw, rerr := s.Source.Recent(ctx, since, until)
-			err = rerr
-			if err == nil {
-				for _, e := range raw {
-					if want[e.Kind] {
-						in = append(in, e)
-					}
-				}
-			}
-		}
+		in, err := kbsrc.RecentForKinds(ctx, s.Source, since, until, kbKinds)
 		if err != nil {
 			return in, err
 		}
@@ -802,72 +776,73 @@ func (s *Source) RecentForKinds(ctx context.Context, since, until time.Time, kin
 
 	day := since.In(s.Loc).Format("2006-01-02")
 	_, end, _ := s.bounds(day)
-	if all || want[KindAgents] {
-		out = append(out, s.agentEntries(ctx, since, end)...)
-	}
-	if all || want[KindAsks] {
-		out = append(out, s.askEntries(ctx, day)...)
-	}
-	if all || want[KindTodos] {
-		out = append(out, s.todoEntries(ctx, since, end)...)
-	}
-	if all || want[KindAbout] {
-		out = append(out, s.aboutEntries(ctx, since)...)
-	}
-	if all || want[KindMemory] {
-		out = append(out, s.memoryEntries(ctx, since, end)...)
-	}
-	if all || want[KindLedger] {
-		out = append(out, s.ledgerEntries(ctx, day, since, end)...)
+	for _, opt := range []struct {
+		kind string
+		fn   func(context.Context) []wire.KBEntry
+	}{
+		{KindAgents, func(c context.Context) []wire.KBEntry { return s.agentEntries(c, since, end) }},
+		{KindAsks, func(c context.Context) []wire.KBEntry { return s.askEntries(c, day) }},
+		{KindTodos, func(c context.Context) []wire.KBEntry { return s.todoEntries(c, since, end) }},
+		{KindAbout, func(c context.Context) []wire.KBEntry { return s.aboutEntries(c, since) }},
+		{KindMemory, func(c context.Context) []wire.KBEntry { return s.memoryEntries(c, since, end) }},
+		{KindLedger, func(c context.Context) []wire.KBEntry { return s.ledgerEntries(c, day, since, end) }},
+	} {
+		if !all && !want[opt.kind] {
+			continue
+		}
+		if err := kbsrc.CheckYield(ctx); err != nil {
+			return out, err
+		}
+		t0 := time.Now()
+		es, _ := kbsrc.RunRPC(ctx, opt.kind, false, func(c context.Context) ([]wire.KBEntry, error) { return opt.fn(c), c.Err() })
+		kbsrc.Logf(ctx, "source=%s count=%d elapsed=%.2fs", opt.kind, len(es), time.Since(t0).Seconds())
+		if err := kbsrc.CheckYield(ctx); err != nil {
+			return out, err
+		}
+		out = append(out, es...)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Updated.After(out[j].Updated) })
 	return out, nil
 }
 
-// filterRecordings drops recordings when K11 is off and those marked private (the hub's meeting-private mark, when
-// it ships: "private": true, or a "private" / "私密" tag).
+// filterRecordings drops recordings when K11 is off and those already known or tagged private.
+// Detail-level privacy metadata is enforced by Source.Get so listing never fetches details.
 func (s *Source) filterRecordings(ctx context.Context, in []wire.KBEntry) []wire.KBEntry {
+	t0 := time.Now()
 	s.mu.Lock()
 	on := entry.On(s.switches, entry.K11Recordings)
 	s.mu.Unlock()
 	out := in[:0:0]
-	off := false
+	var off bool
+	var total, kept int
 	for _, e := range in {
 		if e.Kind != "recordings" {
 			out = append(out, e)
 			continue
 		}
+		total++
 		if !on {
 			off = true
 			continue
 		}
-		if s.isPrivate(ctx, e) {
+		s.mu.Lock()
+		priv := s.private[e.ID]
+		s.mu.Unlock()
+		if !priv && slices.ContainsFunc(e.Tags, func(t string) bool { return strings.EqualFold(t, "private") || t == "私密" }) {
+			s.markPrivate(e.ID)
+			priv = true
+		}
+		if priv {
 			continue
 		}
+		kept++
 		out = append(out, e)
 	}
 	if off {
 		s.off(entry.SrcRecording, "recordings", entry.K11Recordings)
 	}
+	kbsrc.Logf(ctx, "source=recordings.filter count=%d kept=%d dropped=%d elapsed=%.2fs", total, kept, total-kept, time.Since(t0).Seconds())
 	return out
-}
-
-func (s *Source) isPrivate(ctx context.Context, e wire.KBEntry) bool {
-	for _, t := range e.Tags {
-		if strings.EqualFold(t, "private") || t == "私密" {
-			s.markPrivate(e.ID)
-			return true
-		}
-	}
-	d, err := s.Source.Get(ctx, e.Kind, e.ID)
-	if err != nil {
-		return false
-	}
-	priv := privateMeta(d.Meta)
-	if priv {
-		s.markPrivate(e.ID)
-	}
-	return priv
 }
 
 func privateMeta(raw json.RawMessage) bool {

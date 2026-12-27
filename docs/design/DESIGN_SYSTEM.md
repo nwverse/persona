@@ -4281,6 +4281,36 @@ Current gaps against this contract are listed in `docs/design/HIG_AUDIT.md`. No 
 | Orca terminal at the phone's size | Follow-up in #17056 | Read at the computer's size | Fitted while the phone controls it: "Controlling", the phone's grid under the title (#19324) | Android first |
 | Tokens source | hand-written | hand-written | generated from `spec/tokens` | Apple and Android drift fails a test; the web is unchecked |
 
+### Space Pro Overview (#44151)
+
+For people checking their day or following Agents in a headset, the existing Overview command opens in the main
+window. Keep one entry directly below the sidebar identity. When the sidebar is collapsed, keep Overview in the
+home title bar. The page's title bar opens or recalls the smaller glance. Preserve the two primary destinations,
+the initial conversation, saved layouts and the separate companion lifecycle.
+
+Arrange computers, today's usage, the current knowledge scope and tasks due today in four tiles, two per row when
+space is tight. Keep requests and upcoming work beside activity and unread results on wide windows. Stack the
+sections at large type or narrow widths. One whole row is a gaze target. Keep a selected request identifiable
+while reviewing it on the right and retain the reading position on return. Never present an unreported day as
+zero usage or expose a sensitive question's title.
+
+### Space Pro conversation and review surfaces (#43970)
+
+For people reading Assistant across a wide field of view, center the transcript and editor on the same reading
+column. Reuse the launcher mark at entry. On an empty account, explain how to start the first chat from the sidebar and allow
+people to reveal it from focus mode. On very large text settings, use the Android 1.35 scale cap for the sidebar,
+window title, Agent list and conversation controls. The message body and editor keep the chosen reading size.
+Show local Sending, hub-confirmed Processing, queued custody and delivery separately. Keep intermediate
+steps behind one disclosure and fetch saved details only on request. The header stays reachable while the opened
+body scrolls. Expanding in one window leaves the other windows alone.
+
+For people supervising Agents, show a request count on its session and Approvals tab, and count sessions in group
+headings. Retain waiting sessions even when their group is collapsed. Keep the side reviewer temporary so the user
+can return to the interrupted work. A gaze target must never switch from stopping the microphone to sending a
+message while speech recognition updates. Use separate targets for these two actions. Show the available companion
+windows in the existing desk selector so people can predict a layout change before applying it. Window miniatures
+describe roles, never message contents or system coordinates.
+
 ## HarmonyOS native structure
 
 HarmonyOS 7 / API 26 uses native ArkUI Navigation, destination titles, lists, menus, sheets, selection controls and

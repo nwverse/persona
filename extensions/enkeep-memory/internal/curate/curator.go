@@ -130,6 +130,11 @@ type Curator struct {
 	// Stage1ReadTimeout overrides the 120s per-call timeout on Stage-1 platform
 	// reads (0 uses DefaultStage1ReadTimeout).
 	Stage1ReadTimeout time.Duration
+	// Stage1AggregateReadTimeout overrides the 20m anti-hang safety ceiling for
+	// an aggregate Stage-1 Recent scan (0 uses DefaultStage1AggregateReadTimeout).
+	Stage1AggregateReadTimeout time.Duration
+	// Stage1OptionalSourceTimeout overrides the 10m fallback ceiling per optional Stage-1 source.
+	Stage1OptionalSourceTimeout time.Duration
 
 	// runMu strictly serializes primary background write passes (RunDaily, RunWeekly, RunSynth, Forget, Revalidate,
 	// and LiveDelta drain commits) so releasing c.St.Lock() between weekly stages/batches never lets concurrent
@@ -863,6 +868,10 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 	if err != nil {
 		return nil, 0, err
 	}
+	if src := c.agentSource(); src != nil {
+		src.SetAgents(c.Config().AgentFilter())
+		defer src.LogItemReads(day)
+	}
 	// The next local midnight, not start+24h: a day is 23 or 25 hours long when daylight saving time changes.
 	end := start.AddDate(0, 0, 1)
 	var entries []wire.KBEntry
@@ -874,7 +883,7 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 	if ctx != nil && ctx.Err() != nil {
 		return nil, 0, ctx.Err()
 	}
-	if errors.Is(callErr, ErrDailyStage1ReadTimeout) {
+	if errors.Is(callErr, ErrDailyStage1ReadTimeout) || errors.Is(callErr, ErrBackgroundPaused) || errors.Is(callErr, pressure.ErrSuspended) {
 		return nil, 0, callErr
 	}
 	if callErr != nil {
@@ -1288,6 +1297,20 @@ func kbChatsSource(src kbsrc.Source) kbsrc.Source {
 		}
 	}
 	return cur
+}
+
+// agentSource is the source that reads the agent sessions, also under a trial's *kbsrc.DryRun; nil when there is none.
+func (c *Curator) agentSource() *srcs.Source {
+	cur := c.Src
+	for {
+		dry, ok := cur.(*kbsrc.DryRun)
+		if !ok || dry == nil {
+			break
+		}
+		cur = dry.Source
+	}
+	src, _ := cur.(*srcs.Source)
+	return src
 }
 
 // cachedChatMeta memoizes Get("chats", id) metadata across days within one rhythm pass.

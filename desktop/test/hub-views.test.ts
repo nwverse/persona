@@ -6,9 +6,46 @@ import { join } from "node:path";
 import test from "node:test";
 import { seeded } from "./seeded.js";
 import type { BaseWindow } from "electron";
-import { ActiveRouteController, HubViewManager, SessionHandlerOwners, type HubSessionHandlers } from "../src/hub-views.js";
+import { ActiveRouteController, HubViewManager, SessionHandlerOwners, setHubViewLive, type HubSessionHandlers } from "../src/hub-views.js";
 import { HubRouteController, HubRoutePreferences, buildSavedHubRoute, type CandidateInspector } from "../src/hub-route.js";
 import { parseHubAddress } from "../src/urls.js";
+import { MultiHubShellAggregator } from "../src/multi-hub.js";
+
+test("only the Hub with live media opts out of background throttling until its last activity ends", () => {
+  const shell = new MultiHubShellAggregator();
+  shell.setHubLabel("a", "One");
+  shell.setHubLabel("b", "Two");
+  shell.setForeground("b");
+  const page = () => {
+    const changes: boolean[] = [];
+    return {
+      changes,
+      isDestroyed: () => false,
+      getBackgroundThrottling: () => changes.at(-1) ?? true,
+      setBackgroundThrottling: (allow: boolean) => { changes.push(allow); },
+    };
+  };
+  const a = page(), b = page();
+  const call = { name: "Persona", muted: true };
+  const recording = { name: "Meeting", paused: false };
+
+  setHubViewLive(shell, "a", a, { call });
+  setHubViewLive(shell, "b", b, { offers: { meeting: true } });
+  assert.deepEqual(a.changes, [false]);
+  assert.deepEqual(b.changes, []);
+
+  setHubViewLive(shell, "a", a, { call, recording });
+  setHubViewLive(shell, "a", a, { recording });
+  assert.deepEqual(a.changes, [false]);
+  setHubViewLive(shell, "b", b, { recording });
+  setHubViewLive(shell, "a", a, undefined);
+  assert.deepEqual(a.changes, [false, true]);
+  assert.deepEqual(b.changes, [false]);
+
+  setHubViewLive(shell, "b", { ...b, isDestroyed: () => true }, undefined);
+  assert.equal(shell.hubBusy("b"), false);
+  assert.deepEqual(b.changes, [false]);
+});
 
 function lease(key: string) {
   return { key, visible: false, disposed: false, live: false, sandboxVisible: false, alive: true,
@@ -210,6 +247,7 @@ export const nativeImage = { createFromPath: () => ({}) };`,
 
 test("main.ts guards shared session teardown, route controller swaps, live switch continuity, and host-scoped closeToTray", async () => {
   const main = await readFile(join(import.meta.dirname, "..", "..", "src", "main.ts"), "utf8");
+  assert.doesNotMatch(main, /backgroundThrottling:\s*false/, "idle Hub views must start with Chromium throttling enabled");
   assert.ok(main.includes("const sessionOwner = sessionOwners.claim(hubSession);"));
   assert.ok(main.includes("sessionOwners.release(hubSession, sessionOwner);"));
   assert.ok(!main.includes("session.setPermissionRequestHandler(null)"), "must never clear shared session handlers unconditionally");
@@ -767,4 +805,22 @@ test("HubViewManager allows switching from an idle foreground Hub when backgroun
   assert.equal(a.visible, true);
   assert.equal(candidateD.view.visible, false);
   assert.equal(manager.views.length, 3);
+});
+
+test("latency recheck guards use the active Hub even while a retained Hub has a call", async () => {
+  const views = new HubViewManager<ReturnType<typeof lease>>(3);
+  const shell = new MultiHubShellAggregator();
+  const background = await add(views, "background");
+  const foreground = await add(views, "foreground");
+  for (const view of [background, foreground]) shell.setHubLabel(view.key, view.key);
+  shell.setLive(background.key, { call: { name: "Call" }, offers: {} });
+  const foregroundBusy = () => Boolean(views.active && shell.hubBusy(views.active.key));
+  assert.ok(shell.liveSnapshot().call);
+  assert.equal(foregroundBusy(), false);
+  views.commit(background);
+  assert.equal(foregroundBusy(), true);
+
+  const main = await readFile(new URL("../../src/main.ts", import.meta.url), "utf8");
+  assert.match(main, /canRecheck: [^\n]*multiHub\.hubBusy\(hubViews\.active\.key\)/);
+  assert.match(main, /reason === "latency"[\s\S]*?hubViews\.active\?\.window !== owner[\s\S]*?multiHub\.hubBusy\(hubViews\.active\.key\)/);
 });

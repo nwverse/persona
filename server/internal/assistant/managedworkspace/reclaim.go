@@ -15,6 +15,7 @@ type reclaimStore interface {
 	ReclaimCandidates(context.Context, string, taskworkspace.ReclaimWindow) ([]taskworkspace.ReclaimCandidate, error)
 	ClaimWorkspaceReclaim(context.Context, taskworkspace.ReclaimCandidate, taskworkspace.ReclaimWindow) (*taskworkspace.Record, []taskworkspace.MergeProof, error)
 	SaveWorkspaceReclaim(context.Context, taskworkspace.ReclaimCandidate, taskworkspace.Record) error
+	SaveWorkspaceReclaimAt(context.Context, taskworkspace.ReclaimCandidate, taskworkspace.Record, time.Time, bool, bool) error
 	TakeWorkspaceMergeProbes(context.Context, taskworkspace.ReclaimCandidate) ([]string, error)
 }
 
@@ -105,22 +106,47 @@ func (c Component) Retention(ctx context.Context) taskworkspace.Retention {
 	return c.effectiveRetention(ctx, saved)
 }
 
+// ReclaimPolicy returns the effective retention and lifecycle switches for /assistant.
+func (c Component) ReclaimPolicy(ctx context.Context) (taskworkspace.Retention, bool, bool) {
+	if c.host.Store() == nil {
+		return c.effectiveRetention(ctx, taskworkspace.RetentionSetting{}), false, false
+	}
+	saved, err := c.retentionSetting(ctx, time.Time{})
+	if err != nil {
+		return "", false, false
+	}
+	return c.effectiveRetention(ctx, saved), saved.ReclaimOnPRMerged, saved.ReclaimOnArchive
+}
+
 // RetentionEdit prepares the retention row on the same store as the profile that will commit it.
 // Unlike a reclaim pass it never writes the activation time separately.
 func (c Component) RetentionEdit(ctx context.Context, st platform.Store, value taskworkspace.Retention, now time.Time) (taskworkspace.RetentionSetting, error) {
+	return c.PolicyEdit(ctx, st, taskworkspace.PolicyPatch{Retention: &value}, now)
+}
+
+// PolicyEdit prepares the workspace cleanup policy row on the same store as the profile that commits it.
+func (c Component) PolicyEdit(ctx context.Context, st platform.Store, patch taskworkspace.PolicyPatch, now time.Time) (taskworkspace.RetentionSetting, error) {
 	saved, err := readRetentionSetting(ctx, st, time.Time{})
 	if err != nil {
 		return saved, err
 	}
-	if _, enabled := c.effectiveRetention(ctx, saved).Grace(); saved.Since.IsZero() || !enabled {
+	if _, enabled := c.effectiveRetention(ctx, saved).Grace(); saved.Since.IsZero() || (patch.Retention != nil && !enabled) {
 		saved.Since = now.UTC()
 	}
-	saved.Override = value
+	if patch.Retention != nil {
+		saved.Override = *patch.Retention
+	}
+	if patch.ReclaimOnPRMerged != nil {
+		saved.ReclaimOnPRMerged = *patch.ReclaimOnPRMerged
+	}
+	if patch.ReclaimOnArchive != nil {
+		saved.ReclaimOnArchive = *patch.ReclaimOnArchive
+	}
 	return saved, nil
 }
 
-// ReclaimClosed is the only automatic sweep. Path-only worktrees have no
-// Manager operation to claim. Older Managers can still use worktree.reclaim.
+// ReclaimClosed runs the automatic sweep over closed managed workspaces and,
+// when enabled, safely reclaimable Persona/herdr-owned linked worktrees.
 func (c Component) ReclaimClosed(ctx context.Context, now time.Time) {
 	st, ok := c.host.Store().(reclaimStore)
 	if !ok {
@@ -131,7 +157,7 @@ func (c Component) ReclaimClosed(ctx context.Context, now time.Time) {
 		c.host.Logf("workspace cleanup retention: %v", err)
 		return
 	}
-	window := taskworkspace.ReclaimWindow{Setting: saved}
+	window := taskworkspace.ReclaimWindow{Setting: saved, Now: now}
 	if grace, enabled := c.effectiveRetention(ctx, saved).Grace(); enabled {
 		window.Cutoff = now.Add(-grace)
 	}
@@ -149,6 +175,7 @@ func (c Component) ReclaimClosed(ctx context.Context, now time.Time) {
 			c.host.Logf("closed workspace %s retained: %v", r.OperationID, err)
 		}
 	}
+	c.ReclaimOwnedWorktrees(ctx, now)
 }
 
 func (c Component) reclaimClosed(ctx context.Context, st reclaimStore, candidate taskworkspace.ReclaimCandidate, window taskworkspace.ReclaimWindow, now time.Time) error {
@@ -160,8 +187,12 @@ func (c Component) reclaimClosed(ctx context.Context, st reclaimStore, candidate
 		_, err := c.finishSelectedStorage(ctx, st, candidate, nil, true)
 		return err
 	}
-	abort := !window.Includes(closedAt)
+	hasMergedProof := len(r.DeliveryMerges) > 0
+	abort := !window.IncludesMerged(closedAt, hasMergedProof)
 	if abort && r.ReclaimClaim == nil {
+		return nil
+	}
+	if r.ReclaimDeferred(closedAt, now) {
 		return nil
 	}
 	source := r.Plan.Source
@@ -181,6 +212,7 @@ func (c Component) reclaimClosed(ctx context.Context, st reclaimStore, candidate
 		}
 		return skip(problem("unsupported"))
 	}
+	inspected, inspectDrift := false, false
 	if r.ReclaimClaim == nil {
 		if !r.OnlyLaunchUses() || c.host.TaskStartOnWay(source.TodoID) {
 			return skip(problem("worktree_in_use"))
@@ -196,6 +228,8 @@ func (c Component) reclaimClosed(ctx context.Context, st reclaimStore, candidate
 		if seen.Error != nil && seen.Error.Code != "workspace_drift" {
 			return skip(seen.Error)
 		}
+		inspected = true
+		inspectDrift = seen.Error != nil && seen.Error.Code == "workspace_drift"
 		if seen.NodeOperationID != r.OperationID || seen.WorkspaceID != r.WorkspaceID || seen.InputDigest != r.InputDigest || seen.Plan.Digest != r.Plan.Digest {
 			return skip(problem("identity_mismatch"))
 		}
@@ -236,5 +270,5 @@ func (c Component) reclaimClosed(ctx context.Context, st reclaimStore, candidate
 	}
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	return st.SaveWorkspaceReclaim(saveCtx, candidate, result)
+	return st.SaveWorkspaceReclaimAt(saveCtx, candidate, result, now, inspected, inspectDrift)
 }
