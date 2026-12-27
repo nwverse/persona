@@ -172,19 +172,28 @@ func TestRunDailyFailureZeroWritesEmitsZeroPublishAndSnapshotMatchesDisk(t *test
 
 // TestRunDailyFailureAfterCommitStartedEmitsPublish verifies that once Stage 5
 // commit has started (CommitTxn / state or cold writes), a subsequent failure
-// always emits Publish() during rollback even when pause == nil and noted == 0.
+// always emits Publish() during rollback even when pause == nil, noted == 0,
+// and LastReloadSwappedSplit() == false.
 func TestRunDailyFailureAfterCommitStartedEmitsPublish(t *testing.T) {
 	dir := t.TempDir()
-	c := openServeSplitCurator(t, dir, map[string]*entry.Entry{
-		"e-commit-fail": {
-			ID: "e-commit-fail", Facet: entry.Work, Grain: entry.Class, Status: entry.Stable,
-			Text: "Keep nightly verification deterministic", Count: 3, First: "2026-12-01", Last: "2026-12-05",
-			Evidence: []entry.Evidence{
-				{Source: entry.SrcChat, Ref: "chats/c-1", Day: "2026-12-01", Who: entry.WhoSelf, Role: "user", Quote: "verify nightly"},
-			},
+	c := openCkptCurator(t, dir, &failingAfterUsageModel{err: errors.New("unexpected model call")}, ckptClock(), false)
+	c.Live = &Live{}
+	c.St.Lock()
+	c.St.S.Entries["e-commit-fail"] = &entry.Entry{
+		ID: "e-commit-fail", Facet: entry.Work, Grain: entry.Class, Status: entry.Stable,
+		Text: "Keep nightly verification deterministic", Count: 3, First: "2026-12-01", Last: "2026-12-05",
+		Evidence: []entry.Evidence{
+			{Source: entry.SrcChat, Ref: "chats/c-1", Day: "2026-12-01", Who: entry.WhoSelf, Role: "user", Quote: "verify nightly"},
 		},
-	})
-	// Use a no-call empty day source so noted == 0 and pause == nil, then fail right inside Stage 5 Save.
+	}
+	if err := c.St.Save(); err != nil {
+		c.St.Unlock()
+		t.Fatalf("Save seed: %v", err)
+	}
+	c.Publish()
+	c.St.Unlock()
+	// Use an empty day source and failing model so noted == 0 and pause == nil,
+	// then fail right inside Stage 5 Save after commitStarted is set.
 	c.Src = &failingDaySource{Source: c.Src, err: nil}
 	c.St.BeforeStateWriteHook = func() error {
 		return errors.New("injected Stage 5 state write failure after commit started")
@@ -196,6 +205,12 @@ func TestRunDailyFailureAfterCommitStartedEmitsPublish(t *testing.T) {
 	_, err := c.RunDaily(context.Background(), ckptDay, false)
 	if err == nil || !strings.Contains(err.Error(), "injected Stage 5") {
 		t.Fatalf("expected injected Stage 5 error from RunDaily, got %v", err)
+	}
+	if c.St.LastReloadSwappedSplit() {
+		t.Fatal("expected non-split store to have LastReloadSwappedSplit() == false so commitStarted is tested in isolation")
+	}
+	if got := c.St.LastReloadReplayedHistory(); got != 0 {
+		t.Fatalf("expected LastReloadReplayedHistory() == 0, got %d", got)
 	}
 	if got := publishCalls.Load(); got < 1 {
 		t.Fatalf("Publish() calls after commit-started failure = %d, want >= 1", got)
