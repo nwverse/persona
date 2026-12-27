@@ -40,6 +40,21 @@ func TestMeetingBodyIDReceipts(t *testing.T) {
 		}
 	})
 }
+func TestBodyIDReceiptRules(t *testing.T) {
+	clientoptest.CheckNoReceiptStore(t, (&Hub{}).withBodyIDReceipt)
+	clientoptest.CheckBodyIDDerivation(t, func(kind string, next http.HandlerFunc) http.HandlerFunc {
+		return (&Hub{store: reclaimingStore{&clientOpsStore{ops: map[string]db.ClientOp{}}}}).withBodyIDReceipt(kind, next)
+	})
+	clientoptest.CheckReclaim(t, meetingFollowupOp, meetingJustMeOp, func(store *clientoptest.ReclaimStore, op *db.ClientOp) bool {
+		if store == nil {
+			return (&Hub{store: &clientOpsStore{}}).rerunClientOp(op)
+		}
+		return (&Hub{store: struct {
+			*clientOpsStore
+			*clientoptest.ReclaimStore
+		}{nil, store}}).rerunClientOp(op)
+	})
+}
 func TestExtensionMeetingReceiptsStayWithSelectedManager(t *testing.T) {
 	h, _, mux := newReceiptHub(t)
 	h.bus.idents = &memIdents{}
