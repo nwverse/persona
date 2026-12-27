@@ -103,11 +103,22 @@ object SpatialTokens {
     val WindowRadius = 28.dp
     val CardInset = 12.dp
     val CardRadius = 16.dp
+    val OrnamentClearance = HitMin - CardInset
+    val CompactThreadWidth = 640.dp
     val ControlRadius = 14.dp
     val PillRadius = 999.dp
     val MarkSize = 38.dp
     val ComposerInset = 8.dp
     val ReadingWidth = 780.dp
+    val UserMessageWidth = 660.dp
+    val AnswerWidth = 760.dp
+    val SidebarWidth = 292.dp
+    val WelcomeWidth = 640.dp
+    val WelcomeMark = 100.dp
+    val WelcomeRadius = 26.dp
+    val BrandMark = 44.dp
+    val SmallIcon = 20.dp
+    val ControlElevation = 4.dp
     val TerminalToolbarMaxHeight = 220.dp
     val BodyFontSize = 17.sp
     val MetaFontSize = 14.sp
@@ -787,6 +798,19 @@ fun StatusDot(color: Color, size: Dp = 10.dp) {
     Box(modifier = Modifier.size(size).clip(CircleShape).background(color))
 }
 
+/** The launcher artwork gives people the same point of recognition on entry and in the sidebar. */
+@Composable
+internal fun SpatialBrandMark(large: Boolean = false) {
+    val radius = if (large) SpatialTokens.WelcomeRadius else SpatialTokens.CardInset
+    androidx.compose.foundation.Image(
+        painter = painterResource(R.mipmap.ic_spatial_launcher),
+        contentDescription = null,
+        modifier = Modifier
+            .size(if (large) SpatialTokens.WelcomeMark else SpatialTokens.BrandMark)
+            .clip(RoundedCornerShape(radius)),
+    )
+}
+
 @Composable
 fun SessionMark(@DrawableRes icon: Int, modifier: Modifier = Modifier) {
     val palette = LocalSpatialPalette.current
@@ -933,6 +957,7 @@ fun localizedNotice(raw: String): String {
 
 @StringRes
 internal fun coreOrHubErrorRes(lower: String): Int? = when (lower) {
+    persona.spacepro.state.ORB_REVIEW_PENDING_NOTICE -> R.string.spacepro_orb_review_pending
     "core_err_start_rejected" -> R.string.spacepro_err_core_start_rejected
     "core_err_api_no_gpu" -> R.string.spacepro_err_core_api_no_gpu
     "core_err_api_overloaded" -> R.string.spacepro_err_core_api_overloaded

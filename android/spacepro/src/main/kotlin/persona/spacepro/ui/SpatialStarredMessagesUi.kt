@@ -129,6 +129,8 @@ internal fun SpatialMessageStarChip(
 internal fun SpatialStarredRecallStrip(
     starredState: SpatialStarredMessagesState,
     actions: StarredMessageActions,
+    drawerOpen: Boolean,
+    onDrawerChange: (Boolean) -> Unit,
     maxDrawerHeight: Dp = 220.dp,
     modifier: Modifier = Modifier,
 ) {
@@ -141,7 +143,6 @@ internal fun SpatialStarredRecallStrip(
     val showStrip = starredState.supported && (visibleCount > 0 || starredState.loadingList || !activeError.isNullOrBlank())
     if (!showStrip) return
 
-    var drawerOpen by remember { mutableStateOf(false) }
     var expandedSnapshotKey by remember { mutableStateOf<String?>(null) }
     val expandedLabel = stringResource(R.string.spacepro_state_expanded)
     val collapsedLabel = stringResource(R.string.spacepro_state_collapsed)
@@ -153,17 +154,16 @@ internal fun SpatialStarredRecallStrip(
     }
 
     Column(
-        modifier = modifier.fillMaxWidth(),
+        modifier = if (drawerOpen) modifier.fillMaxWidth() else modifier,
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             val toggleExpanded: () -> Unit = {
                 confirmHaptic()
-                drawerOpen = !drawerOpen
+                onDrawerChange(!drawerOpen)
             }
             Button(
                 onClick = toggleExpanded,
@@ -172,8 +172,8 @@ internal fun SpatialStarredRecallStrip(
                     .spatialCompactHitTarget()
                     .semantics { stateDescription = if (drawerOpen) expandedLabel else collapsedLabel },
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = if (drawerOpen) palette.accent else palette.controlFill,
-                    contentColor = if (drawerOpen) Color.White else palette.primaryInk,
+                    containerColor = if (drawerOpen) palette.accentFill else palette.controlFill,
+                    contentColor = if (drawerOpen) palette.onAccent else palette.primaryInk,
                 ),
             ) {
                 Row(
@@ -183,7 +183,7 @@ internal fun SpatialStarredRecallStrip(
                     Icon(
                         painter = painterResource(R.drawable.ic_lucide_star_filled),
                         contentDescription = null,
-                        tint = if (drawerOpen) Color.White else palette.cautionText,
+                        tint = if (drawerOpen) palette.onAccent else palette.cautionText,
                         modifier = Modifier.size(16.dp),
                     )
                     Text(
@@ -222,7 +222,7 @@ internal fun SpatialStarredRecallStrip(
                         modifier = Modifier.weight(1f),
                         maxLines = 1,
                     )
-                    val close: () -> Unit = { drawerOpen = false }
+                    val close: () -> Unit = { onDrawerChange(false) }
                     Button(
                         onClick = close,
                         size = ButtonDefaults.Regular,
@@ -297,7 +297,7 @@ internal fun SpatialStarredRecallStrip(
                             val confirm: () -> Unit = {
                                 confirmHaptic()
                                 playSound(SpatialSoundCue.On)
-                                drawerOpen = false
+                                onDrawerChange(false)
                                 actions.onOpenSnapshot(snapshot)
                             }
                             Row(

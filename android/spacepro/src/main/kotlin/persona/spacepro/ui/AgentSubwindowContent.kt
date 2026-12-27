@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -88,6 +89,8 @@ import persona.core.domain.answer.AnswerDraft
 import persona.core.domain.tasks.SessionReviewPresentation
 import persona.spacepro.R
 import persona.spacepro.state.ScrollTailFingerprint
+import persona.spacepro.state.canUseSpatialForm
+import persona.spacepro.state.hasSpatialAnswerForm
 import persona.spacepro.state.SpatialFollowBottomPolicy
 import persona.spacepro.state.SpatialTerminalControlState
 import persona.spacepro.state.SpatialTerminalFormatter
@@ -165,7 +168,7 @@ fun CompanionSubwindowContent(
         var modesTrayOpen by remember(inspectedKey) { mutableStateOf(false) }
         val headerTitle = when (mode) {
             is SubwindowMode.AgentInspector ->
-                inspectedSession?.displayTitle ?: stringResource(R.string.spacepro_computer_sessions)
+                inspectedSession?.spatialDisplayTitle() ?: stringResource(R.string.spacepro_computer_sessions)
             is SubwindowMode.TerminalPane -> {
                 val machineName = state.machineById[mode.paneKey.machineId]?.displayName
                 val paneTitle = if (mode.isHomeSpace && mode.title.isBlank()) {
@@ -400,7 +403,8 @@ private fun ColumnScope.AgentInspectorSubwindow(
         Row(
             modifier = Modifier
                 .adaptiveGlassSurface(fill = palette.controlFill, rim = palette.rimLight, radius = SpatialTokens.PillRadius)
-                .padding(3.dp),
+                .horizontalScroll(rememberScrollState())
+                .padding(SpatialTokens.TightGap),
         ) {
             SpatialSegment(stringResource(R.string.spacepro_subwindow_chat_tab), mode.tab == SubwindowTab.Chat) {
                 onSwitchTab(SubwindowTab.Chat)
@@ -408,7 +412,10 @@ private fun ColumnScope.AgentInspectorSubwindow(
             SpatialSegment(stringResource(R.string.spacepro_subwindow_terminal_tab), mode.tab == SubwindowTab.Terminal) {
                 onSwitchTab(SubwindowTab.Terminal)
             }
-            SpatialSegment(stringResource(R.string.spacepro_subwindow_approvals_tab), mode.tab == SubwindowTab.Approvals) {
+            val count = state.actionableCountBySession[mode.sessionKey] ?: 0
+            val requests = if (count > 0) stringResource(R.string.spacepro_requests_count, count)
+                else stringResource(R.string.spacepro_subwindow_approvals_tab)
+            SpatialSegment(requests, mode.tab == SubwindowTab.Approvals) {
                 onSwitchTab(SubwindowTab.Approvals)
             }
             SpatialSegment(stringResource(R.string.spacepro_subwindow_changes_tab), mode.tab == SubwindowTab.Changes) {
@@ -421,7 +428,7 @@ private fun ColumnScope.AgentInspectorSubwindow(
     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
         Crossfade(
             targetState = mode.tab,
-            animationSpec = tween(durationMillis = 180),
+            animationSpec = tween(durationMillis = if (LocalSpatialReduceMotion.current) 0 else 180),
             label = "subwindow_tab_crossfade",
         ) { activeTab ->
             when (activeTab) {
@@ -469,10 +476,8 @@ private fun ColumnScope.AgentInspectorSubwindow(
                         state.actionableBySession[mode.sessionKey].orEmpty()
                     }
                     PendingApprovalList(
+                        state = state,
                         interactions = sessionCards,
-                        reviewedPlanIds = state.reviewedPlanIds,
-                        resolvingInteractionIds = state.resolvingInteractionIds,
-                        interactionAckResetGenerations = state.interactionAckResetGenerations,
                         onMarkPlanRead = onMarkPlanRead,
                         onResolve = onResolveInteraction,
                         onQuickReply = onSendQuickPrompt,
@@ -497,10 +502,10 @@ private fun ColumnScope.AgentInspectorSubwindow(
                         transcriptItems = state.itemsBySession[mode.sessionKey].orEmpty(),
                         transcriptItemsLoad = state.itemsLoadBySession[mode.sessionKey],
                         transcriptLocalSending = inspectorOptimistic.any {
-                            it.status == persona.spacepro.state.OptimisticStatus.Processing
+                            it.status.inFlight
                         },
                         transcriptLocalQueued = inspectorOptimistic.any {
-                            it.status == persona.spacepro.state.OptimisticStatus.Held
+                            it.status.queued
                         },
                         transcriptMutationState = state.transcriptMutationsBySession[mode.sessionKey],
                     )
@@ -981,10 +986,8 @@ private fun NeedsYouSubwindow(
         else state.actionableInteractions.sortedByDescending { it.id == focusedId }
     }
     PendingApprovalList(
+        state = state,
         interactions = ordered,
-        reviewedPlanIds = state.reviewedPlanIds,
-        resolvingInteractionIds = state.resolvingInteractionIds,
-        interactionAckResetGenerations = state.interactionAckResetGenerations,
         onMarkPlanRead = onMarkPlanRead,
         onResolve = onResolveInteraction,
         onQuickReply = onSendQuickPrompt,
@@ -993,17 +996,17 @@ private fun NeedsYouSubwindow(
 
 @Composable
 fun PendingApprovalList(
+    state: SpatialUiState,
     interactions: List<Interaction>,
-    reviewedPlanIds: Set<String>,
     onMarkPlanRead: (String) -> Unit,
     onResolve: (Interaction, AnswerAction, AnswerDraft) -> Unit,
     onQuickReply: ((SessionKey, String) -> Unit)? = null,
-    resolvingInteractionIds: Set<String> = emptySet(),
-    interactionAckResetGenerations: Map<String, Int> = emptyMap(),
 ) {
+    val drafts = remember(state.machineTelemetry.hubGeneration) { SpatialAnswerDrafts() }
+    LaunchedEffect(drafts, interactions) { drafts.retain(interactions) }
     val confirmHaptic = rememberSpatialConfirmHaptic()
     if (interactions.isEmpty()) {
-        Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+        Box(modifier = Modifier.fillMaxSize().padding(SpatialTokens.WindowContentInset), contentAlignment = Alignment.Center) {
             Text(
                 text = stringResource(R.string.spacepro_no_pending_requests),
                 style = spatialBodyStyle(),
@@ -1013,18 +1016,26 @@ fun PendingApprovalList(
         return
     }
     LazyColumn(
-        modifier = Modifier.fillMaxSize().padding(start = 20.dp, end = 20.dp, bottom = 20.dp),
+        modifier = Modifier.fillMaxSize().padding(
+            start = SpatialTokens.GapRelaxed,
+            end = SpatialTokens.GapRelaxed,
+            bottom = SpatialTokens.GapRelaxed,
+        ),
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
         itemsIndexed(
             interactions,
-            key = { _, it -> "${it.machineId}\u0000${it.sessionId}\u0000${it.id}\u0000${it.createdAt}" },
+            key = { _, interaction ->
+                "${state.machineTelemetry.hubGeneration}\u0000${SessionReviewPresentation.occurrenceKey(interaction)}"
+            },
         ) { index, interaction ->
             ApprovalCard(
                 interaction = interaction,
-                planReviewed = interaction.id in reviewedPlanIds,
-                resolvingInteractionIds = resolvingInteractionIds,
-                ackResetGeneration = interactionAckResetGenerations[SessionReviewPresentation.occurrenceKey(interaction)] ?: 0,
+                drafts = drafts,
+                canAnswer = interaction.canUseSpatialForm(state.sessionByKey[interaction.sessionKey]),
+                planReviewed = interaction.id in state.reviewedPlanIds,
+                resolvingInteractionIds = state.resolvingInteractionIds,
+                ackResetGeneration = state.interactionAckResetGenerations[SessionReviewPresentation.occurrenceKey(interaction)] ?: 0,
                 isPrimaryCard = index == 0,
                 onMarkPlanRead = { onMarkPlanRead(interaction.id) },
                 onResolve = { action, draft ->
@@ -1043,6 +1054,8 @@ fun PendingApprovalList(
 @Composable
 private fun ApprovalCard(
     interaction: Interaction,
+    drafts: SpatialAnswerDrafts,
+    canAnswer: Boolean,
     planReviewed: Boolean,
     isPrimaryCard: Boolean,
     onMarkPlanRead: () -> Unit,
@@ -1066,8 +1079,8 @@ private fun ApprovalCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .readingSurface(fill = if (isPrimaryCard) palette.cautionContainer else palette.readingInset)
-            .padding(18.dp),
+            .readingSurface(fill = if (isPrimaryCard && !interaction.hasSpatialAnswerForm) palette.cautionContainer else palette.readingInset)
+            .padding(SpatialTokens.PanelPaddingHorizontal),
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
         Row(
@@ -1090,10 +1103,13 @@ private fun ApprovalCard(
             }
         }
 
-        val summaryText = interaction.summary
-            ?: interaction.questions?.firstOrNull()?.question
-            ?: interaction.dialog?.question
-            ?: interaction.toolName.orEmpty()
+        val summaryText = when (interaction.kind) {
+            "question", "screen" -> interaction.summary?.takeUnless {
+                interaction.secret == true || it == interaction.questions?.firstOrNull()?.question || it == interaction.dialog?.question
+            }.orEmpty()
+            "plan" -> interaction.summary?.takeUnless { it.trim() == interaction.toolName?.trim() }.orEmpty()
+            else -> interaction.summary ?: interaction.toolName.orEmpty()
+        }
         if (summaryText.isNotBlank()) {
             Text(
                 text = summaryText,
@@ -1196,45 +1212,14 @@ private fun ApprovalCard(
                 }
             }
 
-            "question" -> {
-                val question = interaction.questions?.firstOrNull()
-                if (question != null) {
-                    Column(verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
-                        question.options.take(4).forEach { opt ->
-                            Button(
-                                onClick = {
-                                    onResolve(
-                                        AnswerAction.Submit,
-                                        AnswerDraft(picks = mapOf(question.question to setOf(opt.label))),
-                                    )
-                                },
-                                size = ButtonDefaults.Regular,
-                                modifier = Modifier.spatialHitTarget(),
-                            ) { Text(text = opt.label, style = spatialBodyStyle(), maxLines = 1) }
-                        }
-                    }
-                }
-            }
-
-            "screen" -> {
-                val dialog = interaction.dialog
-                if (dialog != null) {
-                    Column(verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
-                        dialog.options.take(4).forEach { opt ->
-                            Button(
-                                onClick = {
-                                    onResolve(
-                                        AnswerAction.ScreenOption,
-                                        AnswerDraft(option = opt.key),
-                                    )
-                                },
-                                size = ButtonDefaults.Regular,
-                                modifier = Modifier.spatialHitTarget(),
-                            ) { Text(text = opt.label, style = spatialBodyStyle(), maxLines = 1) }
-                        }
-                    }
-                }
-            }
+            "question", "screen" -> SpatialAnswerFields(
+                request = interaction,
+                drafts = drafts,
+                editable = canAnswer,
+                busy = SessionReviewPresentation.occurrenceKey(interaction) in resolvingInteractionIds,
+                primary = isPrimaryCard,
+                onResolve = onResolve,
+            )
         }
     }
 }
