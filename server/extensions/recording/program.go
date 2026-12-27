@@ -56,6 +56,14 @@ func Program() ext.Program {
 				if method != "kb.changed" {
 					return nil, ext.UnknownMethod(method)
 				}
+				// Parse first: every knowledge-base kind (chat, doc, calendar, person, …) is delivered here now that
+				// the route is correct. Only recording changes can cancel audio or touch the room; waking the
+				// coordinators for any other kind would scan every recording on each chat message. Their own timers
+				// and the direct completion wakes still cover that work.
+				var ev wire.KBChangedEvent
+				if json.Unmarshal(params, &ev) != nil || ev.Kind != "recordings" || ev.ID == "" {
+					return struct{}{}, nil
+				}
 				if app := gateway.app.Load(); app != nil {
 					release, err := app.gate.admit()
 					if err != nil {
@@ -64,17 +72,13 @@ func Program() ext.Program {
 						return struct{}{}, nil
 					}
 					defer release()
-					app.background.wakeUp()
-					app.final.kick()
-					app.maintenance.kick()
-					var ev wire.KBChangedEvent
-					if json.Unmarshal(params, &ev) == nil && ev.Kind == "recordings" && ev.ID != "" {
-						app.kickRoom(ev.ID)
-						checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hostEventWait)
-						app.stopIfGone(checkCtx, ev.ID) // first: the other waits for the frame a phone is sending
-						app.checkPhoneStopped(checkCtx, ev.ID)
-						cancel()
-					}
+					// Privacy-critical and scoped to this one recording: re-read its state and stop its audio now.
+					// A plain metadata change only re-reads this id; it must not wake the whole-library scans.
+					app.kickRoom(ev.ID)
+					checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hostEventWait)
+					app.stopIfGone(checkCtx, ev.ID) // first: the other waits for the frame a phone is sending
+					app.checkPhoneStopped(checkCtx, ev.ID)
+					cancel()
 				}
 				return struct{}{}, nil
 			},
