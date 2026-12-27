@@ -37,9 +37,8 @@ type moduleValueHost interface {
 	ReversibleSettingsEnabled(context.Context) bool
 	ReadModuleValue(context.Context, string) json.RawMessage
 	UpdateModuleValue(context.Context, string, func(*ModuleValue) error) error
-	// SaveRegisteredValue persists a self-described module setting as one settings-table row and publishes the
-	// change. The root implements it with PutSetting plus settingsChanged.
-	SaveRegisteredValue(context.Context, string, json.RawMessage) error
+	// SettingsChanged publishes a saved change to the rest of the manager.
+	SettingsChanged(context.Context)
 }
 
 func (values ModuleValues) setting(ctx context.Context, key string) (modapi.Setting, bool) {
@@ -209,9 +208,10 @@ func (change *ModuleValueChange) Apply(ctx context.Context) (string, error) {
 		return change.saveInstallation(ctx)
 	}
 	if change.registered {
-		if err := change.profile.SaveRegisteredValue(ctx, change.key, change.next); err != nil {
+		if err := SaveRegistered(ctx, change.profile.Store(), change.key, change.next); err != nil {
 			return "", err
 		}
+		change.profile.SettingsChanged(ctx)
 		return change.applied, nil
 	}
 	if err := change.profile.UpdateModuleValue(ctx, change.key, change.Assign); err != nil {

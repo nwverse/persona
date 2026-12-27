@@ -776,8 +776,6 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 	for _, key := range settings.ModuleSettingKeys {
 		own = append(own, bindModuleSetting(s, ctx, key))
 	}
-	// Module-registered settings with a self-description are bound from the same kernel registration that supplies
-	// their catalog and metadata; the five legacy keys above keep their central entries and profile storage.
 	for _, key := range settings.RegisteredSettingKeys(s.moduleKernel(ctx)) {
 		own = append(own, bindModuleSetting(s, ctx, key))
 	}
@@ -1039,28 +1037,13 @@ func (s *Service) guardBatchWrite(values map[string]any, write func() error) err
 	return nil
 }
 
-func (s *Service) missingManagedSettingErr(ctx context.Context, key string) error {
-	if key == settings.UIPlacementsUsageKey {
-		return uiplacementshttp.ErrUnavailable
-	}
-	if err := settings.MissingManagedSettingError(key, uiplacementshttp.ErrUnavailable, errNoDirection); err != nil {
-		return err
-	}
-	// A self-described module setting whose module is compiled in but not loaded (switched off or rejected) keeps its
-	// stored row and answers the same "module is off" as the legacy module keys.
-	if err := settings.RegisteredSettingUnavailable(s.moduleKernel(ctx), key); err != nil {
-		return err
-	}
-	return nil
-}
-
 func (s *Service) prepareManagedSettingForBatch(ctx context.Context, action, key string, value json.RawMessage, l i18n.Lang) (settings.PreparedSetting, error) {
 	o, found, err := s.lookupManagedOwnSetting(ctx, key)
 	if err != nil {
 		return settings.PreparedSetting{}, err
 	}
 	if !found {
-		if err := s.missingManagedSettingErr(ctx, key); err != nil {
+		if err := settings.MissingManagedSettingError(s.moduleKernel(ctx), key, uiplacementshttp.ErrUnavailable, errNoDirection); err != nil {
 			return settings.PreparedSetting{}, err
 		}
 		return settings.PreparedSetting{}, errors.New("not a managed built-in setting; use a single persona_settings call")
@@ -1162,7 +1145,7 @@ func (s *Service) managedSettingTool(ctx context.Context, call ToolCall, a perso
 	if execution != nil {
 		return fail(fmt.Errorf("%s is no longer a managed built-in setting", a.Key))
 	}
-	if err := s.missingManagedSettingErr(ctx, a.Key); err != nil {
+	if err := settings.MissingManagedSettingError(s.moduleKernel(ctx), a.Key, uiplacementshttp.ErrUnavailable, errNoDirection); err != nil {
 		return proto.TextResult(err.Error(), true), true
 	}
 	return proto.ToolResult{}, false

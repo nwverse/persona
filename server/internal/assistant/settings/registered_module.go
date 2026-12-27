@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
@@ -103,6 +104,15 @@ func readRegisteredRaw(ctx context.Context, st storeReader, key string) (json.Ra
 type storeReader interface {
 	Setting(ctx context.Context, key string, out any) (bool, error)
 	PutSetting(ctx context.Context, key string, v any) error
+}
+
+// SaveRegistered persists one module-registered setting as a single settings-table row. JSON null is stored as null so
+// the module's Value reads it back as its default. A nil store is an error because the row is the only storage.
+func SaveRegistered(ctx context.Context, st storeReader, key string, value json.RawMessage) error {
+	if st == nil {
+		return errors.New("no database on this hub")
+	}
+	return st.PutSetting(ctx, key, value)
 }
 
 // RegisteredChangeText renders the before → after approval line for a registered setting. The title comes from the
