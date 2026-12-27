@@ -24,6 +24,7 @@ import { RecommendedTag } from "../ui/RecommendedTag";
 import { StatusMark } from "../ui/StatusMark";
 import { DecisionVisualEvidence } from "./assistant/DecisionVisualEvidence";
 import { EvidenceLinks } from "./assistant/EvidenceLink";
+import { Rule } from "./overview/MorningParts";
 
 function requiresDetailReview(todo: Todo): boolean {
   const ask = openAsk(todo);
@@ -233,13 +234,16 @@ function OverviewDecisionRow({ todo, interactions, recheck = false }: { todo: To
   );
 }
 
-export function OverviewNeedsYouDecisions({ todos, interactions = [] }: { todos: readonly Todo[]; interactions?: readonly Interaction[] }) {
+export function OverviewNeedsYouDecisions({ todos, interactions = [], quiet = false }: {
+  todos: readonly Todo[]; interactions?: readonly Interaction[]; quiet?: boolean;
+}) {
+  const rows = todos.map((todo) => <OverviewDecisionRow key={todo.id} todo={todo} interactions={interactions} />);
+  if (!quiet) return rows;
   return (
-    <>
-      {todos.map((todo) => (
-        <OverviewDecisionRow key={todo.id} todo={todo} interactions={interactions} />
-      ))}
-    </>
+    <section data-overview-quiet>
+      <Rule title={t("overview-morning.quiet_decisions")} count={todos.length} />
+      <div className="flex flex-col gap-1.5">{rows}</div>
+    </section>
   );
 }
 

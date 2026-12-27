@@ -50,7 +50,6 @@ import { projectOverviewHeader } from "./overview-header-placements";
 import { OverviewBody, type OverviewSections } from "./OverviewBody";
 // Keep the existing routines chunk in its original position in the first-screen preload map.
 import { Computers, Knowledge, PersonaRunning, Tokens } from "./overview/MorningSystem";
-import { Rule } from "./overview/MorningParts";
 import { Today, Yesterday } from "./overview/MorningStory";
 import { AttentionCard } from "./overview/attention/AttentionCard.lazy";
 
@@ -224,14 +223,9 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                 </div>
               )}
               {quiet.length > 0 && (
-                <section data-overview-quiet>
-                  <Rule title={t("overview-morning.quiet_decisions")} count={quiet.length} />
-                  <div className="flex flex-col gap-1.5">
-                    <Suspense fallback={<Loading />}>
-                      <OverviewNeedsYouDecisions todos={quiet} interactions={interactions} />
-                    </Suspense>
-                  </div>
-                </section>
+                <Suspense fallback={<Loading />}>
+                  <OverviewNeedsYouDecisions quiet todos={quiet} interactions={interactions} />
+                </Suspense>
               )}
               <div {...target("yesterday")}><Yesterday rows={recap} fromBrief={Boolean(brief)} now={now} onDismiss={handleDismiss} /></div>
               {!directionOutlineOn && (
