@@ -57,8 +57,7 @@ var (
 		portrait.FileName,
 	}
 
-	v05ScheduledTitleRe = regexp.MustCompile(`(?i)(^|\b)(cron|scheduled|patrol|daily\s+digest|morning\s+brief|evening\s+brief|batch\s+export|auto[-\s]?sync)(\b|$)|定时巡检|定时任务|每日简报|自动同步`)
-	v05MetaDevRe        = regexp.MustCompile(`(?i)\b(enkeep-memory|persona-extensions|mcp\s+server|prompt\s+eval|system\s+prompt|agent\s+harness)\b|记忆扩展|记忆插件|提示词调试`)
+	v05MetaDevRe = regexp.MustCompile(`(?i)\b(enkeep-memory|persona-extensions|mcp\s+server|prompt\s+eval|system\s+prompt|agent\s+harness)\b|记忆扩展|记忆插件|提示词调试`)
 )
 
 // MigrateV05BackupManifest records exact file digests and absent files for byte-exact v0.5 rollback.
@@ -546,7 +545,7 @@ func RunMigrateV05Phase1(st *store.State, today string, focusLimit int) MigrateV
 		switch {
 		case ss.ByPersona:
 			ss.SessionClass = entry.SessionDispatchedTask
-		case v05ScheduledTitleRe.MatchString(ss.Title):
+		case entry.ScheduledTitleRe.MatchString(ss.Title):
 			ss.SessionClass = entry.SessionScheduled
 		case v05MetaDevRe.MatchString(ss.Title + " " + ss.Project):
 			ss.SessionClass = entry.SessionMetaDev

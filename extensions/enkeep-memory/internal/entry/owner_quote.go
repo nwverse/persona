@@ -125,15 +125,17 @@ func isHardNotOwner(ev Evidence) bool {
 	return isHardNotOwnerBase(ev) || isMemoryOrSeedEvidence(ev)
 }
 
+func isRevokedUnverifiedHint(hint SessionQuoteHint) bool {
+	return hint.SessionClass == "" && hint.StickyBy == "revoked_unverified_legacy"
+}
+
 func isStrongAutomatedSignal(ev Evidence, hint SessionQuoteHint) bool {
 	if ev.Authority == AuthAutomatedDispatch ||
-		ev.SessionClass == SessionDispatchedTask ||
-		ev.SessionClass == SessionScheduled {
-		return true
-	}
-	if hint.ByPersona ||
+		hint.ByPersona ||
 		hint.SessionClass == SessionDispatchedTask ||
-		hint.SessionClass == SessionScheduled {
+		hint.SessionClass == SessionScheduled ||
+		hint.SessionClass == SessionMetaDev ||
+		(hint.SessionClass != SessionDirectHuman && (ev.SessionClass == SessionDispatchedTask || ev.SessionClass == SessionScheduled)) {
 		return true
 	}
 	if strings.EqualFold(strings.TrimSpace(hint.FirstMsgOrigin), "notice") {
@@ -202,9 +204,12 @@ func ClassifyOwnerQuote(ev Evidence, hint SessionQuoteHint, prof OwnerQuoteProfi
 	if isStrongAutomatedSignal(ev, hint) {
 		return OwnerQuoteAutomated
 	}
+	if isRevokedUnverifiedHint(hint) {
+		return OwnerQuoteNotOwner
+	}
 
 	// Step 2b: legacy unknown enkeep.ses_* agent sessions without strong automated signals.
-	if isLegacyUnknownSessionRef(ev) {
+	if isLegacyUnknownSessionRef(ev) && hint.SessionClass != SessionDirectHuman {
 		if hasOwnerRoleOrDirectAuthority(ev) {
 			return OwnerQuoteLegacyUnknown
 		}
@@ -263,18 +268,10 @@ func IsAutomatedOwnerQuote(ev Evidence, hint SessionQuoteHint, prof OwnerQuotePr
 // and direct-comparison helpers that accept legacy empty-Role WhoSelf rows
 // while enforcing the unified exclusion boundary.
 func IsExcludedOwnerQuote(ev Evidence, hint SessionQuoteHint, prof OwnerQuoteProfile) bool {
-	if isHardNotOwner(ev) || ev.Authority == AuthAIInferred {
+	if isHardNotOwner(ev) || ev.Authority == AuthAIInferred || isRevokedUnverifiedHint(hint) || IsAutomatedOwnerQuote(ev, hint, prof) {
 		return true
 	}
-	if IsAutomatedOwnerQuote(ev, hint, prof) {
-		return true
-	}
-	if prof == ProfileStrict {
-		if isLegacyUnknownSessionRef(ev) || (ev.Authority == "" && ev.SessionClass == "") {
-			return true
-		}
-	}
-	return false
+	return prof == ProfileStrict && ((isLegacyUnknownSessionRef(ev) && hint.SessionClass != SessionDirectHuman) || (ev.Authority == "" && ev.SessionClass == ""))
 }
 
 // IsExcludedOwnerQuoteAllowSeed is like IsExcludedOwnerQuote but permits
@@ -283,18 +280,10 @@ func IsExcludedOwnerQuote(ev Evidence, hint SessionQuoteHint, prof OwnerQuotePro
 // AI-inferred rows, and all automated/dispatched/scheduled signals. Used by
 // overview quote/violation helpers where confirmed seeds remain valid sources.
 func IsExcludedOwnerQuoteAllowSeed(ev Evidence, hint SessionQuoteHint, prof OwnerQuoteProfile) bool {
-	if isHardNotOwnerBase(ev) || ev.Authority == AuthAIInferred || strings.TrimSpace(ev.Source) == SrcMemory {
+	if isHardNotOwnerBase(ev) || ev.Authority == AuthAIInferred || strings.TrimSpace(ev.Source) == SrcMemory || isRevokedUnverifiedHint(hint) || IsAutomatedOwnerQuote(ev, hint, prof) {
 		return true
 	}
-	if IsAutomatedOwnerQuote(ev, hint, prof) {
-		return true
-	}
-	if prof == ProfileStrict {
-		if isLegacyUnknownSessionRef(ev) || (ev.Authority == "" && ev.SessionClass == "") {
-			return true
-		}
-	}
-	return false
+	return prof == ProfileStrict && ((isLegacyUnknownSessionRef(ev) && hint.SessionClass != SessionDirectHuman) || (ev.Authority == "" && ev.SessionClass == ""))
 }
 
 // OwnerQuoteCounts holds bucketed counts of evidence rows classified by

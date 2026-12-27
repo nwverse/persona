@@ -6,10 +6,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
+	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
@@ -18,29 +21,38 @@ import (
 type SessionBackfillCLIOptions struct {
 	StateDir                    string
 	ObservationsPath            string
+	RulesPath                   string
+	JournalPath                 string
+	RollbackPath                string
 	DryRun                      bool
 	RecomputeProvenance         bool
 	RevokeUnverifiedDirectHuman bool
 	JSON                        bool
 	Out                         io.Writer
+	Logf                        func(string, ...any)
 }
 
 // SessionBackfillCLIReport is the strictly content-free report printed by
 // `enkeep-memory session-backfill` (zero quotes, titles, paths, or bodies).
 type SessionBackfillCLIReport struct {
-	Backfill   store.SessionBackfillReport   `json:"backfill"`
-	StoreCache *store.ProvenanceCacheReport  `json:"store_cache,omitempty"`
-	Ledger     *ledger.ProvenanceCacheReport `json:"ledger_cache,omitempty"`
+	Backfill    store.SessionBackfillReport   `json:"backfill"`
+	Rollback    *store.SessionRollbackReport  `json:"rollback,omitempty"`
+	JournalPath string                        `json:"journal_path,omitempty"`
+	StoreCache  *store.ProvenanceCacheReport  `json:"store_cache,omitempty"`
+	Ledger      *ledger.ProvenanceCacheReport `json:"ledger_cache,omitempty"`
 }
 
 func sessionBackfillCmd(args []string) error {
 	fs := flag.NewFlagSet("session-backfill", flag.ContinueOnError)
 	stateDir := fs.String("state", "", "state directory holding state.json (and optional ledger-state.json)")
 	obsPath := fs.String("observations", "", "optional JSON file mapping '<machine>/<session>' -> SessionBackfillObservation")
+	rulesPath := fs.String("rules", "", "optional path to local session-provenance-rules.json (defaults to <state>/session-provenance-rules.json)")
+	journalPath := fs.String("journal", "", "optional path to write content-free rollback journal on apply")
+	rollbackPath := fs.String("rollback", "", "conflict-safe rollback from a prior session-backfill journal JSON")
 	dryRun := fs.Bool("dry-run", false, "preview changes without writing state.json or ledger-state.json")
 	dryAlias := fs.Bool("dry", false, "alias for -dry-run")
 	recompute := fs.Bool("recompute-provenance", true, "recompute store and ledger provenance caches when backfill or cache version requires it")
-	revokeUnverified := fs.Bool("revoke-unverified-direct-human", false, "clear legacy unverified direct_human class on enkeep.ses_* sessions")
+	revokeUnverified := fs.Bool("revoke-unverified-direct-human", true, "reclassify/revoke legacy unverified direct_human sessions")
 	asJSON := fs.Bool("json", false, "emit content-free JSON report")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -51,6 +63,9 @@ func sessionBackfillCmd(args []string) error {
 	_, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{
 		StateDir:                    *stateDir,
 		ObservationsPath:            *obsPath,
+		RulesPath:                   *rulesPath,
+		JournalPath:                 *journalPath,
+		RollbackPath:                *rollbackPath,
 		DryRun:                      *dryRun || *dryAlias,
 		RecomputeProvenance:         *recompute,
 		RevokeUnverifiedDirectHuman: *revokeUnverified,
@@ -85,6 +100,10 @@ func RunSessionBackfillCLI(opts SessionBackfillCLIOptions) (SessionBackfillCLIRe
 		}
 	}
 
+	if opts.Logf == nil {
+		opts.Logf = log.Printf
+	}
+
 	var (
 		stStore *store.Store
 		st      *store.State
@@ -104,30 +123,56 @@ func RunSessionBackfillCLI(opts SessionBackfillCLIOptions) (SessionBackfillCLIRe
 		st = stStore.S
 	}
 
-	bfRep := store.BackfillSeenSessions(st, store.SessionBackfillOptions{
-		DryRun:                      opts.DryRun,
-		Observations:                observations,
-		RevokeUnverifiedDirectHuman: opts.RevokeUnverifiedDirectHuman,
-	})
-	cliRep.Backfill = bfRep
-
-	stateDirty := !opts.DryRun && (bfRep.Updated > 0 || bfRep.VersionFrom != bfRep.VersionTo)
+	var mutated int
+	var stateDirty bool
+	if opts.RollbackPath != "" {
+		raw, rerr := os.ReadFile(opts.RollbackPath)
+		if rerr != nil {
+			return cliRep, fmt.Errorf("read rollback journal: %w", rerr)
+		}
+		var journal store.SessionBackfillJournal
+		if jerr := json.Unmarshal(raw, &journal); jerr != nil {
+			return cliRep, fmt.Errorf("parse rollback journal: %w", jerr)
+		}
+		rb := store.RollbackSeenSessions(st, journal, opts.DryRun)
+		cliRep.Rollback, mutated, stateDirty = &rb, rb.Restored, !opts.DryRun && rb.Restored > 0
+	} else {
+		rules := entry.LoadSessionProvenanceRules(opts.StateDir, opts.RulesPath, opts.Logf)
+		bfRep := store.BackfillSeenSessions(st, store.SessionBackfillOptions{
+			DryRun: opts.DryRun, Observations: observations, Rules: rules, RevokeUnverifiedDirectHuman: opts.RevokeUnverifiedDirectHuman,
+		})
+		cliRep.Backfill, mutated = bfRep, bfRep.Updated
+		stateDirty = !opts.DryRun && (bfRep.Updated > 0 || bfRep.VersionFrom != bfRep.VersionTo)
+		if !opts.DryRun && bfRep.Journal != nil {
+			jp := opts.JournalPath
+			if jp == "" {
+				jp = filepath.Join(opts.StateDir, "session-backfill-journal-"+time.Now().UTC().Format("20060102T150405Z")+".json")
+			}
+			jraw, err := json.MarshalIndent(bfRep.Journal, "", "  ")
+			if err != nil {
+				return cliRep, fmt.Errorf("marshal journal: %w", err)
+			}
+			if err := os.WriteFile(jp, append(jraw, '\n'), 0o600); err != nil {
+				return cliRep, fmt.Errorf("write journal: %w", err)
+			}
+			cliRep.JournalPath = jp
+		}
+	}
 
 	if opts.RecomputeProvenance {
 		if opts.DryRun {
-			// Preview store/ledger provenance cache status without mutating state.
 			sc := store.ProvenanceCacheReport{
-				Skipped:            bfRep.Updated == 0 && st.ProvenanceCacheVersion >= store.CurrentProvenanceCacheVersion,
+				Skipped:            mutated == 0 && st.ProvenanceCacheVersion >= store.CurrentProvenanceCacheVersion,
 				VersionFrom:        st.ProvenanceCacheVersion,
 				VersionTo:          store.CurrentProvenanceCacheVersion,
 				EntriesScanned:     len(st.Entries),
-				OwnerQuotesDefault: bfRep.OwnerQuotesDefault,
-				OwnerQuotesStrict:  bfRep.OwnerQuotesStrict,
+				OwnerQuotesDefault: cliRep.Backfill.OwnerQuotesDefault,
+				OwnerQuotesStrict:  cliRep.Backfill.OwnerQuotesStrict,
 			}
 			cliRep.StoreCache = &sc
 		} else {
 			var sc store.ProvenanceCacheReport
-			if bfRep.Updated > 0 {
+			if mutated > 0 {
 				sc = store.RecomputeProvenanceCache(st)
 			} else {
 				sc = store.EnsureProvenanceCache(st)
@@ -146,7 +191,7 @@ func RunSessionBackfillCLI(opts SessionBackfillCLIOptions) (SessionBackfillCLIRe
 			}
 			if opts.DryRun {
 				lr := ledger.ProvenanceCacheReport{
-					Skipped:      bfRep.Updated == 0 && ls.ProvenanceCacheVersion >= ledger.CurrentProvenanceCacheVersion,
+					Skipped:      mutated == 0 && ls.ProvenanceCacheVersion >= ledger.CurrentProvenanceCacheVersion,
 					VersionFrom:  ls.ProvenanceCacheVersion,
 					VersionTo:    ledger.CurrentProvenanceCacheVersion,
 					RulesScanned: len(ls.Rules),
@@ -154,7 +199,7 @@ func RunSessionBackfillCLI(opts SessionBackfillCLIOptions) (SessionBackfillCLIRe
 				cliRep.Ledger = &lr
 			} else {
 				var lr ledger.ProvenanceCacheReport
-				if bfRep.Updated > 0 {
+				if mutated > 0 {
 					lr = ledger.RecomputeProvenanceCache(ls, st)
 				} else {
 					lr = ledger.EnsureProvenanceCache(ls, st)
@@ -190,8 +235,17 @@ func RunSessionBackfillCLI(opts SessionBackfillCLIOptions) (SessionBackfillCLIRe
 
 func writeSessionBackfillSummary(w io.Writer, rep SessionBackfillCLIReport) {
 	mode := "apply"
-	if rep.Backfill.DryRun {
+	if (rep.Rollback != nil && rep.Rollback.DryRun) || (rep.Rollback == nil && rep.Backfill.DryRun) {
 		mode = "dry-run"
+	}
+	if rep.Rollback != nil {
+		fmt.Fprintf(w, "session-backfill rollback (%s): entries=%d restored=%d already_rolled_back=%d skipped_conflict=%d skipped_missing=%d\n",
+			mode, rep.Rollback.JournalEntries, rep.Rollback.Restored, rep.Rollback.AlreadyRolledBack,
+			rep.Rollback.SkippedConflict, rep.Rollback.SkippedMissing)
+		for _, sid := range rep.Rollback.ConflictSessionIDs {
+			fmt.Fprintf(w, "  conflict: %s\n", sid)
+		}
+		return
 	}
 	fmt.Fprintf(w, "session-backfill (%s): scanned=%d updated=%d corrected_from_valid=%d version=%d->%d\n",
 		mode, rep.Backfill.Scanned, rep.Backfill.Updated, rep.Backfill.CorrectedFromValid,

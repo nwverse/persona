@@ -88,6 +88,8 @@ type Source struct {
 	Machine map[string]string
 	// Dump, when set, is given every unit day this package makes (replays keep them beside their reports).
 	Dump func(ref, day string, lines []string)
+	// ProvenanceRules hot-reloads optional local session-provenance-rules.json from stateDir.
+	ProvenanceRules *entry.SessionProvenanceRulesLoader
 
 	mu             sync.Mutex
 	day            string // the day the pass reads (Begin)

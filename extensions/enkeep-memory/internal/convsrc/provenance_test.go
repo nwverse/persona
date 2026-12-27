@@ -1,0 +1,82 @@
+package convsrc
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+)
+
+type stubReader struct {
+	convs []Conversation
+	msgs  map[string][]Turn
+}
+
+func (r stubReader) Conversations(_ context.Context, _, _ time.Time) ([]Conversation, error) {
+	return r.convs, nil
+}
+
+func (r stubReader) Messages(_ context.Context, id string, _, _ time.Time) ([]Turn, error) {
+	return r.msgs[id], nil
+}
+
+// Required test #2: when platform message-level origin/sender_kind fields are missing,
+// main chat (origin=""), regular chat ("user"), channel ("channel"), and extension-opened
+// ("extension") conversations still attribute user turns to owner ("我"), while "task" and
+// "spawned" fall back to non-owner ("其他会话") until platform fields arrive.
+func TestConvsrcMissingPlatformFieldsDirectOwnerPreservation(t *testing.T) {
+	at := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	r := stubReader{
+		convs: []Conversation{
+			{ID: "c-main", Title: "Main chat", Origin: "", Updated: at},
+			{ID: "c-user", Title: "Regular chat", Origin: "user", Updated: at},
+			{ID: "c-chan", Title: "Channel chat", Origin: "channel", Updated: at},
+			{ID: "c-ext", Title: "Extension chat", Origin: "extension", Updated: at},
+			{ID: "c-task", Title: "Space task chat", Origin: "task", Updated: at},
+			{ID: "c-spawn", Title: "Spawned chat", Origin: "spawned", Updated: at},
+		},
+		msgs: map[string][]Turn{
+			"c-main":  {{At: at, User: true, Text: "Main chat owner note"}},
+			"c-user":  {{At: at, User: true, Text: "Regular chat owner note"}},
+			"c-chan":  {{At: at, User: true, Text: "Channel owner note"}},
+			"c-ext":   {{At: at, User: true, Text: "Extension owner note"}},
+			"c-task":  {{At: at, User: true, Text: "Task turn without platform proof"}},
+			"c-spawn": {{At: at, User: true, Text: "Spawned turn without platform proof"}},
+		},
+	}
+	src := With(emptySource{}, r, time.UTC)
+	ctx := context.Background()
+	if _, err := src.Recent(ctx, at.Add(-time.Hour), time.Time{}); err != nil {
+		t.Fatalf("Recent: %v", err)
+	}
+
+	wantSpeaker := map[string]string{
+		"persona-c-main":  "我:",
+		"persona-c-user":  "我:",
+		"persona-c-chan":  "我:",
+		"persona-c-ext":   "我:",
+		"persona-c-task":  "其他会话:",
+		"persona-c-spawn": "其他会话:",
+	}
+	for chat, want := range wantSpeaker {
+		res, err := src.Day(ctx, chat, "2026-12-20")
+		if err != nil {
+			t.Fatalf("Day(%s): %v", chat, err)
+		}
+		if len(res.Messages) != 1 || !strings.Contains(res.Messages[0].Text, want) {
+			t.Fatalf("Day(%s) = %+v, want speaker %q", chat, res.Messages, want)
+		}
+	}
+
+	// Once #43490 platform fields are present, they override conversation-level fallback in both directions.
+	r.msgs["c-task"] = []Turn{{At: at, User: true, Text: "Verified human reply", Origin: "human_direct", SenderKind: "human"}}
+	r.msgs["c-user"] = []Turn{{At: at, User: true, Text: "Injected alert", Origin: "alert", SenderKind: "system"}}
+	resTask, err := src.Day(ctx, "persona-c-task", "2026-12-20")
+	if err != nil || !strings.Contains(resTask.Messages[0].Text, "我:") {
+		t.Fatalf("verified human_direct in task chat = %+v (err=%v), want owner", resTask, err)
+	}
+	resAlert, err := src.Day(ctx, "persona-c-user", "2026-12-20")
+	if err != nil || !strings.Contains(resAlert.Messages[0].Text, "其他会话:") {
+		t.Fatalf("system alert in user chat = %+v (err=%v), want non-owner", resAlert, err)
+	}
+}

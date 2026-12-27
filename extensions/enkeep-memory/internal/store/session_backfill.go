@@ -1,7 +1,9 @@
 package store
 
 import (
-	"regexp"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"sort"
 	"strings"
 
@@ -11,9 +13,7 @@ import (
 
 // CurrentSessionBackfillVersion is the independent SeenSessions backfill
 // schema version stored on State.SessionBackfillVersion (never mutates State.Version).
-const CurrentSessionBackfillVersion = 1
-
-var backfillScheduledTitleRe = regexp.MustCompile(`(?i)\bcron\b|\bscheduled\s+(job|task|run|patrol|export)\b|定时(任务|巡检|导出|拉取|同步|汇总|播报|推送)|每日(导出|巡检|拉取|同步|汇总|用量)`)
+const CurrentSessionBackfillVersion = 2
 
 // SessionBackfillObservation carries optional per-session platform or replay
 // evidence supplied to BackfillSeenSessions. All fields are optional.
@@ -33,11 +33,51 @@ type SessionBackfillObservation struct {
 
 // SessionBackfillOptions controls BackfillSeenSessions.
 type SessionBackfillOptions struct {
-	DryRun       bool
-	Observations map[string]SessionBackfillObservation // keyed by SeenSessions key ("<machine>/<session>")
-	// RevokeUnverifiedDirectHuman, when true, clears legacy SessionClass=="direct_human"
-	// rows on enkeep.ses_* sessions that have no recorded reason or first-message origin.
-	RevokeUnverifiedDirectHuman bool
+	DryRun                      bool
+	Observations                map[string]SessionBackfillObservation // keyed by SeenSessions key ("<machine>/<session>")
+	Rules                       *entry.SessionProvenanceRules         // optional local rules from stateDir
+	RevokeUnverifiedDirectHuman bool                                  // kept for CLI compatibility; v2 classifies all unverified legacy direct_human
+}
+
+// SeenSessionSnapshot stores only provenance fields (no titles, paths, or quotes) for CAS rollback.
+type SeenSessionSnapshot struct {
+	SessionClass       entry.SessionClass `json:"session_class,omitempty"`
+	SessionClassReason string             `json:"session_class_reason,omitempty"`
+	FirstMsgOrigin     string             `json:"first_msg_origin,omitempty"`
+	FirstMsgRelay      string             `json:"first_msg_relay,omitempty"`
+	ByPersona          bool               `json:"by_persona,omitempty"`
+	Last               string             `json:"last,omitempty"`
+}
+
+// SessionBackfillJournalEntry records before/after provenance snapshots for one updated session.
+type SessionBackfillJournalEntry struct {
+	SessionID string              `json:"session_id"`
+	Before    SeenSessionSnapshot `json:"before"`
+	After     SeenSessionSnapshot `json:"after"`
+}
+
+// SessionBackfillJournal is a content-free rollback journal written before/with apply.
+type SessionBackfillJournal struct {
+	Version     int                           `json:"version"`
+	VersionFrom int                           `json:"version_from"`
+	VersionTo   int                           `json:"version_to"`
+	SHA256      string                        `json:"sha256"`
+	Entries     []SessionBackfillJournalEntry `json:"entries"`
+}
+
+// SessionRollbackReport summarizes a conflict-safe rollback pass (zero user content).
+type SessionRollbackReport struct {
+	DryRun             bool     `json:"dry_run"`
+	JournalEntries     int      `json:"journal_entries"`
+	Restored           int      `json:"restored"`
+	AlreadyRolledBack  int      `json:"already_rolled_back"`
+	SkippedConflict    int      `json:"skipped_conflict"`
+	SkippedMissing     int      `json:"skipped_missing"`
+	ConflictSessionIDs []string `json:"conflict_session_ids,omitempty"`
+}
+
+func snapshotOfSeen(ss *SeenSession) SeenSessionSnapshot {
+	return SeenSessionSnapshot{ss.SessionClass, ss.SessionClassReason, ss.FirstMsgOrigin, ss.FirstMsgRelay, ss.ByPersona, ss.Last}
 }
 
 // SessionBackfillAudit is a strictly content-free audit row (no quote, title,
@@ -54,17 +94,18 @@ type SessionBackfillAudit struct {
 // SessionBackfillReport summarizes one historical SeenSessions backfill pass without
 // exposing any user content, titles, paths, or message bodies.
 type SessionBackfillReport struct {
-	DryRun             bool                   `json:"dry_run"`
-	VersionFrom        int                    `json:"version_from"`
-	VersionTo          int                    `json:"version_to"`
-	Scanned            int                    `json:"scanned"`
-	Updated            int                    `json:"updated"`
-	CorrectedFromValid int                    `json:"corrected_from_valid"` // sessions that already held a valid SessionClass and were corrected
-	ByTransition       map[string]int         `json:"by_transition,omitempty"`
-	ByReason           map[string]int         `json:"by_reason,omitempty"`
-	Audits             []SessionBackfillAudit `json:"audits,omitempty"`
-	OwnerQuotesDefault entry.OwnerQuoteCounts `json:"owner_quotes_default"`
-	OwnerQuotesStrict  entry.OwnerQuoteCounts `json:"owner_quotes_strict"`
+	DryRun             bool                    `json:"dry_run"`
+	VersionFrom        int                     `json:"version_from"`
+	VersionTo          int                     `json:"version_to"`
+	Scanned            int                     `json:"scanned"`
+	Updated            int                     `json:"updated"`
+	CorrectedFromValid int                     `json:"corrected_from_valid"` // sessions that already held a valid SessionClass and were corrected
+	ByTransition       map[string]int          `json:"by_transition,omitempty"`
+	ByReason           map[string]int          `json:"by_reason,omitempty"`
+	Audits             []SessionBackfillAudit  `json:"audits,omitempty"`
+	Journal            *SessionBackfillJournal `json:"-"`
+	OwnerQuotesDefault entry.OwnerQuoteCounts  `json:"owner_quotes_default"`
+	OwnerQuotesStrict  entry.OwnerQuoteCounts  `json:"owner_quotes_strict"`
 }
 
 // BackfillSeenSessions runs the historical session-level backfill over
@@ -110,15 +151,15 @@ func BackfillSeenSessions(st *State, opts SessionBackfillOptions) SessionBackfil
 	}
 	sort.Strings(keys)
 
+	var journalEntries []SessionBackfillJournalEntry
 	for _, sid := range keys {
 		ss := workSessions[sid]
 		if ss == nil {
 			continue
 		}
 		rep.Scanned++
-		obs := opts.Observations[sid]
-		old := *ss
-		changed, reason := applySessionBackfillOne(sid, ss, obs, opts.RevokeUnverifiedDirectHuman)
+		obs, old := opts.Observations[sid], *ss
+		changed, reason := applySessionBackfillOne(sid, ss, obs, opts.Rules)
 		if !changed {
 			continue
 		}
@@ -126,32 +167,34 @@ func BackfillSeenSessions(st *State, opts SessionBackfillOptions) SessionBackfil
 		if old.SessionClass.Valid() && old.SessionClass != ss.SessionClass {
 			rep.CorrectedFromValid++
 		}
-		trans := sessionClassLabel(old.SessionClass) + "->" + sessionClassLabel(ss.SessionClass)
-		rep.ByTransition[trans]++
+		rep.ByTransition[sessionClassLabel(old.SessionClass)+"->"+sessionClassLabel(ss.SessionClass)]++
 		if reason != "" {
 			rep.ByReason[reason]++
 		}
 		if old.SessionClass != ss.SessionClass || old.ByPersona != ss.ByPersona {
 			rep.Audits = append(rep.Audits, SessionBackfillAudit{
-				SessionID:    sid,
-				OldClass:     old.SessionClass,
-				NewClass:     ss.SessionClass,
-				OldByPersona: old.ByPersona,
-				NewByPersona: ss.ByPersona,
-				Reason:       reason,
+				SessionID: sid, OldClass: old.SessionClass, NewClass: ss.SessionClass,
+				OldByPersona: old.ByPersona, NewByPersona: ss.ByPersona, Reason: reason,
 			})
+		}
+		if beforeSnap, afterSnap := snapshotOfSeen(&old), snapshotOfSeen(ss); beforeSnap != afterSnap {
+			journalEntries = append(journalEntries, SessionBackfillJournalEntry{SessionID: sid, Before: beforeSnap, After: afterSnap})
 		}
 	}
 
-	if !opts.DryRun && st.SessionBackfillVersion < CurrentSessionBackfillVersion {
-		st.SessionBackfillVersion = CurrentSessionBackfillVersion
+	if rep.VersionTo < CurrentSessionBackfillVersion {
+		rep.VersionTo = CurrentSessionBackfillVersion
 	}
-	if opts.DryRun {
-		if rep.VersionTo < CurrentSessionBackfillVersion {
-			rep.VersionTo = CurrentSessionBackfillVersion
+	if !opts.DryRun {
+		st.SessionBackfillVersion = rep.VersionTo
+	}
+	if len(journalEntries) > 0 {
+		raw, _ := json.Marshal(journalEntries)
+		sum := sha256.Sum256(raw)
+		rep.Journal = &SessionBackfillJournal{
+			Version: 1, VersionFrom: rep.VersionFrom, VersionTo: rep.VersionTo,
+			SHA256: hex.EncodeToString(sum[:]), Entries: journalEntries,
 		}
-	} else {
-		rep.VersionTo = st.SessionBackfillVersion
 	}
 
 	// Compute bucketed owner-quote counts over live entries using the post-backfill SeenSessions view.
@@ -195,7 +238,7 @@ func normalizeBackfillOverrideReason(reason string) string {
 	return "explicit_override:" + r
 }
 
-func applySessionBackfillOne(sid string, ss *SeenSession, obs SessionBackfillObservation, revokeUnverified bool) (bool, string) {
+func applySessionBackfillOne(sid string, ss *SeenSession, obs SessionBackfillObservation, rules *entry.SessionProvenanceRules) (bool, string) {
 	before := *ss
 	prevProtected := isProtectedBackfillReason(before.SessionClassReason)
 	prevProtectedHuman := prevProtected && !before.ByPersona &&
@@ -217,7 +260,6 @@ func applySessionBackfillOne(sid string, ss *SeenSession, obs SessionBackfillObs
 			ss.FirstMsgOrigin = obsOrigin
 		}
 		if hasFirstText {
-			// Fresh first-message text observed: allow RelayNone ("") to clear a stale FirstMsgRelay.
 			ss.FirstMsgRelay = obsRelay
 		} else if obsRelay != "" && (ss.FirstMsgRelay == "" || (obsRelay == relay.RelayPersonaStrong && ss.FirstMsgRelay != relay.RelayPersonaStrong)) {
 			ss.FirstMsgRelay = obsRelay
@@ -241,7 +283,6 @@ func applySessionBackfillOne(sid string, ss *SeenSession, obs SessionBackfillObs
 		ss.SessionClass = obs.ExplicitClass
 		ss.ByPersona = obs.ExplicitByPersona
 		ss.SessionClassReason = reason
-		// Clear stale automated first-message markers when overriding to a non-automated human class.
 		if !ss.ByPersona && ss.SessionClass != entry.SessionDispatchedTask && ss.SessionClass != entry.SessionScheduled {
 			if strings.EqualFold(strings.TrimSpace(ss.FirstMsgOrigin), "notice") {
 				ss.FirstMsgOrigin = ""
@@ -253,9 +294,7 @@ func applySessionBackfillOne(sid string, ss *SeenSession, obs SessionBackfillObs
 		return *ss != before, reason
 	}
 
-	// 3. Authoritative platform origin started_by_persona=false + user first message
-	// without a strong Persona relay revokes false dispatched/ByPersona (correction exit 2),
-	// unless the session was explicitly overridden by an operator/supervisor.
+	// 3. Authoritative platform origin started_by_persona=false + user first message (correction exit 2).
 	if !isExplicitOverrideBackfillReason(before.SessionClassReason) &&
 		obs.HasAuthoritativeOrigin && !obs.StartedByPersona &&
 		effOrigin == "user" && effRelay != relay.RelayPersonaStrong && effRelay != relay.Persona {
@@ -296,52 +335,41 @@ func applySessionBackfillOne(sid string, ss *SeenSession, obs SessionBackfillObs
 		return true, "metadata_enriched"
 	}
 
-	// 4. Strong automated signals override even previously valid SessionClass (e.g. mislabeled direct_human).
-	switch {
-	case backfillScheduledTitleRe.MatchString(strings.TrimSpace(ss.Title)):
-		if ss.SessionClass != entry.SessionScheduled || ss.SessionClassReason == "" {
-			ss.SessionClass = entry.SessionScheduled
-			reason = "scheduled_title"
-			ss.SessionClassReason = reason
-		}
-	case obs.HasAuthoritativeOrigin && obs.StartedByPersona:
+	// 4. Unified structural classification shared with live collection and legacy migration.
+	if obs.HasAuthoritativeOrigin && obs.StartedByPersona {
 		ss.ByPersona = true
-		if ss.SessionClass != entry.SessionScheduled {
-			if ss.SessionClass != entry.SessionDispatchedTask || ss.SessionClassReason == "" {
-				ss.SessionClass = entry.SessionDispatchedTask
-				reason = "platform_registry"
-				ss.SessionClassReason = reason
-			}
+	}
+	cls, structReason := entry.ClassifySessionStructural(entry.SessionStructuralInput{
+		SessionID:      sid,
+		Title:          ss.Title,
+		Project:        ss.Project,
+		Cwd:            ss.Cwd,
+		FirstMsgOrigin: effOrigin,
+		FirstMsgRelay:  effRelay,
+		ByPersona:      ss.ByPersona,
+	}, rules)
+	if obs.HasAuthoritativeOrigin && obs.StartedByPersona && cls == entry.SessionDispatchedTask {
+		structReason = "platform_registry"
+	}
+	isLegacyUnverifiedDH := before.SessionClass == entry.SessionDirectHuman &&
+		(before.SessionClassReason == "" || before.SessionClassReason == "direct_human")
+	switch {
+	case cls == entry.SessionScheduled:
+		if ss.SessionClass != entry.SessionScheduled || ss.SessionClassReason == "" {
+			ss.SessionClass, ss.SessionClassReason, reason = cls, structReason, structReason
 		}
-	case ss.ByPersona:
-		if ss.SessionClass != entry.SessionScheduled {
-			if ss.SessionClass != entry.SessionDispatchedTask || ss.SessionClassReason == "" {
-				ss.SessionClass = entry.SessionDispatchedTask
-				reason = "by_persona"
-				ss.SessionClassReason = reason
-			}
+	case cls == entry.SessionDispatchedTask || cls == entry.SessionMetaDev:
+		if ss.SessionClass != entry.SessionScheduled && (ss.SessionClass != cls || ss.SessionClassReason == "") {
+			ss.SessionClass, ss.SessionClassReason, reason = cls, structReason, structReason
 		}
-	case effOrigin == "notice":
-		if ss.SessionClass != entry.SessionScheduled {
-			if ss.SessionClass != entry.SessionDispatchedTask || ss.SessionClassReason == "" {
-				ss.SessionClass = entry.SessionDispatchedTask
-				reason = "first_msg_notice"
-				ss.SessionClassReason = reason
-			}
+	case cls == entry.SessionDirectHuman && structReason == "legacy_personal_flow_space":
+		// Structural-only personal flow restoration: old unstructural meta_dev/coding_agent/empty does not block.
+		if before.SessionClass != entry.SessionDispatchedTask && before.SessionClass != entry.SessionScheduled &&
+			(ss.SessionClass != entry.SessionDirectHuman || ss.SessionClassReason == "") {
+			ss.SessionClass, ss.SessionClassReason, reason = cls, structReason, structReason
 		}
-	case effRelay == relay.RelayPersonaStrong || effRelay == relay.Persona:
-		if ss.SessionClass != entry.SessionScheduled {
-			if ss.SessionClass != entry.SessionDispatchedTask || ss.SessionClassReason == "" {
-				ss.SessionClass = entry.SessionDispatchedTask
-				reason = "first_msg_relay_strong"
-				ss.SessionClassReason = reason
-			}
-		}
-	case revokeUnverified && ss.SessionClass == entry.SessionDirectHuman && ss.SessionClassReason == "" && effOrigin == "" &&
-		strings.Contains(strings.ToLower(sid), "enkeep.ses_"):
-		// Legacy unverified direct_human stamped by earlier migrate_v05 defaults on enkeep.ses_* -> revert to unclassified.
-		ss.SessionClass = ""
-		reason = "revoke_unverified_legacy_direct_human"
+	case isLegacyUnverifiedDH:
+		ss.SessionClass, ss.SessionClassReason, reason = cls, structReason, structReason
 	}
 
 	if *ss == before {
@@ -351,6 +379,40 @@ func applySessionBackfillOne(sid string, ss *SeenSession, obs SessionBackfillObs
 		reason = "metadata_enriched"
 	}
 	return true, reason
+}
+
+// RollbackSeenSessions reverts a previous backfill journal using per-session CAS checks:
+// sessions modified online since backfill are skipped and listed in ConflictSessionIDs.
+func RollbackSeenSessions(st *State, journal SessionBackfillJournal, dryRun bool) SessionRollbackReport {
+	rep := SessionRollbackReport{DryRun: dryRun, JournalEntries: len(journal.Entries)}
+	if st == nil {
+		return rep
+	}
+	for _, je := range journal.Entries {
+		ss := st.SeenSessions[je.SessionID]
+		if ss == nil {
+			rep.SkippedMissing++
+			continue
+		}
+		switch snapshotOfSeen(ss) {
+		case je.After:
+			if !dryRun {
+				ss.SessionClass, ss.SessionClassReason = je.Before.SessionClass, je.Before.SessionClassReason
+				ss.FirstMsgOrigin, ss.FirstMsgRelay, ss.ByPersona = je.Before.FirstMsgOrigin, je.Before.FirstMsgRelay, je.Before.ByPersona
+			}
+			rep.Restored++
+		case je.Before:
+			rep.AlreadyRolledBack++
+		default:
+			rep.SkippedConflict++
+			rep.ConflictSessionIDs = append(rep.ConflictSessionIDs, je.SessionID)
+		}
+	}
+	if !dryRun && rep.Restored > 0 && rep.SkippedConflict == 0 && st.SessionBackfillVersion == journal.VersionTo {
+		st.SessionBackfillVersion = journal.VersionFrom
+	}
+	sort.Strings(rep.ConflictSessionIDs)
+	return rep
 }
 
 func countStateOwnerQuotes(st *State, lookup entry.SessionHintLookup) (defCounts, strictCounts entry.OwnerQuoteCounts) {

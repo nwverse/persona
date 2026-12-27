@@ -106,10 +106,10 @@ func TestBackfillSeenSessionsDryRunApplyCorrectionAndIdempotence(t *testing.T) {
 	if st.SessionBackfillVersion != 0 || st.SeenSessions["host-a/ses-mislabeled"].SessionClass != entry.SessionDirectHuman {
 		t.Fatalf("dry-run mutated state: version=%d class=%q", st.SessionBackfillVersion, st.SeenSessions["host-a/ses-mislabeled"].SessionClass)
 	}
-	if dryRep.OwnerQuotesDefault.Direct != 1 || dryRep.OwnerQuotesDefault.LegacyUnknown != 1 || dryRep.OwnerQuotesDefault.Automated != 1 {
+	if dryRep.OwnerQuotesDefault.Direct != 1 || dryRep.OwnerQuotesDefault.NotOwner != 1 || dryRep.OwnerQuotesDefault.Automated != 1 {
 		t.Fatalf("unexpected dry-run owner-quote buckets (default): %+v", dryRep.OwnerQuotesDefault)
 	}
-	if dryRep.OwnerQuotesStrict.Direct != 1 || dryRep.OwnerQuotesStrict.LegacyUnknown != 1 || dryRep.OwnerQuotesStrict.Automated != 1 {
+	if dryRep.OwnerQuotesStrict.Direct != 1 || dryRep.OwnerQuotesStrict.NotOwner != 1 || dryRep.OwnerQuotesStrict.Automated != 1 {
 		t.Fatalf("unexpected dry-run owner-quote buckets (strict): %+v", dryRep.OwnerQuotesStrict)
 	}
 
@@ -282,5 +282,104 @@ func TestBackfillSeenSessionsExplicitAutomatedOverrideProtectedFromExit2(t *test
 	}
 	if len(rep.Audits) != 0 {
 		t.Fatalf("expected zero audits when explicit automated override is protected, got %+v", rep.Audits)
+	}
+}
+
+// Required test #3: old unstructured meta_dev tag does not block personal flow space restoration,
+// while structural automated signals (worktree, dispatch title, scheduled title, ByPersona) still block.
+func TestBackfillPersonalFlowUnstructuredVsStructural(t *testing.T) {
+	st := &State{
+		SeenSessions: map[string]*SeenSession{
+			"host-a/enkeep.ses_flow_clean": {
+				Title:        "Reading notes discussion",
+				Cwd:          "/home/demo/spaces/flow-notes",
+				SessionClass: entry.SessionMetaDev, // legacy unstructured tag
+			},
+			"host-a/enkeep.ses_flow_wt": {
+				Title:        "Reading notes discussion",
+				Cwd:          "/home/demo/spaces/flow-notes/.claude/worktrees/w1",
+				SessionClass: entry.SessionMetaDev,
+			},
+			"host-a/enkeep.ses_flow_task": {
+				Title:        "[task] Automated check",
+				Cwd:          "/home/demo/spaces/flow-notes",
+				SessionClass: entry.SessionMetaDev,
+			},
+			"host-a/enkeep.ses_flow_cron": {
+				Title:        "Daily digest patrol",
+				Cwd:          "/home/demo/spaces/flow-notes",
+				SessionClass: entry.SessionMetaDev,
+			},
+		},
+	}
+
+	rep := BackfillSeenSessions(st, SessionBackfillOptions{DryRun: false})
+	if rep.Updated != 4 {
+		t.Fatalf("Updated = %d, want 4: %+v", rep.Updated, rep)
+	}
+	if ss := st.SeenSessions["host-a/enkeep.ses_flow_clean"]; ss.SessionClass != entry.SessionDirectHuman || ss.SessionClassReason != "legacy_personal_flow_space" {
+		t.Fatalf("clean personal flow session not restored: %+v", ss)
+	}
+	if ss := st.SeenSessions["host-a/enkeep.ses_flow_wt"]; ss.SessionClass != entry.SessionDispatchedTask || ss.SessionClassReason != "worktree_ops_path" {
+		t.Fatalf("worktree personal flow session not blocked: %+v", ss)
+	}
+	if ss := st.SeenSessions["host-a/enkeep.ses_flow_task"]; ss.SessionClass != entry.SessionDispatchedTask || ss.SessionClassReason != "dispatch_title" {
+		t.Fatalf("dispatch-title personal flow session not blocked: %+v", ss)
+	}
+	if ss := st.SeenSessions["host-a/enkeep.ses_flow_cron"]; ss.SessionClass != entry.SessionScheduled || ss.SessionClassReason != "scheduled_title" {
+		t.Fatalf("scheduled-title personal flow session not blocked: %+v", ss)
+	}
+}
+
+// Required tests #5 & #7: rollback skips sessions modified online since backfill (and lists them),
+// while unmodified sessions restore cleanly and repeated rollback is strictly idempotent.
+func TestRollbackSkipsConflictAndIsIdempotent(t *testing.T) {
+	st := &State{
+		Version: Version,
+		SeenSessions: map[string]*SeenSession{
+			"host-a/ses-ok": {
+				Title:        "Unverified legacy chat",
+				Cwd:          "/custom/unknown",
+				SessionClass: entry.SessionDirectHuman,
+			},
+			"host-a/ses-conflict": {
+				Title:        "Unverified legacy chat 2",
+				Cwd:          "/custom/unknown",
+				SessionClass: entry.SessionDirectHuman,
+			},
+		},
+	}
+	bf := BackfillSeenSessions(st, SessionBackfillOptions{DryRun: false})
+	if bf.Journal == nil || len(bf.Journal.Entries) != 2 {
+		t.Fatalf("expected 2 journal entries, got %+v", bf.Journal)
+	}
+
+	// Simulate an online modification to ses-conflict after backfill.
+	st.SeenSessions["host-a/ses-conflict"].SessionClass = entry.SessionDirectHuman
+	st.SeenSessions["host-a/ses-conflict"].SessionClassReason = "explicit_override:verified"
+
+	rb1 := RollbackSeenSessions(st, *bf.Journal, false)
+	if rb1.Restored != 1 || rb1.SkippedConflict != 1 || rb1.AlreadyRolledBack != 0 {
+		t.Fatalf("rollback #1 report = %+v, want Restored=1 SkippedConflict=1", rb1)
+	}
+	if len(rb1.ConflictSessionIDs) != 1 || rb1.ConflictSessionIDs[0] != "host-a/ses-conflict" {
+		t.Fatalf("ConflictSessionIDs = %v, want [host-a/ses-conflict]", rb1.ConflictSessionIDs)
+	}
+	if st.SeenSessions["host-a/ses-ok"].SessionClass != entry.SessionDirectHuman || st.SeenSessions["host-a/ses-ok"].SessionClassReason != "" {
+		t.Fatalf("ses-ok not restored: %+v", st.SeenSessions["host-a/ses-ok"])
+	}
+	if st.SeenSessions["host-a/ses-conflict"].SessionClassReason != "explicit_override:verified" {
+		t.Fatalf("ses-conflict online value was overwritten: %+v", st.SeenSessions["host-a/ses-conflict"])
+	}
+
+	// Repeated rollback must be strictly idempotent (zero changes, already_rolled_back=1, same conflict).
+	beforeSecond, _ := json.Marshal(st.SeenSessions)
+	rb2 := RollbackSeenSessions(st, *bf.Journal, false)
+	afterSecond, _ := json.Marshal(st.SeenSessions)
+	if rb2.Restored != 0 || rb2.AlreadyRolledBack != 1 || rb2.SkippedConflict != 1 {
+		t.Fatalf("rollback #2 report = %+v, want Restored=0 AlreadyRolledBack=1 SkippedConflict=1", rb2)
+	}
+	if string(beforeSecond) != string(afterSecond) {
+		t.Fatalf("repeated rollback mutated state:\nbefore=%s\nafter=%s", beforeSecond, afterSecond)
 	}
 }

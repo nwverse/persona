@@ -1,0 +1,68 @@
+package entry
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// Required test #4: when local session-provenance-rules.json is missing or invalid,
+// loader fails closed (returns nil and logs a line) and unknown sessions never count as owner.
+func TestProvenanceRulesMissingOrInvalidFailClosed(t *testing.T) {
+	dir := t.TempDir()
+	var logs []string
+	logf := func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+
+	if got := LoadSessionProvenanceRules(dir, "", logf); got != nil {
+		t.Fatalf("expected nil rules when file is missing, got %+v", got)
+	}
+	if len(logs) != 1 || !strings.Contains(logs[0], "fail-closed") {
+		t.Fatalf("expected 1 fail-closed log on missing rules file, got %v", logs)
+	}
+
+	cls, reason := ClassifySessionStructural(SessionStructuralInput{
+		SessionID: "host-a/ses-unknown",
+		Title:     "Unmapped project discussion",
+		Project:   "/custom/unmapped/folder",
+	}, nil)
+	if cls != "" || reason != "revoked_unverified_legacy" {
+		t.Fatalf("unknown session without local rules = (%q, %q), want (\"\", \"revoked_unverified_legacy\")", cls, reason)
+	}
+
+	ev := Evidence{Source: SrcAgent, Ref: "agents/host-a/ses-unknown", Who: WhoSelf, Role: "user", Quote: "Keep builds clean"}
+	if got := ClassifyOwnerQuote(ev, SessionQuoteHint{SessionClass: cls, StickyBy: reason}, ProfileDefault); got == OwnerQuoteDirect {
+		t.Fatalf("unknown session without local rules must not classify as OwnerQuoteDirect: got %q", got)
+	}
+
+	// Corrupt JSON must also fail closed and log once.
+	rulesPath := filepath.Join(dir, SessionProvenanceRulesFilename)
+	if err := os.WriteFile(rulesPath, []byte("{broken json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logs = nil
+	if got := LoadSessionProvenanceRules(dir, "", logf); got != nil {
+		t.Fatalf("expected nil rules on invalid JSON, got %+v", got)
+	}
+	if len(logs) != 1 || !strings.Contains(logs[0], "invalid_json") {
+		t.Fatalf("expected invalid_json log, got %v", logs)
+	}
+
+	// Valid local rules file applies custom patterns and hot-reloads via loader.
+	validJSON := `{"version":1,"worktree_ops_path_patterns":["/custom-ops/"],"dev_repo_path_patterns":["/custom-ws/"]}`
+	if err := os.WriteFile(rulesPath, []byte(validJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loader := NewSessionProvenanceRulesLoader(dir, logf)
+	rules := loader.Current()
+	if rules == nil {
+		t.Fatal("expected valid rules to load")
+	}
+	if c, r := ClassifySessionStructural(SessionStructuralInput{SessionID: "h/s1", Cwd: "/custom-ops/job"}, rules); c != SessionDispatchedTask || r != "worktree_ops_path" {
+		t.Fatalf("custom ops rule = (%q, %q), want (dispatched_task, worktree_ops_path)", c, r)
+	}
+	if c, r := ClassifySessionStructural(SessionStructuralInput{SessionID: "h/s2", Cwd: "/custom-ws/app"}, rules); c != SessionCodingAgent || r != "dev_repo_path" {
+		t.Fatalf("custom dev repo rule = (%q, %q), want (coding_agent, dev_repo_path)", c, r)
+	}
+}

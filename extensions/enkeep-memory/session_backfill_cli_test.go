@@ -246,3 +246,82 @@ func TestSessionBackfillCLIDryRunStrictReadOnlyNoRawDir(t *testing.T) {
 		t.Fatalf("dry-run altered state.json content hash")
 	}
 }
+
+// Required tests #6 & #7 (CLI end-to-end): dry-run writes nothing to disk (including no journal),
+// and CLI apply -> rollback -> repeated rollback restores state and is idempotent.
+func TestSessionBackfillCLIDryRunNoJournalAndRollbackIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	stStore, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stStore.S.SeenSessions = map[string]*store.SeenSession{
+		"host-a/ses-unknown": {Title: "Unknown legacy chat", Cwd: "/unmapped/dir", SessionClass: entry.SessionDirectHuman},
+	}
+	if err := stStore.Save(); err != nil {
+		t.Fatal(err)
+	}
+	stStore.Close()
+
+	journalPath := filepath.Join(dir, "rollback-journal.json")
+	statePath := filepath.Join(dir, "state.json")
+	stateBefore, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Dry-run even with explicit JournalPath must write zero files and keep state.json identical.
+	var dryOut bytes.Buffer
+	dryRep, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{
+		StateDir:    dir,
+		JournalPath: journalPath,
+		DryRun:      true,
+		Out:         &dryOut,
+	})
+	if err != nil || dryRep.Backfill.Updated != 1 || dryRep.JournalPath != "" {
+		t.Fatalf("dry-run report = %+v (err=%v)", dryRep, err)
+	}
+	if _, statErr := os.Stat(journalPath); !os.IsNotExist(statErr) {
+		t.Fatalf("dry-run must not write journal file, stat err=%v", statErr)
+	}
+	stateAfterDry, _ := os.ReadFile(statePath)
+	if !bytes.Equal(stateBefore, stateAfterDry) {
+		t.Fatalf("dry-run modified state.json")
+	}
+
+	// Apply writes journal and revokes unknown session.
+	var applyOut bytes.Buffer
+	applyRep, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{
+		StateDir:    dir,
+		JournalPath: journalPath,
+		Out:         &applyOut,
+	})
+	if err != nil || applyRep.Backfill.Updated != 1 || applyRep.JournalPath != journalPath {
+		t.Fatalf("apply report = %+v (err=%v)", applyRep, err)
+	}
+
+	// Rollback #1 restores original SessionClass; Rollback #2 is strictly idempotent.
+	var rb1Out, rb2Out bytes.Buffer
+	rb1, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{
+		StateDir:     dir,
+		RollbackPath: journalPath,
+		Out:          &rb1Out,
+	})
+	if err != nil || rb1.Rollback == nil || rb1.Rollback.Restored != 1 {
+		t.Fatalf("rollback #1 = %+v (err=%v)", rb1, err)
+	}
+	afterRB1, _ := os.ReadFile(statePath)
+
+	rb2, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{
+		StateDir:     dir,
+		RollbackPath: journalPath,
+		Out:          &rb2Out,
+	})
+	if err != nil || rb2.Rollback == nil || rb2.Rollback.Restored != 0 || rb2.Rollback.AlreadyRolledBack != 1 {
+		t.Fatalf("rollback #2 = %+v (err=%v)", rb2, err)
+	}
+	afterRB2, _ := os.ReadFile(statePath)
+	if !bytes.Equal(afterRB1, afterRB2) {
+		t.Fatalf("repeated CLI rollback modified state.json")
+	}
+}
