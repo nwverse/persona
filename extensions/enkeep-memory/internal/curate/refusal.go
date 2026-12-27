@@ -34,9 +34,12 @@ func (c *Curator) batch(step string, u *Unit, d triage.Decision, part string, de
 	if maxDepth <= 0 {
 		maxDepth = -1
 	}
+	if c.all400Run != run {
+		c.all400Run, c.all400LastLive = run, 0
+	}
 	first, refusedInTree, unreadableInTree := true, 0, 0
 	refusalsBefore := len(run.Refusals)
-	anyCallSucceeded := run.Counts["digested"] > run.Counts["digest_raw_reused"]
+	batchCallSucceeded := false
 	var first400 error
 	non400Skip := false
 	calls, err := model.SplitOn(lines, model.SplitPolicy{MinBatch: minRefusedBatch, MaxDepth: maxDepth}, func(ns []int) error {
@@ -52,7 +55,7 @@ func (c *Curator) batch(step string, u *Unit, d triage.Decision, part string, de
 		}
 		cerr := call(pd, p)
 		if cerr == nil {
-			anyCallSucceeded = true
+			batchCallSucceeded = true
 		}
 		return cerr
 	}, func(ns []int, cause string, outcome model.SplitOutcome, ferr error) {
@@ -84,11 +87,15 @@ func (c *Curator) batch(step string, u *Unit, d triage.Decision, part string, de
 		r.Outcome = store.RefusalSplit
 		run.Refusals = append(run.Refusals, r)
 	})
-	// HTTP 400 / invalid_params does not prove oversized content: if every leaf failed with 400
-	// and no live call has succeeded yet, abort without terminating normal units as skipped.
-	if err == nil && first400 != nil && !non400Skip && !anyCallSucceeded {
-		run.Refusals = run.Refusals[:refusalsBefore]
-		return first400
+	// HTTP 400 / invalid_params does not prove oversized content: allow skipping an all-400 batch
+	// only if live digested calls advanced past the last skipped all-400 batch in this run.
+	if err == nil && first400 != nil && !non400Skip && !batchCallSucceeded {
+		live := run.Counts["digested"] - run.Counts["digest_raw_reused"]
+		if live <= c.all400LastLive {
+			run.Refusals = run.Refusals[:refusalsBefore]
+			return first400
+		}
+		c.all400LastLive = live
 	}
 	if refusedInTree > 0 || unreadableInTree > 0 {
 		run.Counts[step+"_split_calls"] += calls
