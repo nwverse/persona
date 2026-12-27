@@ -477,7 +477,7 @@ func (s *Service) shownFeed(ctx context.Context, conversation string, items []Fe
 func (s *Service) presentFeedItems(ctx context.Context, items []FeedItem) []FeedItem {
 	out := make([]FeedItem, 0, len(items))
 	for _, item := range items {
-		if !taskapp.IsCodexRouteFeed(item.ID, item.Kind, item.Ref, item.Body) {
+		if !feedwindow.IsCodexRouteFeed(item.ID, item.Kind, item.Ref, item.Body) {
 			out = append(out, s.presentFeedItem(ctx, item, nil))
 		}
 	}

@@ -275,7 +275,7 @@ app-servers keep no local channel, and an active `PERSONA_LAUNCH_EXEC_HOOK` disa
 token-bearing launches. A task start with explicit
 effort that can ask for approval uses `codex_effort_fallback: notify`: if the shared daemon cannot prepare the effort,
 the node returns `codex_effort_terminal` instead of silently switching to the terminal; the hub retries with
-`announced`, the terminal fallback proceeds, and the task's card says so once. Read-only seats fall back in the same
+`announced`, the terminal fallback proceeds, and the task's card says so once. `plan` seats fall back in the same
 call without a note (`bypassPermissions` announces up front, also without one).
 Each
 seat receives the English single-source seat prompt naming its own `@role` and the exact commit SHA. Each seat is

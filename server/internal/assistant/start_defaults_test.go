@@ -1116,20 +1116,24 @@ func assertNoFeedNotice(t *testing.T, s *Service, conversations ...string) {
 // The terminal fallback is said once on the task that can ask for approval, never in a conversation.
 func TestCodexTerminalFallbackNotedOnTaskOnly(t *testing.T) {
 	for _, tc := range []struct {
-		permission string
-		readonly   bool
-		starts     int
-		noted      bool
+		name, permission, readonlyMode string
+		readonly                       bool
+		starts, notes                  int
 	}{
-		{permission: "default", starts: 2, noted: true},
-		{permission: "plan", starts: 1},
-		{permission: "plan", readonly: true, starts: 1},
+		{name: "default", permission: "default", starts: 2, notes: 1},
+		{name: "plan", permission: "plan", starts: 1},
+		{name: "read-only sandbox", readonly: true, readonlyMode: readonlySandbox, starts: 1},
+		// Instructions only: the launcher's own approval policy stays, so Codex can still ask.
+		{name: "read-only prompt", readonly: true, readonlyMode: readonlyPrompt, starts: 2, notes: 1},
 	} {
-		t.Run(fmt.Sprintf("%s readonly=%v", tc.permission, tc.readonly), func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			s, f := defaultsHub(t)
+			setSettings(t, s, func(v *Settings) { v.ReadonlyMode = tc.readonlyMode })
+			note := i18n.T(s.lang(t.Context()), codexRouteNoticeKey)
 			f.zshrc["box"] = append(f.zshrc["box"], proto.Launcher{Name: "cx", Source: "zshrc", Agent: "codex"})
 			task := defaultsTask()
 			task.Launcher, task.Effort, task.Permission, task.Readonly, task.TodoID = "cx", "high", tc.permission, tc.readonly, "todo_effort"
+			task.normalizeReadonlyPermission(tc.readonlyMode)
 			putTodo(s, Todo{ID: task.TodoID, Origin: "owner", Supervision: &Supervision{Supervisor: "supervisor"}})
 			f.onStart = func(f *fakeHub, params map[string]any) {
 				f.failStart = nil
@@ -1146,15 +1150,42 @@ func TestCodexTerminalFallbackNotedOnTaskOnly(t *testing.T) {
 			if starts := startsOf(f); len(starts) != 2*tc.starts {
 				t.Fatalf("got %d starts, want %d: %v", len(starts), 2*tc.starts, starts)
 			}
-			want := 0
-			if tc.noted {
-				want = 1
-			}
-			if got := strings.Count(task.Why, i18n.T(s.lang(t.Context()), codexRouteNoticeKey)); got != want {
-				t.Fatalf("task notes the terminal %d times, want %d: %q", got, want, task.Why)
+			if got := strings.Count(task.Why, note); got != tc.notes {
+				t.Fatalf("task notes the terminal %d times, want %d: %q", got, tc.notes, task.Why)
 			}
 			assertNoFeedNotice(t, s, "owner", "supervisor")
+
+			// Moved to a launcher that is not Codex, the task stops saying Codex runs in the terminal.
+			task.Launcher, task.Effort, task.Resolved, task.Dispatch, task.callerPick = "claude", "", nil, nil, nil
+			task.Why += " (kept)"
+			if _, _, err := s.startTaskAgent(t.Context(), &task, false); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(task.Why, note) || !strings.Contains(task.Why, "(kept)") {
+				t.Fatalf("after moving off Codex the task says %q", task.Why)
+			}
 		})
+	}
+}
+
+// A start whose answer never comes still leaves the terminal on the task.
+func TestCodexTerminalFallbackNoteSurvivesUnansweredStart(t *testing.T) {
+	s, f := defaultsHub(t)
+	f.zshrc["box"] = append(f.zshrc["box"], proto.Launcher{Name: "cx", Source: "zshrc", Agent: "codex"})
+	task := defaultsTask()
+	task.Launcher, task.Effort, task.Permission, task.TodoID = "cx", "high", "default", "todo_unanswered"
+	putTodo(s, Todo{ID: task.TodoID, Origin: "owner"})
+	f.onStart = func(f *fakeHub, params map[string]any) {
+		f.failStart = &rpc.Error{Code: proto.CodeStartOutcomeUnknown}
+		if params["codex_effort_fallback"] == proto.CodexFallbackNotify {
+			f.failStart = &rpc.Error{Code: proto.CodeCodexEffortTerminal}
+		}
+	}
+	if _, _, err := s.startTaskAgent(t.Context(), &task, false); err == nil {
+		t.Fatal("the unanswered start reported success")
+	}
+	if !strings.Contains(task.Why, i18n.T(s.lang(t.Context()), codexRouteNoticeKey)) {
+		t.Fatalf("the task lost the terminal: %q", task.Why)
 	}
 }
 
