@@ -260,9 +260,9 @@ type Settings struct {
 	// (the default); only the owner changes it (a device with full access).
 	Dashboards *bool `json:"dashboards,omitempty"`
 	// MainBackgroundFolded folds main-chat background rounds (#4314); nil is on.
-	MainBackgroundFolded *bool `json:"main_background_folded,omitempty"`
-	// FoldRoutineRelayReplies opts the main chat into quiet completed relay reports when its background rounds fold.
-	FoldRoutineRelayReplies *bool `json:"fold_routine_relay_replies,omitempty"`
+	MainBackgroundFolded    *bool `json:"main_background_folded,omitempty"`
+	FoldRoutineRelayReplies *bool `json:"fold_routine_relay_replies,omitempty"` // quiet routine relay reports in main chat
+	RoutineRelayPushQuiet   *bool `json:"routine_relay_push_quiet,omitempty"`   // internal decoupled push flag (#37328); nil falls back to legacy coupled condition until migrated
 	// MainBackgroundHoldsTurn holds routine main-chat background messages until the owner's next message; nil is off.
 	MainBackgroundHoldsTurn *bool `json:"main_background_holds_turn,omitempty"`
 	// MainBackgroundToNotifications routes routine main-chat background rounds and routine scheduled conclusions out of main chat (#24004); nil is off.
@@ -760,9 +760,7 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 		if err := fn(v, write); err != nil {
 			return err
 		}
-		if edit.selectMain || previous.Main != v.Main || previous.MainMachineID != v.MainMachineID {
-			v.MainSelection = rand.Text()
-		}
+		v.setMain(v.mainSelection().Renewed(previous.mainSelection(), edit.selectMain, rand.Text()))
 		if edit.leaders != nil {
 			if err := edit.leaders(&v.Leaders, write); err != nil {
 				return err
@@ -1217,7 +1215,7 @@ func (s *Service) minutesDaysNow() int {
 func (s *Service) kbTopics(ctx context.Context) bool { return quietOn(s.settings(ctx).KBTopics) }
 
 func (s *Service) mainBackgroundFolded(ctx context.Context) bool {
-	return quietOn(s.settings(ctx).MainBackgroundFolded)
+	return s.resolvedMainBackgroundFolded(ctx, quietOn(s.settings(ctx).MainBackgroundFolded))
 }
 func (v Settings) foldRoutineRelayReplies() bool { return settings.BoolOn(v.FoldRoutineRelayReplies) }
 func (v Settings) mainBackgroundHoldsTurn() bool { return settings.BoolOn(v.MainBackgroundHoldsTurn) }
@@ -1226,6 +1224,18 @@ func (v Settings) mainBackgroundToNotifications() bool {
 }
 func (s *Service) recentTaskChats(ctx context.Context) bool {
 	return settings.BoolOn(s.settings(ctx).RecentTaskChats)
+}
+
+// MigrateRoutineRelayPushQuiet snapshots legacy routine relay push eligibility once on startup (#37328).
+func (s *Service) MigrateRoutineRelayPushQuiet(ctx context.Context) {
+	s.prefs.profileFlight.Invalidate()
+	s.prefs.change.Lock()
+	defer func() { s.prefs.profileFlight.Invalidate(); s.prefs.change.Unlock() }()
+	settings.MigrateRoutineRelayPushQuiet(ctx, &s.prefs.profile, s.store(), withProfileDigest,
+		func(v Settings) (*bool, *bool, *bool) {
+			return v.RoutineRelayPushQuiet, v.FoldRoutineRelayReplies, v.MainBackgroundFolded
+		},
+		func(v *Settings, quiet bool) { v.RoutineRelayPushQuiet = new(quiet) }, errAssistantSettingsUnread, s.logf)
 }
 
 // kbTopicsNow is kbTopics for the knowledge base loop, from the last settings read well: a database that does not
@@ -1619,8 +1629,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		v.OwnerWordsTriageEnabled = moduleValue(setting.Value(json.RawMessage(v.OwnerWordsTriageEnabled)))
 	}
 	v.Leaders = s.listedDirectionLeaders(ctx, v.Leaders)
-	v.PinnedDirectionsMigrated = false
-	v.MainSelection = ""
+	v.PinnedDirectionsMigrated, v.MainSelection, v.RoutineRelayPushQuiet = false, "", nil
 	sp := ""
 	if len(space) > 0 {
 		sp = space[0]
@@ -1689,7 +1698,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		PrioritizeOwnerRequests:         prioritizeOwnerRequestsOf(v),
 		SwitchReferenceHandoff:          settings.BoolOn(v.SwitchReferenceHandoff),
 		CoveredByTask:                   coveredByTaskOn(v),
-		MainBackgroundFolded:            quietOn(v.MainBackgroundFolded),
+		MainBackgroundFolded:            s.resolvedMainBackgroundFolded(ctx, quietOn(v.MainBackgroundFolded)),
 		FoldRoutineRelayReplies:         v.foldRoutineRelayReplies(),
 		MainBackgroundHoldsTurn:         v.mainBackgroundHoldsTurn(),
 		MainBackgroundToNotifications:   v.mainBackgroundToNotifications(),
@@ -1936,7 +1945,7 @@ func (s *Service) preserveOfflineConversations(ctx context.Context, v Settings, 
 func (s *Service) profileRoutes() {
 	s.handle("GET /api/v1/assistant", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("view") == "main-runtime" {
-			apierr.WriteJSON(w, s.mainExecution(r.Context()))
+			apierr.WriteJSON(w, s.mainConversation().Execution(r.Context()))
 			return
 		}
 		archived := r.URL.Query().Get("archived")
@@ -2079,9 +2088,7 @@ func (s *Service) warm(launcher string) {
 			machine = cfg.mainRouteMachine()
 		}
 	default: // after /clear: the next main conversation starts on the assistant's machine with the carried pick
-		if h := s.loadHandoff(ctx); h.Pick != nil {
-			pick, picked = *h.Pick, true
-		}
+		pick, picked = s.mainConversation().CarriedPick(ctx)
 	}
 	if proto.IsExternalLauncher(launcher) || picked && proto.IsExternalLauncher(pick.Launcher) {
 		return // no real session exists for a prewarm's external scope

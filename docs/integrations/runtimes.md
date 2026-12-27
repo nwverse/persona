@@ -510,10 +510,14 @@ To avoid going to the computer and clicking every time, the plugin is split into
   it looks for such a name inside it (`update.CheckRuntimePackages`) and refuses a program that has none.
 - **Packed without comments and layout** (#28442, #42431): `Generate` packs the `.js` and `.mjs` files of the runtime packages (`Packages`, not `Assets`) without their `//` and `/* */` comments,
   the spaces that no two tokens need, and the line breaks that cannot end a statement (`server/internal/runtimepkg/jscomments.go`). A leading `#!` line stays, and so do
-  `/*!` comments, comments naming `@license` or `@preserve`, and HTML-like comments (`<!--`, `-->`, which are code in a module). Each file is parsed before and after with
+  `/*!`, `///`, `//#` and `//@` comments, comments naming `@license`, `@preserve`, `@ts-…`, `@jsx…` or `__PURE__`, and HTML-like comments (`<!--`, `-->`, which are code in a module). Each file is parsed before and after with
   `github.com/tdewolff/parse/v2/js`. If either does not parse, or the two syntax trees differ, the file keeps its lines; `TestRuntimePackagesStripCleanly` fails when a file in
   `integrations/` would fall back that way. The package hash is computed over the packed files, which is what a loader hashes after unpacking. A runtime started straight from an
   `integrations/` checkout hashes its own files, so node offers it its own package once ("Which wins" below).
+  The TypeScript of the Claude Code plugin (`Assets`) loses only its comments (#43046, `server/internal/runtimepkg/tscomments.go`): nothing there parses types, so its spaces and
+  line breaks stay and every other token stays on its line. A file is packed as it is when it does not lex, or when it has a `/` that only a parser could read (a division or the start of a
+  regular expression, as in `a! / b`); `TestAssetsStripCleanly` fails then. The plugin's `version` does not change for
+  this: node writes the files of the same version over the old ones.
 - **A stack trace of a packed script** names lines that `integrations/` does not have. Token for token the two files are the same, so the place can be found again. From `server/`, with the
   package's hash (it is in the path of the file, `runtime-packages/<package>/<hash>/`, and in hello) and one or more places:
 
@@ -1251,6 +1255,40 @@ as a sanitized enum token (`agy unrecognized summary status: …`). A failed sum
 with SQLite's result-code text only, and once more when reads recover, with the number of failures. The lines carry no
 session IDs, message text or paths; under `personad node` they appear in the node log after `agy runtime:`.
 
+Antigravity does not correct a status when the process that worked on the conversation is killed, so the companion does
+(`withoutStaleWorking`). The list, a parent's row and an update that waits for idle all read its answer:
+
+- **A turn the companion drives** has the companion and its `agy` on record (`.persona-stale-working`, `p:<pid>:<pid>`).
+  A companion that stops settles what it cut at the last step count, once its `agy` is gone. When it cannot, the record
+  stays, and the next companion settles the turn when both processes are gone, or when the record is older than the
+  computer's or container's start, since process numbers are given out again. A later step makes the row work again.
+- **Any other conversation** (a subagent's, a terminal's) has no owner on record (`src/dead-conversations.ts`). Whoever
+  wrote to it last was there then, so it is dead when every `agy` that lives now, whoever runs it, started more than five
+  seconds later (nearer than that, the clocks of files and processes cannot tell). That takes two looks ten seconds apart
+  with nothing written between them or in the minute before, and nobody taking the conversation up. An older `agy` that
+  still runs, or processes that cannot be read, leave the row as it is. Open files are no evidence: `agy` closes a
+  conversation's database while a command runs. A subagent runs in its parent's `agy`, so with a parent that was cut it is
+  settled once it was quiet for a minute, unless something was written to it since (`settleSubagents`). An `agy` on
+  another computer or in another container that writes to the same data directory is not seen. So a conversation without an
+  owner is judged only when its data is on this system's own disk, links followed (`onOwnDisk`): in a container on its own
+  file system, on a Linux host on one of the file systems that one computer has alone (`LOCAL_DISK`), on a Mac on the disk
+  with the homes. With the data on a network disk, in a volume of a container, or where that cannot be read, one that died goes on showing that it works. A folder of
+  this disk that is lent to a container, or over the network, is not noticed. Subagents of a cut turn are settled on any
+  disk. What runs is read by
+  Persona's node program (`node agy-processes`, `agentexec/agy/agyprocs`), which the companion starts only when a
+  conversation has been at work without a write for a minute, or when a turn is found cut. It asks once a minute at most
+  for each conversation, and for ten minutes not again while the `agy` that runs longest lives. No answer within five
+  seconds counts as not known. After each time without an answer it waits twice as long, up to an hour, since some
+  systems can never tell (`askSparingly`).
+- **A background command that a cut turn waited for** has nobody left to report to. The row then carries a turn error
+  (`foreground_unconfirmed`) that says that the session stopped, and whether the command still runs, is gone, or may still
+  run (`cutCommandText`; the list says it in the reader's language, `fleetview.LocalizeSession`). On Linux it is found by
+  the conversation ID in its environment and its start time; a process that started with it and whose environment cannot
+  be read leaves that open. A service (`IsDaemon`) does not count, and an error of the turn's own stays. A command whose
+  record does not say whether it was one may be what the last turn waited for: the row says so, as open, until it is gone.
+  A task's supervisor gets these words, so that it does not start the command twice. `.persona-cut-turn` tells the next companion
+  that the turn was cut there.
+
 A settled Persona-owned ACP reply writes `.persona-turn-completion` beside the conversation's history-epoch file (mode
 0600). It stores SHA-256 fingerprints of the branch and actual settled reply index: one for the full reply and one for
 its byte length and first/last eight characters so truncated exports can match, never message text (a clean tool-only
@@ -1722,6 +1760,26 @@ marker. If delivery is uncertain, the input stays visible for review. Its zero-b
 appears in `queued_unconfirmed`. Send Now and automatic handoff skip these inputs. Check the conversation before
 using Edit to recover one or Delete to withdraw it. A review edit can include `expected_queue` and
 `expected_unconfirmed` so a late receipt cannot shift a different input into the selected position.
+
+**When Send Now cuts a turn.** Antigravity answers `cancelled` for a message it has taken, always: of 118 messages cut right
+after they were sent (CLI 1.6.4), all 118 were in its own database, and the model got them with the next one. But 104 were
+missing from its export for good, because an input is written there only 20 to 60 ms after it was sent. The companion reads
+the export, so such a message would vanish from the conversation although it was read. Two rules keep that from happening:
+
+- Before Send Now cuts, it waits until the export shows every message of the running turn (`awaitExported` in
+  `lib/runtime.js`), at most one second for a turn, before and after its cut together. A turn that ends or is stopped
+  meanwhile is not cut, and neither is one when the message Send Now was pressed for was withdrawn. Stop never waits.
+  A message from the queue that is still being prepared is let out first in the same second, so messages go in the order of the
+  presses, also after a restart. One that takes longer than that to prepare goes behind the message pressed after it.
+- After any cut, the next requests wait until 100 ms have passed, and go out in their order (`prompt` in `src/acp.js`). A cut
+  that arrives just as the turn ends hits the request that follows within some 10 ms.
+
+A message from the queue that was cut and that the export still does not show stays in `queued_unconfirmed`: it was
+probably read, so it is not sent again, and the next ones go on. One that was sent directly is not listed there. A message
+that Send Now cut before it was written goes back to the queue, behind the one Send Now was pressed for, unless its sender
+heard that it was not sent. A message belongs to a sender that still waits for its answer, or to the
+queue (`promiseForEntry`). One in the queue stays there until it goes out, is withdrawn, or a turn's setup is refused for good.
+That drops every queued message without a channel of its own, with the error on the row (`refuseQueued`).
 
 An explicit native user input with a matching client ID clears the marker and payload. Without a client ID, a
 completed input is recognized by what it says and when (`claimSteps` in `src/queued-inputs.ts`): the same normalized

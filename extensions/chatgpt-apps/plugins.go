@@ -20,6 +20,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona-extensions/pluginkit"
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
@@ -653,12 +654,30 @@ func extract(r io.Reader, dir string) error {
 			return err
 		}
 		name := filepath.Clean(h.Name)
-		if filepath.IsAbs(name) || name == ".." || strings.HasPrefix(name, ".."+string(filepath.Separator)) {
+		lexicallyInside := !filepath.IsAbs(name) && name != ".." &&
+			!strings.HasPrefix(name, ".."+string(filepath.Separator))
+		target, err := pluginkit.JoinUnder(dir, name)
+		if err != nil {
+			// Only a path that is lexically inside dir but stopped by a planted
+			// symlink should use the extraction-specific wording. For an
+			// absolute or ".."-climbing name, do not walk it against dir.
+			if lexicallyInside {
+				if symErr := ensureNotSymlinked(dir, name); symErr != nil {
+					return symErr
+				}
+			}
 			return fmt.Errorf("refusing a path outside the package: %s", h.Name)
 		}
-		target := filepath.Join(dir, name)
-		rel, err := filepath.Rel(dir, target)
-		if err != nil || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		// Derive the symlink-walk path from the exact target JoinUnder
+		// validated, so it cannot disagree with the path actually opened even
+		// if separator normalization changes the spelling of name.
+		absDir, absErr := filepath.Abs(dir)
+		if absErr != nil {
+			return fmt.Errorf("refusing a path outside the package: %s", h.Name)
+		}
+		rel, relErr := filepath.Rel(absDir, target)
+		if relErr != nil || rel == ".." ||
+			strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("refusing a path outside the package: %s", h.Name)
 		}
 		switch h.Typeflag {
@@ -853,7 +872,7 @@ func (a *App) pluginSkill(ctx context.Context, args toolArgs) (wire.ConnectorCal
 	read := "SKILL.md"
 	if args.File != "" {
 		read = filepath.Clean(args.File)
-		if filepath.IsAbs(read) || read == ".." || strings.HasPrefix(read, ".."+string(filepath.Separator)) {
+		if _, err := pluginkit.JoinUnder(dir, read); err != nil {
 			return wire.ConnectorCallResult{}, errors.New("file must be inside the skill's directory")
 		}
 	}

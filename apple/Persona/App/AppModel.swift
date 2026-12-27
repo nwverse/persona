@@ -74,6 +74,8 @@ final class AppModel {
     var registry: HubRegistry
     #if os(iOS)
     @ObservationIgnored lazy var workoutReports = WorkoutReports.shared
+    /// The personal to-dos page's copy on this phone, on this model's own disk in a test.
+    @ObservationIgnored lazy var keptTodos = stateFolder.map { PersonalTodosKept(folder: $0) } ?? .shared
     #endif
     /// The keychain could not be read at launch (before the first unlock after boot): `registry` is empty because it is
     /// unknown, not because nothing is paired. Nothing is written until it reads (`retryRegistry`).
@@ -1297,6 +1299,9 @@ final class AppModel {
         DemoHub.shared.onNotSent = { [weak self] in self?.toast = Toast(DemoText.notSent) }
         countBadges()
         startHeldRetryRestoration()
+        #if os(iOS)
+        keptTodos.warm()
+        #endif
     }
 
     /// Feishu conversations changed (the old API's `lark` event, or the messaging source's): the chats and lists
@@ -2123,6 +2128,7 @@ final class AppModel {
         HealthSampleWatcher.shared.start()
         Task { await HealthPendingRefreshStore.shared.clearAll() }
         workoutReports.forgetAll()
+        keptTodos.forget()
         refreshStarred(reset: true)
         refreshAssistantNotifications(reset: true)
         #endif
@@ -3098,9 +3104,6 @@ final class AppModel {
 
     /// Change only the main conversation's relay policy. Apply it to the transcript after this hub confirms the write.
     func setRoutineRelayReplies(_ on: Bool) async {
-        #if os(iOS)
-        guard mainBackgroundFolded else { return }
-        #endif
         guard let api, let current = assistantConfig?.foldRoutineRelayReplies, current != on else { return }
         do {
             let state = try await api.setAssistant(APIClient.AssistantConfigBody(foldRoutineRelayReplies: on))
@@ -4458,8 +4461,16 @@ final class AppModel {
             let store = chat(key)
             guard store.acceptsClearBoundary(res.span) else { return }
             let isFallback = res.fallback == true
-            let gap = applyBatch(store, kind: .latest, items: res.items, span: res.span, backlog: true, hasMore: res.hasMore, fallback: isFallback)
-            store.recordTimelineEntries(res.timelineEntries)
+            let gap: ChatStore.Gap
+            if needsFreshTimelineMeta && !store.items.isEmpty {
+                // Keep the restored snapshot visible while fetching, then replace wholesale so old and new fold groupings never mix.
+                replaceBatch(store, items: res.items, hasMore: res.hasMore, span: res.span, fallback: isFallback)
+                store.recordTimelineEntries(res.timelineEntries, replace: true)
+                gap = .none
+            } else {
+                gap = applyBatch(store, kind: .latest, items: res.items, span: res.span, backlog: true, hasMore: res.hasMore, fallback: isFallback)
+                store.recordTimelineEntries(res.timelineEntries)
+            }
             store.applyBranchOverlay(items: res.items, tailBranches: res.tailBranches)
             store.setRetryingItems(false)
             if !isFallback {
@@ -5603,7 +5614,7 @@ final class AppModel {
             }
             #endif
             Task { await refreshInAppTunnel(group) }
-            let rosterRead = Task { await refreshManagerRoster(group) }
+            let rosterRead = scheduleManagerRosterRefresh(group)
             // Back on the hub: an install that moved on while the connection was down shows where it is now (#3307).
             if isHub, Set(hello.features).hasExtensionFeature("operations") {
                 Task {
@@ -5804,7 +5815,7 @@ final class AppModel {
             // Settings › Managers reads the roster again (ManagersView watches this).
             if isHub { managersRevision += 1 }
             if isHub { textLookup.refresh() }
-            Task { await refreshManagerRoster(group) }
+            scheduleManagerRosterRefresh(group)
         case .directions:
             // The direction tree changed (#4352): read it again. Its answer is the default manager's alone, so another
             // manager's page keeps what GET leaders gave it (docs/assistant/managers.md "Clients").
@@ -8250,6 +8261,7 @@ final class AppModel {
         HealthSummaryObserver.shared.sync()
         HealthSampleWatcher.shared.start()
         workoutReports.forgetGroups(gone, model: self)
+        keptTodos.forget(groups: gone)
         #endif
         if let k = openChat, gone.contains(k.group) { openChat = nil }
         if let k = assistantCurrent, gone.contains(k.group) { assistantCurrent = nil }
@@ -8934,7 +8946,7 @@ final class AppModel {
         // The assistant's settings too, once read: one changed on another device (Show Scheduled Task Chats, #8324)
         // shows here when the user comes back.
         if assistantConfig != nil { Task { await refreshAssistant() } }
-        for link in links { Task { await refreshManagerRoster(link.group) } }
+        for link in links { scheduleManagerRosterRefresh(link.group) }
         for link in links { if let api = self.api(link.group) { Task { await TranslationSwitch.shared.read(api) } } }
         Task {
             let writes = muteWrites, saves = notifyPrefsWrites

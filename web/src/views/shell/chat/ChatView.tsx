@@ -10,7 +10,7 @@ import { defaultManager, sameManager, LinkManager, MANAGER_HEADER, shownManager,
 import { ReviewSourceContext } from "../../../ui/review-source-context";
 import { supervisorHeld, userCards } from "../../../lib/supervisor-held";
 import { taskInConversation } from "../../../lib/task-cards";
-import { byTime } from "../../../lib/times";
+import { byTime, isMeaningfulTime } from "../../../lib/times";
 import { decisionLaterKey } from "../../../lib/assistant-entries";
 import { lazy, memo, Suspense, useCallback, useContext, useEffect, useEffectEvent, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
@@ -56,7 +56,7 @@ import { spawnedChild, workLineStyle } from "../../../lib/work-groups";
 import { echoed, taggedSeen, type Sent } from "../../../lib/echo";
 import { AGENT_MESSAGE_HOLD_FEATURE, assertDelivered, isKept, keptBubble, showKept, shownUndelivered, type KeptReply } from "../../../lib/undelivered";
 import { lazyPage } from "../../../lib/lazy-page";
-import { acceptOutgoing, canRecoverEdgeAuthToDraft, claimedLines, degradePendingToUnconfirmed, discardOutbox, FAILED_RETENTION_MS, forgetOutgoing, inSendOrder, isFastSettleCommand, keepFailed, keepInChat, keepOutgoing, noteWritten, outboxEntry, outboxKey, outboxSent, outboxWentIn, outboxWhileLoading, placeFailed, pruneOutboxBefore, registerOutboxRecheck, relayNotice, restoreOutbox, retryCompactionWaiters, retryOutbox, SENT_GRACE_MS, settleOutbox, standsInChat, takeFromChat, type DeliveryReply } from "../../../lib/outbox";
+import { acceptOutgoing, canRecoverEdgeAuthToDraft, claimedLines, degradePendingToUnconfirmed, discardOutbox, FAILED_RETENTION_MS, forgetOutgoing, inSendOrder, isFastSettleCommand, keepFailed, keepInChat, keepOutgoing, mergePlacedFailures, noteWritten, outboxEntry, outboxKey, outboxSent, outboxWentIn, outboxWhileLoading, placeFailed, placeUndelivered, pruneOutboxBefore, registerOutboxRecheck, relayNotice, restoreOutbox, retryCompactionWaiters, retryOutbox, SENT_GRACE_MS, settleOutbox, standsInChat, takeFromChat, type DeliveryReply } from "../../../lib/outbox";
 import { effectiveRequestedModel } from "../../../lib/model-change";
 import { apiOp } from "../../../lib/ops";
 import { beginMessageSend, markMessageQueued, messageOpen, messageWentIn, observeMessageItems, resumeMessageHandoff, settleMessageEcho, settleMessageWithdrawn, useMessageFeedback, useMessageFeedbackDelivered, useMessageFeedbackFlightId } from "../../../lib/message-send";
@@ -71,7 +71,7 @@ import { collectBlockedReviewIds } from "../../../lib/internal-card-review";
 import { foldsBackgroundRounds, relayNeedsAttention } from "../../../lib/background-fold";
 import { foregroundToolPending, foregroundTurnOf } from "../../../lib/turns";
 import type { ActivePendingSignals } from "../../../lib/main-chat-fold";
-import type { BackgroundTask, BranchRef, Interaction, Item, Session, Subagent } from "../../../lib/types";
+import type { BackgroundTask, BranchRef, Interaction, Item, Session, Subagent, UndeliveredMessage } from "../../../lib/types";
 import { REVIEW_FEATURE, SESSION_REVIEW_FEATURE } from "../../../lib/types";
 import { orcaChatRenamesSpace } from "../../../lib/host-abilities";
 import { homeSession, spaceLabel } from "../../../lib/space-name";
@@ -279,7 +279,7 @@ import { BASE } from "../../../lib/base";
 import { usageLimitLabel } from "../../../lib/usage-limit";
 import { usePlainMainChat } from "../../../lib/looks";
 import { plainChatLines, plainFeed } from "../../../lib/plain-chat";
-import { applyFeedBranchRewind, clearFeedBranchRewind, clearFeedSettledFallback, displayLines, extendFeedBranchRewindTranscript, feedCardBranchRewindVerdict, feedClearFence, feedClearFloorAt, feedClearFloorAtNs, feedItemDrawn, getFeedState, hasRestartNotice, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, onFeedClearFloor, preloadRoutedAnswer, retainFeedConversation, routeTodoId, sendRouted, setFeedClearBoundary, setRoute, startOfDay, useEarlierFeed, useFeed, useFeedClearFloorSeq, type DisplayLine, type FeedBranchRewind, type FeedItem } from "../../../lib/feed";
+import { applyFeedBranchRewind, clearFeedBranchRewind, clearFeedSettledFallback, displayLines, feedCardBranchRewindVerdict, feedClearFence, feedClearFloorAt, feedClearFloorAtNs, feedItemDrawn, getFeedState, hasRestartNotice, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, onFeedClearFloor, preloadRoutedAnswer, reconcileFeedBranchRewind, retainFeedConversation, routeTodoId, sendRouted, setFeedClearBoundary, setRoute, startOfDay, useEarlierFeed, useFeed, useFeedClearFloorSeq, type DisplayLine, type FeedBranchRewind, type FeedItem } from "../../../lib/feed";
 import { u7ClearFloorInclusive, u7WebItemCausalSeq } from "../../../lib/chat-timeline-u7";
 import { useBackgroundActivityFolded, useMessageDisplayMode } from "./message-display-mode";
 import { useSessionFullLog } from "./use-session-full-log";
@@ -1619,8 +1619,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     ...segs.flatMap((seg) => seg.user && !seg.user.injected ? [seg.user] : []),
     ...taggedSeen(live.items),
   ], [segs, live.items]);
-  // Only the hub's tie finds one that waits to go again, or whose answer this page no longer hears.
-  const sentOf = (p: Pending): Sent => ({ ...pendingSent(p), idOnly: Boolean(p.waits || (p.posting && !p.queueAccepted && !messageOpen(mid, sid, p.id))) });
+  // Only the hub's tie finds one that waits to go again, or whose answer this page no longer hears. Not one that the
+  // Agent's queue had (handoff): it went in, so its words are enough.
+  const unheard = (p: Pending) => p.posting && !p.queueAccepted && !messageOpen(mid, sid, p.id);
+  const sentOf = (p: Pending): Sent => ({ ...pendingSent(p), idOnly: Boolean(p.waits || (unheard(p) && !p.handoff)) });
   const composerSent = () => pending.map(sentOf);
   useEffect(() => {
     // what a reload interrupted, once the hub's first page can tell what went in (a cached page cannot),
@@ -1659,7 +1661,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const drop = new Set([...shown].map((p) => p.id));
     const key = outboxKey(mid, sid);
     for (const p of shown) {
-      if (p.posting && !p.queueAccepted && untied.has(p.id)) keepInChat(mid, sid, pendingRecord(p), untied.get(p.id));
+      if (p.posting && !p.queueAccepted && untied.has(p.id) && !(p.handoff && unheard(p))) keepInChat(mid, sid, pendingRecord(p), untied.get(p.id));
       else {
         discardOutbox(mid, sid, p.id); // a copy another view of this chat brought back
         forgetOutgoing(key, p.id);
@@ -1700,7 +1702,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             editGroupId: p.meta?.editGroupId,
             reuseImagesFromItemId: p.meta?.reuseImagesFromItemId,
             afterRewind: p.meta?.afterRewind,
-          });
+          }, undefined, p.handoff);
         }
       }
       setPending((ps) => ps.filter((p) => !drop.has(p.id)));
@@ -2937,9 +2939,16 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       });
       // Another assistant was chosen meanwhile, so nobody here hears how the send ended: it is unsure, and its receipt is
       // asked. After a change of account the message is the other one's, and only its bubble goes.
-      const notHeard = () => {
+      // The chat's own row says whether the Agent's queue had it, also when this send did not hear of that. Then the queue
+      // shows it, whatever the answer says, and its receipt is asked once it left. Gone from there, a line answered it.
+      const notHeard = (queued = flight.queued()) => {
         if (!flight.unheard() || flight.settled()) return;
-        if (flight.request.tokenOwner === credentialOwner()) keepFailed(mid, sid, pendingRecord(p), new ApiError(502, "", { delivered: "unknown" }));
+        const mine = flight.request.tokenOwner === credentialOwner(), seen = pendingRef.current.find((x) => x.id === id);
+        if (!seen && !outboxEntry(mid, sid, id)) return;
+        // As for an answer that is heard: the server has it, so Delete and Edit must ask the server.
+        if (mine && (queued || seen?.queueAccepted || seen?.handoff)) return setPending((ps) => ps.map((x) => (x.id === id
+          ? { ...x, posting: false, queued: !x.handoff || x.queued, acceptedAt: x.acceptedAt ?? Date.now() } : x)));
+        if (mine) keepFailed(mid, sid, pendingRecord(p), new ApiError(502, "", { delivered: "unknown" }));
         setPending((ps) => ps.filter((x) => x.id !== id));
       };
       if (queueing) cancelBeforePost.current.set(id, () => {
@@ -2993,7 +3002,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           });
         });
         if (!flight.current()) {
-          if (!reply?.queued) notHeard(); // else the queue shows it, and a Delete pressed there waits for it
+          notHeard(reply?.queued || flight.queued());
           return true;
         }
         assertDelivered(reply); // a bare operation receipt is no delivery: in doubt, with Check (#10194)
@@ -3549,39 +3558,98 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   resetFeedRewindRef.current = resetFeedRewindState;
   const feedRewindTrack = useRef<{
     scope: string; epoch: number; history: string; order: string[]; anchors: Map<string, number>; turnIds: Map<string, string>;
+    itemsRef?: readonly Item[]; visibleTranscriptMinSeq?: number;
     suppressNext: boolean; transcriptFloor?: number; feedFloor?: number; feedFloorAt?: bigint | null; beforeClear?: boolean;
   } | undefined>(undefined);
   useEffect(() => {
     if (!assistant) return;
     // Only authoritative live transcript changes drive feed rewind mutations. Read-only historical branch previews and
     // optimistic cuts switch displayItems to reCtl.items; they must never retire cards from the shared feed store.
-    const anchors = new Map<string, number>();
-    const order: string[] = [];
-    const turnIds = new Map<string, string>();
     const earlierHistoryPending = Boolean(tr.hasMore || earlier.liveHasMore);
-    let visibleTranscriptMinSeq: number | undefined;
-    for (const item of authoritativeItems) {
-      anchors.set(item.id, u7WebItemCausalSeq(item));
-      order.push(item.id);
-      const turnId = typeof item.turn_id === "string" && item.turn_id.length > 0 ? item.turn_id : null;
-      if (turnId !== null) turnIds.set(item.id, turnId);
-      const transcriptSeq = item.seq ?? u7WebItemCausalSeq(item);
-      if (typeof transcriptSeq === "number" && Number.isFinite(transcriptSeq) && transcriptSeq > 0) {
-        visibleTranscriptMinSeq = visibleTranscriptMinSeq === undefined
-          ? transcriptSeq : Math.min(visibleTranscriptMinSeq, transcriptSeq);
-      }
-    }
     const previous = feedRewindTrack.current;
     const sameScope = previous?.scope === feedRewindScope;
-    const orderUnchanged = Boolean(sameScope && previous
-      && previous.order.length === order.length
-      && order.every((id, index) => previous.order[index] === id));
-    const suppressTransition = Boolean(sameScope && previous?.suppressNext);
     const transcriptBoundaryMoved = Boolean(sameScope && previous && live.clearFloorSeq !== previous.transcriptFloor);
     const feedBoundaryMoved = Boolean(sameScope && previous && feedFloorSeq !== previous.feedFloor);
     const feedFloorAtMoved = Boolean(sameScope && previous && (feedFloorAtNs ?? null) !== (previous.feedFloorAt ?? null));
     const boundaryChanged = transcriptBoundaryMoved || feedBoundaryMoved || feedFloorAtMoved;
     const beforeClearChanged = Boolean(sameScope && previous && Boolean(live.beforeClear) !== Boolean(previous.beforeClear));
+    const stableBoundaries = Boolean(sameScope && previous
+      && (live.replaceEpoch ?? 0) === previous.epoch
+      && (live.history ?? "") === previous.history
+      && live.clearFloorSeq === previous.transcriptFloor
+      && feedFloorSeq === previous.feedFloor
+      && (feedFloorAtNs ?? null) === (previous.feedFloorAt ?? null)
+      && Boolean(live.beforeClear) === Boolean(previous.beforeClear));
+    let anchors = new Map<string, number>();
+    let order: string[] = [];
+    let turnIds = new Map<string, string>();
+    let visibleTranscriptMinSeq: number | undefined;
+    let incrementalTail = false;
+    if (sameScope && previous && previous.itemsRef === authoritativeItems) {
+      // Identity-checked unchanged snapshot: reuse every derived map and boundary value in O(1).
+      anchors = previous.anchors;
+      order = previous.order;
+      turnIds = previous.turnIds;
+      visibleTranscriptMinSeq = previous.visibleTranscriptMinSeq;
+      incrementalTail = true;
+    } else if (sameScope && previous && stableBoundaries && previous.itemsRef
+      && previous.itemsRef.length > 0
+      && authoritativeItems.length > previous.itemsRef.length
+      && authoritativeItems[0] === previous.itemsRef[0]
+      && authoritativeItems[previous.itemsRef.length - 1] === previous.itemsRef[previous.itemsRef.length - 1]) {
+      // Boundary-checked tail append (live streaming): validate the delta and mutate the derived maps in O(delta).
+      const oldLength = previous.itemsRef.length;
+      const seen = new Set<string>();
+      let validDelta = true;
+      for (let index = oldLength; index < authoritativeItems.length; index++) {
+        const id = authoritativeItems[index]!.id;
+        if (typeof id !== "string" || id.length === 0 || previous.anchors.has(id) || seen.has(id)) {
+          validDelta = false;
+          break;
+        }
+        seen.add(id);
+      }
+      if (validDelta) {
+        anchors = previous.anchors;
+        order = previous.order;
+        turnIds = previous.turnIds;
+        visibleTranscriptMinSeq = previous.visibleTranscriptMinSeq;
+        for (let index = oldLength; index < authoritativeItems.length; index++) {
+          const item = authoritativeItems[index]!;
+          anchors.set(item.id, u7WebItemCausalSeq(item));
+          order.push(item.id);
+          const turnId = typeof item.turn_id === "string" && item.turn_id.length > 0 ? item.turn_id : null;
+          if (turnId !== null) turnIds.set(item.id, turnId);
+          const transcriptSeq = item.seq ?? u7WebItemCausalSeq(item);
+          if (typeof transcriptSeq === "number" && Number.isFinite(transcriptSeq) && transcriptSeq > 0) {
+            visibleTranscriptMinSeq = visibleTranscriptMinSeq === undefined
+              ? transcriptSeq : Math.min(visibleTranscriptMinSeq, transcriptSeq);
+          }
+        }
+        incrementalTail = true;
+      }
+    }
+    if (!incrementalTail) {
+      anchors = new Map<string, number>();
+      order = [];
+      turnIds = new Map<string, string>();
+      visibleTranscriptMinSeq = undefined;
+      for (const item of authoritativeItems) {
+        anchors.set(item.id, u7WebItemCausalSeq(item));
+        order.push(item.id);
+        const turnId = typeof item.turn_id === "string" && item.turn_id.length > 0 ? item.turn_id : null;
+        if (turnId !== null) turnIds.set(item.id, turnId);
+        const transcriptSeq = item.seq ?? u7WebItemCausalSeq(item);
+        if (typeof transcriptSeq === "number" && Number.isFinite(transcriptSeq) && transcriptSeq > 0) {
+          visibleTranscriptMinSeq = visibleTranscriptMinSeq === undefined
+            ? transcriptSeq : Math.min(visibleTranscriptMinSeq, transcriptSeq);
+        }
+      }
+    }
+    const orderUnchanged = incrementalTail ? true : Boolean(sameScope && previous
+      && previous.order.length === order.length
+      && order.every((id, index) => previous.order[index] === id));
+    const suppressTransition = Boolean(sameScope && previous?.suppressNext);
     const nextTrack = {
       scope: feedRewindScope,
       epoch: live.replaceEpoch ?? 0,
@@ -3589,6 +3657,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       order,
       anchors,
       turnIds,
+      itemsRef: authoritativeItems,
+      visibleTranscriptMinSeq,
       suppressNext: false,
       transcriptFloor: live.clearFloorSeq,
       feedFloor: feedFloorSeq,
@@ -3596,6 +3666,19 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       beforeClear: Boolean(live.beforeClear),
     };
     feedRewindTrack.current = nextTrack;
+    // One idempotent reconciliation path for deferred branch-rewind cards. It is a no-op while the pre-clear history
+    // view is active, when no rewind context exists, or when the stored context already matches this snapshot, so it
+    // can run on every transcript scope and trim transition without copying or causing a render loop.
+    const reconcileDeferredRewind = () => {
+      if (live.beforeClear) return;
+      const extended = reconcileFeedBranchRewind(sid, authoritativeItems, earlierHistoryPending);
+      if (!extended) return;
+      setFeedRewindState((current) => (
+        current?.scope === feedRewindScope && current.rewind !== extended
+          ? { scope: feedRewindScope, rewind: extended }
+          : current
+      ));
+    };
     // A clear page (two-stage empty page or batched replacement) resets any prior branch-rewind filter instead of
     // creating an empty visibleItemIds rewind that would drop post-clear anchored cards.
     if (anchors.size === 0) {
@@ -3605,6 +3688,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     }
     if (!previous || !sameScope) {
       resetFeedRewindState();
+      reconcileDeferredRewind();
       return;
     }
     if (boundaryChanged) {
@@ -3622,12 +3706,22 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     }
     if (beforeClearChanged) {
       // Switching the before-clear history view is not a clear boundary: reset only the display rewind state and keep
-      // the store rewind filter for late stale pages.
+      // the store rewind filter for late stale pages. Leaving before-clear reconciles deferred cards against the
+      // already-loaded live transcript snapshot.
       resetFeedRewindState();
+      reconcileDeferredRewind();
       return;
     }
     if (previous.order.length === 0) {
       resetFeedRewindState();
+      reconcileDeferredRewind();
+      return;
+    }
+    if (incrementalTail) {
+      // Unchanged or boundary-checked tail append: the derived order/maps already match the snapshot and no id was
+      // removed, so skip rebuilding the index and reconcile deferred cards in place.
+      if (suppressTransition) nextTrack.suppressNext = true;
+      reconcileDeferredRewind();
       return;
     }
     const previousIndex = new Map(previous.order.map((id, index) => [id, index]));
@@ -3636,16 +3730,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       if (suppressTransition) nextTrack.suppressNext = true;
       // Older pages loaded while scrolling up (or forward pages of a live turn) extend the stored rewind's visible
       // anchors, so cards anchored to them resolve without the unknown-anchor fallback.
-      if (!live.beforeClear) {
-        const extended = extendFeedBranchRewindTranscript(sid, authoritativeItems, earlierHistoryPending);
-        if (extended) {
-          setFeedRewindState((current) => (
-            current?.scope === feedRewindScope && current.rewind !== extended
-              ? { scope: feedRewindScope, rewind: extended }
-              : current
-          ));
-        }
-      }
+      reconcileDeferredRewind();
       return;
     }
     let lastRetained = -1;
@@ -3658,6 +3743,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       // branch rewrite and must run the removed-item retirement checks.
       if (lastRetained < 0) {
         resetFeedRewindState();
+        reconcileDeferredRewind();
         return;
       }
       nextTrack.suppressNext = false;
@@ -3665,7 +3751,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const epochChanged = (live.replaceEpoch ?? 0) !== previous.epoch;
     const historyChanged = previous.history !== "" && live.history !== "" && previous.history !== live.history;
     const removedTail = [...removed].every((id) => (previousIndex.get(id) ?? -1) > lastRetained);
-    if (!epochChanged && !historyChanged && !removedTail) return;
+    if (!epochChanged && !historyChanged && !removedTail) {
+      // A non-rewind leading-slice / prefix trim still reconciles deferred cards against the new snapshot without
+      // recording a branch rewrite or reloading the feed.
+      reconcileDeferredRewind();
+      return;
+    }
     let toTurn = 0;
     for (const [id, seq] of previous.anchors) if (anchors.has(id)) toTurn = Math.max(toTurn, seq);
     const removedTurnIds = new Set<string>(removed);
@@ -3673,12 +3764,16 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       const turnId = previous.turnIds.get(id);
       if (turnId) removedTurnIds.add(turnId);
     }
+    const survivingTurnIds = new Set<string>();
+    for (const id of anchors.keys()) survivingTurnIds.add(id);
+    for (const turnId of turnIds.values()) survivingTurnIds.add(turnId);
     const baseRewind: FeedBranchRewind = {
       toTurn,
       anchorCausalSeqs: previous.anchors,
       removedItemIds: removed,
       removedTurnIds,
       visibleItemIds: new Set(anchors.keys()),
+      survivingTurnIds,
       earlierHistoryPending,
       ...(visibleTranscriptMinSeq !== undefined ? { visibleTranscriptMinSeq } : {}),
     };
@@ -3686,6 +3781,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const rewind: FeedBranchRewind = { ...baseRewind, retiredCardIds };
     const appliedRewind = applyFeedBranchRewind(sid, rewind);
     setFeedRewindState({ scope: feedRewindScope, rewind: appliedRewind });
+    reconcileDeferredRewind();
     void loadFeed(sid, { main: isMain });
   }, [assistant, authoritativeItems, earlier.liveHasMore, feedFloorAtNs, feedFloorSeq, feedRewindScope, isMain, live.beforeClear, live.clearFloorSeq,
     live.history, live.replaceEpoch, resetFeedRewindState, sid, tr.hasMore]);
@@ -3696,13 +3792,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const askedModel = liveModelState ? effectiveRequestedModel(session) : undefined;
   const replyModelAgent = liveModelState ? session?.agent : undefined;
   const activeModelFallback = liveModelState ? session?.model_fallback : undefined;
+  const reportedModels = liveModelState ? session?.reported_models : undefined;
   const liveStreamingOwner = Boolean(live.streamingInput && streaming);
   const { allLines, inlineBackgroundFold } = useMemo(() => {
     const { lines, inlineBackgroundFold: folded } = projectChatLines(displayItems, {
       live: !viewingHistory && lastLive && (!outgoing || liveStreamingOwner), background: foldBackground, main: isMain, fullLog,
       collaborationRoles, detachBackground, pushGrading, latestReplyNeedsAttention, stale,
       needsYou: waitingOnUser, statusUnknown: stateUnknown, confirmingEmpty: compactingTail,
-      activePending, asked: askedModel, replyModelAgent, activeModelFallback,
+      activePending, asked: askedModel, replyModelAgent, activeModelFallback, reportedModels,
     });
     const stabilized = stabilizeLines(lastLines.current, lines);
     return {
@@ -3711,7 +3808,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     };
   }, [displayItems, viewingHistory, lastLive, outgoing, liveStreamingOwner, foldBackground, isMain, fullLog, collaborationRoles,
     detachBackground, pushGrading, adoptedPolicy, latestReplyNeedsAttention, stale, waitingOnUser, stateUnknown,
-    compactingTail, activePending, askedModel, replyModelAgent, activeModelFallback]);
+    compactingTail, activePending, askedModel, replyModelAgent, activeModelFallback, reportedModels]);
   lastLines.current = allLines;
   // The timeline split and the assistant display use the same history boundary: one feed walk per items change.
   const oldestLoadedTime = useMemo(() => loadedFrom(displayItems), [displayItems]);
@@ -3912,14 +4009,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const loadingChat = tr.loading && !tr.items.length && !opening && !hasFeedback && !showItemsLoadError;
   // While the first transcript page is not anchored, restored failed bubbles wait for the transcript; in-flight sends
   // and failures from this page stay visible for immediate feedback.
-  const outboxInWindow = useMemo(
-    () => (loadingChat || holdUnanchoredFeed || unanchoredTranscript ? outboxWhileLoading(visibleOutbox) : visibleOutbox),
-    [loadingChat, holdUnanchoredFeed, unanchoredTranscript, visibleOutbox],
-  );
-  // failed messages where they were sent: before the first message written after them, scoped to the loaded history
-  // window (lib/outbox.ts placeFailed)
-  const placed = useMemo(() => placeFailed(lines, outboxInWindow, historyFrom, (id) => ownSend(`${mid}/${sid}`, id)?.at), [lines, outboxInWindow, historyFrom, mid, sid]);
-  const failedAnchorIds = useMemo(() => new Set(placed.before.keys()), [placed]);
+  const unanchored = loadingChat || holdUnanchoredFeed || unanchoredTranscript;
   // Review turns that lack positive closure (answer or successful terminal tool) or sit by an error, computed on the
   // error-aware raw projection before emptyResponse is cleared. This is state-independent so stale / needs_you /
   // pending / stateUnknown / compactingTail / idle-no-receipt are all covered by the same root criterion.
@@ -4098,6 +4188,20 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [assistant, holdUnanchoredFeed, lines, plain, quiet.timelineFeed, feedFrom, section, oldestSectionSeq, collapsed, earlierExpanded, collapse,
     sid, live.clearFloorSeq, live.beforeClear, feedFloorSeq, feedFence, feedFloorAtNs, displayItems, settledTranscript, viewingHistory,
     turnFailureActive, tr.hasMore, activeFeedRewind, reCtl?.items]);
+  // Place failures against the rendered timeline lines so a collapsed manual fresh-session section cannot hide a
+  // selected anchor and orphan its failed bubble (docs/SUPER_RULES.md Rule 5).
+  const { placed, placedUndelivered, failedAnchorIds } = useMemo(() => {
+    const visibleLines = assistant ? assistantLines.flatMap((d) => (d.kind === "chat" ? [d.line] : [])) : lines;
+    const nextPlaced = placeFailed(visibleLines, unanchored ? outboxWhileLoading(visibleOutbox) : visibleOutbox, historyFrom, (id) => ownSend(`${mid}/${sid}`, id)?.at);
+    const nextUndelivered = placeUndelivered(visibleLines, detached || viewingHistory ? [] : unanchored ? keptUndelivered.filter((m) => m.state !== "failed") : keptUndelivered, historyFrom);
+    return {
+      placed: nextPlaced,
+      placedUndelivered: nextUndelivered,
+      failedAnchorIds: nextPlaced.before.size + nextUndelivered.before.size === 0
+        ? undefined
+        : new Set([...nextPlaced.before.keys(), ...nextUndelivered.before.keys()]),
+    };
+  }, [assistant, assistantLines, lines, unanchored, visibleOutbox, detached, viewingHistory, keptUndelivered, historyFrom, mid, sid]);
   const groupedAssistantLines = useMemo(
     () => (assistant
       ? groupAssistantLines(assistantLines, {
@@ -4248,7 +4352,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     } else if (!readingAnchor.current || readingAnchor.current.session !== sessionKey) {
       captureReadingAnchor(el);
     }
-  }, [scrollEl, tr.items, assistant, assistantLines, collapsed, earlier.stretches, earlier.projectedLivePage, earlier.projectedOtherPage, earlier.hasMore, pending, shownPending.length, outbox, visibleOutbox.length, outgoing, replyPreview, streaming, streamEnded, lastLive, busySegment, lines, interactions.length, historyScope, historyNow, firstLiveSeq, hasStretches, sessionKey, tr.replaceEpoch, tr.reconcileEpoch, tr.anchored, follow, land, holdLanding, captureReadingAnchor, keepReadingRow, moveView, setScrollTop, stopGlide, clearKeptPlace, opensAtMessage, isPersistentAssistant, live.firstRead]);
+  }, [scrollEl, tr.items, assistant, assistantLines, collapsed, earlier.stretches, earlier.projectedLivePage, earlier.projectedOtherPage, earlier.hasMore, pending, shownPending.length, outbox, visibleOutbox.length, placedUndelivered, outgoing, replyPreview, streaming, streamEnded, lastLive, busySegment, lines, interactions.length, historyScope, historyNow, firstLiveSeq, hasStretches, sessionKey, tr.replaceEpoch, tr.reconcileEpoch, tr.anchored, follow, land, holdLanding, captureReadingAnchor, keepReadingRow, moveView, setScrollTop, stopGlide, clearKeptPlace, opensAtMessage, isPersistentAssistant, live.firstRead]);
 
   const handoffGroupState = useMemo(() => new Map<string, boolean>(), [mid, sid]);
   const linesNow = useRef(lines);
@@ -5136,14 +5240,23 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // Rows for the bidirectional virtualizer. Exchanges carry identity + measured-height cache key; the other lines
   // (day dividers, feed notices, outbox bubbles) are lightweight and measured the same way.
   const transcriptRows: VirtualTranscriptRow[] = [];
-  const pushFailedRows = (id: string) => {
+  const pushFailedRows = (id: string, renderUndelivered: (m: UndeliveredMessage) => ReactNode) => {
     const list = placed.before.get(id);
-    if (list) transcriptRows.push({
-      key: `failed:${id}`,
-      kind: "outbox",
-      estimate: 64,
-      node: <OutboxBubbles mid={mid} sid={sid} entries={list} canRetry={!refusedNoRow} settledAt={outboxSettledAt} settledSeen={outboxSettledSeen} hasCurrentTerminal={hasCurrentTerminal} online={online} />,
-    });
+    const outboxByEntry = new Map<string, ReactNode>();
+    if (list) {
+      for (const entry of list) {
+        outboxByEntry.set(entry.id, <OutboxBubbles mid={mid} sid={sid} entries={[entry]} canRetry={!refusedNoRow} settledAt={outboxSettledAt} settledSeen={outboxSettledSeen} hasCurrentTerminal={hasCurrentTerminal} online={online} />);
+      }
+    }
+    for (const item of mergePlacedFailures(list, placedUndelivered.before.get(id))) {
+      const isO = item.kind === "outbox";
+      transcriptRows.push({
+        key: isO ? `failed:outbox:${item.entry.id}` : `undelivered:${item.message.id}`,
+        kind: item.kind,
+        estimate: 64,
+        node: isO ? outboxByEntry.get(item.entry.id) : renderUndelivered(item.message),
+      });
+    }
   };
   const pushLineRow = (key: string, line: ChatLine, node: ReactNode, extra?: Partial<VirtualTranscriptRow>) => {
     if (line.kind === "segment") {
@@ -5988,6 +6101,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                 <Loading label={starting ? t("chat-chatview.preparing") : t("chat-chatview.loading_chat")} />
               </div>
             )}
+            {((renderUndelivered: (m: UndeliveredMessage) => ReactNode) => (
+              <>
             <LiveClockContext.Provider value={countClock}>
             <LatestMessageTime.Provider value={latestTime}>
             {/* a first page that failed leaves the page blank under the notice: say what still works, Retry in reach (#28383) */}
@@ -6036,9 +6151,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               <SessionAwaitingProvider mid={mid} sid={sid} steps={sessionSteps}>
                 {(() => {
                   if (assistant) groupedAssistantLines.forEach((d) => {
-                    if (d.kind === "chat") pushFailedRows(d.id);
+                    if (d.kind === "chat") pushFailedRows(d.id, renderUndelivered);
                     if (d.kind === "background_group") {
-                      for (const l of d.lines) pushFailedRows(l.id);
+                      for (const l of d.lines) pushFailedRows(l.id, renderUndelivered);
                       transcriptRows.push({
                         key: d.id,
                         kind: "background_group",
@@ -6102,7 +6217,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                     } else if (row.kind === "mode") {
                       if (modes) transcriptRows.push({ key: row.id, kind: "mode", estimate: 40, node: <modes.kit.ModeChangeDivider change={row.change} session={session} /> });
                     } else {
-                      pushFailedRows(row.line.id);
+                      pushFailedRows(row.line.id, renderUndelivered);
                       if (open?.line === row.line.id) {
                         transcriptRows.push({ key: row.line.id, kind: "recap", estimate: 72, node: <OpenRecapLine key={row.line.id} open={open} onClose={dismissRecap} /> });
                       } else if (row.line.id !== bannerError?.id) {
@@ -6175,15 +6290,17 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                   gutterState={p.waits ? "waiting" : p.posting ? (online ? "sending" : "waiting") : undefined} />
               </div>
             ) })), ...placed.rest.map((e) => ({ at: e.at, el: <OutboxBubbles key={`outbox:${e.id}`} mid={mid} sid={sid} entries={[e]} canRetry={!refusedNoRow} settledAt={outboxSettledAt} settledSeen={outboxSettledSeen} hasCurrentTerminal={hasCurrentTerminal} online={online} /> })),
-              ...keptUndelivered.map((m) => ({ at: Date.parse(m.at) || 0, el: (
-                <PageBoundary key={`undelivered:${m.id}`} page="undelivered">
-                  <Suspense fallback={<UserBubble msg={keptBubble(m)} mid={mid} sid={sid} sendState="failed" />}>
-                    <UndeliveredBubble mid={mid} sid={sid} m={m} compacting={compacting} work={keptWork} />
-                  </Suspense>
-                </PageBoundary>
-              ) }))]
+              ...placedUndelivered.rest.map((m) => ({ at: isMeaningfulTime(m.at) ? Date.parse(m.at) : 0, el: renderUndelivered(m) }))]
               .sort((a, b) => a.at - b.at)
               .map((x) => x.el)}
+              </>
+            ))((m) => (
+              <PageBoundary key={`undelivered:${m.id}`} page="undelivered">
+                <Suspense fallback={<UserBubble msg={keptBubble(m)} mid={mid} sid={sid} sendState="failed" />}>
+                  <UndeliveredBubble mid={mid} sid={sid} m={m} compacting={compacting} work={keptWork} />
+                </Suspense>
+              </PageBoundary>
+            ))}
             {pendingReply && <Answer streaming={timelinePreview} mid={mid} sid={sid} />}
             {!detached && !viewingHistory && !loadingChat && !pendingReply && (hasFeedback || processing) && (
               <div className="flex items-center gap-2.5" data-message-feedback={sendFeedbackShown || (feedbackProcessing ? "processing" : "sending")}>

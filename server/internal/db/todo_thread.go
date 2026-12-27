@@ -24,7 +24,7 @@ type TodoThread struct {
 
 // ListTodoThreads returns the bindings of all todos that have one, by todo id.
 func (d *DB) ListTodoThreads(ctx context.Context) (map[string]TodoThread, error) {
-	rows, err := d.pool.Query(ctx, `SELECT id, thread FROM todos WHERE thread IS NOT NULL`)
+	rows, err := d.pool.Query(ctx, `SELECT id, thread FROM todos WHERE thread IS NOT NULL AND ($1::text[] IS NULL OR id=ANY($1))`, selectedTodos(ctx).ids)
 	if err != nil {
 		return nil, err
 	}
@@ -122,8 +122,17 @@ func (d *DB) ClearTodoThread(ctx context.Context, todoID string, at time.Time) (
 
 // TodoOfThread is the todo bound to the thread (channel, chat, thread), or ErrTodoNotFound when none is.
 func (d *DB) TodoOfThread(ctx context.Context, channel, chatID, threadID string) (string, error) {
+	return todoOfThread(ctx, d.pool, channel, chatID, threadID)
+}
+
+// TodoOfThreadTx is TodoOfThread in the caller's transaction.
+func TodoOfThreadTx(ctx context.Context, tx pgx.Tx, channel, chatID, threadID string) (string, error) {
+	return todoOfThread(ctx, tx, channel, chatID, threadID)
+}
+
+func todoOfThread(ctx context.Context, q queryRower, channel, chatID, threadID string) (string, error) {
 	var id string
-	err := d.pool.QueryRow(ctx, `SELECT id FROM todos WHERE thread IS NOT NULL
+	err := q.QueryRow(ctx, `SELECT id FROM `+todosTable+` WHERE thread IS NOT NULL
 		AND thread ->> 'channel' = $1 AND thread ->> 'chat_id' = $2 AND thread ->> 'thread_id' = $3`,
 		channel, chatID, threadID).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {

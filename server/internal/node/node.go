@@ -38,6 +38,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/focusbox"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
@@ -64,6 +65,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/startreceipt"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
@@ -313,7 +315,7 @@ type Node struct {
 	lastPanes map[string]string
 	launches  map[string]claudeLaunch // herdr pane -> how Persona started its Claude, for herdr's restore (herdrresume.go)
 	resumes   resumeLocks             // one resume report at a time per herdr pane (herdrresume.go reportResume)
-	panes     map[string]string       // pane id -> session id (learned from hooks)
+	panes     panes.PaneBook          // which session runs in which pane; written only through its operations
 	idAlias   map[string]paneAlias    // fallback row id -> the session the pane turned out to run (pifamily.go)
 	layouts   map[string]layout       // host kind -> space / slot names from its last snapshot
 	processes assistant.Processes[*assistantProc]
@@ -381,6 +383,8 @@ type Node struct {
 	live             liveReplies  // the replies Claude is showing, from its MessageDisplay hook (livereply.go)
 	bgWait           bgWatch      // whether background commands only wait (bgwait.go)
 	codices          *codexRegistry
+	cdxOnce          sync.Once
+	cdx              *codexdesktop.Driver               // made on first use: cdxDriver (codex_desktop.go)
 	codexQueues      codexqueue.WireCache[*codexRemote] // short-TTL app-server queue text projection (#21867)
 	codexWithdrawals codexqueue.Withdrawals             // Codex queued messages removed before entering the transcript (#32509)
 	codexHooks       map[string]codexHookState          // session -> last observation, under mu
@@ -516,16 +520,10 @@ type Node struct {
 	stateReady  chan struct{}
 	stateMissed chan struct{}
 
-	// codexStarting: panes a Codex start is opening (codex_start.go): no thread is guessed for them meanwhile.
-	codexStarting map[string]bool
-	// codexClaims: public thread ids claimed by starting panes until bindPane and the initial state.put.
-	codexClaims map[string]string
-	// codexWaiting: Codex panes opened with no first message, by pane, until their thread is known (codex_waiting.go);
-	// codexAttached: such a row's id → the thread it became; codexWaitLooking: the look for their threads runs.
-	codexWaiting     map[string]*codexWait
-	codexAttached    map[string]codexAttach
-	codexManual      map[string]string // a manually attached thread, only while Codex still runs in its pane
+	// codexWaitLooking: the look for the waiting rows' threads runs (codex_waiting_shim.go); codexLooks: what it has come
+	// to for each row, until the row is gone.
 	codexWaitLooking bool
+	codexLooks       map[*panes.Wait]*codexLook
 	// codexAbandoned: failed starts whose pane could not be closed; a retry must close it before opening another.
 	codexAbandoned map[string][]codexAbandonedStart
 	// keptStarts: the tabs of failed starts kept open for a while, by pane (shellsettle.go keepStartTab); n.mu.
@@ -738,7 +736,6 @@ func New(version string, args ...any) (*Node, error) {
 		paths:   map[string]string{},
 		watches: map[string]*watch{},
 		agents:  map[string]host.Agent{},
-		panes:   map[string]string{},
 
 		metas:    map[string]quickMeta{},
 		bgScans:  map[string]*bgScan{},
@@ -1058,7 +1055,7 @@ func (n *Node) startState(ctx context.Context, adopted []*assistantProc) {
 		n.resumeAssistants(adopted)
 		n.resumeAdoptedFailures(ok)
 		if !ok && n.reloadState(ctx) {
-			n.persistAdoptedCodexTasks(adopted)
+			n.persistAdoptedTasks(adopted)
 			n.noteVisitorProcesses()
 			n.ultracodeStateReloaded() // stored observations read in again; what was seen meanwhile of Persona's sessions written
 			close(n.stateReady)
@@ -1177,11 +1174,7 @@ func (n *Node) fetchState(ctx context.Context) bool {
 	go n.recoverAssistantTasksAfterConfig(ctx, func(id, text string) error { return n.recoverAssistantSend(ctx, id, text) })
 	panes := n.state.panes()
 	n.mu.Lock()
-	for pane, id := range panes {
-		if _, ok := n.panes[pane]; !ok {
-			n.panes[pane] = id
-		}
-	}
+	n.panes.RestoreMissing(panes)
 	n.mu.Unlock()
 	n.cursor.roots.SetAuthorityReady(true)
 	n.cursor.roots.Restore(n.cursorBridgeHost())
@@ -4824,9 +4817,7 @@ func claudeVersion(ctx context.Context) string {
 
 func claudeProbe(ctx context.Context) (version string, missing bool) {
 	return nodekit.ClaudeProbe(ctx, func(c context.Context) ([]byte, error) {
-		cmd := loginShell(c, localClaudeVersionCommand())
-		killGroupOnCancel(cmd) // and does not wait on for a child that keeps the output open
-		return cmd.Output()
+		return oneShot(loginShell(c, localClaudeVersionCommand())).Output()
 	}, claude.ProbeResult)
 }
 

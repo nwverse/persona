@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, enc, errorText } from "../../lib/api";
-import { conversationProjectChoices, loadConversationProject, saveConversationProject, type ConversationProject } from "../../lib/conversation-project";
+import { loadConversationProject, type ConversationProject } from "../../lib/conversation-project";
+import { saveConversationProject } from "../../lib/conversation-project-choices";
+import { conversationProjectChoices } from "../../lib/conversation-project-choices";
 import { useProjectWorkspace } from "../../lib/project-workspace";
 import { navigate } from "../../lib/router";
 import { useTodoProjects, type TodoProject } from "../../lib/todo-projects";

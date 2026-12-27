@@ -93,6 +93,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	in.PinnedConversations, in.AgentConversations = nil, nil
 	in.PinnedDirectionsMigrated = false
+	in.RoutineRelayPushQuiet = nil
 	if fields.Has("conversation_groups") && settings.Conditional(s.store()) {
 		if s.tagEditor().PutLegacyGroupList(w, r, raw, s.prefs.profile.Expire) {
 			apierr.WriteJSON(w, response())
@@ -586,6 +587,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	var labsSeenChanged, leadersReordered, notify bool
 	var beforeTodoSettings Settings
+	var publishFold func(context.Context)
 	var save profileSave
 	if in.TodosV2DigestWindowMinutes != nil && s.store() != nil {
 		save = saveSettingsWithAttentionDigest
@@ -597,7 +599,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	if retentionTouched {
 		save = s.workspaceRetentionWriter(in.WorkspaceCleanupRetention, in.TodosV2DigestWindowMinutes != nil)
 	}
-	saved, err := s.updateSettingsSaveChecked(ctx, func(v *Settings) error {
+	saved, err := s.updateProfile(ctx, func(v *Settings, write settings.ProfileEdit) error {
 		beforeTodoSettings = *v
 		if err := settings.PatchLabs(&v.UILabs, &v.Record, in.UILabs, in.ExpectedUILabs, resets, in.FeatureEdit); err != nil {
 			return err
@@ -637,16 +639,14 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		*v = s.profileDefaults(ctx, *v)
 		v.MachineID, v.Launcher = machine, cmp.Or(in.Launcher, launcher)
 		if in.Main == "-" {
-			v.Main, v.MainMachineID = "", ""
-			v.MainRotatedFrom = nil
+			v.setMain(v.mainSelection().Cleared())
 		} else if in.Main != "" && in.Main != before.Main {
 			if err := checkNotRouterRole(ctx, s, in.Main, "the main conversation"); err != nil {
 				return err
 			}
-			v.Main, v.MainMachineID = in.Main, mainMachine
-			v.MainRotatedFrom = nil
-		} else if v.Main == before.Main && v.MainMachineID == "" {
-			v.MainMachineID = mainMachine
+			v.setMain(v.mainSelection().Chosen(in.Main, mainMachine))
+		} else {
+			v.setMain(v.mainSelection().Bound(before.Main, mainMachine))
 		}
 		v.Timezone = settings.ZoneWritten(v.Timezone, v.TimezonePicked, in.Timezone, in.TimezonePicked)
 		v.TimezonePicked = cmp.Or(in.TimezonePicked, v.TimezonePicked)
@@ -780,8 +780,6 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		settings.ApplyOptionalBools(
 			settings.CopyBool(&v.KBTopics, in.KBTopics),
 			settings.CopyBool(&v.Dashboards, in.Dashboards),
-			settings.CopyBool(&v.MainBackgroundFolded, in.MainBackgroundFolded),
-			settings.CopyBool(&v.FoldRoutineRelayReplies, in.FoldRoutineRelayReplies),
 			settings.CopyBool(&v.MainBackgroundHoldsTurn, in.MainBackgroundHoldsTurn),
 			settings.CopyBool(&v.MainBackgroundToNotifications, in.MainBackgroundToNotifications),
 			settings.CopyBool(&v.WorkGuide, in.WorkGuide),
@@ -790,6 +788,15 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			settings.CopyBool(&v.ConversationTopicsAuto, in.ConversationTopicsAuto),
 			settings.CopyBool(&v.RestartAutoResume, in.RestartAutoResume),
 		)
+		if in.MainBackgroundFolded != nil {
+			var foldErr error
+			if publishFold, foldErr = s.applyLegacyBackgroundFold(ctx, v, write, in.MainBackgroundFolded); foldErr != nil {
+				return foldErr
+			}
+		}
+		if in.FoldRoutineRelayReplies != nil {
+			settings.SetFoldRoutineRelayReplies(&v.FoldRoutineRelayReplies, &v.RoutineRelayPushQuiet, *in.FoldRoutineRelayReplies)
+		}
 		if in.MainCompactWindow != nil {
 			v.MainCompactWindow = in.MainCompactWindow
 		}
@@ -1019,6 +1026,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeSettingsSaveError(w, err)
 		return
+	}
+	if publishFold != nil {
+		publishFold(ctx)
 	}
 	if labsSeenChanged {
 		settings.PublishLabsSeen(ctx, settingsHost{s, s}, saved.LabsSeen)

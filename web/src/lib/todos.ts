@@ -163,6 +163,7 @@ export function activeDecisionLater(todo: DecisionRound & Pick<Todo, "decision_l
 }
 
 export interface Todo {
+  story_progress?: import("./task-core-wire").TaskStoryProgress;
   /** The version of the task's card in the list it came with (#39368): the card on screen reads the task's detail again
    *  only when it changes. Absent on a row that waits on nobody and from an older hub. */
   card_version?: string;
@@ -305,6 +306,8 @@ export interface Todo {
   freshness?: "current" | "recheck" | (string & {});
   /** Stable reason code behind freshness (e.g. needs_recheck_age, source_expired, aged). */
   freshness_reason?: string;
+  /** When the asker checked the source, separate from the original ask and lifecycle sweep. */
+  freshness_checked_at?: string;
   decision_later?: TodoDecisionLater;
   /** Nobody is working on it (#3618, docs/assistant/todos.md "Nobody is working on this"): every agent of this open
    *  to-do is gone and nothing brings one back. `reason`: `error` (closed after a model error), `offline` (its computer
