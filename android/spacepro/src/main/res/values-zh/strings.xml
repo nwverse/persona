@@ -14,7 +14,7 @@
     <string name="spacepro_delivered">已送达</string>
     <string name="spacepro_failed_to_send">发送失败</string>
 
-    <string name="spacepro_welcome_subtitle">连接后就能在头显上继续对话。你可以扫描电脑上的配对二维码，或输入服务器地址。</string>
+    <string name="spacepro_welcome_subtitle">扫描电脑上的配对二维码，或输入服务器地址。</string>
     <string name="spacepro_scan_qr_button">扫描二维码</string>
     <string name="spacepro_demo_badge">演示模式</string>
     <string name="spacepro_demo_banner">当前处于演示模式，所有操作仅在本地模拟，连接你的 Persona 服务器后即可同步真实数据。</string>
@@ -46,7 +46,7 @@
     <string name="spacepro_composer_placeholder">给助手发消息…</string>
     <string name="spacepro_agent_composer_placeholder">给这个 Agent 发消息…</string>
     <string name="spacepro_assistant_welcome">有什么可以帮你？</string>
-    <string name="spacepro_first_chat_hint">开始新对话，问个问题，或一起安排今天的行程。</string>
+    <string name="spacepro_first_chat_hint">选择侧栏「新对话」旁的加号，即可开始聊天。</string>
     <string name="spacepro_chat_waiting_for_connection">重新连接后即可开始对话。</string>
     <string name="spacepro_chat_draft">草稿</string>
     <string name="spacepro_requests_count">待处理 (%1$d)</string>

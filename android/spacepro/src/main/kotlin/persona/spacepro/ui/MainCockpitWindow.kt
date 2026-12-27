@@ -783,6 +783,7 @@ private fun CockpitContent(
     }
 
     // Keep the cockpit mounted, but exclude every spatial root until the switcher finishes fading out.
+    var switcherOpenedByKeyboard by remember { mutableStateOf(false) }
     val switcher = remember { MutableTransitionState(false) }
     switcher.targetState = state.quickSwitcherAvailable && state.quickSwitcherOpen
     val switching = switcher.currentState || switcher.targetState || !switcher.isIdle
@@ -813,7 +814,10 @@ private fun CockpitContent(
                     canDismissLayer = canDismissLayer,
                 ) ?: return@onPreviewKeyEvent false
                 when (action) {
-                    SpatialShortcutAction.ToggleQuickSwitcher -> controller.toggleQuickSwitcher()
+                    SpatialShortcutAction.ToggleQuickSwitcher -> {
+                        switcherOpenedByKeyboard = !state.quickSwitcherOpen
+                        controller.toggleQuickSwitcher()
+                    }
                     SpatialShortcutAction.OpenAssistant -> {
                         controller.closeQuickSwitcher()
                         controller.selectPrimaryDestination(PrimaryDestination.Assistant)
@@ -903,7 +907,10 @@ private fun CockpitContent(
                         controller.openHubWebDestination(null, expectedHubGen = state.machineTelemetry.hubGeneration)
                     },
                     onExitDemo = controller::exitDemo,
-                    onOpenQuickSwitcher = controller::openQuickSwitcher,
+                    onOpenQuickSwitcher = {
+                        switcherOpenedByKeyboard = false
+                        controller.openQuickSwitcher()
+                    },
                     onOverview = { controller.openOrRecallOverviewWindow(context) },
                     onToggleSidebar = { controller.toggleSidebarCollapsed(context) },
                 )
@@ -1503,7 +1510,7 @@ private fun CockpitContent(
                                 val assistantCaptureToken = state.voiceState.captureToken.takeIf { it > 0L }
                                 AssistantPane(
                                     state = state,
-                                    onNewChat = { controller.createNewAssistantChat(expectedHubGen = assistantHubGen) },
+                                    onExpand = { if (controller.state.value.sidebarCollapsed) controller.toggleSidebarCollapsed(context) },
                                     voiceMeterFlow = controller.voiceMeter,
                                     onStartDictation = { key, view ->
                                         controller.startInlineDictation(context, key, view, expectedHubGen = assistantHubGen)
@@ -1693,6 +1700,7 @@ private fun CockpitContent(
             }
             SpatialQuickSwitcherOverlay(
                 state = state,
+                focusSearch = switcherOpenedByKeyboard,
                 savedWorkspace = state.savedWorkspace,
                 onDismiss = controller::closeQuickSwitcher,
                 onSearchChats = searchChatsForHub,
@@ -2050,10 +2058,10 @@ private fun CockpitContextPane(
         val actionableByMachine = state.actionableCountByMachine
 
         val assistantHome = state.primaryDestination == PrimaryDestination.Assistant
-        val recent = if (assistantHome) state.assistantSessions else emptyList()
+        val sessions = if (assistantHome) state.assistantSessions else emptyList()
         val agents = if (assistantHome) state.agentSessions else emptyList()
-        val recentRows = remember(recent, activeAssistantKey, actionableBySession) {
-            state.recentSidebarRows(recent, limit = 6, selected = activeAssistantKey)
+        val recentRows = remember(sessions, activeAssistantKey, actionableBySession) {
+            state.recentSidebarRows(sessions, limit = 6, selected = activeAssistantKey)
         }
         val computerRows = remember(agents, actionableBySession) {
             state.recentSidebarRows(agents, limit = 3, selected = null)
@@ -2064,16 +2072,20 @@ private fun CockpitContextPane(
             verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
         ) {
             if (state.primaryDestination == PrimaryDestination.Assistant) {
-                if (recentRows.isNotEmpty() || state.workspaceMode != WorkspaceMode.Unpaired) {
+                if (sessions.isNotEmpty() || state.workspaceMode != WorkspaceMode.Unpaired) {
                     item(key = "assistant-header") {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            SidebarSectionHeader(text = stringResource(R.string.spacepro_recent_chats))
+                            SidebarSectionHeader(
+                                text = stringResource(
+                                    if (sessions.isEmpty()) R.string.spacepro_new_chat else R.string.spacepro_recent_chats,
+                                ),
+                            )
                             SpatialSecondaryIconButton(
-                                onClick = { controller.createNewAssistantChat(expectedHubGen = state.machineTelemetry.hubGeneration) },
+                                onClick = controller::createNewAssistantChat,
                                 enabled = !state.creatingAssistantChat,
                                 modifier = Modifier.spatialIconTarget(),
                             ) {

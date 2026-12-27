@@ -130,7 +130,7 @@ private val SilentMeterFlow: StateFlow<VoiceMeterFrame> = MutableStateFlow(Voice
 @Composable
 fun AssistantPane(
     state: SpatialUiState,
-    onNewChat: () -> Unit,
+    onExpand: () -> Unit,
     voiceMeterFlow: StateFlow<VoiceMeterFrame> = SilentMeterFlow,
     onStartDictation: (SessionKey, View?) -> Long = { _, _ -> 0L },
     onStopDictation: (sendNow: Boolean, captureToken: Long?) -> Unit = { _, _ -> },
@@ -158,18 +158,16 @@ fun AssistantPane(
                 if (waiting) R.string.spacepro_chat_waiting_for_connection else R.string.spacepro_first_chat_hint,
             ),
         ) {
-            if (!waiting) {
-                Button(
-                    onClick = onNewChat,
-                    enabled = !state.creatingAssistantChat,
-                    modifier = Modifier.spatialHitTarget(),
-                    colors = primaryActionColors(),
-                ) {
-                    Text(
-                        stringResource(if (state.creatingAssistantChat) R.string.spacepro_creating_chat else R.string.spacepro_new_chat),
-                        style = spatialBodyStyle(),
-                        maxLines = 1,
-                    )
+            if (state.creatingAssistantChat) {
+                Text(
+                    stringResource(R.string.spacepro_creating_chat),
+                    style = spatialBodyStyle(),
+                    color = LocalSpatialPalette.current.strongAccentInk,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            } else if (!waiting && state.sidebarCollapsed) {
+                Button(onClick = onExpand, modifier = Modifier.spatialHitTarget(), colors = primaryActionColors()) {
+                    Text(stringResource(R.string.spacepro_sidebar_show), style = spatialBodyStyle(), maxLines = 1)
                 }
             }
         }

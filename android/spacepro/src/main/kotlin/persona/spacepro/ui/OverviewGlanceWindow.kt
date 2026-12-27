@@ -124,7 +124,7 @@ fun OverviewGlanceWindow(
         val connection = effectiveSlice.connectionState?.spatialPresentation()
         OverviewHeader(
             now = now,
-            connected = glance.connected,
+            glance = glance,
             connection = connection,
             loading = available && effectiveSlice.loading,
             refreshEnabled = available,
@@ -159,7 +159,7 @@ fun OverviewGlanceWindow(
 @Composable
 private fun OverviewHeader(
     now: Instant,
-    connected: Boolean,
+    glance: OverviewGlance,
     connection: SpatialConnectionPresentation?,
     loading: Boolean,
     refreshEnabled: Boolean,
@@ -184,7 +184,7 @@ private fun OverviewHeader(
                 maxLines = 1,
                 modifier = Modifier.semantics { heading() },
             )
-            if (connected) {
+            if (glance.connected) {
                 val status = when {
                     loading -> R.string.spacepro_overview_refreshing
                     connection != null -> connection.badgeRes
@@ -212,7 +212,7 @@ private fun OverviewHeader(
                 }
             }
         }
-        if (connected) {
+        if (glance.connected) {
             SpatialSecondaryIconButton(
                 onClick = onRefresh,
                 enabled = refreshEnabled && !loading,

@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -358,6 +359,7 @@ fun SpatialQuickSwitcherOverlay(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     onSearchChats: (suspend (String) -> List<AssistantSearchResult>)? = null,
+    focusSearch: Boolean = false,
 ) {
     val palette = LocalSpatialPalette.current
     val confirmHaptic = rememberSpatialConfirmHaptic()
@@ -451,8 +453,10 @@ fun SpatialQuickSwitcherOverlay(
         }
     }
     val listState = rememberLazyListState()
-    LaunchedEffect(Unit) {
-        queryFocusRequester.requestFocus()
+    val overlayFocus = remember { FocusRequester() }
+    LaunchedEffect(focusSearch) {
+        // Opening by pinch should not summon the system IME over the first match.
+        if (focusSearch) queryFocusRequester.requestFocus() else overlayFocus.requestFocus()
     }
     val highlightedIndex = SpatialQuickSwitcherModel.highlightIndex(visibleMatches, highlightedId)
     val selectedId = visibleMatches.getOrNull(highlightedIndex)?.id
@@ -509,6 +513,8 @@ fun SpatialQuickSwitcherOverlay(
                     else -> false
                 }
             }
+            .focusRequester(overlayFocus)
+            .focusable()
             .padding(top = 72.dp, start = 28.dp, end = 28.dp, bottom = 28.dp),
         contentAlignment = Alignment.TopCenter,
     ) {

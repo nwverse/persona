@@ -4277,8 +4277,8 @@ Current gaps against this contract are listed in `docs/design/HIG_AUDIT.md`. No 
 ### Space Pro conversation and review surfaces (#43970)
 
 For people reading Assistant across a wide field of view, center the transcript and editor on the same reading
-column. Reuse the launcher mark at entry. On an empty account, offer New chat instead of referring to an absent
-editor. Show local Sending, hub-confirmed Processing, queued custody and delivery separately. Keep intermediate
+column. Reuse the launcher mark at entry. On an empty account, explain how to start the first chat from the sidebar and allow
+people to reveal it from focus mode. Show local Sending, hub-confirmed Processing, queued custody and delivery separately. Keep intermediate
 steps behind one disclosure and fetch saved details only on request. The header stays reachable while the opened
 body scrolls. Expanding in one window leaves the other windows alone.
 

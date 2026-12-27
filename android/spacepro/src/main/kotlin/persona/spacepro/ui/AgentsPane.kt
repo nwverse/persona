@@ -310,13 +310,22 @@ fun AgentsPane(
                 ) {
                     if (sessions.isEmpty()) {
                         item(key = "agents_empty_hero") {
+                            val disconnected = live != null && live.connectionState != ConnectionState.Online
                             AgentsEmptyState(
-                                disconnected = live != null && live.connectionState != ConnectionState.Online,
+                                disconnected = disconnected,
                                 presentation = livePresentation,
                                 filtered = state.agentFilter != AgentQuickFilter.All,
-                                onOpenConnectionSettings = onOpenConnectionSettings,
-                                onShowAll = { onSelectFilter(AgentQuickFilter.All) },
-                            )
+                            ) {
+                                if (disconnected) {
+                                    Button(onClick = onOpenConnectionSettings, modifier = Modifier.spatialHitTarget()) {
+                                        Text(stringResource(R.string.spacepro_settings_connection), maxLines = 1)
+                                    }
+                                } else if (state.agentFilter != AgentQuickFilter.All) {
+                                    Button(onClick = { onSelectFilter(AgentQuickFilter.All) }, modifier = Modifier.spatialHitTarget()) {
+                                        Text(stringResource(R.string.spacepro_all_sessions), maxLines = 1)
+                                    }
+                                }
+                            }
                         }
                     } else if (grouped) {
                         sections.forEach { section ->
@@ -404,8 +413,7 @@ private fun AgentsEmptyState(
     disconnected: Boolean,
     presentation: SpatialConnectionPresentation?,
     filtered: Boolean,
-    onOpenConnectionSettings: () -> Unit,
-    onShowAll: () -> Unit,
+    recovery: @Composable () -> Unit,
 ) {
     val palette = LocalSpatialPalette.current
     Box(
@@ -427,15 +435,7 @@ private fun AgentsEmptyState(
                 }
                 Text(text = stringResource(title), style = spatialSubtitleStyle(), color = palette.primaryInk)
             }
-            if (disconnected) {
-                Button(onClick = onOpenConnectionSettings, modifier = Modifier.spatialHitTarget()) {
-                    Text(stringResource(R.string.spacepro_settings_connection), maxLines = 1)
-                }
-            } else if (filtered) {
-                Button(onClick = onShowAll, modifier = Modifier.spatialHitTarget()) {
-                    Text(stringResource(R.string.spacepro_all_sessions), maxLines = 1)
-                }
-            }
+            recovery()
         }
     }
 }

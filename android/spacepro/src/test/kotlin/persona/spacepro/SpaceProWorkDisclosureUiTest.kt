@@ -45,7 +45,8 @@ class SpaceProWorkDisclosureUiTest {
     @Test
     fun openingLiveWorkMovesTheLatestUpdateInsideExactlyOnce() {
         val update = Item("update", 3, role = "assistant", kind = "text", narration = true, text = "Checking dates")
-        val rows = projectTranscriptRows(listOf(update), emptyList())
+        val call = Item("action", 4, role = "assistant", kind = "tool_use", toolName = "Calendar")
+        val rows = projectTranscriptRows(listOf(update, call), emptyList())
         val row = rows.single() as TranscriptRow.ToolGroupRow
         rule.setContent {
             var open by remember { mutableStateOf(false) }
@@ -57,7 +58,7 @@ class SpaceProWorkDisclosureUiTest {
                 )
             }
         }
-        val header = rule.onNodeWithText("Working · 1 step")
+        val header = rule.onNodeWithText("Working · 2 steps")
         val preview = rule.onNodeWithText("Checking dates")
         preview.assertIsDisplayed()
         rule.onNodeWithText("Update").assertDoesNotExist()

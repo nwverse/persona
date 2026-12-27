@@ -2135,7 +2135,8 @@ class SpatialAppController(
     fun clearHighlightedMessage() {
         _state.update { if (it.highlightedMessageTarget != null) it.copy(highlightedMessageTarget = null) else it }
     }
-    fun createNewAssistantChat(expectedHubGen: Long? = null) = parityCoordinator.createNewAssistantChat(expectedHubGen)
+    fun createNewAssistantChat() = parityCoordinator.createNewAssistantChat()
+    fun createNewAssistantChat(expectedHubGen: Long) = parityCoordinator.createNewAssistantChat(expectedHubGen)
     suspend fun loadChatImage(
         sessionKey: SessionKey,
         itemId: String,
@@ -3756,6 +3757,10 @@ class SpatialAppController(
         connectionCoordinator.cancelDeferredColdStartVoice()
         dictationCoordinator.interruptVoiceOrAssistant()
     }
+    internal fun dispatchQuickVoicePrompt(context: Context, prompt: String, panel: SpatialOrbPanel) {
+        if (panel.canUsePrompts && panel == state.value.toSpatialOrbPanel()) dispatchQuickVoicePrompt(context, prompt)
+    }
+
     fun dispatchQuickVoicePrompt(context: Context, prompt: String) {
         connectionCoordinator.cancelDeferredColdStartVoice()
         dictationCoordinator.dispatchQuickVoicePrompt(prompt)

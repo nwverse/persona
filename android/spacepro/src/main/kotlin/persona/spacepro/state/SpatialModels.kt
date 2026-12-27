@@ -2563,7 +2563,12 @@ fun projectTranscriptRows(
 
     for (index in sorted.indices) {
         val item = sorted[index]
-        if (item.isSpatialWork()) {
+        // A public update without any adjacent work is a reply in its own right. A later action will
+        // fold it into the disclosure, and the star eligibility rule below still excludes narration.
+        val publicUpdate = item.kind == "text" && item.role == "assistant" && item.narration == true &&
+            item.codexHeartbeatQuiet != true && pendingSteps.isEmpty() &&
+            sorted.getOrNull(index + 1).let { it == null || it.kind == "notice" || it.role == "user" && it.kind == "text" }
+        if (!publicUpdate && item.isSpatialWork()) {
             item.spatialWorkStep()?.let(pendingSteps::add)
             continue
         }

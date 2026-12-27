@@ -39,7 +39,7 @@ Compared with `docs/apple/vision.md`, PICO OS 6 grants hardware and windowing ho
 ## Working across windows (#43970)
 
 For people continuing a conversation in a headset, the start screen explains how to connect and the empty Assistant
-offers the same New chat action as the sidebar. Recent conversations precede computer sessions. The sidebar retains
+points to the New chat action and can reveal a hidden sidebar. Recent conversations precede computer sessions. The sidebar retains
 the current chat and conversations needing attention outside its recent slice. A draft label does not expose its
 contents. The transcript and editor share a readable center column when the window grows.
 

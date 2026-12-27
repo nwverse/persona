@@ -14,7 +14,7 @@
     <string name="spacepro_delivered">配信済み</string>
     <string name="spacepro_failed_to_send">送信に失敗しました</string>
 
-    <string name="spacepro_welcome_subtitle">パソコンの QR コードをスキャンするか、サーバーのアドレスを入力すると、ヘッドセットで会話を続けられます。</string>
+    <string name="spacepro_welcome_subtitle">パソコンの QR コードをスキャンするか、サーバーのアドレスを入力します。</string>
     <string name="spacepro_scan_qr_button">QR コードをスキャン</string>
     <string name="spacepro_demo_badge">デモモード</string>
     <string name="spacepro_demo_banner">デモモードで動作中です。Persona サーバーのマシンに接続するまで操作はローカルに留まります。</string>
@@ -46,7 +46,7 @@
     <string name="spacepro_composer_placeholder">アシスタントにメッセージ…</string>
     <string name="spacepro_agent_composer_placeholder">このエージェントにメッセージ…</string>
     <string name="spacepro_assistant_welcome">何をお手伝いしましょうか？</string>
-    <string name="spacepro_first_chat_hint">新しいチャットで質問したり、今日の予定を立てたりできます。</string>
+    <string name="spacepro_first_chat_hint">サイドバーで「新しいチャット」の横にある ＋ を選んでください。</string>
     <string name="spacepro_chat_waiting_for_connection">再接続するとチャットを始められます。</string>
     <string name="spacepro_chat_draft">下書き</string>
     <string name="spacepro_requests_count">承認 (%1$d)</string>

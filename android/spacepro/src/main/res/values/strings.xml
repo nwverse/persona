@@ -31,7 +31,7 @@
     <string name="spacepro_delivered">Delivered</string>
     <string name="spacepro_failed_to_send">Failed to send</string>
 
-    <string name="spacepro_welcome_subtitle">Continue your conversations here. Scan the pairing code on your computer or enter your server address.</string>
+    <string name="spacepro_welcome_subtitle">Scan the pairing code on your computer or enter your server address.</string>
     <string name="spacepro_scan_qr_button">Scan QR code</string>
     <string name="spacepro_demo_badge">Demo mode</string>
     <string name="spacepro_demo_banner">Demo mode is active. Actions stay local until you connect the computer running the Persona server.</string>
@@ -63,7 +63,7 @@
     <string name="spacepro_composer_placeholder">Ask your assistant…</string>
     <string name="spacepro_agent_composer_placeholder">Send a message to this agent…</string>
     <string name="spacepro_assistant_welcome">What can I help with?</string>
-    <string name="spacepro_first_chat_hint">Start a chat to ask a question or plan your day.</string>
+    <string name="spacepro_first_chat_hint">Choose + beside New chat in the sidebar to start a conversation.</string>
     <string name="spacepro_chat_waiting_for_connection">You can start a chat once you reconnect.</string>
     <string name="spacepro_chat_draft">Draft</string>
     <string name="spacepro_requests_count">Approvals (%1$d)</string>

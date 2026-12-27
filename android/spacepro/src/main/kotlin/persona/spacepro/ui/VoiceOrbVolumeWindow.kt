@@ -177,7 +177,7 @@ fun VoiceOrbVolumeWindow(
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 if (panel.canStop && !LocalSpatialReduceMotion.current) {
-                    LiveSpeechWaveformRibbon(controller.voiceMeter, isListening = true)
+                    LiveSpeechWaveformRibbon(controller.voiceMeter, voice.aecAttached)
                 }
                 Text(
                     text = orbHint(panel),
@@ -207,11 +207,7 @@ fun VoiceOrbVolumeWindow(
                         prompts.forEach { (label, prompt) ->
                             val text = stringResource(prompt)
                             Button(
-                                onClick = {
-                                    if (panel == controller.state.value.toSpatialOrbPanel()) {
-                                        controller.dispatchQuickVoicePrompt(context, text)
-                                    }
-                                },
+                                onClick = { controller.dispatchQuickVoicePrompt(context, text, panel) },
                                 modifier = Modifier.spatialHitTarget(),
                                 size = ButtonDefaults.Regular,
                                 colors = ButtonDefaults.buttonColors(
@@ -261,7 +257,9 @@ fun VoiceOrbVolumeWindow(
                     )
                 }
                 Button(
-                    onClick = captureAction,
+                    onClick = {
+                        if (panel == controller.state.value.toSpatialOrbPanel()) captureAction()
+                    },
                     enabled = captureEnabled,
                     modifier = Modifier.weight(1f).height(SpatialTokens.HitMin),
                     size = ButtonDefaults.Regular,
@@ -541,13 +539,31 @@ private fun VoiceOrb3D(
 @Composable
 private fun LiveSpeechWaveformRibbon(
     meterFlow: StateFlow<VoiceMeterFrame>,
-    isListening: Boolean,
+    echoCancellation: Boolean,
 ) {
-    SpatialWaveformCanvas(
-        meterFlow = meterFlow,
-        active = isListening,
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(SpatialTokens.MarkSize),
-    )
+    // Collect levels here, never in the window or its controls. Keep the text out of the live region.
+    val level = meterFlow.collectAsState().value.rms.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        SpatialWaveformCanvas(
+            meterFlow = meterFlow,
+            active = true,
+            modifier = Modifier.weight(1f).height(SpatialTokens.MarkSize),
+        )
+        Text(
+            text = stringResource(R.string.spacepro_voice_orb_mic_live, (level * 100).toInt()),
+            style = spatialMetaStyle(),
+            color = LocalSpatialPalette.current.secondaryInk,
+        )
+    }
+    if (echoCancellation) {
+        Text(
+            text = stringResource(R.string.spacepro_voice_orb_aec_active),
+            style = spatialMetaStyle(),
+            color = LocalSpatialPalette.current.secondaryInk,
+        )
+    }
 }

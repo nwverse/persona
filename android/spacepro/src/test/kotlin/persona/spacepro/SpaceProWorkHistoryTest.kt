@@ -85,7 +85,11 @@ class SpaceProWorkHistoryTest {
         fun previews(vararg items: Item) = workReplyPreviews(projectTranscriptRows(items.toList(), emptyList()))
         val newer = narration.copy(id = "new", seq = 12, text = "Checking a second calendar")
         val quiet = newer.copy(id = "quiet", seq = 13, text = "No changes", codexHeartbeatQuiet = true)
-        assertEquals(listOf(narration.text), previews(prompt, narration).values.toList())
+        val standalone = projectTranscriptRows(listOf(prompt, narration), emptyList())
+        val update = standalone.last() as TranscriptRow.MessageRow
+        assertEquals(narration.text, update.text)
+        assertFalse(update.starEligible)
+        assertTrue(workReplyPreviews(standalone).isEmpty())
         assertEquals(listOf(narration.text), previews(prompt, narration, call).values.toList())
         assertEquals(listOf(newer.text), previews(prompt, narration, call, newer).values.toList())
         assertTrue(previews(prompt, narration, call, result, answer).isEmpty())
