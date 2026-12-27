@@ -263,6 +263,7 @@ go server/internal/assistant/deployverify/deploymentwake core
 go server/internal/assistant/deployverify/ledger core
 go server/internal/assistant/devicelist core
 go server/internal/assistant/devicelist/integration core
+go server/internal/assistant/devicelist/machinetools core
 go server/internal/assistant/devupdate core
 go server/internal/assistant/dictationsocket core
 go server/internal/assistant/directionidle core
@@ -321,6 +322,9 @@ go server/internal/assistant/healthtell core
 go server/internal/assistant/histguard core
 go server/internal/assistant/histguard/integration core
 go server/internal/assistant/hometerm core
+go server/internal/assistant/inbox/ledger core
+go server/internal/assistant/inbox/ledger/internal/door core
+go server/internal/assistant/inbox/ledger/ledgertest core
 go server/internal/assistant/inbox/record core
 go server/internal/assistant/inboxage core
 go server/internal/assistant/inboxfollow core
@@ -505,6 +509,7 @@ go server/internal/assistant/repomirrors core
 go server/internal/assistant/reportline core
 go server/internal/assistant/reportline/reportlinetest core
 go server/internal/assistant/repository core
+go server/internal/assistant/repository/catalogtools core
 go server/internal/assistant/repositorystore core
 go server/internal/assistant/reqbody core
 go server/internal/assistant/requestrole core

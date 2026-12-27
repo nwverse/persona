@@ -8506,7 +8506,8 @@ pending set. Pending status and plan and task projections reflect current state 
 Add `timeline_meta=1` to a history page or feed read from a manager with `assistant_timeline_v1` to get
 `timeline_entries`: one class, `eligibility` and `lock_reason` per round or feed item
 (`schema/wire/assistant-timeline.schema.json`). A client never puts a `locked_outside` entry in a background group.
-Live pushes carry none. `spec/fixtures/background-fold/cases.json` has rounds with the lock and mark they get.
+Live pushes and `after_seq` reads carry none, and a `before_seq` page has none for its last round, so a client reads a
+failure from the raw items. `spec/fixtures/background-fold/cases.json` has rounds with the lock and mark they get.
 
 Add `plans=ref` to any feed read to omit `body.plan` from a plan item when the same response's `plans` contains
 its `ref` for the same conversation. This applies to both `items` and `pending_items`. Clients read the plan by
@@ -8864,7 +8865,7 @@ attempts never claim delivery or silently retry.
 
 ## Inbox API
 
-The hub collects Lark, mail and connector data in the background and hands it to the manager (assistant) to aggregate into entries (`docs/assistant/inbox.md` ("Ownership: the manager owns the Inbox"): entries in `server/internal/assistant/inbox_book.go`, sources in `server/internal/extmgr/inbox.go`). The hub forwards these endpoints to it; when the manager isn't connected they return `503 assistant_offline`.
+The hub collects Lark, mail and connector data in the background and hands it to the manager (assistant) to aggregate into entries (`docs/assistant/inbox.md` ("Ownership: the manager owns the Inbox"): entries in `server/internal/assistant/inbox/ledger/book.go`, sources in `server/internal/extmgr/inbox.go`). The hub forwards these endpoints to it; when the manager isn't connected they return `503 assistant_offline`.
 
 On `GET /api/v1/inbox`, `folded=omit` leaves out open entries with `status: "noise"` and `now: "folded"` when they have
 no recorded handoff. Entries with a recorded handoff stay in the list so conversations can show their wrap-up chips.

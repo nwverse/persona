@@ -22,6 +22,12 @@
   the write transaction, then store the edit timestamp in UTC. Test a
   dependency cycle with a downstream task and a separate runnable task.
 
+- Two goals can each fit by Friday while their combined work does not
+  (#45243). Give an early deadline to a task with a prerequisite in a
+  second goal. Charge the shared prerequisite once at the first deadline
+  and check that the last available minute changes the result. An unknown
+  capacity beyond the calendar window must not appear as a zero shortfall.
+
 - A monthly renewal on the 31st can skip February if advanced with an
   unrestricted month addition (#44831). Derive every date from the saved
   day and the target month's first day. Test the March rebound, a yearly
@@ -43,6 +49,12 @@
   changes during the second. Withhold differences on partial scans and
   test two assets with identical filenames and times but different IDs.
   Ship the named time-zone fallback for hosts without system zoneinfo.
+
+- A WebDAV search can skip one failed response, but doing the same in
+  a folder comparison invents a missing path (#45261). Require both
+  directory identities and direct children under the configured web
+  root. Keep absent checksums distinct from a positive match. A shared
+  file identity can survive a path change.
 
 - Count recurring documents by the stored date, preserving the written
   calendar day of older offset timestamps (#45084). Rebuild every page
@@ -67,6 +79,12 @@
   A single-parent integration commit can be the last commit of a rebase.
   Keep that scope distinct even if the reported totals happen to agree.
 
+- A GitHub job name alone cannot identify a comparable run (#45267).
+  Keep the publishing application and check name together. Two workflows
+  can still have the same name and publisher, so leave those entries
+  unpaired. Commit status contexts have their own case-insensitive identity.
+  A cancellation, an empty context list and a failed check are distinct.
+
 - The GitHub comparison endpoint returns a diff from the common ancestor
   (#42487). Check that ancestor against the submitted review before using the
   files. Test a force push with a convincing patch, a renamed path reused by
@@ -82,6 +100,11 @@
   Reject unknown fields and duplicate model and span pairs before selecting reminders.
   Verify the original bytes survive a failed check and a corrected file works on the next read.
 
+- A Reader metadata item can have no progress value (#45229). A zero
+  fraction is different from missing progress. Check the remaining word
+  ceiling before rounding minutes and charge a transition only when the
+  next document enters the plan.
+
 - An archive keyed by ISO week can hold overlapping rolling reviews (#42429).
   Compare their actual local start dates and end times before taking differences.
   Test a year with week 53, the same local cutoff across a clock change and a
@@ -96,6 +119,17 @@
   can take six bytes in the host envelope. Send the exact decoded boundary
   through the SDK and try one extra byte. Copy selected CSV cells before
   caching them because they can share storage with unselected columns.
+
+- A Readwise client built directly around a test server can miss an
+  extra API prefix supplied by initialization (#45223). Intercept the
+  first initialized request. Check that a changed book page cannot export
+  a selected row, even when the number of highlights stays the same.
+
+- Identical questions in Study can have different answers, including
+  on a paused card (#45273). Check every answer in the effective topic
+  before offering to pause any copy. Rebuild the exact reviewed page
+  under the save lock and clear outstanding tickets after a change.
+  A pause followed by a resume can restore the same revision.
 
 - A quoted Study answer can span lines (#45116). Keep record numbers separate
   from source lines. If a later answer disagrees with the first one, block every
@@ -175,6 +209,12 @@
   exact binary floating-point precision. Verify that a replaced workbook
   invalidates the next page even when the visible sample is unchanged.
 
+- Sorting can move a changed record and move its columns independently
+  (#45239). Resolve key columns by header before comparing typed key
+  components. Keep the original and revised coordinates, including a
+  blank field that gains a value. Test duplicate keys on both sides and
+  a key change that must stay a removal plus an addition.
+
 - An Excel error and a string can both display `#DIV/0!` (#43990). Check the saved type and value.
   Put an unrelated cell inside an XML extension between a real error and the next implicit address.
   Verify that both error locations survive and that a text lookalike adds no warning.
@@ -206,6 +246,12 @@
   Monday can extend into Tuesday, but a Tuesday day off still excludes
   those minutes. Compare the indexed result with a minute-by-minute day
   and check a repeated hour on both sides of an offset transition.
+
+- A weekly call can shift twice for a participant while its organizer
+  still sees the same time (#45234). Advance civil dates and resolve
+  each one separately. A repeated local minute can have two valid UTC
+  starts for the same date. Validate the full set of chosen instants
+  before writing any events and reject two choices for one date.
 
 - A trip plan just outside a search date can still consume transfer time (#45124).
   Apply the connection allowance on the timeline before clipping to local hours.
