@@ -292,7 +292,10 @@ what the user did; do not word it as a lasting trait.
 
 ### fields every observation has
 
-- domain: work or life, judged by the topic, not the source.
+- domain: `work`, `life` or `health`, judged strictly by THIS entry's own content, NEVER by the channel, chat or space:
+  - `health`: personal body metrics, symptoms, diagnoses, medication, medical visits, exams, sleep/recovery or personal physical/mental health conditions;
+  - `life`: personal life, family, friends, hobbies, travel, personal errands, personal finances/bills or non-work personal preferences;
+  - `work`: work projects, engineering, coding, infrastructure/cloud billing, API balance/quotas, deploy scripts, permission/RBAC roles, tools, workflows and general AI collaboration habits (including collaboration rules spoken inside a personal or health chat).
 - sensitive: Payload-First rule — label emotion, finance, health or family ONLY when this entry's own text directly
   discloses the user's personal privacy facts, NEVER because of the conversation topic or the user's annoyed tone when
   correcting the AI:

@@ -577,8 +577,11 @@ func seedTwin(s *store.State, f entry.Facet, text string) *entry.Entry {
 func seedNew(source string, it SeedItem, f entry.Facet, sc []entry.Scope, cats []string, trustLevel, personID, now, today string) *entry.Entry {
 	isHyp := trustLevel == entry.SeedTrustHypothesis
 	domain := entry.Work
-	if it.Domain == entry.Life {
+	switch strings.ToLower(strings.TrimSpace(it.Domain)) {
+	case entry.Life:
 		domain = entry.Life
+	case entry.Health:
+		domain = entry.Health
 	}
 	moment := "every_turn"
 	switch {

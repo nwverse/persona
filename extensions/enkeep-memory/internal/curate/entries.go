@@ -135,7 +135,11 @@ func overlapTwin(s *store.State, e *entry.Entry) *entry.Entry {
 // unifySinglePrimaryDomain enforces that one (day, ref, norm.Q(quote)) event belongs to a single primary domain
 // across live entries in s so one sentence is never split into work+life twins.
 func unifySinglePrimaryDomain(s *store.State, e *entry.Entry) {
-	if s == nil || e == nil || s.EntryEvidenceCount(e) == 0 || (e.Domain != entry.Work && e.Domain != entry.Life) {
+	if s == nil || e == nil || s.EntryEvidenceCount(e) == 0 || (e.Domain != entry.Work && e.Domain != entry.Life && e.Domain != entry.Health) {
+		return
+	}
+	// Never flip a work-method entry into life/health because a sibling entry shared its quote.
+	if entry.IsWorkMethodFacet(e.Facet) && e.Domain == entry.Work {
 		return
 	}
 	byUnit := map[string]map[string]bool{}
@@ -164,7 +168,11 @@ func unifySinglePrimaryDomain(s *store.State, e *entry.Entry) {
 		}
 		existing := existingPrimaryDomainsForUnit(s, day, ref)
 		for k := range keys {
-			if pd := existing[k]; pd == entry.Work || pd == entry.Life {
+			if pd := existing[k]; pd == entry.Work || pd == entry.Life || pd == entry.Health {
+				// Never downgrade an explicit health entry to work/life on direct Observe.
+				if e.Domain == entry.Health && pd != entry.Health {
+					continue
+				}
 				e.Domain = pd
 				return
 			}
@@ -244,7 +252,15 @@ func (c *Curator) observePrimaryLocked(e *entry.Entry, run string, checkLiveDelt
 	return c.observePrimaryWithClaimsLocked(e, run, checkLiveDelta, claimObserveOpts{})
 }
 
+func (c *Curator) observeFromDailyBatch(e *entry.Entry, run string) string {
+	return c.observePrimaryWithClaimsAndUnify(e, run, true, claimObserveOpts{}, false)
+}
+
 func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, checkLiveDelta bool, opts claimObserveOpts) string {
+	return c.observePrimaryWithClaimsAndUnify(e, run, checkLiveDelta, opts, true)
+}
+
+func (c *Curator) observePrimaryWithClaimsAndUnify(e *entry.Entry, run string, checkLiveDelta bool, opts claimObserveOpts, unifyDomain bool) string {
 	s := c.St.S
 	if tombstoned(s, e.Facet, e.Text, e.Person) {
 		return ""
@@ -258,7 +274,9 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 			e.Evidence[i].Quote = verify.Redact(e.Evidence[i].Quote)
 		}
 	}
-	unifySinglePrimaryDomain(s, e)
+	if unifyDomain {
+		unifySinglePrimaryDomain(s, e)
+	}
 	if e.Grain == "" {
 		e.Grain = entry.Action
 	}

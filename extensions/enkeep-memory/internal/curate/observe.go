@@ -832,20 +832,28 @@ func isPersonalLifeSpace(space string) bool {
 	return false
 }
 
+func isHealthPersonaType(f entry.Facet, typ string) bool {
+	if f != entry.Persona {
+		return false
+	}
+	return entry.IsHealthTag(typ)
+}
+
 func isLifePersonaType(f entry.Facet, typ string) bool {
 	if f != entry.Persona {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(typ)) {
 	case "interest", "interests", "hobby", "hobbies", "lifestyle", "non_work", "non_work_interests",
-		"health", "family", "personal", "emotion", "finance":
+		"family", "personal", "emotion", "finance":
 		return true
 	}
 	return false
 }
 
-// inferObservationDomain deterministically infers work vs life when a model leaves domain blank.
-// Invalid non-empty enum values remain strictly rejected by checkObservation.
+// inferObservationDomain deterministically infers work | life | health ONLY when the model
+// leaves domain blank. Explicit model domain labels are trusted verbatim by checkObservation;
+// invalid non-empty enum values remain strictly rejected as SCHEMA.
 func inferObservationDomain(u *Unit, f entry.Facet, sessionCls entry.SessionClass, o schema.Observation) string {
 	src := ""
 	kind := ""
@@ -857,26 +865,42 @@ func inferObservationDomain(u *Unit, f entry.Facet, sessionCls entry.SessionClas
 		space = strings.TrimSpace(u.Meta.Space)
 		hasProject = len(u.Meta.Projects) > 0
 	}
-	// Rule 1: coding-agent / tool segments / todos / ledger / code review / named work project -> work.
+	// Rule 1: explicit persona type=health or sensitive=health on non-work-method facets -> health.
+	if !entry.IsWorkMethodFacet(f) {
+		if isHealthPersonaType(f, o.Type) {
+			return entry.Health
+		}
+		if sens := strings.TrimSpace(o.Sensitive); sens != "" && entry.CategoryOf(sens) == entry.CatHealth {
+			return entry.Health
+		}
+	}
+	// Rule 2: coding-agent / tool segments / todos / ledger / code review / named work project -> work.
 	if src == entry.SrcTools || src == entry.SrcTodo || src == entry.SrcLedger ||
 		(src == entry.SrcAgent && sessionCls != entry.SessionDirectHuman) ||
 		kind == "segments" || kind == "code" ||
 		(hasProject && !isPersonalLifeSpace(space)) {
 		return entry.Work
 	}
-	// Rule 2: personal life space or non-work-method sensitive/interest payload -> life.
+	// Rule 3: personal/health space or non-work-method sensitive/interest payload (regex fallback ONLY when model omitted domain).
 	if !entry.IsWorkMethodFacet(f) {
-		if isPersonalLifeSpace(space) || isLifePersonaType(f, o.Type) {
+		if isLifePersonaType(f, o.Type) {
 			return entry.Life
 		}
 		if sens := strings.TrimSpace(o.Sensitive); sens != "" && entry.CategoryOf(sens) != "" {
 			return entry.Life
 		}
-		if len(entry.PayloadCategories(f, o.Text, o.Situation, o.Choice, o.Why)) > 0 {
+		cats := entry.PayloadCategories(f, o.Text, o.Situation, o.Choice, o.Why)
+		if slices.Contains(cats, entry.CatHealth) {
+			return entry.Health
+		}
+		if len(cats) > 0 {
+			return entry.Life
+		}
+		if isPersonalLifeSpace(space) {
 			return entry.Life
 		}
 	}
-	// Rule 3: default to work.
+	// Rule 4: default to work.
 	return entry.Work
 }
 
@@ -910,8 +934,13 @@ func (c *Curator) checkObservation(w *verify.Window, u *Unit, k *known, tier str
 	rawDomain := strings.ToLower(strings.TrimSpace(o.Domain))
 	domainInferred := false
 	switch rawDomain {
-	case entry.Work, entry.Life:
-		o.Domain = rawDomain
+	case entry.Work, entry.Life, entry.Health:
+		// Trust explicit model domain label; only fix persona+type:health -> health.
+		if isHealthPersonaType(f, o.Type) && rawDomain != entry.Health {
+			o.Domain = entry.Health
+		} else {
+			o.Domain = rawDomain
+		}
 	case "":
 		o.Domain = inferObservationDomain(u, f, sessionCls, o)
 		domainInferred = true
@@ -1343,7 +1372,7 @@ func existingPrimaryDomainsForUnit(st *store.State, day, ref string) map[string]
 	}
 	for _, id := range sortedKeys(st.Entries) {
 		e := st.Entries[id]
-		if e == nil || !e.Live() || (e.Domain != entry.Work && e.Domain != entry.Life) {
+		if e == nil || !e.Live() || (e.Domain != entry.Work && e.Domain != entry.Life && e.Domain != entry.Health) {
 			continue
 		}
 		if e.First != "" && d < e.First {
@@ -1373,6 +1402,7 @@ func existingPrimaryDomainsForUnit(st *store.State, day, ref string) map[string]
 func resolvePrimaryDomainForEvent(u *Unit, cands []*entry.Entry) string {
 	hasWork := false
 	hasLife := false
+	hasHealth := false
 	hasWorkMethod := false
 	hasLifePersonal := false
 	space := ""
@@ -1383,25 +1413,34 @@ func resolvePrimaryDomainForEvent(u *Unit, cands []*entry.Entry) string {
 		if e == nil {
 			continue
 		}
-		if e.Domain == entry.Work {
+		switch e.Domain {
+		case entry.Work:
 			hasWork = true
-		} else if e.Domain == entry.Life {
+		case entry.Life:
 			hasLife = true
+		case entry.Health:
+			hasHealth = true
 		}
 		if entry.IsWorkMethodFacet(e.Facet) {
 			hasWorkMethod = true
-		} else if len(e.Cats()) > 0 || isPersonalLifeSpace(space) || isLifePersonaType(e.Facet, e.Type) {
+		} else if len(e.Cats()) > 0 || isPersonalLifeSpace(space) || isLifePersonaType(e.Facet, e.Type) || isHealthPersonaType(e.Facet, e.Type) {
 			hasLifePersonal = true
 		}
 	}
-	if hasWork && !hasLife {
+	if hasWork && !hasLife && !hasHealth {
 		return entry.Work
 	}
-	if hasLife && !hasWork {
+	if hasLife && !hasWork && !hasHealth {
 		return entry.Life
+	}
+	if hasHealth && !hasWork && !hasLife {
+		return entry.Health
 	}
 	if hasWorkMethod {
 		return entry.Work
+	}
+	if hasHealth {
+		return entry.Health
 	}
 	if hasLifePersonal {
 		return entry.Life
@@ -1529,8 +1568,18 @@ func (c *Curator) ingestObservations(w *verify.Window, u *Unit, k *known, tier s
 		conflicted := false
 		for _, ek := range eks {
 			if pd := primaryByEvent[ek]; pd != "" && r.e.Domain != pd {
-				r.e.Domain = pd
-				run.Counts["obs_domain_unified"]++
+				// Never flip a work-method entry into life/health because a sibling
+				// life/health entry cited the same quote event, and never flip an
+				// explicit non-work-method health/life entry into work merely because
+				// a work-method entry co-occurred on the same line.
+				if entry.IsWorkMethodFacet(r.e.Facet) && r.e.Domain == entry.Work && pd != entry.Work {
+					// keep work-method entry in work
+				} else if !entry.IsWorkMethodFacet(r.e.Facet) && (r.e.Domain == entry.Life || r.e.Domain == entry.Health) && pd == entry.Work && !r.domainInferred {
+					// keep explicit model life/health entry in its own domain
+				} else {
+					r.e.Domain = pd
+					run.Counts["obs_domain_unified"]++
+				}
 			}
 			if eventConflicted[ek] {
 				conflicted = true
@@ -1584,7 +1633,7 @@ func (c *Curator) keepObservation(u *Unit, o schema.Observation, r observation, 
 		run.Counts["obs_rejected:"+r.rej]++
 		return
 	}
-	id := c.Observe(r.e, run.ID)
+	id := c.observeFromDailyBatch(r.e, run.ID)
 	if id == "" {
 		run.Counts["obs_tombstoned"]++
 		return
@@ -1659,9 +1708,20 @@ func (c *Curator) worldEntry(u *Unit, k *known, w *verify.Window, it schema.Item
 		subject = p
 	}
 	att := c.attributeEvidence(u, k, w, ev)
-	domain := it.Domain
-	if domain != entry.Life {
-		domain = entry.Work
+	domain := strings.ToLower(strings.TrimSpace(it.Domain))
+	switch domain {
+	case entry.Work, entry.Life, entry.Health:
+		// Trust explicit model domain label without regex overwrite.
+	default:
+		// Omitted domain fallback only: sensitive/payload regexes run ONLY when model omitted domain.
+		switch {
+		case slices.Contains(cats, entry.CatHealth) || strings.EqualFold(strings.TrimSpace(it.Sensitive), entry.SensHealth):
+			domain = entry.Health
+		case len(cats) > 0 || isPersonalLifeSpace(u.Meta.Space):
+			domain = entry.Life
+		default:
+			domain = entry.Work
+		}
 	}
 	e := &entry.Entry{Facet: entry.World, Grain: entry.Action, Type: it.Kind, Text: strings.TrimSpace(it.Claim), Subject: subject,
 		Impact:       entry.Impact{Moment: strings.TrimSpace(it.Moment), Action: strings.TrimSpace(it.Impact), Object: strings.TrimSpace(it.ImpactObject)},
