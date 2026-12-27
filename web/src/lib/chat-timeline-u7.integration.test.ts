@@ -196,17 +196,16 @@ describe("U7 displayLines convergence integration", () => {
     expect(prepended[1]!.kind === "feed" ? prepended[1]!.item.id : undefined).toBe("f1");
   });
 
-  it("settles a missing-anchor or unanchored card after the highest visible user when the transcript settled or errored", () => {
+  it("settles a missing-anchor card after the highest visible user when the transcript settled or errored, and never holds one that names no row", () => {
     const u2 = causalItem({ id: "u2", seq: 2, text: "Second question", ts: "2026-12-20T10:00:05Z", causal_seq: 2 });
     const missingAnchor = causalCard("f-missing", "u0", 1, "2026-12-20T10:00:01Z");
     const unanchored = { ...causalCard("f-free", "", 0, "2026-12-20T10:00:02Z"), after_item_id: undefined };
     const liveHeld = nonDay(displayLines(chatLines([u2]), [missingAnchor, unanchored], undefined, { items: [u2], settled: false, hasMore: true }));
-    expect(feedRows(liveHeld)).toEqual([]);
+    expect(feedRows(liveHeld)).toEqual(["feed-f-free"]);
     const partialHistory = nonDay(displayLines(chatLines([u2]), [missingAnchor, unanchored], undefined, { items: [u2], settled: true, hasMore: true }));
     expect(feedRows(partialHistory)).toEqual(["feed-f-free"]);
     const settled = nonDay(displayLines(chatLines([u2]), [missingAnchor, unanchored], undefined, { items: [u2], settled: true, hasMore: false }));
-    expect(settled.map((row) => row.kind)).toEqual(["chat", "feed", "feed"]);
-    expect(settled.slice(1).map((row) => (row.kind === "feed" ? row.item.id : ""))).toEqual(["f-missing", "f-free"]);
+    expect(settled.map((row) => (row.kind === "feed" ? row.item.id : row.kind))).toEqual(["f-free", "chat", "f-missing"]); // f-free is from before u2
     const errored = nonDay(displayLines(chatLines([u2]), [missingAnchor], undefined, { items: [u2], error: true, hasMore: true }));
     expect(errored.map((row) => row.kind)).toEqual(["chat", "feed"]);
   });
@@ -493,24 +492,25 @@ describe("U7 ARK review remediations", () => {
       items: [u1], conversation, settled: true, hasMore: false,
     }));
     expect(feedRows(idle)).toEqual(["feed-f-free", "feed-f-missing"]);
-    expect([...feedSettledFallbackIds(conversation)].sort()).toEqual(["f-free", "f-missing"]);
-    // Next turn starts: settledTranscript is false, but previously settled cards stay settled instead of regressing to held.
+    // Only the card that names an unloaded row enters the settled fallback; a card without after_item_id keeps its time.
+    expect([...feedSettledFallbackIds(conversation)].sort()).toEqual(["f-missing"]);
+    // Next turn starts: settledTranscript is false, but the previously settled anchored card stays settled instead of regressing to held.
     const working = nonDay(displayLines(chatLines([u1, u2]), [free, missing], undefined, {
       items: [u1, u2], conversation, settled: false, hasMore: false,
     }));
     expect(feedRows(working)).toEqual(["feed-f-free", "feed-f-missing"]);
-    // Another conversation has an isolated settled scope.
+    // Another conversation has an isolated settled scope; its unanchored card still stands by its time, without settling.
     const other = nonDay(displayLines(chatLines([u1, u2]), [{ ...free, conversation: "u7-ark-p12-other", id: "f-other" }], undefined, {
       items: [u1, u2], conversation: "u7-ark-p12-other", settled: false, hasMore: false,
     }));
-    expect(feedRows(other)).toEqual([]);
-    // An authoritative rewrite clears the persisted state.
+    expect(feedRows(other)).toEqual(["feed-f-other"]);
+    // An authoritative rewrite clears the persisted state; the anchored card is deferred, while the unanchored one stays by its time.
     applyFeedBranchRewind(conversation, { toTurn: 2, visibleItemIds: new Set(["u1", "u2"]) });
     expect(feedSettledFallbackIds(conversation).size).toBe(0);
     const afterRewrite = nonDay(displayLines(chatLines([u1, u2]), [free, missing], undefined, {
       items: [u1, u2], conversation, settled: false, hasMore: false,
     }));
-    expect(feedRows(afterRewrite)).toEqual([]);
+    expect(feedRows(afterRewrite)).toEqual(["feed-f-free"]);
     // Settle again, then a clear boundary clears it too.
     const idleAgain = nonDay(displayLines(chatLines([u1, u2]), [free], undefined, {
       items: [u1, u2], conversation, settled: true, hasMore: false,

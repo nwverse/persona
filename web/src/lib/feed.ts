@@ -2796,7 +2796,17 @@ function weaveLegacyFeedRows(rows: DisplayLine[], legacyCards: readonly FeedItem
     }
     merged.push(row);
   }
-  for (; next < sorted.length; next++) merged.push({ kind: "feed", id: "feed-" + sorted[next].id, item: sorted[next] });
+  if (next < sorted.length) {
+    // Cards the causal projection left after the last chat row (settled missing-anchor fallbacks) share this tail.
+    // Merge the cards that time places after every loaded row with that tail by time instead of appending all of them
+    // behind the projected ones, which would sink an unanchored card below a newer fallback.
+    let tailStart = merged.length;
+    while (tailStart > 0 && merged[tailStart - 1]?.kind === "feed") tailStart--;
+    const projectedTail = merged.splice(tailStart);
+    const tail = [...projectedTail.map((row) => (row as { kind: "feed"; item: FeedItem }).item), ...sorted.slice(next)]
+      .sort(compareFeedTime);
+    for (const item of tail) merged.push({ kind: "feed", id: "feed-" + item.id, item });
+  }
   return merged;
 }
 
@@ -2933,7 +2943,17 @@ export function displayLines(lines: ChatLine[], all: FeedItem[], from?: number, 
   const rewind = options?.branchRewind;
   const baseDrawn = drawnFeed(shownFeed(all));
   const keptDrawn = rewind ? baseDrawn.filter((card) => !feedCardRetiredByBranchRewind(card, rewind)) : baseDrawn;
-  const drawn = rewind?.replacementCards?.length ? mergeInto(keptDrawn, [...rewind.replacementCards]) : keptDrawn;
+  const mergedDrawn = rewind?.replacementCards?.length ? mergeInto(keptDrawn, [...rewind.replacementCards]) : keptDrawn;
+  // The store already drops cards outside the feed clear fence, but direct callers (and before-clear history aside)
+  // still pass rows here: apply the same fence so an unanchored card cannot survive a clear on the legacy time merge.
+  const scope = options?.conversation ?? mergedDrawn.find((card) => typeof card.conversation === "string" && card.conversation.length > 0)?.conversation ?? "";
+  const fence = options?.feedClearFence === null
+    ? undefined
+    : options?.feedClearFence ?? (scope ? feedClearFence(scope) : undefined);
+  const floorAtNs = options?.feedClearFloorAtNs !== undefined
+    ? options.feedClearFloorAtNs
+    : (scope ? feedClearFloorAtNs(scope) : undefined);
+  const drawn = mergedDrawn.filter((card) => feedCardSurvivesClearFence(card, fence, floorAtNs));
   const causalActive = options?.causalFields ?? drawn.some(namesItsRow);
   if (!causalActive) {
     const feed = drawn.filter((item) => from === undefined || !(Date.parse(item.at) < from));

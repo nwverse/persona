@@ -8469,8 +8469,11 @@ resume replays the stored frame unchanged, and non-resume catch-up rereads the s
 duplicates, pagination and reconnect converge on one server-assigned sequence and one epoch for every feed ID.
 `after_item_id` anchors a card to the turn or item that caused it; a card anchored to the turn's user item renders
 after the assistant reply of that turn and before the next user item (`U7-CAUSAL-PRECEDENCE`). Cards whose anchor is
-not in the loaded transcript window stay held until the page that contains it arrives (`U7-ANCHOR-RESOLUTION`);
-unanchored or legacy cards use the deterministic settled fallback (`U7-SETTLED-LIVENESS`). A card the hub writes to
+not in the loaded transcript window stay held until the page that contains it arrives (`U7-ANCHOR-RESOLUTION`), or
+until the transcript has settled with nothing left to load (`U7-SETTLED-LIVENESS`). Few cards that a chat draws
+name an item: notices about a turn do, task and plan cards do not. A card without an anchor keeps its place by its
+time, like a legacy one, whether or not it carries `causal_seq`; a client neither holds it nor moves it after a newer
+message. It is still subject to the feed clear fence below. A card the hub writes to
 another conversation than the one its turn ran in, such as a task's "paused automatic retries" notice in the chat the
 task came from, carries no `turn_id` or `after_item_id`: that conversation has no row of the turn to wait for.
 
