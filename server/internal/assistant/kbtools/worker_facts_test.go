@@ -267,8 +267,9 @@ func TestHandoffSharedGrantAndRevocation(t *testing.T) {
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
 	})
 	c := NewWithSync(h, reader)
+	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
 	run := func(q string) string {
-		rows := c.HandoffFacts(t.Context(), q, "example", "English", func(context.Context) bool { return allowed })
+		rows := c.HandoffFacts(ctx, q, "example", "English", func(context.Context) bool { return allowed })
 		if len(rows) == 0 {
 			return ""
 		}

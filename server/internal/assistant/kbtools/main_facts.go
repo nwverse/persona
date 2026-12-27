@@ -125,7 +125,7 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 	if personal {
 		archive = readMainBranch(archiveCtx, func() []memoryapp.Entry { return search(archiveCtx, e, lookup) })
 	}
-	semantic := readMainBranch(semanticCtx, func() []memoryapp.Entry { return semanticMainFacts(semanticCtx, e, reader, query, lookup, personal) })
+	semantic := readMainBranch(semanticCtx, func() []memoryapp.Entry { return semanticMainFacts(semanticCtx, e, reader, query, lookup) })
 	var rows, out []memoryapp.Entry
 	for archive != nil || semantic != nil {
 		select {
@@ -166,7 +166,7 @@ func readMainBranch[T any](ctx context.Context, read func() []T) <-chan []T {
 	return results
 }
 
-func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchReader, query, lookup string, personal bool) []memoryapp.Entry {
+func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchReader, query, lookup string) []memoryapp.Entry {
 	params := wire.MemoryEntriesParams{Query: query, Layers: []string{"fact"}}
 	if project, leader := ctx.Value(memoryProjectKey{}).(string); leader {
 		params.CallerScene = wire.MemoryCallerSceneOwnerLeader
@@ -174,7 +174,7 @@ func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchRea
 			params.Projects = []string{project}
 		}
 	}
-	merged, ok := recallPrimaryFacts(ctx, reader, params, personal)
+	merged, ok := recallSharedPrimary(ctx, reader, params)
 	if !ok {
 		return nil
 	}
