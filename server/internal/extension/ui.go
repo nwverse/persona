@@ -258,23 +258,6 @@ type UIParams struct {
 	Conversation *wire.UIConversation `json:"conversation,omitempty"`
 }
 
-// conversationKindScopes is the grant that lets an extension know which conversation of a kind is shown.
-var conversationKindScopes = map[wire.UIConversationKind]string{
-	wire.UIConversationKindAssistant: ScopeAssistantRead,
-	wire.UIConversationKindAgent:     ScopeAgentsRead,
-}
-
-// ConversationKinds are the kinds of conversation u may be opened from and told about under the hub scopes granted.
-func (u UIItem) ConversationKinds(granted []string) []wire.UIConversationKind {
-	var out []wire.UIConversationKind
-	for _, kind := range wire.UIConversationKinds {
-		if u.Conversation && SidePanel(u.Placement) && slices.Contains(granted, conversationKindScopes[kind]) {
-			out = append(out, kind)
-		}
-	}
-	return out
-}
-
 // BadgeEvent is ui.badge, sent by a plugin: the badge on its nav_page's entry (no text clears it).
 type BadgeEvent struct {
 	Contribution string `json:"contribution"`

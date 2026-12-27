@@ -56,3 +56,30 @@ func TestConversationPanelDeclaration(t *testing.T) {
 		t.Errorf("asked again: %s", got)
 	}
 }
+
+// The panel is told of a conversation only when its manifest asked, the grant reads that kind, and the app named it whole.
+func TestConversationPanelIsToldOnlyWhatItMayRead(t *testing.T) {
+	asked, plain := UIItem{Placement: "side_panel", Conversation: true}, UIItem{Placement: "side_panel"}
+	agent := &wire.UIConversation{Kind: "agent", ID: "s1", MachineID: "m1"}
+	both := []string{ScopeAssistantRead, ScopeAgentsRead}
+	for name, c := range map[string]struct {
+		panel   UIItem
+		beside  *wire.UIConversation
+		granted []string
+		told    bool
+	}{
+		"an Agent session":            {asked, agent, both, true},
+		"a Persona conversation":      {asked, &wire.UIConversation{Kind: "assistant", ID: "c1"}, both, true},
+		"an Agent, not granted":       {asked, agent, []string{ScopeAssistantRead}, false},
+		"a Persona chat, not granted": {asked, &wire.UIConversation{Kind: "assistant", ID: "c1"}, []string{ScopeAgentsRead}, false},
+		"no computer":                 {asked, &wire.UIConversation{Kind: "agent", ID: "s1"}, both, false},
+		"an unknown kind":             {asked, &wire.UIConversation{Kind: "other", ID: "s1"}, both, false},
+		"no conversation":             {asked, nil, both, false},
+		"a panel that did not ask":    {plain, agent, both, false},
+		"a page that is not a panel":  {UIItem{Placement: "nav_page", Conversation: true}, agent, both, false},
+	} {
+		if got := c.panel.Beside(c.beside, c.granted); (got != nil) != c.told || c.told && got != c.beside {
+			t.Errorf("%s: told %v", name, got)
+		}
+	}
+}

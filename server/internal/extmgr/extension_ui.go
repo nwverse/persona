@@ -253,11 +253,10 @@ type uiRequest struct {
 		Item string `json:"item,omitempty"`
 		// Conversation is the one shown beside a side panel; the extension is told only what it may read (withUI).
 		Conversation *wire.UIConversation `json:"conversation,omitempty"`
-
-		TZ       string `json:"tz,omitempty"`
-		Locale   string `json:"locale,omitempty"`
-		Platform string `json:"platform,omitempty"`
-		Size     string `json:"size,omitempty"`
+		TZ           string               `json:"tz,omitempty"`
+		Locale       string               `json:"locale,omitempty"`
+		Platform     string               `json:"platform,omitempty"`
+		Size         string               `json:"size,omitempty"`
 		// UIVersion is the UI version the app draws: 1 (the first eight items) when it says nothing.
 		UIVersion                 int      `json:"ui_version,omitempty"`
 		ConversationPresentations []string `json:"conversation_presentations,omitempty"`
@@ -442,32 +441,13 @@ func (h *Manager) withUI(ctx context.Context, id, uiID string, in uiRequest, cal
 		}
 		params.Item = it
 	case "side_panel":
-		if c := in.Context.Conversation; c != nil && slices.Contains(item.ConversationKinds(p.Record.Granted.Hub), c.Kind) &&
-			(c.Kind != wire.UIConversationKindAgent || c.MachineID != "") && wire.Validate("UIConversation", c) == nil {
-			params.Conversation = c
-		}
+		params.Conversation = item.Beside(in.Context.Conversation, p.Record.Granted.Hub)
 	}
 	return call(p, hp, item, slot, params)
 }
 
-func sanitizeUnsupported(raw []string) []string {
-	if len(raw) == 0 {
-		return nil
-	}
-	var out []string
-	for _, c := range raw {
-		if _, ok := wire.ComponentSince[c]; ok && !slices.Contains(out, c) {
-			out = append(out, c)
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
-}
-
 func (h *Manager) uiCall(ctx context.Context, id, uiID string, in uiRequest) (extension.ActionResult, error) {
-	unsupported := sanitizeUnsupported(in.Context.Unsupported)
+	unsupported := extension.KnownComponents(in.Context.Unsupported)
 	return h.withUI(ctx, id, uiID, in, func(p *extension.Extension, hp *hubExtension, item extension.UIItem, slot extension.UISlot, params extension.UIParams) (extension.ActionResult, error) {
 		var res extension.ActionResult
 		if in.Action != "" {

@@ -321,3 +321,20 @@ func clip(s string, n int) string {
 	r := []rune(s)
 	return string(r[:n-1]) + "…"
 }
+
+// KnownComponents are the components of raw, what an app says it cannot draw, that the wire has.
+func KnownComponents(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var out []string
+	for _, c := range raw {
+		if _, ok := wire.ComponentSince[c]; ok && !slices.Contains(out, c) {
+			out = append(out, c)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}

@@ -97,7 +97,7 @@ func (h *Manager) pageOpen(ctx context.Context, who extwire.UIPrincipal, req wir
 		ps.mu.Lock()
 		s.manifest = p.Manifest
 		s.item = item
-		s.unsupported = sanitizeUnsupported(in.Context.Unsupported)
+		s.unsupported = extension.KnownComponents(in.Context.Unsupported)
 		s.components = components
 		ps.mu.Unlock()
 		native, err := h.pageMount(ctx, s)
