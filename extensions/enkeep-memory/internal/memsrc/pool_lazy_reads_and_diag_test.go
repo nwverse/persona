@@ -1545,3 +1545,195 @@ func TestWirePlaceTrackerCapAndFailClosedRotation(t *testing.T) {
 		t.Fatalf("expected idx3 to inherit v2=%s, got %s", v2, idx3.EffectiveVersion())
 	}
 }
+
+// TestLookupKBProjectNormalizedKeyMatchesRawAndReconciles locks down the
+// invariant required by storing normalizeWirePlaceID(trimmed) in tracker.proj
+// while Reconcile replays lookupKBProjectRaw on the stored normalized key:
+// lookupKBProjectRaw(trimmed) and lookupKBProjectRaw(normalizeWirePlaceID(trimmed))
+// must always agree across case variants, repeated spaces/tabs, project:/projects/
+// prefixes, colon-prefixed directory paths, ambiguous/poisoned collisions, and
+// display forms stripped by export.KBSlug / stripProjectDisplay.
+func TestLookupKBProjectNormalizedKeyMatchesRawAndReconciles(t *testing.T) {
+	baseProjects := []entry.KBProject{
+		{
+			ID:      "alpha-project",
+			Name:    "Alpha  Project",
+			Aliases: []string{"Alpha Alias", "My Core"},
+			Dirs:    []string{"box-a:/Users/dev/Work Space/Alpha Repo/"},
+		},
+		{
+			ID:      "cjk-display",
+			Name:    "星辰计划（内部代号）：一句话简介",
+			Aliases: []string{"星辰计划"},
+			Dirs:    []string{"box-b:/srv/repos/StarProj"},
+		},
+		{
+			ID:      "beta-svc",
+			Name:    "Beta Service",
+			Aliases: []string{"Shared Name", "Unique-Beta"},
+			Dirs:    []string{"box-a:/opt/common/app"},
+		},
+		{
+			ID:      "gamma-svc",
+			Name:    "Gamma Service",
+			Aliases: []string{"shared name"},
+			Dirs:    []string{"box-b:/var/common/app"},
+		},
+		{
+			ID:   "dup-display-1",
+			Name: "重名项目（一）：甲",
+		},
+		{
+			ID:   "dup-display-2",
+			Name: "重名项目（二）：乙",
+		},
+		{
+			ID:   "parens-only",
+			Name: "（只有括号）",
+		},
+		{
+			ID:   "lead-colon",
+			Name: "：前导全角冒号",
+		},
+	}
+
+	idx1 := BuildWirePlaceIndex(baseProjects, nil, nil, nil)
+	idx1.Reconcile(nil)
+
+	cases := []struct {
+		name     string
+		raw      string
+		wantSlug string
+		wantOK   bool
+	}{
+		// Case variants
+		{name: "case_id_upper", raw: "ALPHA-PROJECT", wantSlug: "alpha-project", wantOK: true},
+		{name: "case_id_mixed", raw: "Alpha-Project", wantSlug: "alpha-project", wantOK: true},
+		{name: "case_alias_mixed", raw: "aLpHa AlIaS", wantSlug: "alpha-project", wantOK: true},
+		{name: "case_alias_upper", raw: "MY CORE", wantSlug: "alpha-project", wantOK: true},
+
+		// Consecutive spaces and tabs
+		{name: "spaces_and_tabs_name", raw: "  Alpha   \t  Project  ", wantSlug: "alpha-project", wantOK: true},
+		{name: "tabs_alias", raw: "\tAlpha\t\tAlias\t", wantSlug: "alpha-project", wantOK: true},
+		{name: "mixed_ws_alias", raw: "  My   \t\t Core  ", wantSlug: "alpha-project", wantOK: true},
+
+		// project:, projects/, scope:project: prefixes
+		{name: "prefix_project_lower", raw: "project:alpha-project", wantSlug: "alpha-project", wantOK: true},
+		{name: "prefix_project_upper_ws", raw: "PROJECT:  Alpha\tProject", wantSlug: "alpha-project", wantOK: true},
+		{name: "prefix_projects_slash_upper", raw: "projects/ALPHA-PROJECT", wantSlug: "alpha-project", wantOK: true},
+		{name: "prefix_projects_slash_tab", raw: "PROJECTS/\tAlpha   Alias", wantSlug: "alpha-project", wantOK: true},
+		{name: "prefix_nested_scope_projects", raw: "SCOPE:PROJECT:  PROJECTS/  Alpha  Project", wantSlug: "alpha-project", wantOK: true},
+
+		// Directory paths with colons (and trailing slashes / mixed case / repeated whitespace)
+		{name: "colon_dir_exact", raw: "box-a:/Users/dev/Work Space/Alpha Repo/", wantSlug: "alpha-project", wantOK: true},
+		{name: "colon_dir_upper_ws_slashes", raw: "BOX-A:/USERS/DEV/WORK   \t SPACE/ALPHA   REPO///", wantSlug: "alpha-project", wantOK: true},
+		{name: "colon_dir_other_host", raw: "other-box:/Users/dev/Work Space/Alpha Repo", wantSlug: "alpha-project", wantOK: true},
+		{name: "colon_dir_starproj_slash", raw: "box-b:/srv/repos/StarProj/", wantSlug: "cjk-display", wantOK: true},
+		{name: "colon_dir_starproj_upper", raw: "BOX-B:/SRV/REPOS/STARPROJ//", wantSlug: "cjk-display", wantOK: true},
+		{name: "colon_dir_unique_full_path_for_ambiguous_base", raw: "BOX-A:/OPT/COMMON/APP/", wantSlug: "beta-svc", wantOK: true},
+
+		// Ambiguous / poisoned colliding keys
+		{name: "ambiguous_alias_exact", raw: "Shared Name", wantSlug: "", wantOK: false},
+		{name: "ambiguous_alias_upper_tabs", raw: "  SHARED  \t  NAME  ", wantSlug: "", wantOK: false},
+		{name: "ambiguous_alias_project_prefix", raw: "project:Shared   Name", wantSlug: "", wantOK: false},
+		{name: "ambiguous_alias_projects_prefix", raw: "projects/SHARED\tNAME", wantSlug: "", wantOK: false},
+		{name: "ambiguous_dir_basename", raw: "  APP  ", wantSlug: "", wantOK: false},
+		{name: "ambiguous_dir_basename_prefix", raw: "PROJECT:APP", wantSlug: "", wantOK: false},
+		{name: "ambiguous_display_slug", raw: "  重名项目  （三）：丙  ", wantSlug: "", wantOK: false},
+
+		// Display forms handled by KBSlug / stripProjectDisplay
+		{name: "display_cjk_exact", raw: "星辰计划（内部代号）：一句话简介", wantSlug: "cjk-display", wantOK: true},
+		{name: "display_cjk_multi_parens_ws", raw: "  星辰计划  （别名A） (Alias B) ： 另一句说明  ", wantSlug: "cjk-display", wantOK: true},
+		{name: "display_cjk_project_prefix", raw: "PROJECT:  星辰计划\t(V2)（测试）：说明", wantSlug: "cjk-display", wantOK: true},
+		{name: "display_ascii_mixed_parens_colon", raw: "Alpha  Project (Main)（主力）：核心项目", wantSlug: "alpha-project", wantOK: true},
+		{name: "display_projects_prefix_parens", raw: "PROJECTS/  Alpha\t\tProject  (v1) (v2)：Summary", wantSlug: "alpha-project", wantOK: true},
+		{name: "display_beta_project_prefix", raw: "project:Beta   Service（旧名）：描述", wantSlug: "beta-svc", wantOK: true},
+		{name: "display_parens_only_fallback", raw: "  （只有括号）  ", wantSlug: "parens-only", wantOK: true},
+		{name: "display_leading_fullwidth_colon", raw: "  ：前导全角冒号  ", wantSlug: "lead-colon", wantOK: true},
+
+		// Misses
+		{name: "miss_ws", raw: "Unknown   \t Project", wantSlug: "", wantOK: false},
+		{name: "miss_prefix", raw: "project:NoSuch\tProj", wantSlug: "", wantOK: false},
+		{name: "miss_colon_dir", raw: "box-z:/tmp/unknown  dir/", wantSlug: "", wantOK: false},
+		{name: "miss_display_form", raw: "未知项目（别名）：说明", wantSlug: "", wantOK: false},
+	}
+
+	for _, tc := range cases {
+		trimmed := strings.TrimSpace(tc.raw)
+		nk := normalizeWirePlaceID(trimmed)
+		if nk == "" {
+			t.Fatalf("%s: normalizeWirePlaceID(%q) returned empty", tc.name, trimmed)
+		}
+
+		rawSlug, rawOK := idx1.lookupKBProjectRaw(trimmed)
+		normSlug, normOK := idx1.lookupKBProjectRaw(nk)
+		if rawSlug != normSlug || rawOK != normOK {
+			t.Fatalf("%s: raw vs normalized mismatch for %q -> %q: raw=(%q, %t), norm=(%q, %t)",
+				tc.name, trimmed, nk, rawSlug, rawOK, normSlug, normOK)
+		}
+		if rawSlug != tc.wantSlug || rawOK != tc.wantOK {
+			t.Fatalf("%s: lookupKBProjectRaw(%q) = (%q, %t), want (%q, %t)",
+				tc.name, trimmed, rawSlug, rawOK, tc.wantSlug, tc.wantOK)
+		}
+
+		gotSlug, gotOK := idx1.LookupKBProject(tc.raw)
+		if gotSlug != rawSlug || gotOK != rawOK {
+			t.Fatalf("%s: LookupKBProject(%q) = (%q, %t), want (%q, %t)",
+				tc.name, tc.raw, gotSlug, gotOK, rawSlug, rawOK)
+		}
+		idx1.tracker.mu.RLock()
+		recorded, recordedOK := idx1.tracker.proj[nk]
+		idx1.tracker.mu.RUnlock()
+		if !recordedOK || recorded.v != rawSlug || recorded.ok != rawOK {
+			t.Fatalf("%s: tracker.proj[%q] = (%+v, %t), want ({%q %t}, true)",
+				tc.name, nk, recorded, recordedOK, rawSlug, rawOK)
+		}
+	}
+
+	// Reconcile against an unrelated project addition must reuse ImpactVersion across all recorded normalized keys.
+	unrelProjects := append(append([]entry.KBProject(nil), baseProjects...), entry.KBProject{
+		ID:   "unrelated-proj",
+		Name: "Unrelated Project",
+	})
+	idxUnrel := BuildWirePlaceIndex(unrelProjects, nil, nil, nil)
+	if idxUnrel.Reconcile(idx1) {
+		t.Fatal("expected Reconcile with unrelated project addition to return false")
+	}
+
+	// Removing gamma-svc resolves the previously ambiguous "shared name" and "app" keys;
+	// Reconcile must detect the change via the normalized tracker keys and invalidate.
+	t.Run("disambiguating_poisoned_key_invalidates", func(t *testing.T) {
+		idxBase := BuildWirePlaceIndex(baseProjects, nil, nil, nil)
+		idxBase.Reconcile(nil)
+		if slug, ok := idxBase.LookupKBProject("  SHARED  \t  NAME  "); ok || slug != "" {
+			t.Fatalf("expected ambiguous miss on base, got (%q, %t)", slug, ok)
+		}
+		var withoutGamma []entry.KBProject
+		for _, p := range baseProjects {
+			if p.ID != "gamma-svc" {
+				withoutGamma = append(withoutGamma, p)
+			}
+		}
+		idxNext := BuildWirePlaceIndex(withoutGamma, nil, nil, nil)
+		if !idxNext.Reconcile(idxBase) {
+			t.Fatal("expected Reconcile to return true when ambiguous normalized key becomes unique")
+		}
+	})
+
+	// Adding a project matching a previously-missed display-form key must invalidate.
+	t.Run("resolving_missed_display_key_invalidates", func(t *testing.T) {
+		idxBase := BuildWirePlaceIndex(baseProjects, nil, nil, nil)
+		idxBase.Reconcile(nil)
+		if slug, ok := idxBase.LookupKBProject("  未知项目  （别名）：说明  "); ok || slug != "" {
+			t.Fatalf("expected display miss on base, got (%q, %t)", slug, ok)
+		}
+		withNew := append(append([]entry.KBProject(nil), baseProjects...), entry.KBProject{
+			ID:   "unknown-now-known",
+			Name: "未知项目",
+		})
+		idxNext := BuildWirePlaceIndex(withNew, nil, nil, nil)
+		if !idxNext.Reconcile(idxBase) {
+			t.Fatal("expected Reconcile to return true when missed display-form normalized key resolves")
+		}
+	})
+}
