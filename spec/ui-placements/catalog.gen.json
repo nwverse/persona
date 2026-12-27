@@ -366,7 +366,7 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned",
+                "visibility": "more",
                 "variant": "icon"
               },
               "recommended": {
@@ -553,7 +553,7 @@
             },
             "web:compact": {
               "released": {
-                "visibility": "pinned",
+                "visibility": "more",
                 "variant": "icon"
               },
               "recommended": {
@@ -563,11 +563,11 @@
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned",
+                "visibility": "hidden",
                 "variant": "icon"
               },
               "recommended": {
-                "visibility": "pinned",
+                "visibility": "hidden",
                 "variant": "icon"
               }
             }
@@ -1171,10 +1171,10 @@
             },
             "web:regular": {
               "released": {
-                "visibility": "more"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "more"
+                "visibility": "hidden"
               }
             }
           }
@@ -1213,10 +1213,10 @@
             },
             "web:regular": {
               "released": {
-                "visibility": "more"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "more"
+                "visibility": "hidden"
               }
             }
           }
@@ -3721,18 +3721,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             }
           }
@@ -3763,18 +3763,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             }
           }
@@ -3784,18 +3784,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             }
           }
@@ -3805,18 +3805,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             }
           }
@@ -4093,21 +4093,21 @@
               "core/message.quote",
               "core/message.translate",
               "core/message.turn-usage",
+              "core/message.edit",
+              "core/message.scroll-to-top",
+              "core/message.star",
               "core/message.pin",
               "core/message.forward",
               "core/message.share-image",
-              "core/message.star",
-              "core/message.save-as-prompt",
-              "core/message.edit",
-              "core/message.select-text",
-              "core/message.scroll-to-top",
               "core/message.use-as-context",
+              "core/message.save-as-prompt",
+              "core/message.select-text",
               "core/message.rewind-conversation",
               "core/message.rewind-code",
               "core/message.rewind-fork",
+              "core/message.delete",
               "core/message.add-to-outline",
-              "core/message.react",
-              "core/message.delete"
+              "core/message.react"
             ]
           },
           "recommended": {
@@ -4118,21 +4118,21 @@
               "core/message.quote",
               "core/message.translate",
               "core/message.turn-usage",
+              "core/message.edit",
+              "core/message.scroll-to-top",
+              "core/message.star",
               "core/message.pin",
               "core/message.forward",
               "core/message.share-image",
-              "core/message.star",
-              "core/message.save-as-prompt",
-              "core/message.edit",
-              "core/message.select-text",
-              "core/message.scroll-to-top",
               "core/message.use-as-context",
+              "core/message.save-as-prompt",
+              "core/message.select-text",
               "core/message.rewind-conversation",
               "core/message.rewind-code",
               "core/message.rewind-fork",
+              "core/message.delete",
               "core/message.add-to-outline",
-              "core/message.react",
-              "core/message.delete"
+              "core/message.react"
             ]
           }
         },
@@ -4145,21 +4145,21 @@
               "core/message.quote",
               "core/message.translate",
               "core/message.turn-usage",
+              "core/message.edit",
+              "core/message.scroll-to-top",
+              "core/message.star",
               "core/message.pin",
               "core/message.forward",
               "core/message.share-image",
-              "core/message.star",
-              "core/message.save-as-prompt",
-              "core/message.edit",
-              "core/message.select-text",
-              "core/message.scroll-to-top",
               "core/message.use-as-context",
+              "core/message.save-as-prompt",
+              "core/message.select-text",
               "core/message.rewind-conversation",
               "core/message.rewind-code",
               "core/message.rewind-fork",
+              "core/message.delete",
               "core/message.add-to-outline",
-              "core/message.react",
-              "core/message.delete"
+              "core/message.react"
             ]
           },
           "recommended": {
@@ -4170,21 +4170,21 @@
               "core/message.quote",
               "core/message.translate",
               "core/message.turn-usage",
+              "core/message.edit",
+              "core/message.scroll-to-top",
+              "core/message.star",
               "core/message.pin",
               "core/message.forward",
               "core/message.share-image",
-              "core/message.star",
-              "core/message.save-as-prompt",
-              "core/message.edit",
-              "core/message.select-text",
-              "core/message.scroll-to-top",
               "core/message.use-as-context",
+              "core/message.save-as-prompt",
+              "core/message.select-text",
               "core/message.rewind-conversation",
               "core/message.rewind-code",
               "core/message.rewind-fork",
+              "core/message.delete",
               "core/message.add-to-outline",
-              "core/message.react",
-              "core/message.delete"
+              "core/message.react"
             ]
           }
         }
@@ -4520,21 +4520,21 @@
             "web:compact": {
               "released": {
                 "visibility": "pinned",
-                "variant": "summary"
+                "variant": "compact"
               },
               "recommended": {
                 "visibility": "pinned",
-                "variant": "summary"
+                "variant": "compact"
               }
             },
             "web:regular": {
               "released": {
                 "visibility": "pinned",
-                "variant": "summary"
+                "variant": "compact"
               },
               "recommended": {
                 "visibility": "pinned",
-                "variant": "summary"
+                "variant": "compact"
               }
             }
           }
@@ -6238,18 +6238,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             }
           }
@@ -6478,15 +6478,15 @@
             "count_rule": "overflow",
             "order": [
               "core/composer.open-attachments",
+              "core/composer.permission-mode",
               "core/composer.model",
-              "module/voice/dictation",
               "core/composer.context-meter",
+              "module/voice/dictation",
               "core/composer.attach-local",
               "core/composer.attach-plan",
               "core/composer.reference-file",
               "core/composer.reference-session",
               "core/composer.reference-skill",
-              "core/composer.permission-mode",
               "core/composer.follow-up-mode"
             ]
           },
@@ -6494,15 +6494,15 @@
             "count_rule": "overflow",
             "order": [
               "core/composer.open-attachments",
+              "core/composer.permission-mode",
               "core/composer.model",
-              "module/voice/dictation",
               "core/composer.context-meter",
+              "module/voice/dictation",
               "core/composer.attach-local",
               "core/composer.attach-plan",
               "core/composer.reference-file",
               "core/composer.reference-session",
               "core/composer.reference-skill",
-              "core/composer.permission-mode",
               "core/composer.follow-up-mode"
             ]
           }
@@ -6512,15 +6512,15 @@
             "count_rule": "overflow",
             "order": [
               "core/composer.open-attachments",
+              "core/composer.permission-mode",
               "core/composer.model",
-              "module/voice/dictation",
               "core/composer.context-meter",
+              "module/voice/dictation",
               "core/composer.attach-local",
               "core/composer.attach-plan",
               "core/composer.reference-file",
               "core/composer.reference-session",
               "core/composer.reference-skill",
-              "core/composer.permission-mode",
               "core/composer.follow-up-mode"
             ]
           },
@@ -6528,15 +6528,15 @@
             "count_rule": "overflow",
             "order": [
               "core/composer.open-attachments",
+              "core/composer.permission-mode",
               "core/composer.model",
-              "module/voice/dictation",
               "core/composer.context-meter",
+              "module/voice/dictation",
               "core/composer.attach-local",
               "core/composer.attach-plan",
               "core/composer.reference-file",
               "core/composer.reference-session",
               "core/composer.reference-skill",
-              "core/composer.permission-mode",
               "core/composer.follow-up-mode"
             ]
           }
@@ -6683,24 +6683,24 @@
               "released": {
                 "visibility": "pinned",
                 "slot": "in-composer-right",
-                "variant": "full"
+                "variant": "model"
               },
               "recommended": {
                 "visibility": "pinned",
                 "slot": "in-composer-right",
-                "variant": "full"
+                "variant": "model"
               }
             },
             "web:regular": {
               "released": {
                 "visibility": "pinned",
                 "slot": "in-composer-right",
-                "variant": "full"
+                "variant": "model"
               },
               "recommended": {
                 "visibility": "pinned",
                 "slot": "in-composer-right",
-                "variant": "full"
+                "variant": "model"
               }
             }
           }
@@ -6784,25 +6784,25 @@
             "web:compact": {
               "released": {
                 "visibility": "pinned",
-                "slot": "bottom-bar",
-                "variant": "bar"
+                "slot": "in-composer-right",
+                "variant": "ring"
               },
               "recommended": {
                 "visibility": "pinned",
-                "slot": "bottom-bar",
-                "variant": "bar"
+                "slot": "in-composer-right",
+                "variant": "ring"
               }
             },
             "web:regular": {
               "released": {
                 "visibility": "pinned",
-                "slot": "bottom-bar",
-                "variant": "bar"
+                "slot": "in-composer-right",
+                "variant": "ring"
               },
               "recommended": {
                 "visibility": "pinned",
-                "slot": "bottom-bar",
-                "variant": "bar"
+                "slot": "in-composer-right",
+                "variant": "ring"
               }
             }
           }
@@ -7955,24 +7955,24 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned",
+                "visibility": "hidden",
                 "slot": "bottom-bar",
                 "variant": "label"
               },
               "recommended": {
-                "visibility": "pinned",
+                "visibility": "hidden",
                 "slot": "bottom-bar",
                 "variant": "label"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned",
+                "visibility": "hidden",
                 "slot": "bottom-bar",
                 "variant": "label"
               },
               "recommended": {
-                "visibility": "pinned",
+                "visibility": "hidden",
                 "slot": "bottom-bar",
                 "variant": "label"
               }
@@ -7985,25 +7985,25 @@
             "web:compact": {
               "released": {
                 "visibility": "pinned",
-                "slot": "bottom-bar",
-                "variant": "workspace-branch"
+                "slot": "in-composer-left",
+                "variant": "branch"
               },
               "recommended": {
                 "visibility": "pinned",
-                "slot": "bottom-bar",
-                "variant": "workspace-branch"
+                "slot": "in-composer-left",
+                "variant": "branch"
               }
             },
             "web:regular": {
               "released": {
                 "visibility": "pinned",
-                "slot": "bottom-bar",
-                "variant": "workspace-branch"
+                "slot": "in-composer-left",
+                "variant": "branch"
               },
               "recommended": {
                 "visibility": "pinned",
-                "slot": "bottom-bar",
-                "variant": "workspace-branch"
+                "slot": "in-composer-left",
+                "variant": "branch"
               }
             }
           }
@@ -8013,24 +8013,24 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned",
+                "visibility": "hidden",
                 "slot": "bottom-bar",
                 "variant": "summary"
               },
               "recommended": {
-                "visibility": "pinned",
+                "visibility": "hidden",
                 "slot": "bottom-bar",
                 "variant": "summary"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned",
+                "visibility": "hidden",
                 "slot": "bottom-bar",
                 "variant": "summary"
               },
               "recommended": {
-                "visibility": "pinned",
+                "visibility": "hidden",
                 "slot": "bottom-bar",
                 "variant": "summary"
               }
@@ -8806,21 +8806,21 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned",
+                "visibility": "more",
                 "variant": "icon"
               },
               "recommended": {
-                "visibility": "pinned",
+                "visibility": "more",
                 "variant": "icon"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned",
+                "visibility": "more",
                 "variant": "icon"
               },
               "recommended": {
-                "visibility": "pinned",
+                "visibility": "more",
                 "variant": "icon"
               }
             }
@@ -9116,18 +9116,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             }
           }
@@ -9347,18 +9347,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             }
           }
@@ -9466,7 +9466,7 @@
             },
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
                 "visibility": "hidden"
@@ -9474,7 +9474,7 @@
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
                 "visibility": "hidden"
@@ -9615,18 +9615,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             }
           }
@@ -9747,30 +9747,30 @@
           "released": {
             "count_rule": "overflow",
             "order": [
-              "core/navigation.conversation-group",
               "core/navigation.conversation-mark-read",
+              "core/navigation.conversation-rename",
+              "core/navigation.conversation-group",
+              "core/navigation.conversation-move-direction",
               "core/navigation.conversation-compact",
               "core/navigation.conversation-clear",
               "core/navigation.conversation-new-main",
-              "core/navigation.conversation-move-direction",
-              "core/navigation.conversation-rename",
-              "core/navigation.conversation-archive",
               "core/navigation.conversation-copy-id",
+              "core/navigation.conversation-archive",
               "core/navigation.conversation-delete"
             ]
           },
           "recommended": {
             "count_rule": "overflow",
             "order": [
-              "core/navigation.conversation-group",
               "core/navigation.conversation-mark-read",
+              "core/navigation.conversation-rename",
+              "core/navigation.conversation-group",
+              "core/navigation.conversation-move-direction",
               "core/navigation.conversation-compact",
               "core/navigation.conversation-clear",
               "core/navigation.conversation-new-main",
-              "core/navigation.conversation-move-direction",
-              "core/navigation.conversation-rename",
-              "core/navigation.conversation-archive",
               "core/navigation.conversation-copy-id",
+              "core/navigation.conversation-archive",
               "core/navigation.conversation-delete"
             ]
           }
@@ -9779,30 +9779,30 @@
           "released": {
             "count_rule": "overflow",
             "order": [
-              "core/navigation.conversation-group",
               "core/navigation.conversation-mark-read",
+              "core/navigation.conversation-rename",
+              "core/navigation.conversation-group",
+              "core/navigation.conversation-move-direction",
               "core/navigation.conversation-compact",
               "core/navigation.conversation-clear",
               "core/navigation.conversation-new-main",
-              "core/navigation.conversation-move-direction",
-              "core/navigation.conversation-rename",
-              "core/navigation.conversation-archive",
               "core/navigation.conversation-copy-id",
+              "core/navigation.conversation-archive",
               "core/navigation.conversation-delete"
             ]
           },
           "recommended": {
             "count_rule": "overflow",
             "order": [
-              "core/navigation.conversation-group",
               "core/navigation.conversation-mark-read",
+              "core/navigation.conversation-rename",
+              "core/navigation.conversation-group",
+              "core/navigation.conversation-move-direction",
               "core/navigation.conversation-compact",
               "core/navigation.conversation-clear",
               "core/navigation.conversation-new-main",
-              "core/navigation.conversation-move-direction",
-              "core/navigation.conversation-rename",
-              "core/navigation.conversation-archive",
               "core/navigation.conversation-copy-id",
+              "core/navigation.conversation-archive",
               "core/navigation.conversation-delete"
             ]
           }
@@ -10139,18 +10139,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             }
           }
@@ -10202,18 +10202,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             }
           }
@@ -12408,18 +12408,18 @@
             },
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "more"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "more"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "more"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "more"
               }
             }
           }
@@ -18683,10 +18683,10 @@
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "more"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "more"
               }
             }
           }
@@ -21158,18 +21158,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             }
           }
@@ -21395,18 +21395,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "more"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "more"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "more"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "more"
               }
             }
           }
@@ -21664,18 +21664,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "more"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "more"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "more"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "more"
               }
             }
           }
