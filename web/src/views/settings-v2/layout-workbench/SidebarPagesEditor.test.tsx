@@ -35,7 +35,7 @@ import {
 import { connect, reset as resetStore } from "../../../lib/store";
 import { uIPlacementScope } from "../../../lib/ui-placements-wire";
 import { Toasts } from "../../../ui/atoms";
-import { SidebarNavVisibilityGroup } from "../../settings/SidebarNavVisibility";
+import { SidebarPagesGroup } from "../AppearancePagesCard";
 import { showTurnedOnPage } from "../../../lib/sidebar-page-more";
 import { createWorkbenchProjection, withNavigationPreferences } from "./projection";
 import { PreviewSidebar } from "./preview/PreviewSidebar";
@@ -252,21 +252,22 @@ describe("SidebarPagesEditor & PreviewSidebar (Phase 10-7 + 11-9)", () => {
       features: ["navigation_sidebar_visibility_v1", "navigation_sidebar_visibility_v2"],
       initialEnabled: ["kb"],
     });
-    await act(async () => root.render(<><SidebarNavVisibilityGroup /><EditorHarness /></>));
-    const page = (key: string) => host.querySelector<HTMLButtonElement>(`[data-nav-visibility="${key}"]`)!;
-    expect(page("settings").disabled).toBe(false);
-    expect(page("settings").getAttribute("aria-checked")).toBe("false");
-    expect(page("inbox").getAttribute("aria-checked")).toBe("false");
-    expect(page("kb").getAttribute("aria-checked")).toBe("true");
-    await act(async () => page("inbox").click());
+    await act(async () => root.render(<><SidebarPagesGroup /><EditorHarness /></>));
+    const option = (key: string, state: "sidebar" | "more" | "hidden") =>
+      host.querySelector<HTMLButtonElement>(`[data-placement-control="${key}"] [data-placement-option="${state}"]`)!;
+    expect(option("settings", "hidden").disabled).toBe(false);
+    expect(option("settings", "hidden").getAttribute("aria-checked")).toBe("true");
+    expect(option("inbox", "hidden").getAttribute("aria-checked")).toBe("true");
+    expect(option("kb", "hidden").getAttribute("aria-checked")).toBe("false");
+    await act(async () => option("inbox", "sidebar").click());
     expect(host.querySelector('[data-omitted-nav-page="inbox"]')).toBeNull();
-    await act(async () => page("settings").click());
-    expect(page("settings").getAttribute("aria-checked")).toBe("true");
+    await act(async () => option("settings", "sidebar").click());
+    expect(option("settings", "sidebar").getAttribute("aria-checked")).toBe("true");
     expect(host.querySelector('[data-omitted-nav-page="settings"]')).toBeNull();
-    await act(async () => page("kb").click());
+    await act(async () => option("kb", "hidden").click());
     expect(host.querySelector('[data-omitted-nav-page="kb"]')).not.toBeNull();
     await act(async () => host.querySelector<HTMLButtonElement>('[data-restore-omitted-nav="kb"]')!.click());
-    expect(page("kb").getAttribute("aria-checked")).toBe("true");
+    expect(option("kb", "hidden").getAttribute("aria-checked")).toBe("false");
     expect(hub.patchCalls).toEqual([
       { op: "enable_page", page: "inbox" },
       { op: "enable_page", page: "settings" },
@@ -282,7 +283,7 @@ describe("SidebarPagesEditor & PreviewSidebar (Phase 10-7 + 11-9)", () => {
     restoreLocalEnabledNavPages(["home", "inbox", "todos", "routines", "kb", "machines", "settings"]);
     setNavPageHidden("routines", true);
     setNavPageHidden("kb", true);
-    setSidebarRowDisplayOption("originMark", false);
+    setSidebarRowDisplayOption("todoTag", false);
     setSidebarRowDisplayOption("timestamp", false);
 
     await act(async () => {
@@ -296,7 +297,7 @@ describe("SidebarPagesEditor & PreviewSidebar (Phase 10-7 + 11-9)", () => {
     expect(localCard!.textContent).toContain("This browser only");
     expect(host.querySelector('[data-local-hidden-page="routines"]')).not.toBeNull();
     expect(host.querySelector('[data-local-hidden-page="kb"]')).not.toBeNull();
-    expect(host.querySelector('[data-local-hidden-row="originMark"]')).not.toBeNull();
+    expect(host.querySelector('[data-local-hidden-row="todoTag"]')).not.toBeNull();
     expect(host.querySelector('[data-local-hidden-row="timestamp"]')).not.toBeNull();
     // Hidden pages are excluded from visible Top/Groups/More until recovered.
     expect(host.querySelector('[data-nav-page-key="routines"]')).toBeNull();
@@ -313,10 +314,10 @@ describe("SidebarPagesEditor & PreviewSidebar (Phase 10-7 + 11-9)", () => {
 
     // Recover one row metadata option locally.
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-restore-local-row="originMark"]')!.click();
+      host.querySelector<HTMLButtonElement>('[data-restore-local-row="todoTag"]')!.click();
     });
     await flush();
-    expect(getSidebarRowDisplay().originMark).toBe(true);
+    expect(getSidebarRowDisplay().todoTag).toBe(true);
     expect(getSidebarRowDisplay().timestamp).toBe(false);
 
     // One-click "Use synced settings" clears all remaining local overrides without touching Hub.
@@ -482,7 +483,7 @@ describe("SidebarPagesEditor & PreviewSidebar (Phase 10-7 + 11-9)", () => {
     });
     setNavPageHidden("inbox", true);
     setNavPageHidden("review-center", true);
-    setSidebarRowDisplayOption("originMark", false);
+    setSidebarRowDisplayOption("timestamp", false);
 
     const onSelectItem = vi.fn();
     await act(async () => {
@@ -495,8 +496,8 @@ describe("SidebarPagesEditor & PreviewSidebar (Phase 10-7 + 11-9)", () => {
     expect(host.querySelector('[data-ui-placement="nav:review-center"]')).toBeNull();
     expect(host.querySelector('[data-ui-placement="nav:home"]')).not.toBeNull();
 
-    // Row metadata local mask hides the Origin mark in normal mode and displays local mask recovery strip.
-    expect(host.querySelector('[data-ui-placement="core/navigation.conversation-row-origin"]')).toBeNull();
+    // Row metadata local mask hides the time in normal mode and displays local mask recovery strip.
+    expect(host.querySelector('[data-ui-placement="core/navigation.conversation-row-timestamp"]')).toBeNull();
     expect(host.querySelector('[data-testid="uil-preview-local-row-mask"]')).not.toBeNull();
 
     await act(async () => {
@@ -534,10 +535,10 @@ describe("SidebarPagesEditor & PreviewSidebar (Phase 10-7 + 11-9)", () => {
       root.render(<PreviewHarness showHidden onSelectItem={onSelectItem} />);
     });
     await flush();
-    const ghostOrigin = host.querySelector('[data-ui-placement="core/navigation.conversation-row-origin"]');
-    expect(ghostOrigin).not.toBeNull();
-    expect(ghostOrigin!.getAttribute("data-ui-ghost")).toBe("true");
-    expect(ghostOrigin!.getAttribute("data-local-masked")).toBe("true");
+    const ghostTime = host.querySelector('[data-ui-placement="core/navigation.conversation-row-timestamp"]');
+    expect(ghostTime).not.toBeNull();
+    expect(ghostTime!.getAttribute("data-ui-ghost")).toBe("true");
+    expect(ghostTime!.getAttribute("data-local-masked")).toBe("true");
 
     // Clicking "Use synced settings" in PreviewSidebar clears local row masks.
     await act(async () => {
@@ -644,27 +645,28 @@ describe("SidebarPagesEditor & PreviewSidebar (Phase 10-7 + 11-9)", () => {
     await connectHub({ features: [] });
 
     await act(async () => {
-      root.render(<SidebarNavVisibilityGroup />);
+      root.render(<SidebarPagesGroup />);
     });
     await flush();
 
-    const healthCheckbox = host.querySelector<HTMLButtonElement>('[data-nav-visibility="p:health/home"]')!;
-    expect(healthCheckbox).not.toBeNull();
-    expect(healthCheckbox.getAttribute("aria-checked")).toBe("true");
+    const healthSidebar = host.querySelector<HTMLButtonElement>('[data-placement-control="p:health/home"] [data-placement-option="sidebar"]')!;
+    const healthHidden = host.querySelector<HTMLButtonElement>('[data-placement-control="p:health/home"] [data-placement-option="hidden"]')!;
+    expect(healthSidebar).not.toBeNull();
+    expect(healthSidebar.getAttribute("aria-checked")).toBe("true");
 
     await act(async () => {
-      healthCheckbox.click();
+      healthHidden.click();
     });
     await flush();
 
-    expect(healthCheckbox.getAttribute("aria-checked")).toBe("false");
+    expect(host.querySelector<HTMLButtonElement>('[data-placement-control="p:health/home"] [data-placement-option="hidden"]')?.getAttribute("aria-checked")).toBe("true");
     expect(getHiddenNavPages().has("p:health/home")).toBe(true);
     expect(getHiddenNavPages().has("health")).toBe(false);
   });
 
   it("renders natural localized copy in en, zh-Hans, and ja", async () => {
     await connectHub({ features: ["navigation_sidebar_visibility_v1", "navigation_sidebar_visibility_v2"] });
-    setSidebarRowDisplayOption("originMark", false);
+    setSidebarRowDisplayOption("todoTag", false);
 
     for (const [lang, expectedLocal, expectedNote, expectedHidden] of [
       ["en", "This browser only", "Hiding an entry only removes it from the sidebar", "Hidden"],
@@ -691,15 +693,15 @@ describe("SidebarPagesEditor & PreviewSidebar (Phase 10-7 + 11-9)", () => {
     await act(async () => {
       root.render(
         <>
-          <SidebarNavVisibilityGroup />
+          <SidebarPagesGroup />
           <PreviewHarness showHidden />
         </>,
       );
     });
     await flush();
 
-    expect(host.querySelector<HTMLButtonElement>('[data-nav-visibility="kb"]')?.getAttribute("aria-checked")).toBe("true");
-    expect(host.querySelector<HTMLButtonElement>('[data-nav-visibility="settings"]')?.getAttribute("aria-checked")).toBe("true");
+    expect(host.querySelector<HTMLButtonElement>('[data-placement-control="kb"] [data-placement-option="hidden"]')?.getAttribute("aria-checked")).toBe("false");
+    expect(host.querySelector<HTMLButtonElement>('[data-placement-control="settings"] [data-placement-option="hidden"]')?.getAttribute("aria-checked")).toBe("false");
     expect(host.querySelector('[data-preview-hidden-nav="kb"]')).toBeNull();
 
     // Simulate transient socket drop (conn leaves "online" while features stay negotiated for this Hub).
@@ -708,8 +710,8 @@ describe("SidebarPagesEditor & PreviewSidebar (Phase 10-7 + 11-9)", () => {
     });
     await flush();
 
-    expect(host.querySelector<HTMLButtonElement>('[data-nav-visibility="kb"]')?.getAttribute("aria-checked")).toBe("true");
-    expect(host.querySelector<HTMLButtonElement>('[data-nav-visibility="settings"]')?.getAttribute("aria-checked")).toBe("true");
+    expect(host.querySelector<HTMLButtonElement>('[data-placement-control="kb"] [data-placement-option="hidden"]')?.getAttribute("aria-checked")).toBe("false");
+    expect(host.querySelector<HTMLButtonElement>('[data-placement-control="settings"] [data-placement-option="hidden"]')?.getAttribute("aria-checked")).toBe("false");
     expect(host.querySelector('[data-preview-hidden-nav="kb"]')).toBeNull();
   });
 
@@ -729,17 +731,17 @@ describe("SidebarPagesEditor & PreviewSidebar (Phase 10-7 + 11-9)", () => {
     await act(async () => {
       root.render(
         <>
-          <SidebarNavVisibilityGroup />
+          <SidebarPagesGroup />
           <Toasts />
         </>,
       );
     });
     await flush();
 
-    expect(host.querySelector<HTMLButtonElement>('[data-nav-visibility="kb"]')?.getAttribute("aria-checked")).toBe("true");
-    expect(host.querySelector<HTMLButtonElement>('[data-nav-visibility="p:demo/board"]')?.getAttribute("aria-checked")).toBe("false");
+    expect(host.querySelector<HTMLButtonElement>('[data-placement-control="kb"] [data-placement-option="hidden"]')?.getAttribute("aria-checked")).toBe("false");
+    expect(host.querySelector<HTMLButtonElement>('[data-placement-control="p:demo/board"] [data-placement-option="hidden"]')?.getAttribute("aria-checked")).toBe("true");
 
-    const resetBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === "Reset to defaults")!;
+    const resetBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === "Reset")!;
     expect(resetBtn).toBeDefined();
     await act(async () => {
       resetBtn.click();

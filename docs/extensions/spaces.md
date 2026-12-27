@@ -9,6 +9,128 @@ A board organizes records. A conversation space carries its own chat and instruc
 
 [Templates](../../extensions/spaces/internal/templates) · [Board and progress examples](../../extensions/spaces/internal/ui/ui_test.go)
 
+## Plan a project
+
+Start with the project template. Link tasks to one goal, enter the work
+in hours and mark which tasks depend on others. Ask Assistant “What can
+I start now? Can I finish by Friday if I have three hours a day? What
+would change with four hours?”
+
+### Read the plan
+
+The default plan starts today and uses four hours per weekday. Set the
+start date, working weekdays and days off to match your actual availability.
+Spaces uses the Persona server's local date. It does not look up meetings
+or book calendar events. A task in progress still uses its full recorded
+estimate. Update that estimate if only part of the work remains.
+
+A completed prerequisite frees the next task. A canceled prerequisite or
+one still open outside this goal needs a decision. If a set of tasks forms
+a loop, the review identifies those tasks separately from others waiting
+on the loop. Resolve the links and ask again. Independent tasks can still
+have dates. The plan withholds the overall finish while any open work has
+no finish date.
+
+The longest chain is the time needed along one sequence of dependent tasks
+among the work that can be planned. For example, after one hour of outlining,
+a draft needs three hours and diagrams need two. Publishing takes half an
+hour and needs both. The longest chain takes four and a half hours. Doing
+everything yourself takes six and a half hours. The calendar plans one
+person's work and lets several tasks share a day.
+
+When several tasks could start, Spaces considers the earliest deadline
+on each task or any task waiting on it. Ties favor the longer remaining
+chain, then the task ID. A started task continues until finished. This
+order provides an estimate. A missed deadline is a reason to review the
+plan, even when another order might fit.
+
+### Keep dates you choose
+
+Ask Assistant to fill selected blank due dates. Check each proposed date
+before confirming. An existing deadline stays in place even when the plan
+misses it. The comparison budget never supplies dates to save. To try that
+budget instead, request a new plan. After a save, edit or clear a task's
+date in Spaces as usual. Adding deadlines can change the order next time.
+
+Use `project_plan` with `goal_id`. Optional `start` is a local YYYY-MM-DD
+date from today onward. Both `daily_minutes` and `compare_minutes` accept
+1–720 minutes. Use different values to compare two budgets. The `weekdays`
+list runs from Monday (1) to Sunday (7). Set up to 60 distinct `days_off`
+within the 366 calendar days from the start. Positive estimates of up to
+10,000 hours must resolve to whole minutes. A goal can have up to 300 open
+tasks and 3,000 prerequisite links in this calculation.
+
+The `section` can be `tasks`, `ready`, `review`, `chain`, `late` or `days`.
+Pages hold up to eight rows. Use `next_offset` and `revision` with the
+same calendar for more rows. `project_fill_dates` accepts up to twelve
+`dates` entries. Each needs the selected `task_id` and its exact proposed
+`due` date from the primary plan. A change to the local day, plan or calendar
+requires another preview. No dates are saved if any selection fails.
+
+## Plan subscription spending
+
+Start from the subscription template. Ask “What could renew in the next
+six months? How much would I save if I stopped the video service before
+it renews?” You can also ask for the dates in a busy month or for a check
+of the payments you recorded. Spaces uses the records in one space.
+It never contacts providers, cancels a service or adds a payment.
+
+### Read the forecast
+
+The first month starts today on the Persona server. The last month runs
+through its final day. A monthly bill due on January 31 moves to the last
+day of February, then back to March 31. A yearly bill due on February 29
+uses February 28 in a shorter year. A date in the past needs a new anchor.
+Spaces cannot tell from that date whether you paid or canceled.
+
+Active prices, trials and pending cancellations have separate totals.
+The high estimate assumes all three renew at their recorded prices.
+A comparison removes the selected subscriptions from that estimate.
+It separates potential savings on active services from those on trials
+and pending cancellations. Both peaks use the first month with the highest
+positive amount. A zero total has no peak. Canceled subscriptions contribute
+only to payment history.
+
+For example, suppose a monthly subscription costs 8 and an annual one
+costs 60. Both renew in February. If the monthly one renews each month from
+January through March, the three months cost 8, 68 and 8. Stopping the
+monthly one before January saves 24 across the three months. February
+still costs 60. If the monthly service is on trial, that 24 is conditional.
+
+### Check recorded payments
+
+The payment window ends today and starts on the first day of the earliest
+included month. Negative entries count as refunds. The net subtracts
+refunds from charges. A zero entry counts as one record. A positive charge
+that differs from the current price can reflect an earlier price or a
+discount. Entries for the same subscription with the same date and amount
+are flagged together and kept in the total. Check the original receipts
+before making a correction.
+
+A charge on the saved next renewal date makes the schedule uncertain.
+Review the date before counting that subscription again. Check the review
+list for missing links, future payments and incomplete records too. Totals
+marked incomplete cover only accepted records. Spaces keeps the subscription
+and payment totals separate. Use the same nonempty unit for both types.
+Amounts must be smaller than one billion in magnitude, with at most three
+decimal places. There is no currency conversion or automatic rounding.
+
+### Request a report
+
+The read-only `subscription_plan` tool accepts the exact `space` ID. Omit
+it for a single space. Set `months` from 1 to 24 (default 6) and
+`history_months` from 1 to 12 (default 3). Both include this month.
+Supply up to 32 distinct subscription IDs in `exclude` for a comparison.
+An excluded subscription stays in the original forecast and history.
+
+Choose a `section` of `subscriptions`, `calendar`, `payments` or `review`.
+The calendar accepts a `month` such as `2028-02` inside the forecast and
+defaults to this month. Each page has up to ten rows. Monthly and overall
+totals cover the full windows. Follow `next_offset` with the same section,
+options and `revision`. Restart when a report changes. Only subscription
+titles appear in the report. Payment titles, notes and management links
+stay in the space.
+
 ## Plan a trip
 
 Start with the travel template in Spaces. Create a trip, then link plans and packing items

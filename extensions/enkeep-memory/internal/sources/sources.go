@@ -94,6 +94,7 @@ type Source struct {
 	switches   map[string]entry.SwitchSetting
 	cursors    map[string]string // committed (State.Cursors)
 	pending    map[string]string // advanced by this pass, committed at End
+	rewritten  map[string]bool   // agent cursors reset by a transcript rewrite this pass (by cursorKey)
 	status     map[string]*entry.SourceStatus
 	counted    map[string]bool // "<code>|<ref>@<day>": a unit counted once per pass
 	sessions   map[string]hubapi.Session
@@ -382,6 +383,34 @@ func (s *Source) CloneForFast() *Source {
 // SessionItems is the cache the sessions' items are read through, for the signals to share what the pass read.
 func (s *Source) SessionItems() *ItemsCache { return s.items }
 
+// UnitRewritten reports whether an agent unit ("agents/<machine>/<session>") had its transcript rewritten this pass.
+func (s *Source) UnitRewritten(ref string) bool {
+	id, ok := strings.CutPrefix(ref, KindAgents+"/")
+	if !ok {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rewritten[cursorKey(id)]
+}
+
+// RewrittenAgentRefs returns the agent unit refs ("agents/<machine>/<session>") whose transcript was rewritten this pass.
+func (s *Source) RewrittenAgentRefs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.rewritten) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(s.rewritten))
+	for k := range s.rewritten {
+		if id, ok := strings.CutPrefix(k, entry.SrcAgent+"/"); ok {
+			out = append(out, KindAgents+"/"+id)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // LogItemReads logs how much was read of the agent sessions' items since the last call.
 func (s *Source) LogItemReads(day string) {
 	s.mu.Lock()
@@ -393,6 +422,7 @@ func (s *Source) LogItemReads(day string) {
 
 func (s *Source) reset() {
 	s.pending = map[string]string{}
+	s.rewritten = map[string]bool{}
 	s.counted = map[string]bool{}
 	s.sessions = map[string]hubapi.Session{}
 	s.seen = map[string]store.SeenSession{}
@@ -511,7 +541,7 @@ func (s *Source) End(st *store.State, day string, units int) {
 		st.Cursors = map[string]string{}
 	}
 	for k, v := range s.pending {
-		if later(v, st.Cursors[k]) {
+		if s.rewritten[k] || later(v, st.Cursors[k]) {
 			st.Cursors[k] = v
 		}
 	}
@@ -610,6 +640,7 @@ func (s *Source) End(st *store.State, day string, units int) {
 		s.cursors[k] = v
 	}
 	s.pending = map[string]string{}
+	s.rewritten = map[string]bool{}
 }
 
 // baseRows are the sources card's rows that are always there (S8 has a row per connected source as it is read).
@@ -721,6 +752,19 @@ func (s *Source) bounds(day string) (time.Time, time.Time, error) {
 // PerRPCBoundedRecent marks Source as bounding each source/RPC individually via kbsrc.ReadHooks.
 func (*Source) PerRPCBoundedRecent() {}
 
+// PerPageBoundedList marks Source as forwarding per-page bounded List calls.
+func (*Source) PerPageBoundedList() {}
+
+// PerPageBoundedDay marks Source as forwarding per-page bounded Day calls.
+func (*Source) PerPageBoundedDay() {}
+
+// ClearProbeCache releases any in-memory conversation probe cache held by the wrapped source.
+func (s *Source) ClearProbeCache() {
+	if c, ok := s.Source.(interface{ ClearProbeCache() }); ok {
+		c.ClearProbeCache()
+	}
+}
+
 // Recent adds, to what the knowledge base and the conversations list, the units of this package active in
 // [since, until): agent sessions, the day's cards, to-dos, and "about me" and memory files new or changed since
 // last read. Recordings follow K11 and their private mark. Nothing here fails the day.
@@ -794,8 +838,8 @@ func (s *Source) RecentForKinds(ctx context.Context, since, until time.Time, kin
 			return out, err
 		}
 		t0 := time.Now()
-		es, _ := kbsrc.RunRPC(ctx, opt.kind, false, func(c context.Context) ([]wire.KBEntry, error) { return opt.fn(c), c.Err() })
-		kbsrc.Logf(ctx, "source=%s count=%d elapsed=%.2fs", opt.kind, len(es), time.Since(t0).Seconds())
+		es, pages, _ := kbsrc.RunSource(ctx, opt.kind, false, func(c context.Context) ([]wire.KBEntry, error) { return opt.fn(c), c.Err() })
+		kbsrc.Logf(ctx, "source=%s count=%d pages=%d elapsed=%.2fs", opt.kind, len(es), pages, time.Since(t0).Seconds())
 		if err := kbsrc.CheckYield(ctx); err != nil {
 			return out, err
 		}
@@ -1072,7 +1116,7 @@ func workspaceShortName(project string) string {
 func (s *Source) Day(ctx context.Context, chat, day string) (wire.KBDayResult, error) {
 	kind, id, _ := strings.Cut(chat, "/")
 	if !DayKind(kind) {
-		r, err := s.Source.Day(ctx, chat, day)
+		r, err := kbsrc.DayCall(ctx, s.Source, chat, day)
 		if err == nil {
 			s.countDay(chat, day, r)
 			s.recordSent(chat, day, r)
