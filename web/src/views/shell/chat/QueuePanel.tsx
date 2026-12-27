@@ -301,10 +301,13 @@ function QueuePanelBody({
     (row.posting === false && persona !== undefined && !runtimeSource && session.agent === "claude")
   );
   const nextInput = shown.find(canSend);
-  const waiting = visibleOptimistic.filter((p) => !p.queued && !sentNow.has(p.id) && !isEchoedRow(p));
+  const waiting = visibleOptimistic.filter((p) => !p.queued && !sentNow.has(p.id));
+  // The header names only rows still visible after transcript echoes removed their own row.
+  const postingRow = waiting.find((p) => p.posting && !isEchoedRow(p));
+  const waitingVisible = waiting.some((p) => !isEchoedRow(p));
+  const waitingFirst = waiting.find((p) => !isEchoedRow(p));
   const queuedCount = shown.filter((r) => (r.i >= 0 || r.queued) && !sentNow.has(r.id)).length;
   const summaryCount = queuedCount + relayedRows.length;
-  const postingRow = waiting.find((p) => p.posting);
   const pendingLabel = !postingRow ? t("chat-segmentview.processing") : getSendFeedback
     ? postingLabel(getSendFeedback(postingRow.id))
     : <DefaultPostingLabel mid={session.machine_id} sid={session.session_id} id={postingRow.id} />;
@@ -935,10 +938,10 @@ function QueuePanelBody({
               ? pendingLabel
               : paused
                 ? t("chat-queuepanel.status_paused")
-                : hasWait || session.queued_unconfirmed?.length || waiting.length
+                : hasWait || session.queued_unconfirmed?.length || waitingVisible
                   ? t("chat-queuepanel.status_short")
                   : t("chat-queuepanel.status")}
-            {waiting.length > 0 && queuedCount > 0 && !hasWait && <> · {pendingLabel}</>}
+            {waitingVisible && queuedCount > 0 && !hasWait && <> · {pendingLabel}</>}
           </span>
           {paused && (
             <>
@@ -1046,13 +1049,13 @@ function QueuePanelBody({
                 {summaryCount > 0
                   ? t("chat-queuepanel.summary", { count: summaryCount })
                   : pendingLabel}
-                {waiting.length > 0 && summaryCount > 0 && <> · {pendingLabel}</>}
+                {waitingVisible && summaryCount > 0 && <> · {pendingLabel}</>}
               </span>
-              {waiting.length > 0 ? (
+              {waitingFirst ? (
                 <QueueSendStatus
                   mid={session.machine_id}
                   sid={session.session_id}
-                  id={waiting[0].id}
+                  id={waitingFirst.id}
                   getSendFeedback={getSendFeedback}
                   offline={offline}
                 />
