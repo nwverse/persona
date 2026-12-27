@@ -4281,6 +4281,19 @@ Current gaps against this contract are listed in `docs/design/HIG_AUDIT.md`. No 
 | Orca terminal at the phone's size | Follow-up in #17056 | Read at the computer's size | Fitted while the phone controls it: "Controlling", the phone's grid under the title (#19324) | Android first |
 | Tokens source | hand-written | hand-written | generated from `spec/tokens` | Apple and Android drift fails a test; the web is unchecked |
 
+### Space Pro Overview (#44151)
+
+For people checking their day or following Agents in a headset, the existing Overview command opens in the main
+window. Keep one entry directly below the sidebar identity. When the sidebar is collapsed, keep Overview in the
+home title bar. The page's title bar opens or recalls the smaller glance. Preserve the two primary destinations,
+the initial conversation, saved layouts and the separate companion lifecycle.
+
+Arrange computers, today's usage, the current knowledge scope and tasks due today in four tiles, two per row when
+space is tight. Keep requests and upcoming work beside activity and unread results on wide windows. Stack the
+sections at large type or narrow widths. One whole row is a gaze target. Keep a selected request identifiable
+while reviewing it on the right and retain the reading position on return. Never present an unreported day as
+zero usage or expose a sensitive question's title.
+
 ### Space Pro conversation and review surfaces (#43970)
 
 For people reading Assistant across a wide field of view, center the transcript and editor on the same reading
@@ -4910,7 +4923,7 @@ Dashboards page (`-pages`) except the Dashboards index, which the app writes its
 Overview's extension cards (web) are arranged where they are drawn, not in a settings list: the result is a layout (which
 card is wide, which sit side by side), and a list would show neither widths nor neighbours. Overview's top bar has
 **Arrange Overview** (`IconButton` with the `grid` icon, `aria-pressed` while on) beside **New agent**, always: Overview's
-own sections are arranged with the cards (#10905). The edit state reuses the sidebar pages editor's pieces (`web/src/views/settings/SidebarPages.tsx`): the `grip`
+own sections are arranged with the cards (#10905). The edit state reuses the sidebar pages editor's pieces (`web/src/views/settings-v2/AppearancePagesCard.tsx`): the `grip`
 handle and an HTML drag onto another item, which takes its place; ↑ / ↓ `IconButton`s at 26 px for the keyboard and touch;
 a native select for the width (**Half row** / **Full row**); `Switch` for shown or hidden; the hub footer's words for where
 it is kept; and **Reset** with Undo in a toast (4.4). Each card keeps its surface and its content, made `inert`; its head

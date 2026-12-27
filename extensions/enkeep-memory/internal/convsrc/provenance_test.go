@@ -103,3 +103,65 @@ func TestConvsrcMissingPlatformFieldsDirectOwnerPreservation(t *testing.T) {
 		t.Fatalf("R2-N4: Origin=human_direct + SenderKind=bot misattributed to owner: %+v (err=%v)", resSpoof, err)
 	}
 }
+
+// Verify #44526 probed-cache hit path and unverified fallback path both enforce isDirectOwnerTurn.
+func TestConvsrcProbedAndUnverifiedDirectOwnerGuard(t *testing.T) {
+	dayStart := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	dayEnd := dayStart.AddDate(0, 0, 1)
+	at := dayStart.Add(10 * time.Hour)
+	r := stubReader{
+		convs: []Conversation{
+			{
+				ID:          "c-probed-spawn",
+				Title:       "Probed spawned chat",
+				Origin:      "spawned",
+				Updated:     at,
+				probedStart: dayStart,
+				probedEnd:   dayEnd,
+				probed: []Turn{
+					{At: at, User: true, Text: "Unverified spawned turn"},
+					{At: at.Add(time.Minute), User: true, Text: "Verified human reply", Origin: "human_direct", SenderKind: "human"},
+				},
+			},
+			{
+				ID:         "c-unverified-task",
+				Title:      "Unverified task chat",
+				Origin:     "task",
+				Updated:    at,
+				unverified: true,
+			},
+		},
+		msgs: map[string][]Turn{
+			"c-unverified-task": {
+				{At: at, User: true, Text: "Fallback unverified task turn"},
+				{At: at.Add(time.Minute), User: true, Text: "Bot spoof turn", Origin: "human_direct", SenderKind: "bot"},
+			},
+		},
+	}
+	src := With(emptySource{}, r, time.UTC)
+	ctx := context.Background()
+	if _, err := src.Recent(ctx, dayStart, dayEnd); err != nil {
+		t.Fatalf("Recent: %v", err)
+	}
+
+	probedRes, err := src.Day(ctx, "persona-c-probed-spawn", "2026-12-20")
+	if err != nil || len(probedRes.Messages) != 2 {
+		t.Fatalf("Day(probed) = %+v (err=%v)", probedRes, err)
+	}
+	if !strings.Contains(probedRes.Messages[0].Text, "其他会话:") {
+		t.Fatalf("probed spawned turn without proof misattributed to owner: %+v", probedRes.Messages[0])
+	}
+	if !strings.Contains(probedRes.Messages[1].Text, "我:") {
+		t.Fatalf("probed verified human_direct turn lost owner attribution: %+v", probedRes.Messages[1])
+	}
+
+	unverifiedRes, err := src.Day(ctx, "persona-c-unverified-task", "2026-12-20")
+	if err != nil || len(unverifiedRes.Messages) != 2 {
+		t.Fatalf("Day(unverified) = %+v (err=%v)", unverifiedRes, err)
+	}
+	for i, msg := range unverifiedRes.Messages {
+		if !strings.Contains(msg.Text, "其他会话:") {
+			t.Fatalf("unverified fallback turn[%d] misattributed to owner: %+v", i, msg)
+		}
+	}
+}

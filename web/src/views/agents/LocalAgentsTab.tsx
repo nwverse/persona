@@ -64,7 +64,9 @@ import { ListError, ListLoading } from "../../ui/ListError";
 import type { MenuAt } from "../../ui/menu-model";
 import { StateTally, StatusMark } from "../../ui/StatusMark";
 import { AgentRowMenu, MarkSeenDialog as MarkSeenDialogContent, NodeMenu, SpaceMenu } from "../AgentMenus";
-import { DeleteSessionDialog, RenameDialog, RenameSpaceDialog } from "../chat/SessionDialogs";
+import { DeleteSessionDialog, RenameDialog, RenameSpaceDialog, SnoozeSessionDialog } from "../chat/SessionDialogs";
+import { collectSnoozedSessions, isSessionSnoozed } from "../../lib/session-snooze";
+import { SnoozedAgentsSection } from "./SnoozedAgentsSection";
 import { lazyDialog } from "../LazyOverlay";
 import type { LinkTargetSpace } from "../LinkTodoDialog";
 import { reloadPage } from "../PageBoundary";
@@ -87,9 +89,11 @@ import {
   DEFAULT_SIDEBAR_AGENTS,
   NAV_SIDEBAR_AGENTS_ADD,
   NAV_SIDEBAR_AGENTS_MARK_ALL_SEEN,
+  NAV_SIDEBAR_AGENTS_SNOOZED,
   NAV_SIDEBAR_AGENTS_COUNTS,
   NAV_SIDEBAR_AGENTS_DISPLAY,
   NAV_SIDEBAR_AGENTS_PINNED_CHIP,
+  projectSidebarAgents,
   type ProjectedSidebarAgents,
 } from "../sidebar-placements";
 
@@ -121,7 +125,6 @@ type AgentsDisplayProps = { dimFilters: AgentDimensionFilters; chatList: boolean
 type InternalBlockProps = LocalAgentsTabProps & { chooseGrouping: (g: AgentGrouping) => void };
 
 const LinkTodoDialog = memo(lazyDialog(() => import("../LinkTodoDialog").then((m) => m.LinkTodoDialog)));
-const MoveToDirectionDialog = memo(lazyDialog(() => import("../MoveToDirectionDialog").then((m) => m.MoveToDirectionDialog)));
 const PinnedQuickChip = lazy(() => import("./PinnedQuickChip"));
 const ClearSeenButton = lazy(() => import("./ClearSeenButton"));
 const MarkSeenDialog = memo(MarkSeenDialogContent);
@@ -520,10 +523,9 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
   const [rowMenu, setRowMenu] = useState<{ s: Session; anchor: HTMLElement; at?: MenuAt; readSource?: () => Session | undefined } | null>(null);
   const [renaming, setRenaming] = useState<Session | null>(null);
   const [deleting, setDeleting] = useState<Session | null>(null);
+  const [snoozing, setSnoozing] = useState<Session | null>(null);
   const [linkTarget, setLinkTarget] = useState<Session>();
   const closeLinkTarget = useCallback(() => setLinkTarget(undefined), []);
-  const [moveDirectionTarget, setMoveDirectionTarget] = useState<Session>();
-  const closeMoveDirectionTarget = useCallback(() => setMoveDirectionTarget(undefined), []);
   const onRowMenu = useCallback<RowMenuFn>((s, anchor, at, readSource) => setRowMenu((m) => (!at && m?.anchor === anchor ? null : { s, anchor, at, readSource })), []);
   const groupings = useGroupings();
   const todos = useScopedTodos();
@@ -830,12 +832,12 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
           />
         </>
       )}
-      {rowMenu && <AgentRowMenu s={rowMenu.s} readSource={rowMenu.readSource} anchor={rowMenu.anchor} at={rowMenu.at} onClose={() => setRowMenu(null)} onRename={setRenaming} onDelete={setDeleting} onLinkTodo={setLinkTarget} onMoveToDirection={setMoveDirectionTarget} onSelectRow={sel.enter} />}
+      {rowMenu && <AgentRowMenu s={rowMenu.s} readSource={rowMenu.readSource} anchor={rowMenu.anchor} at={rowMenu.at} onClose={() => setRowMenu(null)} onRename={setRenaming} onDelete={setDeleting} onCustomSnooze={setSnoozing} onLinkTodo={setLinkTarget} onSelectRow={sel.enter} />}
       {renaming && <RenameDialog open session={renaming} onClose={() => setRenaming(null)} />}
       {deleting && <DeleteSessionDialog open session={deleting} machineName={machineWithHub(deleting.machine_id, machines)} onClose={() => setDeleting(null)} />}
+      {snoozing && <SnoozeSessionDialog open session={snoozing} onClose={() => setSnoozing(null)} />}
       <MarkSeenDialog list={confirmSeen?.list ?? null} release={confirmSeen?.release} onClose={() => setConfirmSeen(null)} />
       <LinkTodoDialog open={Boolean(linkTarget)} session={linkTarget} onClose={closeLinkTarget} />
-      <MoveToDirectionDialog open={Boolean(moveDirectionTarget)} session={moveDirectionTarget} onClose={closeMoveDirectionTarget} />
       </>)}
       </AgentSelectionScope>
     </div>
@@ -1008,7 +1010,15 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   useEffect(() => {
     noteShownUnseen(needsSeen, live);
   }, [needsSeen, live]);
-  const matching = useMemo(() => matchingKeys(live, filter, mutes, effectiveHideAgentIntroduced), [live, filter, mutes, effectiveHideAgentIntroduced]);
+  const snoozeClock = useNow(30_000, live.some((s) => Boolean(s.snoozed_until)) || offline.some((s) => Boolean(s.snoozed_until)));
+  const snoozedLiveKeys = useMemo(() => {
+    const nowMs = Date.now();
+    const keys = new Set<string>();
+    for (const s of live) if (isSessionSnoozed(s, nowMs)) keys.add(agentKey(s));
+    return keys;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- snoozeClock refreshes expiry boundaries
+  }, [live, snoozeClock]);
+  const matching = useMemo(() => matchingKeys(live, filter, mutes, effectiveHideAgentIntroduced), [live, filter, mutes, effectiveHideAgentIntroduced, snoozeClock]);
   const seeded = useRef<number>(null);
   const lastHiddenMode = useRef(effectiveHideAgentIntroduced);
   useLayoutEffect(() => {
@@ -1020,8 +1030,8 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
       return;
     }
     lastHiddenMode.current = effectiveHideAgentIntroduced;
-    if (filter !== "all") setKept((cur) => extendKept(cur, matching));
-  }, [loaded, filter, matching, visit.generation, effectiveHideAgentIntroduced]);
+    if (filter !== "all") setKept((cur) => extendKept(cur, matching, snoozedLiveKeys));
+  }, [loaded, filter, matching, snoozedLiveKeys, visit.generation, effectiveHideAgentIntroduced]);
   const filtered = filter !== "all" || dimActive;
   const sidebarTerminals = useSidebarTerminals();
   const wantsShells = sidebarTerminals && !activeOnly && !chatList && filter === "all" && (shownGrouping === "machine" || shownGrouping === "space");
@@ -1039,16 +1049,21 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
     }
     return Object.keys(out).length ? out : undefined;
   }, [wantsShells, machines, panes, dimFilters.machines, dimFilters.query]);
-  const { needs, unread, working, bg_waiting, feishu, terminal, agent_introduced_unread: legacyAgentIntroducedUnread = 0 } = useMemo(() => filterCounts(live, mutes, effectiveHideAgentIntroduced), [live, mutes, effectiveHideAgentIntroduced]);
+  const { needs, unread, working, bg_waiting, feishu, terminal, agent_introduced_unread: legacyAgentIntroducedUnread = 0 } = useMemo(() => filterCounts(live, mutes, effectiveHideAgentIntroduced), [live, mutes, effectiveHideAgentIntroduced, snoozeClock]);
   const filterTotals = useMemo(() => ({ needs, unread, working, bg_waiting, feishu, terminal, agent_introduced_unread: legacyAgentIntroducedUnread }), [needs, unread, working, bg_waiting, feishu, terminal, legacyAgentIntroducedUnread]);
-  const shown = useMemo(() => applyFilter(live, filter, mutes, kept, effectiveHideAgentIntroduced), [live, filter, mutes, kept, effectiveHideAgentIntroduced]);
-  const pinnedAgents = useMemo(() => pinnedSessions(filter !== "all" ? shown : [...shown, ...offline], pins), [filter, shown, offline, pins]);
+  const shown = useMemo(() => applyFilter(live, filter, mutes, kept, effectiveHideAgentIntroduced), [live, filter, mutes, kept, effectiveHideAgentIntroduced, snoozeClock]);
+  const { snoozed: snoozedAgents, snoozedKeys: snoozedKeySet } = useMemo(
+    () => collectSnoozedSessions(shown, offline, filter, agentKey, Date.now()),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- snoozeClock refreshes expiry boundaries
+    [filter, shown, offline, snoozeClock],
+  );
+  const pinnedAgents = useMemo(() => pinnedSessions(filter !== "all" ? shown : [...shown, ...offline], pins).filter((s) => !snoozedKeySet.has(agentKey(s))), [filter, shown, offline, pins, snoozedKeySet]);
   const unpinned = useMemo(() => {
-    const keys = new Set(pinnedAgents.map(agentKey));
+    const keys = new Set([...pinnedAgents.map(agentKey), ...snoozedKeySet]);
     return keys.size ? shown.filter((s) => !keys.has(agentKey(s))) : shown;
-  }, [shown, pinnedAgents]);
+  }, [shown, pinnedAgents, snoozedKeySet]);
   const chatListUnpinned = useMemo(() => [...unpinned].sort(rowOrder), [unpinned, rowOrder]);
-  const recent = useMemo(() => (filter !== "all" ? [] : offline.filter((s) => !pinnedAgents.some((p) => agentKey(p) === agentKey(s)))), [filter, offline, pinnedAgents]);
+  const recent = useMemo(() => (filter !== "all" ? [] : offline.filter((s) => !pinnedAgents.some((p) => agentKey(p) === agentKey(s))).filter((s) => !snoozedKeySet.has(agentKey(s)))), [filter, offline, pinnedAgents, snoozedKeySet]);
   const atsByMachine = useMemo(() => {
     const groups = new Map<string, Session[]>();
     if (shownGrouping !== "space" || chatList) return groups;
@@ -1125,13 +1140,16 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const [renaming, setRenaming] = useState<Session | null>(null);
   const [renamingSpace, setRenamingSpace] = useState<Session | null>(null);
   const [deleting, setDeleting] = useState<Session | null>(null);
+  const [snoozing, setSnoozing] = useState<Session | null>(null);
   const archives = useStore((s) => s.features.includes(AGENT_ARCHIVES_FEATURE)) && agentsPlacement.showArchives;
   const [confirmSeen, setConfirmSeen] = useState<{ list: Session[]; release?: Session[] } | null>(null);
   const onRowMenu = useCallback<RowMenuFn>((s, anchor, at, readSource) => setRowMenu((m) => (!at && m?.anchor === anchor ? null : { s, anchor, at, readSource })), []);
   const spaceClose = useStore((s) => s.features.includes(SPACE_CLOSE_FEATURE));
   const onSpaceMenu = useCallback<SpaceMenuFn>((sp, anchor, at, fold) => setSpaceMenu((m) => (!at && m?.anchor === anchor ? null : { sp, anchor, at, fold })), []);
   const onNodeMenu = useCallback<NodeMenuFn>((node, at, header, toggle) => setNodeMenu((m) => (toggle && m?.at.anchor && m.at.anchor === at.anchor ? null : { node, at, header })), []);
+  const snoozeSidebarPlacement = projectSidebarAgents(usePublicUIPlacements(), useMedia(PHONE) ? "compact" : "regular");
   const [recentFolded, toggleRecent] = useFolded("recent", true, { holds: holdsRow(recent, activeKey), scope: AGENTS_FOLD });
+  const [snoozedFolded, toggleSnoozed] = useFolded("agents-snoozed", true, { holds: holdsRow(snoozedAgents, activeKey), scope: AGENTS_FOLD });
   const [pinnedFolded, togglePinned] = useFolded("agents-pinned", false, { holds: holdsRow(pinnedAgents, activeKey), scope: AGENTS_FOLD });
   const [launchesFolded, toggleLaunches] = useFolded("agents-launching", false, { holds: launches.some((l) => activeKey === sessionRowKey(l.machineId, l.id)), scope: AGENTS_FOLD });
   const [showAllRecent, setShowAllRecent] = useState(false);
@@ -1153,8 +1171,6 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const [linkTargetSession, setLinkTargetSession] = useState<Session | undefined>();
   const [linkTargetSpace, setLinkTargetSpace] = useState<LinkTargetSpace | undefined>();
   const closeLinkSession = useCallback(() => setLinkTargetSession(undefined), []);
-  const [moveTargetSession, setMoveTargetSession] = useState<Session | undefined>();
-  const closeMoveSession = useCallback(() => setMoveTargetSession(undefined), []);
   const closeLinkSpace = useCallback(() => setLinkTargetSpace(undefined), []);
   const closeMarkSeen = useCallback(() => setConfirmSeen(null), []);
   const clearKept = useCallback(() => setKept(new Set()), []);
@@ -1404,6 +1420,19 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
                 {recentRows}
               </Section>
             )}
+            {snoozeSidebarPlacement.showSnoozed && snoozedAgents.length > 0 && (
+              <SnoozedAgentsSection
+                data-ui-placement={NAV_SIDEBAR_AGENTS_SNOOZED}
+                sessions={snoozedAgents}
+                folded={snoozedFolded}
+                onToggle={toggleSnoozed}
+                activeKey={activeKey}
+                reg={reg}
+                hover={hover}
+                go={go}
+                onRowMenu={onRowMenu}
+              />
+            )}
           </div>
         </FoldScope.Provider>
       </SidebarGroup>
@@ -1413,7 +1442,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
           onClose={() => { setRowMenu(null); setSpaceMenu(null); setNodeMenu(null); }}
         />
       )}
-      {rowMenu && !snapshot && <AgentRowMenu s={rowMenu.s} readSource={rowMenu.readSource} anchor={rowMenu.anchor} at={rowMenu.at} onClose={() => setRowMenu(null)} onRename={setRenaming} onDelete={setDeleting} onLinkTodo={setLinkTargetSession} onMoveToDirection={setMoveTargetSession} onSelectRow={sel.enter} />}
+      {rowMenu && !snapshot && <AgentRowMenu s={rowMenu.s} readSource={rowMenu.readSource} anchor={rowMenu.anchor} at={rowMenu.at} onClose={() => setRowMenu(null)} onRename={setRenaming} onDelete={setDeleting} onCustomSnooze={setSnoozing} onLinkTodo={setLinkTargetSession} onSelectRow={sel.enter} />}
       {spaceMenu && !snapshot && (
         <SpaceMenu
           sp={spaceMenu.sp}
@@ -1431,10 +1460,10 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
       {renaming && <RenameDialog open session={renaming} onClose={() => setRenaming(null)} />}
       {renamingSpace && <RenameSpaceDialog open session={renamingSpace} onClose={() => setRenamingSpace(null)} />}
       {deleting && <DeleteSessionDialog open session={deleting} machineName={machineWithHub(deleting.machine_id, machines)} onClose={() => setDeleting(null)} />}
+      {snoozing && <SnoozeSessionDialog open session={snoozing} onClose={() => setSnoozing(null)} />}
       <MarkSeenDialog list={confirmSeen?.list ?? null} release={confirmSeen?.release} onClose={closeMarkSeen} onDone={clearKept} />
       <LinkTodoDialog open={Boolean(linkTargetSession)} session={linkTargetSession} onClose={closeLinkSession} />
       <LinkTodoDialog open={Boolean(linkTargetSpace)} space={linkTargetSpace} onClose={closeLinkSpace} />
-      <MoveToDirectionDialog open={Boolean(moveTargetSession)} session={moveTargetSession} onClose={closeMoveSession} />
       </>)}
       </AgentSelectionScope>
     </div>

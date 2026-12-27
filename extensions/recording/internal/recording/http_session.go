@@ -490,8 +490,20 @@ func liveSegmentsOf(l docwriter.Live) []livealgo.Segment {
 	return out
 }
 
-func (a *recordingAPI) awaitHeard(ctx context.Context, id string, ask docwriter.LiveAsk) (livealgo.Segment, []docwriter.LiveSegment, error) {
+func (a *recordingAPI) awaitHeard(ctx context.Context, id string, ask docwriter.LiveAsk, state *docwriter.RecordingState) (livealgo.Segment, []docwriter.LiveSegment, error) {
 	deadline := time.Now().Add(a.app.askLiveWaitOr())
+	if state.HubTranscribed && ask.At != nil && a.app.capture != nil {
+		ask.LiveNext = nil // the phone counts its own lines; the hub's are waited for by when they were said
+		for !a.app.capture.HeardTo(ctx, id, *ask.At) && time.Now().Before(deadline) {
+			t := time.NewTimer(a.app.askLivePollOr())
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return livealgo.Segment{}, nil, ctx.Err()
+			case <-t.C:
+			}
+		}
+	}
 	for {
 		live, err := a.app.readLiveDoc(ctx, id)
 		if err != nil {
@@ -569,7 +581,8 @@ func (a *runtimeApp) roomForAsk(ctx context.Context, id string) (state *docwrite
 			return nil, nil, ""
 		case livealgo.RoomReady:
 			free, busy, ok := a.takeRoom(id)
-			if held = busy; !ok {
+			if !ok {
+				held = busy // another's; this question's own place is given back below, and the interval waited
 				break
 			}
 			at := roomMeeting{id: id, room: *state.Room}
@@ -579,6 +592,10 @@ func (a *runtimeApp) roomForAsk(ctx context.Context, id string) (state *docwrite
 				return nil, nil, ""
 			}
 			if _, compacting := compactionSeen(state.Room.Lean, st, 0, a.roomClock()); st.State == sessionport.RoomIdle && !compacting {
+				if a.withdrawPhotos(ctx, at) {
+					free()
+					break // its turn first: the answer must not use what was deleted
+				}
 				return state, free, ""
 			}
 			free()
@@ -609,7 +626,7 @@ func (a *recordingAPI) askInRoom(ctx context.Context, id string, ask docwriter.L
 	text, source := ask.Question, ""
 	var heard []docwriter.LiveSegment
 	if ask.QuestionSource == "heard" {
-		_, h, err := a.awaitHeard(ctx, id, ask)
+		_, h, err := a.awaitHeard(ctx, id, ask, state)
 		if err != nil || len(h) == 0 || ask.At == nil {
 			return failedAsk(ask, meetingroom.AskErrorNothingHeard)
 		}
@@ -743,7 +760,7 @@ func (a *recordingAPI) answerAskFromMaterial(ctx context.Context, id string, ask
 	question := ask.Question
 	var heard []docwriter.LiveSegment
 	if ask.QuestionSource == "heard" {
-		_, h, err := a.awaitHeard(ctx, id, ask)
+		_, h, err := a.awaitHeard(ctx, id, ask, state)
 		if err != nil {
 			return failedAsk(ask, meetingroom.AskErrorModelError)
 		}
@@ -1516,10 +1533,16 @@ func (a *recordingAPI) handleAttendance(w http.ResponseWriter, r *http.Request) 
 	}
 	a.app.publishLiveEvent(id, []string{"room"}, revs)
 	a.app.kickRoom(id)
-	writeJSON(w, http.StatusOK, struct {
-		Attendance string `json:"attendance"`
-		CanSpeak   bool   `json:"can_speak"`
-	}{Attendance: attendance, CanSpeak: false})
+	response := struct {
+		Attendance       string `json:"attendance"`
+		CanSpeak         bool   `json:"can_speak"`
+		SpeakUnavailable string `json:"speak_unavailable,omitempty"`
+	}{Attendance: attendance}
+	if a.app.capture != nil {
+		response.CanSpeak, response.SpeakUnavailable, _ = a.app.capture.Speech(id)
+		a.app.capture.TellAttendance(id, attendance)
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (a *runtimeApp) afterMeetingEnded(id string) {

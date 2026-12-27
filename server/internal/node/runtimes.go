@@ -24,6 +24,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec/remotedriver"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -191,6 +192,7 @@ type runtimeConn struct {
 	// drop ends the connection (RuntimeHost.serve's); nil in tests that make connections by hand.
 	drop        func()
 	hello       runtimeHello
+	driverHello remotedriver.NodeHello    // hello with this connection's own driver, set with it under runtimeRegistry.mu and mu
 	toolLists   nodeassistant.ListedTools // what its conversations' MCP servers advertise (mcp_tools_changes.go)
 	ready       bool                      // runtime.hello arrived
 	sessions    []proto.Session           // its last runtime.sessions
@@ -252,7 +254,7 @@ type runtimeConn struct {
 	// workspacesSaid marks that it said them, so a workspace missing now is gone.
 	workspaces     []runtimeWorkspace
 	workspacesSaid bool
-	// pools are its worker pools as its last runtime.pools said (runtime_pools.go).
+	// pools are its worker pools as its last runtime.pools said (runtimeunlisted.go).
 	pools []runtimereg.PoolReport
 	// daemon is its id in daemons.json when the node dialed it (daemons.go), "" for a socket runtime.
 	daemon string

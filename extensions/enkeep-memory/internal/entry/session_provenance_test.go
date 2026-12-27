@@ -174,4 +174,26 @@ func TestUnifiedEvidenceSessionProvenanceM4M5(t *testing.T) {
 			t.Fatalf("R2-M4 (%s): SceneTypeOfEvidenceWithHint = %q, want empty", name, sc)
 		}
 	}
+
+	// Meta-dev self-correction exception must still reject all Persona relay/notice signals
+	// shared via isPersonaDispatchedHint (FirstMsgOrigin="notice", FirstMsgRelay="persona"|"persona_strong").
+	metaCorr := Evidence{
+		Source: SrcAgent, Ref: "agents/host-a/ses-meta-corr", Day: "2026-12-20",
+		Who: WhoSelf, Role: "user", SessionClass: SessionMetaDev,
+		Authority: AuthDirectSelfCorrection, Quote: "Explicit user correction in meta dev",
+	}
+	if IsUntrustedAgentEvidenceWithHint(metaCorr, SessionQuoteHint{SessionClass: SessionMetaDev}) {
+		t.Fatal("plain meta_dev AuthDirectSelfCorrection without Persona dispatch markers should remain trusted")
+	}
+	for name, hint := range map[string]SessionQuoteHint{
+		"by_persona":           {SessionClass: SessionMetaDev, ByPersona: true},
+		"first_msg_notice":     {SessionClass: SessionMetaDev, FirstMsgOrigin: "notice"},
+		"first_msg_notice_cap": {SessionClass: SessionMetaDev, FirstMsgOrigin: " NOTICE "},
+		"relay_persona":        {SessionClass: SessionMetaDev, FirstMsgRelay: "persona"},
+		"relay_persona_strong": {SessionClass: SessionMetaDev, FirstMsgRelay: "persona_strong"},
+	} {
+		if !IsUntrustedAgentEvidenceWithHint(metaCorr, hint) {
+			t.Fatalf("meta_dev relay (%s): AuthDirectSelfCorrection must be rejected as untrusted", name)
+		}
+	}
 }

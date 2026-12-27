@@ -261,6 +261,7 @@ const CORE_REGION_CLASSIFICATION: Record<
     displayOnly: [
       "core/navigation.sidebar-agents-section",
       "core/navigation.sidebar-agents-counts",
+      "core/navigation.sidebar-agents-snoozed",
     ],
     deferred: [],
   },
@@ -291,6 +292,7 @@ const CORE_REGION_CLASSIFICATION: Record<
       "core/agents.row-select",
       "core/agents.row-rename",
       "core/agents.row-mute",
+      "core/agents.row-snooze",
       "core/agents.row-hand-off",
       "core/agents.row-link-todo",
       "core/agents.row-unlink-todo",
@@ -425,7 +427,7 @@ describe("UI placement usage coverage derived from WEB_UI_PLACEMENT_REGISTRY", (
     const mappedRendered = items.filter((item) => item.key in AGENT_ROW_MENU_KEY_TO_ID);
     expect(mappedRendered.length).toBeGreaterThanOrEqual(5);
 
-    for (const key of ["pin", "rename", "mute", "move-to-direction", "cwd"] as const) {
+    for (const key of ["pin", "rename", "mute", "cwd"] as const) {
       const item = items.find((entry) => entry.key === key);
       expect(item, `expected rendered AgentRowMenu item ${key}`).toBeDefined();
       seen.length = 0;

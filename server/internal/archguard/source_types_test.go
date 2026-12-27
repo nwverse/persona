@@ -62,18 +62,26 @@ func listPackages(dir string, pkgs []string) (map[string]listedPkg, error) {
 	return listed, nil
 }
 
-// sourceTypes are the packages this process has type-checked so far: each once, whichever guard asks first.
+// sourceTypes are the packages this process has type-checked so far. The type-only map keeps stable package
+// objects for callers that do not read syntax. A separate map holds complete syntax checks for dependency
+// closures, so upgrading one package never mixes two generations of the same package in one importer.
 var sourceTypes = sourceLoader{}
 
 type sourceLoader struct {
-	mu   sync.Mutex
-	pkgs map[string]*sourcePkg
+	mu         sync.Mutex
+	fset       *token.FileSet
+	pkgs       map[string]*sourcePkg
+	syntaxPkgs map[string]*sourcePkg
 }
 
 type sourcePkg struct {
 	done  chan struct{} // closed once types or err is set
 	types *types.Package
 	err   error
+	// The syntax of one of this repository's own packages and what go/types says of it, for the rules that read code
+	// (typedCheck); nil when load was told to leave them out.
+	files []*ast.File
+	info  *types.Info
 }
 
 // errImportsBroken is the error of a package that is fine itself, as far as anybody can tell.
@@ -81,26 +89,55 @@ var errImportsBroken = errors.New("it imports a package that does not type-check
 
 // load type-checks the listed packages and returns an importer of them. It fails, naming the packages, when any of them
 // does not type-check: a guard must not judge by half the types.
-func (l *sourceLoader) load(listed map[string]listedPkg) (types.Importer, error) {
+//
+// It keeps the syntax of this repository's packages too, of all of them when judged is nil. Those of the whole server
+// take gigabytes, so the one caller that loads it (TestDomainTyped) names in judged the packages it reads. Syntax is
+// checked in its own generation and includes the requested packages' repository dependency closure; callers that do
+// not request syntax keep using the stable type-only generation.
+func (l *sourceLoader) load(listed map[string]listedPkg, judged map[string]bool) (sourceImporter, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	pkgs := maps.Clone(l.pkgs)
-	if pkgs == nil {
-		pkgs = map[string]*sourcePkg{"unsafe": {done: make(chan struct{}), types: types.Unsafe}}
-		close(pkgs["unsafe"].done)
+	if l.fset == nil {
+		l.fset = token.NewFileSet()
 	}
-	var fresh []string
+	base := maps.Clone(l.pkgs)
+	if base == nil {
+		base = map[string]*sourcePkg{"unsafe": {done: make(chan struct{}), types: types.Unsafe}}
+		close(base["unsafe"].done)
+	}
+	syntaxPkgs := maps.Clone(l.syntaxPkgs)
+	if syntaxPkgs == nil {
+		syntaxPkgs = map[string]*sourcePkg{}
+	}
+
+	var basePending []string
 	for path := range listed {
-		if pkgs[path] == nil {
-			pkgs[path] = &sourcePkg{done: make(chan struct{})}
-			fresh = append(fresh, path)
+		if base[path] == nil {
+			base[path] = &sourcePkg{done: make(chan struct{})}
+			basePending = append(basePending, path)
 		}
 	}
-	fset, slots := token.NewFileSet(), make(chan struct{}, runtime.GOMAXPROCS(0))
+
+	wanted := map[string]bool{}
+	for path := range listed {
+		if wantsSyntax(path, judged) {
+			wanted[path] = true
+		}
+	}
+	syntaxClosure := syntaxDependencyClosure(listed, wanted)
+	var syntaxPending []string
+	for path := range syntaxClosure {
+		if syntaxPkgs[path] == nil {
+			syntaxPkgs[path] = &sourcePkg{done: make(chan struct{})}
+			syntaxPending = append(syntaxPending, path)
+		}
+	}
+
+	slots := make(chan struct{}, runtime.GOMAXPROCS(0))
 	var wg sync.WaitGroup
-	for _, path := range fresh {
+	for _, path := range basePending {
 		wg.Go(func() {
-			p, imp := pkgs[path], sourceImporter{pkgs: pkgs, renamed: listed[path].ImportMap}
+			p, imp := base[path], sourceImporter{pkgs: base, renamed: listed[path].ImportMap}
 			defer close(p.done)
 			for _, name := range listed[path].Imports {
 				if dep := imp.find(name); dep != nil {
@@ -113,28 +150,106 @@ func (l *sourceLoader) load(listed map[string]listedPkg) (types.Importer, error)
 			}
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			p.types, p.err = checkSource(fset, listed[path], imp)
+			p.types, p.files, p.err = checkSource(l.fset, listed[path], imp, nil)
+			p.files = nil
+		})
+	}
+	for _, path := range syntaxPending {
+		wg.Go(func() {
+			p, imp := syntaxPkgs[path], sourceImporter{
+				pkgs:     syntaxPkgs,
+				fallback: base,
+				renamed:  listed[path].ImportMap,
+			}
+			defer close(p.done)
+			for _, name := range listed[path].Imports {
+				if dep := imp.find(name); dep != nil {
+					<-dep.done
+					if dep.err != nil {
+						p.err = errImportsBroken
+						return
+					}
+				}
+			}
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			p.info = newTypesInfo()
+			p.types, p.files, p.err = checkSource(l.fset, listed[path], imp, p.info)
 		})
 	}
 	wg.Wait()
-	l.pkgs = pkgs
+
+	l.pkgs = base
+	if len(wanted) > 0 {
+		l.syntaxPkgs = syntaxPkgs
+	}
+
+	view := base
+	if len(wanted) > 0 {
+		view = maps.Clone(base)
+		for path := range syntaxClosure {
+			view[path] = syntaxPkgs[path]
+		}
+	}
 	var broken []error
 	importers := 0
 	for _, path := range slices.Sorted(maps.Keys(listed)) {
-		if err := pkgs[path].err; errors.Is(err, errImportsBroken) {
+		if err := view[path].err; errors.Is(err, errImportsBroken) {
 			importers++
 		} else if err != nil {
 			broken = append(broken, fmt.Errorf("%s does not type-check: %w", path, err))
 		}
 	}
 	if len(broken) > 0 {
-		return nil, fmt.Errorf("%w\n(%d packages import them)", errors.Join(broken...), importers)
+		return sourceImporter{}, fmt.Errorf("%w\n(%d packages import them)", errors.Join(broken...), importers)
 	}
-	return sourceImporter{pkgs: pkgs}, nil
+	return sourceImporter{pkgs: view}, nil
 }
 
-// checkSource type-checks one package. Its error holds everything found wrong.
-func checkSource(fset *token.FileSet, p listedPkg, imp types.Importer) (*types.Package, error) {
+// syntaxDependencyClosure returns the repository packages reached from the packages whose syntax was requested.
+func syntaxDependencyClosure(listed map[string]listedPkg, wanted map[string]bool) map[string]bool {
+	closure := map[string]bool{}
+	var walk func(string)
+	walk = func(path string) {
+		if closure[path] || !strings.HasPrefix(path, repoModules) {
+			return
+		}
+		p, ok := listed[path]
+		if !ok {
+			return
+		}
+		closure[path] = true
+		for _, name := range p.Imports {
+			if to, ok := p.ImportMap[name]; ok {
+				name = to
+			}
+			walk(name)
+		}
+	}
+	for path := range wanted {
+		walk(path)
+	}
+	return closure
+}
+
+// wantsSyntax reports whether the current request keeps the parsed syntax of a repository package.
+func wantsSyntax(path string, judged map[string]bool) bool {
+	return strings.HasPrefix(path, repoModules) && (judged == nil || judged[path])
+}
+
+// newTypesInfo is what the typed rules read of a package's code.
+func newTypesInfo() *types.Info {
+	return &types.Info{
+		Types:     map[ast.Expr]types.TypeAndValue{},
+		Defs:      map[*ast.Ident]types.Object{},
+		Uses:      map[*ast.Ident]types.Object{},
+		Instances: map[*ast.Ident]types.Instance{},
+	}
+}
+
+// checkSource type-checks one package, filling info unless it is nil, and returns its syntax as well. Its error holds
+// everything found wrong.
+func checkSource(fset *token.FileSet, p listedPkg, imp types.Importer, info *types.Info) (*types.Package, []*ast.File, error) {
 	var files []*ast.File
 	var wrong []error
 	for _, name := range p.GoFiles {
@@ -147,31 +262,35 @@ func checkSource(fset *token.FileSet, p listedPkg, imp types.Importer) (*types.P
 	}
 	conf := types.Config{
 		Importer:         imp,
-		IgnoreFuncBodies: !strings.HasPrefix(p.ImportPath, repoModules),
+		IgnoreFuncBodies: info == nil && !strings.HasPrefix(p.ImportPath, repoModules),
 		Sizes:            types.SizesFor("gc", runtime.GOARCH),
 		Error:            func(err error) { wrong = append(wrong, err) },
 	}
 	if p.Module != nil && p.Module.GoVersion != "" {
 		conf.GoVersion = "go" + p.Module.GoVersion
 	}
-	pkg, err := conf.Check(p.ImportPath, fset, files, nil)
+	pkg, err := conf.Check(p.ImportPath, fset, files, info)
 	if err != nil && len(wrong) == 0 {
 		wrong = append(wrong, err)
 	}
-	return pkg, errors.Join(wrong...)
+	return pkg, files, errors.Join(wrong...)
 }
 
 // sourceImporter imports what a sourceLoader has loaded. renamed is go list's ImportMap of the importing package.
 type sourceImporter struct {
-	pkgs    map[string]*sourcePkg
-	renamed map[string]string
+	pkgs     map[string]*sourcePkg
+	fallback map[string]*sourcePkg
+	renamed  map[string]string
 }
 
 func (i sourceImporter) find(path string) *sourcePkg {
 	if to, ok := i.renamed[path]; ok {
 		path = to
 	}
-	return i.pkgs[path]
+	if p := i.pkgs[path]; p != nil {
+		return p
+	}
+	return i.fallback[path]
 }
 
 func (i sourceImporter) Import(path string) (*types.Package, error) {
@@ -217,14 +336,14 @@ func TestSourceTypesRefuseWhatDoesNotCompile(t *testing.T) {
 			}
 			var l sourceLoader
 			for range 2 {
-				imp, err := l.load(listed)
+				imp, err := l.load(listed, nil)
 				if c.want == "" {
 					if err != nil {
 						t.Fatal(err)
 					}
 					continue
 				}
-				if err == nil || !strings.Contains(err.Error(), c.want) || imp != nil {
+				if err == nil || !strings.Contains(err.Error(), c.want) || imp.pkgs != nil {
 					t.Fatalf("load = %v, %v; want an error with %q and no types", imp, err, c.want)
 				}
 			}

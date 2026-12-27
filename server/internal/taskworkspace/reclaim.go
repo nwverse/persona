@@ -10,19 +10,22 @@ import (
 
 type Retention = assistantwire.WorkspaceRetention
 type RetentionSetting = assistantwire.WorkspaceRetentionSetting
+type ReclaimPolicySetting = assistantwire.WorkspaceReclaimPolicySetting
+type PolicyPatch = assistantwire.WorkspacePolicyPatch
 type ReclaimWindow = assistantwire.WorkspaceReclaimWindow
 type MergeProof = repositorywire.WorkspaceMergeProof
 type ReclaimClaim = repositorywire.WorkspaceReclaimClaim
 type ReclaimRequest = repositorywire.WorkspaceReclaimRequest
 
 const (
-	RetentionOff          = assistantwire.WorkspaceRetentionOff
-	RetentionImmediate    = assistantwire.WorkspaceRetentionImmediate
-	RetentionSettingKey   = assistantwire.WorkspaceRetentionSettingKey
-	MaxRetentionHours     = assistantwire.MaxWorkspaceRetentionHours
-	ReclaimMethod         = "reclaim"
-	ReclaimPreviewMethod  = "reclaim-preview"
-	ReclaimSelectedMethod = "reclaim-selected"
+	RetentionOff            = assistantwire.WorkspaceRetentionOff
+	RetentionImmediate      = assistantwire.WorkspaceRetentionImmediate
+	RetentionSettingKey     = assistantwire.WorkspaceRetentionSettingKey
+	ReclaimPolicySettingKey = assistantwire.WorkspaceReclaimPolicySettingKey
+	MaxRetentionHours       = assistantwire.MaxWorkspaceRetentionHours
+	ReclaimMethod           = "reclaim"
+	ReclaimPreviewMethod    = "reclaim-preview"
+	ReclaimSelectedMethod   = "reclaim-selected"
 )
 
 func RetentionFromLegacy(hours *int) Retention {
@@ -81,7 +84,9 @@ const (
 
 func (r Record) ReclaimPaused(closed time.Time) bool {
 	f := r.ReclaimFailures
-	return r.ReclaimClaim == nil && f != nil && f.ClosedAt.Equal(closed) && f.DeadLetter
+	// Drift-busy refusals carry a receipt fingerprint and stay on capped slow
+	// probes rather than dead-lettering, including records persisted before this change.
+	return r.ReclaimClaim == nil && f != nil && f.ClosedAt.Equal(closed) && f.DeadLetter && f.Fingerprint == ""
 }
 
 // ReclaimDeferred reports whether automatic reclaim is paused or backed off for
@@ -189,13 +194,14 @@ type selectionReceipt struct {
 // can release the fence, while permanent pre-claim inspection failures still
 // consume the automatic retry budget so dead worktrees stop retrying hourly.
 func (r *Record) ApplyReclaimReply(closed time.Time, reply Record) {
-	r.ApplyReclaimReplyAt(closed, time.Time{}, reply, false)
+	r.ApplyReclaimReplyAt(closed, time.Time{}, reply, false, false)
 }
 
 // ApplyReclaimReplyAt records an automatic reclaim outcome using now for
-// backoff scheduling and inspectDrift to identify a missing/drifted checkout
-// that repeatedly refused with an unchanged worktree_in_use receipt.
-func (r *Record) ApplyReclaimReplyAt(closed, now time.Time, reply Record, inspectDrift bool) {
+// backoff scheduling, inspected to indicate whether pre-claim inspection ran
+// in this pass, and inspectDrift to identify a missing/drifted checkout that
+// repeatedly refused with an unchanged worktree_in_use receipt.
+func (r *Record) ApplyReclaimReplyAt(closed, now time.Time, reply Record, inspected, inspectDrift bool) {
 	r.ReclaimError = reply.Error
 	if r.ReclaimClaim != nil && reply.ReclaimAttempt == ClaimAttempt(*r) &&
 		reply.OperationID == r.OperationID && reply.NodeOperationID == r.OperationID && reply.WorkspaceID == r.WorkspaceID &&
@@ -227,22 +233,22 @@ func (r *Record) ApplyReclaimReplyAt(closed, now time.Time, reply Record, inspec
 		r.NodeOperationID, r.ReclaimClaim = reply.NodeOperationID, nil
 		r.Revision++
 		if !selected || r.ReclaimError == nil {
-			r.trackReclaimResultAt(closed, now, &reply, inspectDrift)
+			r.trackReclaimResultAt(closed, now, &reply, inspected, inspectDrift)
 		}
 		return
 	}
 	if r.ReclaimClaim == nil && r.ReclaimError != nil {
-		r.trackReclaimResultAt(closed, now, nil, false)
+		r.trackReclaimResultAt(closed, now, nil, false, false)
 	}
 }
 
 // trackReclaimResult runs only for a matching Node acknowledgement. A
 // temporary refusal or an unknown code must never disable future sweeps.
 func (r *Record) trackReclaimResult(closed time.Time) {
-	r.trackReclaimResultAt(closed, time.Time{}, nil, false)
+	r.trackReclaimResultAt(closed, time.Time{}, nil, false, false)
 }
 
-func (r *Record) trackReclaimResultAt(closed, now time.Time, reply *Record, inspectDrift bool) {
+func (r *Record) trackReclaimResultAt(closed, now time.Time, reply *Record, inspected, inspectDrift bool) {
 	if r.ReclaimClaim != nil {
 		return
 	}
@@ -251,20 +257,29 @@ func (r *Record) trackReclaimResultAt(closed, now time.Time, reply *Record, insp
 		return
 	}
 	if r.ReclaimError.Code == "worktree_in_use" {
-		if !inspectDrift || reply == nil {
-			if reply != nil && r.ReclaimFailures != nil && r.ReclaimFailures.Fingerprint != "" {
+		if reply == nil {
+			return
+		}
+		if inspected && !inspectDrift {
+			if r.ReclaimFailures != nil && r.ReclaimFailures.Fingerprint != "" {
 				r.ReclaimFailures = nil
 			}
 			return
 		}
-		fp := r.driftBusyFingerprint(*reply)
 		f := r.ReclaimFailures
-		if f == nil || !f.ClosedAt.Equal(closed) || f.Fingerprint != fp {
+		priorDrift := f != nil && f.ClosedAt.Equal(closed) && f.Fingerprint != ""
+		if !inspected && !priorDrift {
+			return
+		}
+		fp := r.driftBusyFingerprint(*reply)
+		if !priorDrift || f.Fingerprint != fp {
 			f = &reclaimFailures{ClosedAt: closed, Fingerprint: fp}
 		}
-		f.Count++
-		f.DeadLetter = f.Count >= reclaimFailureLimit
-		if f.DeadLetter || now.IsZero() {
+		f.DeadLetter = false
+		if f.Count < reclaimFailureLimit {
+			f.Count++
+		}
+		if now.IsZero() {
 			f.NextAttemptAt = time.Time{}
 		} else {
 			f.NextAttemptAt = now.UTC().Add(reclaimDriftBusyBackoff(f.Count))
@@ -289,7 +304,8 @@ func (r *Record) trackReclaimResultAt(closed, now time.Time, reply *Record, insp
 			return
 		}
 	default:
-		if reply != nil && r.ReclaimFailures != nil && r.ReclaimFailures.Fingerprint != "" {
+		if reply != nil && r.ReclaimFailures != nil && r.ReclaimFailures.Fingerprint != "" &&
+			((inspected && !inspectDrift) || r.ReclaimError.Code == "worktree_terminal_open" || r.ReclaimError.Code == "worktree_busy_process") {
 			r.ReclaimFailures = nil
 		}
 		return

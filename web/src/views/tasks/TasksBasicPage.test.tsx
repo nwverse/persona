@@ -14,6 +14,7 @@ import { chooseManager, MANAGER_HEADER, resetManagerChoice } from "../../lib/man
 import { resetRoster, setRoster } from "../../lib/managers";
 import { applyCompleteSessions, getState, patchAssistant, reset } from "../../lib/store";
 import { stateName } from "../../lib/state-labels";
+import { todoReadsChanged } from "../../lib/todo-read-changes";
 import { RESIZE_STEP } from "../../ui/ResizeHandle";
 import {
   resetTasksRailCollapsedForTest,
@@ -1012,6 +1013,94 @@ describe("TasksBasicPage", () => {
     expect(requestedCursors).toEqual([null, "page2"]);
   });
 
+  it("reclaims a push that failed after the tab was hidden without looping on a foreground refusal", async ({ onTestFinished }) => {
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    onTestFinished(() => visibility.mockRestore());
+    let reject!: (error: Error) => void;
+    let requests = 0;
+    vi.stubGlobal("fetch", vi.fn((input: string) => {
+      if (new URL(String(input), "http://hub").pathname !== "/api/v1/tasks") return json({});
+      if (++requests === 2) return new Promise<Response>((_, fail) => { reject = fail; });
+      if (requests > 3) return json({}, 403);
+      return json({ tasks: [{ id: "a", title: "Task " + requests, phase: "working", manager: "assistant",
+        updated_at: "2026-12-01T11:00:00Z" }], counts: { open: 1, closed: 0, needs_you: 0 } });
+    }));
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+    act(() => todoReadsChanged());
+    await flush();
+    visibility.mockReturnValue("hidden");
+    reject(new Error("read refused"));
+    await flush();
+    expect(requests).toBe(2);
+    expect(host.textContent).toContain("Task 1");
+    visibility.mockReturnValue("visible");
+    act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    await flush();
+    expect(host.textContent).toContain("Task 3");
+    act(() => todoReadsChanged());
+    await flush();
+    act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    await flush();
+    expect(requests).toBe(4);
+  });
+
+  it("retries a transient push failure with the same scope, then stops on unmount", async () => {
+    vi.useFakeTimers();
+    try {
+      let requests = 0;
+      vi.stubGlobal("fetch", vi.fn((input: string) => {
+        if (new URL(String(input), "http://hub").pathname !== "/api/v1/tasks") return json({});
+        requests++;
+        if (requests % 2 === 0) throw new TypeError("Failed to fetch");
+        return json({ tasks: [{ id: "a", title: "Task " + requests, phase: "working", manager: "assistant",
+          updated_at: "2026-12-01T11:00:00Z" }], counts: { open: 1, closed: 0, needs_you: 0 } });
+      }));
+      act(() => root.render(<TasksBasicPage />));
+      await flush();
+      const push = () => act(async () => {
+        todoReadsChanged();
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      await push();
+      expect(requests).toBe(2);
+      expect(host.textContent).toContain("Task 1");
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+      expect(host.textContent).toContain("Task 3");
+      await push();
+      act(() => root.render(null));
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(requests).toBe(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refreshes a paged task list from the new cursor chain after a push without changing tabs", async () => {
+    let updated = false;
+    const requests: Array<[string | null, string | null]> = [];
+    vi.stubGlobal("fetch", vi.fn((input: string, init?: RequestInit) => {
+      const url = new URL(String(input), "http://hub");
+      if (url.pathname !== "/api/v1/tasks") return json({});
+      const cursor = url.searchParams.get("cursor");
+      requests.push([cursor, new Headers(init?.headers).get("If-None-Match")]);
+      const row = { id: cursor ? "b" : "a", title: cursor ? "More" : "Review", phase: "needs_you", manager: "assistant",
+        freshness: updated ? "recheck" : "current", needs: { kind: "decision" }, updated_at: "2026-12-01T11:00:00Z" };
+      return json({ tasks: [row], counts: { open: 2, closed: 0, needs_you: 2 },
+        next_cursor: cursor ? undefined : updated ? "new" : "old" }, 200, { ETag: cursor ? '"tail"' : '"head"' });
+    }));
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+    act(() => triggerIntersection(host.querySelector('[data-testid="tasks-load-more-sentinel"]')!, true));
+    await flush();
+    expect(host.querySelectorAll('[data-needs-you="true"]')).toHaveLength(2);
+    updated = true;
+    act(() => { for (let i = 0; i < 6; i++) todoReadsChanged(); });
+    await flush();
+    expect(requests).toEqual([[null, null], ["old", null], [null, null], ["new", null]]);
+    expect(host.querySelectorAll('[data-task-row][data-needs-you="false"]')).toHaveLength(2);
+  });
+
   it("includes standalone questions on a cold visit without reusing their rows or ETag for a read-only view", async () => {
     const calls: [string | null, string | null][] = [];
     vi.stubGlobal("fetch", vi.fn((input: string, init?: RequestInit) => {
@@ -1037,6 +1126,45 @@ describe("TasksBasicPage", () => {
     await flush();
     expect(calls).toEqual([["owner_rows", null], [null, null]]);
     expect(getCachedTaskList(undefined, "active")?.counts.needs_you).toBe(0);
+  });
+
+  it("keeps the source date distinct from age and a live approval distinct from a quiet decision", async () => {
+    const checked = "2026-12-02T12:30:00Z";
+    const row = { manager: "assistant", phase: "needs_you", needs: { kind: "decision" }, updated_at: "2026-12-01T11:00:00Z",
+      freshness_checked_at: checked, freshness: "recheck", freshness_reason: "source_unknown" };
+    vi.stubGlobal("fetch", vi.fn(() => json({ tasks: [
+      { ...row, id: "old", title: "Confirm booking" },
+      { ...row, id: "quiet", title: "Pick a date", quiet: true, freshness: "current", freshness_reason: "source_valid" },
+      { ...row, id: "live", title: "Approve the plan", needs: { kind: "plan" } },
+    ] })));
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+    const result = (id: string) => host.querySelector('[data-task-row="' + id + '"]')!;
+    expect(result("old").textContent).toContain(t("assistant-decisionrow.could_not_verify"));
+    expect(result("old").querySelector("time")?.dateTime).toBe(checked);
+    expect(result("quiet").getAttribute("data-needs-you")).toBe("false");
+    expect(result("quiet").textContent).toContain(t("tasks-core.quiet_status"));
+    expect(result("quiet").textContent).toContain(t("assistant-decisionrow.still_needed"));
+    expect(result("live").getAttribute("data-needs-you")).toBe("true");
+    expect(result("live").querySelector("[data-task-decision-check]")).toBeNull();
+  });
+
+  it.each([false, true])("keeps an independent delivery approval visible alongside a later outcome (owner hold: %s)", async (held) => {
+    const manager = "team-mgr", checked = "2026-12-02T10:30:00Z";
+    const detail = makeRichDetail({ images: [], start_error: "", needs: { kind: "decision" }, freshness: "recheck",
+      delivery: { state: "pr", unblock: held ? "user" : "supervisor" },
+      freshness_reason: "source_superseded", freshness_checked_at: checked });
+    chooseManager(manager);
+    vi.stubGlobal("fetch", vi.fn((input: string) => json(/\/(timeline|rounds)/.test(String(input)) ? { events: [], rounds: [] } : detail)));
+    act(() => root.render(<TaskDetailView taskId={detail.task.id} manager={manager} />));
+    await flush();
+    expect(host.querySelector("[data-task-decision-check]")?.textContent).toContain(t("assistant-decisionrow.newer_outcome"));
+    expect(host.querySelector("[data-task-decision-check] time")?.getAttribute("datetime")).toBe(checked);
+    const glance = host.querySelector('[data-testid="task-glance-status"]')!;
+    expect(glance.textContent === t("tasks-core.recheck")).toBe(!held);
+    const question = host.querySelector('[data-testid="task-ask-card"]')!;
+    expect(question.getAttribute("data-emphasis")).toBe(held ? "attention" : null);
+    expect(question.textContent).toContain(t(held ? "tasks-core.section_ask" : "tasks-core.recheck"));
   });
 
   it.each([undefined, 0, 2])("keeps the Requests total separate from the attention hint with a scoped count of %s", async (n) => {

@@ -102,6 +102,25 @@ function useCheckpointsOnRequest(key: string | undefined, ask: boolean): void {
   }, [key, ask]);
 }
 
+/** Hands a stale legacy code-rewind confirmation popover over to the checkpoint diff preview dialog once checkpoints arrive. */
+function useHandoffStaleRewindPopover(
+  active: boolean,
+  checkpoint: { turn: number; changed: number } | null,
+  messageId: string | undefined,
+  text: string,
+  preview: ((messageId: string, text: string, checkpoint: { turn: number; changed: number }) => void) | undefined,
+  dismiss: () => void,
+): void {
+  const turn = checkpoint?.turn;
+  const changed = checkpoint?.changed;
+  useEffect(() => {
+    if (!active || turn === undefined || changed === undefined || !messageId || !preview) return;
+    dismiss();
+    countUse("core/message.rewind-code");
+    preview(messageId, text, { turn, changed });
+  }, [active, turn, changed, messageId, text, preview, dismiss]);
+}
+
 export function placeSideBar(row: HTMLElement, bar: HTMLElement, setBelow: (below: boolean) => void): void {
   if (!row.isConnected || !bar.isConnected) return;
   const gap = 0.375 * (parseFloat(getComputedStyle(document.documentElement).fontSize) || 16);
@@ -251,6 +270,7 @@ export function rewindActions(
     /** Git could not read this chat's checkpoints, so the code choice says so instead of offering one (#36558). */
     checkpointsUnreadable?: boolean;
     checkpointKey?: string;
+    checkpointPreview?: (messageId: string, text: string, checkpoint: { turn: number; changed: number }) => void;
     checkpointFork?: (turn: number) => void;
     run: Rewind["run"];
     /** The conversation goes back to any point: the row opens the confirmation itself, which has the one choice there is. */
@@ -265,6 +285,7 @@ export function rewindActions(
   const blockText = rewind.block ? rewindBlockReasonText(rewind.block) : "";
   const canCode = rewind.code !== false && !rewind.assistant;
   const checkpoint = canCode ? rewind.checkpoint : undefined;
+  const previewDialog = Boolean(checkpoint && rewind.checkpointPreview);
   const codeChoice =
     // restores files and conversation from the rewind submenu
     {
@@ -278,10 +299,18 @@ export function rewindActions(
           ? { detail: t("rewind.checkpoints_unreadable") }
           : {}),
     danger: true,
-    confirm: checkpoint ? t("rewind.confirm_checkpoint_code") : t("rewind.confirm_code"),
-    inline: true,
+    ...(previewDialog
+      ? {}
+      : {
+          confirm: checkpoint ? t("rewind.confirm_checkpoint_code") : t("rewind.confirm_code"),
+          inline: true,
+        }),
     onSelect: () => {
       if (!checkpoint) return go("code_and_conversation")();
+      if (rewind.checkpointPreview) {
+        rewind.checkpointPreview(messageId, text, checkpoint);
+        return;
+      }
       if (rewind.checkpointKey) chooseCheckpointTurn(rewind.checkpointKey, checkpoint.turn);
       return rewind.run(messageId, text, "code_and_conversation");
     },
@@ -612,7 +641,7 @@ export function MessageMenu({ reactionPicker, anchor, onClose, primary: actions,
         allowImageOnly: Boolean(rewind.open || (imageOnly && rewind.editInPlace)),
         checkpoint: messageId && chat?.draftKey ? checkpointInSession(chat.draftKey, messageId) : null,
         checkpointsUnreadable: Boolean(chat?.draftKey && checkpointsUnreadable(chat.draftKey)),
-        checkpointKey: chat?.draftKey, checkpointFork: rewind.checkpointFork, run: rewind.run, open: rewind.open,
+        checkpointKey: chat?.draftKey, checkpointPreview: rewind.checkpointPreview, checkpointFork: rewind.checkpointFork, run: rewind.run, open: rewind.open,
       },
     )[0];
     const rewindChildPlacement = (key: string): MessageFooterEntryID | undefined =>
@@ -668,7 +697,7 @@ export function MessageMenu({ reactionPicker, anchor, onClose, primary: actions,
       ...rewindActions(rewindId, rewindText, rewind && { block: rewindBlock, code: rewind.code, assistant: rewind.assistant ?? chat?.assistant, allowImageOnly: Boolean(rewind.open || (imageOnly && rewind.editInPlace)),
         checkpoint: messageId && chat?.draftKey ? checkpointInSession(chat.draftKey, messageId) : null,
         checkpointsUnreadable: Boolean(chat?.draftKey && checkpointsUnreadable(chat.draftKey)),
-        checkpointKey: chat?.draftKey, checkpointFork: rewind.checkpointFork, run: rewind.run, open: rewind.open }),
+        checkpointKey: chat?.draftKey, checkpointPreview: rewind.checkpointPreview, checkpointFork: rewind.checkpointFork, run: rewind.run, open: rewind.open }),
       ...saveActions,
       ...delActions,
     ];
@@ -750,8 +779,13 @@ export function SideBarExtraButton({
   const rewindBlockText = rewindBlock ? rewindBlockReasonText(rewindBlock) : "";
   const canRewindText = Boolean(messageId && rewind && (rewindText.trim() || (imageOnly && rewind.editInPlace)));
   const canRewindCode = Boolean(canRewindText && rewind && rewind.code !== false && !(rewind.assistant ?? chat?.assistant));
-  useCheckpointsOnRequest(chat?.draftKey, id === "core/message.rewind-fork" && Boolean(canRewindText && rewind?.checkpointFork));
+  useCheckpointsOnRequest(chat?.draftKey, (id === "core/message.rewind-fork" && Boolean(canRewindText && rewind?.checkpointFork)) || (id === "core/message.rewind-code" && Boolean(canRewindCode && rewind?.checkpointPreview)));
   const [confirmAnchor, setConfirmAnchor] = useState<HTMLElement | null>(null);
+  const dismissConfirm = useRef(() => setConfirmAnchor(null)).current;
+  const rewindCodeCheckpoint = id === "core/message.rewind-code" && canRewindCode && messageId && chat?.draftKey
+    ? checkpointInSession(chat.draftKey, messageId)
+    : null;
+  useHandoffStaleRewindPopover(Boolean(confirmAnchor), rewindCodeCheckpoint, messageId, rewindText, rawRewind?.checkpointPreview, dismissConfirm);
 
   if (id === "core/message.pin") {
     if (!pinControl) return null;
@@ -834,19 +868,28 @@ export function SideBarExtraButton({
   }
   if (id === "core/message.rewind-code") {
     if (!canRewindCode || !rewind || !messageId) return null;
-    const label = t("rewind.code_and_conversation");
+    const checkpoint = rewindCodeCheckpoint;
+    const usesDialog = Boolean(checkpoint && rewind.checkpointPreview);
+    const label = checkpoint ? t("rewind.code_checkpoint_and_conversation") : t("rewind.code_and_conversation");
     return (
       <>
-        {/* projected code-rewind shortcut with confirmation popover */}
+        {/* projected code-rewind shortcut with confirmation dialog or popover */}
         <button
           type="button"
           data-ui-placement={id}
           aria-label={label}
           title={rewindBlockText || label}
-          aria-haspopup="menu"
-          aria-expanded={Boolean(confirmAnchor)}
+          aria-haspopup={usesDialog ? "dialog" : "menu"}
+          aria-expanded={usesDialog ? undefined : Boolean(confirmAnchor)}
           disabled={Boolean(rewindBlockText)}
-          onClick={(e) => setConfirmAnchor(confirmAnchor ? null : e.currentTarget)}
+          onClick={(e) => {
+            if (checkpoint && rewind.checkpointPreview) {
+              countUse("core/message.rewind-code");
+              rewind.checkpointPreview(messageId, rewindText, checkpoint);
+              return;
+            }
+            setConfirmAnchor(confirmAnchor ? null : e.currentTarget);
+          }}
           className="flex size-6 items-center justify-center rounded-chip text-ink-3 transition-colors hover:bg-hover-2 hover:text-red disabled:opacity-50"
         >
           <Icon name="undo" size={14} />

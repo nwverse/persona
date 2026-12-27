@@ -71,7 +71,7 @@ func marshalJSONBytePage(text string, offset, end int, total int, meta jsonByteP
 func JSONBytePage(text string, offset, maxBytes int, label, key string) string {
 	text = strings.ToValidUTF8(text, "")
 	total := len(text)
-	if maxBytes <= 0 || total == 0 || len(text) <= maxBytes {
+	if maxBytes <= 0 || total == 0 {
 		return text
 	}
 	if offset < 0 {
@@ -79,6 +79,11 @@ func JSONBytePage(text string, offset, maxBytes int, label, key string) string {
 	}
 	if offset > total {
 		offset = total
+	}
+	// A first page of a small response is returned unchanged; a continuation
+	// offset must still produce a page even when the whole value fits the cap.
+	if offset == 0 && len(text) <= maxBytes {
+		return text
 	}
 	// A caller may pass an offset that lands inside a rune; start at the next
 	// rune boundary so data itself is valid UTF-8 and offsets stay exact.
@@ -118,9 +123,11 @@ func JSONBytePage(text string, offset, maxBytes int, label, key string) string {
 				hi = mid - 1
 			}
 		}
-		// Keep the guidance only when a useful chunk still fits; otherwise the
-		// next candidate (shorter envelope) carries more payload.
-		if best-offset >= jsonBytePageMinPayload || meta == candidates[len(candidates)-1] {
+		// Keep the metadata when all remaining bytes already fit or a useful chunk fits;
+		// otherwise a shorter envelope carries more payload. When bytes remain and even the
+		// minimal envelope cannot advance past offset, fall through to "{}" instead of
+		// emitting a non-advancing incomplete page.
+		if best == total || best-offset >= jsonBytePageMinPayload || (meta == candidates[len(candidates)-1] && best > offset) {
 			return marshalJSONBytePage(text, offset, best, total, meta)
 		}
 	}

@@ -220,10 +220,14 @@ type EvidenceSessionProvenance struct {
 	Managed, Unverified, LegacyEnkeep bool
 }
 
+func isPersonaDispatchedHint(hint SessionQuoteHint) bool {
+	orig, rel := strings.ToLower(strings.TrimSpace(hint.FirstMsgOrigin)), strings.ToLower(strings.TrimSpace(hint.FirstMsgRelay))
+	return hint.ByPersona || orig == "notice" || rel == "persona" || rel == "persona_strong"
+}
+
 // ResolveEvidenceSessionProvenance is the single source of truth for managed, revoked, and unverified status.
 func ResolveEvidenceSessionProvenance(ev Evidence, hint SessionQuoteHint) EvidenceSessionProvenance {
-	orig, rel := strings.ToLower(strings.TrimSpace(hint.FirstMsgOrigin)), strings.ToLower(strings.TrimSpace(hint.FirstMsgRelay))
-	if hint.ByPersona || orig == "notice" || rel == "persona" || rel == "persona_strong" ||
+	if isPersonaDispatchedHint(hint) ||
 		isManagedSessionClass(hint.SessionClass) || ev.Authority == AuthAutomatedDispatch ||
 		(hint.SessionClass != SessionDirectHuman && isManagedSessionClass(ev.SessionClass)) {
 		cls := hint.SessionClass
