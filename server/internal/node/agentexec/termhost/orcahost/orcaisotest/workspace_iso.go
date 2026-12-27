@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/orcart"
+	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -21,7 +22,7 @@ func (o *Runtime) CheckGroupedWorktree(t *testing.T, request WorkspaceRequest, r
 			ID string `json:"id"`
 		} `json:"group"`
 	}
-	if err := o.Client.Call(ctx, orcart.CallTimeout, "projectGroup.create", map[string]any{"name": "Design"}, &created); err != nil {
+	if err := o.Client.Call(ctx, orcart.CallTimeout, "projectGroup.create", map[string]string{"name": "Design"}, &created); err != nil {
 		var rpcErr *orcart.Error
 		if errors.As(err, &rpcErr) && rpcErr.Code == "method_not_found" {
 			t.Skip("Orca does not have project groups")
@@ -32,17 +33,21 @@ func (o *Runtime) CheckGroupedWorktree(t *testing.T, request WorkspaceRequest, r
 	if !ok || created.Group.ID == "" {
 		t.Fatal("missing project or group")
 	}
-	move := map[string]any{"repo": "id:" + repo, "groupId": created.Group.ID, "order": 0}
+	move := struct {
+		Repo  string `json:"repo"`
+		Group string `json:"groupId"`
+		Order int    `json:"order"`
+	}{Repo: "id:" + repo, Group: created.Group.ID}
 	if err := o.Client.Call(ctx, orcart.CallTimeout, "projectGroup.moveProject", move, nil); err != nil {
 		t.Fatal(err)
 	}
-	result, err := request("worktree.create", map[string]any{"kind": "orca", "workspace_id": o.Space,
+	result, err := request("worktree.create", orcarttest.Params{"kind": "orca", "workspace_id": o.Space,
 		"composer": true, "name": "isolation", "branch_override": "isolation", "base_ref": "main"})
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
 	id, _ := result["workspace_id"].(string)
-	if _, err := request("worktree.rename", map[string]any{"kind": "orca", "workspace_id": id, "name": "Review"}); err != nil {
+	if _, err := request("worktree.rename", orcarttest.Params{"kind": "orca", "workspace_id": id, "name": "Review"}); err != nil {
 		t.Fatalf("rename: %v", err)
 	}
 	rows := read()
@@ -51,11 +56,11 @@ func (o *Runtime) CheckGroupedWorktree(t *testing.T, request WorkspaceRequest, r
 		child.ParentSourceID != o.Space || child.Title != "Review" || rows[o.Space].ProjectGroupID != child.ProjectGroupID {
 		t.Fatalf("grouped main and child: %+v", rows)
 	}
-	preview, err := request("worktree.delete", map[string]any{"kind": "orca", "workspace_id": id, "preview": true})
+	preview, err := request("worktree.delete", orcarttest.Params{"kind": "orca", "workspace_id": id, "preview": true})
 	if instance, _ := preview["instance_id"].(string); err != nil || instance == "" {
 		t.Fatalf("preview: %v %v", preview, err)
 	}
-	removed, err := request("worktree.delete", map[string]any{"kind": "orca", "workspace_id": id, "preview_token": preview["preview_token"]})
+	removed, err := request("worktree.delete", orcarttest.Params{"kind": "orca", "workspace_id": id, "preview_token": preview["preview_token"]})
 	if err != nil || removed["removed"] != true {
 		t.Fatalf("delete: %v %v", removed, err)
 	}

@@ -8,7 +8,7 @@ import (
 )
 
 // WorkspaceRequest invokes a node operation on the disposable checkout.
-type WorkspaceRequest func(method string, params map[string]any) (map[string]any, error)
+type WorkspaceRequest func(method string, params orcarttest.Params) (orcarttest.Params, error)
 
 // CheckProjectGroups verifies the wire catalog with identically named projects and cross-project parents.
 func CheckProjectGroups(t *testing.T, o *orcarttest.Fake, read func() map[string]proto.Workspace) {
@@ -20,16 +20,16 @@ func CheckProjectGroups(t *testing.T, o *orcarttest.Fake, read func() map[string
 	other := orcarttest.Worktree("viewer::/src/app", "/src/app", "main")
 	other["repo"], other["repoId"], other["isMainWorktree"] = "App", "viewer", true
 	o.SetWorktrees(child, other, main)
-	o.Handle("projectGroup.list", func(map[string]any) any {
-		return map[string]any{"groups": []any{
-			map[string]any{"id": "a", "name": "Tools", "tabOrder": 10},
-			map[string]any{"id": "b", "name": "Tools", "tabOrder": 1},
+	o.Handle("projectGroup.list", func(orcarttest.Params) any {
+		return orcarttest.Params{"groups": []orcarttest.Params{
+			{"id": "a", "name": "Tools", "tabOrder": 10},
+			{"id": "b", "name": "Tools", "tabOrder": 1},
 		}}
 	})
-	o.Handle("repo.list", func(map[string]any) any {
-		return map[string]any{"repos": []any{
-			map[string]any{"id": "viewer", "projectGroupId": "b"},
-			map[string]any{"id": "editor", "projectGroupId": "a"},
+	o.Handle("repo.list", func(orcarttest.Params) any {
+		return orcarttest.Params{"repos": []orcarttest.Params{
+			{"id": "viewer", "projectGroupId": "b"},
+			{"id": "editor", "projectGroupId": "a"},
 		}}
 	})
 	rows := read()
@@ -49,32 +49,32 @@ func CheckProjectGroups(t *testing.T, o *orcarttest.Fake, read func() map[string
 }
 
 // CheckWorkspaceTargets verifies that a rejected instance selector never falls back to a path.
-func CheckWorkspaceTargets(t *testing.T, o *orcarttest.Fake, main, child map[string]any, request WorkspaceRequest) {
+func CheckWorkspaceTargets(t *testing.T, o *orcarttest.Fake, main, child orcarttest.Params, request WorkspaceRequest) {
 	t.Helper()
 	id, source := child["worktreeId"], main["worktreeId"]
 	const key = "wt2:local:child-instance"
-	child["identity"] = map[string]any{"executionHostId": "local", "instanceId": "child-instance", "key": key}
+	child["identity"] = orcarttest.Params{"executionHostId": "local", "instanceId": "child-instance", "key": key}
 	o.SetWorktrees(main, child)
 	// Orca refuses because the checkout vanished between lookup and dispatch. No retry against the path.
 	for _, method := range []string{"worktree.set", "worktree.rm", "worktree.create"} {
-		o.Handle(method, func(map[string]any) any { return orcarttest.Fail{Code: "worktree_not_found"} })
+		o.Handle(method, func(orcarttest.Params) any { return orcarttest.Fail{Code: "worktree_not_found"} })
 	}
 	rename := func() error {
-		_, err := request("worktree.rename", map[string]any{"kind": "orca", "workspace_id": id, "name": "App"})
+		_, err := request("worktree.rename", orcarttest.Params{"kind": "orca", "workspace_id": id, "name": "App"})
 		return err
 	}
 	if err := rename(); err == nil {
 		t.Fatal("refused rename succeeded")
 	}
-	if _, err := request("worktree.create", map[string]any{"kind": "orca", "workspace_id": source,
+	if _, err := request("worktree.create", orcarttest.Params{"kind": "orca", "workspace_id": source,
 		"parent_workspace_id": id, "name": "new", "composer": true}); err == nil {
 		t.Fatal("created under a missing parent")
 	}
-	preview, err := request("worktree.delete", map[string]any{"kind": "orca", "workspace_id": id, "preview": true})
+	preview, err := request("worktree.delete", orcarttest.Params{"kind": "orca", "workspace_id": id, "preview": true})
 	if err != nil || preview["instance_id"] != "child-instance" || preview["host_id"] != "local" || preview["workspace_id"] != id {
 		t.Fatalf("preview: %v %v", preview, err)
 	}
-	if _, err := request("worktree.delete", map[string]any{"kind": "orca", "workspace_id": id, "preview_token": preview["preview_token"]}); err == nil {
+	if _, err := request("worktree.delete", orcarttest.Params{"kind": "orca", "workspace_id": id, "preview_token": preview["preview_token"]}); err == nil {
 		t.Fatal("refused removal succeeded")
 	}
 	for method, field := range map[string]string{"worktree.set": "worktree", "worktree.rm": "worktree", "worktree.create": "parentWorktree"} {
@@ -82,7 +82,7 @@ func CheckWorkspaceTargets(t *testing.T, o *orcarttest.Fake, main, child map[str
 			t.Errorf("%s did not target exactly one instance: %v", method, calls)
 		}
 	}
-	child["identity"] = map[string]any{"executionHostId": "ssh:remote", "instanceId": "child-instance", "key": key}
+	child["identity"] = orcarttest.Params{"executionHostId": "ssh:remote", "instanceId": "child-instance", "key": key}
 	o.SetWorktrees(main, child)
 	if err := rename(); err == nil || o.Count("worktree.set") != 1 {
 		t.Fatal("ambiguous local identity reached the runtime")
