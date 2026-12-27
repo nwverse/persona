@@ -1268,29 +1268,33 @@ struct ConversationRoleMenuItems: View {
             pinsSupported: model.conversationPinsSupported,
             orthogonal: model.conversationPinsOrthogonal
         )
-        if action.isUnpin {
+        if isPinned {
             Button {
-                Task {
-                    switch action {
-                    case .unpin: await model.unpinConversation(session.sessionID)
-                    case .legacyUnpin: await model.setDirectionLead(session.sessionID, false)
-                    case .pin, .legacyPin: break
-                    }
-                }
+                Task { await model.unpinConversation(session.sessionID) }
             } label: {
                 Label("Unpin [Conversation Pins]", systemImage: Theme.Icon.unpin)
             }
             .disabled(pending)
             .accessibilityIdentifier("conversation-menu-unpin")
+        } else if action == .legacyUnpin {
+            Button {
+                Task { await model.setDirectionLead(session.sessionID, false) }
+            } label: {
+                Label("Unpin [Conversation Pins]", systemImage: Theme.Icon.unpin)
+            }
+            .disabled(pending)
+            .accessibilityIdentifier("conversation-menu-unpin")
+        } else if action == .pin {
+            Button {
+                Task { await model.pinConversation(session.sessionID, machineID: session.machineID) }
+            } label: {
+                Label("Pin [Conversation Pins]", systemImage: Theme.Icon.pin)
+            }
+            .disabled(pending)
+            .accessibilityIdentifier("conversation-menu-pin")
         } else {
             Button {
-                Task {
-                    switch action {
-                    case .pin: await model.pinConversation(session.sessionID, machineID: session.machineID)
-                    case .legacyPin: await model.setDirectionLead(session.sessionID, true)
-                    case .unpin, .legacyUnpin: break
-                    }
-                }
+                Task { await model.setDirectionLead(session.sessionID, true) }
             } label: {
                 Label("Pin [Conversation Pins]", systemImage: Theme.Icon.pin)
             }

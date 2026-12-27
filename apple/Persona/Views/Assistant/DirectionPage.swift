@@ -367,7 +367,9 @@ private struct DirectionAddedSection: View {
     var body: some View {
         let filings = DirectionFilings.shared
         let read = page.read
-        let rows = filings.rows(read?.sessions ?? [], in: direction, group: model.hub?.group ?? "", live: false)
+        let rows = filings.shows(model)
+            ? filings.rows(read?.sessions ?? [], in: direction, group: model.hub?.group ?? "", live: false)
+            : []
         let ended = read?.endedAt != nil
         let stale = page.status == .failed && read != nil
         if read == nil {
@@ -494,7 +496,8 @@ private struct DirectionAddedRow: View {
         let title = DirectionPageLogic.title(row.session, session: session)
         let standing: DirectionPageLogic.Standing? = stale.map { .offline(since: $0) }
             ?? DirectionPageLogic.standing(row.session, live: session?.state)
-        let word = row.moving ? String(localized: "Moving… [Move To]") : standing.map(DirectionPageLogic.words)
+        let choice = standing.map(DirectionPageLogic.words)
+        let word = row.moving ? String(localized: "Moving… [Move To]") : choice
         let source = row.session.addedByOwner ? String(localized: "Added by you [Filed Session]")
                                               : String(localized: "Opened from this chat [Filed Session]")
         Button { openTodoAgentChat(row.key, in: model, push: conversationAgentPush(pushChat)) } label: {

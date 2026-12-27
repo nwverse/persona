@@ -621,7 +621,10 @@ final class AppController {
         sidebarAssistant?.supportsOrthogonalConversationPins == true
     }
 
-    var directionMarkVisible: Bool { false }
+    var directionMarkVisible: Bool {
+        // Inline direction badges are retired (#44826); keep the placement projection read without rendering badges.
+        false && SidebarConversationPlacement.directionBadge.shows(in: shellPlacements.sidebar)
+    }
 
     func secondaryPlacementValue(in region: SecondaryPlacementRegion) -> Value {
         let projection = uiPlacements.currentProjection(in: region.id)

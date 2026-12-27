@@ -488,7 +488,8 @@ struct AgentActionMenu: View, Equatable {
 
     @ViewBuilder private func row(_ item: AgentActionItem, now: @escaping () -> Session?) -> some View {
         let s = facts.session
-        switch item.id {
+        let choice = item.id
+        switch choice {
         case .backToChat:
             Button { handlers.navigate(s, .pane(.chat)) } label: { label(item.id, SessionPane.chat.symbol) }
         case .files, .git:
