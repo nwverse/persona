@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -22,76 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/jobrunner"
 	"pgregory.net/rapid"
 )
-
-// NewQueueDeclaration accepts only bounded extension/key names and lease and
-// concurrency ranges, defaults zero values, rejects non-hub targets fail-closed
-// and returns the zero declaration on error.
-func TestRapidQueueDeclarationBounds(t *testing.T) {
-	validExts := []contract.ModuleExtensionID{"ext-a", "q1", "a-b_c", contract.ModuleExtensionID(strings.Repeat("a", contract.ExtensionIDMost))}
-	invalidExts := []contract.ModuleExtensionID{"", "-bad", "Bad", "a b", contract.ModuleExtensionID(strings.Repeat("a", contract.ExtensionIDMost+1))}
-	validKeys := []string{"queue/jobs", "a", "A.b-c_1/x", strings.Repeat("k", extension.StorageKeyMost)}
-	invalidKeys := []string{"", "/abs", "end/", "a//b", "a/../b", "a b", "/", strings.Repeat("k", extension.StorageKeyMost+1)}
-	rapid.Check(t, func(rt *rapid.T) {
-		var ext contract.ModuleExtensionID
-		if rapid.Bool().Draw(rt, "valid_ext") {
-			ext = rapid.SampledFrom(validExts).Draw(rt, "ext")
-		} else {
-			ext = rapid.SampledFrom(invalidExts).Draw(rt, "bad_ext")
-		}
-		var key string
-		if rapid.Bool().Draw(rt, "valid_key") {
-			key = rapid.SampledFrom(validKeys).Draw(rt, "key")
-		} else {
-			key = rapid.SampledFrom(invalidKeys).Draw(rt, "bad_key")
-		}
-		dispatch := rapid.Bool().Draw(rt, "dispatch")
-		lease := rapid.SampledFrom([]int{-1, 0, 1, jobrunner.DefaultLeaseSeconds, jobrunner.MaxLeaseSeconds, jobrunner.MaxLeaseSeconds + 1, 9999}).Draw(rt, "lease")
-		conc := rapid.SampledFrom([]int{-1, 0, 1, jobrunner.DefaultMaxConcurrency, jobrunner.MaxQueueConcurrency, jobrunner.MaxQueueConcurrency + 1, 9}).Draw(rt, "concurrency")
-		target := rapid.SampledFrom([]string{"", jobrunner.TargetHubOnCall, "node", "hub_on_call ", "machine"}).Draw(rt, "target")
-
-		decl, err := jobrunner.NewQueueDeclaration(ext, key, dispatch, lease, conc, target)
-		var wantErr error
-		normalizedTarget := target
-		if normalizedTarget == "" {
-			normalizedTarget = jobrunner.TargetHubOnCall
-		}
-		normalizedLease := lease
-		if normalizedLease == 0 {
-			normalizedLease = jobrunner.DefaultLeaseSeconds
-		}
-		normalizedConc := conc
-		if normalizedConc == 0 {
-			normalizedConc = jobrunner.DefaultMaxConcurrency
-		}
-		switch {
-		case !ext.Valid() || !extension.ValidStorageKey(key):
-			wantErr = jobrunner.ErrInvalidQueue
-		case normalizedTarget != jobrunner.TargetHubOnCall:
-			wantErr = jobrunner.ErrUnsupportedTarget
-		case normalizedLease < 1 || normalizedLease > jobrunner.MaxLeaseSeconds:
-			wantErr = jobrunner.ErrInvalidQueue
-		case normalizedConc < 1 || normalizedConc > jobrunner.MaxQueueConcurrency:
-			wantErr = jobrunner.ErrInvalidQueue
-		}
-		if wantErr != nil {
-			if !errors.Is(err, wantErr) {
-				rt.Fatalf("NewQueueDeclaration(ext=%q,key=%q,lease=%d,conc=%d,target=%q) error = %v, want %v",
-					ext, key, lease, conc, target, err, wantErr)
-			}
-			if decl != (jobrunner.QueueDeclaration{}) {
-				rt.Fatalf("failed declaration returned %+v, want zero", decl)
-			}
-			return
-		}
-		if err != nil {
-			rt.Fatalf("NewQueueDeclaration error = %v, want nil", err)
-		}
-		if decl.Extension() != ext || decl.Key() != key || decl.Dispatch() != dispatch ||
-			decl.LeaseSeconds() != normalizedLease || decl.MaxConcurrency() != normalizedConc || decl.Target() != normalizedTarget {
-			rt.Fatalf("declaration = (%q,%q,%v,%d,%d,%q), want normalized values", decl.Extension(), decl.Key(), decl.Dispatch(), decl.LeaseSeconds(), decl.MaxConcurrency(), decl.Target())
-		}
-	})
-}
 
 // The market handoff/version guard is monotonic: after cutover only a strictly
 // newer parseable version is accepted, so a sequence of accepted upgrades
@@ -113,16 +42,16 @@ func TestRapidHandoffVersionGateMonotonic(t *testing.T) {
 			rt.Fatalf("ParseVersion failed: %v %v %v", errA, errB, errC)
 		}
 		// Post-cutover acceptance is exactly strictly-newer SemVer.
-		if got, want := HandoffVersionAccepted(false, b, a), pb.Compare(pa) > 0; got != want {
+		if got, want := extension.HandoffVersionAccepted(false, b, a), pb.Compare(pa) > 0; got != want {
 			rt.Fatalf("post-cutover acceptance for %s -> %s = %v, want %v", a, b, got, want)
 		}
-		if HandoffVersionAccepted(false, a, a) {
+		if extension.HandoffVersionAccepted(false, a, a) {
 			rt.Fatalf("equal version %s accepted as an upgrade", a)
 		}
-		if HandoffVersionAccepted(false, b, a) && HandoffVersionAccepted(false, a, b) {
+		if extension.HandoffVersionAccepted(false, b, a) && extension.HandoffVersionAccepted(false, a, b) {
 			rt.Fatalf("both %s -> %s and %s -> %s accepted", a, b, b, a)
 		}
-		if pb.Compare(pa) > 0 && HandoffVersionAccepted(false, a, b) {
+		if pb.Compare(pa) > 0 && extension.HandoffVersionAccepted(false, a, b) {
 			rt.Fatalf("downgrade %s -> %s accepted", b, a)
 		}
 		// Ordering is transitive.
@@ -131,7 +60,7 @@ func TestRapidHandoffVersionGateMonotonic(t *testing.T) {
 		}
 		// First handoff accepts every non-empty market version.
 		for _, market := range []string{"", a, b, "not-a-version"} {
-			if got, want := HandoffVersionAccepted(true, market, b), market != ""; got != want {
+			if got, want := extension.HandoffVersionAccepted(true, market, b), market != ""; got != want {
 				rt.Fatalf("first handoff acceptance(%q) = %v, want %v", market, got, want)
 			}
 		}
@@ -144,7 +73,7 @@ func TestRapidHandoffVersionGateMonotonic(t *testing.T) {
 			if err != nil {
 				rt.Fatalf("ParseVersion(%q): %v", candidate, err)
 			}
-			if HandoffVersionAccepted(false, candidate, installed) {
+			if extension.HandoffVersionAccepted(false, candidate, installed) {
 				if parsed.Compare(prev) <= 0 {
 					rt.Fatalf("accepted non-increasing upgrade %s -> %s", installed, candidate)
 				}

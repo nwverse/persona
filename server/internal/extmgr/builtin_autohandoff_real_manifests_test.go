@@ -125,7 +125,7 @@ func TestBuiltinAutoHandoffRealPublishedManifests(t *testing.T) {
 				t.Fatal("published package failed the explicit handoff policy")
 			}
 			// First built-in -> market handoff skips cross-source SemVer order.
-			if !HandoffVersionAccepted(true, market.Version, old.Record.Version) {
+			if !extension.HandoffVersionAccepted(true, market.Version, old.Record.Version) {
 				t.Fatalf("first handoff must accept market version %q from built-in %q", market.Version, old.Record.Version)
 			}
 
@@ -200,43 +200,6 @@ func TestBuiltinAutoHandoffEscalationRequiresConsent(t *testing.T) {
 			}
 			if !extension.AutoUpgradeNeedsConsent(old, &escalated) {
 				t.Fatal("an added permission must require owner consent before install")
-			}
-		})
-	}
-}
-
-// TestAutoHandoffAllowedZeroSilentInstall pins the single eligibility rule:
-// every negative fact rejects, so disabled, shell, failed, pending-grant,
-// superseded, module-off or read-only slots never install silently.
-func TestAutoHandoffAllowedZeroSilentInstall(t *testing.T) {
-	allTrue := autoHandoffFacts{
-		OptedIn: true, PersistedRow: true, Enabled: true, Finalized: true,
-		BootstrapOK: true, NoPendingGrant: true, NotSuperseded: true,
-		ModuleOn: true, NotReadOnly: true,
-	}
-	if !AutoHandoffAllowed(allTrue) {
-		t.Fatal("all facts true should be eligible")
-	}
-	negatives := []struct {
-		name string
-		off  func(*autoHandoffFacts)
-	}{
-		{"opt out", func(f *autoHandoffFacts) { f.OptedIn = false }},
-		{"no persisted row", func(f *autoHandoffFacts) { f.PersistedRow = false }},
-		{"disabled", func(f *autoHandoffFacts) { f.Enabled = false }},
-		{"unfinalized shell", func(f *autoHandoffFacts) { f.Finalized = false }},
-		{"bootstrap failure", func(f *autoHandoffFacts) { f.BootstrapOK = false }},
-		{"pending grant", func(f *autoHandoffFacts) { f.NoPendingGrant = false }},
-		{"superseded", func(f *autoHandoffFacts) { f.NotSuperseded = false }},
-		{"module off", func(f *autoHandoffFacts) { f.ModuleOn = false }},
-		{"read only", func(f *autoHandoffFacts) { f.NotReadOnly = false }},
-	}
-	for _, tc := range negatives {
-		t.Run(tc.name, func(t *testing.T) {
-			facts := allTrue
-			tc.off(&facts)
-			if AutoHandoffAllowed(facts) {
-				t.Fatalf("negative fact %q was accepted", tc.name)
 			}
 		})
 	}

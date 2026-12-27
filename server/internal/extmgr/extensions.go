@@ -34,6 +34,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 	"github.com/nwverse/persona/server/internal/extmgr/mailhost"
+	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
 	"github.com/nwverse/persona/server/internal/extmgr/storage"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/githubwire"
@@ -107,7 +108,7 @@ type ExtensionView struct {
 	Upgrade           *ExtensionUpgrade     `json:"upgrade,omitempty"`
 	UpgradeNote       *ExtensionUpgradeNote `json:"upgrade_note,omitempty"`
 	// MarketHandoff, on a built-in, is where it stands on its way to the official market: the state of its newer version
-	// (Upgrade.State), or why there is none (handoffDisabled and the other reasons in extension_autohandoff_rules.go).
+	// (Upgrade.State), or why there is none (package autohandoff).
 	MarketHandoff string `json:"market_handoff,omitempty"`
 	// Nodes: its program on each computer it is switched on for (extension_nodes.go), for a plugin with one.
 	Nodes []ExtensionNodeView `json:"nodes,omitempty"`
@@ -168,18 +169,17 @@ var extensionIDPattern = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
 // hubExtension is one plugin as the hub runs it now.
 type hubExtension struct {
-	recordUpdatedAt        time.Time
-	started                *extension.Extension // as it was when proc was started
-	settingsEpoch          *uint64
-	contributionsMu        sync.Mutex
-	contributions          map[string][]extension.ExportedContribution
-	invalid                invalidations
-	modelChannel           modelChannelDebouncer
-	memChangedWarned       atomic.Bool
-	legacyMemoryGeneration atomic.Pointer[uint64]
-	webBundleActions       checkLimiter
-	webBundleQueries       checkLimiter
-	reviewTickets          sync.Map
+	recordUpdatedAt  time.Time
+	started          *extension.Extension // as it was when proc was started
+	settingsEpoch    *uint64
+	contributionsMu  sync.Mutex
+	contributions    map[string][]extension.ExportedContribution
+	invalid          invalidations
+	modelChannel     modelChannelDebouncer
+	memorySignals    memoryhost.Signals
+	webBundleActions checkLimiter
+	webBundleQueries checkLimiter
+	reviewTickets    sync.Map
 
 	id     string
 	kind   string
@@ -307,7 +307,7 @@ type extensions struct {
 	// messaging coalesces the messaging sources' changes before they reach the apps (extension_messaging.go).
 	messaging messagingChanges
 	// memory tracks per-source memory.changed invalidations and targeted single-source refreshes (memory_sources.go).
-	memory memorySourcesTracker
+	memory memoryhost.Tracker
 	// dropLogs folds repeated contribution-mismatch drop lines per (extension, gate, target)
 	// (drop_log_ratelimit.go); it only aggregates log output, the drop gates themselves are unchanged.
 	dropLogs dropLogLimiter
@@ -756,6 +756,9 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	ps.mu.Lock()
 	ps.reg = reg
 	ps.mu.Unlock()
+	if h.cfg != nil && h.cfg.ExtensionMemoryEngines != nil {
+		ps.memory.ReplaceEngines(h.cfg.ExtensionMemoryEngines)
+	}
 	h.reconcileClaimedModuleEvidenceAfterLoad(ctx)
 	// Adopt the host and proxy before either program can ask for a credential.
 	h.migrateGitHubConfig(ctx)
@@ -902,6 +905,7 @@ func (ps *extensions) changed(c extension.Change) {
 	if ps.h != nil {
 		ps.h.scheduleRegistryChanged(ps.runtimeContext(nil), c)
 	}
+	ps.memoryHost().ConfigChanged(c)
 	if ps.h != nil {
 		ps.h.guestDM.CancelWorkspace(c.ID)
 		if c.Old != nil && c.Old.Record.ID != c.ID {
@@ -923,7 +927,6 @@ func (ps *extensions) changed(c extension.Change) {
 		}
 		ps.h.webBundleInstallationChanged(ctx, c.ID, prune)
 	}
-	ps.memorySourcesConfigChanged(c)                                       // the memory sources are read again at the next assembly (memory_sources.go)
 	ps.startLeaseReadinessRefresh(ps.runtimeContext(context.Background())) // read the readiness again off the lease round's path
 	if ps.h != nil && ps.h.opts.TranscriptionChanged != nil {
 		defer ps.h.opts.TranscriptionChanged()
@@ -1703,7 +1706,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 				if prevUp != nil {
 					prevUp()
 				}
-				ps.memorySourceUp(hp, p)
+				ps.memoryHost().SourceUp(hp, p)
 			}
 		}
 		s.Observe = &runtimeObserver{Observer: s.Observe, release: s.Release, onRun: onRun}
@@ -2114,7 +2117,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			return
 		}
 		if event == extwire.EventMemoryChanged {
-			ps.memoryChanged(hp, p, params)
+			ps.memoryHost().Changed(hp, p, params)
 			return
 		}
 		if event == "jobs.changed" && ps.h != nil {

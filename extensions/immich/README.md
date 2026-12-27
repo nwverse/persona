@@ -11,6 +11,38 @@ This is a fresh native Persona Go extension built from Immich's public OpenAPI s
 
 Remote instances require HTTPS. URLs must not contain credentials. The key arrives through the encrypted extension-secret flow and is sent only as `x-api-key` to the configured instance. Redirects are not followed, so a media redirect cannot receive the key.
 
+## Check read access
+
+Ask Assistant “Can Persona read my albums?” or name the album you want to
+check. The check runs only when requested. It does not download media,
+toggle favorites or change the connection. Never paste an API key into a
+conversation. Enter it in the extension settings.
+
+The read tool `immich_connection_check` accepts an empty object to test
+the album list. If you provide `album_id` from `immich_albums`, it reads
+that album, requests at most one metadata row for it, and reads the album
+again. It requests neither people nor EXIF. The report returns only the
+stage names, scope and outcomes. It excludes album names, IDs, account
+details, filenames and server responses.
+
+| Outcome | What to check |
+| --- | --- |
+| `not_configured` | Enter the instance address and key in extension settings. |
+| `check_key_or_permissions` | Verify the key and album or asset read permissions for the step that failed. |
+| `not_found` | Check that the album is still available to this account. |
+| `rate_limited` | Wait before trying again. |
+| `unavailable` or `invalid_response` | Check the connection, server compatibility and response size. |
+| `empty` | The list is empty or a zero-count album returned no metadata. |
+| `album_changed` or `unverified` | Refresh before drawing a conclusion. The album changed, lacks a reliable update time or has an inconsistent sample. |
+| `readable` | The requested read worked. This does not verify every asset or grant write access. |
+
+Only a completed read updates the last successful connection time.
+An unsuccessful album comparison reports the connection error without
+discarding the previous successful time. Canceling a check leaves the prior
+status intact. A replaced connection cannot inherit an old request's result.
+Local argument errors do not cause a server request. A complete read can
+still yield too little data for a reliable coverage report.
+
 ## Library
 
 - Filename and favorite searches use `POST /search/metadata` with current structured `filter.originalFileName` / `filter.isFavorite`, `size=40` and `nextCursor`. They do not use the deprecated top-level `query` or `page` fields.
@@ -66,6 +98,59 @@ uncertain. The output contains up to 14 days or groups per page. Repeat
 the same options with `next_offset` as `offset` and the returned
 `revision` to continue. This reads the album again. Totals and shortlisted
 items cover the whole selection, so do not add them across pages.
+
+## Compare two albums by day
+
+Ask Assistant “Which days from the trip album have no pictures in the
+shortlist?” Choose the source and selection albums on the same Immich
+connection. The default report gives counts, without asset IDs, album
+names, filenames, descriptions, EXIF or people. No photo or video is
+downloaded, edited or shared.
+
+Membership uses the exact Immich asset ID. Two files with the same
+name and capture time can be different assets. A day counts as represented
+when at least one source asset for that date is in both albums. A selection
+containing only different assets from the same day still leaves the source
+day unrepresented.
+
+For example, a source has 130 photos and a selection has 110. If 60 IDs
+are in both albums, the source has 70 that are absent from the selection.
+The other 50 come only from the selection. These totals assume all items
+are eligible and dated. An album comparison cannot establish whether a
+file was deleted, duplicated, backed up or shared elsewhere.
+
+### Know when the result is incomplete
+
+Each side has the same metadata limit as the timeline. The extension
+checks each album before and after reading its records, then checks the
+source again after reading the selection. If the connection or album
+changes, request a new comparison. If the two records for a shared ID
+disagree, the comparison stops.
+
+A page limit, repeated ID, missing update timestamp or count mismatch
+makes a side incomplete. The response sets `verified` to false and
+withholds comparison totals, daily rows and individual IDs. Check each
+side's `issue` before retrying. Narrowing the dates filters the results
+after both scans and does not bypass the album size limit.
+
+A verified comparison covers matching records in the observed albums.
+Only dated, non-trashed timeline images and videos count toward the
+comparison. `undated`, `excluded` and `outside_dates` count distinct IDs
+across the two albums. When `dates_complete` is false, take any apparent
+gap as a reason to review missing dates or excluded items.
+
+### Request individual differences
+
+Use `immich_album_coverage` with `source_album` and `selection_album` from
+`immich_albums`. Apply one `time_zone` to both albums, default UTC.
+The extension includes an IANA time-zone fallback for minimal hosts. Pass
+both `from` and `through` as local YYYY-MM-DD dates for a range up to 366 days.
+
+The default `section` is `days`. Only if the owner requests individual
+items, use `source_only`, `selection_only` or `shared`. These sections return
+up to 14 IDs, local dates, media types and favorite flags at once. Follow
+`next_offset` as `offset` with the returned `revision` and the same options.
+Each page rereads the albums. The same full totals accompany every page.
 
 ## Confirmed favorites
 

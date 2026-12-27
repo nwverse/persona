@@ -1,137 +1,15 @@
 package extmgr
 
-// Triggered property tests for PR 1's built-in auto-handoff foundation:
-// eligibility (zero silent install), first-handoff version ordering, candidate
-// state precedence and rollback/skip/block transitions. Pure and deterministic:
+// Property tests of the built-in auto-handoff: candidate state precedence and
+// rollback/skip/block transitions (eligibility is package autohandoff's, the version gate package extension's). Pure and deterministic:
 // no time.Sleep, goroutines, database or wall clock. Oracles are written from
 // the stated invariants, not copied from the implementation.
 
 import (
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/extension"
 	"pgregory.net/rapid"
 )
-
-func allEligibleFacts() autoHandoffFacts {
-	return autoHandoffFacts{
-		OptedIn: true, PersistedRow: true, Enabled: true, Finalized: true,
-		BootstrapOK: true, NoPendingGrant: true, NotSuperseded: true, ModuleOn: true, NotReadOnly: true,
-	}
-}
-
-// Every one of the nine fail-closed facts is necessary: flipping any single
-// fact to its rejected value must make eligibility false.
-func TestRapidAutoHandoffEligibilityConjunction(t *testing.T) {
-	keys := []string{"optedIn", "persistedRow", "enabled", "finalized", "bootstrapOK",
-		"noPendingGrant", "notSuperseded", "moduleOn", "notReadOnly"}
-	rapid.Check(t, func(rt *rapid.T) {
-		for _, bad := range keys {
-			f := allEligibleFacts()
-			switch bad {
-			case "optedIn":
-				f.OptedIn = false
-			case "persistedRow":
-				f.PersistedRow = false
-			case "enabled":
-				f.Enabled = false
-			case "finalized":
-				f.Finalized = false
-			case "bootstrapOK":
-				f.BootstrapOK = false
-			case "noPendingGrant":
-				f.NoPendingGrant = false
-			case "notSuperseded":
-				f.NotSuperseded = false
-			case "moduleOn":
-				f.ModuleOn = false
-			case "notReadOnly":
-				f.NotReadOnly = false
-			}
-			if AutoHandoffAllowed(f) {
-				rt.Fatalf("negative fact %s was accepted as an automatic candidate", bad)
-			}
-		}
-		if !AutoHandoffAllowed(allEligibleFacts()) {
-			rt.Fatal("the fully finalized, opted-in row must be eligible")
-		}
-	})
-}
-
-// Randomized combinations never admit a row missing any required fact, and a
-// row with all nine facts set is always eligible.
-func TestRapidAutoHandoffEligibilityRandomFacts(t *testing.T) {
-	rapid.Check(t, func(rt *rapid.T) {
-		f := autoHandoffFacts{
-			OptedIn:        rapid.Bool().Draw(rt, "optedIn"),
-			PersistedRow:   rapid.Bool().Draw(rt, "persistedRow"),
-			Enabled:        rapid.Bool().Draw(rt, "enabled"),
-			Finalized:      rapid.Bool().Draw(rt, "finalized"),
-			BootstrapOK:    rapid.Bool().Draw(rt, "bootstrapOK"),
-			NoPendingGrant: rapid.Bool().Draw(rt, "noPendingGrant"),
-			NotSuperseded:  rapid.Bool().Draw(rt, "notSuperseded"),
-			ModuleOn:       rapid.Bool().Draw(rt, "moduleOn"),
-			NotReadOnly:    rapid.Bool().Draw(rt, "notReadOnly"),
-		}
-		want := f.OptedIn && f.PersistedRow && f.Enabled && f.Finalized && f.BootstrapOK &&
-			f.NoPendingGrant && f.NotSuperseded && f.ModuleOn && f.NotReadOnly
-		if got := AutoHandoffAllowed(f); got != want {
-			rt.Fatalf("eligibility = %v, want conjunction %v for %+v", got, want, f)
-		}
-	})
-}
-
-// The first handoff accepts every non-empty market version regardless of
-// ordering; after cutover only a strictly newer SemVer is accepted.
-func TestRapidHandoffVersionOrdering(t *testing.T) {
-	versions := rapid.SampledFrom([]string{"0.0.1", "1.0.0", "1.2.3", "2.0.0", "10.2.1", "0.9.9", "v1.2.3", "bad", ""})
-	rapid.Check(t, func(rt *rapid.T) {
-		market := versions.Draw(rt, "market")
-		installed := versions.Draw(rt, "installed")
-		first := rapid.Bool().Draw(rt, "firstHandoff")
-		got := HandoffVersionAccepted(first, market, installed)
-		if first {
-			want := market != ""
-			if got != want {
-				rt.Fatalf("first handoff acceptance = %v, want %v (market=%q)", got, want, market)
-			}
-			return
-		}
-		// Post-cutover: for two parseable SemVer strings the oracle is an
-		// independent strict comparison; the helper's own unparsable edge
-		// conventions are pinned separately below.
-		mv, mErr := extension.ParseVersion(market)
-		iv, iErr := extension.ParseVersion(installed)
-		if mErr == nil && iErr == nil {
-			want := mv.Compare(iv) > 0
-			if got != want {
-				rt.Fatalf("post-cutover acceptance = %v, want strict Compare=%v (%s vs %s)", got, want, market, installed)
-			}
-		} else if market != "" {
-			// The implementation delegates to NewerVersion for malformed input;
-			// pin that delegation rather than inventing a new convention.
-			if got != extension.NewerVersion(market, installed) {
-				rt.Fatalf("malformed pair must delegate to NewerVersion (%s vs %s)", market, installed)
-			}
-		} else if got {
-			rt.Fatal("empty market version accepted after cutover")
-		}
-	})
-}
-
-// The malformed-version edge conventions are explicit contracts of
-// extension.NewerVersion, since the version gate reuses it after cutover.
-func TestRapidHandoffVersionMalformedEdges(t *testing.T) {
-	rapid.Check(t, func(rt *rapid.T) {
-		market := rapid.SampledFrom([]string{"bad", "", "v1"}).Draw(rt, "market")
-		installed := rapid.SampledFrom([]string{"1.0.0", "bad", ""}).Draw(rt, "installed")
-		got := HandoffVersionAccepted(false, market, installed)
-		want := extension.NewerVersion(market, installed)
-		if got != want {
-			rt.Fatalf("edge acceptance %v != NewerVersion %v for %q vs %q", got, want, market, installed)
-		}
-	})
-}
 
 // Candidate state precedence is total: the highest-priority true fact decides,
 // and no state can be both a blocking failure and an available upgrade.

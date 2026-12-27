@@ -25,6 +25,8 @@ var readTools = []tool{
 	{Name: "immich_album", Description: "Read one Immich album and its asset metadata by UUID without downloading media.",
 		InputSchema: map[string]any{"type": "object", "required": []string{"album_id"}, "properties": map[string]any{"album_id": map[string]any{"type": "string", "format": "uuid"}}}},
 	timelineDefinition(),
+	coverageDefinition(),
+	connectionDefinition(),
 }
 
 var actionTools = []tool{
@@ -54,6 +56,10 @@ type albumArgs struct {
 // switch runs; an unknown tool name is rejected before any argument parsing.
 func decodeToolArgs(name string, raw json.RawMessage) (any, error) {
 	switch name {
+	case connectionTool:
+		return parseConnection(raw)
+	case coverageTool:
+		return parseCoverage(raw)
 	case timelineTool:
 		return parseTimeline(raw)
 	case "immich_search":
@@ -119,6 +125,10 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 	}
 	c, _, _ := a.snapshot()
 	switch name {
+	case connectionTool:
+		return a.connectionCheck(ctx, c, args.(connectionInput))
+	case coverageTool:
+		return a.coverage(ctx, c, args.(coverageQuery))
 	case timelineTool:
 		return a.timeline(ctx, c, args.(timelineQuery))
 	case "immich_search":

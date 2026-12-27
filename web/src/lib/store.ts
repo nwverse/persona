@@ -62,6 +62,7 @@ import {
   taskSummaryToTodo,
   withLinkedAgents,
   type WaitingCard,
+  TASK_CONTRACTS_FEATURE,
   TASK_INCLUDE_OWNER_ROWS,
   TASK_OWNER_ROWS_HEADER,
   TASK_CLOSE_GUARD_HEADER,
@@ -1630,6 +1631,9 @@ export function syncCountsRoster(roster: { managers: readonly { id: string; onli
 /** The feature list of a hello, or of the features_changed that replaces it, for the readers outside the state. */
 function readFeatures(msg: Record<string, unknown>): string[] {
   const features = Array.isArray(msg.features) ? msg.features as string[] : [];
+  // Manager settings can report a task kernel while the hub still rejects /tasks.
+  // Both hello and features_changed may be the first usable relay advertisement.
+  if (features.includes(TASK_CONTRACTS_FEATURE)) finishTaskDiscovery?.(true);
   setCompatibilityFeatures(features);
   // a hub that folds side sessions into their parent's chat (#7944): set before the features, which redraw the lists
   setSideFold(features.includes(SESSIONS_SIDE_FOLD_FEATURE));
@@ -1665,8 +1669,6 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
       // took an empty list for a hub without desktop_unregister and closed this socket, so a desktop app with system
       // notifications off never got a live update after loading. Also: a hub that came back may serve a new web build
       // (lib/new-version.ts).
-      // A restarting manager can send hello before its task contract is advertised.
-      if (taskDomainBackboneEnabled(features, state.assistant?.tasks_kernel)) finishTaskDiscovery?.(true);
       helloHooks.forEach((f) => f());
       void refreshAgentsDisplay();
       back();
@@ -2730,7 +2732,14 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
   let counts: DomainTasksPage["counts"];
   const last = lastClosedWindows;
   lastClosedWindows = null; // until this read has gone well too
-  const early = last?.owner === owner && last.roster && last.roster === rosterManagers() ? readClosedWindows(last.managers, dedupe) : undefined;
+  // On startup a single advertised manager can serve both windows from one
+  // in-flight snapshot. The same count and manager checks below still guard reuse.
+  const roster = currentRoster();
+  const solo = !last && dedupe && roster?.managers.length === 1 && roster.managers[0];
+  const early = last?.owner === owner && last.roster && last.roster === rosterManagers()
+    ? readClosedWindows(last.managers, dedupe)
+    : solo && solo.online && solo.tasks_contracts_v1 && !solo.installing && taskDomainBackboneEnabled(state.features, false)
+      ? readClosedWindows([solo.id], true) : undefined;
   let cursor: string | undefined;
   // Page the active domain to the whole open list the legacy `/todos` backbone carried (the Core route caps one
   // page at 200). A safety bound keeps a pathological cursor from looping; the closed window stays bounded below.
@@ -2845,14 +2854,20 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
 // Messages can paint before both hello and the assistant profile. Sidebar reconciliation,
 // foreground events and push invalidations all need the same transport decision (#44608).
 let taskDiscovery: Promise<boolean> | undefined;
+let discoveredRead: { answer: Promise<boolean>; invalidate?: boolean; invalidateDetails?: boolean } | undefined;
 let finishTaskDiscovery: ((current: boolean) => void) | undefined;
 function beginTaskDiscovery() {
   taskDiscovery = new Promise((resolve) => {
     // An older hub without a working socket must still get its HTTP fallback.
-    const timer = setTimeout(() => finishTaskDiscovery?.(true), 4_000);
+    // Allow one extra interval only for a live socket waiting for the manager relay.
+    const release = () => finishTaskDiscovery?.(true);
+    let timer = setTimeout(() => {
+      if (state.assistant?.tasks_kernel && appSocketReady()) timer = setTimeout(release, 4_000);
+      else release();
+    }, 4_000);
     finishTaskDiscovery = (current) => {
       clearTimeout(timer);
-      taskDiscovery = finishTaskDiscovery = undefined;
+      discoveredRead = taskDiscovery = finishTaskDiscovery = undefined;
       resolve(current);
     };
   });
@@ -3263,7 +3278,17 @@ export function refreshTodos(opts?: { coalesce?: boolean; invalidate?: boolean; 
 async function refreshTodosApplied(opts?: { coalesce?: boolean; invalidate?: boolean; invalidateDetails?: boolean }): Promise<boolean> {
   if (taskDiscovery) {
     const owner = credentialOwner();
-    if (!await taskDiscovery || owner !== credentialOwner()) return false;
+    // All waiters precede dispatch. Preserve the strongest invalidation requested
+    // before discovery, then allow later writes to start a fresh read.
+    const pending: NonNullable<typeof discoveredRead> = discoveredRead ??= {
+      answer: taskDiscovery.then((current): boolean | Promise<boolean> =>
+        current && owner === credentialOwner() && refreshTodosApplied({
+          coalesce: true, invalidate: pending.invalidate, invalidateDetails: pending.invalidateDetails,
+        })),
+    };
+    pending.invalidate ||= opts?.invalidate;
+    pending.invalidateDetails ||= opts?.invalidateDetails;
+    return pending.answer;
   }
   if (opts?.invalidate) {
     readBackoff.reset("/todos");
@@ -3619,7 +3644,6 @@ async function readAssistant(from: string, coalesce: boolean, reconcile?: Assist
     if (assistant.main) noteConversation(assistant.main, route || undefined);
     acceptDictation?.(assistant);
     showAssistant(assistant, true, accepted, owner);
-    if (assistant.tasks_kernel) finishTaskDiscovery?.(true);
     reconcile?.accept(assistant);
     readBackoff.recordSuccess("/assistant");
     return true;

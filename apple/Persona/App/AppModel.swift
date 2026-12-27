@@ -2130,6 +2130,13 @@ final class AppModel {
         links = []
         registry = HubRegistry()
         syncCountsPairings()
+        // The assistant roster and the picked assistant are per-hub state too: forget them with the hub so a later
+        // pairing on the default group cannot reuse the old hub's assistant offline (#42652).
+        managerRosters = [:]
+        rostersKept.removeAll()
+        managerRosterUnsupported.removeAll()
+        assistantPicks = [:]
+        ManagerRosterStore.removeAll(folder: stateFolder)
         #if os(iOS)
         HealthBackgroundEligibility.shared.forgetAll()
         HealthOfflineCacheSync.shared.forgetAll()
@@ -4016,10 +4023,21 @@ final class AppModel {
             if managerRosters != oldValue {
                 let waiting = legacyWaitingAgentsByGroup()
                 if waiting != assistantWaitingByGroup { assistantWaitingByGroup = waiting }
+                // Persist the roster at once, independent of the throttled snapshot (#42652): a process killed within
+                // seconds of the first connection still resolves the assistant offline. The comparison above skips an
+                // identical dictionary, so a repeated read or push does not rewrite the file.
+                ManagerRosterStore.save(managerRosters, folder: stateFolder)
+                #if DEBUG
+                rosterPersistWritesForTests += 1
+                #endif
             }
             refreshHealthRelays()
         }
     }
+    #if DEBUG
+    /// How many times the roster store was actually written in this model (a repeated identical roster does not count).
+    var rosterPersistWritesForTests = 0
+    #endif
     /// Each group's latest roster read: an earlier one answering after it is dropped.
     @ObservationIgnored var managerRosterReads: [String: Int] = [:]
     /// The groups whose roster in `managerRosters` is the one the last launch kept (`restoreSnapshot`), until the hub
@@ -6884,15 +6902,31 @@ final class AppModel {
         }
     }
 
+    /// Session waiting for owner confirmation to stop running background tasks and send queued messages now (409
+    /// `reason == "background_tasks"`, aligned with Web `queue-send-now.ts`).
+    var pendingBackgroundSendNow: SessionKey?
+
     /// Gives the agent its queued messages now instead of at its next tool boundary (#6088).
     /// Skips dispatching when every own queued entry is delivery-unconfirmed (#32222) so Send Now never triggers
     /// `"Result unconfirmed"`; mixed queues dispatch to the runtime which skips unconfirmed entries.
-    func sendQueuedNow(_ key: SessionKey) async {
+    func sendQueuedNow(_ key: SessionKey, stopBackground: Bool = false) async {
         guard allowSend(key), let api = api(key.group), session(key)?.hasSendableQueued == true else { return }
         do {
-            try await api.sendQueuedNow(key)
+            try await api.sendQueuedNow(key, stopBackground: stopBackground)
+            if pendingBackgroundSendNow == key { pendingBackgroundSendNow = nil }
             Haptics.success()
             toast = Toast(String(localized: "Sent to the agent now [Queue Strip]"), style: .success)
+        } catch let err as APIError where err.status == 409 {
+            let reason = err.fields["reason"] ?? err.fields["code"] ?? ""
+            if reason == "background_tasks", !stopBackground {
+                pendingBackgroundSendNow = key
+                return
+            }
+            if reason == "nothing_queued" {
+                await refresh()
+                return
+            }
+            show(err)
         } catch {
             show(error)
         }
@@ -8326,10 +8360,17 @@ final class AppModel {
 
     private func restoreSnapshot() {
         var allMachines: [Machine] = [], allSessions: [Session] = [], allInteractions: [Interaction] = []
+        // The immediate roster store is newer than the throttled snapshot and fills a group even when that group has no
+        // snapshot yet (#42652). A legacy snapshot only supplies groups the dedicated store does not know.
+        let keptRosters = ManagerRosterStore.load(folder: stateFolder)
         #if DEBUG || PERF_SIGNPOST
         var restoredAny = false
         #endif
         for g in groupIDs {
+            if let record = keptRosters[g], managerRosters[g] == nil {
+                managerRosters[g] = ManagerRoster(managers: record.managers, defaultID: record.defaultID)
+                rostersKept.insert(g)
+            }
             guard let snap = StateCache.load(Self.snapshotName(g), as: DevSnapshot.self, in: stateFolder) else { continue }
             #if DEBUG || PERF_SIGNPOST
             restoredAny = true

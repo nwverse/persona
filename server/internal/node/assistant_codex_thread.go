@@ -15,6 +15,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -140,8 +141,12 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 			return err
 		}
 		memoryPrompt := ""
-		if c.p.origin != originInbox && n.assistantOrigin(id) != originInbox && !(oneMemory(cwd) && n.assistantLark(ctx).AutoMemoryOff) {
-			memoryPrompt = codexMemoryPrompt(c.memDir)
+		if c.p.origin != originInbox && n.assistantOrigin(id) != originInbox {
+			var cfg proto.AssistantLark
+			if oneMemory(cwd) {
+				cfg = n.assistantLark(ctx)
+			}
+			memoryPrompt = sessionassistant.CodexMemoryPrompt(c.memDir, cfg)
 		}
 		system := c.p.model.systemLayer()
 		if c.p.agent == "codex" && c.p.origin != originInbox {
@@ -447,7 +452,8 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	if err != nil {
 		return err
 	}
-	inputRaw := nodeassistant.W123BuildCodexInput(live, text, skills, paths)
+	wireText := n.attachOriginalImageNotes(text, images)
+	inputRaw := nodeassistant.W123BuildCodexInput(live, wireText, skills, paths)
 	var input []map[string]any
 	if err := json.Unmarshal(inputRaw, &input); err != nil {
 		return err

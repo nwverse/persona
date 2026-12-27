@@ -81,8 +81,10 @@ import {
   MESSAGE_WORK_STEPS,
 } from "./message-process-blocks-placements";
 
-// a finished reply's Sources row (#9132): its chunk loads only for a turn that looked something up on the web
-const TurnSources = lazy(() => import("./TurnSources").then((m) => ({ default: m.TurnSources })));
+// a finished reply's Sources row (#9132) and per-turn memory capsule: share one lazy chunk, loaded only when used
+const loadTurnSources = () => import("./TurnSources");
+const TurnSources = lazy(() => loadTurnSources().then((m) => ({ default: m.TurnSources })));
+const TurnMemoryInjections = lazy(() => loadTurnSources().then((m) => ({ default: m.TurnMemoryInjections })));
 // Source messages load when the transcript contains an automatic or relayed input.
 const RewindSlot = lazy(() => import("./RewindSlot").then((m) => ({ default: m.RewindSlot })));
 const SourceMessage = lazy(() => import("./SourceMessage").then((m) => ({ default: m.SourceMessage })));
@@ -255,8 +257,8 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
     return (
       <div className={attached ? "flex w-full min-w-0 flex-col items-start gap-1.5" : "ml-auto flex max-w-[min(100%,488px)] min-w-0 flex-col items-end gap-1.5"}
         data-user-bubble data-from-card={fromCard.view} data-items={[msg.id, ...msg.images.map((i) => i.id)].join(" ")}>
-        {msg.images.length > 0 && <MessagePictures items={msg.images} mid={mid} sid={sid} />}
-        {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
+        {msg.images.length > 0 && <MessagePictures items={msg.images} raw={msg.rawInput} mid={mid} sid={sid} />}
+        {msg.photos && <AttachedPhotos paths={msg.photos} raw={msg.rawInput} mid={mid} sid={sid} />}
         {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
         {contexts.length > 0 && <ContextGroup contexts={contexts} />}
         <CardReplyNote reply={{ ...fromCard, text: whole }} attached={attached} loaded={Boolean(cardPlace?.loaded)} mid={mid} sid={sid} />
@@ -271,7 +273,7 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
       ts={pending || starting ? undefined : msg.ts} mid={mid} sid={sid} own={own} dimmed={Boolean(dimmed && !starting)}
       gutterState={starting ? undefined : gutterState} gutterProcessing={feedback === "processing"} inline={inline} images={msg.images} />;
     const imageOnlyRewind = !editNode && !displayText && forwards.length === 0 && msg.images.length > 0 && !local && !onDelete && Boolean(chat?.rewind?.editInPlace) && !chat?.viewingHistory;
-    const imageStrip = msg.images.length > 0 && <MessagePictures items={msg.images} mid={mid} sid={sid} />;
+    const imageStrip = msg.images.length > 0 && <MessagePictures items={msg.images} raw={msg.rawInput} mid={mid} sid={sid} />;
     return (
       <div ref={bubbleRef} className="ml-auto flex max-w-[min(100%,488px)] min-w-0 flex-col items-end gap-1.5 pl-[12%]" style={pending ? { animation: `fade-up 300ms ${EASE} both` } : undefined} data-user-bubble data-source-fingerprint={msg.rawInput?.[0]?.source_fingerprint} data-send-state={sendState} data-items={confirmed ? [msg.id, ...msg.images.map((i) => i.id)].join(" ") : undefined}>
         {imageOnlyRewind ? (
@@ -279,7 +281,7 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
             {imageStrip}
           </MessageActions>
         ) : imageStrip}
-        {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
+        {msg.photos && <AttachedPhotos paths={msg.photos} raw={msg.rawInput} mid={mid} sid={sid} />}
         {/* the composer's order (#29430): pictures, files, context chips, then forwards, quotes and comments in the bubble */}
         {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
         {remaining.length > 0 && <ContextGroup contexts={remaining} />}
@@ -666,6 +668,11 @@ export const SegmentView = memo(function SegmentView({
   // starts inside it (no message of the user's): edits before the page would be missing from its counts
   // (and only while Settings › Agents › "Changed files after each reply" is on: off by default, lib/turn-changes-shown.ts)
   const cardOn = useTurnChangesShown();
+  const memoryInjections = useStore((s) =>
+    s.assistant?.memory_turn_display !== false && !trace && seg.user && isOwnMessage(seg.user) && seg.memoryInjections?.length
+      ? seg.memoryInjections
+      : undefined,
+  );
   const counted = processBlocks.showTurnChanges && cardOn && showFinishedDetails && lineStyle === "agents" && Boolean(seg.user);
   // the session's folder from the store, so the card follows it when it comes in after the transcript
   const cwd = useStore(() => (counted ? getSession(mid, sid)?.cwd : undefined));
@@ -737,6 +744,11 @@ export const SegmentView = memo(function SegmentView({
           : isLoopTick(seg.user) ? <LoopTick msg={seg.user} />
           : <UserBubble msg={seg.user} mid={mid} sid={sid} lineId={resolvedLineId} turnLive={(live || seg.turnWaiting === true) && !seg.steps.length && !seg.answer} />))}
       {rewindHere}
+      {memoryInjections && (
+        <Suspense fallback={null}>
+          <TurnMemoryInjections memories={memoryInjections} />
+        </Suspense>
+      )}
       {/* the reply below came from another model than the one before it (cindy: after the message that started it) */}
       {/* a Persona conversation's upstream refusal says why on this line, its notice drawing nothing (#23233) */}
       {seg.modelChange?.refusal && <ModelChangeDivider from={seg.modelChange.from} to={seg.modelChange.to} refusal={seg.modelChange.refusal} />}

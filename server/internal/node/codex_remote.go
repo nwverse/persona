@@ -1354,12 +1354,13 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 	if err != nil {
 		return refusal("bad_image", err.Error(), nil)
 	}
+	wireText := n.attachOriginalImageNotes(text, images)
 	input := []map[string]any{}
 	for _, skill := range selected {
 		input = append(input, map[string]any{"type": "skill", "name": skill.Name, "path": skill.Path})
 	}
-	if text != "" {
-		input = append(input, map[string]any{"type": "text", "text": text, "text_elements": []any{}})
+	if wireText != "" {
+		input = append(input, map[string]any{"type": "text", "text": wireText, "text_elements": []any{}})
 	}
 	for _, p := range paths {
 		input = append(input, map[string]any{"type": "localImage", "path": p})
@@ -1844,6 +1845,9 @@ func (c *codexRemote) message(m codexMessage) {
 		c.n.notifyCodex()
 	}
 }
+
+// codexRequestKey fingerprints a JSON-RPC request id.
+func codexRequestKey(raw json.RawMessage) string { return codex.RequestKey(raw) }
 
 func remoteInteractionID(machine, instance, generation, thread string, id json.RawMessage) string {
 	return codexdaemon.InteractionID(machine, instance, generation, thread, codexRequestKey(id))
