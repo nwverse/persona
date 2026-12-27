@@ -16,7 +16,6 @@ import (
 	"encoding/json"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/coalesce"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory/contextbudget"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
@@ -138,9 +137,9 @@ type Component struct {
 	replyMarksOn        OwnerSettingFunc
 	replyMarks          replyMarkBook
 	contexts            contextbudget.Book // each conversation's last assistant.context answer
-	// sessionLists keeps at most one sessions.changed projection per machine waiting on the ordered InOrder queue.
-	// The projection reads the newest device list itself, so the pending value carries no payload.
-	sessionLists coalesce.Latest[string, struct{}]
+	// sessionLists keeps every event-bound list waiting for projection in arrival order. The projection must retain
+	// working/done boundaries instead of coalescing them to the newest list.
+	sessionLists sessionListQueue
 }
 
 // New is logical history on h and the write port w, with empty books. A history-only test may pass a nil w.

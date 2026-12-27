@@ -49,7 +49,7 @@ func (w *sessionsProjectionPort) InOrder(fn func()) {
 	w.queue <- fn
 }
 
-func (w *sessionsProjectionPort) SetSessionsFromNode(machine string, list []proto.Session) {
+func (w *sessionsProjectionPort) SetSessionsFromNode(machine string, list []proto.Session, _ time.Time, _ uint64) {
 	w.mu.Lock()
 	w.calls = append(w.calls, machine)
 	w.block = true

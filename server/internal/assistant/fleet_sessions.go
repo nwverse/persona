@@ -59,17 +59,24 @@ func (s *Service) conversationAttention() *convattention.Component {
 
 // setSessions takes a node's session list: the turns it shows starting and ending (the finished push, the assistant's own business), then the list the apps get.
 func (s *Service) setSessions(machine string, list []proto.Session) {
-	s.setSessionsWithDelta(machine, list, devices.NewFullSessionDelta(0))
+	s.setSessionsWithDelta(machine, list, devices.NewFullSessionDelta(0), time.Time{})
 }
 
-func (s *Service) setSessionsFromNode(machine string, list []proto.Session) {
-	delta := s.fleet.dirty.ConsumeDelta(machine, func(since uint64) (devices.SessionDelta, bool) {
+func (s *Service) setSessionsFromNode(machine string, list []proto.Session, observedAt time.Time, revision uint64) {
+	delta := s.fleet.dirty.ConsumeDeltaUntil(machine, revision, func(since, until uint64) (devices.SessionDelta, bool) {
+		if until != 0 {
+			if source, ok := s.logicalHistory().PhysicalDevices().(interface {
+				SessionDeltaUntil(string, uint64, uint64) (devices.SessionDelta, bool)
+			}); ok {
+				return source.SessionDeltaUntil(machine, since, until)
+			}
+		}
 		return logicalhistory.SessionDeltaSince(s.devs, machine, since)
 	})
-	s.setSessionsWithDelta(machine, list, delta)
+	s.setSessionsWithDelta(machine, list, delta, observedAt)
 }
 
-func (s *Service) setSessionsWithDelta(machine string, list []proto.Session, delta devices.SessionDelta) {
+func (s *Service) setSessionsWithDelta(machine string, list []proto.Session, delta devices.SessionDelta, arrivedAt time.Time) {
 	list = s.deletionRows(context.Background(), machine, list, false)
 	list = slices.DeleteFunc(list, func(row proto.Session) bool { return row.IsDeleted() })
 	before, beforeConn := s.fleetPrevious(machine), s.fleetPreviousConn(machine)
@@ -82,7 +89,10 @@ func (s *Service) setSessionsWithDelta(machine string, list []proto.Session, del
 	var a2aIdleRefs []a2aRef
 	fm, hasMachine := s.fleetMachine(machine)
 	_, hasInlineStore := s.store().(views.InlineViewStore)
-	now := time.Now()
+	now := arrivedAt
+	if now.IsZero() {
+		now = time.Now()
+	}
 	turnCtx := models.WithFleetTurnInventory(withRequestDeviceMemo(context.Background()))
 	triage := s.triageCfg(context.Background())
 	for i := range list {

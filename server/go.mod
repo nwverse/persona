@@ -34,6 +34,7 @@ require (
 	github.com/nwverse/persona/server/extensions/proposal-brief v0.0.0
 	github.com/nwverse/persona/server/extensions/recording v0.0.0
 	github.com/pelletier/go-toml/v2 v2.2.4
+	github.com/petermattis/goid v0.0.0-20260918085751-abfca077860b
 	github.com/pion/rtcp v1.2.20
 	github.com/pion/rtp v1.10.6
 	github.com/pion/webrtc/v4 v4.2.26
@@ -155,7 +156,6 @@ require (
 	github.com/mitchellh/go-ps v1.0.0 // indirect
 	github.com/muesli/cancelreader v0.2.2 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
-	github.com/petermattis/goid v0.0.0-20260918085751-abfca077860b // indirect
 	github.com/philhofer/fwd v1.2.0 // indirect
 	github.com/pierrec/lz4/v4 v4.1.35 // indirect
 	github.com/pion/datachannel v1.6.3 // indirect

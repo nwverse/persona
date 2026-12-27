@@ -654,15 +654,39 @@ type sessionDeltaSource interface {
 	SessionDeltaSince(id string, sinceRev uint64) (devices.SessionDelta, bool)
 }
 
+type sessionDeltaUntilSource interface {
+	SessionDeltaUntil(id string, sinceRev, untilRev uint64) (devices.SessionDelta, bool)
+}
+
 // SessionDeltaSince forwards the underlying device delta and maps any changed or removed physical segment IDs
 // to their logical conversation IDs using the exact PhysicalAliases lookup used by projectSessions.
 // Cross-machine logical roots or non-canonical machine aliases conservatively fall back to a full delta.
 func (d *logicalDevices) SessionDeltaSince(machine string, sinceRev uint64) (devices.SessionDelta, bool) {
-	src, ok := d.Devices.(sessionDeltaSource)
-	if !ok {
-		return devices.NewFullSessionDelta(0), false
+	return d.sessionDelta(machine, sinceRev, 0)
+}
+
+// SessionDeltaUntil forwards the delta bounded by the revision captured with a sessions.changed event.
+func (d *logicalDevices) SessionDeltaUntil(machine string, sinceRev, untilRev uint64) (devices.SessionDelta, bool) {
+	return d.sessionDelta(machine, sinceRev, untilRev)
+}
+
+func (d *logicalDevices) sessionDelta(machine string, sinceRev, untilRev uint64) (devices.SessionDelta, bool) {
+	var (
+		delta devices.SessionDelta
+		found bool
+	)
+	if untilRev != 0 {
+		if src, ok := d.Devices.(sessionDeltaUntilSource); ok {
+			delta, found = src.SessionDeltaUntil(machine, sinceRev, untilRev)
+		}
 	}
-	delta, found := src.SessionDeltaSince(machine, sinceRev)
+	if !found {
+		src, ok := d.Devices.(sessionDeltaSource)
+		if !ok {
+			return devices.NewFullSessionDelta(0), false
+		}
+		delta, found = src.SessionDeltaSince(machine, sinceRev)
+	}
 	if !found || delta.IsFull() {
 		return delta, found
 	}
@@ -747,10 +771,18 @@ func (d *logicalDevices) projectSessions(dst []proto.Session, machine string, ro
 }
 
 func (d *logicalDevices) projectSessionsState(dst []proto.Session, machine string, rows []db.LogicalConversation, index map[[2]string]*db.LogicalConversation, segments SegmentGenerations) ([]proto.Session, bool, bool, bool, bool) {
+	return d.projectSessionsStateFromPhysical(dst, machine, nil, true, true, rows, index, segments)
+}
+
+func (d *logicalDevices) projectSessionsFromList(dst []proto.Session, machine string, physical []proto.Session, listed, complete bool, rows []db.LogicalConversation, index map[[2]string]*db.LogicalConversation, segments SegmentGenerations) ([]proto.Session, bool, bool, bool, bool) {
+	return d.projectSessionsStateFromPhysical(dst, machine, physical, listed, complete, rows, index, segments)
+}
+
+func (d *logicalDevices) projectSessionsStateFromPhysical(dst []proto.Session, machine string, physicalOverride []proto.Session, overrideListed, overrideComplete bool, rows []db.LogicalConversation, index map[[2]string]*db.LogicalConversation, segments SegmentGenerations) ([]proto.Session, bool, bool, bool, bool) {
 	now := time.Now()
 	fleetVer := fleetinventory.FleetSessionsVersion(d.Devices)
 	var cacheKey projectionCacheKey
-	if fleetVer != 0 {
+	if physicalOverride == nil && fleetVer != 0 {
 		if indexVer := d.s.logical.index.CurrentVersion(rows); indexVer != 0 {
 			cacheKey = projectionCacheKey{
 				machine:   machine,
@@ -769,7 +801,23 @@ func (d *logicalDevices) projectSessionsState(dst []proto.Session, machine strin
 	}
 	out, known, listed, complete := dst, false, true, true
 	// The canonical machine already lists the ordinary physical sessions of its aliases.
-	if d.Devices.Canonical(machine) == machine {
+	if physicalOverride != nil {
+		physical := append([]proto.Session(nil), physicalOverride...)
+		known, listed, complete = true, overrideListed, overrideComplete
+		out = append(dst, physical...)
+		aliases := d.s.w.PhysicalAliases(machine)
+		lookup := conversationhistory.IndexLookup(index, func(string) []string { return aliases })
+		filtered := out[:0]
+		for _, sess := range physical {
+			if c, err := lookup(machine, sess.SessionID); err != nil {
+				complete = false
+				filtered = append(filtered, sess)
+			} else if c == nil {
+				filtered = append(filtered, sess)
+			}
+		}
+		out = filtered
+	} else if d.Devices.Canonical(machine) == machine {
 		var physical []proto.Session
 		physical, known, listed, complete = fleetinventory.SnapshotDeviceSessionsState(d.Devices, dst, machine)
 		// Keep the caller's prefix, and compact only the owned copy of this machine's rows.

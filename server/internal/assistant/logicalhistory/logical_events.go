@@ -72,8 +72,9 @@ func (s *Component) NodeEvent(machine, event string, raw json.RawMessage) bool {
 		// newest device list when it runs, so a burst of whole lists only projects the newest.
 		s.logical.index.InvalidateCoalesced()
 		s.logical.projCache.Invalidate()
-		s.sessionLists.Put(machine, struct{}{}, s.w.InOrder, func(struct{}) {
-			s.projectSessionLists(machine)
+		event := s.captureSessionListEvent(machine, time.Now())
+		s.sessionLists.Put(event, s.w.InOrder, func(event sessionListEvent) {
+			s.projectSessionLists(event)
 		})
 		return false
 	}
@@ -167,11 +168,52 @@ func (s *Component) NodeEvent(machine, event string, raw json.RawMessage) bool {
 	return false
 }
 
-// projectSessionLists projects the machine's current device list (and every logical root sharing a segment on it)
-// after a sessions.changed event. It runs on the ordered InOrder queue, off the device event worker.
-func (s *Component) projectSessionLists(machine string) {
+// captureSessionListEvent copies the device list and connection generation at event arrival. The projection must not
+// read the newest list later: a reconnect or a newer whole list could otherwise be attributed to this event.
+func (s *Component) captureSessionListEvent(machine string, at time.Time) sessionListEvent {
+	physical := s.host.PhysicalDevices()
+	if physical == nil {
+		physical = s.w.DeviceLayer()
+	}
+	event := sessionListEvent{machine: machine, at: at, listed: true}
+	if snapshot, ok := physical.(interface {
+		SessionListSnapshotState(string) ([]proto.Session, bool, bool, bool, time.Time, *byte, uint64)
+	}); ok {
+		list, known, listed, complete, conn, generation, revision := snapshot.SessionListSnapshotState(machine)
+		if known {
+			event.list = append([]proto.Session(nil), list...)
+		}
+		event.conn, event.generation = conn, generation
+		event.listed, event.complete, event.revision = listed, complete, revision
+		return event
+	}
+
+	conn, generation, listed, _ := currentConnection(physical, machine)
+	event.conn, event.generation, event.listed = conn, generation, listed
+	if list, known := physical.Sessions(machine); known {
+		event.list = append([]proto.Session(nil), list...)
+	}
+	if source, ok := physical.(interface {
+		SessionDeltaRevision(string) (uint64, bool)
+	}); ok {
+		if revision, found := source.SessionDeltaRevision(machine); found {
+			event.revision = revision
+		}
+	}
+	return event
+}
+
+// projectSessionLists projects one event-bound list (and every logical root sharing a segment on it) after
+// sessions.changed. It runs on the ordered InOrder queue, off the device event worker.
+func (s *Component) projectSessionLists(event sessionListEvent) {
+	machine := event.machine
 	// The projection runs later on the ordered queue; the device layer may be gone by then.
 	if s.w.DeviceLayer() == nil {
+		return
+	}
+	// A queued event from an older connection must not update the new connection's previous-row book. The new
+	// connection's own first list remains the authority for reconnect stop verification.
+	if physical := s.host.PhysicalDevices(); physical != nil && !sameConnection(event, physical, machine) {
 		return
 	}
 	rows, index, err := s.ReadLogicalIndex(false, true)
@@ -190,24 +232,18 @@ func (s *Component) projectSessionLists(machine string) {
 			}
 		}
 	}
-	// Project all affected roots from the same snapshot as the alias lookup.
-	sessions := s.w.DeviceLayer().Sessions
-	if d, ok := s.w.DeviceLayer().(*LogicalDevices); ok {
-		sessions = func(root string) ([]proto.Session, bool) {
-			list, known, _, _ := d.projectSessions(nil, root, rows, index, nil)
-			return list, known
-		}
-	}
+	// Project all affected roots from the fixed event snapshot and the alias lookup.
+	sessions := s.eventSessions(event, rows, index)
 	delivered := false
 	type nodeSessionsSetter interface {
-		SetSessionsFromNode(machine string, list []proto.Session)
+		SetSessionsFromNode(machine string, list []proto.Session, observedAt time.Time, revision uint64)
 	}
 	for root := range roots {
 		if list, known := sessions(root); known {
 			delivered = true
 			s.settleReplyMarks(root, list)
 			if setter, ok := s.w.(nodeSessionsSetter); ok && len(roots) == 1 && s.w.PhysicalSameMachine(root, machine) {
-				setter.SetSessionsFromNode(root, list)
+				setter.SetSessionsFromNode(root, list, event.at, event.revision)
 			} else {
 				s.w.SetSessions(root, list)
 			}
@@ -215,6 +251,29 @@ func (s *Component) projectSessionLists(machine string) {
 	}
 	if hasPendingLogical || !delivered {
 		s.w.HistoryWake()
+	}
+}
+
+func (s *Component) eventSessions(event sessionListEvent, rows []db.LogicalConversation, index map[[2]string]*db.LogicalConversation) func(string) ([]proto.Session, bool) {
+	if d, ok := s.w.DeviceLayer().(*LogicalDevices); ok {
+		return func(root string) ([]proto.Session, bool) {
+			if s.w.PhysicalSameMachine(root, event.machine) {
+				// Same-machine roots are derived from the list fixed at event arrival, not from newer live state.
+				list, known, _, _, _ := d.projectSessionsFromList(nil, root, event.list, event.listed, event.complete, rows, index, nil)
+				return list, known
+			}
+			// A cross-machine logical root owns another physical list; this event does not snapshot that machine.
+			list, known, _, _ := d.projectSessions(nil, root, rows, index, nil)
+			return list, known
+		}
+	}
+	// The event list belongs to event.machine. Other machines in a cross-machine logical root keep the parent's
+	// device-layer read; only the event's own list is bound to this arrival.
+	return func(root string) ([]proto.Session, bool) {
+		if root == event.machine || s.w.PhysicalSameMachine(root, event.machine) {
+			return append([]proto.Session(nil), event.list...), true
+		}
+		return s.w.DeviceLayer().Sessions(root)
 	}
 }
 
