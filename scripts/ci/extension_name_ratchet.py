@@ -13,7 +13,10 @@ and in the change. A new file that names an extension raises the total and fails
 
 What is counted (the issue's scope):
 
-* non-test Go files under ``server/internal`` (``*_test.go`` excluded);
+* only Go files under ``server/internal`` (the prefix is mandatory: ``extensions/``, ``server/cmd``,
+  ``server/extensions`` and ``sdk/go`` are not Core and are never counted, so an extension naming its own
+  id cannot fail and a Core addition cannot be offset by deleting a mention under ``extensions/``);
+* non-test files (``*_test.go`` excluded);
 * outside ``testdata`` directories;
 * outside ``server/internal/modules/all``, which is the composition registry where the ids are registered;
 * outside generated files (the ``Code generated ... DO NOT EDIT`` header);
@@ -89,6 +92,7 @@ _SIMPLE_ESCAPES = {
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 GIT_TIMEOUT = 60
+LS_TREE_CHUNK = 500
 
 
 class ExtensionNameError(Exception):
@@ -118,7 +122,14 @@ def is_generated(text):
 
 
 def counted_path(rel):
-    """Whether a repo-relative path is one of the non-test Core Go files this check counts."""
+    """Whether a repo-relative path is one of the non-test Core Go files this check counts.
+
+    The prefix is mandatory: ``merge_base.changed()`` lists every changed path in the repository, and
+    without this guard the check would count Go code under ``extensions/`` (an extension naming its own
+    id), ``server/cmd`` or ``sdk/go``. Only Core's own ``server/internal`` tree is in scope.
+    """
+    if not rel.startswith(CORE_DIR + "/"):
+        return False
     if not rel.endswith(".go"):
         return False
     if rel.endswith("_test.go"):
@@ -257,6 +268,107 @@ def _head_text(root, path):
     return None
 
 
+def _diff_name_status(root, base, head):
+    """Changed (status, old_path, new_path) entries between two commits, renames paired."""
+    result = _git(root, ["diff", "--name-status", "-M", "-l0", "-z", base, head, "--", CORE_DIR])
+    fields = result.stdout.decode("utf-8", "surrogateescape").split("\0")
+    changes = []
+    i = 0
+    while i < len(fields) and fields[i]:
+        status = fields[i]
+        code = status[0]
+        if code in ("R", "C"):
+            old_path, new_path = fields[i + 1], fields[i + 2]
+            i += 3
+        else:
+            old_path = new_path = fields[i + 1]
+            i += 2
+        changes.append((code, old_path, new_path))
+    return changes
+
+
+def _batch_blobs(root, rev, paths):
+    """{path: text} for the paths that are blobs at rev; missing paths are absent."""
+    if not paths:
+        return {}
+    oid_of = {}
+    paths = list(dict.fromkeys(paths))
+    for start in range(0, len(paths), LS_TREE_CHUNK):
+        chunk = paths[start:start + LS_TREE_CHUNK]
+        result = _git(root, ["ls-tree", "-z", "--full-tree", rev, "--", *chunk])
+        for record in result.stdout.decode("utf-8", "surrogateescape").split("\0"):
+            if not record:
+                continue
+            meta, _, name = record.partition("\t")
+            fields = meta.split()
+            if len(fields) == 3 and fields[1] == "blob":
+                oid_of[name] = fields[2]
+    if not oid_of:
+        return {}
+    oids = list(dict.fromkeys(oid_of.values()))
+    proc = subprocess.run(["git", "-C", str(root), "cat-file", "--batch"],
+                          input=("".join(oid + "\n" for oid in oids)).encode(),
+                          capture_output=True, timeout=GIT_TIMEOUT)
+    if proc.returncode != 0:
+        raise ExtensionNameError("git cat-file --batch failed: "
+                                + (proc.stderr or b"").decode("utf-8", "replace").strip())
+    out = proc.stdout
+    blob_by_oid = {}
+    at = 0
+    for oid in oids:
+        nl = out.index(b"\n", at)
+        header = out[at:nl].split()
+        size = int(header[2])
+        blob_by_oid[oid] = out[nl + 1:nl + 1 + size]
+        at = nl + 1 + size + 1
+    return {path: blob_by_oid[oid].decode("utf-8", "replace")
+            for path, oid in oid_of.items() if oid in blob_by_oid}
+
+
+def compare_revisions(root, base, head, ids):
+    """Compare two commits with the shipped counting logic (CI and replay entry point).
+
+    Only files under ``server/internal`` the diff touches are read on each side; every untouched file is
+    identical at both revisions and cancels, so the per-id sum is exactly the whole-tree difference.
+    Returns ``(rises, changed_count)``.
+    """
+    changes = _diff_name_status(root, base, head)
+    base_paths, head_paths, relevant = set(), set(), []
+    for code, old_path, new_path in changes:
+        old_counts = counted_path(old_path)
+        new_counts = counted_path(new_path)
+        if not (old_counts or new_counts):
+            continue
+        relevant.append((old_path, new_path, old_counts, new_counts))
+        if old_counts:
+            base_paths.add(old_path)
+        if new_counts:
+            head_paths.add(new_path)
+
+    base_texts = _batch_blobs(root, base, sorted(base_paths))
+    head_texts = _batch_blobs(root, head, sorted(head_paths))
+
+    base_counts = Counter()
+    head_counts = Counter()
+    head_hits_by_path = {}
+    for old_path, new_path, old_counts, new_counts in relevant:
+        if old_counts and old_path in base_texts:
+            text = base_texts[old_path]
+            if not is_generated(text):
+                base_counts.update(scan_text(text, ids)[0])
+        if new_counts and new_path in head_texts:
+            text = head_texts[new_path]
+            if is_generated(text):
+                continue
+            counts, hits = scan_text(text, ids)
+            head_counts.update(counts)
+            if hits:
+                head_hits_by_path[new_path] = (hits, text)
+
+    rises = _rises(root, base, head, ids, base_counts, head_counts, head_hits_by_path)
+    return rises, len(relevant)
+
+
 def compare(root, merge_base, ids):
     """Compare the merge base with the working tree for the touched Core files.
 
@@ -268,26 +380,29 @@ def compare(root, merge_base, ids):
 
     base_counts = Counter()
     head_counts = Counter()
-    # path -> head hits [(id, line)] and head text for files present on the working side
+    # path -> (hits, head text) for files present on the working side
     head_hits_by_path = {}
-    head_text_by_path = {}
 
     for path in changed:
         base_text = base_texts.get(path)
         if base_text is not None and not is_generated(base_text):
-            bc, _ = scan_text(base_text, ids)
-            base_counts.update(bc)
+            base_counts.update(scan_text(base_text, ids)[0])
         head_text = _head_text(root, path)
         if head_text is None:
             continue  # deleted in the change: its head count is zero
         if is_generated(head_text):
             continue
-        hc, hits = scan_text(head_text, ids)
-        head_counts.update(hc)
+        counts, hits = scan_text(head_text, ids)
+        head_counts.update(counts)
         if hits:
-            head_hits_by_path[path] = hits
-            head_text_by_path[path] = head_text
+            head_hits_by_path[path] = (hits, head_text)
 
+    rises = _rises(root, merge_base.commit, "HEAD", ids, base_counts, head_counts, head_hits_by_path)
+    return rises, len(changed)
+
+
+def _rises(root, base_commit, head_ref, ids, base_counts, head_counts, head_hits_by_path):
+    """Build Rise objects for ids whose count grew, attributing added lines on the head side."""
     rises = []
     added_cache = {}
     for extension_id in sorted(set(head_counts) | set(base_counts)):
@@ -295,10 +410,9 @@ def compare(root, merge_base, ids):
         head_n = head_counts.get(extension_id, 0)
         if head_n <= base_n:
             continue
-        locations = _new_locations(root, merge_base.commit, extension_id,
-                                   head_hits_by_path, head_text_by_path, added_cache)
+        locations = _new_locations(root, base_commit, extension_id, head_hits_by_path, added_cache)
         rises.append(Rise(extension_id, base_n, head_n, locations))
-    return rises, len(changed)
+    return rises
 
 
 def _added_lines(root, commit, path):
@@ -307,16 +421,18 @@ def _added_lines(root, commit, path):
     return added_line_numbers(result.stdout.decode("utf-8", "replace"))
 
 
-def _new_locations(root, commit, extension_id, hits_by_path, text_by_path, added_cache):
+def _new_locations(root, commit, extension_id, hits_by_path, added_cache):
     """The added occurrences of one id.
 
-    For a tracked file the unified diff names the added new-side lines, so only those are reported. An
-    untracked file has no diff against the base (the base does not have it); every occurrence in it is new.
-    If diff attribution yields nothing for a file that clearly contains the id, fall back to all its
-    occurrences rather than hide the cause of the rise. ``added_cache`` memoizes each path's added lines.
+    ``hits_by_path`` maps path to ``(hits, head_text)``. For a tracked file the unified diff names the
+    added new-side lines, so only those are reported. A file absent from the base (new) has no diff
+    attribution; every occurrence in it is new. If attribution yields nothing for a file that clearly
+    contains the id, fall back to all its occurrences rather than hide the cause of the rise.
+    ``added_cache`` memoizes each path's added lines.
     """
     locations = []
-    for path, hits in sorted(hits_by_path.items()):
+    for path in sorted(hits_by_path):
+        hits, text = hits_by_path[path]
         id_lines = [line for value, line in hits if value == extension_id]
         if not id_lines:
             continue
@@ -326,8 +442,7 @@ def _new_locations(root, commit, extension_id, hits_by_path, text_by_path, added
         if added:
             chosen = [line for line in id_lines if line in added] or id_lines
         else:
-            chosen = id_lines  # untracked/new file: every occurrence is added
-        text = text_by_path.get(path, "")
+            chosen = id_lines  # new file: every occurrence is added
         source_lines = text.splitlines()
         for line in chosen:
             snippet = source_lines[line - 1].strip() if 0 < line <= len(source_lines) else ""
@@ -358,19 +473,29 @@ def render(rises, base_label):
     return lines
 
 
-def check(root, base=None, env=None):
-    """Return failure lines; an empty list means the check passes. None base means nothing to compare."""
+def check(root, base=None, env=None, head=None):
+    """Return failure lines; an empty list means the check passes.
+
+    With ``head`` given (a commit), compare that revision against the resolved base with the shipped
+    revision logic; this is the CI/replay entry and needs no working tree. Without ``head``, compare the
+    merge base with the working tree (local check-fast). None base means nothing to compare.
+    """
     merge_base = ratchet_base.resolve(root, base, env)
     if merge_base is None:
         print("extension name ratchet: no base to compare (no --base/CI_BASE_SHA); nothing to check")
         return []
     ids = extension_ids(root)
-    rises, changed_files = compare(root, merge_base, ids)
+    if head:
+        rises, changed_files = compare_revisions(root, merge_base.commit, head, ids)
+        label = merge_base.label + ".." + str(head)[:12]
+    else:
+        rises, changed_files = compare(root, merge_base, ids)
+        label = merge_base.label
     if not rises:
         print("extension name ratchet: {0} extension id(s) compared across {1} changed Core file(s) against "
-              "merge base {2}; no id rose".format(len(ids), changed_files, merge_base.label))
+              "{2}; no id rose".format(len(ids), changed_files, label))
         return []
-    return render(rises, merge_base.label)
+    return render(rises, label)
 
 
 def main(argv=None):
@@ -378,6 +503,7 @@ def main(argv=None):
     parser.add_argument("--root", default=str(ratchet_base.source_root(__file__)),
                         help="repository root (default: this checkout)")
     parser.add_argument("--base", help="base ref (default: CI_BASE_SHA); the merge base is compared")
+    parser.add_argument("--head", help="head commit to compare against the base (CI/replay); default: working tree")
     parser.add_argument("--print", action="store_true", help="print the current per-id counts and exit")
     args = parser.parse_args(argv)
     try:
@@ -396,7 +522,7 @@ def main(argv=None):
             for extension_id, n in sorted(counts.items()):
                 print("{0:4d}  {1}".format(n, extension_id))
             return 0
-        problems = check(args.root, args.base)
+        problems = check(args.root, args.base, head=args.head)
     except (ExtensionNameError, ratchet_base.BaseError, OSError, ValueError) as error:
         print("extension name ratchet: {0}".format(error), file=sys.stderr)
         return 2

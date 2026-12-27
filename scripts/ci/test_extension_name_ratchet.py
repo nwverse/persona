@@ -54,6 +54,12 @@ class LexerTests(unittest.TestCase):
             "server/internal/extmgr/voice_extension.go",
         ]
         no = [
+            # The mandatory server/internal/ prefix: everything outside Core is out of scope.
+            "extensions/zz-probe/main.go",
+            "extensions/agent-bypass-allow/main.go",
+            "server/cmd/personad/main.go",
+            "server/extensions/recording/main.go",
+            "sdk/go/foo/bar.go",
             "server/internal/hub/hub_test.go",
             "server/internal/assistant/testdata/x.go",
             "server/internal/assistant/x/testdata/y.go",
@@ -61,6 +67,8 @@ class LexerTests(unittest.TestCase):
             "server/internal/modules/all/all.go",
             "server/internal/hub/hub.txt",
             "server/internal/other.md",
+            # A same-named directory elsewhere must not count either.
+            "server/cmd/internal/hub.go",
         ]
         for path in yes:
             self.assertTrue(ratchet.counted_path(path), path)
@@ -102,6 +110,7 @@ class GitCase(unittest.TestCase):
         self._git("add", ".")
         self._git("commit", "-q", "-m", "base")
         self.base = "HEAD"
+        self.base_sha = self._git("rev-parse", "HEAD")
 
     def _restore_base_env(self):
         if self._saved_base is not None:
@@ -170,11 +179,60 @@ class ComparisonTests(GitCase):
         code, _, _ = self.check()
         self.assertEqual(code, 0)
 
-    def test_a_new_extension_directory_without_core_mention_passes(self):
-        # newext already exists in the fixture; add a fresh id directory in the change.
-        (self.repo / "extensions" / "brandnew").mkdir(parents=True)
-        self.write("server/internal/other.go", "package internal\n\nconst unrelated = 1\n")
+    def test_a_new_extension_directory_with_its_own_code_passes(self):
+        # The extension's own Go code may name its own id and another extension id: extensions/ is out of
+        # scope, so this must not fail (the reported scope bug).
+        ext = self.repo / "extensions" / "zz-probe"
+        ext.mkdir(parents=True)
+        self.write("extensions/zz-probe/main.go",
+                   'package main\n\nconst id = "zz-probe"\nconst peer = "gitlab"\n')
+        self.write("extensions/agent-bypass-allow/main.go",
+                   'package main\n\nconst peer = "gitlab"\n')
         self.assertEqual(self.rises(), [])
+        code, _, err = self.check()
+        self.assertEqual(code, 0, err)
+
+    def test_go_code_outside_server_internal_is_not_counted(self):
+        # server/cmd, sdk/go and server/extensions are Core-adjacent but not server/internal.
+        self.write("server/cmd/personad/main.go", 'package main\n\nconst id = "gitlab"\n')
+        self.write("sdk/go/foo/bar.go", 'package foo\n\nconst id = "github"\n')
+        self.write("server/extensions/recording/main.go", 'package recording\n\nconst id = "recording"\n')
+        self.assertEqual(self.rises(), [])
+        code, _, err = self.check()
+        self.assertEqual(code, 0, err)
+
+    def test_a_core_addition_is_not_cancelled_by_an_extension_removal(self):
+        # The old whole-repo comparison let a Core addition be offset by deleting a mention under
+        # extensions/. Only server/internal counts, so the Core rise is still reported.
+        self.write("extensions/gitlab/main.go", 'package gitlab\n\nconst id = "gitlab"\n')
+        self._git("add", ".")
+        self._git("commit", "-q", "-m", "extension with a mention")
+        self.base = "HEAD"
+        self.base_sha = self._git("rev-parse", "HEAD")
+        (self.repo / "extensions/gitlab/main.go").unlink()
+        self.write("server/internal/core.go",
+                   'package internal\n\nconst base = "github"\nconst added = "gitlab"\n')
+        rises = self.rises()
+        self.assertEqual([r.extension_id for r in rises], ["gitlab"])
+
+    def test_compare_revisions_uses_the_commit_entry_point(self):
+        # The CI/replay entry compares two commits, not the working tree.
+        self.write("server/internal/core.go",
+                   'package internal\n\nconst base = "github"\nconst added = "discord"\n')
+        self._git("add", ".")
+        self._git("commit", "-q", "-m", "add discord")
+        head = self._git("rev-parse", "HEAD")
+        rises, changed = ratchet.compare_revisions(self.repo, self.base_sha, head,
+                                                   ratchet.extension_ids(self.repo))
+        self.assertEqual([r.extension_id for r in rises], ["discord"])
+        self.assertGreaterEqual(changed, 1)
+        # An extension-only follow-up commit changes no Core count.
+        self.write("extensions/newext/main.go", 'package newext\n\nconst id = "newext"\n')
+        self._git("add", ".")
+        self._git("commit", "-q", "-m", "extension only")
+        head2 = self._git("rev-parse", "HEAD")
+        rises2, _ = ratchet.compare_revisions(self.repo, head, head2, ratchet.extension_ids(self.repo))
+        self.assertEqual(rises2, [])
 
     def test_fewer_mentions_pass(self):
         self.write("server/internal/core.go", "package internal\n")  # removed the github mention
