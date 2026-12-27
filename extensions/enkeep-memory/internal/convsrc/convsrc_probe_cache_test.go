@@ -41,20 +41,33 @@ func startFakeConvHub(t *testing.T, st *fakeConvHubState) *ext.Hub {
 	if st.lastUntil == nil {
 		st.lastUntil = map[string]string{}
 	}
-	c2sR, c2sW := io.Pipe()
-	s2cR, s2cW := io.Pipe()
-	hub := ext.NewHub(s2cR, c2sW)
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
+	toExt, fromHub := io.Pipe()
+	fromExt, toHub := io.Pipe()
+	t.Cleanup(func() {
+		cancel()
+		_ = fromHub.Close()
+		_ = toHub.Close()
+		_ = toExt.Close()
+		_ = fromExt.Close()
+	})
+	got := make(chan *ext.Hub, 1)
+	prog := ext.Program{ID: "enkeep-memory", Init: func(_ context.Context, _ *ext.Init, h *ext.Hub) (map[string]any, error) {
+		got <- h
+		return nil, nil
+	}}
+	go func() { _ = ext.Serve(ctx, toExt, toHub, prog) }()
+
+	var wmu sync.Mutex
+	send := func(fr fakeConvPipeFrame) {
+		b, _ := json.Marshal(fr)
+		wmu.Lock()
+		defer wmu.Unlock()
+		_, _ = fromHub.Write(append(b, '\n'))
+	}
 	go func() {
-		defer close(done)
-		_ = hub.Serve(ctx)
-	}()
-	go func() {
-		defer s2cW.Close()
-		sc := bufio.NewScanner(c2sR)
+		sc := bufio.NewScanner(fromExt)
 		sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-		enc := json.NewEncoder(s2cW)
 		for sc.Scan() {
 			var f fakeConvPipeFrame
 			if json.Unmarshal(sc.Bytes(), &f) != nil || f.Method == "" {
@@ -93,16 +106,17 @@ func startFakeConvHub(t *testing.T, st *fakeConvHubState) *ext.Hub {
 				res = wire.AssistantMessagesResult{Messages: filtered}
 			}
 			raw, _ := json.Marshal(res)
-			_ = enc.Encode(fakeConvPipeFrame{ID: f.ID, Result: raw})
+			send(fakeConvPipeFrame{ID: f.ID, Result: raw})
 		}
 	}()
-	t.Cleanup(func() {
-		cancel()
-		_ = c2sW.Close()
-		_ = s2cR.Close()
-		<-done
-	})
-	return hub
+	send(fakeConvPipeFrame{ID: "init-1", Method: "initialize", Params: json.RawMessage(`{"protocol":1}`)})
+	select {
+	case h := <-got:
+		return h
+	case <-time.After(5 * time.Second):
+		t.Fatal("fake conv hub did not initialize")
+		return nil
+	}
 }
 
 type noopKBSource struct{}
@@ -133,12 +147,12 @@ func TestSpawnedConversationProbeCachesOnDailyAndReadsMultiDayWithoutObservedUnt
 		},
 		msgsByID: map[string][]wire.AssistantMessage{
 			"spawn-today": {
-				{Seq: 1, At: dayStart.Add(9 * time.Hour), Role: "user", Content: "Please check the release checklist."},
-				{Seq: 2, At: dayStart.Add(9*time.Hour + time.Minute), Role: "assistant", Content: "Checked and ready."},
+				{Seq: 1, At: dayStart.Add(9 * time.Hour), Role: wire.AssistantRoleUser, Text: "Please check the release checklist."},
+				{Seq: 2, At: dayStart.Add(9*time.Hour + time.Minute), Role: wire.AssistantRoleAssistant, Text: "Checked and ready."},
 			},
 			"spawn-nextday": {
-				{Seq: 1, At: dayStart.Add(22 * time.Hour), Role: "assistant", Content: "Automated nightly ping."},
-				{Seq: 2, At: dayEnd.Add(time.Hour), Role: "user", Content: "Human reply on the next day."},
+				{Seq: 1, At: dayStart.Add(22 * time.Hour), Role: wire.AssistantRoleAssistant, Text: "Automated nightly ping."},
+				{Seq: 2, At: dayEnd.Add(time.Hour), Role: wire.AssistantRoleUser, Text: "Human reply on the next day."},
 			},
 		},
 	}

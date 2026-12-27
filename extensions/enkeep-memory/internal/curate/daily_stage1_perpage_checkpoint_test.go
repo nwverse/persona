@@ -49,68 +49,63 @@ func startPagedKBHub(t *testing.T, srv *pagedKBServer) *ext.Hub {
 	if srv.release == nil {
 		srv.release = make(chan struct{})
 	}
-	c2sR, c2sW := io.Pipe()
-	s2cR, s2cW := io.Pipe()
-	hub := ext.NewHub(s2cR, c2sW)
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
+	toExt, fromHub := io.Pipe()
+	fromExt, toHub := io.Pipe()
+	t.Cleanup(func() {
+		select {
+		case <-srv.release:
+		default:
+			close(srv.release)
+		}
+		cancel()
+		_ = fromHub.Close()
+		_ = toHub.Close()
+		_ = toExt.Close()
+		_ = fromExt.Close()
+	})
+	got := make(chan *ext.Hub, 1)
+	prog := ext.Program{ID: "enkeep-memory", Init: func(_ context.Context, _ *ext.Init, h *ext.Hub) (map[string]any, error) {
+		got <- h
+		return nil, nil
+	}}
+	go func() { _ = ext.Serve(ctx, toExt, toHub, prog) }()
+
+	var wmu sync.Mutex
+	send := func(fr aggPipeFrame) {
+		b, _ := json.Marshal(fr)
+		wmu.Lock()
+		defer wmu.Unlock()
+		_, _ = fromHub.Write(append(b, '\n'))
+	}
 	go func() {
-		defer close(done)
-		_ = hub.Serve(ctx)
-	}()
-	go func() {
-		defer s2cW.Close()
-		sc := bufio.NewScanner(c2sR)
+		sc := bufio.NewScanner(fromExt)
 		sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-		enc := json.NewEncoder(s2cW)
 		for sc.Scan() {
 			var f aggPipeFrame
 			if json.Unmarshal(sc.Bytes(), &f) != nil || f.Method == "" {
 				continue
 			}
-			var res any
-			switch f.Method {
-			case "kb.owner":
-				res = wire.KBOwner{Name: "Alex"}
-			case "kb.recent":
-				srv.recentCalls.Add(1)
-				var p wire.KBRecentParams
-				_ = json.Unmarshal(f.Params, &p)
-				if p.By == "observed" {
-					res = wire.KBRecentResult{}
-				} else if srv.pages > 1 {
-					page := p.Offset + 1
-					if srv.hangPage == page {
-						<-srv.release
-					}
-					if srv.pageDelay > 0 {
-						time.Sleep(srv.pageDelay)
-					}
-					var next *int
-					if page < srv.pages {
-						n := page
-						next = &n
-					}
-					var items []wire.KBEntry
-					if page == 1 {
-						items = srv.recentEntries
-					}
-					res = wire.KBRecentResult{Items: items, NextOffset: next}
-				} else {
-					res = wire.KBRecentResult{Items: srv.recentEntries}
-				}
-			case "kb.list":
-				var p wire.KBListParams
-				_ = json.Unmarshal(f.Params, &p)
-				if p.Kind == "people" {
-					srv.listPeopleCnt.Add(1)
-					if srv.peopleHang {
-						<-srv.release
-					}
-					if srv.pages > 1 {
+			go func(f aggPipeFrame) {
+				out := aggPipeFrame{ID: f.ID}
+				switch f.Method {
+				case "kb.owner":
+					out.Result, _ = json.Marshal(wire.KBOwner{Name: "Alex"})
+				case "kb.recent":
+					srv.recentCalls.Add(1)
+					var p wire.KBRecentParams
+					_ = json.Unmarshal(f.Params, &p)
+					if p.ByObserved {
+						out.Result, _ = json.Marshal(wire.KBRecentResult{})
+					} else if srv.pages > 1 {
 						page := p.Offset + 1
 						if srv.hangPage == page {
-							<-srv.release
+							select {
+							case <-srv.release:
+								return
+							case <-ctx.Done():
+								return
+							}
 						}
 						if srv.pageDelay > 0 {
 							time.Sleep(srv.pageDelay)
@@ -122,52 +117,87 @@ func startPagedKBHub(t *testing.T, srv *pagedKBServer) *ext.Hub {
 						}
 						var items []wire.KBEntry
 						if page == 1 {
-							items = srv.peopleEntries
+							items = srv.recentEntries
 						}
-						res = wire.KBListResult{Items: items, NextOffset: next}
+						out.Result, _ = json.Marshal(wire.KBRecentResult{Items: items, NextOffset: next})
 					} else {
-						res = wire.KBListResult{Items: srv.peopleEntries}
+						out.Result, _ = json.Marshal(wire.KBRecentResult{Items: srv.recentEntries})
 					}
-				} else {
-					res = wire.KBListResult{}
+				case "kb.list":
+					var p wire.KBListParams
+					_ = json.Unmarshal(f.Params, &p)
+					if p.Kind == "people" {
+						srv.listPeopleCnt.Add(1)
+						if srv.peopleHang {
+							select {
+							case <-srv.release:
+								return
+							case <-ctx.Done():
+								return
+							}
+						}
+						if srv.pages > 1 {
+							page := p.Offset + 1
+							if srv.hangPage == page {
+								select {
+								case <-srv.release:
+									return
+								case <-ctx.Done():
+									return
+								}
+							}
+							if srv.pageDelay > 0 {
+								time.Sleep(srv.pageDelay)
+							}
+							var next *int
+							if page < srv.pages {
+								n := page
+								next = &n
+							}
+							var items []wire.KBEntry
+							if page == 1 {
+								items = srv.peopleEntries
+							}
+							out.Result, _ = json.Marshal(wire.KBListResult{Items: items, NextOffset: next})
+						} else {
+							out.Result, _ = json.Marshal(wire.KBListResult{Items: srv.peopleEntries})
+						}
+					} else {
+						out.Result, _ = json.Marshal(wire.KBListResult{})
+					}
+				case "kb.get":
+					var p wire.KBGetParams
+					_ = json.Unmarshal(f.Params, &p)
+					srv.mu.Lock()
+					d, ok := srv.details[p.Kind+"/"+p.ID]
+					srv.mu.Unlock()
+					if !ok {
+						out.Error = &ext.Error{Code: wire.KBErrorCodeNotFound, Message: "missing"}
+					} else {
+						out.Result, _ = json.Marshal(wire.KBGetResult{Detail: d})
+					}
+				case "kb.day":
+					var p wire.KBDayParams
+					_ = json.Unmarshal(f.Params, &p)
+					srv.mu.Lock()
+					ms := srv.dayMsgs[p.ID]
+					srv.mu.Unlock()
+					out.Result, _ = json.Marshal(wire.KBDayResult{Day: p.Day, Messages: ms})
+				default:
+					out.Result = json.RawMessage(`{}`)
 				}
-			case "kb.get":
-				var p wire.KBGetParams
-				_ = json.Unmarshal(f.Params, &p)
-				srv.mu.Lock()
-				d, ok := srv.details[p.Kind+"/"+p.ID]
-				srv.mu.Unlock()
-				if !ok {
-					_ = enc.Encode(aggPipeFrame{ID: f.ID, Error: &ext.Error{Code: "not_found", Message: "missing"}})
-					continue
-				}
-				res = d
-			case "kb.day":
-				var p wire.KBDayParams
-				_ = json.Unmarshal(f.Params, &p)
-				srv.mu.Lock()
-				ms := srv.dayMsgs[p.Chat]
-				srv.mu.Unlock()
-				res = wire.KBDayResult{Day: p.Day, Messages: ms}
-			default:
-				res = map[string]any{}
-			}
-			raw, _ := json.Marshal(res)
-			_ = enc.Encode(aggPipeFrame{ID: f.ID, Result: raw})
+				send(out)
+			}(f)
 		}
 	}()
-	t.Cleanup(func() {
-		select {
-		case <-srv.release:
-		default:
-			close(srv.release)
-		}
-		cancel()
-		_ = c2sW.Close()
-		_ = s2cR.Close()
-		<-done
-	})
-	return hub
+	send(aggPipeFrame{ID: "init-1", Method: "initialize", Params: json.RawMessage(`{"protocol":1}`)})
+	select {
+	case h := <-got:
+		return h
+	case <-time.After(5 * time.Second):
+		t.Fatal("fake paged kb hub did not initialize")
+		return nil
+	}
 }
 
 func TestStage1PerPageTimeoutAllowsTenSlowPagesAndFailsHungPage(t *testing.T) {
@@ -411,7 +441,7 @@ func TestStage1SourceCheckpointReuseDeletionPrivateRefilterAndInvalidation(t *te
 		hub := startPagedKBHub(t, srv)
 		cs := convsrc.With(kbsrc.Hub{H: hub}, convR, time.UTC)
 		hh := &hubapi.HTTP{Base: todoSrv.URL, Token: "tok", Client: todoSrv.Client()}
-		ss := srcs.With(cs, hh, "test-host", time.UTC)
+		ss := srcs.With(cs, hh, time.UTC)
 		c := &Curator{
 			St:                          st,
 			Src:                         ss,
@@ -421,7 +451,10 @@ func TestStage1SourceCheckpointReuseDeletionPrivateRefilterAndInvalidation(t *te
 			Stage1AggregateReadTimeout:  10 * time.Second,
 			Logf:                        func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
 		}
-		cp := openDailyCheckpoint(dir, day, c.now, c.logf)
+		cp, err := openDailyCheckpoint(dir, day, false, c.now, c.logf)
+		if err != nil {
+			t.Fatal(err)
+		}
 		return c, cp, &logs
 	}
 
@@ -431,7 +464,7 @@ func TestStage1SourceCheckpointReuseDeletionPrivateRefilterAndInvalidation(t *te
 			{Kind: "recordings", ID: "rec-1", Name: "Morning Note", Updated: dayStart.Add(time.Hour)},
 		},
 		details: map[string]wire.KBDetail{
-			"recordings/rec-1": {Kind: "recordings", ID: "rec-1", Meta: json.RawMessage(`{"id":"rec-1","name":"Morning Note","recorded_at":"2026-12-23T01:00:00Z"}`), Body: "01:00 Alex: Draft plan."},
+			"recordings/rec-1": {Kind: "recordings", ID: "rec-1", Meta: json.RawMessage(`{"id":"rec-1","name":"Morning Note","recorded_at":"2026-12-23T01:00:00Z"}`), Summary: "01:00 Alex: Draft plan."},
 		},
 	}
 	convR := &fakeConvReader{
@@ -497,8 +530,8 @@ func TestStage1SourceCheckpointReuseDeletionPrivateRefilterAndInvalidation(t *te
 	srv.mu.Lock()
 	srv.details["recordings/rec-1"] = wire.KBDetail{
 		Kind: "recordings", ID: "rec-1",
-		Meta: json.RawMessage(`{"id":"rec-1","name":"Morning Note","private":true,"recorded_at":"2026-12-23T01:00:00Z"}`),
-		Body: "01:00 Alex: Secret content.",
+		Meta:    json.RawMessage(`{"id":"rec-1","name":"Morning Note","private":true,"recorded_at":"2026-12-23T01:00:00Z"}`),
+		Summary: "01:00 Alex: Secret content.",
 	}
 	srv.mu.Unlock()
 	todoMu.Lock()
@@ -552,7 +585,7 @@ func TestStage1SourceCheckpointReuseDeletionPrivateRefilterAndInvalidation(t *te
 
 	// Dry-run must not write stage1-sources.json.
 	_ = os.Remove(ckptPath)
-	ctxDry := withDryRun(withStage1SourceCache(withStage1ReadBudget(context.Background(), day, c5.Stage1ReadTimeout),
+	ctxDry := withDryRunContext(withStage1SourceCache(withStage1ReadBudget(context.Background(), day, c5.Stage1ReadTimeout),
 		cp5.openStage1Sources(dayStart, dayEnd, schema.DailyPrompt, schema.Ruleset)))
 	if _, _, _, err := c5.unitsWithStatsAndRecordingResolutionsAllowingPastEnd(ctxDry, day, nil); err != nil {
 		t.Fatalf("dry-run failed: %v", err)
