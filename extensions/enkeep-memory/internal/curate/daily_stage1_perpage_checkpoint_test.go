@@ -414,12 +414,16 @@ func TestStage1SourceCheckpointReuseDeletionPrivateRefilterAndInvalidation(t *te
 		case strings.HasPrefix(r.URL.Path, "/api/v1/tasks/"):
 			id := strings.TrimPrefix(r.URL.Path, "/api/v1/tasks/")
 			todoDetCnt.Add(1)
+			ts := dayStart.Add(3 * time.Hour)
+			if id == "td2" {
+				ts = dayStart.Add(4 * time.Hour)
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"task": map[string]any{
 					"id":         id,
 					"title":      "Task " + id,
-					"created_at": dayStart.Add(3 * time.Hour),
-					"updated_at": dayStart.Add(3 * time.Hour),
+					"created_at": ts,
+					"updated_at": ts,
 				},
 			})
 		case r.URL.Path == "/api/v1/sessions" || r.URL.Path == "/api/v1/interactions/history" || r.URL.Path == "/api/v1/assistant":

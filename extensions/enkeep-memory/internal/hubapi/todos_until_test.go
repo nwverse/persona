@@ -55,11 +55,15 @@ func TestTodosPreFiltersByUpperBoundAndReusesCachedDetails(t *testing.T) {
 			mu.Lock()
 			hydrated[id] = true
 			mu.Unlock()
+			upd := dayStart.Add(4 * time.Hour)
+			if id == "t-in-day" {
+				upd = dayStart.Add(3 * time.Hour)
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"task": map[string]any{
 					"id":          id,
 					"title":       "Hydrated " + id,
-					"updated_at":  dayStart.Add(4 * time.Hour),
+					"updated_at":  upd,
 					"done_reason": "finished",
 				},
 			})
