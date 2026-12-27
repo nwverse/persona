@@ -126,3 +126,95 @@ func TestRapidMinutesExactWholeMinutes(t *testing.T) {
 		}
 	})
 }
+
+func TestRapidDecodeCLIBucketResetTimeFallback(t *testing.T) {
+	now := time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC)
+	tsSnake := "2026-12-28T01:02:03Z"
+	tsCamel := "2026-12-29T04:05:06Z"
+	type fieldSpec struct {
+		present bool
+		raw     string
+		validTS string
+	}
+	drawField := func(rt *rapid.T, name, ts string) fieldSpec {
+		kind := rapid.SampledFrom([]string{"missing", "null", "empty", "blank", "zero", "valid"}).Draw(rt, name)
+		switch kind {
+		case "missing":
+			return fieldSpec{}
+		case "null":
+			return fieldSpec{present: true, raw: "null"}
+		case "empty":
+			return fieldSpec{present: true, raw: `""`}
+		case "blank":
+			ws := rapid.SampledFrom([]string{" ", "  ", "\t", " \n "}).Draw(rt, name+"_ws")
+			b, _ := json.Marshal(ws)
+			return fieldSpec{present: true, raw: string(b)}
+		case "zero":
+			return fieldSpec{present: true, raw: "0"}
+		default:
+			b, _ := json.Marshal(ts)
+			return fieldSpec{present: true, raw: string(b), validTS: ts}
+		}
+	}
+	rapid.Check(t, func(rt *rapid.T) {
+		snake := drawField(rt, "reset_time", tsSnake)
+		camel := drawField(rt, "resetTime", tsCamel)
+
+		fields := []string{`"id":"b1"`, `"window":"1h"`, `"remaining_fraction":0.5`}
+		if snake.present {
+			fields = append(fields, `"reset_time":`+snake.raw)
+		}
+		if camel.present {
+			fields = append(fields, `"resetTime":`+camel.raw)
+		}
+		raw := json.RawMessage("{" + joinComma(fields) + "}")
+		b, ok := decodeCLIBucket(raw)
+		if !ok {
+			rt.Fatalf("decodeCLIBucket(%s) failed", raw)
+		}
+		wantTS := snake.validTS
+		if wantTS == "" {
+			wantTS = camel.validTS
+		}
+		gotStr, _ := b.ResetTime.(string)
+		if wantTS != "" {
+			if gotStr != wantTS {
+				rt.Fatalf("ResetTime = %#v, want %q for %s", b.ResetTime, wantTS, raw)
+			}
+		} else if gotStr != "" && gotStr != " " && gotStr != "  " && gotStr != "\t" && gotStr != " \n " {
+			rt.Fatalf("ResetTime = %#v, want non-valid fallback for %s", b.ResetTime, raw)
+		}
+
+		stdout := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"buckets":[` + string(raw) + `]}}}`)
+		wins, status := ParseCLIUsage(stdout, nil, true, now)
+		if status != CLIStatusRead || len(wins) != 1 {
+			rt.Fatalf("ParseCLIUsage = (%+v, %d) for %s", wins, status, raw)
+		}
+		if wantTS != "" {
+			if wins[0].ResetsAt == nil || wins[0].ResetsAt.Format(time.RFC3339) != wantTS {
+				rt.Fatalf("ResetsAt = %v, want %s for %s", wins[0].ResetsAt, wantTS, raw)
+			}
+		} else if wins[0].ResetsAt != nil {
+			rt.Fatalf("ResetsAt = %v, want nil for %s", wins[0].ResetsAt, raw)
+		}
+
+		// Padded null in list[T].UnmarshalJSON must always be rejected.
+		pre := rapid.SampledFrom([]string{"", " ", "\t", "\n"}).Draw(rt, "pre")
+		post := rapid.SampledFrom([]string{"", " ", "\t", "\n"}).Draw(rt, "post")
+		var l list[json.RawMessage]
+		if err := l.UnmarshalJSON([]byte(pre + "null" + post)); err == nil {
+			rt.Fatalf("expected padded null %q to be rejected", pre+"null"+post)
+		}
+	})
+}
+
+func joinComma(parts []string) string {
+	out := ""
+	for i, p := range parts {
+		if i > 0 {
+			out += ","
+		}
+		out += p
+	}
+	return out
+}
