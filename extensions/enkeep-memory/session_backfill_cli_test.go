@@ -345,6 +345,7 @@ func setupBackfillCLIFixture(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	stStore.S.Installed = "2026-12-01T00:00:00Z"
 	stStore.S.SeenSessions = map[string]*store.SeenSession{
 		"host-a/ses-auto": {Title: "Task run", ByPersona: true, SessionClass: entry.SessionDirectHuman},
 	}

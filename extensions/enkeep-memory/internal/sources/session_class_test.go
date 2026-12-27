@@ -503,3 +503,317 @@ func TestTranscriptRewritePreservesProvenanceAndManagedTurns(t *testing.T) {
 		t.Fatalf("ses-unv fell back from unverified on rewrite: %+v", unv)
 	}
 }
+
+// Property-based table-driven verification of MergeSessionClass evidence-strength lattice
+// across diverse observation orders (from-start, incremental, rewrite, rerun, restart).
+func TestMergeSessionClassStrengthLatticeProperties(t *testing.T) {
+	type step struct {
+		name      string
+		next      store.SeenSession
+		fromStart bool
+		managed   bool
+	}
+	obsEmpty := step{name: "empty", next: store.SeenSession{SessionClassReason: entry.ReasonRevokedUnverifiedLegacy}, fromStart: true}
+	obsPlainUser := step{name: "user_coding", next: store.SeenSession{SessionClass: entry.SessionCodingAgent, SessionClassReason: "dev_repo_path", FirstMsgOrigin: "user"}, fromStart: true}
+	obsIncUser := step{name: "inc_user_human", next: store.SeenSession{SessionClass: entry.SessionDirectHuman, SessionClassReason: "legacy_personal_flow_space", FirstMsgOrigin: "user"}, fromStart: false}
+	obsFullHuman := step{name: "full_human", next: store.SeenSession{SessionClass: entry.SessionDirectHuman, SessionClassReason: "legacy_personal_flow_space", FirstMsgOrigin: "user"}, fromStart: true}
+	obsWeak := step{name: "weak_relay", next: store.SeenSession{SessionClass: entry.SessionDispatchedTask, SessionClassReason: ReasonWeakRelay, FirstMsgOrigin: "user", FirstMsgRelay: relay.RelayPersonaWeak}, fromStart: true}
+	obsMeta := step{name: "meta_dev", next: store.SeenSession{SessionClass: entry.SessionMetaDev, SessionClassReason: ReasonMetaDev, FirstMsgOrigin: "user"}, fromStart: false, managed: true}
+	obsNotice := step{name: "notice_disp", next: store.SeenSession{SessionClass: entry.SessionDispatchedTask, SessionClassReason: ReasonFirstMsgNotice, FirstMsgOrigin: "notice", FirstMsgRelay: relay.RelayPersonaStrong}, fromStart: false, managed: true}
+	obsByPersona := step{name: "by_persona", next: store.SeenSession{ByPersona: true, SessionClass: entry.SessionDispatchedTask, SessionClassReason: ReasonByPersona}, fromStart: false, managed: true}
+	obsSched := step{name: "scheduled", next: store.SeenSession{SessionClass: entry.SessionScheduled, SessionClassReason: ReasonScheduledTitle, FirstMsgOrigin: "notice"}, fromStart: false, managed: true}
+
+	sequences := []struct {
+		name  string
+		steps []step
+	}{
+		{"meta_then_rewritten_rerun_and_human", []step{obsMeta, obsPlainUser, obsFullHuman, obsEmpty, obsWeak}},
+		{"coding_then_meta_then_coding", []step{obsPlainUser, obsMeta, obsPlainUser, obsIncUser}},
+		{"weak_then_notice_then_user_empty", []step{obsWeak, obsPlainUser, obsNotice, obsPlainUser, obsFullHuman, obsEmpty}},
+		{"notice_then_meta_then_user", []step{obsNotice, obsMeta, obsPlainUser}},
+		{"scheduled_then_disp_then_meta_then_human", []step{obsSched, obsNotice, obsMeta, obsFullHuman}},
+		{"empty_then_by_persona_then_full_human", []step{obsEmpty, obsByPersona, obsFullHuman, obsPlainUser}},
+		{"human_coding_tie_non_managed", []step{obsEmpty, obsPlainUser, obsIncUser, obsFullHuman, obsWeak}},
+	}
+
+	isManagedState := func(ss store.SeenSession) bool {
+		ev := entry.Evidence{
+			Source: entry.SrcAgent, Ref: "agents/host-a/ses-prop", Day: "2026-12-21",
+			Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfStatement, Quote: "Line",
+		}
+		hint := entry.SessionQuoteHint{
+			ByPersona: ss.ByPersona, SessionClass: ss.SessionClass, StickyBy: ss.SessionClassReason,
+			FirstMsgOrigin: ss.FirstMsgOrigin, FirstMsgRelay: ss.FirstMsgRelay,
+		}
+		return entry.ResolveEvidenceSessionProvenance(ev, hint).Managed &&
+			entry.ClassifyOwnerQuote(ev, hint, entry.ProfileDefault) == entry.OwnerQuoteAutomated
+	}
+
+	for _, seq := range sequences {
+		t.Run(seq.name, func(t *testing.T) {
+			var cur store.SeenSession
+			seenManaged := false
+			for i, stp := range seq.steps {
+				meta := SessionMergeMeta{
+					SessionID:      "host-a/ses-prop",
+					FirstMsgOrigin: stp.next.FirstMsgOrigin,
+					FirstMsgRelay:  stp.next.FirstMsgRelay,
+					FromStart:      stp.fromStart,
+				}
+				next, _ := MergeSessionClass(cur, stp.next, meta)
+				// Invariant 3: repeating the exact same observation is strictly idempotent.
+				repeated, _ := MergeSessionClass(next, stp.next, meta)
+				if repeated != next {
+					t.Fatalf("step %d (%s) not idempotent:\nfirst =%+v\nsecond=%+v", i, stp.name, next, repeated)
+				}
+				// Invariant 2: once managed, never reverts to non-managed or loses stronger class/origin/relay.
+				if seenManaged && !isManagedState(next) {
+					t.Fatalf("step %d (%s) reverted managed session to non-managed: prev=%+v next=%+v", i, stp.name, cur, next)
+				}
+				if entry.SessionClassStrength(next.SessionClass) < entry.SessionClassStrength(cur.SessionClass) {
+					t.Fatalf("step %d (%s) downgraded SessionClass: %q -> %q", i, stp.name, cur.SessionClass, next.SessionClass)
+				}
+				if entry.StrongerFirstMsgOrigin(cur.FirstMsgOrigin, next.FirstMsgOrigin) != next.FirstMsgOrigin {
+					t.Fatalf("step %d (%s) downgraded FirstMsgOrigin: %q -> %q", i, stp.name, cur.FirstMsgOrigin, next.FirstMsgOrigin)
+				}
+				if entry.StrongerFirstMsgRelay(cur.FirstMsgRelay, next.FirstMsgRelay) != next.FirstMsgRelay {
+					t.Fatalf("step %d (%s) downgraded FirstMsgRelay: %q -> %q", i, stp.name, cur.FirstMsgRelay, next.FirstMsgRelay)
+				}
+				cur = next
+				if stp.managed {
+					seenManaged = true
+				}
+			}
+			// Invariant 1: if any step carried managed evidence, final state MUST be managed.
+			if seenManaged && !isManagedState(cur) {
+				t.Fatalf("sequence had managed evidence but final state is not managed: %+v", cur)
+			}
+		})
+	}
+
+	// Same-tier swap (direct_human <-> coding_agent) happens only on FromStart==true.
+	dh := store.SeenSession{SessionClass: entry.SessionDirectHuman, SessionClassReason: "legacy_personal_flow_space"}
+	ca := store.SeenSession{SessionClass: entry.SessionCodingAgent, SessionClassReason: "dev_repo_path"}
+	if got, _ := MergeSessionClass(dh, ca, SessionMergeMeta{SessionID: "host-a/tie", FromStart: false}); got.SessionClass != entry.SessionDirectHuman {
+		t.Fatalf("non-FromStart swapped same-tier direct_human -> %q", got.SessionClass)
+	}
+	if got, _ := MergeSessionClass(dh, ca, SessionMergeMeta{SessionID: "host-a/tie", FromStart: true}); got.SessionClass != entry.SessionCodingAgent {
+		t.Fatalf("FromStart did not swap same-tier direct_human -> coding_agent: %+v", got)
+	}
+}
+
+// End-to-end R4-M1 repro: rewrite (Pass 1) -> same-day rerun after cold restart (Pass 2) ->
+// next-day incremental turn (Pass 3) must preserve notice/persona_strong/meta_dev and emit Persona:.
+func TestR4M1RewriteRerunColdRestartStaysManaged(t *testing.T) {
+	day2 := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	day3 := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	hub := &rewritePagedHub{
+		sessions: []hubapi.Session{
+			{Machine: "host-a", ID: "ses-disp", Title: "worker", Updated: day2},
+			{Machine: "host-a", ID: "ses-meta", Title: "meta", Cwd: "/repos/app", Updated: day2},
+		},
+		bySession: map[string]hubapi.ItemsPage{
+			"host-a/ses-disp": {History: "v2", Items: []hubapi.Item{{Seq: 1, At: day2, Kind: hubapi.KindUser, Text: "Compacted disp turn"}}},
+			"host-a/ses-meta": {History: "v2", Items: []hubapi.Item{{Seq: 1, At: day2, Kind: hubapi.KindUser, Text: "Compacted meta turn"}}},
+		},
+	}
+	st := &store.State{
+		Cursors: map[string]string{
+			cursorKey("host-a/ses-disp"): "10|2026-12-20",
+			cursorKey("host-a/ses-meta"): "10|2026-12-20",
+		},
+		SeenSessions: map[string]*store.SeenSession{
+			"host-a/ses-disp": {
+				Last: "2026-12-20", Cwd: "/ops/runner", ByPersona: true,
+				SessionClass: entry.SessionDispatchedTask, SessionClassReason: ReasonFirstMsgNotice,
+				FirstMsgOrigin: "notice", FirstMsgRelay: relay.RelayPersonaStrong,
+			},
+			"host-a/ses-meta": {
+				Last: "2026-12-20", Cwd: "/repos/app",
+				SessionClass: entry.SessionMetaDev, SessionClassReason: ReasonMetaDev,
+				FirstMsgOrigin: "notice", FirstMsgRelay: relay.RelayPersonaStrong,
+			},
+		},
+	}
+
+	// Pass 1 (rewrite detection) and Pass 2 (cold restart same-day rerun where v.Rewritten==false).
+	for pass := 1; pass <= 2; pass++ {
+		src := With(nil, hub, time.UTC)
+		src.Begin(st, "2026-12-21")
+		_ = src.agentEntries(context.Background(), day2.Add(-time.Hour), day2.Add(time.Hour))
+		for _, id := range []string{"host-a/ses-disp", "host-a/ses-meta"} {
+			if _, err := src.agentDay(context.Background(), id, "2026-12-21"); err != nil {
+				t.Fatalf("pass %d agentDay(%s): %v", pass, id, err)
+			}
+		}
+		src.End(st, "2026-12-21", 2)
+	}
+
+	// Pass 3: next-day incremental turn on rewritten ses-meta must still be Persona: and automated.
+	hub.sessions[1].Updated = day3
+	hub.bySession["host-a/ses-meta"] = hubapi.ItemsPage{
+		History: "v2",
+		Items: []hubapi.Item{
+			{Seq: 1, At: day2, Kind: hubapi.KindUser, Text: "Compacted meta turn"},
+			{Seq: 2, At: day3, Kind: hubapi.KindUser, Text: "Day 3 follow-up on rewritten meta_dev"},
+		},
+	}
+	src3 := With(nil, hub, time.UTC)
+	src3.Begin(st, "2026-12-22")
+	_ = src3.agentEntries(context.Background(), day3.Add(-time.Hour), day3.Add(time.Hour))
+	lines, err := src3.agentDay(context.Background(), "host-a/ses-meta", "2026-12-22")
+	if err != nil || len(lines) != 1 {
+		t.Fatalf("pass 3 agentDay(ses-meta) = %+v (err=%v)", lines, err)
+	}
+	if !strings.Contains(lines[0], "Persona:") || strings.Contains(lines[0], "我:") {
+		t.Fatalf("R4-M1: pass 3 attributed managed meta_dev turn to owner: %q", lines[0])
+	}
+	src3.End(st, "2026-12-22", 1)
+
+	if ss := st.SeenSessions["host-a/ses-disp"]; ss.FirstMsgOrigin != "notice" || ss.FirstMsgRelay != relay.RelayPersonaStrong {
+		t.Fatalf("R4-M1: ses-disp lost markers after rerun: %+v", ss)
+	}
+	if ss := st.SeenSessions["host-a/ses-meta"]; ss.SessionClass != entry.SessionMetaDev || ss.FirstMsgOrigin != "notice" || ss.FirstMsgRelay != relay.RelayPersonaStrong {
+		t.Fatalf("R4-M1: ses-meta degraded after rerun: %+v", ss)
+	}
+	ev := entry.Evidence{
+		Source: entry.SrcAgent, Ref: "agents/host-a/ses-meta", Day: "2026-12-22",
+		Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfStatement, Quote: "Day 3 follow-up",
+	}
+	if got := entry.ClassifyOwnerQuote(ev, st.QuoteHint(ev.Ref), entry.ProfileDefault); got != entry.OwnerQuoteAutomated {
+		t.Fatalf("R4-M1: ClassifyOwnerQuote = %q, want automated", got)
+	}
+}
+
+// End-to-end R4-M2 repro: misclassified coding_agent session encountering stronger meta_dev
+// or notice/persona_strong on rewrite must upgrade and emit Persona: on subsequent reads.
+func TestR4M2MisclassifiedUpgradesOnRewrite(t *testing.T) {
+	day2 := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	day3 := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	hub := &rewritePagedHub{
+		sessions: []hubapi.Session{
+			{Machine: "host-a", ID: "ses-upg-meta", Title: "dev", Cwd: "/repos/app", Updated: day2},
+			{Machine: "host-a", ID: "ses-upg-relay", Title: "dev2", Cwd: "/repos/app", Updated: day2},
+		},
+		bySession: map[string]hubapi.ItemsPage{
+			"host-a/ses-upg-meta": {
+				History: "v2",
+				Items: []hubapi.Item{
+					{Seq: 1, At: day2, Kind: hubapi.KindUser, Text: "Update CLAUDE.md and SKILL.md rules"},
+					{Seq: 2, At: day2.Add(time.Minute), Kind: hubapi.KindFold, Fold: &hubapi.Fold{From: 2, To: 4, Calls: 4, Files: []string{"CLAUDE.md"}}},
+				},
+			},
+			"host-a/ses-upg-relay": {
+				History: "v2",
+				Items: []hubapi.Item{
+					{Seq: 1, At: day2, Kind: hubapi.KindNotice, Notice: "persona", Text: "<persona-context kind=\"task\">brief</persona-context>\nRun automated verification"},
+				},
+			},
+		},
+	}
+	st := &store.State{
+		Cursors: map[string]string{
+			cursorKey("host-a/ses-upg-meta"):  "10|2026-12-20",
+			cursorKey("host-a/ses-upg-relay"): "10|2026-12-20",
+		},
+		SeenSessions: map[string]*store.SeenSession{
+			"host-a/ses-upg-meta": {
+				Last: "2026-12-20", Cwd: "/repos/app",
+				SessionClass: entry.SessionCodingAgent, SessionClassReason: "dev_repo_path", FirstMsgOrigin: "user",
+			},
+			"host-a/ses-upg-relay": {
+				Last: "2026-12-20", Cwd: "/repos/app",
+				SessionClass: entry.SessionCodingAgent, SessionClassReason: "dev_repo_path",
+				FirstMsgOrigin: "user", FirstMsgRelay: relay.RelayPersonaWeak,
+			},
+		},
+	}
+
+	src := With(nil, hub, time.UTC)
+	src.Begin(st, "2026-12-21")
+	_ = src.agentEntries(context.Background(), day2.Add(-time.Hour), day2.Add(time.Hour))
+	for _, id := range []string{"host-a/ses-upg-meta", "host-a/ses-upg-relay"} {
+		if _, err := src.agentDay(context.Background(), id, "2026-12-21"); err != nil {
+			t.Fatalf("agentDay(%s): %v", id, err)
+		}
+	}
+	src.End(st, "2026-12-21", 2)
+
+	if ss := st.SeenSessions["host-a/ses-upg-meta"]; ss.SessionClass != entry.SessionMetaDev || ss.SessionClassReason != ReasonMetaDev {
+		t.Fatalf("R4-M2: ses-upg-meta did not upgrade to meta_dev: %+v", ss)
+	}
+	if ss := st.SeenSessions["host-a/ses-upg-relay"]; ss.SessionClass != entry.SessionDispatchedTask ||
+		ss.FirstMsgOrigin != "notice" || ss.FirstMsgRelay != relay.RelayPersonaStrong {
+		t.Fatalf("R4-M2: ses-upg-relay did not upgrade origin/relay: %+v", ss)
+	}
+
+	// Pass 2: next-day follow-up turns on both upgraded sessions must emit Persona: and automated.
+	hub.sessions[0].Updated, hub.sessions[1].Updated = day3, day3
+	hub.bySession["host-a/ses-upg-meta"] = hubapi.ItemsPage{
+		History: "v2",
+		Items:   append(hub.bySession["host-a/ses-upg-meta"].Items, hubapi.Item{Seq: 5, At: day3, Kind: hubapi.KindUser, Text: "Plain follow-up"}),
+	}
+	hub.bySession["host-a/ses-upg-relay"] = hubapi.ItemsPage{
+		History: "v2",
+		Items:   append(hub.bySession["host-a/ses-upg-relay"].Items, hubapi.Item{Seq: 2, At: day3, Kind: hubapi.KindUser, Text: "Plain follow-up"}),
+	}
+	src2 := With(nil, hub, time.UTC)
+	src2.Begin(st, "2026-12-22")
+	_ = src2.agentEntries(context.Background(), day3.Add(-time.Hour), day3.Add(time.Hour))
+	for _, id := range []string{"host-a/ses-upg-meta", "host-a/ses-upg-relay"} {
+		lines, err := src2.agentDay(context.Background(), id, "2026-12-22")
+		if err != nil || len(lines) != 1 {
+			t.Fatalf("pass 2 agentDay(%s) = %+v (err=%v)", id, lines, err)
+		}
+		if !strings.Contains(lines[0], "Persona:") || strings.Contains(lines[0], "我:") {
+			t.Fatalf("R4-M2: upgraded session %s attributed turn to owner: %q", id, lines[0])
+		}
+		ev := entry.Evidence{
+			Source: entry.SrcAgent, Ref: "agents/" + id, Day: "2026-12-22",
+			Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfStatement, Quote: "Plain follow-up",
+		}
+		if got := entry.ClassifyOwnerQuote(ev, st.QuoteHint(ev.Ref), entry.ProfileDefault); got != entry.OwnerQuoteAutomated {
+			t.Fatalf("R4-M2: ClassifyOwnerQuote(%s) = %q, want automated", id, got)
+		}
+	}
+}
+
+// Guard agents.go:442: folded() must backfill missing Cwd and ByPersona from s.seen when Hub re-listing omits them.
+func TestFoldedFillSessionFromSeenCwdAndByPersona(t *testing.T) {
+	day := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	hub := &rewritePagedHub{
+		sessions: []hubapi.Session{
+			{Machine: "host-a", ID: "ses-cwd-only", Title: "worker", Updated: day}, // Cwd omitted
+			{Machine: "host-a", ID: "ses-byp-only", Title: "worker", Updated: day}, // ByPersona omitted
+		},
+		bySession: map[string]hubapi.ItemsPage{
+			"host-a/ses-cwd-only": {Items: []hubapi.Item{{Seq: 1, At: day, Kind: hubapi.KindUser, Text: "Plain prompt"}}},
+			"host-a/ses-byp-only": {Items: []hubapi.Item{{Seq: 1, At: day, Kind: hubapi.KindUser, Text: "Plain prompt"}}},
+		},
+	}
+	st := &store.State{
+		SeenSessions: map[string]*store.SeenSession{
+			"host-a/ses-cwd-only": {Last: "2026-12-20", Cwd: "/worktrees/task-todo-77"},
+			"host-a/ses-byp-only": {Last: "2026-12-20", ByPersona: true},
+		},
+	}
+	src := With(nil, hub, time.UTC)
+	src.Begin(st, "2026-12-21")
+	_ = src.agentEntries(context.Background(), day.Add(-time.Hour), day.Add(time.Hour))
+	for _, id := range []string{"host-a/ses-cwd-only", "host-a/ses-byp-only"} {
+		lines, err := src.agentDay(context.Background(), id, "2026-12-21")
+		if err != nil || len(lines) != 1 || !strings.Contains(lines[0], "Persona:") {
+			t.Fatalf("agentDay(%s) = %+v (err=%v), want Persona:", id, lines, err)
+		}
+		if diagCls := src.diag[id].sessionClass; diagCls != entry.SessionDispatchedTask {
+			t.Fatalf("folded() diag[%s].sessionClass = %q, want dispatched_task", id, diagCls)
+		}
+	}
+	src.End(st, "2026-12-21", 2)
+	if ss := st.SeenSessions["host-a/ses-cwd-only"]; ss.SessionClass != entry.SessionDispatchedTask || ss.SessionClassReason != "worktree_ops_path" {
+		t.Fatalf("ses-cwd-only not classified from persisted Cwd: %+v", ss)
+	}
+	if ss := st.SeenSessions["host-a/ses-byp-only"]; ss.SessionClass != entry.SessionDispatchedTask || ss.SessionClassReason != "by_persona" || !ss.ByPersona {
+		t.Fatalf("ses-byp-only not classified from persisted ByPersona: %+v", ss)
+	}
+}

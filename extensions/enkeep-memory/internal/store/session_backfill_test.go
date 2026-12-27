@@ -517,3 +517,73 @@ func TestServeModeLazyUntrustedAgentOnlyZeroDiskReadsR2M2(t *testing.T) {
 		t.Fatalf("R2-M2: EntryIsUntrustedAgentOnly triggered disk reads: before=%d after=%d", readsBefore, readsAfter)
 	}
 }
+
+// Offline backfill shares the evidence-strength lattice with live MergeSessionClass:
+// plain rewritten-transcript observations never erase persisted notice/persona_strong,
+// stronger observations upgrade user/persona_weak, and platform Exit 2 can still clear.
+func TestBackfillPreservesStrongerOriginAndRelayOnRewrittenObservation(t *testing.T) {
+	st := &State{
+		SeenSessions: map[string]*SeenSession{
+			"host-a/ses-meta-rw": {
+				Cwd:                "/repos/app",
+				SessionClass:       entry.SessionMetaDev,
+				SessionClassReason: "meta_dev",
+				FirstMsgOrigin:     "notice",
+				FirstMsgRelay:      "persona_strong",
+			},
+			"host-a/ses-upg": {
+				Cwd:                "/repos/app",
+				SessionClass:       entry.SessionCodingAgent,
+				SessionClassReason: "dev_repo_path",
+				FirstMsgOrigin:     "user",
+				FirstMsgRelay:      "persona_weak",
+			},
+			"host-a/ses-auth-clear": {
+				ByPersona:          true,
+				SessionClass:       entry.SessionDispatchedTask,
+				SessionClassReason: "first_msg_notice",
+				FirstMsgOrigin:     "notice",
+				FirstMsgRelay:      "persona_strong",
+			},
+		},
+	}
+
+	BackfillSeenSessions(st, SessionBackfillOptions{
+		DryRun: false,
+		Observations: map[string]SessionBackfillObservation{
+			"host-a/ses-meta-rw": {
+				FirstMsgOrigin: "user",
+				FirstMsgText:   "Compacted plain user turn",
+			},
+			"host-a/ses-upg": {
+				FirstMsgOrigin: "notice",
+				FirstMsgRelay:  "persona_strong",
+			},
+			"host-a/ses-auth-clear": {
+				HasAuthoritativeOrigin: true,
+				StartedByPersona:       false,
+				FirstMsgOrigin:         "user",
+				FirstMsgText:           "Clean human opening turn",
+				SuggestedClass:         entry.SessionDirectHuman,
+			},
+		},
+	})
+
+	if ss := st.SeenSessions["host-a/ses-meta-rw"]; ss.FirstMsgOrigin != "notice" || ss.FirstMsgRelay != "persona_strong" ||
+		entry.SessionClassStrength(ss.SessionClass) < entry.SessionClassStrength(entry.SessionMetaDev) {
+		t.Fatalf("backfill downgraded rewritten session markers: %+v", ss)
+	}
+	evMeta := entry.Evidence{
+		Source: entry.SrcAgent, Ref: "agents/host-a/ses-meta-rw", Day: "2026-12-22",
+		Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionMetaDev, Authority: entry.AuthDirectSelfCorrection,
+	}
+	if !entry.IsUntrustedAgentEvidenceWithHint(evMeta, st.QuoteHint(evMeta.Ref)) {
+		t.Fatalf("dispatched meta_dev self-correction became trusted after backfill: hint=%+v", st.QuoteHint(evMeta.Ref))
+	}
+	if ss := st.SeenSessions["host-a/ses-upg"]; ss.FirstMsgOrigin != "notice" || ss.FirstMsgRelay != "persona_strong" || ss.SessionClass != entry.SessionDispatchedTask {
+		t.Fatalf("backfill failed to upgrade weaker origin/relay: %+v", ss)
+	}
+	if ss := st.SeenSessions["host-a/ses-auth-clear"]; ss.ByPersona || ss.FirstMsgOrigin != "user" || ss.FirstMsgRelay != "" || ss.SessionClass != entry.SessionDirectHuman {
+		t.Fatalf("platform Exit 2 failed to clear notice/persona_strong: %+v", ss)
+	}
+}

@@ -190,6 +190,63 @@ func isManagedSessionClass(c SessionClass) bool {
 	return c == SessionDispatchedTask || c == SessionScheduled || c == SessionMetaDev
 }
 
+// SessionClassStrength ranks SessionClass by provenance strength:
+// scheduled (4) > dispatched_task (3) > meta_dev (2) > direct_human / coding_agent (1) > unverified (0).
+func SessionClassStrength(c SessionClass) int {
+	switch c {
+	case SessionScheduled:
+		return 4
+	case SessionDispatchedTask:
+		return 3
+	case SessionMetaDev:
+		return 2
+	case SessionDirectHuman, SessionCodingAgent:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func firstMsgOriginRank(v string) int {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "notice":
+		return 2
+	case "":
+		return 0
+	default:
+		return 1
+	}
+}
+
+func firstMsgRelayRank(v string) int {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "persona_strong", "persona":
+		return 2
+	case "persona_weak":
+		return 1
+	default:
+		return 0
+	}
+}
+
+// StrongerFirstMsgOrigin keeps the stronger first-message origin: notice > user > "".
+func StrongerFirstMsgOrigin(prev, next string) string {
+	p, n := strings.TrimSpace(prev), strings.TrimSpace(next)
+	if firstMsgOriginRank(n) > firstMsgOriginRank(p) {
+		return n
+	}
+	return p
+}
+
+// StrongerFirstMsgRelay keeps the stronger first-message relay tag: persona_strong/persona > persona_weak > "".
+func StrongerFirstMsgRelay(prev, next string) string {
+	p, n := strings.TrimSpace(prev), strings.TrimSpace(next)
+	if firstMsgRelayRank(n) > firstMsgRelayRank(p) {
+		return n
+	}
+	return p
+}
+
 // ResolveSessionProvenance combines persisted session metadata and current-turn input
 // into one (SessionClass, reason, managed) judgment; unknown sessions fail closed.
 func ResolveSessionProvenance(savedClass SessionClass, savedReason string, savedByPersona bool, live SessionStructuralInput, rules *SessionProvenanceRules) (SessionClass, string, bool) {

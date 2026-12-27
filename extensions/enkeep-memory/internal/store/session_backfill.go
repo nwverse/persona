@@ -280,21 +280,6 @@ func applySessionBackfillOne(sid string, ss *SeenSession, obs SessionBackfillObs
 	if obsRelay == "" && hasFirstText {
 		obsRelay = relay.FirstMsgRelayTag(obs.FirstMsgText)
 	}
-	if !prevProtectedHuman || obs.ExplicitOverride {
-		if obsOrigin != "" && (ss.FirstMsgOrigin == "" || hasFirstText || obs.HasAuthoritativeOrigin || obs.ExplicitOverride) {
-			ss.FirstMsgOrigin = obsOrigin
-		}
-		if hasFirstText || (obsRelay != "" && (ss.FirstMsgRelay == "" || (obsRelay == relay.RelayPersonaStrong && ss.FirstMsgRelay != relay.RelayPersonaStrong))) {
-			ss.FirstMsgRelay = obsRelay
-		}
-	}
-	effOrigin, effRelay := strings.ToLower(strings.TrimSpace(ss.FirstMsgOrigin)), strings.ToLower(strings.TrimSpace(ss.FirstMsgRelay))
-	if obsOrigin != "" {
-		effOrigin = strings.ToLower(obsOrigin)
-	}
-	if hasFirstText || obsRelay != "" {
-		effRelay = strings.ToLower(obsRelay)
-	}
 	clearAutoRelay := func() {
 		if strings.EqualFold(strings.TrimSpace(ss.FirstMsgOrigin), "notice") {
 			ss.FirstMsgOrigin = ""
@@ -305,11 +290,24 @@ func applySessionBackfillOne(sid string, ss *SeenSession, obs SessionBackfillObs
 	}
 
 	if obs.ExplicitOverride {
+		if obsOrigin != "" {
+			ss.FirstMsgOrigin = obsOrigin
+		}
+		if hasFirstText || obsRelay != "" {
+			ss.FirstMsgRelay = obsRelay
+		}
 		ss.SessionClass, ss.ByPersona, ss.SessionClassReason = obs.ExplicitClass, obs.ExplicitByPersona, normalizeBackfillOverrideReason(obs.ExplicitReason)
 		if !ss.ByPersona && ss.SessionClass != entry.SessionDispatchedTask && ss.SessionClass != entry.SessionScheduled {
 			clearAutoRelay()
 		}
 		return *ss != before, ss.SessionClassReason
+	}
+	effOrigin, effRelay := strings.ToLower(strings.TrimSpace(ss.FirstMsgOrigin)), strings.ToLower(strings.TrimSpace(ss.FirstMsgRelay))
+	if obsOrigin != "" {
+		effOrigin = strings.ToLower(obsOrigin)
+	}
+	if hasFirstText || obsRelay != "" {
+		effRelay = strings.ToLower(obsRelay)
 	}
 	if !isExplicitOverrideBackfillReason(before.SessionClassReason) && obs.HasAuthoritativeOrigin && !obs.StartedByPersona &&
 		effOrigin == "user" && effRelay != relay.RelayPersonaStrong && effRelay != relay.Persona {
@@ -327,35 +325,36 @@ func applySessionBackfillOne(sid string, ss *SeenSession, obs SessionBackfillObs
 		}
 	}
 	if prevProtected {
-		ss.ByPersona, ss.SessionClass, ss.SessionClassReason = before.ByPersona, before.SessionClass, before.SessionClassReason
-		if prevProtectedHuman {
-			ss.FirstMsgOrigin, ss.FirstMsgRelay = before.FirstMsgOrigin, before.FirstMsgRelay
+		if !prevProtectedHuman {
+			ss.FirstMsgOrigin = entry.StrongerFirstMsgOrigin(ss.FirstMsgOrigin, obsOrigin)
+			ss.FirstMsgRelay = entry.StrongerFirstMsgRelay(ss.FirstMsgRelay, obsRelay)
 		}
+		ss.ByPersona, ss.SessionClass, ss.SessionClassReason = before.ByPersona, before.SessionClass, before.SessionClassReason
 		if *ss == before {
 			return false, ""
 		}
 		return true, "metadata_enriched"
 	}
+	ss.FirstMsgOrigin = entry.StrongerFirstMsgOrigin(ss.FirstMsgOrigin, obsOrigin)
+	ss.FirstMsgRelay = entry.StrongerFirstMsgRelay(ss.FirstMsgRelay, obsRelay)
 	if obs.HasAuthoritativeOrigin && obs.StartedByPersona {
 		ss.ByPersona = true
 	}
 	cls, structReason := entry.ClassifySessionStructural(entry.SessionStructuralInput{
 		SessionID: sid, Title: ss.Title, Project: ss.Project, Cwd: ss.Cwd,
-		FirstMsgOrigin: effOrigin, FirstMsgRelay: effRelay, ByPersona: ss.ByPersona,
+		FirstMsgOrigin: ss.FirstMsgOrigin, FirstMsgRelay: ss.FirstMsgRelay, ByPersona: ss.ByPersona,
 	}, rules)
 	if obs.HasAuthoritativeOrigin && obs.StartedByPersona && cls == entry.SessionDispatchedTask {
 		structReason = "platform_registry"
 	}
+	prevRank, nextRank := entry.SessionClassStrength(ss.SessionClass), entry.SessionClassStrength(cls)
 	var reason string
 	isLegacyUnverifiedDH := before.SessionClass == entry.SessionDirectHuman && (before.SessionClassReason == "" || before.SessionClassReason == "direct_human")
 	switch {
-	case cls == entry.SessionScheduled && (ss.SessionClass != entry.SessionScheduled || ss.SessionClassReason == ""):
-		ss.SessionClass, ss.SessionClassReason, reason = cls, structReason, structReason
-	case (cls == entry.SessionDispatchedTask || cls == entry.SessionMetaDev) && ss.SessionClass != entry.SessionScheduled && (ss.SessionClass != cls || ss.SessionClassReason == ""):
+	case nextRank >= 2 && (nextRank > prevRank || (nextRank == prevRank && ss.SessionClassReason == "")):
 		ss.SessionClass, ss.SessionClassReason, reason = cls, structReason, structReason
 	case cls == entry.SessionDirectHuman && structReason == "legacy_personal_flow_space" &&
-		before.SessionClass != entry.SessionDispatchedTask && before.SessionClass != entry.SessionScheduled &&
-		(ss.SessionClass != entry.SessionDirectHuman || ss.SessionClassReason == ""):
+		prevRank < entry.SessionClassStrength(entry.SessionDispatchedTask) && (ss.SessionClass != entry.SessionDirectHuman || ss.SessionClassReason == ""):
 		ss.SessionClass, ss.SessionClassReason, reason = cls, structReason, structReason
 	case isLegacyUnverifiedDH:
 		ss.SessionClass, ss.SessionClassReason, reason = cls, structReason, structReason

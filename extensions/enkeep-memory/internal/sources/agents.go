@@ -427,6 +427,7 @@ func fillSessionFromSeen(se hubapi.Session, seen store.SeenSession) hubapi.Sessi
 	if se.Title == "" {
 		se.Title = seen.Title
 	}
+	se.ByPersona = se.ByPersona || seen.ByPersona
 	return se
 }
 
@@ -486,7 +487,7 @@ func (s *Source) folded(ctx context.Context, machine, session, day string) (*Ite
 	diag := sessionDiag{
 		sessionClass:       det.Class,
 		sessionClassReason: det.Reason,
-		fromStart:          v.Base == 0 && !v.Rewritten,
+		fromStart:          v.Base == 0,
 		itemsRead:          len(v.Items),
 		hasItemsRead:       true,
 		truncated:          v.Truncated,
