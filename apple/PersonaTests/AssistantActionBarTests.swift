@@ -72,31 +72,44 @@ struct AssistantActionBarTests {
 
     private func ids(_ rows: [AssistantEntries.Row]) -> [String] { rows.map(\.id) }
 
-    /// Needs You and In Progress are always visible on the bar; To Verify appears while `user_check` rows exist (or its
-    /// tray is open); Finished appears on the bar only while its tray is open, reachable from any open tray's header.
+    /// Empty 0-count summary entries (`needsYou`, `running`, `verify`) stay hidden on the collapsed bar to maximize
+    /// chat density, appearing whenever they hold active items or while their tray is open; Finished appears on the
+    /// bar only while its tray is open, reachable from any open tray's header.
     @Test func finishedIsNotPersistentOnCollapsedBar() {
         #expect(ActionTray.allCases == [.needsYou, .running, .verify, .finished, .summary])
         let empty = ActionTrayContent(split([]))
-        #expect(empty.entries(open: nil) == [.needsYou, .running])
-        #expect(empty.entries(open: .running) == [.needsYou, .running])
-        #expect(empty.entries(open: .verify) == [.needsYou, .running, .verify])
-        #expect(empty.entries(open: .finished) == [.needsYou, .running, .finished])
+        #expect(empty.entries(open: nil) == [])
+        #expect(empty.entries(open: .running) == [.running])
+        #expect(empty.entries(open: .verify) == [.verify])
+        #expect(empty.entries(open: .finished) == [.finished])
         #expect(!empty.offersFinishedLink(for: .needsYou))
         #expect(!empty.offersFinishedLink(for: .running))
         #expect(!empty.offersFinishedLink(for: .verify))
         let finished = ActionTrayContent(split([todo("done", done: true)]))
-        #expect(finished.entries(open: nil) == [.needsYou, .running])
-        #expect(finished.entries(open: .needsYou) == [.needsYou, .running])
-        #expect(finished.entries(open: .running) == [.needsYou, .running])
-        #expect(finished.entries(open: .finished) == [.needsYou, .running, .finished])
+        #expect(finished.entries(open: nil) == [])
+        #expect(finished.entries(open: .needsYou) == [.needsYou])
+        #expect(finished.entries(open: .running) == [.running])
+        #expect(finished.entries(open: .finished) == [.finished])
         #expect(finished.offersFinishedLink(for: .needsYou))
         #expect(finished.offersFinishedLink(for: .running))
         #expect(finished.offersFinishedLink(for: .verify))
         #expect(!finished.offersFinishedLink(for: .finished))
         let verifying = ActionTrayContent(split([todo("check", supervision: "user_check")]))
-        #expect(verifying.entries(open: nil) == [.needsYou, .running, .verify])
+        #expect(verifying.entries(open: nil) == [.verify])
         #expect(verifying.count(.verify) == 1)
         #expect(verifying.count(.needsYou) == 0)
+        #expect(verifying.count(.running) == 0)
+        let active = ActionTrayContent(split([
+            todo("run", agent: "w"),
+            todo("review", agent: "r", supervision: "pending_review"),
+            todo("check", supervision: "user_check"),
+        ], [session("w", "working", todo: "run"), session("r", "idle", todo: "review")]))
+        #expect(active.entries(open: nil) == [.needsYou, .running, .verify])
+
+        // Keyboard-up summary chip hiding preserves scrollable message area while typing.
+        #expect(AssistantActionBar.showsSummaryChips(composerTyping: false, hasOpenTray: false))
+        #expect(!AssistantActionBar.showsSummaryChips(composerTyping: true, hasOpenTray: false))
+        #expect(AssistantActionBar.showsSummaryChips(composerTyping: true, hasOpenTray: true))
     }
 
     /// A task waiting for a decision or review is only in Needs You; once answered it is back in In Progress.

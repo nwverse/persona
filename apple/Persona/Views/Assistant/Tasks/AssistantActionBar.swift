@@ -615,13 +615,14 @@ nonisolated struct ActionTrayContent: Equatable, Sendable {
         }
     }
 
-    /// The entries the bar shows: Needs You and In Progress always; To Verify while there are `user_check` items (or
-    /// its tray is open); Finished appears on the bar only while its tray is open (reachable from any open tray's header);
-    /// Summary, last, while the conversation has a summary card (or its tray is open).
+    /// The entries the bar shows: hide empty 0-count summary entries (`needsYou`, `running`, `verify`) unless their
+    /// tray is currently open so the collapsed bar never wastes vertical/horizontal space on empty zero chips;
+    /// `finished` appears only while its tray is open; `summary` appears when a summary card exists (or is open).
     func entries(open: ActionTray?) -> [ActionTray] {
         ActionTray.allCases.filter {
             switch $0 {
-            case .needsYou, .running: true
+            case .needsYou: !needsYou.isEmpty || open == .needsYou
+            case .running: count(.running) > 0 || open == .running
             case .verify: !verify.isEmpty || open == .verify
             case .finished: open == .finished
             case .summary: summary != nil || open == .summary
@@ -738,6 +739,17 @@ struct AssistantActionBar: View {
     var dock: QuestionDockState? = nil
     /// The conversation's own cards the pager holds (with its tasks' questions, read here).
     var dockOwn: [DockCard] = []
+    /// Optional inline Steer / Queue toggle merged into the same single horizontal chip row while the assistant works.
+    var steerMode: Bool? = nil
+    var onToggleSteer: (() -> Void)? = nil
+    /// True while the composer is focused / keyboard is up: hides non-essential summary chips to preserve scroll room.
+    var composerTyping: Bool = false
+
+    /// Pure rule deciding whether non-essential summary chips (`Needs You`, `In Progress`, `To Verify`, `Wrap Up`,
+    /// `Summary`, pipeline) show on the action bar: hidden while typing unless the user explicitly opened a tray.
+    nonisolated static func showsSummaryChips(composerTyping: Bool, hasOpenTray: Bool) -> Bool {
+        !composerTyping || hasOpenTray
+    }
     @State private var open: ActionTray?
     /// The open tray's rows, measured: the tray is as tall as they are, up to its cap.
     @State private var listHeight: CGFloat = 0
@@ -823,7 +835,18 @@ struct AssistantActionBar: View {
                 .joined(separator: "|")
             : ""
         let dockIDs = dock != nil ? QuestionDock.cards(own: dockOwn, conversation: conversation).map(\.id) : []
-        VStack(alignment: .leading, spacing: Theme.Space.s) {
+        let hasOpenTray = open != nil || (pipelineOpen && !pipelineItems.isEmpty) || (wrapUpOpen && inMain)
+        let showsSummary = Self.showsSummaryChips(composerTyping: composerTyping, hasOpenTray: hasOpenTray)
+        let entries = showsSummary ? content.entries(open: open) : []
+        let showsSteer = steerMode != nil && onToggleSteer != nil
+        let footerModules = showsSummary
+            ? Modules.registry.views(at: .chatFooter).filter { $0.shows(.init(activity: computer)) }
+            : []
+        let hasWrapUp = showsSummary && inMain && (wrapUpOpen || !HandoffWrapUp.items(InboxStore.shared.items, sessionID: conversation).isEmpty)
+        let showsDockChip = showsSummary && dock != nil && !dockIDs.isEmpty
+        let showsPipelineChip = showsSummary && rolesOn && !pipelineItems.isEmpty
+        let hasAnyChip = showsSteer || showsDockChip || showsPipelineChip || !entries.isEmpty || hasWrapUp || !footerModules.isEmpty
+        VStack(alignment: .leading, spacing: hasOpenTray ? Theme.Space.s : Theme.Space.flush) {
             if let open {
                 tray(open, content, pipelineActiveCount: pipelineActiveCount, pipelineNeedsCount: pipelineNeedsCount)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -848,64 +871,68 @@ struct AssistantActionBar: View {
                 WrapUpTray(conversation: conversation) { withAnimation(Theme.Motion.state) { wrapUpOpen = false } }
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            // Wider than the bar (Wrap Up, Notifications, the computer's pill, or a large text size), the entries scroll
-            // sideways instead of running off its edge, as on the web and Android (#10922); while they fit nothing moves.
-            ScrollView(.horizontal, showsIndicators: false) {
-                row {
-                    if let dock, !dockIDs.isEmpty {
-                        QuestionDockEntry(count: dockIDs.count, arrived: QuestionDockLogic.arrived(dockIDs, seen: dock.seen),
-                                          open: dock.showing(dockIDs)) {
-                            Haptics.tap()
-                            withAnimation(Theme.Motion.state) {
-                                if dock.showing(dockIDs) {
-                                    dock.fold(dockIDs)
-                                } else {
+            if hasAnyChip {
+                // Single merged horizontal scroll row: inline Steer/Queue toggle (when working) + non-zero summary chips.
+                ScrollView(.horizontal, showsIndicators: false) {
+                    row {
+                        if let steerMode, let onToggleSteer {
+                            inlineSteerChip(steerMode: steerMode, action: onToggleSteer)
+                        }
+                        if showsDockChip, let dock {
+                            QuestionDockEntry(count: dockIDs.count, arrived: QuestionDockLogic.arrived(dockIDs, seen: dock.seen),
+                                              open: dock.showing(dockIDs)) {
+                                Haptics.tap()
+                                withAnimation(Theme.Motion.state) {
+                                    if dock.showing(dockIDs) {
+                                        dock.fold(dockIDs)
+                                    } else {
+                                        open = nil
+                                        wrapUpOpen = false
+                                        pipelineOpen = false
+                                        dock.show()
+                                    }
+                                }
+                            }
+                        }
+                        if showsPipelineChip {
+                            MainPipelineDockEntry(
+                                items: pipelineItems,
+                                expanded: pipelineOpen,
+                                handoffFlash: pipelineHandoffFlash
+                            ) {
+                                withAnimation(Theme.Motion.state) {
                                     open = nil
                                     wrapUpOpen = false
+                                    pipelineOpen.toggle()
+                                    if pipelineOpen, pipelineItems.count == 1 {
+                                        pipelineSelectedID = pipelineItems[0].id
+                                    }
+                                }
+                            }
+                        }
+                        ForEach(entries.filter { $0 != .summary }) { entry($0, count: content.count($0)) }
+                        if hasWrapUp {
+                            WrapUpEntry(conversation: conversation, open: wrapUpOpen) {
+                                withAnimation(Theme.Motion.state) {
+                                    open = nil
                                     pipelineOpen = false
-                                    dock.show()
+                                    wrapUpOpen.toggle()
                                 }
                             }
                         }
-                    }
-                    if rolesOn, !pipelineItems.isEmpty {
-                        MainPipelineDockEntry(
-                            items: pipelineItems,
-                            expanded: pipelineOpen,
-                            handoffFlash: pipelineHandoffFlash
-                        ) {
-                            withAnimation(Theme.Motion.state) {
-                                open = nil
-                                wrapUpOpen = false
-                                pipelineOpen.toggle()
-                                if pipelineOpen, pipelineItems.count == 1 {
-                                    pipelineSelectedID = pipelineItems[0].id
-                                }
-                            }
+                        // The progress summary, last, so the row's places never move for it (#25535).
+                        if entries.contains(.summary) { entry(.summary, count: content.count(.summary), new: SummaryCard.isNew(content.summary)) }
+                        // A Mac the model operates (the screen-share module's pill), as the entries.
+                        ForEach(footerModules) {
+                            $0.view(.init(activity: computer)).background(Theme.pageBackground, in: .capsule)
                         }
                     }
-                    let entries = content.entries(open: open)
-                    ForEach(entries.filter { $0 != .summary }) { entry($0, count: content.count($0)) }
-                    if inMain {
-                        WrapUpEntry(conversation: conversation, open: wrapUpOpen) {
-                            withAnimation(Theme.Motion.state) {
-                                open = nil
-                                pipelineOpen = false
-                                wrapUpOpen.toggle()
-                            }
-                        }
-                    }
-                    // The progress summary, last, so the row's places never move for it (#25535).
-                    if entries.contains(.summary) { entry(.summary, count: content.count(.summary), new: SummaryCard.isNew(content.summary)) }
-                    // A Mac the model operates (the screen-share module's pill), as the entries.
-                    ForEach(Modules.registry.views(at: .chatFooter).filter { $0.shows(.init(activity: computer)) }) {
-                        $0.view(.init(activity: computer)).background(Theme.pageBackground, in: .capsule)
-                    }
+                    .padding(.horizontal, Theme.Space.xs)
                 }
-                .padding(.horizontal, Theme.Space.xs)
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                .padding(.top, composerTyping ? Theme.Space.xxs : Theme.Space.xs)
+                .padding(.bottom, composerTyping ? Theme.Space.xs : Theme.Space.s)
             }
-            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-            .padding(.top, Theme.Space.s)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         // The capsules and tray carry their own backgrounds when the chat scrolls behind them.
@@ -1093,6 +1120,27 @@ struct AssistantActionBar: View {
     /// The conversation's progress summary (#25535), the card the hub pins.
     static func summary(_ conversation: String, key: SessionKey?) -> ExtensionAssistantView? {
         SummaryCard.card(AssistantViewsStore.shared.snapshots[summaryScope(conversation, key: key)] ?? [:])
+    }
+
+    /// Compact Steer / Queue toggle pill merged inline into `AssistantActionBar`'s horizontal scroll row.
+    private func inlineSteerChip(steerMode: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: Theme.Space.xxs) {
+                ThemedIcon(steerMode ? Theme.Icon.sendMail : Theme.Icon.time)
+                Text(steerMode ? String(localized: "Steer") : String(localized: "Queue"))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .font(Theme.Font.labelStrong)
+            .padding(.horizontal, Theme.Space.s)
+            .padding(.vertical, Theme.Space.xs)
+            .foregroundStyle(steerMode ? Color.white : Theme.accent)
+            .background(steerMode ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(Theme.accentTint), in: Capsule())
+            .background(Theme.pageBackground, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityIdentifier("status-bar-steer-toggle")
     }
 
     /// `new`: Summary's card still needs the owner's look (`needs_look`, #24076): a purple ring inside the capsule and a
