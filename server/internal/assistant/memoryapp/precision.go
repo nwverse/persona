@@ -137,15 +137,13 @@ func ProjectWorkerCandidates(query string, entries []Entry) []Entry {
 		if e.where == nil && short {
 			return false
 		}
-		var scope string
+		var scope []string
 		if e.where != nil && len(e.where.Places) == 1 {
-			scope = strings.ToLower(string(e.where.Places[0].ID))
-			if len(terms) == 1 && terms[0] == scope {
-				return false
-			}
+			slug := strings.ToLower(string(e.where.Places[0].ID))
+			scope = append(strings.FieldsFunc(slug, func(r rune) bool { return r == '-' || r == '_' }), slug)
 		}
 		for _, subject := range e.subjects() {
-			if strings.EqualFold(subject, scope) {
+			if slices.Contains(scope, strings.ToLower(subject)) {
 				continue
 			}
 			if _, ok := memrecall.MatchEntityInQuery(lower, subject); ok {
@@ -156,7 +154,7 @@ func ProjectWorkerCandidates(query string, entries []Entry) []Entry {
 		if e.where != nil {
 			return !scanTerms(text, true, func(term string) bool {
 				_, ok := slices.BinarySearch(terms, term)
-				return ok && term != scope
+				return ok && !slices.Contains(scope, strings.ToLower(term))
 			})
 		}
 		match := termMatch{terms: terms, scene: true}
@@ -166,7 +164,7 @@ func ProjectWorkerCandidates(query string, entries []Entry) []Entry {
 
 // RankedWorkerFacts applies the recall window after authorization and relevance filtering.
 func RankedWorkerFacts(query string, entries []Entry) []Entry {
-	return (Merged{entries: entries}).RankedRecall(taskFiller.ReplaceAllString(query, " "))
+	return (Merged{entries: entries}).rankedRecall(taskFiller.ReplaceAllString(query, " "), len(entries))
 }
 
 // HasFactAnchor checks for a non-filler term in an already corroborated turn.

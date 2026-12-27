@@ -136,7 +136,7 @@ func (s *Store) readSummaryLocked(source string) (kbwire.RetainMaterial, error) 
 }
 
 // Publish only the body of the authenticated edit. Other timeline lines can
-// have different grants. Pin the complete row (including its replay marker)
+// have different grants. Pin the source and body (including any replay marker)
 // so a retry can never pick up an unrelated edit or a later replacement.
 func (s *Store) publishProjectLog(id string, u UserUpdate) error {
 	if !s.recordEvents() {
@@ -154,6 +154,10 @@ func (s *Store) publishProjectLog(id string, u UserUpdate) error {
 	defer s.metaMu.Unlock()
 	mat, err := s.projectLogMaterialLocked(id, tail, "")
 	if err != nil || mat.Ref.SourceID == "" {
+		return err
+	}
+	// The same content may be appended again at a different wall time.
+	if known, err := s.matchSourceRef(mat.Ref, true); err != nil || known {
 		return err
 	}
 	return s.publishSummaryRef(mat.Ref)
@@ -197,7 +201,12 @@ func (s *Store) projectLogMaterialLocked(id, tail string, revision kbwire.Source
 		if len(line) <= 18 || !strings.HasPrefix(line, "- ") || tail != "" && line[18:] != tail {
 			continue
 		}
-		rev := kbwire.SourceRevision("log-" + sourceDigest(lines[i]))
+		// Rezone rewrites only the wall clock. Keep the author and replay
+		// marker in the revision, and verify old full-line receipts exactly.
+		rev := kbwire.SourceRevision("log-v2-" + sourceDigest(lines[i][18:]))
+		if revision != "" && !strings.HasPrefix(string(revision), "log-v2-") {
+			rev = kbwire.SourceRevision("log-" + sourceDigest(lines[i]))
+		}
 		if revision != "" && revision != rev {
 			continue
 		}
@@ -211,6 +220,15 @@ func (s *Store) projectLogMaterialLocked(id, tail string, revision kbwire.Source
 		}
 		source := "project:" + id
 		ref := kbwire.DurableSourceRef{Kind: kbwire.SourceSummary, SourceID: kbwire.SourceID(source), SourceEpoch: kbwire.SourceEpoch(p.Created.UTC().Format(time.RFC3339Nano)), ChatID: kbwire.ArchiveChatID("kb-summary-" + sourceDigest([]byte(source))), SourceRevision: rev, Digest: sourceDigest([]byte(body)), ObservedAt: stamp.UTC()}
+		if revision == "" && tail == "" {
+			legacy := ref
+			legacy.SourceRevision = kbwire.SourceRevision("log-" + sourceDigest(lines[i]))
+			if known, err := s.matchSourceRef(legacy, true); err != nil {
+				return kbwire.RetainMaterial{}, err
+			} else if known {
+				ref = legacy
+			}
+		}
 		return kbwire.RetainMaterial{Ref: ref, ArchiveSource: kbwire.SourceSummary, Categories: p.SensitiveCategories, Content: body, Context: kbwire.RetainContext("Project timeline", p.Name)}, nil
 	}
 	return kbwire.RetainMaterial{}, nil

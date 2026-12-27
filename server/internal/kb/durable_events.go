@@ -333,8 +333,8 @@ func (s *Store) matchSourceRef(ref kbwire.DurableSourceRef, logLine bool) (bool,
 		return false, err
 	}
 	return slices.ContainsFunc(event.SourceRefs, func(stored kbwire.DurableSourceRef) bool {
-		// Log revisions hash the entire line, including its zone-less timestamp.
-		if logLine {
+		// Only a locally reconstructed log row may reuse its published time.
+		if logLine && ref.Kind == kbwire.SourceSummary && strings.HasPrefix(string(ref.SourceRevision), "log-") {
 			ref.ObservedAt = stored.ObservedAt
 		}
 		return sameSourceRef(ref, stored)

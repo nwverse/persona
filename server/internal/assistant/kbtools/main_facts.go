@@ -26,18 +26,32 @@ const mainFactTimeout = memoryapp.MainReadTimeout
 // Match whole conversational turns only. A short name or a ticket number
 // remains useful even when it has no surrounding words.
 // i18n-ignore: matches conversational filler in the original user query.
-var factFiller = lazyre.New(`^(嗯+|哦+|啊+|在吗|嗨|哈+|好的呢|可以|没问题|明白了?|知道了|对[的啊]?|进展呢?|有进展吗|有结果吗|说说|接着说|再说说|还有吗|好[的啊吧呀]?|行|是的|收到|早安|早上好|上午好|下午好|晚上好|晚安|辛苦[了啦]?|谢谢(你[啦呀]?)?|拜拜|回见|good(morning|afternoon|evening|night)|thankyou|gotit|soundsgood|你好|继续[吧呢]?|然后呢?|[这那](个|事)?呢|[咋怎]么?样了?|如何了?|还有呢?|巡检(播报|通知|报告|结果)?|ok(ay)?|hi|hello|thanks|continue|goon|whatnext|howisitgoing)+$`)
+var factFiller = lazyre.New(`^(?:(嗯+|哦+|啊+|在吗|嗨|哈+|好的呢|可以|没问题|明白了?|知道了|对[的啊]?|进展呢?|有进展吗|有结果吗|说说|接着说|再说说|还有吗|好[的啊吧呀]?|行|是的|收到|哈喽|早安|(?:早上|上午|下午|晚上)好|晚安|辛苦你?了?|谢谢你?|拜拜|回见|周末愉快|(?:晚点|回头|下次)再聊|(?:good)?(?:morning|afternoon|evening|night)|(?:thanks|thankyou)(?:alot|somuch)?|gotit|soundsgood|你好|继续[吧呢]?|然后呢?|[这那](个|事)?呢|[咋怎]么?样了?|如何了?|还有呢?|巡检(播报|通知|报告|结果)?|ok(ay)?|hi|hello|thanks|continue|goon|whatnext|howisitgoing)[呀啊啦哦呢吧]*)+$`)
 
 // i18n-ignore: matches credential requests in the original user query.
-var credentialTopic = lazyre.New(`密[码鑰钥碼匙]|秘[钥鑰匙]|授权码|鉴权(key|串|头|bearer)|authorizationbearer|bearerheader|appsecret|webhooksecret|sessionid|dbpwd|令牌|凭[证据]|口令|私钥|助记词|验证码|pass(word|code|phrase)|(api|private|secret|access)key|(access|refresh|bearer|api|auth)token|clientsecret|recoverycode|one(timepassword|timecode)|seedphrase`)
+var credentialTopic = lazyre.New(`密[码鑰钥碼匙]|秘[钥鑰匙]|授权码|鉴权(key|串|头|bearer)|authorizationbearer|bearerheader|appsecret|webhooksecret|sessionid|dbpwd|令牌|凭[证据]|口令|私钥|助记词|验证码|pass(word|code|phrase)|(api|private|secret|access|master|encryption|signing|ssh|certificate)key|(api|signing|auth)secret|(access|refresh|bearer|api|auth|login|登录|鉴权)token|clientsecret|recoverycode|one(timepassword|timecode)|seedphrase`)
 
-var credentialWord = lazyre.New(`(?i)\b(tokens?|ak|sk|passwd|pwd|jwt|cookies?|bearer)\b`)
+var credentialWord = lazyre.New(`(?i)\b(tokens?|[as]\s*k|a\s*k\s*s\s*k|passwd|pwd|j\s*w\s*t|2\s*f\s*a|t\s*o\s*t\s*p|cookies?|bearer|secret)\b`)
 
 // i18n-ignore: usage metrics are not authentication tokens.
-var tokenMetric = lazyre.New(`(?i)\btokens?\s*(用量|消耗|usage\b)`)
+var tokenMetric = lazyre.New(`(?i)\btokens?\s*(用量|消耗|统计|usage\b)`)
 
 func credentialText(text string) bool {
-	return credentialTopic.MatchString(compactQuery(text)) || credentialWord.MatchString(tokenMetric.ReplaceAllString(text, " "))
+	// Keep word boundaries for short labels. Compact matching handles compound
+	// names, including qualified credentials disguised as usage metrics.
+	if credentialTopic.MatchString(compactQuery(text)) {
+		return true
+	}
+	words := strings.Map(func(r rune) rune {
+		if r >= '！' && r <= '～' {
+			r -= '！' - '!'
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return r
+		}
+		return ' '
+	}, text)
+	return credentialWord.MatchString(tokenMetric.ReplaceAllString(words, " "))
 }
 
 func compactQuery(query string) string {
@@ -219,14 +233,37 @@ func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchRea
 
 // Match demonstrative follow-ups, never infer a topic from another session.
 // i18n-ignore: recognizes references in the original user query.
-var previousReference = lazyre.New(`(?:前一条|上一条|(?:前面|上面|刚才)(?:提到|说)的)(?:的)?(?:值|字段|内容|串)?`)
+const previousTurn = `(?:上文|上轮|上一轮|前文|前面|刚才|刚刚|上面|之前)\s*`
+const referenceAction = `(?:[提讲说问发给聊](?:到|过)?)\s*`                      // i18n-ignore: reference verbs
+const referenceObject = `(?:东西|信息|记录|内容|值|串|字段|参数|[那这](?:条|个|串|段|组|份))` // i18n-ignore: referenced objects
+
+var previousReference = lazyre.New(`前一条|上一条|` + previousTurn + `(?:` + referenceAction + `的|(?:` + referenceAction + `)?的?\s*` + referenceObject + `)`) // i18n-ignore: reference grammar
 
 // i18n-ignore: demonstratives in the original query.
 var factReference = lazyre.New(`(?i)(?:[那这](?:个|件|块|条|串|组|段|两|些|套|边|次|事|份)|^(?:what|how|where|when|why|did|does|do|is|was|were|can|could|should)\b.*\b(?:that one|this one|it|those)\b)`)
 
-// A named object before the question is sufficient without borrowing history.
-// i18n-ignore: demonstrative noun phrases in the original input.
-var explicitFactTopic = lazyre.New(`[那这]个\s*[[:alpha:]][[:alnum:]_-]+\s*(?:文件|命令|模块|项目|接口|服务|脚本|工具)|^[那这](?:个|套|件|块|条|份)[ ]*(?:[[:alpha:]][[:alnum:]_-]{2,}|[\p{Han}]{2,}[ ]+[[:alpha:]][[:alnum:]_-]{2,}|[\p{Han}]{4,}(?:上次|怎么|如何|为什么|能否|是否))`)
+// Named identifiers may precede or follow a demonstrative. A time phrase
+// is never evidence of an object, regardless of its length.
+// i18n-ignore: technical noun phrases in the original input.
+var explicitFactTopic = lazyre.New(`(?i)[a-z][a-z0-9_.-]*[\x60 ]*[这那]个\s*(?:参数|字段|变量|选项|配置|命令)|[那这]个\s*(?:[a-z][a-z0-9_.-]*\s*(?:文件|命令|模块|项目|接口|服务|脚本|工具)|[a-z][a-z0-9_]*(?:[.-][a-z0-9_]+)+|(?:草稿|远端|本地|发布)分支|(?:配置|日志|源)文件|draft\s+pr\b)|^[那这](?:个|套|件|块|条|份)\s*(?:[[:alpha:]][[:alnum:]_-]{2,}|[\p{Han}]{2,}\s+[[:alpha:]][[:alnum:]_-]{2,})`)
+
+// i18n-ignore: separate a Chinese object from temporal and interrogative clauses.
+var objectPhrase = lazyre.New(`^[那这](?:个|套|件|块|条|份)\s*([\p{Han}]+?)(?:上次|之前|以前|最近|当时|刚才|怎么|如何|为什么|能否|是否)`)
+
+func selfContainedTopic(query string) bool {
+	if explicitFactTopic.MatchString(query) {
+		return true
+	}
+	if parts := objectPhrase.FindStringSubmatch(query); len(parts) == 2 {
+		return utf8.RuneCountInString(parts[1]) >= 4 && memoryapp.HasFactSubject(parts[1])
+	}
+	// An earlier named subject in this same utterance can resolve a later
+	// demonstrative without reading, or disclosing, any conversation history.
+	if loc := factReference.FindStringIndex(query); loc != nil && loc[0] > 0 {
+		return namedSubject.MatchString(query[:loc[0]])
+	}
+	return false
+}
 
 // A request to repeat or paraphrase an implicit object needs the same local
 // safety check as a demonstrative, even without a leading pronoun.
@@ -238,7 +275,7 @@ func needsRecentSubject(query string) bool {
 	if previousReference.MatchString(query) {
 		return true
 	}
-	if explicitFactTopic.MatchString(query) || topicSwitch.MatchString(query) && namedSubject.MatchString(query) {
+	if selfContainedTopic(query) || topicSwitch.MatchString(query) && namedSubject.MatchString(query) {
 		return false
 	}
 	if factReference.MatchString(query) || dependentRequest.MatchString(query) {
@@ -247,6 +284,8 @@ func needsRecentSubject(query string) bool {
 	return followupIntent.MatchString(query) && !namedSubject.MatchString(query) && !topicSwitch.MatchString(query)
 }
 
+const historySafetyTurns = 6
+
 // RecentMainTurns binds the history read to this authenticated foreground turn.
 func RecentMainTurns(read func(context.Context, string, string, int) ([]string, string), machine, session string) func(context.Context) []string {
 	return func(ctx context.Context) []string {
@@ -254,7 +293,7 @@ func RecentMainTurns(read func(context.Context, string, string, int) ([]string, 
 			return nil
 		}
 		// Allow for a current turn already present in the device history.
-		asks, _ := read(ctx, machine, session, 5)
+		asks, _ := read(ctx, machine, session, historySafetyTurns+1)
 		return asks
 	}
 }
@@ -280,15 +319,18 @@ func recentFactSubject(asks []string, query string) string {
 	if len(asks) > 0 && strings.TrimSpace(asks[len(asks)-1]) == query {
 		asks = asks[:len(asks)-1]
 	}
-	// Screen four prior turns before any early return from two-turn subject selection.
-	for _, ask := range asks[max(0, len(asks)-4):] {
+	// Check the full safety window before resolving even a nearby subject.
+	for _, ask := range asks[max(0, len(asks)-historySafetyTurns):] {
 		if len(ask) > 360 || !memoryQueryAllowed(ask) {
 			return ""
 		}
 	}
 	var latest string
 	var dependent bool
-	for i := len(asks) - 1; i >= max(0, len(asks)-2); i-- {
+	// Extend the ordinary two-turn lookup only through explicit refinements.
+	start := max(0, len(asks)-2)
+	var refinement string
+	for i := len(asks) - 1; i >= start; i-- {
 		ask := strings.TrimSpace(asks[i])
 		if kb.AutomatedStatus(ask) {
 			return ""
@@ -303,7 +345,11 @@ func recentFactSubject(asks []string, query string) string {
 		ask = strings.TrimSpace(topicLead.ReplaceAllString(ask, ""))
 		// A dependent observation can corroborate a short subject whose
 		// surrounding generic nouns would otherwise be stripped.
-		if previousReference.MatchString(ask) || factReference.MatchString(ask) || !memoryapp.HasFactSubject(ask) && !(dependent && memoryapp.HasFactAnchor(ask)) {
+		if previousReference.MatchString(ask) || factReference.MatchString(ask) {
+			return ""
+		}
+		// A refinement between two substantive turns need not name an object.
+		if !(detail && latest != "") && !memoryapp.HasFactSubject(ask) && !(dependent && memoryapp.HasFactAnchor(ask)) {
 			return ""
 		}
 		if latest == "" {
@@ -315,10 +361,21 @@ func recentFactSubject(asks []string, query string) string {
 		if first != "" && last != "" && !strings.EqualFold(first, last) {
 			return ""
 		}
+		if refinement != "" && first != "" && !strings.EqualFold(refinement, first) {
+			return ""
+		}
+		if detail {
+			refinement = first
+			if start > 0 && len(asks)-start < 3 {
+				start--
+			}
+			dependent = true
+			continue
+		}
 		if last != "" && !dependent {
 			return latest
 		}
-		if !dependent || detail {
+		if !dependent {
 			return ""
 		}
 		if first != "" {

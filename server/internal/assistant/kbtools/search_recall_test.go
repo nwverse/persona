@@ -997,7 +997,7 @@ func TestMainFactsFollowupUsesOnlyBoundRecentTurns(t *testing.T) {
 	var history []string
 	recent := RecentMainTurns(func(_ context.Context, machine, session string, limit int) ([]string, string) {
 		reads++
-		if machine != "device" || session != "current" || limit != 5 {
+		if machine != "device" || session != "current" || limit != 7 {
 			t.Fatal("wrong history scope")
 		}
 		return history, "ignored reply"
@@ -1676,4 +1676,89 @@ func TestAcceptedDecisionListTerms(t *testing.T) {
 	if len(localDecisions(WithMemoryProject(t.Context(), "atlas"), h.e, "Atlas读写删怎么定的？")) != 1 {
 		t.Fatal("missing list decision")
 	} // i18n-ignore
+}
+
+func TestStructuredCredentialBoundaries(t *testing.T) {
+	for _, s := range []string{"oss_ak", "OSS.sk", "redis_pwd", "auth_jwt", "api_secret", "signing_secret", "master_key", "encryption-key", "aksk", "apikey", "appsecret", "a-k", "s.k", "J.W.T", "2fa", "totp", "ssh key", "certificate private key", "证书私钥", "登录 token 消耗", "Token 用量和 redis_pwd", "token usage + api_secret", "Ａ＿Ｋ"} { // i18n-ignore: credential labels
+		if memoryQueryAllowed(s) {
+			t.Errorf("allowed %s", s)
+		}
+	}
+	for _, s := range []string{"task queue", "mask layer", "backup jobs", "token usage", "Token 用量", "token 消耗", "Token 统计", "model_token_usage"} { // i18n-ignore: metric labels
+		if !memoryQueryAllowed(s) {
+			t.Errorf("blocked %s", s)
+		}
+	}
+}
+
+func TestDependentSixTurnScreen(t *testing.T) {
+	calls := 0
+	c := NewWithSync(newHost(t), semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult { calls++; return nil }))
+	ctx := WithMemoryPersonal(t.Context(), true)
+	for _, q := range []string{"查一下上文提到的信息", "上轮问的记录在哪", "重复上一轮发过的参数", "前文聊过的东西", "刚刚给过的字段", "刚才讲到的东西存在哪", "上轮说的那串数据", "上文讲到的内容", "Atlas 刚才那串再发一次", "之前说的值", "上面那个放哪了", "再说一遍"} { // i18n-ignore: synthetic references
+		if !needsRecentSubject(q) {
+			t.Errorf("independent: %s", q)
+		}
+		c.MainFacts(ctx, q, nil, func(context.Context) []string {
+			return []string{"access token", "重点看运行模式", "Atlas routing", "Atlas routing", "Atlas routing", "Atlas routing", q}
+		}) // i18n-ignore
+	}
+	if calls != 0 {
+		t.Errorf("provider attempts %d", calls)
+	}
+}
+func TestTechnicalNounPhrases(t *testing.T) {
+	for _, q := range []string{"设置 a.b.c 这个参数时能填多少", "核实 retry_limit 那个 字段默认值", "改这个配置文件需要审批吗", "这个草稿分支能直接合并吗", "复核这个 Draft PR 的修改", "检查这个 a.b.c 的合法范围"} { // i18n-ignore
+		if needsRecentSubject(q) {
+			t.Error(q)
+		}
+	}
+	for _, q := range []string{"这个怎么定的", "那个参数是什么", "把刚才提到的信息写入这个配置文件"} { // i18n-ignore
+		if !needsRecentSubject(q) {
+			t.Error(q)
+		}
+	}
+}
+func TestFollowupAcrossRefinements(t *testing.T) {
+	asks := []string{"先看 Atlas 路由策略", "重点核对授权边界", "未绑定项目只能读取共享资料"} // i18n-ignore
+	if got := recentFactSubject(asks, "follow up"); !strings.Contains(got, "Atlas") || !strings.Contains(got, "共享资料") {
+		t.Errorf("lost topic: %q", got)
+	} // i18n-ignore
+	asks[1] = "重点看权限" // i18n-ignore
+	if got := recentFactSubject(asks, "follow up"); !strings.Contains(got, "Atlas") {
+		t.Error("short refinement lost topic")
+	}
+	asks[1] = "重点核对 Boreal 路由" // i18n-ignore
+	if recentFactSubject(asks, "follow up") != "" {
+		t.Fatal("merged different subjects")
+	}
+}
+func TestGreetingClauses(t *testing.T) {
+	for _, q := range []string{"morning! thanks a lot", "嗨，早安呀，辛苦你啦", "哈喽，周末愉快！", "下午好呀，辛苦啦，晚点再聊", "hi，晚上好啊，谢谢你哦"} { // i18n-ignore
+		if !skipFactTurn(q) {
+			t.Error(q)
+		}
+	}
+	if skipFactTurn("早上好呀，帮我复核权限") {
+		t.Fatal("lost request")
+	} // i18n-ignore
+}
+
+func TestFirstTurnSubjectVersusBareReference(t *testing.T) {
+	for _, tc := range []struct {
+		q     string
+		calls int
+	}{
+		{"Atlas API 在编辑器里提示版本冲突，这个提示为什么出现？", 1}, // i18n-ignore
+		{"那个方案上次为什么被拒绝了？", 0},                   // i18n-ignore
+		{"这个问题之前怎么处理的？", 0},                     // i18n-ignore
+		{"那个事情最近是否处理了？", 0},                     // i18n-ignore
+	} {
+		calls := 0
+		c := NewWithSync(newHost(t), semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult { calls++; return nil }))
+		got := c.MainFacts(WithMemoryPersonal(t.Context(), true), tc.q, nil)
+		if calls != tc.calls || len(got) != 0 {
+			t.Errorf("calls=%d want=%d for %q", calls, tc.calls, tc.q)
+		}
+	}
 }

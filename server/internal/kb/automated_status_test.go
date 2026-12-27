@@ -37,3 +37,16 @@ func TestAutomatedReportCounters(t *testing.T) {
 		t.Fatal("ordinary question")
 	}
 }
+
+func TestHealthBroadcastGrammar(t *testing.T) {
+	for _, s := range []string{"[Health Check] 11:30 agent OK, 0 errors, latency 23ms, no alerts", "【自动探活】服务正常，异常数 0，失败 0，队列积压 0", "【服务巡检】status OK, latency 8ms, 无告警", "09:10 例行健康检查通过，在服进程正常，零报错未触发回滚", "【心跳播报】pending 2, latency 10ms"} { // i18n-ignore
+		if !AutomatedStatus(s) {
+			t.Error(s)
+		}
+	}
+	for _, s := range []string{"上次监控巡检报错的根因是什么？", "How do health checks calculate latency 12ms?", "健康检查通过后怎么回滚？"} { // i18n-ignore
+		if AutomatedStatus(s) {
+			t.Error(s)
+		}
+	}
+}

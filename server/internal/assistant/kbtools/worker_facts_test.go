@@ -870,3 +870,31 @@ func TestProjectShareSensitiveTitleOrBody(t *testing.T) {
 		}
 	}
 }
+
+func TestScopedCredentialSharing(t *testing.T) {
+	h := newHost(t)
+	h.e.Store.RecordSourceEvents = func() bool { return true }
+	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: "Orchard"}}); err != nil {
+		t.Fatal(err)
+	}
+	c := NewWithSync(h, workerWriter{nil, true})
+	ctx := WithMemoryProject(WithWriteInspect(WithMemoryPersonal(rememberCtx(), true), func(string) ([]string, error) { return nil, nil }), "orchard")
+	for i, body := range []string{"oss_ak", "signing_secret", "j.w.t", "ssh_key", "aksk", "token usage and redis_pwd"} {
+		raw, _ := json.Marshal(rememberArgs{Text: body, Visibility: "shared"})
+		if _, err := c.Tool(ctx, "memory_remember", raw); err == nil {
+			t.Fatalf("shared %s", body)
+		}
+		raw, _ = json.Marshal(rememberArgs{Text: body})
+		if _, err := c.Tool(ctx, "memory_remember", raw); err != nil {
+			t.Fatal(err)
+		}
+		events, err := h.e.Store.SourceEventReceipts(kbwire.EventPosition(i), 1)
+		if err != nil || len(events) != 1 {
+			t.Fatal(err)
+		}
+		item, _, _, err := h.e.Store.ReadRememberRef(events[0].SourceRefs[0])
+		if err != nil || kb.SharedRemember(item) {
+			t.Fatal("promoted private body")
+		}
+	}
+}
