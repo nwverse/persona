@@ -1,5 +1,10 @@
 # Lessons: extension settings lifecycle
 
+- A bookmark file can contain multiple labels for one URL (#45050).
+  Match escaped paths, ordered query strings and fragments conservatively.
+  Test nested folders, duplicate attributes and an interrupted reply after
+  the storage update. Keep the full URL out of the preview and receipt.
+
 - A shallow copy of a template shares its editable fields across spaces
   (#44871). Test a change with a sibling already open, create a third space
   and check that the catalog still matches. For nested tool inputs, compare
