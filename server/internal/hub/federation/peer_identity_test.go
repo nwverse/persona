@@ -1,4 +1,4 @@
-package hub
+package federation
 
 import (
 	"context"
@@ -11,54 +11,34 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/hub/federation"
 )
-
-type PeerIdentity = federation.VoicePeerAuth
-type SignedClient = federation.VoiceSignedClient
-
-func EncodePeerAuth(id PeerIdentity) string { return encodePeerAuth(peerAuthFromWire(id)) }
-func DecodePeerAuth(raw string) (PeerIdentity, bool) {
-	p, ok := decodePeerAuth(raw)
-	return peerAuthToWire(p), ok
-}
-func NotePeerAuth(ctx context.Context, id PeerIdentity) { notePeerAuth(ctx, peerAuthFromWire(id)) }
-func NotePeerAuthRefused(ctx context.Context)           { notePeerAuthRefused(ctx) }
-func WithPeerVerdict(w http.ResponseWriter, r *http.Request) (http.ResponseWriter, *http.Request) {
-	verdict := &peerAuthVerdict{}
-	return &peerAuthWriter{ResponseWriter: w, verdict: verdict}, r.WithContext(context.WithValue(r.Context(), peerAuthVerdictKey{}, verdict))
-}
 
 // identityMember is a member hub: group moves it to a center and term, revoked marks a device revoked at the hub.
 type identityMember struct {
-	*Hub
-	group   func(center string, term int64)
-	revoked func(id string)
+	*peer
+	host *identityHost
 }
 
-func newIdentityMember(t *testing.T) identityMember {
-	h := startTestHub(t, hubA, "Member", nil, nil).h
-	return identityMember{h, func(center string, term int64) {
-		if !h.adoptGroup(center, term, "test") {
-			t.Fatalf("group %s %d refused", center, term)
-		}
-	}, func(id string) {
-		h.devtok.mu.Lock()
-		defer h.devtok.mu.Unlock()
-		h.devtok.revokedIDs = map[string]time.Time{id: time.Now()}
-	}}
+type identityHost struct {
+	Host
+	gone map[string]bool
 }
-func (m identityMember) RememberIdentity(token string, id PeerIdentity) {
-	m.cachePeerAuth(token, peerAuthFromWire(id))
-}
-func (m identityMember) KnownIdentity(token string) (PeerIdentity, bool) {
-	p, ok := m.lookupPeerAuth(token)
-	return peerAuthToWire(p), ok
-}
-func (m identityMember) RevokeIdentity(id string)                 { m.forgetPeerAuthDevice(id) }
-func (m identityMember) revokeIdentities(list []db.ExportedToken) { m.revokePeerAuth(list) }
 
-// --- the checks below move with the code ---
+func (h *identityHost) HubID() string                  { return "hub-a" }
+func (h *identityHost) IsDeviceRevoked(id string) bool { return h.gone[id] }
+
+func newIdentityMember(*testing.T) identityMember {
+	host := &identityHost{gone: map[string]bool{}}
+	p := NewPeer(host, &TunnelState{}, nil)
+	p.running = true
+	return identityMember{p, host}
+}
+func (m identityMember) revoked(id string) { m.host.gone[id] = true }
+func (m identityMember) group(center string, term int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.peer.group = Group{Center: center, Term: term}
+}
 
 // The verdict's wire form is read by hubs of other versions: these are its exact bytes.
 func TestPeerIdentityOnTheWire(t *testing.T) {
@@ -90,7 +70,7 @@ func TestPeerIdentityOnTheWire(t *testing.T) {
 
 // The verdict header says what the hub's own auth layer decided and nothing a handler wrote.
 func TestPeerVerdictHeader(t *testing.T) {
-	const header = "X-Persona-Peer-Auth"
+	const header = "X-Persona-Peer-Auth" // the literal other hubs know
 	id := PeerIdentity{Role: "full", ID: "dev_1"}
 	verified := EncodePeerAuth(id)
 	for name, c := range map[string]struct {
@@ -137,6 +117,18 @@ func TestPeerVerdictHeader(t *testing.T) {
 	}
 	NotePeerAuth(context.Background(), id) // a request no member passed on: nothing to note it in
 	NotePeerAuthRefused(context.Background())
+}
+
+// A kept answer goes out with its refusal, for the member to count, and never with an identity.
+func TestReplayStripsAnIdentity(t *testing.T) {
+	for verdict, want := range map[string]string{"refused": "refused", EncodePeerAuth(PeerIdentity{Role: "full", ID: "dev_1"}): "", "other": ""} {
+		rec := httptest.NewRecorder()
+		WriteReplay(rec, http.StatusNotFound, http.Header{hdrPeerAuth: {verdict}, "X-Kept": {"yes"}, "Content-Length": {"9"}}, []byte("gone"))
+		if got := rec.Header().Get(hdrPeerAuth); got != want || rec.Code != http.StatusNotFound || rec.Body.String() != "gone" ||
+			rec.Header().Get("X-Kept") != "yes" || rec.Header().Get("Content-Length") != "" {
+			t.Errorf("verdict %q replayed as %q: %d %v %q", verdict, got, rec.Code, rec.Header(), rec.Body)
+		}
+	}
 }
 
 const identityCenter = "00000000-0000-4000-8000-0000000000cc"
@@ -216,6 +208,23 @@ func TestRevokedIdentitiesStayForgotten(t *testing.T) {
 		}
 		if _, ok := m.KnownIdentity("b"); !ok {
 			t.Errorf("%s: another device was forgotten", name)
+		}
+	}
+}
+
+// A revocation is asked for twice, and either check holds without the other: what is revoked is not kept, and an entry
+// that is there all the same is not used.
+func TestRevocationIsCheckedWhenKeptAndWhenUsed(t *testing.T) {
+	for name, gone := range map[string]db.ExportedToken{"device": {ID: "dev_1"}, "credential": {Hash: hashToken("a")}} {
+		m := newIdentityMember(t)
+		m.group(identityCenter, 1)
+		m.revokeIdentities([]db.ExportedToken{gone})
+		if m.RememberIdentity("a", device(1)); len(m.identities.known) != 0 {
+			t.Errorf("%s: kept after its revocation", name)
+		}
+		m.identities.known = map[string]knownIdentity{hashToken("a"): {center: identityCenter, term: 1, id: device(1)}}
+		if _, ok := m.KnownIdentity("a"); ok {
+			t.Errorf("%s: used after its revocation", name)
 		}
 	}
 }
