@@ -558,7 +558,8 @@ fun ConversationPane(
         var starsOpen by remember(hubGen, session.key) { mutableStateOf(false) }
         val boardOpen = state.swarmBoard.isOpenFor(session)
         val compactHeader = !starsOpen && !boardOpen && maxWidth >= SpatialTokens.CompactThreadWidth
-        val inset = if (maxWidth < SpatialTokens.WideThreadWidth) SpatialTokens.CardInset else SpatialTokens.WindowContentInset
+        val narrow = maxWidth < SpatialTokens.WideThreadWidth
+        val inset = if (narrow) SpatialTokens.CardInset else SpatialTokens.WindowContentInset
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -589,6 +590,7 @@ fun ConversationPane(
                                 swarmState = state.swarmBoard,
                                 actions = swarmBoardActions,
                                 maxPanelHeight = swarmPanelMaxHeight,
+                                narrow = narrow,
                                 modifier = if (compactHeader) Modifier.weight(1f) else Modifier,
                             )
                         }

@@ -1322,6 +1322,8 @@ visible peers only. Test both window sizes and a menu with an unranked navigatio
 
 ## Space Pro window ownership and delayed input (#43970)
 
+- A weighted child of a Compose `FlowRow` can receive an intrinsic size query. A nested `BoxWithConstraints` cannot
+  answer it. Read the width at the conversation boundary and pass the layout decision to the compact trigger.
 - A session key can be open in the cockpit and a detached window at the same time. Include the window owner, hub
   generation and history token in work disclosures. Recheck these after each read. Never turn a fold count into
   placeholder steps or load the range into the shared transcript.

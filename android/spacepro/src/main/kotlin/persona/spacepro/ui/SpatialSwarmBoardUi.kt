@@ -5,7 +5,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -83,8 +82,9 @@ fun SpatialSwarmBoardStripAndPanel(
     session: Session,
     swarmState: SpatialSwarmBoardState,
     actions: SwarmBoardActions,
-    maxPanelHeight: Dp = 400.dp,
     modifier: Modifier = Modifier,
+    maxPanelHeight: Dp = 400.dp,
+    narrow: Boolean = false,
 ) {
     LaunchedEffect(session.key, session.assistant, session.manager, swarmState.hubGeneration, swarmState.reconnectEpoch) {
         actions.onProbeSummary(session, swarmState.hubGeneration)
@@ -107,6 +107,7 @@ fun SpatialSwarmBoardStripAndPanel(
         } else {
             SpatialSwarmBoardTriggerRow(
                 summary = summary,
+                narrow = narrow,
                 onOpen = { actions.onOpenBoard(session, swarmState.hubGeneration) },
             )
         }
@@ -114,8 +115,9 @@ fun SpatialSwarmBoardStripAndPanel(
 }
 
 @Composable
-private fun SpatialSwarmBoardTriggerRow(
+internal fun SpatialSwarmBoardTriggerRow(
     summary: SwarmSummary?,
+    narrow: Boolean,
     onOpen: () -> Unit,
 ) {
     val palette = LocalSpatialPalette.current
@@ -133,7 +135,7 @@ private fun SpatialSwarmBoardTriggerRow(
     val activeGreen = palette.swarmActiveGreenInk()
     val dotColor = if (working > 0 || active) activeGreen else PicoTheme.colorScheme.labelTertiary
 
-    BoxWithConstraints(
+    Box(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(SpatialTokens.ControlRadius))
@@ -144,8 +146,7 @@ private fun SpatialSwarmBoardTriggerRow(
             .clickable(onClick = onOpen)
             .padding(horizontal = SpatialTokens.FieldPaddingHorizontal, vertical = SpatialTokens.CompactGap),
     ) {
-        // The conversation occupies half of a detached window. Keep its action visible beside the summary.
-        val stack = maxWidth < SpatialTokens.CompactThreadWidth
+        // The weighted flow asks this child for its intrinsic size. Use the conversation's width decision here.
         val heading: @Composable (Modifier) -> Unit = { modifier ->
             Text(
                 text = title,
@@ -171,7 +172,7 @@ private fun SpatialSwarmBoardTriggerRow(
             horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
         ) {
             StatusDot(color = dotColor, size = SpatialTokens.StatusDotSize)
-            if (stack) {
+            if (narrow) {
                 Column(modifier = Modifier.weight(1f)) {
                     heading(Modifier)
                     status()
