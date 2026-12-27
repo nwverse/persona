@@ -7,12 +7,7 @@ import { Icon } from "../../ui/icons";
 import type { ItemsErrorKind } from "./useTranscript";
 
 function forceReloadForSignIn(): void {
-  try {
-    sessionStorage.removeItem("persona.edge-reload");
-  } catch {
-    // Storage may be blocked; fall through to explicit reload.
-  }
-  if (!reloadForSignIn()) {
+  if (!reloadForSignIn(Date.now(), undefined, undefined, true)) {
     restoreImportLink();
     window.location.reload();
   }

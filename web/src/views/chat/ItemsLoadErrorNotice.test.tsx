@@ -93,9 +93,10 @@ describe("ItemsLoadErrorNotice and 5s slow-load notices", () => {
     );
 
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="chat-items-sign-in"]')!.click());
-    expect(sessionStorage.getItem("persona.edge-reload")).toBeNull();
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="chat-items-sign-in-inline"]')!.click());
     expect(reloadSpy).toHaveBeenCalledTimes(2);
+    expect(reloadSpy).toHaveBeenNthCalledWith(1, expect.any(Number), undefined, undefined, true);
+    expect(reloadSpy).toHaveBeenNthCalledWith(2, expect.any(Number), undefined, undefined, true);
     expect(onRetry).not.toHaveBeenCalled();
   });
 });
