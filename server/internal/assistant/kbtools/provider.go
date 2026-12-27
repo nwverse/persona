@@ -65,14 +65,14 @@ func ReadScene(ctx context.Context, provider interface{ MemorySourcesGeneration(
 	return MergeProviderReads(reads).WithPool(pool, gen)
 }
 
-// Automatic facts and worker reads use shared visibility and require a complete result.
-func recallSharedPrimary(ctx context.Context, reader memorySearchReader, p wire.MemoryEntriesParams) (memoryapp.Merged, bool) {
+// Automatic reads require complete results. Only a screened personal main turn may include owner-only entries.
+func recallPrimaryFacts(ctx context.Context, reader memorySearchReader, p wire.MemoryEntriesParams, includeAssistantOnly bool) (memoryapp.Merged, bool) {
 	if ctx.Err() != nil || !memoryQueryAllowed(p.Query) {
 		return memoryapp.Merged{}, false
 	}
 	bounds := extmgr.DefaultMemoryReadBounds()
 	bounds.TotalMost, bounds.AnswerMost, bounds.MaxPages = 256<<10, 128<<10, 2
-	reads := reader.PrimaryMemorySceneReads(ctx, bounds, p, false)
+	reads := reader.PrimaryMemorySceneReads(ctx, bounds, p, includeAssistantOnly)
 	return mergePrimaryRecall(ctx, reads, true)
 }
 
