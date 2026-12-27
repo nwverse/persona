@@ -57,7 +57,8 @@ struct FeaturesChangedTests {
 
     @Test func aLateAssistantUnlocksTheLayoutAndALeavingOneKeepsItOnScreen() async throws {
         let hub = FakeHub()
-        let (_, link, socket) = try await connected(hub)
+        let (model, link, socket) = try await connected(hub)
+        defer { withExtendedLifetime(model) {} } // the link's event handler holds the model weakly
         func reads() -> Int { hub.sent("GET", UIPlacementHello.path).count }
         func status() -> UIPlacementReader.Status { link.uiPlacements.editor(in: footer).status }
 
