@@ -126,6 +126,301 @@ func TestCardMarkdownCommonMarkEdgeCases(t *testing.T) {
 			})
 		}
 	})
+	t.Run("indented code blocks and list-nested fenced code blocks stay verbatim", func(t *testing.T) {
+		cases := []struct {
+			name string
+			in   string
+			want string
+		}{
+			{
+				name: "four-space indented code block preserves angle brackets",
+				in:   "    <div>literal</div>\n\noutside <tag>",
+				want: "    <div>literal</div>\n\noutside &#60;tag>",
+			},
+			{
+				name: "tab-indented code block preserves angle brackets",
+				in:   "\t<div>literal</div>\n\noutside <tag>",
+				want: "\t<div>literal</div>\n\noutside &#60;tag>",
+			},
+			{
+				name: "standalone four-space indented fence preserves angle brackets",
+				in: strings.Join([]string{
+					"    ```html",
+					"    <div>literal</div>",
+					"    ```",
+					"outside <tag>",
+				}, "\n"),
+				want: strings.Join([]string{
+					"    ```html",
+					"    <div>literal</div>",
+					"    ```",
+					"outside &#60;tag>",
+				}, "\n"),
+			},
+			{
+				name: "list-nested four-space fenced code block preserves tags, urls, and strong text",
+				in: strings.Join([]string{
+					"- item",
+					"    ```html",
+					"    <div>literal</div>",
+					"    https://example.com/a_b",
+					"    **label:**text",
+					"    ```",
+					"    continuation <tag>",
+				}, "\n"),
+				want: strings.Join([]string{
+					"- item",
+					"    ```html",
+					"    <div>literal</div>",
+					"    https://example.com/a_b",
+					"    **label:**text",
+					"    ```",
+					"    continuation &#60;tag>",
+				}, "\n"),
+			},
+			{
+				name: "deeply nested list fenced code block preserves body and escapes sibling",
+				in: strings.Join([]string{
+					"- outer",
+					"  - inner",
+					"        ```html",
+					"        <div>nested</div>",
+					"        ```",
+					"  - sibling <tag>",
+				}, "\n"),
+				want: strings.Join([]string{
+					"- outer",
+					"    - inner",
+					"        ```html",
+					"        <div>nested</div>",
+					"        ```",
+					"    - sibling &#60;tag>",
+				}, "\n"),
+			},
+			{
+				name: "deeper inner fence inside list-nested fence does not prematurely close it",
+				in: strings.Join([]string{
+					"- item",
+					"    ```markdown",
+					"        ```",
+					"    <div>still code</div>",
+					"    ```",
+					"- after <tag>",
+				}, "\n"),
+				want: strings.Join([]string{
+					"- item",
+					"    ```markdown",
+					"        ```",
+					"    <div>still code</div>",
+					"    ```",
+					"- after &#60;tag>",
+				}, "\n"),
+			},
+			{
+				name: "indented code showing unclosed fence ends at unindented prose",
+				in: strings.Join([]string{
+					"    ```md",
+					"    unclosed example",
+					"outside <tag>",
+				}, "\n"),
+				want: strings.Join([]string{
+					"    ```md",
+					"    unclosed example",
+					"outside &#60;tag>",
+				}, "\n"),
+			},
+			{
+				name: "unclosed list-nested fence ends at unindented prose, alert, url, and strong text",
+				in: strings.Join([]string{
+					"- item",
+					"    ```html",
+					"    <div>inside</div>",
+					"    https://example.com/in_code",
+					"    **label:**in_code",
+					"outside <tag>",
+					"https://example.com/out_url",
+					"**label:**outside",
+					"> [!NOTE] outside alert",
+				}, "\n"),
+				want: strings.Join([]string{
+					"- item",
+					"    ```html",
+					"    <div>inside</div>",
+					"    https://example.com/in_code",
+					"    **label:**in_code",
+					"outside &#60;tag>",
+					"[example.com/out&#95;url](https://example.com/out_url)",
+					"**label**:outside",
+					"> **Note:** outside alert",
+				}, "\n"),
+			},
+			{
+				name: "unclosed list-nested fence ends at sibling list item and preserves subsequent list nesting",
+				in: strings.Join([]string{
+					"- first",
+					"    ```html",
+					"    <div>inside</div>",
+					"- second <tag>",
+					"  - child <tag>",
+				}, "\n"),
+				want: strings.Join([]string{
+					"- first",
+					"    ```html",
+					"    <div>inside</div>",
+					"- second &#60;tag>",
+					"    - child &#60;tag>",
+				}, "\n"),
+			},
+			{
+				name: "unclosed nested list fence ends at inner sibling list item",
+				in: strings.Join([]string{
+					"- outer",
+					"  - inner",
+					"    ```html",
+					"    <div>inside</div>",
+					"  - sibling <tag>",
+				}, "\n"),
+				want: strings.Join([]string{
+					"- outer",
+					"    - inner",
+					"    ```html",
+					"    <div>inside</div>",
+					"    - sibling &#60;tag>",
+				}, "\n"),
+			},
+			{
+				name: "blank line inside list-nested fence does not close it early",
+				in: strings.Join([]string{
+					"- item",
+					"  ```html",
+					"  <div>first</div>",
+					"",
+					"  <div>second</div>",
+					"  ```",
+					"outside <tag>",
+				}, "\n"),
+				want: strings.Join([]string{
+					"- item",
+					"  ```html",
+					"  <div>first</div>",
+					"",
+					"  <div>second</div>",
+					"  ```",
+					"outside &#60;tag>",
+				}, "\n"),
+			},
+			{
+				name: "unindented closing fence closes list-nested fence without opening new fence",
+				in: strings.Join([]string{
+					"- item",
+					"  ```html",
+					"  <div>inside</div>",
+					"```",
+					"outside <tag>",
+				}, "\n"),
+				want: strings.Join([]string{
+					"- item",
+					"  ```html",
+					"  <div>inside</div>",
+					"```",
+					"outside &#60;tag>",
+				}, "\n"),
+			},
+			{
+				name: "indented code showing unclosed fence does not suppress subsequent alert or list nesting",
+				in: strings.Join([]string{
+					"    ```md",
+					"    example",
+					"",
+					"> [!WARNING] real alert",
+					"- top",
+					"  - child",
+				}, "\n"),
+				want: strings.Join([]string{
+					"    ```md",
+					"    example",
+					"",
+					"> **Warning:** real alert",
+					"- top",
+					"    - child",
+				}, "\n"),
+			},
+			{
+				name: "spaced thematic break is not treated as a list item before indented code",
+				in: strings.Join([]string{
+					"- - -",
+					"",
+					"    <div>indented code</div>",
+					"outside <tag>",
+				}, "\n"),
+				want: strings.Join([]string{
+					"- - -",
+					"",
+					"    <div>indented code</div>",
+					"outside &#60;tag>",
+				}, "\n"),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := CardMarkdown(tc.in); got != tc.want {
+					t.Fatalf("CardMarkdown(%q)\n got %q\nwant %q", tc.in, got, tc.want)
+				}
+			})
+		}
+	})
+}
+
+func TestCardMarkdownUnclosedListFenceBoundaryRapid(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		fenceLen := rapid.IntRange(3, 5).Draw(t, "fenceLen")
+		fenceCh := rapid.SampledFrom([]string{"`", "~"}).Draw(t, "fenceCh")
+		opener := strings.Repeat(fenceCh, fenceLen) + rapid.SampledFrom([]string{"", "html", "go"}).Draw(t, "info")
+		nested := rapid.Bool().Draw(t, "nested")
+		hasBlank := rapid.Bool().Draw(t, "hasBlank")
+		innerCode := rapid.SampledFrom([]string{"<div>code</div>", "<span>x</span>", "<at id=1>"}).Draw(t, "innerCode")
+
+		var b strings.Builder
+		var codeIndent, outLine, wantOut string
+		if nested {
+			b.WriteString("- outer\n  - inner\n")
+			codeIndent = "    "
+			outLine = "  - sibling <raw>"
+			wantOut = "    - sibling &#60;raw>"
+		} else {
+			b.WriteString("- item\n")
+			codeIndent = "  "
+			outLine = rapid.SampledFrom([]string{
+				"outside <raw>",
+				"- next <raw>",
+				"> [!NOTE] <raw>",
+			}).Draw(t, "outLine")
+			switch outLine {
+			case "outside <raw>":
+				wantOut = "outside &#60;raw>"
+			case "- next <raw>":
+				wantOut = "- next &#60;raw>"
+			default:
+				wantOut = "> **Note:** &#60;raw>"
+			}
+		}
+		b.WriteString(codeIndent + opener + "\n")
+		b.WriteString(codeIndent + innerCode + "\n")
+		if hasBlank {
+			b.WriteString("\n" + codeIndent + innerCode + "\n")
+		}
+		b.WriteString(outLine)
+
+		got := CardMarkdown(b.String())
+		lines := strings.Split(got, "\n")
+		if lines[len(lines)-1] != wantOut {
+			t.Fatalf("unclosed list fence leaked across container boundary:\ninput:\n%s\ngot:\n%s\nlast line got %q, want %q",
+				b.String(), got, lines[len(lines)-1], wantOut)
+		}
+		if !strings.Contains(got, codeIndent+innerCode) {
+			t.Fatalf("code line inside list fence was modified:\ninput:\n%s\ngot:\n%s", b.String(), got)
+		}
+	})
 }
 
 func TestCardMarkdownCommonMarkRapid(t *testing.T) {
@@ -138,18 +433,25 @@ func TestCardMarkdownCommonMarkRapid(t *testing.T) {
 		if fenceLen > 3 {
 			innerFence = strings.Repeat(fenceCh, fenceLen-1)
 		}
+		listIndented := rapid.Bool().Draw(t, "listIndented")
+		indent := ""
+		prefix := ""
+		if listIndented {
+			indent = strings.Repeat("    ", rapid.IntRange(1, 2).Draw(t, "indentLevels"))
+			prefix = "- item\n"
+		}
 
-		// A fenced block containing shorter inner fences and raw angle brackets must pass through verbatim.
+		// A fenced block (top-level or list-nested) containing shorter inner fences and raw angle brackets must pass through verbatim.
 		var fenced strings.Builder
-		fenced.WriteString(outerFence + "txt\n")
+		fenced.WriteString(indent + outerFence + "txt\n")
 		if innerFence != "" {
-			fenced.WriteString(innerFence + "\n")
+			fenced.WriteString(indent + innerFence + "\n")
 		}
-		fenced.WriteString(innerTag + "\n")
+		fenced.WriteString(indent + innerTag + "\n")
 		if innerFence != "" {
-			fenced.WriteString(innerFence + "\n")
+			fenced.WriteString(indent + innerFence + "\n")
 		}
-		fenced.WriteString(outerFence)
+		fenced.WriteString(indent + outerFence)
 
 		inlineTicks := strings.Repeat("`", rapid.IntRange(2, 4).Draw(t, "inlineTicks"))
 		innerTick := strings.Repeat("`", len(inlineTicks)-1)
@@ -159,7 +461,7 @@ func TestCardMarkdownCommonMarkRapid(t *testing.T) {
 		urlWord := rapid.SampledFrom([]string{"my_doc", "a_(1)", "v_2"}).Draw(t, "urlWord")
 		emphLine := emphasis + "see https://example.com/" + urlWord + emphasis
 
-		doc := fenced.String() + "\n" + inlineSpan + "\n" + emphLine
+		doc := prefix + fenced.String() + "\n" + inlineSpan + "\n" + emphLine
 		got := CardMarkdown(doc)
 
 		if !strings.Contains(got, fenced.String()) {
