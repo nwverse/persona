@@ -79,4 +79,20 @@ func TestConvsrcMissingPlatformFieldsDirectOwnerPreservation(t *testing.T) {
 	if err != nil || !strings.Contains(resAlert.Messages[0].Text, "其他会话:") {
 		t.Fatalf("system alert in user chat = %+v (err=%v), want non-owner", resAlert, err)
 	}
+
+	// M4.6: missing Origin with explicit SenderKind="human" counts as owner; non-human SenderKind does not.
+	r.msgs["c-user"] = []Turn{
+		{At: at, User: true, Text: "Human sender without origin", Origin: "", SenderKind: "human"},
+		{At: at.Add(time.Minute), User: true, Text: "Bot sender without origin", Origin: "", SenderKind: "bot"},
+	}
+	resSender, err := src.Day(ctx, "persona-c-user", "2026-12-20")
+	if err != nil || len(resSender.Messages) != 2 {
+		t.Fatalf("Day(c-user sender_kind) = %+v (err=%v)", resSender, err)
+	}
+	if !strings.Contains(resSender.Messages[0].Text, "我:") {
+		t.Fatalf("M4.6: SenderKind=human with empty Origin misattributed: %+v", resSender.Messages[0])
+	}
+	if !strings.Contains(resSender.Messages[1].Text, "其他会话:") {
+		t.Fatalf("M4.6: SenderKind=bot with empty Origin misattributed: %+v", resSender.Messages[1])
+	}
 }

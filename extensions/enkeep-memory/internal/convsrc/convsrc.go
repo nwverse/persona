@@ -51,9 +51,12 @@ type Turn struct {
 }
 
 func (s *Source) isDirectOwnerTurn(chat string, t Turn) bool {
-	if t.Origin != "" || t.SenderKind != "" {
-		o, sk := strings.ToLower(strings.TrimSpace(t.Origin)), strings.ToLower(strings.TrimSpace(t.SenderKind))
+	o, sk := strings.ToLower(strings.TrimSpace(t.Origin)), strings.ToLower(strings.TrimSpace(t.SenderKind))
+	if o != "" {
 		return (o == "human_direct" || o == "channel_human") && (sk == "" || sk == "human")
+	}
+	if sk != "" {
+		return sk == "human"
 	}
 	s.mu.Lock()
 	c, ok := s.known[chat]

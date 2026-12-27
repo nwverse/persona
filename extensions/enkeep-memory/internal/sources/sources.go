@@ -356,6 +356,8 @@ func MergeSessionClass(prev, next store.SeenSession, meta SessionMergeMeta) (sto
 			merged.SessionClass = next.SessionClass
 			merged.SessionClassReason = next.SessionClassReason
 		}
+	case !prev.SessionClass.Valid() && strings.TrimSpace(next.SessionClassReason) != "":
+		merged.SessionClassReason = next.SessionClassReason
 	}
 	return merged, nil
 }
@@ -396,6 +398,7 @@ func (s *Source) CloneForFast() *Source {
 	cp := With(s.Source, s.Hub, s.Loc)
 	cp.Logf = s.Logf
 	cp.Machine = maps.Clone(s.Machine)
+	cp.ProvenanceRules = s.ProvenanceRules
 	return cp
 }
 

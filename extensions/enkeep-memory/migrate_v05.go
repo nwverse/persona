@@ -57,7 +57,8 @@ var (
 		portrait.FileName,
 	}
 
-	v05MetaDevRe = regexp.MustCompile(`(?i)\b(enkeep-memory|persona-extensions|mcp\s+server|prompt\s+eval|system\s+prompt|agent\s+harness)\b|记忆扩展|记忆插件|提示词调试`)
+	v05ScheduledTitleRe = regexp.MustCompile(`(?i)(^|\b)(cron|scheduled|patrol|daily\s+digest|morning\s+brief|evening\s+brief|batch\s+export|auto[-\s]?sync)(\b|$)|定时巡检|定时任务|每日简报|自动同步`)
+	v05MetaDevRe        = regexp.MustCompile(`(?i)\b(enkeep-memory|persona-extensions|mcp\s+server|prompt\s+eval|system\s+prompt|agent\s+harness)\b|记忆扩展|记忆插件|提示词调试`)
 )
 
 // MigrateV05BackupManifest records exact file digests and absent files for byte-exact v0.5 rollback.
@@ -542,17 +543,22 @@ func RunMigrateV05Phase1(st *store.State, today string, focusLimit int) MigrateV
 		if ss == nil || ss.SessionClass.Valid() {
 			continue
 		}
-		switch {
-		case ss.ByPersona:
-			ss.SessionClass = entry.SessionDispatchedTask
-		case entry.ScheduledTitleRe.MatchString(ss.Title):
-			ss.SessionClass = entry.SessionScheduled
-		case v05MetaDevRe.MatchString(ss.Title + " " + ss.Project):
-			ss.SessionClass = entry.SessionMetaDev
-		default:
-			// Unknown session provenance: leave SessionClass empty rather than
-			// assuming direct_human.
-			continue
+		if cls, _ := entry.ClassifySessionStructural(entry.SessionStructuralInput{
+			SessionID: sid, Title: ss.Title, Project: ss.Project, Cwd: ss.Cwd,
+			FirstMsgOrigin: ss.FirstMsgOrigin, FirstMsgRelay: ss.FirstMsgRelay, ByPersona: ss.ByPersona,
+		}, nil); cls.Valid() {
+			ss.SessionClass = cls
+		} else {
+			switch {
+			case v05ScheduledTitleRe.MatchString(ss.Title):
+				ss.SessionClass = entry.SessionScheduled
+			case v05MetaDevRe.MatchString(ss.Title + " " + ss.Project):
+				ss.SessionClass = entry.SessionMetaDev
+			default:
+				// Unknown session provenance: leave SessionClass empty rather than
+				// assuming direct_human.
+				continue
+			}
 		}
 		rep.S3SessionsClassified++
 	}

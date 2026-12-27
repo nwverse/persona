@@ -1,6 +1,8 @@
 package sources
 
 import (
+	"context"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -295,5 +297,77 @@ func TestMergeSessionClassExplicitAutomatedOverrideNotRevertedByPlatformExit2(t 
 	}
 	if !merged.ByPersona || merged.SessionClass != entry.SessionDispatchedTask || !IsExplicitOverrideReason(merged.SessionClassReason) {
 		t.Fatalf("explicit automated override was reverted by platform exit 2: %+v", merged)
+	}
+}
+
+// M4 (#1-#5): cross-day managed session turn 2+ stays non-owner via s.seen; agentEntries preserves Cwd;
+// CloneForFast preserves ProvenanceRules; IsStrongSessionReason covers new structural reasons;
+// unknown live S3 persists revoked_unverified_legacy through MergeSessionClass.
+func TestLiveCollectionManagedCrossDayCloneAndFailClosedM4(t *testing.T) {
+	// M4.4: new structural reason codes are strong sticky reasons.
+	for _, r := range []string{"scheduled_path", "worktree_ops_path", "worktree_meta_dev", "dispatch_title"} {
+		if !IsStrongSessionReason(r) {
+			t.Fatalf("M4.4: IsStrongSessionReason(%q) = false, want true", r)
+		}
+	}
+
+	// M4.5: unknown live S3 session persists revoked_unverified_legacy through MergeSessionClass.
+	initSeen := seenOfWithRules(hubapi.Session{Machine: "host-a", ID: "ses-unknown", Title: "Misc chat", Cwd: "/unmapped/dir"}, time.UTC, nil)
+	if initSeen.SessionClass != "" || initSeen.SessionClassReason != entry.ReasonRevokedUnverifiedLegacy {
+		t.Fatalf("M4.5: initial unknown seen = (%q, %q), want (\"\", %q)", initSeen.SessionClass, initSeen.SessionClassReason, entry.ReasonRevokedUnverifiedLegacy)
+	}
+	mergedUnknown, _ := MergeSessionClass(store.SeenSession{}, initSeen, SessionMergeMeta{SessionID: "host-a/ses-unknown"})
+	if mergedUnknown.SessionClass != "" || mergedUnknown.SessionClassReason != entry.ReasonRevokedUnverifiedLegacy {
+		t.Fatalf("M4.5: MergeSessionClass dropped unverified reason: %+v", mergedUnknown)
+	}
+	unknownEv := entry.Evidence{Source: entry.SrcAgent, Ref: "agents/host-a/ses-unknown", Day: "2026-12-21", Who: entry.WhoSelf, Role: "user", Quote: "Test line"}
+	if got := entry.ClassifyOwnerQuote(unknownEv, entry.SessionQuoteHint{SessionClass: mergedUnknown.SessionClass, StickyBy: mergedUnknown.SessionClassReason}, entry.ProfileDefault); got != entry.OwnerQuoteNotOwner {
+		t.Fatalf("M4.5: merged unknown live S3 classified as %q, want not_owner", got)
+	}
+
+	// M4.3: CloneForFast preserves ProvenanceRules.
+	dir := t.TempDir()
+	rulesFile := dir + "/" + entry.SessionProvenanceRulesFilename
+	if err := os.WriteFile(rulesFile, []byte(`{"version":1,"worktree_ops_path_patterns":["/custom-ops/"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loader := entry.NewSessionProvenanceRulesLoader(dir, nil)
+	day2 := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	hub := &diagHub{
+		bySession: map[string]hubapi.ItemsPage{
+			"host-a/ses-day2-relay": {Items: []hubapi.Item{{Seq: 1, At: day2, Kind: hubapi.KindUser, Text: "Plain follow-up instruction on day 2"}}},
+			"host-a/ses-day2-cwd":   {Items: []hubapi.Item{{Seq: 1, At: day2, Kind: hubapi.KindUser, Text: "Follow-up in custom ops dir"}}},
+		},
+	}
+	src := With(nil, hub, time.UTC)
+	src.ProvenanceRules = loader
+	fast := src.CloneForFast()
+	if fast.ProvenanceRules != loader {
+		t.Fatal("M4.3: CloneForFast dropped ProvenanceRules")
+	}
+
+	// M4.1 & M4.2: cross-day incremental reads recover managed status from s.seen (both persisted class and Cwd).
+	fast.seen["host-a/ses-day2-relay"] = store.SeenSession{
+		Last: "2026-12-21", SessionClass: entry.SessionDispatchedTask, SessionClassReason: ReasonFirstMsgRelayStrong,
+		FirstMsgRelay: relay.RelayPersonaStrong, Updated: day2,
+	}
+	fast.seen["host-a/ses-day2-cwd"] = store.SeenSession{
+		Last: "2026-12-21", Cwd: "/custom-ops/runner", Updated: day2,
+	}
+	entries := fast.agentEntries(context.Background(), day2.Add(-time.Hour), day2.Add(time.Hour))
+	if len(entries) != 2 {
+		t.Fatalf("M4.2: agentEntries = %d, want 2", len(entries))
+	}
+	if fast.sessions["host-a/ses-day2-cwd"].Cwd != "/custom-ops/runner" {
+		t.Fatalf("M4.2: agentEntries dropped Cwd: got %q", fast.sessions["host-a/ses-day2-cwd"].Cwd)
+	}
+	for _, id := range []string{"host-a/ses-day2-relay", "host-a/ses-day2-cwd"} {
+		lines, err := fast.agentDay(context.Background(), id, "2026-12-21")
+		if err != nil || len(lines) != 1 {
+			t.Fatalf("agentDay(%s) = %+v (err=%v)", id, lines, err)
+		}
+		if !strings.Contains(lines[0], "Persona:") || strings.Contains(lines[0], "我:") {
+			t.Fatalf("M4.1/M4.2/M4.3: managed session %s attributed to owner: %q", id, lines[0])
+		}
 	}
 }

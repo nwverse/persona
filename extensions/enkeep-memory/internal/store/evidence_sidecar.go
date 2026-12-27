@@ -1700,15 +1700,27 @@ func (s *State) EntryScore(e *entry.Entry) int {
 	return entry.Score(e)
 }
 
-// EntryIsUntrustedAgentOnly reports entry.IsUntrustedAgentOnly(e) in O(1) without touching disk.
+// EntryIsUntrustedAgentOnly reports entry.IsUntrustedAgentOnly(e) respecting SeenSessions QuoteHints.
 func (s *State) EntryIsUntrustedAgentOnly(e *entry.Entry) bool {
 	if e == nil {
 		return false
 	}
 	if s != nil {
 		if meta, lazy := entryIsLazy(e, s.evLazy); lazy {
+			if meta.flags&lazyEvAllS3S4 != 0 && len(s.SeenSessions) > 0 {
+				evs := s.EntryEvidence(e)
+				allUntrusted := len(evs) > 0
+				for _, ev := range evs {
+					if !entry.IsUntrustedAgentEvidenceWithHint(ev, s.QuoteHint(ev.Ref)) {
+						allUntrusted = false
+						break
+					}
+				}
+				return entry.IsUntrustedAgentOnlyWithFlag(e, len(evs) > 0, allUntrusted)
+			}
 			return entry.IsUntrustedAgentOnlyWithFlag(e, meta.count > 0, meta.flags&lazyEvAllUntrustedAgent != 0)
 		}
+		return entry.IsUntrustedAgentOnlyWithLookup(e, s.QuoteHintLookup())
 	}
 	return entry.IsUntrustedAgentOnly(e)
 }

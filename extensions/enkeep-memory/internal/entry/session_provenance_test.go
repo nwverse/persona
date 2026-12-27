@@ -66,3 +66,80 @@ func TestProvenanceRulesMissingOrInvalidFailClosed(t *testing.T) {
 		t.Fatalf("custom dev repo rule = (%q, %q), want (coding_agent, dev_repo_path)", c, r)
 	}
 }
+
+// M6.1, M7, F1, F2: strict loader errors on missing/corrupt files; F1 drops standalone scheduled/patrol;
+// F2 drops bare /workspace/; M7 requires local personal_flow_path_patterns for personal flow spaces.
+func TestProvenanceStrictRulesAndF1F2M7(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := LoadSessionProvenanceRulesStrict(filepath.Join(dir, "missing.json")); err == nil {
+		t.Fatal("expected error for missing explicit rules file")
+	}
+	badPath := filepath.Join(dir, "bad.json")
+	if err := os.WriteFile(badPath, []byte(`{"version":99}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadSessionProvenanceRulesStrict(badPath); err == nil {
+		t.Fatal("expected error for unsupported rules version")
+	}
+	for _, title := range []string{"Review scheduled roadmap", "Patrol notes for park", "Daily digest discussion"} {
+		if cls, _ := ClassifySessionStructural(SessionStructuralInput{SessionID: "h/s", Title: title}, nil); cls == SessionScheduled {
+			t.Fatalf("F1 regression: title %q classified as scheduled", title)
+		}
+	}
+	if cls, _ := ClassifySessionStructural(SessionStructuralInput{SessionID: "h/s", Title: "Cron nightly sync"}, nil); cls != SessionScheduled {
+		t.Fatalf("cron title = %q, want scheduled", cls)
+	}
+	if cls, _ := ClassifySessionStructural(SessionStructuralInput{SessionID: "h/s", Cwd: "/home/demo/workspace/notes"}, nil); cls == SessionCodingAgent {
+		t.Fatalf("F2 regression: bare /workspace/ classified as coding_agent")
+	}
+	flowIn := SessionStructuralInput{SessionID: "h/enkeep.ses_1", Cwd: "/home/demo/spaces/personal-journal"}
+	if cls, _ := ClassifySessionStructural(flowIn, nil); cls == SessionDirectHuman {
+		t.Fatalf("M7 regression: personal flow space matched without local rules")
+	}
+	rules, reason := ParseSessionProvenanceRules([]byte(`{"version":1,"personal_flow_path_patterns":["/spaces/personal-"]}`))
+	if reason != "" || rules == nil {
+		t.Fatalf("ParseSessionProvenanceRules failed: %s", reason)
+	}
+	if cls, r := ClassifySessionStructural(flowIn, rules); cls != SessionDirectHuman || r != "legacy_personal_flow_space" {
+		t.Fatalf("personal flow with local rules = (%q, %q), want (direct_human, legacy_personal_flow_space)", cls, r)
+	}
+}
+
+// M4.5 & M5: unified ResolveEvidenceSessionProvenance drives owner-quote, scene, channel, and untrusted checks.
+func TestUnifiedEvidenceSessionProvenanceM4M5(t *testing.T) {
+	unknownEv := Evidence{Source: SrcAgent, Ref: "agents/host-a/ses-brand-new", Day: "2026-12-20", Who: WhoSelf, Role: "user", Quote: "Test quote"}
+	unknownHint := SessionQuoteHint{SessionClass: "", StickyBy: ReasonRevokedUnverifiedLegacy}
+	if got := ClassifyOwnerQuote(unknownEv, unknownHint, ProfileDefault); got != OwnerQuoteNotOwner {
+		t.Fatalf("M4.5: unknown live S3 classified as %q, want not_owner", got)
+	}
+	if !IsExcludedOwnerQuote(unknownEv, unknownHint, ProfileDefault) {
+		t.Fatal("M4.5: unknown live S3 must be excluded")
+	}
+
+	revokedEv := Evidence{Source: SrcAgent, Ref: "agents/host-a/ses-revoked", Day: "2026-12-20", Who: WhoSelf, Role: "user", SessionClass: SessionDirectHuman, Authority: AuthDirectSelfStatement}
+	revokedHint := SessionQuoteHint{SessionClass: "", StickyBy: ReasonRevokedUnverifiedLegacy}
+	if p := ResolveEvidenceSessionProvenance(revokedEv, revokedHint); !p.Unverified || p.Class != "" {
+		t.Fatalf("M5: revoked provenance = %+v, want Unverified=true Class=\"\"", p)
+	}
+	if ch := ChannelOfWithHint(revokedEv, UnitMeta{}, revokedHint); ch != ChannelDerived {
+		t.Fatalf("M5: revoked channel = %q, want derived", ch)
+	}
+	if !IsUntrustedAgentEvidenceWithHint(revokedEv, revokedHint) {
+		t.Fatal("M5: revoked evidence must be untrusted")
+	}
+	if sc := SceneTypeOfEvidenceWithHint(revokedEv, revokedHint); sc != "" {
+		t.Fatalf("M5: revoked scene = %q, want empty", sc)
+	}
+
+	restoredEv := Evidence{Source: SrcAgent, Ref: "agents/host-a/enkeep.ses_restored", Day: "2026-12-20", Who: WhoSelf, Role: "user", SessionClass: SessionMetaDev, Authority: AuthDirectSelfStatement}
+	restoredHint := SessionQuoteHint{SessionClass: SessionDirectHuman, StickyBy: "legacy_personal_flow_space"}
+	if ch := ChannelOfWithHint(restoredEv, UnitMeta{}, restoredHint); ch == ChannelDerived {
+		t.Fatalf("M5: restored personal flow session stayed derived: %q", ch)
+	}
+	if IsUntrustedAgentEvidenceWithHint(restoredEv, restoredHint) {
+		t.Fatal("M5: restored personal flow session must not be untrusted")
+	}
+	if sc := SceneTypeOfEvidenceWithHint(restoredEv, restoredHint); sc != SceneHumanSession {
+		t.Fatalf("M5: restored scene = %q, want %q", sc, SceneHumanSession)
+	}
+}

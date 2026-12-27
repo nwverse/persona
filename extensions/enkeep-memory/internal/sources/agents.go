@@ -80,7 +80,7 @@ func (s *Source) agentEntries(ctx context.Context, since, end time.Time) []wire.
 			continue
 		}
 		machine, session, _ := strings.Cut(id, "/")
-		se := hubapi.Session{Machine: machine, ID: session, Title: k.Title, Agent: k.Agent, Project: k.Project, Started: k.Started,
+		se := hubapi.Session{Machine: machine, ID: session, Title: k.Title, Agent: k.Agent, Project: k.Project, Cwd: k.Cwd, Started: k.Started,
 			Updated: k.Updated, Ended: k.Ended, ByPersona: k.ByPersona}
 		updated := k.Updated
 		if updated.IsZero() {
@@ -195,7 +195,8 @@ func IsStrongSessionReason(reason string) bool {
 	}
 	switch strings.TrimSpace(reason) {
 	case ReasonByPersona, ReasonPlatformRegistry, ReasonFirstMsgNotice,
-		ReasonFirstMsgRelayStrong, ReasonScheduledTitle, ReasonScheduledLines:
+		ReasonFirstMsgRelayStrong, ReasonScheduledTitle, ReasonScheduledLines,
+		"scheduled_path", "worktree_ops_path", "worktree_meta_dev", "dispatch_title":
 		return true
 	}
 	return false
@@ -272,10 +273,8 @@ var (
 )
 
 func initialSessionClassWithRules(se hubapi.Session, rules *entry.SessionProvenanceRules) (entry.SessionClass, string) {
-	if cls, reason := entry.ClassifySessionStructural(structuralInputOf(se, "", ""), rules); cls != "" {
-		return cls, reason
-	}
-	return "", ""
+	cls, reason, _ := entry.ResolveSessionProvenance("", "", false, structuralInputOf(se, "", ""), rules)
+	return cls, reason
 }
 
 // ClassifyAgentSession classifies an S3 agent session using universal, structural signals only.
@@ -585,10 +584,24 @@ func (s *Source) agentDay(ctx context.Context, id, day string) ([]string, error)
 	}
 	s.mu.Lock()
 	se := s.sessions[id]
+	seen := s.seen[id]
 	diagCls := s.diag[id].sessionClass
 	s.mu.Unlock()
-	managed := se.ByPersona || entry.IsManagedSession(structuralInputOf(se, "", ""), s.currentProvenanceRules()) ||
-		diagCls == entry.SessionDispatchedTask || diagCls == entry.SessionScheduled || diagCls == entry.SessionMetaDev
+	if se.Cwd == "" {
+		se.Cwd = seen.Cwd
+	}
+	if se.Project == "" {
+		se.Project = seen.Project
+	}
+	if se.Title == "" {
+		se.Title = seen.Title
+	}
+	_, _, managed := entry.ResolveSessionProvenance(
+		seen.SessionClass, seen.SessionClassReason, seen.ByPersona,
+		structuralInputOf(se, seen.FirstMsgOrigin, seen.FirstMsgRelay),
+		s.currentProvenanceRules(),
+	)
+	managed = managed || diagCls == entry.SessionDispatchedTask || diagCls == entry.SessionScheduled || diagCls == entry.SessionMetaDev
 	var ls []line
 	last := -1
 	prevAt := time.Time{} // the previous item's valid timestamp, for runtimes that omit ts on some records

@@ -1230,13 +1230,11 @@ func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityName
 		if role == "assistant" || role == "agent" || role == "agent_draft" || role == "bot" || strings.EqualFold(strings.TrimSpace(ev.Speaker), "agent") {
 			hasAgentEvidence = true
 		}
-		sc := ev.SessionClass
+		var hint entry.SessionQuoteHint
 		if st != nil {
-			if hsc := st.QuoteHint(ev.Ref).SessionClass; hsc != "" && (sc == "" || hsc.IsUntrusted() || hsc == entry.SessionDirectHuman) {
-				sc = hsc
-			}
+			hint = st.QuoteHint(ev.Ref)
 		}
-		if sc != "" {
+		if sc := entry.ResolveEvidenceSessionProvenance(ev, hint).Class; sc != "" {
 			sessionClasses = append(sessionClasses, string(sc))
 		}
 		if provenance.IsAgentSessionEvidence(ev.Source, ev.Ref) {

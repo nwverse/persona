@@ -651,7 +651,7 @@ func TestSeenSessionDiagnosticsAndCrossDayFoldCache(t *testing.T) {
 	dh := &diagHub{
 		sessions: []hubapi.Session{
 			{Machine: "m1", ID: "s-fail", Title: "broken-session", Agent: "claude", Started: at(3, 8), Updated: at(4, 12)},
-			{Machine: "m1", ID: "s-trunc", Title: "reflection-chat", Agent: "dsh", Project: "/workspace/notes-hub", Started: at(3, 8), Updated: at(4, 12)},
+			{Machine: "m1", ID: "s-trunc", Title: "reflection-chat", Agent: "dsh", Project: "/repos/notes-hub", Started: at(3, 8), Updated: at(4, 12)},
 			{Machine: "m1", ID: "s-empty", Title: "archived-web", Agent: "dsh", Archived: true, Started: at(3, 8), Updated: at(4, 12)},
 			{Machine: "m1", ID: "s-disp", Title: "task-worker", Agent: "codex", ByPersona: true, Started: at(3, 8), Updated: at(4, 12)},
 		},

@@ -96,9 +96,8 @@ func TestBackfillSeenSessionsDryRunApplyCorrectionAndIdempotence(t *testing.T) {
 
 	// 1. Dry-run must leave SeenSessions, SessionBackfillVersion, and Entries untouched.
 	dryRep := BackfillSeenSessions(st, SessionBackfillOptions{
-		DryRun:                      true,
-		Observations:                obs,
-		RevokeUnverifiedDirectHuman: true,
+		DryRun:       true,
+		Observations: obs,
 	})
 	if dryRep.Updated != 4 || dryRep.CorrectedFromValid != 4 {
 		t.Fatalf("dry-run report = %+v, want Updated=4 CorrectedFromValid=4", dryRep)
@@ -115,9 +114,8 @@ func TestBackfillSeenSessionsDryRunApplyCorrectionAndIdempotence(t *testing.T) {
 
 	// 2. Apply updates SeenSessions only, never mutates Entries/Evidence or State.Version.
 	applyRep := BackfillSeenSessions(st, SessionBackfillOptions{
-		DryRun:                      false,
-		Observations:                obs,
-		RevokeUnverifiedDirectHuman: true,
+		DryRun:       false,
+		Observations: obs,
 	})
 	if applyRep.Updated != 4 || applyRep.CorrectedFromValid != 4 {
 		t.Fatalf("apply report = %+v", applyRep)
@@ -148,9 +146,8 @@ func TestBackfillSeenSessionsDryRunApplyCorrectionAndIdempotence(t *testing.T) {
 
 	// 3. Re-running with the same inputs is strictly idempotent.
 	rerunRep := BackfillSeenSessions(st, SessionBackfillOptions{
-		DryRun:                      false,
-		Observations:                obs,
-		RevokeUnverifiedDirectHuman: true,
+		DryRun:       false,
+		Observations: obs,
 	})
 	if rerunRep.Updated != 0 || len(rerunRep.Audits) != 0 {
 		t.Fatalf("second run was not idempotent: %+v", rerunRep)
@@ -292,28 +289,32 @@ func TestBackfillPersonalFlowUnstructuredVsStructural(t *testing.T) {
 		SeenSessions: map[string]*SeenSession{
 			"host-a/enkeep.ses_flow_clean": {
 				Title:        "Reading notes discussion",
-				Cwd:          "/home/demo/spaces/flow-notes",
+				Cwd:          "/home/demo/spaces/personal-notes",
 				SessionClass: entry.SessionMetaDev, // legacy unstructured tag
 			},
 			"host-a/enkeep.ses_flow_wt": {
 				Title:        "Reading notes discussion",
-				Cwd:          "/home/demo/spaces/flow-notes/.claude/worktrees/w1",
+				Cwd:          "/home/demo/spaces/personal-notes/.claude/worktrees/w1",
 				SessionClass: entry.SessionMetaDev,
 			},
 			"host-a/enkeep.ses_flow_task": {
 				Title:        "[task] Automated check",
-				Cwd:          "/home/demo/spaces/flow-notes",
+				Cwd:          "/home/demo/spaces/personal-notes",
 				SessionClass: entry.SessionMetaDev,
 			},
 			"host-a/enkeep.ses_flow_cron": {
-				Title:        "Daily digest patrol",
-				Cwd:          "/home/demo/spaces/flow-notes",
+				Title:        "Cron nightly check",
+				Cwd:          "/home/demo/spaces/personal-notes",
 				SessionClass: entry.SessionMetaDev,
 			},
 		},
 	}
 
-	rep := BackfillSeenSessions(st, SessionBackfillOptions{DryRun: false})
+	rules, reason := entry.ParseSessionProvenanceRules([]byte(`{"version":1,"personal_flow_path_patterns":["/spaces/personal-"]}`))
+	if reason != "" {
+		t.Fatalf("ParseSessionProvenanceRules: %s", reason)
+	}
+	rep := BackfillSeenSessions(st, SessionBackfillOptions{DryRun: false, Rules: rules})
 	if rep.Updated != 4 {
 		t.Fatalf("Updated = %d, want 4: %+v", rep.Updated, rep)
 	}
@@ -354,19 +355,35 @@ func TestRollbackSkipsConflictAndIsIdempotent(t *testing.T) {
 		t.Fatalf("expected 2 journal entries, got %+v", bf.Journal)
 	}
 
-	// Simulate an online modification to ses-conflict after backfill.
+	// Simulate an online modification to ses-conflict after backfill, AND advance Last on ses-ok (M3: must NOT conflict).
+	st.SeenSessions["host-a/ses-ok"].Last = "2026-12-28"
 	st.SeenSessions["host-a/ses-conflict"].SessionClass = entry.SessionDirectHuman
 	st.SeenSessions["host-a/ses-conflict"].SessionClassReason = "explicit_override:verified"
 
-	rb1 := RollbackSeenSessions(st, *bf.Journal, false)
+	// M3: tampered SHA-256 or wrong version must be rejected.
+	badSHA := *bf.Journal
+	badSHA.SHA256 = "0000000000000000000000000000000000000000000000000000000000000000"
+	if _, err := RollbackSeenSessions(st, badSHA, false); err == nil {
+		t.Fatal("M3: expected tampered SHA-256 journal to be rejected")
+	}
+	badVer := *bf.Journal
+	badVer.Version = 99
+	if _, err := RollbackSeenSessions(st, badVer, false); err == nil {
+		t.Fatal("M3: expected wrong version journal to be rejected")
+	}
+
+	rb1, err := RollbackSeenSessions(st, *bf.Journal, false)
+	if err != nil {
+		t.Fatalf("rollback #1 err: %v", err)
+	}
 	if rb1.Restored != 1 || rb1.SkippedConflict != 1 || rb1.AlreadyRolledBack != 0 {
 		t.Fatalf("rollback #1 report = %+v, want Restored=1 SkippedConflict=1", rb1)
 	}
 	if len(rb1.ConflictSessionIDs) != 1 || rb1.ConflictSessionIDs[0] != "host-a/ses-conflict" {
 		t.Fatalf("ConflictSessionIDs = %v, want [host-a/ses-conflict]", rb1.ConflictSessionIDs)
 	}
-	if st.SeenSessions["host-a/ses-ok"].SessionClass != entry.SessionDirectHuman || st.SeenSessions["host-a/ses-ok"].SessionClassReason != "" {
-		t.Fatalf("ses-ok not restored: %+v", st.SeenSessions["host-a/ses-ok"])
+	if st.SeenSessions["host-a/ses-ok"].SessionClass != entry.SessionDirectHuman || st.SeenSessions["host-a/ses-ok"].SessionClassReason != "" || st.SeenSessions["host-a/ses-ok"].Last != "2026-12-28" {
+		t.Fatalf("ses-ok not restored cleanly: %+v", st.SeenSessions["host-a/ses-ok"])
 	}
 	if st.SeenSessions["host-a/ses-conflict"].SessionClassReason != "explicit_override:verified" {
 		t.Fatalf("ses-conflict online value was overwritten: %+v", st.SeenSessions["host-a/ses-conflict"])
@@ -374,12 +391,39 @@ func TestRollbackSkipsConflictAndIsIdempotent(t *testing.T) {
 
 	// Repeated rollback must be strictly idempotent (zero changes, already_rolled_back=1, same conflict).
 	beforeSecond, _ := json.Marshal(st.SeenSessions)
-	rb2 := RollbackSeenSessions(st, *bf.Journal, false)
+	rb2, err := RollbackSeenSessions(st, *bf.Journal, false)
+	if err != nil {
+		t.Fatalf("rollback #2 err: %v", err)
+	}
 	afterSecond, _ := json.Marshal(st.SeenSessions)
 	if rb2.Restored != 0 || rb2.AlreadyRolledBack != 1 || rb2.SkippedConflict != 1 {
 		t.Fatalf("rollback #2 report = %+v, want Restored=0 AlreadyRolledBack=1 SkippedConflict=1", rb2)
 	}
 	if string(beforeSecond) != string(afterSecond) {
 		t.Fatalf("repeated rollback mutated state:\nbefore=%s\nafter=%s", beforeSecond, afterSecond)
+	}
+}
+
+// M5: State.EntryIsUntrustedAgentOnly respects SeenSessions QuoteHint for revoked and restored sessions.
+func TestStateEntryIsUntrustedAgentOnlyRespectsQuoteHintM5(t *testing.T) {
+	st := &State{
+		SeenSessions: map[string]*SeenSession{
+			"host-a/ses-revoked":  {SessionClass: "", SessionClassReason: entry.ReasonRevokedUnverifiedLegacy},
+			"host-a/ses-restored": {SessionClass: entry.SessionDirectHuman, SessionClassReason: "legacy_personal_flow_space"},
+		},
+	}
+	revokedE := &entry.Entry{
+		ID: "e-rev", Facet: entry.Persona,
+		Evidence: []entry.Evidence{{Source: entry.SrcAgent, Ref: "agents/host-a/ses-revoked", SessionClass: entry.SessionDirectHuman, Authority: entry.AuthDirectSelfStatement}},
+	}
+	restoredE := &entry.Entry{
+		ID: "e-res", Facet: entry.Persona,
+		Evidence: []entry.Evidence{{Source: entry.SrcAgent, Ref: "agents/host-a/ses-restored", SessionClass: entry.SessionMetaDev, Authority: entry.AuthDirectSelfStatement}},
+	}
+	if !st.EntryIsUntrustedAgentOnly(revokedE) {
+		t.Fatal("M5: revoked direct_human entry must be untrusted via QuoteHint")
+	}
+	if st.EntryIsUntrustedAgentOnly(restoredE) {
+		t.Fatal("M5: restored personal flow entry must be trusted via QuoteHint")
 	}
 }

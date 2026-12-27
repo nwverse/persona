@@ -96,20 +96,22 @@ func TestSessionBackfillCLIDryRunApplyZeroContentAndIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Dry-run: zero disk writes and zero quote/title content in output.
+	// 1. Dry-run: zero disk writes, zero quote/title content, AND real store/ledger cache counts (M6 / supplemental #4).
 	var dryBuf bytes.Buffer
 	dryRep, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{
-		StateDir:            dir,
-		DryRun:              true,
-		RecomputeProvenance: true,
-		JSON:                true,
-		Out:                 &dryBuf,
+		StateDir: dir,
+		DryRun:   true,
+		JSON:     true,
+		Out:      &dryBuf,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if dryRep.Backfill.Updated != 1 || dryRep.Backfill.CorrectedFromValid != 1 {
+	if dryRep.Backfill == nil || dryRep.Backfill.Updated != 1 || dryRep.Backfill.CorrectedFromValid != 1 {
 		t.Fatalf("unexpected dry-run report: %+v", dryRep)
+	}
+	if dryRep.StoreCache == nil || dryRep.StoreCache.EntriesUpdated != 1 || dryRep.Ledger == nil || dryRep.Ledger.RulesUpdated != 1 {
+		t.Fatalf("dry-run must report real store/ledger cache counts: store=%+v ledger=%+v", dryRep.StoreCache, dryRep.Ledger)
 	}
 	if strings.Contains(dryBuf.String(), secretQuote) || strings.Contains(dryBuf.String(), secretTitle) {
 		t.Fatalf("dry-run CLI output leaked quote or title: %s", dryBuf.String())
@@ -125,11 +127,10 @@ func TestSessionBackfillCLIDryRunApplyZeroContentAndIdempotent(t *testing.T) {
 	// 2. Apply: updates SeenSessions + provenance caches, never mutates Evidence, zero quote/title output.
 	var applyBuf bytes.Buffer
 	applyRep, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{
-		StateDir:            dir,
-		DryRun:              false,
-		RecomputeProvenance: true,
-		JSON:                false,
-		Out:                 &applyBuf,
+		StateDir: dir,
+		DryRun:   false,
+		JSON:     false,
+		Out:      &applyBuf,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -137,9 +138,15 @@ func TestSessionBackfillCLIDryRunApplyZeroContentAndIdempotent(t *testing.T) {
 	if strings.Contains(applyBuf.String(), secretQuote) || strings.Contains(applyBuf.String(), secretTitle) {
 		t.Fatalf("apply CLI output leaked quote or title: %s", applyBuf.String())
 	}
-	if applyRep.Backfill.Updated != 1 || applyRep.StoreCache == nil || applyRep.Ledger == nil {
+	if applyRep.Backfill == nil || applyRep.Backfill.Updated != 1 || applyRep.StoreCache == nil || applyRep.Ledger == nil {
 		t.Fatalf("unexpected apply report: %+v", applyRep)
 	}
+	journalBeforeRerun, err := os.ReadFile(applyRep.JournalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateAfterApply, _ := os.ReadFile(filepath.Join(dir, "state.json"))
+	ledgerAfterApply, _ := os.ReadFile(filepath.Join(dir, ledger.File))
 
 	reopened, err := store.Open(dir)
 	if err != nil {
@@ -155,6 +162,7 @@ func TestSessionBackfillCLIDryRunApplyZeroContentAndIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	reopened.Close()
 	if string(evBefore) != string(evAfter) {
 		t.Fatalf("CLI backfill mutated Entry.Evidence:\nbefore=%s\nafter=%s", evBefore, evAfter)
 	}
@@ -167,19 +175,24 @@ func TestSessionBackfillCLIDryRunApplyZeroContentAndIdempotent(t *testing.T) {
 		t.Fatalf("reopened ledger HydratedWeeks = %v, want [2026-W50]", lsAfter.Rules["lr-1"].HydratedWeeks)
 	}
 
-	// 3. Re-running apply is strictly idempotent (zero updates, caches skipped).
+	// 3. Re-running apply is strictly idempotent: entries, rules, and existing journal stay byte-identical.
 	var rerunBuf bytes.Buffer
 	rerunRep, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{
-		StateDir:            dir,
-		DryRun:              false,
-		RecomputeProvenance: true,
-		Out:                 &rerunBuf,
+		StateDir: dir,
+		DryRun:   false,
+		Out:      &rerunBuf,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rerunRep.Backfill.Updated != 0 || !rerunRep.StoreCache.Skipped || !rerunRep.Ledger.Skipped {
+	if rerunRep.Backfill == nil || rerunRep.Backfill.Updated != 0 || !rerunRep.StoreCache.Skipped || !rerunRep.Ledger.Skipped {
 		t.Fatalf("second CLI apply was not idempotent: %+v", rerunRep)
+	}
+	stateAfterRerun, _ := os.ReadFile(filepath.Join(dir, "state.json"))
+	ledgerAfterRerun, _ := os.ReadFile(filepath.Join(dir, ledger.File))
+	journalAfterRerun, _ := os.ReadFile(applyRep.JournalPath)
+	if !bytes.Equal(stateAfterApply, stateAfterRerun) || !bytes.Equal(ledgerAfterApply, ledgerAfterRerun) || !bytes.Equal(journalBeforeRerun, journalAfterRerun) {
+		t.Fatal("re-running apply after full completion altered state, ledger, or existing journal")
 	}
 }
 
@@ -214,11 +227,10 @@ func TestSessionBackfillCLIDryRunStrictReadOnlyNoRawDir(t *testing.T) {
 
 	var out bytes.Buffer
 	rep, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{
-		StateDir:            dir,
-		DryRun:              true,
-		RecomputeProvenance: true,
-		JSON:                true,
-		Out:                 &out,
+		StateDir: dir,
+		DryRun:   true,
+		JSON:     true,
+		Out:      &out,
 	})
 	if err != nil {
 		t.Fatalf("dry-run failed: %v", err)
@@ -323,5 +335,204 @@ func TestSessionBackfillCLIDryRunNoJournalAndRollbackIdempotent(t *testing.T) {
 	afterRB2, _ := os.ReadFile(statePath)
 	if !bytes.Equal(afterRB1, afterRB2) {
 		t.Fatalf("repeated CLI rollback modified state.json")
+	}
+}
+
+func setupBackfillCLIFixture(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	stStore, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stStore.S.SeenSessions = map[string]*store.SeenSession{
+		"host-a/ses-auto": {Title: "Task run", ByPersona: true, SessionClass: entry.SessionDirectHuman},
+	}
+	stStore.S.Entries = map[string]*entry.Entry{
+		"e-1": {
+			ID: "e-1", Facet: entry.Interaction, Grain: entry.Action, Status: entry.Stable,
+			ObservedUserWeeks: []string{"2026-W49", "2026-W50"}, ObservedSceneTypes: []string{entry.SceneHumanSession, entry.SceneAssistantChat},
+			Evidence: []entry.Evidence{
+				{Source: entry.SrcAgent, Ref: "agents/host-a/ses-auto", Day: "2026-12-02", Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionDirectHuman, Quote: "Auto line"},
+				{Source: entry.SrcAssistant, Ref: "chats/c1", Day: "2026-12-09", Who: entry.WhoSelf, Role: "user", Quote: "Keep releases reversible"},
+			},
+		},
+	}
+	if err := stStore.Save(); err != nil {
+		t.Fatal(err)
+	}
+	stStore.Close()
+	ls := ledger.NewState()
+	ls.Rules["lr-1"] = &ledger.LedgerRule{
+		ID: "lr-1", Kind: ledger.KindRule, Scope: "global", Status: ledger.StatusActive, Text: "Keep releases reversible",
+		EvidenceIDs: []string{"e-1"}, HydratedWeeks: []string{"2026-W49", "2026-W50"}, HydratedSceneTypes: []string{entry.SceneHumanSession, entry.SceneAssistantChat},
+		PromotionBasis: &ledger.PromotionBasis{ISOWeeks: 2, SceneTypes: []string{entry.SceneHumanSession, entry.SceneAssistantChat}, Method: "2w2s_relaxed"},
+	}
+	if err := ledger.SaveState(dir, ls); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// M2: exclusive lock blocks apply and rollback while serve holds shared lock;
+// crashing between journal->state OR state->ledger recovers byte-identically on BOTH re-run and rollback;
+// existing journal is never overwritten (new changes write a second journal file).
+func TestSessionBackfillCLIExclusiveLockAndCrashRecoveryM2(t *testing.T) {
+	// 1. Exclusive lock check while serve holds shared lock.
+	lockDir := setupBackfillCLIFixture(t)
+	shared, err := acquireServeSharedLock(lockDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{StateDir: lockDir}); err == nil {
+		t.Fatal("M2: apply succeeded while serve shared lock was held")
+	}
+	releaseServeLock(shared)
+
+	// 2. Reference uninterrupted apply + pre-backfill snapshots.
+	refDir := setupBackfillCLIFixture(t)
+	origState, _ := os.ReadFile(filepath.Join(refDir, "state.json"))
+	origLedger, _ := os.ReadFile(filepath.Join(refDir, ledger.File))
+	refJournal := filepath.Join(refDir, "j.json")
+	if _, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{StateDir: refDir, JournalPath: refJournal}); err != nil {
+		t.Fatal(err)
+	}
+	wantPostState, _ := os.ReadFile(filepath.Join(refDir, "state.json"))
+	wantPostLedger, _ := os.ReadFile(filepath.Join(refDir, ledger.File))
+
+	// 3. Test BOTH crash boundaries ("after_journal" and "after_state") with BOTH recovery modes (re-run apply and rollback).
+	for _, crashStep := range []string{"after_journal", "after_state"} {
+		for _, mode := range []string{"rerun", "rollback"} {
+			t.Run(crashStep+"_"+mode, func(t *testing.T) {
+				dir := setupBackfillCLIFixture(t)
+				jp := filepath.Join(dir, "j.json")
+				sessionBackfillTestHook = func(step string) error {
+					if step == crashStep {
+						return os.ErrDeadlineExceeded
+					}
+					return nil
+				}
+				_, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{StateDir: dir, JournalPath: jp})
+				sessionBackfillTestHook = nil
+				if err == nil {
+					t.Fatalf("expected simulated crash at %s", crashStep)
+				}
+				jBytesBefore, err := os.ReadFile(jp)
+				if err != nil {
+					t.Fatalf("journal missing after crash at %s: %v", crashStep, err)
+				}
+
+				if mode == "rerun" {
+					if _, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{StateDir: dir, JournalPath: jp}); err != nil {
+						t.Fatalf("re-run after %s failed: %v", crashStep, err)
+					}
+					gotState, _ := os.ReadFile(filepath.Join(dir, "state.json"))
+					gotLedger, _ := os.ReadFile(filepath.Join(dir, ledger.File))
+					jBytesAfter, _ := os.ReadFile(jp)
+					if !bytes.Equal(gotState, wantPostState) || !bytes.Equal(gotLedger, wantPostLedger) {
+						t.Fatalf("re-run after %s did not match uninterrupted apply byte-for-byte", crashStep)
+					}
+					if !bytes.Equal(jBytesBefore, jBytesAfter) {
+						t.Fatalf("re-run after %s overwrote existing journal", crashStep)
+					}
+				} else {
+					if _, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{StateDir: dir, RollbackPath: jp}); err != nil {
+						t.Fatalf("rollback after %s failed: %v", crashStep, err)
+					}
+					gotState, _ := os.ReadFile(filepath.Join(dir, "state.json"))
+					gotLedger, _ := os.ReadFile(filepath.Join(dir, ledger.File))
+					if !bytes.Equal(gotState, origState) || !bytes.Equal(gotLedger, origLedger) {
+						t.Fatalf("rollback after %s did not match pre-backfill state byte-for-byte", crashStep)
+					}
+				}
+			})
+		}
+	}
+
+	// 4. After replay + new unverified session arrives, existing journal is NEVER overwritten; a new journal file is written.
+	jBytesOrig, _ := os.ReadFile(refJournal)
+	stStore, err := store.Open(refDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stStore.S.SeenSessions["host-a/ses-new-unverified"] = &store.SeenSession{SessionClass: entry.SessionDirectHuman}
+	if err := stStore.Save(); err != nil {
+		t.Fatal(err)
+	}
+	stStore.Close()
+	rep2, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{StateDir: refDir, JournalPath: refJournal})
+	if err != nil || rep2.Backfill == nil || rep2.Backfill.Updated != 1 || rep2.JournalPath == refJournal || rep2.JournalPath == "" {
+		t.Fatalf("new changes after replay must write a second journal: rep=%+v err=%v", rep2, err)
+	}
+	if jAfter, _ := os.ReadFile(refJournal); !bytes.Equal(jBytesOrig, jAfter) {
+		t.Fatal("existing journal was overwritten when new changes arrived")
+	}
+}
+
+// M3, M5, M6: strict -rules errors on missing/corrupt file; rollback -dry-run reports real counts
+// without empty backfill block; missing entries/rules are counted & listed; recall strips revoked direct_human.
+func TestSessionBackfillCLIStrictRulesRealRollbackDryRunAndRecallM5M6(t *testing.T) {
+	dir := setupBackfillCLIFixture(t)
+	if _, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{StateDir: dir, RulesPath: filepath.Join(dir, "nope.json"), DryRun: true}); err == nil {
+		t.Fatal("M6: missing explicit -rules must fail")
+	}
+	badRules := filepath.Join(dir, "bad-rules.json")
+	_ = os.WriteFile(badRules, []byte("{bad"), 0o600)
+	if _, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{StateDir: dir, RulesPath: badRules, DryRun: true}); err == nil {
+		t.Fatal("M6: corrupt explicit -rules must fail")
+	}
+
+	jp := filepath.Join(dir, "j.json")
+	if _, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{StateDir: dir, JournalPath: jp}); err != nil {
+		t.Fatal(err)
+	}
+
+	// M6: rollback -dry-run reports real non-zero counts, omits backfill block, and writes 0 bytes.
+	stateBeforeDry, _ := os.ReadFile(filepath.Join(dir, "state.json"))
+	var rbDryBuf bytes.Buffer
+	rbDry, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{StateDir: dir, RollbackPath: jp, DryRun: true, JSON: true, Out: &rbDryBuf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rbDry.Backfill != nil || strings.Contains(rbDryBuf.String(), `"backfill"`) {
+		t.Fatalf("M6: rollback -dry-run must omit empty backfill block: %s", rbDryBuf.String())
+	}
+	if rbDry.Rollback == nil || rbDry.Rollback.Restored != 1 || rbDry.Rollback.EntriesRestored != 1 || rbDry.Rollback.RulesRestored != 1 {
+		t.Fatalf("M6: rollback -dry-run counts = %+v, want 1/1/1", rbDry.Rollback)
+	}
+	if stateAfterDry, _ := os.ReadFile(filepath.Join(dir, "state.json")); !bytes.Equal(stateBeforeDry, stateAfterDry) {
+		t.Fatal("M6: rollback -dry-run mutated state.json")
+	}
+
+	// Supplemental #6: deleted entry/rule on rollback must be counted & listed (never silently skipped).
+	stStore, _ := store.Open(dir)
+	delete(stStore.S.Entries, "e-1")
+	_ = stStore.Save()
+	stStore.Close()
+	ls, _ := ledger.LoadState(dir)
+	delete(ls.Rules, "lr-1")
+	_ = ledger.SaveState(dir, ls)
+	rbMiss, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{StateDir: dir, RollbackPath: jp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rbMiss.Rollback.EntriesSkippedMissing != 1 || !slices.Equal(rbMiss.Rollback.MissingEntryIDs, []string{"e-1"}) ||
+		rbMiss.Rollback.RulesSkippedMissing != 1 || !slices.Equal(rbMiss.Rollback.MissingRuleIDs, []string{"lr-1"}) {
+		t.Fatalf("missing entry/rule not reported: %+v", rbMiss.Rollback)
+	}
+
+	// M5: recallSourceFromEntryWithLookup must strip revoked direct_human from SessionClasses.
+	stRecall := &store.State{
+		SeenSessions: map[string]*store.SeenSession{
+			"host-a/ses-rev": {SessionClass: "", SessionClassReason: entry.ReasonRevokedUnverifiedLegacy},
+		},
+	}
+	eRev := &entry.Entry{
+		ID:       "e-rev",
+		Evidence: []entry.Evidence{{Source: entry.SrcAgent, Ref: "agents/host-a/ses-rev", Day: "2026-12-01", Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionDirectHuman}},
+	}
+	src := recallSourceFromEntryWithLookup(stRecall, eRev, nil, nil)
+	if slices.Contains(src.SessionClasses, string(entry.SessionDirectHuman)) {
+		t.Fatalf("M5: recall source leaked revoked direct_human: %+v", src.SessionClasses)
 	}
 }

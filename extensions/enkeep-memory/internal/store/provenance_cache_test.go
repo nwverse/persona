@@ -1058,3 +1058,59 @@ func TestTrimColdEntryForSummaryCacheQuoteDedupAndParity(t *testing.T) {
 		t.Fatalf("estimateEntryCacheBytes(trimmed)=%d, want > struct floor %d", gotBytes, minFloor)
 	}
 }
+
+// M1: selective recompute leaves untouched entries byte-identical, rolls up members for affected
+// class/abstract aggregates (never wiping ev_len==0 containers), and preserves unresolvable entries.
+func TestSelectiveRecomputePreservesUntouchedAndRollsUpAggregatesM1(t *testing.T) {
+	st := &State{
+		Version: Version,
+		SeenSessions: map[string]*SeenSession{
+			"host-a/ses-changed": {ByPersona: true, SessionClass: entry.SessionDispatchedTask, SessionClassReason: "by_persona"},
+			"host-a/ses-human":   {SessionClass: entry.SessionDirectHuman, SessionClassReason: "explicit_override"},
+		},
+		Entries: map[string]*entry.Entry{
+			"leaf-affected": {
+				ID: "leaf-affected", Facet: entry.Interaction, Grain: entry.Action, Status: entry.Stable,
+				ObservedUserWeeks: []string{"2026-W49", "2026-W50"}, ObservedSceneTypes: []string{entry.SceneHumanSession, entry.SceneAssistantChat},
+				Evidence: []entry.Evidence{
+					{Source: entry.SrcAgent, Ref: "agents/host-a/ses-changed", Day: "2026-12-02", Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionDirectHuman},
+					{Source: entry.SrcAssistant, Ref: "chats/c1", Day: "2026-12-09", Who: entry.WhoSelf, Role: "user"},
+				},
+			},
+			"class-affected": {
+				ID: "class-affected", Facet: entry.Interaction, Grain: entry.Class, Status: entry.Stable,
+				Members: []string{"leaf-affected"}, ObservedUserWeeks: []string{"2026-W49", "2026-W50"}, ObservedSceneTypes: []string{entry.SceneHumanSession, entry.SceneAssistantChat},
+			},
+			"abs-affected": {
+				ID: "abs-affected", Facet: entry.Interaction, Grain: entry.Abstract, Status: entry.Stable,
+				Members: []string{"class-affected"}, ObservedUserWeeks: []string{"2026-W49", "2026-W50"}, ObservedSceneTypes: []string{entry.SceneHumanSession, entry.SceneAssistantChat},
+			},
+			"class-untouched": {
+				ID: "class-untouched", Facet: entry.Interaction, Grain: entry.Class, Status: entry.Stable,
+				ObservedUserWeeks: []string{"2026-W40", "2026-W41"}, ObservedSceneTypes: []string{entry.SceneAssistantChat},
+			},
+			"class-unresolvable": {
+				ID: "class-unresolvable", Facet: entry.Interaction, Grain: entry.Class, Status: entry.Stable,
+				Members:           []string{"leaf-affected", "missing-cold-member"},
+				ObservedUserWeeks: []string{"2026-W45", "2026-W49"}, ObservedSceneTypes: []string{entry.SceneAssistantChat},
+			},
+		},
+	}
+
+	rep, changes, _ := RecomputeProvenanceCacheForSessions(st, map[string]bool{"host-a/ses-changed": true})
+	if !slices.Equal(st.Entries["class-untouched"].ObservedUserWeeks, []string{"2026-W40", "2026-W41"}) {
+		t.Fatalf("M1: untouched class was modified: %+v", st.Entries["class-untouched"].ObservedUserWeeks)
+	}
+	if !slices.Equal(st.Entries["class-affected"].ObservedUserWeeks, []string{"2026-W50"}) || !slices.Equal(st.Entries["abs-affected"].ObservedUserWeeks, []string{"2026-W50"}) {
+		t.Fatalf("M1: aggregate rollup failed: class=%v abs=%v", st.Entries["class-affected"].ObservedUserWeeks, st.Entries["abs-affected"].ObservedUserWeeks)
+	}
+	if !slices.Equal(st.Entries["class-unresolvable"].ObservedUserWeeks, []string{"2026-W45", "2026-W49"}) {
+		t.Fatalf("M1: unresolvable class was wiped: %v", st.Entries["class-unresolvable"].ObservedUserWeeks)
+	}
+	if !slices.Contains(rep.PreservedUnresolvableIDs, "class-unresolvable") {
+		t.Fatalf("M1: PreservedUnresolvableIDs missing class-unresolvable: %v", rep.PreservedUnresolvableIDs)
+	}
+	if len(changes) != 3 {
+		t.Fatalf("M1: expected 3 journaled entry changes (leaf/class/abs), got %d", len(changes))
+	}
+}

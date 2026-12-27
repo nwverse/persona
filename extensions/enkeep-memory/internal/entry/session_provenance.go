@@ -3,6 +3,7 @@ package entry
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -15,27 +16,22 @@ import (
 const (
 	SessionProvenanceRulesFilename = "session-provenance-rules.json"
 	SessionProvenanceRulesEnv      = "ENKEEP_SESSION_PROVENANCE_RULES"
+	ReasonRevokedUnverifiedLegacy  = "revoked_unverified_legacy"
 )
 
 // Public platform-protocol structural regexes (zero personal names or ad-hoc ops path lists).
-// ScheduledTitleRe merges the three existing main-branch title regexes verbatim without adding terms.
 var (
-	ScheduledTitleRe = regexp.MustCompile(`(?i)\bcron\b|\bscheduled(\s+(job|task|run|patrol|export))?\b|` +
-		`(^|\b)(patrol|daily\s+digest|morning\s+brief|evening\s+brief|batch\s+export|auto[-\s]?sync)(\b|$)|` +
-		`定时(任务|巡检|导出|拉取|同步|汇总|播报|推送)|每日(导出|巡检|拉取|同步|汇总|用量|简报)|自动同步`)
+	ScheduledTitleRe = regexp.MustCompile(`(?i)\bcron\b|\bscheduled\s+(job|task|run|patrol|export)\b|定时(任务|巡检|导出|拉取|同步|汇总|播报|推送)|每日(导出|巡检|拉取|同步|汇总|用量)`)
 	scheduledPathRe  = regexp.MustCompile(`(?i)(?:^|/)spaces/task-|/cron/|/scheduled/`)
 	worktreePathRe   = regexp.MustCompile(`(?i)(?:^|[/\\._-])task-todo[-_]|/\.worktrees(?:/|$)|/worktrees(?:/|$)|/\.herdr/worktrees(?:/|$)|/\.claude/worktrees(?:/|$)`)
 	metaDevPathRe    = regexp.MustCompile(`(?i)(?:^|/)(?:enkeep-memory|persona-extensions)(?:/|$)`)
 	dispatchTitleRe  = regexp.MustCompile(`(?i)^\[task\]|^\[to-do context handoff|persona task handoff|<persona-context|<jarvis-context|<cross-session-message|<task-notification|<persona-supervision`)
-	personalFlowRe   = regexp.MustCompile(`(?i)/spaces/flow-|/spaces/wechat--container`)
-	devRepoGenericRe = regexp.MustCompile(`(?i)/(?:repos|git|workspace)(?:/|$)`)
+	devRepoGenericRe = regexp.MustCompile(`(?i)/(?:repos|git)(?:/|$)`)
 )
 
 // SessionProvenanceRules holds optional local-only regex rules loaded from stateDir.
-// Slot order: 0=schedPaths, 1=schedTitles, 2=worktreeOps, 3=dispatchTitles, 4=devRepos.
-type SessionProvenanceRules struct {
-	patterns [5][]*regexp.Regexp
-}
+// Slots: 0=schedPaths, 1=schedTitles, 2=worktreeOps, 3=dispatchTitles, 4=devRepos, 5=personalFlowPaths.
+type SessionProvenanceRules struct{ patterns [6][]*regexp.Regexp }
 
 func (r *SessionProvenanceRules) match(slot int, s string) bool {
 	if r == nil {
@@ -55,12 +51,13 @@ func ParseSessionProvenanceRules(raw []byte) (*SessionProvenanceRules, string) {
 		return nil, "invalid_size"
 	}
 	var f struct {
-		Version                 int      `json:"version"`
-		ScheduledPathPatterns   []string `json:"scheduled_path_patterns"`
-		ScheduledTitlePatterns  []string `json:"scheduled_title_patterns"`
-		WorktreeOpsPathPatterns []string `json:"worktree_ops_path_patterns"`
-		DispatchTitlePatterns   []string `json:"dispatch_title_patterns"`
-		DevRepoPathPatterns     []string `json:"dev_repo_path_patterns"`
+		Version                  int      `json:"version"`
+		ScheduledPathPatterns    []string `json:"scheduled_path_patterns"`
+		ScheduledTitlePatterns   []string `json:"scheduled_title_patterns"`
+		WorktreeOpsPathPatterns  []string `json:"worktree_ops_path_patterns"`
+		DispatchTitlePatterns    []string `json:"dispatch_title_patterns"`
+		DevRepoPathPatterns      []string `json:"dev_repo_path_patterns"`
+		PersonalFlowPathPatterns []string `json:"personal_flow_path_patterns"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	if err := dec.Decode(&f); err != nil || dec.Decode(&struct{}{}) != io.EOF {
@@ -70,7 +67,7 @@ func ParseSessionProvenanceRules(raw []byte) (*SessionProvenanceRules, string) {
 		return nil, "unsupported_version"
 	}
 	r := &SessionProvenanceRules{}
-	for i, pats := range [][]string{f.ScheduledPathPatterns, f.ScheduledTitlePatterns, f.WorktreeOpsPathPatterns, f.DispatchTitlePatterns, f.DevRepoPathPatterns} {
+	for i, pats := range [][]string{f.ScheduledPathPatterns, f.ScheduledTitlePatterns, f.WorktreeOpsPathPatterns, f.DispatchTitlePatterns, f.DevRepoPathPatterns, f.PersonalFlowPathPatterns} {
 		for _, p := range pats {
 			if p = strings.TrimSpace(p); p != "" {
 				re, err := regexp.Compile("(?i)" + p)
@@ -90,7 +87,7 @@ type SessionProvenanceRulesLoader struct {
 	logf                     func(string, ...any)
 	mu                       sync.Mutex
 	mtime                    time.Time
-	size                     int64 // -2: unchecked, -1: missing/unreadable
+	size                     int64
 	rules                    *SessionProvenanceRules
 }
 
@@ -98,9 +95,21 @@ func NewSessionProvenanceRulesLoader(stateDir string, logf func(string, ...any))
 	return &SessionProvenanceRulesLoader{stateDir: stateDir, logf: logf, size: -2}
 }
 
-// LoadSessionProvenanceRules loads local rules once (explicit > env > <stateDir>/session-provenance-rules.json).
 func LoadSessionProvenanceRules(stateDir, explicit string, logf func(string, ...any)) *SessionProvenanceRules {
 	return (&SessionProvenanceRulesLoader{stateDir: stateDir, explicit: explicit, logf: logf, size: -2}).Current()
+}
+
+// LoadSessionProvenanceRulesStrict reads and parses an explicitly specified rules file, failing fast on error.
+func LoadSessionProvenanceRulesStrict(path string) (*SessionProvenanceRules, error) {
+	raw, err := os.ReadFile(strings.TrimSpace(path))
+	if err != nil {
+		return nil, fmt.Errorf("read rules %s: %w", filepath.Base(path), err)
+	}
+	if r, reason := ParseSessionProvenanceRules(raw); reason != "" {
+		return nil, fmt.Errorf("invalid rules %s: %s", filepath.Base(path), reason)
+	} else {
+		return r, nil
+	}
 }
 
 func (l *SessionProvenanceRulesLoader) Current() *SessionProvenanceRules {
@@ -123,10 +132,6 @@ func (l *SessionProvenanceRulesLoader) Current() *SessionProvenanceRules {
 	if err == nil && l.size >= 0 && l.path == p && fi.ModTime().Equal(l.mtime) && fi.Size() == l.size {
 		return l.rules
 	}
-	var raw []byte
-	if err == nil {
-		raw, err = os.ReadFile(p)
-	}
 	if err != nil {
 		if l.size != -1 || l.path != p {
 			l.size, l.path, l.rules = -1, p, nil
@@ -136,16 +141,14 @@ func (l *SessionProvenanceRulesLoader) Current() *SessionProvenanceRules {
 		}
 		return nil
 	}
-	l.path, l.mtime, l.size = p, fi.ModTime(), fi.Size()
-	r, reason := ParseSessionProvenanceRules(raw)
-	if reason != "" && l.logf != nil {
-		l.logf("session provenance rules invalid (%s): %s; fail-closed", filepath.Base(p), reason)
+	r, rerr := LoadSessionProvenanceRulesStrict(p)
+	if rerr != nil && l.logf != nil {
+		l.logf("session provenance rules invalid (%s): %v; fail-closed", filepath.Base(p), rerr)
 	}
-	l.rules = r
+	l.path, l.mtime, l.size, l.rules = p, fi.ModTime(), fi.Size(), r
 	return r
 }
 
-// SessionStructuralInput carries metadata for the single structural session classifier.
 type SessionStructuralInput struct {
 	SessionID, Title, Project, Cwd, FirstMsgOrigin, FirstMsgRelay string
 	ByPersona                                                     bool
@@ -174,17 +177,73 @@ func ClassifySessionStructural(in SessionStructuralInput, rules *SessionProvenan
 		return SessionDispatchedTask, "worktree_ops_path"
 	case title != "" && (dispatchTitleRe.MatchString(title) || rules.match(3, title)):
 		return SessionDispatchedTask, "dispatch_title"
-	case both != "" && personalFlowRe.MatchString(both) && strings.Contains(strings.ToLower(in.SessionID), "enkeep.ses_"):
+	case both != "" && rules.match(5, both) && strings.Contains(strings.ToLower(in.SessionID), "enkeep.ses_"):
 		return SessionDirectHuman, "legacy_personal_flow_space"
 	case both != "" && (devRepoGenericRe.MatchString(both) || rules.match(4, both)):
 		return SessionCodingAgent, "dev_repo_path"
 	default:
-		return "", "revoked_unverified_legacy"
+		return "", ReasonRevokedUnverifiedLegacy
 	}
 }
 
-// IsManagedSession reports whether a session is structurally managed/automated.
+func isManagedSessionClass(c SessionClass) bool {
+	return c == SessionDispatchedTask || c == SessionScheduled || c == SessionMetaDev
+}
+
+// ResolveSessionProvenance combines persisted session metadata and current-turn input
+// into one (SessionClass, reason, managed) judgment; unknown sessions fail closed.
+func ResolveSessionProvenance(savedClass SessionClass, savedReason string, savedByPersona bool, live SessionStructuralInput, rules *SessionProvenanceRules) (SessionClass, string, bool) {
+	if sr := strings.TrimSpace(savedReason); sr == "explicit_override" || strings.HasPrefix(sr, "explicit_override:") || sr == "platform_started_by_persona_false_user_first" {
+		return savedClass, savedReason, savedByPersona || isManagedSessionClass(savedClass)
+	}
+	live.ByPersona = live.ByPersona || savedByPersona
+	if cls, reason := ClassifySessionStructural(live, rules); isManagedSessionClass(cls) {
+		return cls, reason, true
+	} else if isManagedSessionClass(savedClass) {
+		return savedClass, savedReason, true
+	} else if cls != "" {
+		return cls, reason, false
+	}
+	if savedClass == SessionDirectHuman || savedClass == SessionCodingAgent {
+		return savedClass, savedReason, false
+	}
+	return "", ReasonRevokedUnverifiedLegacy, false
+}
+
 func IsManagedSession(in SessionStructuralInput, rules *SessionProvenanceRules) bool {
-	cls, _ := ClassifySessionStructural(in, rules)
-	return in.ByPersona || cls == SessionDispatchedTask || cls == SessionScheduled || cls == SessionMetaDev
+	_, _, managed := ResolveSessionProvenance("", "", false, in, rules)
+	return managed
+}
+
+type EvidenceSessionProvenance struct {
+	Class                             SessionClass
+	Managed, Unverified, LegacyEnkeep bool
+}
+
+// ResolveEvidenceSessionProvenance is the single source of truth for managed, revoked, and unverified status.
+func ResolveEvidenceSessionProvenance(ev Evidence, hint SessionQuoteHint) EvidenceSessionProvenance {
+	orig, rel := strings.ToLower(strings.TrimSpace(hint.FirstMsgOrigin)), strings.ToLower(strings.TrimSpace(hint.FirstMsgRelay))
+	if hint.ByPersona || orig == "notice" || rel == "persona" || rel == "persona_strong" ||
+		isManagedSessionClass(hint.SessionClass) || ev.Authority == AuthAutomatedDispatch ||
+		(hint.SessionClass != SessionDirectHuman && (ev.SessionClass == SessionDispatchedTask || ev.SessionClass == SessionScheduled)) {
+		cls := hint.SessionClass
+		if cls == "" {
+			cls = ev.SessionClass
+		}
+		if cls == "" {
+			cls = SessionDispatchedTask
+		}
+		return EvidenceSessionProvenance{Class: cls, Managed: true}
+	}
+	if hint.SessionClass == "" && strings.TrimSpace(hint.StickyBy) == ReasonRevokedUnverifiedLegacy {
+		return EvidenceSessionProvenance{Unverified: true}
+	}
+	cls := ev.SessionClass
+	if hint.SessionClass != "" {
+		cls = hint.SessionClass
+	}
+	if strings.TrimSpace(ev.Source) == SrcAgent && cls == "" && strings.Contains(strings.ToLower(strings.TrimSpace(ev.Ref)), "enkeep.ses_") {
+		return EvidenceSessionProvenance{LegacyEnkeep: true}
+	}
+	return EvidenceSessionProvenance{Class: cls}
 }
