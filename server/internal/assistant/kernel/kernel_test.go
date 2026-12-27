@@ -482,7 +482,7 @@ func TestAddSettingRequiresMetaExceptLegacyKeys(t *testing.T) {
 			s.Meta = nil
 			return h.AddSetting(s)
 		}}
-		if k := New([]modapi.Module{legacy}, nil, t.Logf); !k.Loaded("legacy-"+key) {
+		if k := New([]modapi.Module{legacy}, nil, t.Logf); !k.Loaded("legacy-" + key) {
 			t.Fatalf("legacy key %q rejected: %q", key, k.Skipped("legacy-"+key))
 		}
 	}

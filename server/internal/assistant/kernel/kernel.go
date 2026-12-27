@@ -72,12 +72,12 @@ const switchedOffReason = "switched off"
 
 // Kernel is an immutable index of the loaded modules and what they added.
 type Kernel struct {
-	manifests []modapi.Info
-	loaded    []LoadedModule
-	optIn     []string // ids of valid built-in modules handed to NewWithOptions with "default": "off"
-	hot       []string
-	skipped   map[string]string // id → why it is not loaded
-	settings  map[string]modapi.Setting
+	manifests    []modapi.Info
+	loaded       []LoadedModule
+	optIn        []string // ids of valid built-in modules handed to NewWithOptions with "default": "off"
+	hot          []string
+	skipped      map[string]string // id → why it is not loaded
+	settings     map[string]modapi.Setting
 	settingOrder []string // registered setting keys in module/registration order
 
 	routes     map[string]http.HandlerFunc

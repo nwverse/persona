@@ -13,8 +13,8 @@ import (
 
 // Sidecar is disabled at its zero value. An adopter must explicitly enable it at the read boundary.
 type Sidecar struct {
-	enabled  bool
-	extra    []assistantwire.SettingMetadata
+	enabled bool
+	extra   []assistantwire.SettingMetadata
 }
 
 func New(enabled bool) Sidecar { return Sidecar{enabled: enabled} }

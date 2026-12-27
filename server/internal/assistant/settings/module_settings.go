@@ -138,7 +138,7 @@ type ModuleValueChange struct {
 	cardText         func(i18n.Lang) string
 	profile          moduleValueHost
 	// registered is set for a self-described module setting stored as one settings-table row.
-	registered bool
+	registered       bool
 	saveInstallation func(context.Context) (string, error)
 }
 

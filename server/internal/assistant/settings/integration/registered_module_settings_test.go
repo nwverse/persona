@@ -50,7 +50,7 @@ func (drillRegisteredModule) Register(h modapi.Host) error {
 			}
 			return json.RawMessage(itoa(n))
 		},
-		Check: check,
+		Check:    check,
 		Describe: func(value json.RawMessage, _ string) string { return string(value) },
 		Meta: &modapi.SettingMeta{
 			Title:    "Drill answer",
