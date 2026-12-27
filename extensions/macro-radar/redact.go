@@ -61,7 +61,11 @@ func findURLScheme(s string, from int) (start, sepEnd int) {
 	return -1, 0
 }
 
-func isURLStopByte(c byte) bool {
+// isHardURLStopByte reports bytes that unambiguously terminate a URL
+// authority. Parentheses and brackets are deliberately excluded: a password
+// may contain ')' and an IPv6 host contains ']', so the scanner resolves them
+// from the surrounding '@' instead of truncating credentials early.
+func isHardURLStopByte(c byte) bool {
 	if c <= 0x20 || c == 0x7f {
 		return true
 	}
@@ -72,19 +76,17 @@ func isURLStopByte(c byte) bool {
 	return false
 }
 
-func isTrailingURLPunct(c byte) bool {
-	switch c {
-	case ')', ']', ',', ';', ':':
-		return true
-	}
-	return false
-}
-
 // redactURLUserInfo removes the userinfo (user:password@) from the authority
 // segment of every embedded URL while keeping scheme, host, port and path.
-// The scan stops at authority terminators so an '@' inside a path is untouched.
-// The last '@' inside the authority is the separator, which keeps a password
-// containing '@' fully redacted. Offsets come from the original bytes.
+// The scan stops at hard authority terminators so an '@' inside a path is
+// untouched. Parentheses and brackets are resolved explicitly: a close byte
+// before the userinfo '@' belongs to a password, an unmatched ']' after '@' is
+// the outer wrapper of a bracketed URL (an IPv6 literal has a matching '[' in
+// the authority), and a ')' after '@' closes a parenthesized URL. The loop
+// resumes at that close byte instead of skipping the remainder, so a second
+// URL immediately following the wrapper is redacted too. The last '@' inside
+// the authority is the separator, which keeps a password containing '@' fully
+// redacted. Offsets come from the original bytes.
 func redactURLUserInfo(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
@@ -96,27 +98,49 @@ func redactURLUserInfo(s string) string {
 			break
 		}
 		end := sepEnd
-		for end < len(s) && !isURLStopByte(s[end]) {
+		for end < len(s) && !isHardURLStopByte(s[end]) {
 			end++
 		}
-		token := s[sepEnd:end]
-		trailStart := len(token)
-		for trailStart > 0 && isTrailingURLPunct(token[trailStart-1]) {
-			trailStart--
+
+		// The opening '(' or '[' of a wrapped URL precedes the scheme and is
+		// therefore outside the fragment. Track inner '[' depth so IPv6
+		// literals are not mistaken for the outer bracket. Only a close byte
+		// after the userinfo separator and without an inner matching opener
+		// ends the wrapped authority.
+		authEnd := end - sepEnd
+		bracketDepth := 0
+		for pos := sepEnd; pos < end; pos++ {
+			switch s[pos] {
+			case '[':
+				bracketDepth++
+				continue
+			case ']':
+				if bracketDepth > 0 {
+					bracketDepth--
+					continue
+				}
+			}
+			if (s[pos] == ')' || s[pos] == ']') &&
+				strings.LastIndexByte(s[sepEnd:pos], '@') >= 0 {
+				authEnd = pos - sepEnd
+				break
+			}
 		}
-		auth, trail := token[:trailStart], token[trailStart:]
-		if at := strings.LastIndexByte(auth, '@'); at >= 0 {
+
+		frag := s[sepEnd : sepEnd+authEnd]
+		if at := strings.LastIndexByte(frag, '@'); at >= 0 {
 			b.WriteString(s[i:start])
 			b.WriteString(s[start:sepEnd])
 			b.WriteString("[REDACTED]")
-			b.WriteString(auth[at:])
+			b.WriteString(frag[at:])
 		} else {
 			b.WriteString(s[i:start])
 			b.WriteString(s[start:sepEnd])
-			b.WriteString(auth)
+			b.WriteString(frag)
 		}
-		b.WriteString(trail)
-		i = end
+		// Resume at the wrapper close (or at the hard stop when there is no
+		// wrapper) so adjacent text and a following URL are processed next.
+		i = sepEnd + authEnd
 	}
 	return b.String()
 }
@@ -167,11 +191,14 @@ func redactAuthHeaders(s string) string {
 
 // redactSecrets strips the local API token, proxy credentials and any URL
 // userinfo or authorization header value from an error string before it is
-// surfaced to the user or persisted into source health.
+// surfaced to the user or persisted into source health. URL userinfo is
+// removed first so an authority embedded in an authorization header or
+// wrapped in parentheses cannot escape the byte-safe URL scanner.
 func redactSecrets(text, token string) string {
 	if text == "" {
 		return ""
 	}
+	text = redactURLUserInfo(text)
 	text = redactAuthHeaders(text)
 	if token != "" {
 		text = strings.ReplaceAll(text, token, "[REDACTED]")
@@ -196,7 +223,7 @@ func redactSecrets(text, token string) string {
 			}
 		}
 	}
-	return redactURLUserInfo(text)
+	return text
 }
 
 // sanitizeError is the app-level boundary redactor; an empty token still

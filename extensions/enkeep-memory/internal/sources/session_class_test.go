@@ -371,3 +371,135 @@ func TestLiveCollectionManagedCrossDayCloneAndFailClosedM4(t *testing.T) {
 		}
 	}
 }
+
+type rewritePagedHub struct {
+	hubapi.None
+	sessions  []hubapi.Session
+	bySession map[string]hubapi.ItemsPage
+}
+
+func (h *rewritePagedHub) Sessions(context.Context, time.Time) ([]hubapi.Session, error) {
+	return h.sessions, nil
+}
+
+func (h *rewritePagedHub) Items(ctx context.Context, machine, session string, q hubapi.ItemsQuery) ([]hubapi.Item, error) {
+	p, err := h.ItemsPaged(ctx, machine, session, q)
+	return p.Items, err
+}
+
+func (h *rewritePagedHub) ItemsPaged(_ context.Context, machine, session string, q hubapi.ItemsQuery) (hubapi.ItemsPage, error) {
+	p := h.bySession[machine+"/"+session]
+	out := hubapi.ItemsPage{History: p.History, Truncated: p.Truncated}
+	for _, it := range p.Items {
+		if it.Seq > q.After {
+			out.Items = append(out.Items, it)
+		}
+	}
+	return out, nil
+}
+
+// Rewritten/shortened transcripts reread from seq 0 must reset cursors downward without dropping
+// persisted provenance fields (SessionClass, reason, ByPersona, Cwd, FirstMsgOrigin, FirstMsgRelay)
+// or attributing rewritten managed-session turns to the owner.
+func TestTranscriptRewritePreservesProvenanceAndManagedTurns(t *testing.T) {
+	day2 := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	hub := &rewritePagedHub{
+		sessions: []hubapi.Session{
+			// Hub re-listing omits Cwd and ByPersona on ses-disp, and keeps generic dev Cwd on ses-meta.
+			{Machine: "host-a", ID: "ses-disp", Title: "worker", Updated: day2},
+			{Machine: "host-a", ID: "ses-meta", Title: "meta", Cwd: "/repos/app", Updated: day2},
+			{Machine: "host-a", ID: "ses-unv", Title: "misc", Updated: day2},
+		},
+		bySession: map[string]hubapi.ItemsPage{
+			"host-a/ses-disp": {
+				History: "v2",
+				Items: []hubapi.Item{
+					{Seq: 1, At: day2, Kind: hubapi.KindUser, Text: "Compacted follow-up turn 1"},
+					{Seq: 2, At: day2.Add(time.Minute), Kind: hubapi.KindUser, Text: "Compacted follow-up turn 2"},
+				},
+			},
+			"host-a/ses-meta": {
+				History: "v2",
+				Items: []hubapi.Item{
+					{Seq: 1, At: day2, Kind: hubapi.KindUser, Text: "Compacted meta-dev follow-up"},
+				},
+			},
+			"host-a/ses-unv": {
+				History: "v2",
+				Items: []hubapi.Item{
+					{Seq: 1, At: day2, Kind: hubapi.KindUser, Text: "Compacted unverified message"},
+				},
+			},
+		},
+	}
+	st := &store.State{
+		Cursors: map[string]string{
+			cursorKey("host-a/ses-disp"): "10|2026-12-20",
+			cursorKey("host-a/ses-meta"): "10|2026-12-20",
+			cursorKey("host-a/ses-unv"):  "10|2026-12-20",
+		},
+		SeenSessions: map[string]*store.SeenSession{
+			"host-a/ses-disp": {
+				Last: "2026-12-20", Cwd: "/ops/runner", ByPersona: true,
+				SessionClass: entry.SessionDispatchedTask, SessionClassReason: ReasonFirstMsgNotice,
+				FirstMsgOrigin: "notice", FirstMsgRelay: relay.RelayPersonaStrong,
+			},
+			"host-a/ses-meta": {
+				Last: "2026-12-20", Cwd: "/repos/app",
+				SessionClass: entry.SessionMetaDev, SessionClassReason: ReasonMetaDev,
+				FirstMsgOrigin: "notice", FirstMsgRelay: relay.RelayPersonaStrong,
+			},
+			"host-a/ses-unv": {
+				Last: "2026-12-20", SessionClass: "", SessionClassReason: entry.ReasonRevokedUnverifiedLegacy,
+			},
+		},
+	}
+
+	src := With(nil, hub, time.UTC)
+	src.Begin(st, "2026-12-21")
+	_ = src.agentEntries(context.Background(), day2.Add(-time.Hour), day2.Add(time.Hour))
+
+	for _, id := range []string{"host-a/ses-disp", "host-a/ses-meta"} {
+		lines, err := src.agentDay(context.Background(), id, "2026-12-21")
+		if err != nil || len(lines) == 0 {
+			t.Fatalf("agentDay(%s) = %+v (err=%v)", id, lines, err)
+		}
+		for _, ln := range lines {
+			if !strings.Contains(ln, "Persona:") || strings.Contains(ln, "我:") {
+				t.Fatalf("rewritten managed session %s attributed turn to owner: %q", id, ln)
+			}
+		}
+	}
+	if _, err := src.agentDay(context.Background(), "host-a/ses-unv", "2026-12-21"); err != nil {
+		t.Fatalf("agentDay(host-a/ses-unv): %v", err)
+	}
+	src.End(st, "2026-12-21", 3)
+
+	if st.Cursors[cursorKey("host-a/ses-disp")] != "2|2026-12-21" ||
+		st.Cursors[cursorKey("host-a/ses-meta")] != "1|2026-12-21" ||
+		st.Cursors[cursorKey("host-a/ses-unv")] != "1|2026-12-21" {
+		t.Fatalf("cursors did not reset downward on rewrite: %+v", st.Cursors)
+	}
+	disp := st.SeenSessions["host-a/ses-disp"]
+	if disp.SessionClass != entry.SessionDispatchedTask || disp.SessionClassReason != ReasonFirstMsgNotice ||
+		!disp.ByPersona || disp.Cwd != "/ops/runner" ||
+		disp.FirstMsgOrigin != "notice" || disp.FirstMsgRelay != relay.RelayPersonaStrong {
+		t.Fatalf("ses-disp lost provenance on rewrite: %+v", disp)
+	}
+	meta := st.SeenSessions["host-a/ses-meta"]
+	if meta.SessionClass != entry.SessionMetaDev || meta.SessionClassReason != ReasonMetaDev ||
+		meta.Cwd != "/repos/app" || meta.FirstMsgOrigin != "notice" || meta.FirstMsgRelay != relay.RelayPersonaStrong {
+		t.Fatalf("ses-meta lost provenance on rewrite: %+v", meta)
+	}
+	metaEv := entry.Evidence{
+		Source: entry.SrcAgent, Ref: "agents/host-a/ses-meta", Day: "2026-12-21",
+		Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionMetaDev, Authority: entry.AuthDirectSelfCorrection,
+	}
+	if !entry.IsUntrustedAgentEvidenceWithHint(metaEv, st.QuoteHint(metaEv.Ref)) {
+		t.Fatalf("dispatched meta_dev self-correction became trusted after rewrite: hint=%+v", st.QuoteHint(metaEv.Ref))
+	}
+	unv := st.SeenSessions["host-a/ses-unv"]
+	if unv.SessionClass != "" || unv.SessionClassReason != entry.ReasonRevokedUnverifiedLegacy {
+		t.Fatalf("ses-unv fell back from unverified on rewrite: %+v", unv)
+	}
+}

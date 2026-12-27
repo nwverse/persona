@@ -417,6 +417,19 @@ func ClassifyAgentSessionWithRules(se hubapi.Session, items []hubapi.Item, rules
 	return out
 }
 
+func fillSessionFromSeen(se hubapi.Session, seen store.SeenSession) hubapi.Session {
+	if se.Cwd == "" {
+		se.Cwd = seen.Cwd
+	}
+	if se.Project == "" {
+		se.Project = seen.Project
+	}
+	if se.Title == "" {
+		se.Title = seen.Title
+	}
+	return se
+}
+
 // folded is a session's folded page from the last seq read on: read once per pass (through ItemsCache, so that a later
 // pass asks only for what came after), kept for the days after. A day before the one the cursor was read through (a
 // rerun) takes the page from the start.
@@ -426,7 +439,7 @@ func (s *Source) folded(ctx context.Context, machine, session, day string) (*Ite
 	page := s.folds[id]
 	curCursor := s.cursors[cursorKey(id)]
 	seq, through := cursorOf(curCursor)
-	se := s.sessions[id]
+	se := fillSessionFromSeen(s.sessions[id], s.seen[id])
 	s.mu.Unlock()
 	after := seq
 	if through != "" && day <= through {
@@ -473,7 +486,7 @@ func (s *Source) folded(ctx context.Context, machine, session, day string) (*Ite
 	diag := sessionDiag{
 		sessionClass:       det.Class,
 		sessionClassReason: det.Reason,
-		fromStart:          v.Base == 0,
+		fromStart:          v.Base == 0 && !v.Rewritten,
 		itemsRead:          len(v.Items),
 		hasItemsRead:       true,
 		truncated:          v.Truncated,
@@ -491,6 +504,9 @@ func (s *Source) folded(ctx context.Context, machine, session, day string) (*Ite
 	s.mu.Lock()
 	s.folds[id] = &v
 	s.diag[id] = diag
+	if v.Rewritten {
+		s.rewritten[cursorKey(id)] = true
+	}
 	s.mu.Unlock()
 	return &v, nil
 }
@@ -532,19 +548,10 @@ func (s *Source) agentDay(ctx context.Context, id, day string) ([]string, error)
 		text string
 	}
 	s.mu.Lock()
-	se := s.sessions[id]
 	seen := s.seen[id]
+	se := fillSessionFromSeen(s.sessions[id], seen)
 	diagCls := s.diag[id].sessionClass
 	s.mu.Unlock()
-	if se.Cwd == "" {
-		se.Cwd = seen.Cwd
-	}
-	if se.Project == "" {
-		se.Project = seen.Project
-	}
-	if se.Title == "" {
-		se.Title = seen.Title
-	}
 	_, _, managed := entry.ResolveSessionProvenance(
 		seen.SessionClass, seen.SessionClassReason, seen.ByPersona,
 		structuralInputOf(se, seen.FirstMsgOrigin, seen.FirstMsgRelay),
@@ -608,6 +615,9 @@ func (s *Source) agentDay(ctx context.Context, id, day string) ([]string, error)
 	var out []string
 	for _, l := range ls {
 		out = append(out, l.text)
+	}
+	if last < 0 && page.Rewritten {
+		last = 0
 	}
 	if last >= 0 {
 		cur := fmt.Sprintf("%d|%s", last, day)

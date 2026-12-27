@@ -650,3 +650,119 @@ func TestSessionBackfillPendingJournalRollbackRulesV2AndMultiPendingR2M3(t *test
 		t.Fatalf("R2-N2: SessionBackfillVersion downgraded to %d despite rule conflict", stC.SessionBackfillVersion)
 	}
 }
+
+// Verify fast-seen.json reset + LiveDelta replay never overwrite backfilled SessionClass,
+// and offline backfill/rollback/restart on a split store never drop reset markers or revert cursors.
+func TestSessionBackfillAndRollbackWithFastSeenResetAndSplitState(t *testing.T) {
+	dir := t.TempDir()
+	const day = "2026-12-27"
+	const fastKey = "agents/host-a/ses-rw@" + day
+	const curKey = "agent/host-a/ses-rw"
+
+	stStore, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stStore.S.SeenSessions = map[string]*store.SeenSession{
+		"host-a/ses-rw": {
+			Title:        "Task worker",
+			Cwd:          "/worktrees/task-todo-42",
+			SessionClass: entry.SessionDirectHuman,
+		},
+	}
+	stStore.S.Cursors = map[string]string{curKey: "2|" + day}
+	stStore.S.FastSeen = map[string]int{fastKey: 50}
+	if err := stStore.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stStore.MigrateToSplit(store.SplitMigrateOptions{}); err != nil {
+		t.Fatalf("MigrateToSplit: %v", err)
+	}
+	// Pending LiveDelta has an older high watermark followed by a downward reset (matching RunFast).
+	if _, _, err := stStore.LiveDelta().Append(store.LiveDeltaEvent{
+		Kind: store.LiveDeltaFastSeen, At: "2026-12-27T01:00:00Z", Day: day, RunID: "r1",
+		FastSeen: map[string]int{fastKey: 50},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := stStore.LiveDelta().Append(store.LiveDeltaEvent{
+		Kind: store.LiveDeltaFastSeen, At: "2026-12-27T01:05:00Z", Day: day, RunID: "r2",
+		FastSeen: map[string]int{fastKey: 2}, FastSeenReset: []string{fastKey},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stStore.RecordFastSeenWithReset(day, []string{fastKey}, map[string]int{fastKey: 2}, nil); err != nil {
+		t.Fatal(err)
+	}
+	stStore.Close()
+
+	// 1. Dry-run leaves fast-seen.json reset marker and state.json untouched.
+	if _, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{StateDir: dir, DryRun: true}); err != nil {
+		t.Fatalf("dry-run: %v", err)
+	}
+	rawFS, err := os.ReadFile(filepath.Join(dir, store.FastSeenFile))
+	if err != nil || !strings.Contains(string(rawFS), `"reset"`) {
+		t.Fatalf("dry-run dropped fast-seen reset marker: raw=%q err=%v", string(rawFS), err)
+	}
+
+	// 2. Apply syncs lowered cursor (2, never 50) into split state and reclassifies session.
+	jp := filepath.Join(dir, "bf-reset.json")
+	rep, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{StateDir: dir, JournalPath: jp})
+	if err != nil || rep.Backfill == nil || rep.Backfill.Updated != 1 {
+		t.Fatalf("apply failed: rep=%+v err=%v", rep, err)
+	}
+	reopened, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ss := reopened.S.SeenSessions["host-a/ses-rw"]; ss == nil || ss.SessionClass != entry.SessionDispatchedTask || ss.SessionClassReason != "worktree_ops_path" {
+		t.Fatalf("post-apply SeenSession = %+v, want dispatched_task/worktree_ops_path", ss)
+	}
+	if reopened.S.FastSeen[fastKey] != 2 || reopened.S.Cursors[curKey] != "2|"+day {
+		t.Fatalf("post-apply cursors reverted: fast_seen=%d cursor=%q", reopened.S.FastSeen[fastKey], reopened.S.Cursors[curKey])
+	}
+	// Replaying pending LiveDelta reset keeps FastSeen=2, emits no tombstones, and never overwrites backfilled SessionClass.
+	eff, addedTombstones, restoredTombstones := store.ApplyLiveDeltaOverlay(reopened.S, reopened.LiveDelta().Snapshot())
+	if len(addedTombstones) != 0 || len(restoredTombstones) != 0 {
+		t.Fatalf("LiveDelta fast_seen replay unexpectedly mutated tombstones: added=%d restored=%d", len(addedTombstones), len(restoredTombstones))
+	}
+	if eff.FastSeen[fastKey] != 2 {
+		t.Fatalf("LiveDelta overlay reverted FastSeen to %d, want 2", eff.FastSeen[fastKey])
+	}
+	if ss := eff.SeenSessions["host-a/ses-rw"]; ss == nil || ss.SessionClass != entry.SessionDispatchedTask {
+		t.Fatalf("LiveDelta replay overwrote backfilled SessionClass: %+v", ss)
+	}
+
+	// 3. Record a fresh unsynced downward reset (2 -> 1); idempotent second backfill (stateDirty==false)
+	// must keep the reset marker in fast-seen.json intact.
+	if err := reopened.RecordFastSeenWithReset(day, []string{fastKey}, map[string]int{fastKey: 1}, nil); err != nil {
+		t.Fatal(err)
+	}
+	reopened.Close()
+	if _, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{StateDir: dir}); err != nil {
+		t.Fatalf("second backfill: %v", err)
+	}
+	rawFS2, err := os.ReadFile(filepath.Join(dir, store.FastSeenFile))
+	if err != nil || !strings.Contains(string(rawFS2), `"reset"`) || !strings.Contains(string(rawFS2), `"`+fastKey+`":1`) {
+		t.Fatalf("no-op backfill dropped unsynced reset marker: raw=%q err=%v", string(rawFS2), err)
+	}
+
+	// 4. Rollback + restart restores original SessionClass while preserving the lowered FastSeen=1 and Cursor.
+	if _, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{StateDir: dir, RollbackPath: jp}); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	afterRB, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer afterRB.Close()
+	if ss := afterRB.S.SeenSessions["host-a/ses-rw"]; ss == nil || ss.SessionClass != entry.SessionDirectHuman {
+		t.Fatalf("rollback did not restore SessionClass: %+v", ss)
+	}
+	if afterRB.S.SessionBackfillVersion != 0 {
+		t.Fatalf("rollback SessionBackfillVersion = %d, want 0", afterRB.S.SessionBackfillVersion)
+	}
+	if afterRB.S.FastSeen[fastKey] != 1 || afterRB.S.Cursors[curKey] != "2|"+day {
+		t.Fatalf("rollback reverted cursors: fast_seen=%d cursor=%q", afterRB.S.FastSeen[fastKey], afterRB.S.Cursors[curKey])
+	}
+}

@@ -36,6 +36,74 @@ The program is `<skill dir>/bin/office` (`bin/office.exe` on Windows; write the 
 
 Without `-o` the output goes next to the input. After writing it prints JSON with `file` (the absolute path), `bytes` and `check`. It never writes over its input, `-o` can only name a file of the same kind, and a failed write leaves the earlier file as it was. Exit codes: 0 success, 1 failure (one line on stderr), 2 bad usage. What the Markdown, JSON and CSV may contain is in `SKILL.md`.
 
+## Review a Word file before sharing
+
+From Office 1.4, ask “Are comments or earlier versions of the wording
+still inside this document?” Run `office review report.docx`. It reads
+the file locally and leaves it unchanged. The default report gives
+categories, counts, part numbers and paragraph positions. It omits
+document text, reviewer names, dates, paths and relationship targets.
+
+- `tracking` reports the stored setting for future edits. Turning off
+  tracking does not remove earlier revisions. A true setting alone does
+  not count as a finding.
+- Insertions, deletions, move sources and destinations, and property
+  changes count saved markup elements. A single edit in Word can span
+  several of them. Deleted text outside a deletion or move is reported
+  separately.
+- A comment row groups a body, document references and range marks by
+  numeric ID. Check bodies without references, IDs without a body,
+  extra references after the first, and ranges with missing or repeated
+  ends. An unreferenced body can be a reply. The check does not infer
+  whether a discussion is resolved.
+- Hidden runs count directly marked runs containing stored text. A run
+  with several hiding properties counts once. Inherited styles and the
+  appearance of text in a particular viewer are outside the check.
+
+The scan includes the main document, headers, footers, footnotes, endnotes,
+comments and settings. It checks standard members even when detached, plus
+supported internal parts declared in the content types or main document
+relationships. Paragraphs count from one in each part in XML order,
+including text boxes. A finding outside a paragraph has no paragraph number.
+
+Use `--section comments`, `--section changes` or `--section hidden` to narrow
+the list. `has_findings` and totals still refer to the whole scan. Use
+`--excerpts` only when the text itself is needed. Excerpts stop at 120
+characters and can contain private wording. Keep the same file, section
+and excerpt option when passing `--offset` with `next_offset` and
+`--revision` with the returned revision. The default page size is 20.
+Use `--limit` for 1–100 rows.
+
+The normal archive and XML limits apply, with at most 256 supported parts
+and 10,000 findings. Check failures produce no partial report. A completed
+scan cannot certify a document safe to share. Check metadata, embedded
+files, images, unsupported markup and the final rendering separately.
+
+### Review stored field instructions
+
+Office 1.5 includes Word fields in the default review. Use
+`office review report.docx --section fields` to list them separately.
+A field can display a page number, date, link or value from another source.
+The report looks only at the stored instruction. It never follows the
+destination or updates the displayed result.
+
+A simple field stores its instruction on one element. A complex field can
+span multiple runs or paragraphs. Its instruction ends at the separator
+before the displayed result, or at the end marker. Nested fields have their
+own entries. Unattached instruction text counts as an incomplete field.
+Unmatched markers are counted separately. A deleted instruction can appear
+both as a field and as an edit. A hidden instruction can also be part of
+a hidden run. These overlapping counts describe different aspects of the
+same content.
+
+The default report gives broad categories such as page, date, reference
+or external content. An ordinary page number can produce a finding. A
+category is a prompt to inspect the field, never a safety verdict.
+Adding `--excerpts` can reveal a stored address, property name or other
+private text. Do this only when you need to check the wording. Excerpts
+for a deletion stop at the end of that deletion even if its enclosing
+hidden run contains more text.
+
 ## Compare two Excel files
 
 From Office 1.3, ask “What changed in the revised budget?” or run

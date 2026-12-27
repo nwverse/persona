@@ -6,6 +6,11 @@
   the description and schema from the packaged manifest with the actual
   standard input discovery reply. An empty request cannot exercise a menu.
 
+- Spaces storage supplies a UTC write timestamp while calendar previews
+  use the server's local day (#44935). Read the local clock again inside
+  the write transaction, then store the edit timestamp in UTC. Test a
+  dependency cycle with a downstream task and a separate runnable task.
+
 - A monthly renewal on the 31st can skip February if advanced with an
   unrestricted month addition (#44831). Derive every date from the saved
   day and the target month's first day. Test the March rebound, a yearly
@@ -16,6 +21,12 @@
   number, author and opening instant across endpoints. Recheck each ID on
   its own endpoint and deduplicate original commits across pull requests
   before counting authors. A committer alone cannot establish authorship.
+
+- An album cursor can repeat an asset while the album size stays constant
+  (#44989). Count unique IDs, reject conflicting repeats, and separate
+  visible dates from missing timestamps and excluded assets. Test a clock
+  change where a later photo has an earlier local time and an edit on a
+  different report page. An incomplete scan cannot establish a missing day.
 
 - The GitHub comparison endpoint returns a diff from the common ancestor
   (#42487). Check that ancestor against the submitted review before using the
@@ -47,6 +58,12 @@
   generated traces against the real review queue, including short learning
   steps, skipped local times, rest days and a nearly finished day.
 
+- The Household manifest already has sixteen native tools (#45003). Keep
+  alternative planning inputs separate from ordinary record edits. Check
+  both the packaged schema and the approval boundary, including a duplicate
+  nested field replayed under an existing request ID. Existing work of
+  unknown duration cannot imply free time for a new chore.
+
 - Protect the stock actually allocated to future meals, including meals
   that already have a shortage (#44840). A meal using no stock after
   expiry has nothing to reserve. Test a scarce ingredient, daily use,
@@ -60,6 +77,18 @@
 - Excel stores sheet visibility on the workbook entry (#44288). Two entries pointing at the
   same worksheet part can have different states. Test both hidden states next to a visible
   entry and a namespaced lookalike attribute. The first row can still contain private data.
+
+- A Word run can become a hidden-text finding when its first text node
+  is already inside a deletion (#45009). Registration order is then the
+  reverse of XML nesting. Close captures by owning depth and check both
+  excerpts against unrelated later text. Keep field marker stacks separate
+  across notes, comments and nested text boxes.
+
+- Turning off Word revision tracking leaves old edit markup in the file
+  (#44956). Check the setting and the stored elements separately. Count
+  comment bodies, references and range marks by ID. Include an unreferenced
+  reply and a nonstandard internal part, then check that default output
+  includes neither document text nor the part's filename.
 
 - The same saved number can survive replacing a formula with a constant
   (#44910). Compare formula presence and text before cached values. Include

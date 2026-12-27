@@ -96,6 +96,7 @@ type Source struct {
 	switches   map[string]entry.SwitchSetting
 	cursors    map[string]string // committed (State.Cursors)
 	pending    map[string]string // advanced by this pass, committed at End
+	rewritten  map[string]bool   // agent cursors reset by a transcript rewrite this pass (by cursorKey)
 	status     map[string]*entry.SourceStatus
 	counted    map[string]bool // "<code>|<ref>@<day>": a unit counted once per pass
 	sessions   map[string]hubapi.Session
@@ -387,6 +388,34 @@ func (s *Source) CloneForFast() *Source {
 // SessionItems is the cache the sessions' items are read through, for the signals to share what the pass read.
 func (s *Source) SessionItems() *ItemsCache { return s.items }
 
+// UnitRewritten reports whether an agent unit ("agents/<machine>/<session>") had its transcript rewritten this pass.
+func (s *Source) UnitRewritten(ref string) bool {
+	id, ok := strings.CutPrefix(ref, KindAgents+"/")
+	if !ok {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rewritten[cursorKey(id)]
+}
+
+// RewrittenAgentRefs returns the agent unit refs ("agents/<machine>/<session>") whose transcript was rewritten this pass.
+func (s *Source) RewrittenAgentRefs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.rewritten) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(s.rewritten))
+	for k := range s.rewritten {
+		if id, ok := strings.CutPrefix(k, entry.SrcAgent+"/"); ok {
+			out = append(out, KindAgents+"/"+id)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // LogItemReads logs how much was read of the agent sessions' items since the last call.
 func (s *Source) LogItemReads(day string) {
 	s.mu.Lock()
@@ -398,6 +427,7 @@ func (s *Source) LogItemReads(day string) {
 
 func (s *Source) reset() {
 	s.pending = map[string]string{}
+	s.rewritten = map[string]bool{}
 	s.counted = map[string]bool{}
 	s.sessions = map[string]hubapi.Session{}
 	s.seen = map[string]store.SeenSession{}
@@ -516,7 +546,7 @@ func (s *Source) End(st *store.State, day string, units int) {
 		st.Cursors = map[string]string{}
 	}
 	for k, v := range s.pending {
-		if later(v, st.Cursors[k]) {
+		if s.rewritten[k] || later(v, st.Cursors[k]) {
 			st.Cursors[k] = v
 		}
 	}
@@ -615,6 +645,7 @@ func (s *Source) End(st *store.State, day string, units int) {
 		s.cursors[k] = v
 	}
 	s.pending = map[string]string{}
+	s.rewritten = map[string]bool{}
 }
 
 // baseRows are the sources card's rows that are always there (S8 has a row per connected source as it is read).
