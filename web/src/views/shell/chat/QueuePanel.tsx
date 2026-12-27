@@ -294,6 +294,9 @@ function QueuePanelBody({
   // `row.i` stays intact, so edits, deletes and Send now keep their server-side positions.
   const isEchoedRow = (row: { id: string }) => Boolean(echoedIds && !row.id.startsWith("server:") && echoedIds.has(row.id));
   const shown = allShown.filter((row) => !isEchoedRow(row));
+  // While the stale queue snapshot still contains rows already echoed, visible positions do not match full queue
+  // indexes. Reordering by those indexes could move the wrong entry; wait for the snapshot to catch up.
+  const echoHidden = shown.length < allShown.length;
   // Codex supports steering even during POST (#21867). Headless Claude can acknowledge the write
   // before command_lifecycle reports its queue. Send now checks for waiting messages itself (#4342).
   const canSend = (row: Row) => !row.unconfirmed && !sentNow.has(row.id) && (
@@ -715,7 +718,7 @@ function QueuePanelBody({
     const to = e.key === "ArrowUp" ? row.i - 1 : e.key === "ArrowDown" ? row.i + 1 : e.key === "Home" ? 0 : e.key === "End" ? own - 1 : null;
     if (to === null) return;
     e.preventDefault();
-    if (locked || optimistic.length > 0) return;
+    if (locked || optimistic.length > 0 || echoHidden) return;
     const keep = e.key.startsWith("Arrow") ? moved(own, row.i, to - row.i) : movedTo(own, row.i, to);
     if (!keep) return;
     // a row moved past the fold stays in view, and its handle keeps the focus as the rows are drawn again
@@ -724,7 +727,7 @@ function QueuePanelBody({
     reorder(keep, row.id);
   };
   const startDrag = (e: React.PointerEvent<HTMLButtonElement>, row: Row) => {
-    if (e.button !== 0 || locked || dragging.current || optimistic.length > 0) return;
+    if (e.button !== 0 || locked || dragging.current || optimistic.length > 0 || echoHidden) return;
     refocus.current = null;
     // the shown own rows' middles, top to bottom: the dragged one goes after every other one above the pointer
     const mids = visible.map((r) => {
@@ -789,7 +792,7 @@ function QueuePanelBody({
       cwd={session.cwd}
       waiting={!row.queued && !sentNow.has(row.id)}
       editable={(editable || withdrawable(row)) && !sentNow.has(row.id)}
-      movable={editable && own > 1 && row.i >= 0 && !sentNow.has(row.id)}
+      movable={editable && own > 1 && row.i >= 0 && !sentNow.has(row.id) && !echoHidden}
       takesNow={takesNow && canSend(row)}
       primary={row === nextInput}
       sendNowTip={sendNowTip}

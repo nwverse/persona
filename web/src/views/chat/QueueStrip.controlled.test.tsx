@@ -244,6 +244,25 @@ describe("QueueStrip and QueuePanel with controlled props", () => {
     expect(host.querySelector("[data-queue-panel]")).toBeNull();
   });
 
+  it("disables drag reorder while an echoed row is still hidden by the stale queue snapshot", async () => {
+    const session = makeSession("host-a", "s-1", ["ALPHA", "BETA", "GAMMA"]);
+    const pending = [
+      { id: "msg-alpha", raw: "ALPHA", before: [] },
+      { id: "msg-beta", raw: "BETA", before: ["ALPHA"] },
+      { id: "msg-gamma", raw: "GAMMA", before: ["ALPHA", "BETA"] },
+    ];
+    const onEditQueue = vi.fn(async () => ({ queue: ["ALPHA", "BETA", "GAMMA"] }));
+    await renderPanel({
+      session, draftKey: "draft-drag", canEdit: true, pending, optimistic: [],
+      echoedIds: new Set(["msg-alpha"]),
+      onEditQueue, onNotify: vi.fn(),
+    });
+    expect(rows()).toHaveLength(2);
+    // The visible rows keep full queue indexes 1 and 2; drag handles are withheld until the snapshot catches up.
+    expect(rows()[0].querySelector("[data-queue-handle]")).toBeNull();
+    expect(onEditQueue).not.toHaveBeenCalled();
+  });
+
   it("handles edit, delete, reorder, send-now, photo URL fallback, and optimistic send status with zero default singleton calls", async () => {
     const photoPath = "/workspace/example/screen.png";
     const withPhoto = `Check layout\n[Image #1]\n<attached_images>\npath: ${photoPath}\n</attached_images>`;

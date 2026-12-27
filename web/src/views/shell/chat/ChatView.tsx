@@ -236,7 +236,7 @@ import {
 } from "../../chat/follow-up-delivery";
 import type { QueueCandidate, QueueSnapshot } from "../../chat/queue-entries";
 import type { KeptWork } from "../../chat/UndeliveredBubbles";
-import { messagesInQueue } from "../../chat/queue-dedupe";
+import { echoedMessageIds as collectEchoedMessageIds, messagesInQueue } from "../../chat/queue-dedupe";
 import { acceptQueuedIds, ownQueuedSlice, partitionPendingForRender, promoteDequeuedToHandoff, removeWithdrawnQueuedIds, setQueuedRemoving, withWaitingInputs } from "../../chat/queue-handoff";
 import type { LoadOutcome } from "../../chat/ChatSearch";
 import { forgetReveals, undoReveals, useRevealTarget } from "../../chat/search-reveal";
@@ -5377,11 +5377,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // Client ids already shown as transcript bubbles. The queue snapshot can lag the items push, so the strip hides a row
   // with the same reliable id immediately instead of waiting for the queue to clear. Only rendered user segments count:
   // a tagged notice or image item must not retire a row before its words are on screen.
-  const echoedMessageIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const seg of segs) if (seg.user && !seg.user.injected && seg.user.client_msg_id) ids.add(seg.user.client_msg_id);
-    return ids;
-  }, [segs]);
+  const echoedMessageIds = useMemo(() => collectEchoedMessageIds(segs), [segs]);
   const queue = useMemo(
     () => (chromePlacements.showQueueStrip && session && (hasQueue || showAmbientWait) ? (
       <QueueStrip
