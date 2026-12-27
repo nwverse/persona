@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_inbox
-
-package assistant
+package record
 
 import (
 	"bytes"
@@ -102,10 +100,10 @@ func filledItems(t *testing.T) map[string]*InboxItem {
 	open := filled() // an open mail with a reply to confirm, everything about it current
 	open.ID, open.Source, open.Kind, open.DoneAt, open.DoneBy, open.MergedInto = "mail:open", "mail", KindMail, nil, "", ""
 	open.Connector, open.Tier, open.VisibilityExcluded = nil, TierAction, false
-	open.TriagedAt, open.BodyOf, open.ReplyClassifiedOf = open.Last, open.Last, replyPolicyContentVersion(open)
-	open.ReplyPolicy.ContentVersion = replyPolicyContentVersion(open)
+	open.TriagedAt, open.BodyOf, open.ReplyClassifiedOf = open.Last, open.Last, ReplyPolicyContentVersion(open)
+	open.ReplyPolicy.ContentVersion = ReplyPolicyContentVersion(open)
 	open.Suggestion.Kind, open.Suggestion.Handback, open.Suggestion.Version = SuggestReply, false, 3
-	open.SuggestionAttempts[0].Version, open.SuggestionAttempts[0].Status = 3, suggestionSending
+	open.SuggestionAttempts[0].Version, open.SuggestionAttempts[0].Status = 3, SuggestionSending
 	open.Agent.State = AgentDrafted
 	for _, tr := range open.Translations {
 		tr.Of = open.Last
@@ -113,10 +111,10 @@ func filledItems(t *testing.T) map[string]*InboxItem {
 	items["open"] = open
 
 	replied := filled() // a done chat, answered in its source
-	replied.ID, replied.Source, replied.Kind, replied.DoneBy, replied.MergedInto = "lark:replied", "lark", KindDM, "replied", ""
+	replied.ID, replied.Source, replied.Kind, replied.DoneBy, replied.MergedInto = "lark:replied", "lark", "dm", "replied", ""
 	replied.Mail, replied.Connector = nil, nil
 	replied.Chain[1].Kind, replied.Chain[1].At = ChainSelfReplied, *replied.DoneAt
-	replied.Suggestion, replied.SuggestionAttempts[1].active, replied.SuggestionAttempts[1].Status = nil, false, suggestionSending
+	replied.Suggestion, replied.SuggestionAttempts[1].active, replied.SuggestionAttempts[1].Status = nil, false, SuggestionSending
 	items["replied"] = replied
 	return items
 }
@@ -125,7 +123,7 @@ func filledItems(t *testing.T) map[string]*InboxItem {
 // reshaping the record must not change one of them.
 func TestInboxItemBytes(t *testing.T) {
 	for name, it := range filledItems(t) {
-		listed, shown := it.listed(), it.shown()
+		listed, shown := it.Listed(), it.Shown()
 		for _, out := range []struct {
 			kind string
 			item *InboxItem

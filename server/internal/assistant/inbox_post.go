@@ -175,8 +175,8 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 			row.Folder, row.FolderBy, row.FolderOf = a.folder, FolderByUser, ""
 		}
 		if row.DoneAt != nil {
-			row.detachTurn()
-			row.retireTurn(false)
+			row.DetachTurn()
+			row.RetireTurn(false)
 		}
 		row.DoneAt, row.DoneBy, row.Read = nil, "", false
 		b.noteReceived(row, prev, said)

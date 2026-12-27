@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -40,7 +41,7 @@ import (
 func (b *inboxBook) deferOwnerReply(open *InboxItem, t connector.InboxThing, now time.Time) (deferred, changed bool) {
 	r := t.OwnerResponse
 	if t.Done != connector.DoneReplied || r == nil || r.Kind != connectorwire.OwnerResponseReply || r.Position == "" ||
-		!open.open() {
+		!open.Open() {
 		return false, false
 	}
 	if ownSend(open, t.Last) || (t.Last != "" && t.Last == r.Position && ownSend(open, "")) {
@@ -68,7 +69,7 @@ func (b *inboxBook) deferOwnerReply(open *InboxItem, t connector.InboxThing, now
 		// repeated DoneReplied report must not file past that.
 		return true, canceledDebounce
 	}
-	if open.Tier == TierAction && !open.VisibilityExcluded && !open.externallyRouted() &&
+	if open.Tier == TierAction && !open.VisibilityExcluded && !open.ExternallyRouted() &&
 		!ownSend(open, "") && conversationHandles(open) {
 		// An active processing/retry turn owns this item: never file past it via settleThing. During savingRetry,
 		// avoid mutating open under inbox_retry's write; otherwise keep the new evidence so settleInbox judges it
@@ -109,7 +110,7 @@ func (b *inboxBook) keepOwnerResponse(it *InboxItem, r *connectorwire.OwnerRespo
 	}
 	b.roundWrite(it)
 	it.OwnerResponse = &keep
-	if it.externallyRouted() && it.ownerOK() {
+	if it.ExternallyRouted() && it.OwnerOK() {
 		it.Tier = TierAction
 		b.explainExternalAction(it)
 	}
@@ -130,7 +131,7 @@ func initOwnerResponse(it *InboxItem, r *connectorwire.OwnerResponse) {
 
 // suggestionVersion returns the item's current suggestion version, or 0 when none is present. Under b.mu.
 func suggestionVersion(it *InboxItem) int {
-	if g := currentSuggestion(it); g != nil {
+	if g := record.CurrentSuggestion(it); g != nil {
 		return g.Version
 	}
 	return 0
@@ -140,11 +141,11 @@ func replaceableReplyDraft(it *InboxItem, g *InboxSuggestion) bool {
 	if g == nil {
 		return false
 	}
-	a := suggestionAttempt(it, g.Version)
+	a := record.SuggestionAttempt(it, g.Version)
 	return inboxreconcile.ReplaceableReplyDraft(true, g.Kind, SuggestReply, g.Handback, g.ReplyPublicationPending, g.ReplyPublicationFailed, a != nil && a.Status != suggestionFailed)
 }
 func settleSuggestionAllowed(it *InboxItem) bool {
-	g := currentSuggestion(it)
+	g := record.CurrentSuggestion(it)
 	return g == nil || replaceableReplyDraft(it, g)
 }
 func blocksOwnerReplyFiling(it *InboxItem) bool { return !settleSuggestionAllowed(it) }
@@ -178,7 +179,7 @@ func (b *inboxBook) clearSupersededReplyDraft(it *InboxItem, closeWhy string, cl
 // visible, not externally routed, "Needs you", not actively handled by a conversation, not waiting on Persona's own
 // send, with no suggestion other than a replaceable reply draft. Under b.mu.
 func ownerResponseJudged(it *InboxItem) bool {
-	return it.open() && !it.VisibilityExcluded && !it.externallyRouted() &&
+	return it.Open() && !it.VisibilityExcluded && !it.ExternallyRouted() &&
 		it.Tier == TierAction && !conversationHandles(it) && !ownSend(it, "") && settleSuggestionAllowed(it)
 }
 
@@ -287,7 +288,7 @@ func (b *inboxBook) settleOwnerResponse(it *InboxItem, r connectorwire.OwnerResp
 	l := b.userLang()
 	b.chainAdd(it, InboxChainEntry{Kind: ChainSelfReplied, At: now.UTC(), Via: it.Source, Detail: why,
 		Text: i18n.T(l, "assistant-inbox_chain.self_reacted", i18n.Args{"source": b.sourceName(it.Source)})})
-	it.done(now, "replied")
+	it.Done(now, "replied")
 	it.SettledOf = r.Position
 	it.OwnerResponse = nil
 	return closed
@@ -300,10 +301,10 @@ func (b *inboxBook) offerFollowUpTodo(it *InboxItem, text string, now time.Time)
 	if text == "" || !settleSuggestionAllowed(it) {
 		return false
 	}
-	if legacySuggestion(it) != nil {
+	if record.LegacySuggestion(it) != nil {
 		it.SuggestSeq = max(it.SuggestSeq, 1)
 	}
-	if g := currentSuggestion(it); g != nil {
+	if g := record.CurrentSuggestion(it); g != nil {
 		it.SuggestSeq = max(it.SuggestSeq, g.Version)
 	}
 	b.clearSupersededReplyDraft(it, "", false, now)

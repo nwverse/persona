@@ -74,7 +74,7 @@ func TestInboxTaskOwnerBotHandoffClearsStoredLinkOnly(t *testing.T) {
 		string(rawJSON(before)) != string(rawJSON(it.Agent)) {
 		t.Fatalf("correction: %d %+v; agent %+v", code, out, it.Agent)
 	}
-	if !it.open() || it.Handling.State != HandlingDone || it.Suggestion.Version != 3 ||
+	if !it.Open() || it.Handling.State != HandlingDone || it.Suggestion.Version != 3 ||
 		string(rawJSON(it.Handoffs)) != handoffs || string(rawJSON(it.Chain)) != chain ||
 		len(calls()) != 0 || len(h.f.notices()) != 0 {
 		t.Fatal("link correction changed handling or the handoff, called the model, or sent a message")

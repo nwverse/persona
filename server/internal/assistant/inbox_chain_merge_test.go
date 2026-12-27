@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -97,7 +98,7 @@ func TestInboxChainReceivedDoesNotMergeAcrossTriaged(t *testing.T) {
 
 	old := chainMergeItem(at)
 	old.Count, old.Last, old.Tier = 2, "2", TierFYI
-	synthesized := synthesizedChain(i18n.En, old)
+	synthesized := record.SynthesizedChain(i18n.En, old)
 	if len(synthesized) != 2 || synthesized[0].Via != "chat" || synthesized[1].Via != ViaAssistant {
 		t.Fatalf("synthesized via: %+v", synthesized)
 	}

@@ -286,7 +286,7 @@ func (s *Service) acceptedFeedbackHolds(t Todo, in *prompts.SuperviseInbox) bool
 	b := &s.inbox
 	b.mu.Lock()
 	it := b.items[in.Item]
-	if it == nil || it.VisibilityExcluded || !it.open() || it.Agent == nil || it.Agent.TodoID != t.ID {
+	if it == nil || it.VisibilityExcluded || !it.Open() || it.Agent == nil || it.Agent.TodoID != t.ID {
 		b.mu.Unlock()
 		return false
 	}
@@ -424,7 +424,7 @@ func inboxSignalOf(it *InboxItem, linked bool) (superviseSignal, bool) {
 		return superviseSignal{}, false
 	}
 	counted, last := a.Signaled()
-	if a.TodoID == "" || it.VisibilityExcluded || !it.open() || it.externallyRouted() || it.Kind == KindBot || !inboxTaskLinkEligible(it) ||
+	if a.TodoID == "" || it.VisibilityExcluded || !it.Open() || it.ExternallyRouted() || it.Kind == KindBot || !inboxTaskLinkEligible(it) ||
 		a.SentOf != "" && a.SentOf == it.Last ||
 		last != "" && last == it.Last {
 		return superviseSignal{}, false

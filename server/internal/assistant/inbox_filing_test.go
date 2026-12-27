@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -31,7 +32,7 @@ func filingItem(h *inboxHub, id string) *InboxItem {
 		Changes: changes, DraftedAt: &now, StartedAt: &now, Back: HandlingWaiting, Lost: []string{"old-session"}}
 	it.Suggestion = &InboxSuggestion{Version: 7, Kind: SuggestReply, Text: it.Agent.Draft, Note: it.Agent.Note, Changes: changes, At: now}
 	for i := range 20 {
-		it.Agent.queueNote(inboxNote{Name: prompts.NoteInstructed, Text: fmt.Sprintf("pending-%d", i)})
+		it.Agent.QueueNote(inboxNote{Name: prompts.NoteInstructed, Text: fmt.Sprintf("pending-%d", i)})
 	}
 	it.Chain = make([]InboxChainEntry, 1, chainMax+1)
 	it.Chain[0] = InboxChainEntry{ID: "c1", Kind: ChainReceived, Text: "Original message", At: now,
@@ -93,7 +94,7 @@ func TestInboxFilingFailurePreservesHandling(t *testing.T) {
 			var row InboxItem
 			err = json.Unmarshal(st.rows[it.ID], &row)
 			st.imu.Unlock()
-			if err != nil || row.open() || row.Suggestion != nil || row.Agent.Wake || row.Agent.Draft != "" || row.Handling.State != HandlingDone {
+			if err != nil || row.Open() || row.Suggestion != nil || row.Agent.Wake || row.Agent.Draft != "" || row.Handling.State != HandlingDone {
 				t.Fatalf("successful retry did not persist the complete closure: %s, %v", stateOf(h, &row), err)
 			}
 		})
@@ -111,7 +112,7 @@ func TestInboxFilingRollbackPrecedesQueuedHandlingSave(t *testing.T) {
 				go func() {
 					h.Service.inbox.mu.Lock()
 					it.Title = "Concurrent title"
-					it.Agent.queueNote(inboxNote{Name: prompts.NoteNewMessages, Text: "Queued update"})
+					it.Agent.QueueNote(inboxNote{Name: prompts.NoteNewMessages, Text: "Queued update"})
 					h.Service.inbox.mu.Unlock()
 					close(queued)
 					h.Service.saveInbox(context.Background(), []*InboxItem{it})
@@ -135,7 +136,7 @@ func TestInboxFilingRollbackPrecedesQueuedHandlingSave(t *testing.T) {
 			var row InboxItem
 			err := json.Unmarshal(st.rows[it.ID], &row)
 			st.imu.Unlock()
-			if err != nil || !row.open() || row.Suggestion == nil || !row.Agent.Wake || row.Agent.Draft != "Keep this draft" ||
+			if err != nil || !row.Open() || row.Suggestion == nil || !row.Agent.Wake || row.Agent.Draft != "Keep this draft" ||
 				row.Handling.State != HandlingLooking || row.Title != "Concurrent title" || len(row.Agent.Pending) != 20 || row.Agent.Pending[19].Text != "Queued update" ||
 				stateOf(h, &row) != stateOf(h, it) {
 				t.Fatalf("the queued save kept a failed closure or lost concurrent handling: %s, %v", stateOf(h, &row), err)
@@ -157,7 +158,7 @@ func TestInboxFilingFailureKeepsConcurrentUpdates(t *testing.T) {
 				defer h.Service.inbox.mu.Unlock()
 				it.Title, it.Recap = "Concurrent title", "Concurrent recap"
 				suggestion.Changes[0].Value = "review"
-				agent.queueNote(inboxNote{Name: prompts.NoteNewMessages, Text: "Concurrent message"})
+				agent.QueueNote(inboxNote{Name: prompts.NoteNewMessages, Text: "Concurrent message"})
 				it.Parent = &InboxParent{Kind: ParentInbox, ID: other.ID, By: ParentByUser}
 				h.Service.inbox.touched(it.ID) // a parent edit has its own ownership, separate from filing
 				h.Service.inbox.chainAdd(it, InboxChainEntry{Kind: ChainInstructed, Text: "Concurrent instruction"})
@@ -166,7 +167,7 @@ func TestInboxFilingFailureKeepsConcurrentUpdates(t *testing.T) {
 			if !filingRequest(h, bulk, it.ID) {
 				t.Fatal("filing did not report the failed row")
 			}
-			if !it.open() || it.Title != "Concurrent title" || it.Recap != "Concurrent recap" || other.Title != "Unrelated update" ||
+			if !it.Open() || it.Title != "Concurrent title" || it.Recap != "Concurrent recap" || other.Title != "Unrelated update" ||
 				it.Agent != agent || it.Suggestion != suggestion || !agent.Wake || agent.State != AgentDrafted ||
 				len(agent.Changes) != 1 || agent.Changes[0].Value != "review" || suggestion.Changes[0].Value != "review" ||
 				len(agent.Pending) != 20 || agent.Pending[19].Text != "Concurrent message" || agent.NotesTold() != 21 {
@@ -258,7 +259,7 @@ func TestInboxBulkFilingPartialSuccessDeliversOnlyCommittedRows(t *testing.T) {
 		defer h.Service.inbox.mu.Unlock()
 		it := h.Service.inbox.items[id]
 		if it.Suggestion == nil || it.Agent.Draft == "" || !it.Agent.Wake || len(it.Agent.Pending) != 0 {
-			t.Errorf("%s exposed its closure before persistence: %s", id, itemState(it))
+			t.Errorf("%s exposed its closure before persistence: %s", id, record.StateOf(it))
 		}
 	}
 	closedText := inboxProcessingPrompt("", renderNote(inboxNote{Name: prompts.NoteClosed, Text: "user"}, h.Service.owner(context.Background())))
@@ -268,7 +269,7 @@ func TestInboxBulkFilingPartialSuccessDeliversOnlyCommittedRows(t *testing.T) {
 		st.imu.Lock()
 		defer st.imu.Unlock()
 		var row InboxItem
-		if err := json.Unmarshal(st.rows[id], &row); err != nil || row.open() || row.Suggestion != nil || row.Handling.State != HandlingDone ||
+		if err := json.Unmarshal(st.rows[id], &row); err != nil || row.Open() || row.Suggestion != nil || row.Handling.State != HandlingDone ||
 			len(row.Agent.Pending) != 1 || row.Agent.Pending[0].Name != prompts.NoteClosed || p["text"] != closedText {
 			t.Errorf("delivery preceded the complete durable closure of %s: %s, %v", id, st.rows[id], err)
 		}
@@ -337,7 +338,7 @@ func TestInboxFilingSuccessPersistsAndTellsOnce(t *testing.T) {
 				st.imu.Lock()
 				defer st.imu.Unlock()
 				var row InboxItem
-				if err := json.Unmarshal(st.rows[it.ID], &row); err != nil || row.open() || row.DoneBy != tc.why || row.Suggestion != nil ||
+				if err := json.Unmarshal(st.rows[it.ID], &row); err != nil || row.Open() || row.DoneBy != tc.why || row.Suggestion != nil ||
 					row.Agent.Wake || row.Agent.Draft != "" || row.Handling.State != HandlingDone ||
 					p["session_id"] != "filing-session" || p["text"] != closedText {
 					t.Errorf("closure delivery did not match the durable row: %s, %v", st.rows[it.ID], err)
@@ -447,8 +448,8 @@ func TestInboxFilingConcurrentOutcomes(t *testing.T) {
 						if secondFail {
 							wantDone = !firstFail
 						}
-						if it.open() == wantDone {
-							t.Fatalf("final done = %v, want %v: %s", !it.open(), wantDone, stateOf(h, it))
+						if it.Open() == wantDone {
+							t.Fatalf("final done = %v, want %v: %s", !it.Open(), wantDone, stateOf(h, it))
 						}
 						closed := !firstFail || (!secondFail && !reopen)
 						if closed {
@@ -560,7 +561,7 @@ func TestInboxUnrelatedSaveExcludesPendingFilings(t *testing.T) {
 			var row InboxItem
 			err := json.Unmarshal(st.rows[it.ID], &row)
 			st.imu.Unlock()
-			if err != nil || !row.open() || row.Title != "Unrelated saved title" || row.Suggestion == nil || !row.Agent.Wake ||
+			if err != nil || !row.Open() || row.Title != "Unrelated saved title" || row.Suggestion == nil || !row.Agent.Wake ||
 				row.Agent.Draft != "Keep this draft" || len(row.Chain) != 1 || row.ChainSeq != 1 {
 				t.Fatalf("unrelated save made a pending filing durable: %s, %v", stateOf(h, &row), err)
 			}
@@ -601,7 +602,7 @@ func TestInboxNewerFilingCommitSupersedesOlderPendingWrite(t *testing.T) {
 	var row InboxItem
 	err := json.Unmarshal(st.rows[it.ID], &row)
 	st.imu.Unlock()
-	if err != nil || it.open() || it.DoneBy != "dismissed" || len(it.Chain) != 2 || it.Chain[1].ID != "c3" ||
+	if err != nil || it.Open() || it.DoneBy != "dismissed" || len(it.Chain) != 2 || it.Chain[1].ID != "c3" ||
 		stateOf(h, &row) != stateOf(h, it) {
 		t.Fatalf("the older failed row rewound the committed filing: %s / %s, %v", stateOf(h, &row), stateOf(h, it), err)
 	}
@@ -628,7 +629,7 @@ func TestInboxFilingPreservesHandlingChangedBeforeSave(t *testing.T) {
 				t.Fatalf("failed ids = %v, want failure %v", failed, fail)
 			}
 			h.Service.deliverNotes(context.Background(), it)
-			if it.open() != fail || it.Suggestion == nil || it.Suggestion.Version != 8 || it.Agent.Draft != "New draft" ||
+			if it.Open() != fail || it.Suggestion == nil || it.Suggestion.Version != 8 || it.Agent.Draft != "New draft" ||
 				!it.Agent.Wake || it.Handling.State != HandlingLooking || len(h.f.sentToAgents()) != 0 {
 				t.Fatalf("filing closed newer handling before its own save: %s", stateOf(h, it))
 			}

@@ -74,7 +74,7 @@ func (b *inboxBook) settleFiling(w *inboxFiling) {
 		b.closing.Begin(w.it, w.held)
 	}
 	if w.previous.DoneAt != nil && w.it.DoneAt == nil && w.it.ExternalReviewGen == w.previous.gen {
-		w.it.invalidateExternalReview()
+		w.it.InvalidateExternalReview()
 	}
 	w.applied = doneStateOf(w.it)
 	b.touched(w.it.ID)
@@ -137,8 +137,8 @@ func (b *inboxBook) prepareClosing(w *inboxFiling) *InboxItem {
 	if prepared && !w.close && w.previous.DoneAt != nil && w.previousWrite == nil && w.sameHandling(w.beforeClosure) {
 		// A failed reopen must not consume the closure note or invalidate a live turn.
 		c := *row
-		c.detachTurn()
-		c.retireTurn(true)
+		c.DetachTurn()
+		c.RetireTurn(true)
 		w.staged = w.beforeClosure
 		w.reopened = &c
 		return &c
@@ -146,7 +146,7 @@ func (b *inboxBook) prepareClosing(w *inboxFiling) *InboxItem {
 	if !w.close || !prepared {
 		return row
 	}
-	if w.previousWrite != nil && w.previousWrite.closed && !it.handled() {
+	if w.previousWrite != nil && w.previousWrite.closed && !it.Handled() {
 		w.closed = true
 		return row // its earlier committed closure is already queued; keep that note for delivery
 	}
@@ -155,7 +155,7 @@ func (b *inboxBook) prepareClosing(w *inboxFiling) *InboxItem {
 	}
 	w.staged = w.beforeClosure
 	c := *row
-	c.detachTurn()
+	c.DetachTurn()
 	b.closeHandling(&c, w.why, w.now)
 	return &c
 }

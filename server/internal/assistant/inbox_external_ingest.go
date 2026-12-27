@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -31,25 +32,15 @@ func (s *Service) externalInboxDB() externalInboxStore {
 	return store
 }
 
-// externallyRouted reserves this source version for scoped routing. Inbox
-// display and owner actions can still operate on it.
-func (it *InboxItem) externallyRouted() bool {
-	return it.Last != "" && (it.ExternalRouteOf == it.Last || it.externalChecking)
-}
-
-func (it *InboxItem) commandFYI() bool {
-	return it.Source == "command" && !it.Urgent && (it.Tier == TierFYI || it.Connector != nil && it.Connector.RuleTier == TierFYI)
-}
-
 func (b *inboxBook) captureExternalInbox(it *InboxItem, sourceEvent []string) {
 	if c := it.Connector; c != nil && c.Oncall != nil && c.Oncall.Severity == connectorwire.OncallSeverityP0 {
 		it.Urgent, it.Tier = true, TierAction
 		b.explainExternalAction(it)
 	}
-	if it.commandFYI() {
+	if it.CommandFYI() {
 		return // The command filter has already settled this record.
 	}
-	if !b.externalCapture || len(it.ExternalPath) == 0 || !it.open() || it.Read || it.Kind == "bot_handoff" {
+	if !b.externalCapture || len(it.ExternalPath) == 0 || !it.Open() || it.Read || it.Kind == "bot_handoff" {
 		return
 	}
 	if captured := externalInboxEvents(it, inboxExternalUpdate(it), sourceEvent); len(captured) != 0 {
@@ -85,7 +76,7 @@ func inboxExternalUpdate(it *InboxItem) assistantwire.ExternalInboxEvent {
 	if _, st, ok := extractItemTerminalState(it); ok {
 		event.EntityState = st
 	}
-	event.URL = taskapp.SourceURL(sourceLink(it).URL)
+	event.URL = taskapp.SourceURL(record.SourceLink(it).URL)
 	if it.Connector != nil {
 		if event.URL == "" {
 			event.URL = taskapp.SourceURL(it.Connector.OpenURL)
@@ -195,7 +186,7 @@ func (s *Service) prepareExternalInbox(ctx context.Context, changed []*InboxItem
 			it.RouteChecked(nil)
 			continue
 		}
-		if !it.open() {
+		if !it.Open() {
 			moves = slices.DeleteFunc(moves, func(e assistantwire.ExternalInboxEvent) bool {
 				return !e.EntityState.IsTerminal() || !routes.Watched(e.Path)
 			})
@@ -207,7 +198,7 @@ func (s *Service) prepareExternalInbox(ctx context.Context, changed []*InboxItem
 		}
 		if routes.Scoped(it.ExternalPath) {
 			it.ExternalRouteOf = it.Last
-			if err != nil || it.Urgent || it.ownerOK() {
+			if err != nil || it.Urgent || it.OwnerOK() {
 				it.TriagedAt = it.Last
 				it.Tier = TierAction
 			} else if it.Tier == "" {

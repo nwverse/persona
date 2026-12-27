@@ -74,7 +74,7 @@ func TestInboxRollbackLeavesRuntimeFields(t *testing.T) {
 
 // The bytes of inbox.item for the item with every stored field set.
 func TestInboxItemJSONBytes(t *testing.T) {
-	stored, err := os.ReadFile(filepath.Join("testdata", "item_bytes", "filled_stored.json"))
+	stored, err := os.ReadFile(filepath.Join("inbox", "record", "testdata", "item_bytes", "filled_stored.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

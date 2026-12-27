@@ -1,4 +1,4 @@
-package assistant
+package record
 
 import (
 	"reflect"
@@ -12,8 +12,8 @@ import (
 )
 
 // What only this process knows of an item: none of it is stored or listed. The fields stay unexported, because undoing
-// a failed write goes through the exported ones by reflection and must leave these alone (inboxBook.restore). The
-// flows use them through the operations below.
+// a failed write goes through the exported ones by reflection and must leave these alone (the root's
+// inboxBook.restore). The flows use them through the operations below.
 
 // Timing is the item's draft clocks.
 func (it *InboxItem) Timing() *inboxreconcile.Stages { return &it.timing }
@@ -153,7 +153,7 @@ func (a *InboxAgent) ClearDeliveryBackoff() { a.deliveryFails, a.deliveryAfter =
 func (a *InboxAgent) ClearTurnRetry(force bool) {
 	a.TurnRetries = 0
 	a.Pending, a.deliveryFails, a.deliveryAfter = inboxreconcile.ClearSupersededContinue(a.Pending,
-		func(n inboxNote) bool { return n.Name == prompts.NoteContinue }, a.deliveryFails, a.deliveryAfter, force)
+		func(n InboxNote) bool { return n.Name == prompts.NoteContinue }, a.deliveryFails, a.deliveryAfter, force)
 }
 
 // BeginTurnDraft keeps the send-fact watermark read before turn started; known is false when it could not be read.
