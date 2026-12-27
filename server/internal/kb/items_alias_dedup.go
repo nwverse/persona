@@ -246,6 +246,16 @@ func preferCanonicalSurvivor(a, b *Item) bool {
 
 func differentNonEmpty(a, b string) bool { return a != "" && b != "" && a != b }
 
+// extraHollowAliases returns the lookup names from src that dst must retain in Aliases so
+// removing src never loses an ID, alias, or distinct URL link token.
+func extraHollowAliases(dst, src *Item) []string {
+	add := append(slices.Clone(src.Aliases), src.ID)
+	if tok := linkToken(src.URL); tok != "" && SafeID(tok) != SafeID(linkToken(dst.URL)) {
+		add = append(add, tok)
+	}
+	return add
+}
+
 // mergeHollowMetadata unions everything a stub can carry into the survivor. It returns safe=false without mutating
 // dst when the two records hold different user-authored single-value fields that cannot both fit. Callers then
 // leave both files alone.
@@ -264,7 +274,7 @@ func (e *Engine) mergeHollowMetadata(dst, src *Item, full bool) (changed, safe b
 		// A sighting that has no stored stub behind it may add only what canonical merging allows from another
 		// source: where the content was seen, its other names, signals and monotonic sensitivity. Tags, projects,
 		// importance, notes, links and ownership annotations stay with the item's owner.
-		dst.Aliases = mergeAliases(dst.ID, dst.Aliases, append(slices.Clone(src.Aliases), src.ID))
+		dst.Aliases = mergeAliases(dst.ID, dst.Aliases, extraHollowAliases(dst, src))
 		dst.Signals = kbwire.CanonicalSignals(append(slices.Clone(dst.Signals), src.Signals...))
 		dst.Sources = larksyncwire.MergeSources(dst.Sources, e.hollowItemSources(src))
 		mergeItemSensitivity(dst, src)
@@ -335,7 +345,7 @@ func (e *Engine) mergeHollowMetadata(dst, src *Item, full bool) (changed, safe b
 	dst.Projects = addUnique(dst.Projects, src.Projects...)
 	dst.Tags = addUnique(dst.Tags, src.Tags...)
 	dst.LockedFields = addUnique(dst.LockedFields, src.LockedFields...)
-	dst.Aliases = mergeAliases(dst.ID, dst.Aliases, append(slices.Clone(src.Aliases), src.ID))
+	dst.Aliases = mergeAliases(dst.ID, dst.Aliases, extraHollowAliases(dst, src))
 	dst.Signals = kbwire.CanonicalSignals(append(slices.Clone(dst.Signals), src.Signals...))
 	dst.Sources = larksyncwire.MergeSources(dst.Sources, e.hollowItemSources(src))
 	if len(src.Provenance) > 0 {
@@ -741,12 +751,11 @@ func (e *Engine) ReconcileItemAliases() (int, error) {
 				seen := map[string]bool{}
 				for name := range itemNameSet(hollow) {
 					for _, canonical := range byName[name] {
-						live := resolveTarget(canonical.ID)
-						if live == nil || seen[live.ID] {
+						if seen[canonical.ID] {
 							continue
 						}
-						seen[live.ID] = true
-						matches = append(matches, live)
+						seen[canonical.ID] = true
+						matches = append(matches, canonical)
 					}
 				}
 			}
@@ -754,14 +763,22 @@ func (e *Engine) ReconcileItemAliases() (int, error) {
 			seenCand := map[string]bool{}
 			keys := map[string]bool{}
 			for _, canonical := range matches {
-				live := resolveTarget(canonical.ID)
-				if live == nil || live.ID == hollow.ID || seenCand[live.ID] || live.CanonicalKey == "" ||
-					!canonicalPairCompatible(live, hollow) {
+				if canonical.ID == hollow.ID || canonical.CanonicalKey == "" {
 					continue
 				}
-				seenCand[live.ID] = true
-				candidates = append(candidates, live)
+				live := resolveTarget(canonical.ID)
+				if live == nil || live.ID == hollow.ID || live.CanonicalKey == "" {
+					continue
+				}
+				if !canonicalPairCompatible(live, hollow) && !canonicalPairCompatible(canonical, hollow) {
+					continue
+				}
 				keys[live.CanonicalKey] = true
+				keys[canonical.CanonicalKey] = true
+				if !seenCand[live.ID] {
+					seenCand[live.ID] = true
+					candidates = append(candidates, live)
+				}
 			}
 			if len(candidates) == 0 || len(keys) != 1 {
 				return nil // no match, or an ambiguous alias pointing at different canonical entities

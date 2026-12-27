@@ -233,3 +233,110 @@ func TestReconcileItemAliasesRapid(t *testing.T) {
 		}
 	})
 }
+
+func TestReconcileItemAliasesPreservesURLTokenAmbiguityAcrossRedirect(t *testing.T) {
+	t.Run("ambiguous_legacy_stub_via_redirected_url_token_stays_unmerged", func(t *testing.T) {
+		e := testEngine(t, nil)
+		st := e.Store
+
+		// Two canonical records for key-1: the populated survivor has a different URL than the hollow duplicate.
+		if err := st.PutItem(&Item{
+			Kind:         KindDoc,
+			ID:           "c1-live",
+			CanonicalKey: "doc:key-1",
+			URL:          "https://example.feishu.cn/docx/tokPrimary1",
+			Content:      "populated body for key-1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.PutItem(&Item{
+			Kind:         KindDoc,
+			ID:           "c1-dup",
+			CanonicalKey: "doc:key-1",
+			URL:          "https://example.feishu.cn/docx/tokLegacyShared",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Second distinct canonical item for key-2.
+		if err := st.PutItem(&Item{
+			Kind:         KindDoc,
+			ID:           "c2-live",
+			CanonicalKey: "doc:key-2",
+			Content:      "populated body for key-2",
+			Aliases:      []string{"shared-alias-c2"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Legacy hollow stub matches c1-dup only by URL token AND matches c2-live by alias: ambiguous across keys.
+		if err := st.PutItem(&Item{
+			Kind:    KindDoc,
+			ID:      "legacy-ambiguous",
+			URL:     "https://example.feishu.cn/docx/tokLegacyShared",
+			Aliases: []string{"shared-alias-c2"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		removed, err := e.ReconcileItemAliases()
+		if err != nil {
+			t.Fatalf("ReconcileItemAliases: %v", err)
+		}
+		if removed != 1 {
+			t.Fatalf("removed = %d, want 1 (only c1-dup should merge into c1-live)", removed)
+		}
+		if _, ok := st.Item(KindDoc, "c1-dup"); ok {
+			t.Fatal("c1-dup should have merged into c1-live")
+		}
+		if _, ok := st.Item(KindDoc, "legacy-ambiguous"); !ok {
+			t.Fatal("ambiguous legacy stub was incorrectly merged after c1-dup redirect")
+		}
+		c1, ok := st.Item(KindDoc, "c1-live")
+		if !ok {
+			t.Fatal("c1-live missing")
+		}
+		if !slices.Contains(c1.Aliases, "tokLegacyShared") {
+			t.Fatalf("c1-live aliases = %v, want distinct URL token tokLegacyShared preserved", c1.Aliases)
+		}
+	})
+
+	t.Run("unambiguous_legacy_stub_via_redirected_url_token_merges_into_survivor", func(t *testing.T) {
+		e := testEngine(t, nil)
+		st := e.Store
+
+		if err := st.PutItem(&Item{
+			Kind:         KindDoc,
+			ID:           "c1-live",
+			CanonicalKey: "doc:key-1",
+			URL:          "https://example.feishu.cn/docx/tokPrimary1",
+			Content:      "populated body for key-1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.PutItem(&Item{
+			Kind:         KindDoc,
+			ID:           "c1-dup",
+			CanonicalKey: "doc:key-1",
+			URL:          "https://example.feishu.cn/docx/tokRedirectedOnly",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.PutItem(&Item{
+			Kind: KindDoc,
+			ID:   "legacy-only-c1",
+			URL:  "https://example.feishu.cn/docx/tokRedirectedOnly",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		removed, err := e.ReconcileItemAliases()
+		if err != nil {
+			t.Fatalf("ReconcileItemAliases: %v", err)
+		}
+		if removed != 2 {
+			t.Fatalf("removed = %d, want 2 (c1-dup and legacy-only-c1)", removed)
+		}
+		if _, ok := st.Item(KindDoc, "legacy-only-c1"); ok {
+			t.Fatal("legacy-only-c1 should have merged into c1-live")
+		}
+	})
+}
