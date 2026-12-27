@@ -606,6 +606,25 @@ test('abandoned quiet RUNNING without markers unlocks modes, send_now, and cold-
     fx.runtime.idle() && fx.row()?.last_text === 'Sent from recovered queue.', SLOW)
 })
 
+// SQLite makes an empty -wal beside a database that is only read, and Persona reads all the time (a page, a checkpoint).
+for (const [name, text, status] of [['an empty one, which a reader leaves', '', false], ['one with a write in it', 'frames', true]]) {
+  test(`an abandoned conversation that waits for a timer ${status ? 'stays at work' : 'stops working'} beside a fresh -wal: ${name}`, async (t) => {
+    const fx = await setupSession(t, { triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE' })
+    await fx.node.peer.call('session.send', { session_id: SESSION, text: 'Wake me in 14 minutes' })
+    await until('the prompt reached agy', () => fx.calls().some((c) => c.method === 'session/prompt'), SLOW)
+    await fx.runtime.stop()
+    writeFileSync(join(fx.brainDir, STALE_WORKING), '\n') // its turn had ended, so no owner is on record
+    const conversations = join(fx.config, 'conversations'), before = new Date(Date.now() - 25 * 60_000)
+    mkdirSync(conversations, { recursive: true })
+    writeFileSync(join(conversations, `${RAW}.db`), 'data')
+    utimesSync(join(conversations, `${RAW}.db`), before, before)
+    writeFileSync(join(conversations, `${RAW}.db-wal`), text)
+    nativeState(fx, 'IDLE', 6, { ago: 25 * 60_000 })
+    await fx.restart()
+    assert.equal(fx.row()?.status === 'working', status)
+  })
+}
+
 test('mid-turn prompt failure persists stale-working mark so restart does not deadlock on stuck RUNNING', async (t) => {
   const fx = await setupSession(t, {
     triggerStale: 'none',
@@ -1256,6 +1275,26 @@ for (const status of ['RUNNING', 'IDLE']) {
       await until('at work again once it writes', () => fx.row()?.status === 'working', SLOW)
     })
   }
+}
+
+// An agy left open in a terminal says which conversation it has by the lock it holds, and leaves the lock's file behind.
+for (const [name, opened, dead] of [['neither it nor its parent', [], true], ['it', [RAW], false], ['its parent', [FORK_ID], false]]) {
+  test(`beside an older agy in a terminal, a conversation without an owner ${dead ? 'stops working' : 'stays at work'} when a terminal had opened ${name}`, async (t) => {
+    const fx = await setupSession(t, { triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE' })
+    fx.db.exec("ALTER TABLE conversation_summaries ADD COLUMN parent_conversation_id TEXT NOT NULL DEFAULT ''")
+    fx.db.prepare("INSERT INTO conversation_summaries (conversation_id, status, not_fully_idle, killed, step_count, title, workspace_uris, last_modified_time) VALUES (?, 'CASCADE_RUN_STATUS_IDLE', 0, 0, 1, '', '[]', ?)").run(FORK_ID, at)
+    fx.db.prepare('UPDATE conversation_summaries SET parent_conversation_id = ? WHERE conversation_id = ?').run(FORK_ID, RAW)
+    mkdirSync(join(fx.config, 'presence'))
+    for (const id of opened) writeFileSync(join(fx.config, 'presence', `${id}.lock`), '')
+    nativeState(fx, 'IDLE', 6, { ago: 3600_000 })
+    let looks = 0
+    await fx.restart({ deadLook, staleNativeWorkingMs: 24 * 3600_000,
+      processes: async () => { looks++; return { oldest_agy: { pid: process.pid, at: Date.now() - 7200_000 }, oldest_unplaced: null, commands: {} } } })
+    if (dead) return until('no longer at work', () => ownerMark(fx) === '6', SLOW)
+    await until('it was looked at', () => looks >= 1, SLOW)
+    await new Promise((ok) => setTimeout(ok, 5 * deadLook.betweenMs))
+    assert.equal(ownerMark(fx), '')
+  })
 }
 
 // Whoever works on it may be on another computer then. A turn of this companion's own is known all the same.

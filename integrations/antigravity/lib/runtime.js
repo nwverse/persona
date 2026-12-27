@@ -1017,7 +1017,20 @@ function ownerlessAtWork(rawId, native = readConversationStates().get(rawId)) {
   if (options.remoteAgent || !native || !nativeWorking(native) || staleWorkingAt.has(rawId) || readStaleWorking(rawId) || hasLiveWork(pid) || queuedTurns.has(pid) ||
       archived.has(rawId) || acpOf(rawId)?.isSessionLoaded(rawId)) return;
   const writtenAt = work.activityAt(rawId, parseValidMs(native.last_modified_time), conversationDir(rawId));
-  if (writtenAt > 0) return { id: rawId, steps: native.step_count ?? -1, waits: native.status === "CASCADE_RUN_STATUS_IDLE", writtenAt };
+  if (writtenAt > 0) return { id: rawId, steps: native.step_count ?? -1, waits: native.status === "CASCADE_RUN_STATUS_IDLE", writtenAt, terminal: hadTerminal(rawId) };
+}
+// Whether a terminal opened a conversation once, or one that it is a subagent of: its agy leaves presence/<id>.lock behind.
+// true where that cannot be told.
+function hadTerminal(rawId) {
+  const states = readConversationStates();
+  for (let id = rawId, depth = 0; depth < 32; depth++) {
+    const native = states.get(id);
+    if (typeof native?.parent_conversation_id !== "string") return true;
+    if ([agyDir, conversationDir(id)].some(dir => existsSync(join(dir, "presence", `${id}.lock`)))) return true;
+    id = nativeRowParentId(id, native);
+    if (!id) return false;
+  }
+  return true;
 }
 function settleDead({ id, waits, steps, writtenAt }) {
   log(`persona: agy ${id} died at work: step ${steps}, written ${new Date(writtenAt).toISOString()}`);
