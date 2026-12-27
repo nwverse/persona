@@ -52,20 +52,22 @@ func Line(line []byte, tm *transcript.Meta, tail *transcript.Tail) {
 	}
 }
 
-var utf8BOM = []byte{0xef, 0xbb, 0xbf}
+var (
+	utf8BOM      = []byte{0xef, 0xbb, 0xbf}
+	timestampKey = []byte(`"timestamp"`)
+)
 
 // LineTime reads a transcript line's own "timestamp" without decoding it (Claude Code writes it after the message, so
 // the last one; quotes inside the message are escaped and do not match).
 func LineTime(line []byte) time.Time {
-	key := []byte(`"timestamp"`)
 	search := line
 	for {
-		i := bytes.LastIndex(search, key)
+		i := bytes.LastIndex(search, timestampKey)
 		if i < 0 {
 			return time.Time{}
 		}
 		if !escapedQuote(line, i) {
-			rest := skipJSONSpace(line[i+len(key):])
+			rest := skipJSONSpace(line[i+len(timestampKey):])
 			if len(rest) > 0 && rest[0] == ':' {
 				rest = skipJSONSpace(rest[1:])
 				if len(rest) > 0 && rest[0] == '"' {
