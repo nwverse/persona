@@ -141,7 +141,7 @@ func TestRunDailyFailureZeroWritesEmitsZeroPublishAndSnapshotMatchesDisk(t *test
 	}
 	// 2. Never-cached historical entry must read full dehydrated evidence cleanly from disk on the old snapshot.
 	coldEv := snap.State.EntryEvidence(snap.State.Entries["e-lazy-cold"])
-	if len(coldEv) != 2 || coldEv[0].Quote != "historical quote" {
+	if len(coldEv) != 2 || coldEv[0].Ref != "chats/meadow-hist" || coldEv[0].Day != "2026-11-10" || coldEv[0].QuoteRef == "" {
 		t.Fatalf("old snapshot historical evidence mismatch: %+v", coldEv)
 	}
 
@@ -244,8 +244,8 @@ func TestRunDailyFailurePreservesConcurrentLiveDeltaMarkWrong(t *testing.T) {
 
 	// EffectiveState over Live.Snapshot() must immediately reflect the user's mark_wrong.
 	eff, _, _ := c.EffectiveState(c.Live.Snapshot().State)
-	if got := eff.Entries["e-live-mark"]; got == nil || got.Status != entry.Wrong {
-		t.Fatalf("expected e-live-mark to be Status=Wrong immediately after rollback, got %+v", got)
+	if got := eff.Entries["e-live-mark"]; got == nil || got.Live() {
+		t.Fatalf("expected e-live-mark to be non-live (marked wrong) immediately after rollback, got %+v", got)
 	}
 
 	// Draining LiveDelta persists the withdrawal cleanly into the main store.
@@ -255,8 +255,8 @@ func TestRunDailyFailurePreservesConcurrentLiveDeltaMarkWrong(t *testing.T) {
 	c.St.Lock()
 	persisted := c.St.S.Entries["e-live-mark"]
 	c.St.Unlock()
-	if persisted == nil || persisted.Status != entry.Wrong {
-		t.Fatalf("expected persisted e-live-mark Status=Wrong after drain, got %+v", persisted)
+	if persisted == nil || persisted.Live() {
+		t.Fatalf("expected persisted e-live-mark to be non-live after drain, got %+v", persisted)
 	}
 }
 

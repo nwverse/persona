@@ -1324,7 +1324,7 @@ func TestMemoryRecallAsyncWarmup_WarmPoolCompletesAfterRecallBuildOnStartupAndPu
 
 	var eventsMu sync.Mutex
 	var events []string
-	var warmIndices []*memsrc.RecallIndex
+	var warmIndices []*recallIndexBundle
 	var buildStarts atomic.Int32
 	a.onWarmMemoryPoolDone = func() {
 		idx := a.recallIndex.Load()
@@ -1368,7 +1368,7 @@ func TestMemoryRecallAsyncWarmup_WarmPoolCompletesAfterRecallBuildOnStartupAndPu
 
 	eventsMu.Lock()
 	startupEvents := append([]string(nil), events...)
-	startupWarm := append([]*memsrc.RecallIndex(nil), warmIndices...)
+	startupWarm := append([]*recallIndexBundle(nil), warmIndices...)
 	eventsMu.Unlock()
 	if len(startupWarm) != 1 || startupWarm[0] == nil {
 		t.Fatalf("recall index was not stored before startup warmMemoryPoolForSnapshot completed (events=%v, warm=%d)", startupEvents, len(startupWarm))
@@ -1399,7 +1399,7 @@ func TestMemoryRecallAsyncWarmup_WarmPoolCompletesAfterRecallBuildOnStartupAndPu
 
 	eventsMu.Lock()
 	allEvents := append([]string(nil), events...)
-	allWarm := append([]*memsrc.RecallIndex(nil), warmIndices...)
+	allWarm := append([]*recallIndexBundle(nil), warmIndices...)
 	eventsMu.Unlock()
 	want := []string{"recall_build_start", "warm_done", "recall_build_start", "warm_done"}
 	if len(allEvents) != len(want) {
@@ -1411,7 +1411,7 @@ func TestMemoryRecallAsyncWarmup_WarmPoolCompletesAfterRecallBuildOnStartupAndPu
 		}
 	}
 	if len(allWarm) != 2 || allWarm[1] == nil || allWarm[1] == allWarm[0] {
-		var second *memsrc.RecallIndex
+		var second *recallIndexBundle
 		if len(allWarm) > 1 {
 			second = allWarm[1]
 		}

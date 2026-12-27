@@ -575,7 +575,7 @@ func TestWirePlaceIndexInFlightStaleBuildNeverBackfillsThreeCaches(t *testing.T)
 	idxA.Reconcile(nil)
 	idxB := BuildWirePlaceIndex([]entry.KBProject{{ID: "proj-known", Name: "Known"}, {ID: "proj-late", Name: "Late"}}, nil, nil, nil)
 	v := &poolRoomView{}
-	ck := selfCardWireCacheKey{selfCardHash: "sc-1", wireAppKey: "wa:" + idxA.EffectiveVersion()}
+	ck := selfCardWireCacheKey{selfCardHash: [16]byte{1}, wireAppKey: "wa:" + idxA.EffectiveVersion()}
 	ws, err := v.getOrBuildSelfCardWireStateCtx(context.Background(), ck, idxA, func() *wirePoolState {
 		_ = idxB.Reconcile(idxA) // supersede idxA mid-build while reusing ImpactVersion
 		return &wirePoolState{}
@@ -595,7 +595,7 @@ func TestWirePlaceIndexInFlightStaleBuildNeverBackfillsThreeCaches(t *testing.T)
 //   - derived content (person:fact / person:portrait)
 //   - user-grade exclusion (WireNoSendUnalignedUserExclusion) withdrawal on conflict
 func TestWirePlaceObservedLookupCoversColdLazyDerivedAndUserExclusion(t *testing.T) {
-	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	now := "2026-12-25"
 
 	// Case A: Cold-tier entry + dehydrated lazy historical evidence + derived person:fact
 	//         whose referenced session changes project -> Reconcile MUST invalidate.
@@ -627,7 +627,7 @@ func TestWirePlaceObservedLookupCoversColdLazyDerivedAndUserExclusion(t *testing
 			Evidence: []entry.Evidence{{Source: entry.SrcAgent, Ref: "agents/node-1/sess-person", Day: "2026-12-20", Who: entry.WhoSelf, Role: "user"}},
 		},
 		"e-cold-old": {
-			ID: "e-cold-old", Facet: entry.Work, Grain: entry.Event, Status: entry.Active, Origin: entry.Behavior,
+			ID: "e-cold-old", Facet: entry.Work, Grain: entry.Action, Status: entry.Dormant, Origin: entry.Behavior,
 			Text: "Cold tier historical observation", Count: 1, First: "2025-01-01", Last: "2025-01-01",
 			Scopes:   []entry.Scope{{Kind: "task", Name: "agents/node-1/sess-cold"}},
 			Evidence: []entry.Evidence{{Source: entry.SrcAgent, Ref: "agents/node-1/sess-cold", Day: "2025-01-01", Who: entry.WhoSelf, Role: "user"}},
@@ -637,7 +637,7 @@ func TestWirePlaceObservedLookupCoversColdLazyDerivedAndUserExclusion(t *testing
 		st.Unlock()
 		t.Fatalf("Save: %v", err)
 	}
-	_, _ = st.Retier(time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC))
+	_ = st.Retier("2026-12-25")
 	if _, err := st.MigrateToSplit(store.SplitMigrateOptions{}); err != nil {
 		st.Unlock()
 		t.Fatalf("MigrateToSplit: %v", err)
@@ -652,9 +652,9 @@ func TestWirePlaceObservedLookupCoversColdLazyDerivedAndUserExclusion(t *testing
 	defer serveSt.Close()
 
 	baseSess := map[string]WireSessionPlace{
-		"sess-hist":   {Found: true, Space: "work", Project: "proj-a"},
-		"sess-person": {Found: true, Space: "work", Project: "proj-a"},
-		"sess-cold":   {Found: true, Space: "work", Project: "proj-a"},
+		"sess-hist":   {Found: true, LogicalID: "conv-hist-a", Space: "work", Project: "proj-a"},
+		"sess-person": {Found: true, LogicalID: "conv-person-a", Space: "work", Project: "proj-a"},
+		"sess-cold":   {Found: true, LogicalID: "conv-cold-a", Space: "work", Project: "proj-a"},
 	}
 	projs := serveSt.S.Exits.Projects
 
@@ -664,10 +664,11 @@ func TestWirePlaceObservedLookupCoversColdLazyDerivedAndUserExclusion(t *testing
 		entryID   string
 		taskRef   string
 		mutateKey string
+		wantRoot  string
 	}{
-		{"lazy_historical_evidence", "e-lazy-hist", "agents/node-1/sess-hist", "sess-hist"},
-		{"derived_person_fact", "e-derived-person", "agents/node-1/sess-person", "sess-person"},
-		{"cold_tier_entry", "e-cold-old", "agents/node-1/sess-cold", "sess-cold"},
+		{"lazy_historical_evidence", "e-lazy-hist", "agents/node-1/sess-hist", "sess-hist", "conv-hist-a"},
+		{"derived_person_fact", "e-derived-person", "agents/node-1/sess-person", "sess-person", "conv-person-a"},
+		{"cold_tier_entry", "e-cold-old", "agents/node-1/sess-cold", "sess-cold", "conv-cold-a"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			idx1 := BuildWirePlaceIndex(projs, nil, baseSess, nil)
@@ -675,21 +676,21 @@ func TestWirePlaceObservedLookupCoversColdLazyDerivedAndUserExclusion(t *testing
 			var audit WireApplicabilityAudit
 			res := finalizeAlignedWire(tc.entryID, settle.WireApplicability{
 				Where: settle.WireWhere{
-					Mode:   settle.WireModeOnly,
+					Mode:   settle.WireModeLimited,
 					Places: []settle.WirePlace{{Kind: settle.WirePlaceTask, ID: tc.taskRef}},
 				},
 				Who:  settle.WireWho{Mode: settle.WireModeUnstated},
 				When: settle.WireWhen{Mode: settle.WireModeUnstated},
 			}, nil, false, WireFoldOptions{Now: now, PlaceIndex: idx1}, &audit)
-			if res.NoSend || res.Where == nil || len(res.Where.Places) != 1 || res.Where.Places[0].ID != "proj-a" {
-				t.Fatalf("%s: expected aligned proj-a, got res=%+v", tc.name, res)
+			if res.NoSend || res.Where == nil || len(res.Where.Places) != 1 || res.Where.Places[0].ID != tc.wantRoot {
+				t.Fatalf("%s: expected aligned %s, got res=%+v", tc.name, tc.wantRoot, res)
 			}
 			// Mutate the session's project from proj-a -> proj-b.
 			modSess := make(map[string]WireSessionPlace, len(baseSess))
 			for k, v := range baseSess {
 				modSess[k] = v
 			}
-			modSess[tc.mutateKey] = WireSessionPlace{Found: true, Space: "work", Project: "proj-b"}
+			modSess[tc.mutateKey] = WireSessionPlace{Found: true, LogicalID: tc.wantRoot, Space: "work", Project: "proj-b"}
 			idx2 := BuildWirePlaceIndex(projs, nil, modSess, nil)
 			if !idx2.Reconcile(idx1) {
 				t.Fatalf("%s: changing %s project did not invalidate via Reconcile", tc.name, tc.mutateKey)
@@ -742,31 +743,81 @@ func TestSynthetic25KObservedTrackerMemoryAndKeys(t *testing.T) {
 
 	asOf := "2026-12-25"
 	entries := buildSynthetic25KEntries(asOf, false)
-	projs := make([]entry.KBProject, 0, 20)
-	knownProjs := make([]string, 0, 20)
-	for i := 0; i < 20; i++ {
-		id := fmt.Sprintf("proj-%02d", i)
-		projs = append(projs, entry.KBProject{ID: id, Name: fmt.Sprintf("Project %02d", i)})
+	const (
+		nProj = 200
+		nSess = 500
+		nConv = 500
+	)
+	projs := make([]entry.KBProject, 0, nProj)
+	knownProjs := make([]string, 0, nProj)
+	for i := 0; i < nProj; i++ {
+		id := fmt.Sprintf("proj-%03d", i)
+		projs = append(projs, entry.KBProject{ID: id, Name: fmt.Sprintf("Project %03d", i)})
 		knownProjs = append(knownProjs, id)
 	}
-	convs := make(map[string]WireConversationPlace, 40)
-	for i := 0; i < 40; i++ {
-		convs[fmt.Sprintf("c-%d", i)] = WireConversationPlace{Space: "work", Project: fmt.Sprintf("proj-%02d", i%20)}
+	convs := make(map[string]WireConversationPlace, nConv)
+	sess := make(map[string]WireSessionPlace, nSess)
+	for i := 0; i < nConv; i++ {
+		convs[fmt.Sprintf("conv-%03d", i)] = WireConversationPlace{Space: "work", Project: fmt.Sprintf("proj-%03d", i%nProj)}
 	}
-	i := 0
-	for _, e := range entries {
-		if i%4 == 0 {
-			e.Scopes = []entry.Scope{{Kind: entry.ScopeProject, Name: fmt.Sprintf("proj-%02d", i%20)}}
-		} else if i%4 == 1 {
-			e.Scopes = []entry.Scope{{Kind: "task", Name: fmt.Sprintf("chats/persona-c-%d", i%40)}}
+	for i := 0; i < nSess; i++ {
+		sess[fmt.Sprintf("sess-%03d", i)] = WireSessionPlace{Found: true, LogicalID: fmt.Sprintf("conv-%03d", i%nConv), Space: "work", Project: fmt.Sprintf("proj-%03d", i%nProj)}
+	}
+	for i := 0; i < 25000; i++ {
+		e := entries[fmt.Sprintf("syn-%05d", i)]
+		e.Evidence[0].SessionClass = entry.SessionDirectHuman
+		e.Evidence[0].Authority = entry.AuthDirectSelfStatement
+		switch i % 3 {
+		case 0:
+			pName := fmt.Sprintf("proj-%03d", (i/3)%nProj)
+			e.Evidence[0].Workspace = pName
+			c := entry.NewClaims()
+			if obs, err := entry.NewClaimObs(
+				entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeProject, N: pName}}, Ss: entry.ClaimStated},
+				"", "", e.Evidence[0].Ref, e.Evidence[0].Day, false,
+				[]entry.ClaimCoord{{S: e.Evidence[0].Source, RK: "chat", Ws: pName}},
+			); err == nil && c.Apply(obs) == nil {
+				c.SetSeen(e.Evidence)
+				e.Claims = c
+			}
+		case 1:
+			idxS := (i / 3) % nSess
+			alias := fmt.Sprintf("agent-alias-%03d", idxS)
+			sRef := fmt.Sprintf("agents/node-a/sess-%03d", idxS)
+			e.Evidence[0].Source = entry.SrcAgent
+			e.Evidence[0].Ref = sRef
+			e.Evidence[0].Workspace = alias
+			c := entry.NewClaims()
+			if obs, err := entry.NewClaimObs(
+				entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeProject, N: alias}}, Ss: entry.ClaimStated},
+				"", "", sRef, e.Evidence[0].Day, false,
+				[]entry.ClaimCoord{{S: entry.SrcAgent, RK: "agent", Ws: alias}},
+			); err == nil && c.Apply(obs) == nil {
+				c.SetSeen(e.Evidence)
+				e.Claims = c
+			}
+		case 2:
+			idxC := (i / 3) % nConv
+			alias := fmt.Sprintf("alias-unmapped-%03d", idxC)
+			cRef := fmt.Sprintf("chats/persona-conv-%03d", idxC)
+			e.Evidence[0].Ref = cRef
+			e.Evidence[0].Workspace = alias
+			c := entry.NewClaims()
+			if obs, err := entry.NewClaimObs(
+				entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeProject, N: alias}}, Ss: entry.ClaimStated},
+				"", "", cRef, e.Evidence[0].Day, false,
+				[]entry.ClaimCoord{{S: entry.SrcChat, RK: "chat", Ws: alias}},
+			); err == nil && c.Apply(obs) == nil {
+				c.SetSeen(e.Evidence)
+				e.Claims = c
+			}
 		}
-		i++
 	}
 	st := &store.State{
 		Entries: entries,
 		Exits:   &entry.Exits{Projects: projs},
 	}
-	idx := BuildWirePlaceIndex(projs, nil, nil, convs)
+	idx := BuildWirePlaceIndex(projs, nil, sess, convs)
 	idx.Reconcile(nil)
 	src := synthAppClaimsSource(st, knownProjs, nil, nil)
 
@@ -774,41 +825,56 @@ func TestSynthetic25KObservedTrackerMemoryAndKeys(t *testing.T) {
 	var mBefore runtime.MemStats
 	runtime.ReadMemStats(&mBefore)
 	t0 := time.Now()
-	_, _, err := HubPageWith(st, nil, nil, Params{
-		Contribution:      "enkeep-memory",
-		Limit:             200,
-		ResidentBytes:     ApplicabilityMaxResidentBytes,
-		AsOfDay:           asOf,
-		StandingProfile:   StandingProfileApplicability,
-		UnifiedLine:       true,
-		ClaimsSource:      src,
-		WireApplicability: true,
-		WireSource:        src,
-		WirePlaceIndex:    idx,
-		WireBase:          WireReadingBase{KnownProjects: knownProjs, MainSpaceNames: []string{"main"}},
-	})
-	elapsed := time.Since(t0)
-	if err != nil {
-		t.Fatalf("25K WireApplicability HubPageWith: %v", err)
+	after := ""
+	totalEmitted := 0
+	for {
+		res, _, err := HubPageWith(st, nil, nil, Params{
+			Contribution:      "enkeep-memory",
+			Limit:             500,
+			After:             after,
+			ResidentBytes:     ApplicabilityMaxResidentBytes,
+			AsOfDay:           asOf,
+			StandingProfile:   StandingProfileApplicability,
+			UnifiedLine:       true,
+			ClaimsSource:      src,
+			WireApplicability: true,
+			WireSource:        src,
+			WirePlaceIndex:    idx,
+			WireBase:          WireReadingBase{KnownProjects: knownProjs, MainSpaceNames: []string{"main"}},
+		})
+		if err != nil {
+			t.Fatalf("25K WireApplicability HubPageWith: %v", err)
+		}
+		totalEmitted += len(res.Entries)
+		if !res.HasMore || res.After == "" || totalEmitted >= 25000 {
+			break
+		}
+		after = res.After
 	}
+	elapsed := time.Since(t0)
 	pk, sk, ck := observedKeyCounts(idx)
+	if pk == 0 || sk == 0 || ck == 0 {
+		t.Fatalf("expected non-zero observed tracker counts across all 3 maps on 25K store, got proj=%d sess=%d conv=%d (emitted=%d)", pk, sk, ck, totalEmitted)
+	}
 	// Verify Reconcile cost on unrelated refresh is sub-millisecond and returns false.
-	idxUnrel := BuildWirePlaceIndex(append(projs, entry.KBProject{ID: "proj-unrel", Name: "Unrel"}), nil, nil, convs)
+	idxUnrel := BuildWirePlaceIndex(append(projs, entry.KBProject{ID: "proj-unrel", Name: "Unrel"}), nil, sess, convs)
 	rt0 := time.Now()
 	changed := idxUnrel.Reconcile(idx)
 	reconcileUs := time.Since(rt0).Microseconds()
 	if changed {
 		t.Fatal("unrelated project addition unexpectedly invalidated 25K tracker")
 	}
+	ClearPagePoolCache()
 	runtime.GC()
 	var mAfter runtime.MemStats
 	runtime.ReadMemStats(&mAfter)
-	var heapDelta int64
+	var trackerHeapDelta int64
 	if mAfter.HeapAlloc > mBefore.HeapAlloc {
-		heapDelta = int64(mAfter.HeapAlloc - mBefore.HeapAlloc)
+		trackerHeapDelta = int64(mAfter.HeapAlloc - mBefore.HeapAlloc)
 	}
-	t.Logf("SYNTH25K_TRACKER elapsed_ms=%d reconcile_us=%d tracked_proj=%d tracked_sess=%d tracked_conv=%d total_keys=%d heap_delta_bytes=%d",
-		elapsed.Milliseconds(), reconcileUs, pk, sk, ck, pk+sk+ck, heapDelta)
+	runtime.KeepAlive(idxUnrel)
+	t.Logf("SYNTH25K_TRACKER emitted=%d elapsed_ms=%d reconcile_us=%d tracked_proj=%d tracked_sess=%d tracked_conv=%d total_keys=%d tracker_heap_delta_bytes=%d",
+		totalEmitted, elapsed.Milliseconds(), reconcileUs, pk, sk, ck, pk+sk+ck, trackerHeapDelta)
 }
 
 // TestPoolBuildInFlightInvalidationDoesNotBackfill verifies that an in-flight

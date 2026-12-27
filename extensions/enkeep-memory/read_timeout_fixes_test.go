@@ -110,30 +110,42 @@ func TestWirePlaceImpactInvalidationAndNewEntryReadsLatestCoords(t *testing.T) {
 			Text: fmt.Sprintf("Synthetic filler entry %03d", i), First: "2026-12-01", Last: "2026-12-25",
 		}
 	}
-	st.S.Entries["e-alpha"] = &entry.Entry{
-		ID: "e-alpha", Facet: entry.Work, Grain: entry.Class, Status: entry.Stable, Count: 3,
-		Text:  "Keep alpha build steps green",
-		First: "2026-12-01", Last: "2026-12-25",
-		Scopes: []entry.Scope{{Kind: entry.ScopeProject, Name: "proj-alpha"}},
-		Evidence: []entry.Evidence{
+	mkEntryWithClaim := func(id, text string, sc entry.ClaimScope, evs []entry.Evidence) *entry.Entry {
+		for i := range evs {
+			evs[i].SessionClass = entry.SessionDirectHuman
+			evs[i].Authority = entry.AuthDirectSelfStatement
+		}
+		e := &entry.Entry{
+			ID: id, Facet: entry.Work, Grain: entry.Class, Status: entry.Stable, Count: 10,
+			Text: text, First: "2026-12-01", Last: "2026-12-25",
+			Scopes:   []entry.Scope{{Kind: sc.K, Name: sc.N}},
+			Evidence: evs,
+		}
+		c := entry.NewClaims()
+		if obs, err := entry.NewClaimObs(
+			entry.ClaimKey{Sc: []entry.ClaimScope{sc}, Ss: entry.ClaimStated},
+			"", "", evs[0].Ref, evs[0].Day, false,
+			[]entry.ClaimCoord{{S: evs[0].Source, RK: "chat", Ws: evs[0].Workspace}},
+		); err == nil && c.Apply(obs) == nil {
+			c.SetSeen(evs)
+			e.Claims = c
+		}
+		return e
+	}
+	st.S.Entries["e-alpha"] = mkEntryWithClaim("e-alpha", "Keep alpha build steps green",
+		entry.ClaimScope{K: entry.ScopeProject, N: "proj-alpha"},
+		[]entry.Evidence{
 			{Source: entry.SrcAgent, Ref: "agents/host-a/sess-alpha", Day: "2026-12-24"},
 			{Source: entry.SrcChat, Ref: "chats/persona-conv-alpha", Day: "2026-12-25"},
-		},
-	}
-	st.S.Entries["e-alpha-sess"] = &entry.Entry{
-		ID: "e-alpha-sess", Facet: entry.Work, Grain: entry.Class, Status: entry.Stable, Count: 3,
-		Text:     "Keep alpha session rules aligned",
-		First:    "2026-12-01", Last: "2026-12-25",
-		Scopes:   []entry.Scope{{Kind: "task", Name: "agents/host-a/sess-alpha"}},
-		Evidence: []entry.Evidence{{Source: entry.SrcAgent, Ref: "agents/host-a/sess-alpha", Day: "2026-12-24"}},
-	}
-	st.S.Entries["e-alpha-conv"] = &entry.Entry{
-		ID: "e-alpha-conv", Facet: entry.Work, Grain: entry.Class, Status: entry.Stable, Count: 3,
-		Text:     "Keep alpha conversation rules aligned",
-		First:    "2026-12-01", Last: "2026-12-25",
-		Scopes:   []entry.Scope{{Kind: "task", Name: "chats/persona-conv-alpha"}},
-		Evidence: []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/persona-conv-alpha", Day: "2026-12-25"}},
-	}
+		})
+	// Project alias unmapped in KB -> resolves via agent evidence -> lookupSession("sess-alpha").
+	st.S.Entries["e-alpha-sess"] = mkEntryWithClaim("e-alpha-sess", "Keep alpha session rules aligned",
+		entry.ClaimScope{K: entry.ScopeProject, N: "alpha-sess-alias"},
+		[]entry.Evidence{{Source: entry.SrcAgent, Ref: "agents/host-a/sess-alpha", Day: "2026-12-24", Workspace: "alpha-sess-alias"}})
+	// Project alias unmapped in KB -> resolves via evidence chats/persona-conv-alpha -> lookupConversation("conv-alpha").
+	st.S.Entries["e-alpha-conv"] = mkEntryWithClaim("e-alpha-conv", "Keep alpha conversation rules aligned",
+		entry.ClaimScope{K: entry.ScopeProject, N: "alpha-local-alias"},
+		[]entry.Evidence{{Source: entry.SrcChat, Ref: "chats/persona-conv-alpha", Day: "2026-12-25", Workspace: "alpha-local-alias"}})
 	a.openWirePlaces(dir, st.S)
 	a.c.Publish()
 	st.Unlock()
@@ -457,7 +469,7 @@ func TestAllFiveWithdrawalEntriesImmediateZeroLeakAndNoInFlightBackfill(t *testi
 	pt.Day = day
 	pt.GeneratedAt = day + "T08:00:00Z"
 	pt.Sections = []portrait.DimensionSection{{
-		Dimension: "work_method", Group: "general",
+		Dimension: entry.PortraitDimThinkingDecision, Group: "general",
 		Claims: []portrait.PortraitClaim{{
 			ID: "pc-reject", Text: "WITHDRAWN_PORTRAIT_CLAIM", SourceKind: portrait.SourceSelfStatement, Status: entry.PortraitStatusConfirmed,
 		}},
@@ -468,7 +480,7 @@ func TestAllFiveWithdrawalEntriesImmediateZeroLeakAndNoInFlightBackfill(t *testi
 	a.setPortrait(pt)
 	a.invalidateMemoryCaches("curate")
 
-	readAll := func() ([]wire.MemoryEntry, string) {
+	readAll := func() ([]memsrc.Entry, string) {
 		res, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 200, AsOfDay: day, ResidentBytes: 8192})
 		if err != nil {
 			t.Fatalf("memoryPage: %v", err)
@@ -545,7 +557,7 @@ func TestAllFiveWithdrawalEntriesImmediateZeroLeakAndNoInFlightBackfill(t *testi
 
 	// 3b. sensitive category addition -> immediate read reflects sensitive category.
 	st.Lock()
-	st.S.Entries["w-sens"].Sensitive = "health"
+	st.S.Entries["w-sens"].Categories = append(st.S.Entries["w-sens"].Categories, entry.Category{Name: "health", By: entry.ByUser})
 	_ = st.Save()
 	a.c.Publish()
 	st.Unlock()
@@ -597,40 +609,55 @@ func TestAllFiveWithdrawalEntriesImmediateZeroLeakAndNoInFlightBackfill(t *testi
 	}
 
 	// 6. End-to-end in-flight backfill protection via app.invalidateMemoryCaches (guards ClearPagePoolCache call).
-	memsrc.ClearPagePoolCache()
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	var once sync.Once
-	restore := memsrc.SetStandingBuildHooksForTest(func() {
-		once.Do(func() {
-			close(entered)
-			<-release
-		})
-	}, nil)
-	defer restore()
+	// Run on an isolated app so prior v4Action warmMemoryPoolAsync goroutines cannot race with PagePoolCacheStats.
+	t.Run("inflight_invalidate_no_backfill", func(t *testing.T) {
+		a2, st2 := toolApp(t)
+		st2.S.Entries = map[string]*entry.Entry{
+			"w-inf": {
+				ID: "w-inf", Facet: entry.Work, Grain: entry.Class, Status: entry.Stable, Origin: entry.Behavior,
+				Text: "INFLIGHT_TARGET_ENTRY", Count: 5, First: "2026-12-01", Last: day,
+			},
+		}
+		a2.c.Live = &curate.Live{}
+		st2.Lock()
+		a2.c.Publish()
+		st2.Unlock()
 
-	inFlightErr := make(chan error, 1)
-	go func() {
-		_, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 200, AsOfDay: day, ResidentBytes: 8192})
-		inFlightErr <- err
-	}()
-	select {
-	case <-entered:
-	case <-time.After(3 * time.Second):
+		memsrc.ClearPagePoolCache()
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		restore := memsrc.SetStandingBuildHooksForTest(func() {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		}, nil)
+		defer restore()
+
+		inFlightErr := make(chan error, 1)
+		go func() {
+			_, _, err := a2.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 200, AsOfDay: day, ResidentBytes: 8192})
+			inFlightErr <- err
+		}()
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			close(release)
+			t.Fatal("in-flight memoryPage did not reach standing build hook")
+		}
+		a2.invalidateMemoryCaches("rule_update")
 		close(release)
-		t.Fatal("in-flight memoryPage did not reach standing build hook")
-	}
-	a.invalidateMemoryCaches("rule_update")
-	close(release)
-	if err := <-inFlightErr; err != nil {
-		t.Fatalf("in-flight memoryPage error: %v", err)
-	}
-	_, _, baseBefore := memsrc.PagePoolCacheStats()
-	if _, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 200, AsOfDay: day, ResidentBytes: 8192}); err != nil {
-		t.Fatalf("post-invalidation memoryPage error: %v", err)
-	}
-	_, _, baseAfter := memsrc.PagePoolCacheStats()
-	if baseAfter != baseBefore+1 {
-		t.Fatalf("in-flight build backfilled pagePoolCache across invalidateMemoryCaches: base builds %d -> %d, want +1", baseBefore, baseAfter)
-	}
+		if err := <-inFlightErr; err != nil {
+			t.Fatalf("in-flight memoryPage error: %v", err)
+		}
+		_, _, baseBefore := memsrc.PagePoolCacheStats()
+		if _, _, err := a2.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 200, AsOfDay: day, ResidentBytes: 8192}); err != nil {
+			t.Fatalf("post-invalidation memoryPage error: %v", err)
+		}
+		_, _, baseAfter := memsrc.PagePoolCacheStats()
+		if baseAfter != baseBefore+1 {
+			t.Fatalf("in-flight build backfilled pagePoolCache across invalidateMemoryCaches: base builds %d -> %d, want +1", baseBefore, baseAfter)
+		}
+	})
 }
