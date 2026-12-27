@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/extensions/lark/syncjob"
 	"github.com/nwverse/persona/server/extensions/lark/syncread"
 	"github.com/nwverse/persona/server/extensions/lark/syncread/syncreadtest"
+	"github.com/nwverse/persona/server/extensions/lark/syncrun"
 	"github.com/nwverse/persona/server/extensions/lark/syncstore"
 	"github.com/nwverse/persona/server/extensions/lark/syncstore/syncstoretest"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -613,15 +614,17 @@ func TestALostGrantShowsBesideTheExtension(t *testing.T) {
 	if err := h.svc.HandOver(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	h.edit(func(b *syncBinding) { b.Health, b.LastError = larksyncwire.HealthNeedsReauth, "gone" })
+	h.edit(func(b *syncBinding) {
+		b.Health, b.LastError = larksyncwire.HealthNeedsReauth, syncrun.NewFailure("gone")
+	})
 	p.clk.Advance(20 * time.Minute)
 	h.look()
-	if b := h.binding(t, h.key); b.Health != larksyncwire.HealthNeedsReauth || b.LastError != "gone" {
+	if b := h.binding(t, h.key); b.Health != larksyncwire.HealthNeedsReauth || b.LastError.Detail != "gone" {
 		t.Fatalf("%s %q", b.Health, b.LastError)
 	}
 	h.edit(func(b *syncBinding) {
 		b.AuthorizedAt = p.clk.Now()
-		b.Health, b.LastError = larksyncwire.HealthOK, ""
+		b.Health, b.LastError = larksyncwire.HealthOK, syncrun.NewFailure("")
 		b.NextRunAt = p.clk.Now()
 	})
 	ran := h.binding(t, h.key).LastRunAt
