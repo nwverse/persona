@@ -272,6 +272,14 @@ describe("saved conversation links read the Core task domain (#34745)", () => {
 });
 
 it("reads legacy history only on demand and pins the owner on every page", async () => {
+  let reachEnd: (() => void) | undefined;
+  vi.stubGlobal("IntersectionObserver", class {
+    constructor(private callback: IntersectionObserverCallback) {}
+    observe(target: Element) {
+      if (target.tagName === "LI") reachEnd = () => this.callback([{ target, isIntersecting: true } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
+    }
+    disconnect() {}
+  });
   const pages: string[] = [];
   fetchFor((url, manager) => {
     if (url === "/api/v1/tasks/revision") return Response.json({ code: "tasks_contracts_unavailable" }, { status: 409 });
@@ -287,8 +295,8 @@ it("reads legacy history only on demand and pins the owner on every page", async
   await mount("/todos?manager=older");
   expect(pages).toEqual([""]);
   expect(host.textContent).toContain("Newest row");
-  const more = Array.from(host.querySelectorAll("button")).find((button) => button.textContent === t("tasks-core.load_more"));
-  await act(async () => more!.click());
+  expect(reachEnd).toBeDefined();
+  await act(async () => { reachEnd?.(); reachEnd?.(); });
   await settle();
   expect(pages).toEqual(["", "more+1"]);
   expect(host.textContent).toContain("Older row");

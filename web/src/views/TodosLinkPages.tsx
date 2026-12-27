@@ -1,4 +1,4 @@
-import { Suspense, useCallback, useMemo, useRef, useState, type ReactNode } from "react";
+import { Suspense, useCallback, useMemo, useRef, useState, useEffect, type ReactNode } from "react";
 import { useExternalRead } from "../features/external-sources/useExternalRead";
 import { resolveTargetTasksCapability, type TargetTasksCapability } from "../features/tasks/target-capability";
 import { isTaskConversationUnavailableError, isTasksContractsUnavailableError } from "../features/tasks/errors";
@@ -176,6 +176,39 @@ function useTodoLinkRows({ route, manager, relatedRead }: { route: TasksRoute | 
   }, [manager, conversation, direction, calendar, relatedRead, contracts, entry?.online, entry?.tasks_conversation_filter_v1]);
 }
 
+function useLinkHistory(list: ReturnType<typeof useExternalRead<LinkPageData>>) {
+  // Keep continuations bound to their first page. A route, owner or capability
+  // change invalidates the old chain, even if an in-flight response arrives late.
+  const [tail, setTail] = useState<{ first: LinkPageData; page: LinkPageData }>();
+  const first = list.data;
+  const current = tail && tail.first === first ? tail.page : first;
+  const boundary = useRef<HTMLLIElement>(null);
+  const [failed, setFailed] = useState<{ first: LinkPageData; error: unknown }>();
+  useEffect(() => {
+    const more = current?.more;
+    if (!first || !current || !more || !boundary.current) return;
+    const controller = new AbortController();
+    let started = false;
+    const load = () => {
+      if (started || controller.signal.aborted) return;
+      started = true;
+      void more(controller.signal).then((page) => {
+        if (!controller.signal.aborted) setTail({ first, page: { rows: [...current.rows, ...page.rows], more: page.more } });
+      }, (error: unknown) => {
+        if (!controller.signal.aborted) setFailed({ first, error });
+      });
+    };
+    const observer = typeof IntersectionObserver === "undefined" ? null : new IntersectionObserver((entries) => {
+      if (entries.some((item) => item.isIntersecting)) load();
+    }, { root: boundary.current.parentElement });
+    if (observer) observer.observe(boundary.current);
+    else load();
+    return () => { observer?.disconnect(); controller.abort(); };
+  }, [first, current]);
+  const error = list.error ?? (failed?.first === first ? failed?.error : undefined);
+  return { current, boundary, list: { ...list, error } };
+}
+
 /** Core's flat task list has no conversation filter on older Managers. On a capable one the saved conversation page
  *  reads it directly (#34745); otherwise the existing scoped Manager projection is used: a conversation's address
  *  draws it as a page of its own (#32798), on a Manager without Core Tasks too (read only), and the other saved links
@@ -192,14 +225,14 @@ function TodoLinkList({ route, manager, onToggleSidebar }: SidebarProps & { rout
     return readRows(signal);
   }, [readRows]);
   const reread = useCallback(async (signal: AbortSignal) => (await read(signal)).rows, [read]);
-  const list = useExternalRead(read);
+  const { current, boundary, list } = useLinkHistory(useExternalRead(read));
   if (list.loading) return <PageLoading />;
   if (list.error) {
     const failure = resolveTargetTasksCapability({ roster, linkManager: manager, readError: list.error }).status;
     return <TodosLinkNotice status={todosLinkFailure(failure)} retry={list.retry} onToggleSidebar={onToggleSidebar} />;
   }
   const calendar = route.name === "todos" && route.view === "calendar";
-  const rows = list.data?.rows ?? [];
+  const rows = current?.rows ?? [];
   if (conversation && !calendar) {
     return (
       <Suspense fallback={<PageLoading />}>
@@ -211,41 +244,24 @@ function TodoLinkList({ route, manager, onToggleSidebar }: SidebarProps & { rout
   return (
     <LinkPage title={t(route.name === "todos" ? "sidebar.nav_todos" : "sidebar.nav_tasks")} onToggleSidebar={onToggleSidebar}>
       {route.name === "todos" && <p className="px-4 pb-2 text-meta text-ink-3">{t("todos-split.legacy_readonly")}</p>}
-      {visible.length || list.data?.more ? (
+      {visible.length ? (
         <ul className="w-full max-w-3xl self-center overflow-y-auto px-4">
-          <LinkRows route={route} manager={manager} page={{ rows: visible, more: list.data?.more }} />
+          {visible.map((row, index) => {
+            const link = { ...route, id: row.id, manager };
+            return (
+              <li ref={index === visible.length - 1 ? boundary : undefined} key={row.id} className="border-b border-line">
+                <a href={href(link)} onClick={(e) => onLinkClick(e, link)}
+                  className="touch-hit flex items-center gap-2 rounded-control px-2 text-sm text-ink hover:bg-hover">
+                  <span className="min-w-0 break-words">{row.title}</span>
+                  {row.done_at && <span className="shrink-0 text-meta text-ink-3">{t("tasks-core.filter_done")}</span>}
+                </a>
+              </li>
+            );
+          })}
         </ul>
       ) : <Empty icon="target" title={t("todos.empty_title")} />}
     </LinkPage>
   );
-}
-
-function LinkRows({ route, manager, page }: { route: TasksRoute | TodosRoute; manager: string; page: LinkPageData }) {
-  const [requested, setRequested] = useState<LinkPageData["more"]>();
-  const next = useExternalRead(requested && requested === page.more ? requested : null);
-  return <>
-    {page.rows.map((row) => {
-      const link = { ...route, id: row.id, manager };
-      return (
-        <li key={row.id} className="border-b border-line">
-          <a href={href(link)} onClick={(e) => onLinkClick(e, link)}
-            className="touch-hit flex items-center gap-2 rounded-control px-2 text-sm text-ink hover:bg-hover">
-            <span className="min-w-0 break-words">{row.title}</span>
-            {row.done_at && <span className="shrink-0 text-meta text-ink-3">{t("tasks-core.filter_done")}</span>}
-          </a>
-        </li>
-      );
-    })}
-    {next.data ? <LinkRows route={route} manager={manager} page={next.data} /> : page.more && (
-      <li>
-        {next.error != null && <span role="alert">{t("tasks-core.load_more_failed")}</span>}
-        <Button className="touch-hit" disabled={next.loading}
-          onClick={() => next.error != null ? next.retry() : setRequested(() => page.more)}>
-          {t(next.error != null ? "tasks-core.retry" : "tasks-core.load_more")}
-        </Button>
-      </li>
-    )}
-  </>;
 }
 
 function rowsInCalendar(rows: Todo[], route: TodosRoute) {
