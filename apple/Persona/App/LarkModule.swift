@@ -99,7 +99,8 @@ struct MissingExtensionInstallHost: View {
         MissingExtensionInstallRoute.destination(
             extensionID: extensionID,
             features: model.hubFeatures,
-            catalog: catalog
+            catalog: catalog,
+            manager: manager
         )
     }
 
@@ -112,8 +113,10 @@ struct MissingExtensionInstallHost: View {
                 .themedPage()
                 .detailTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
-            } else if case .marketExtension(let market, let id) = destination {
-                MarketExtensionDetailView(market: market, id: id)
+            } else if case .marketExtension(let market, let id, let targetManager) = destination {
+                MarketExtensionDetailView(market: market, id: id, manager: targetManager)
+            } else if case .pluginMarketFor(let targetManager) = destination {
+                ExtensionMarketView(manager: targetManager)
             } else if case .pluginMarket = destination {
                 ExtensionMarketView()
             } else {
@@ -128,11 +131,13 @@ struct MissingExtensionInstallHost: View {
                 .navigationBarTitleDisplayMode(.inline)
             }
         }
-        .task(id: extensionID) {
+        .task(id: "\(extensionID)|\(manager ?? "")") {
             loaded = false
             defer { loaded = true }
-            guard model.hubFeatures.hasExtensionFeature("manager"),
-                  let api = model.api?.manager(manager) else { return }
+            guard model.hubFeatures.hasExtensionFeature("manager") else { return }
+            let trimmed = manager?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let api = trimmed?.isEmpty == false ? model.api?.manager(trimmed) : model.api?.currentAssistantSettings()
+            guard let api else { return }
             catalog = try? await api.pluginCatalog(query: extensionID)
         }
     }

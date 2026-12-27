@@ -1,5 +1,9 @@
 import { SelectiveBackgroundUnreadRow } from './PhoneAgentSettingsPage';
-import { findOfficialMarketInstallEntry, hasExtensionManagerFeature } from '../core/HubModules';
+import {
+  findOfficialMarketInstallEntry,
+  hasExtensionManagerFeature,
+  resolveConnectorDetailOutcome
+} from '../core/HubModules';
 import { pendingModelNote } from '../core/QueuedModelChange';
 import { DeviceMark } from '../design/DeviceMark';
 import type { MachinePlatform } from '../models/DeviceIdentity';
@@ -193,6 +197,7 @@ export struct SettingsPage {
   @Event onExitDemo: () => void = () => {};
   @Local management: ManagementModel = new ManagementModel();
   @Local missingConnectorCatalogFor: string = '';
+  @Local connectorsListLoaded: boolean = false;
   @Local extensionConfigFieldsBindings: BoundRow<ManagementInput>[] = [];
   @Local extensionSecretFieldsBindings: BoundRow<ManagementInput>[] = [];
   @Local authFieldsBindings: BoundRow<ManagementInput>[] = [];
@@ -335,6 +340,7 @@ export struct SettingsPage {
     const current = (): boolean => this.mounted && this.active && this.page === page && this.model === owner && revision === this.machineRevision && owner.owns(generation, scope);
     this.management.setAdmission(current);
     this.missingConnectorCatalogFor = '';
+    this.connectorsListLoaded = false;
     const row = new ManagementRow(target.id, target.title, target.detail, target.data());
     if (page === 'channel_detail' && !this.channelAllowed(row.id) ||
         page === 'connector_detail' && !this.connectorAllowed(row.id)) {
@@ -342,9 +348,6 @@ export struct SettingsPage {
       this.management.channelDetail = {};
       this.management.error = '';
       this.management.loading = false;
-      if (page === 'connector_detail' && hasExtensionManagerFeature(owner.features)) {
-        await this.openMissingConnectorCatalogInPlace(owner, row.id, current);
-      }
       return;
     }
     await this.management.load(this.basePage(), owner, page==='model_purpose' ? target.id : ''); if (!current()) return;
@@ -358,16 +361,26 @@ export struct SettingsPage {
       }
     }
     else if (page === 'connector_detail') {
+      this.connectorsListLoaded = !this.management.error;
       this.management.openConnector(row);
-      if (!this.selectedConnector() && hasExtensionManagerFeature(owner.features)) {
+      const outcome = resolveConnectorDetailOutcome({
+        allowed: this.connectorAllowed(row.id),
+        loading: this.management.loading,
+        error: this.management.error,
+        loaded: this.connectorsListLoaded,
+        found: !!this.selectedConnector()
+      });
+      if (outcome === 'not_installed' && hasExtensionManagerFeature(owner.features)) {
         await this.openMissingConnectorCatalogInPlace(owner, row.id, current);
         return;
       }
-      const norm = row.id.trim().toLowerCase();
-      if (norm === 'mail' || norm.startsWith('mail:')) {
-        void this.loadMailSettings(owner);
-      } else if (['feishu', 'feishu_bot', 'feishu-bot', 'lark_bot', 'larksync'].includes(norm)) {
-        void this.loadFeishuConnectorSettings(owner);
+      if (outcome === 'ready') {
+        const norm = row.id.trim().toLowerCase();
+        if (norm === 'mail' || norm.startsWith('mail:')) {
+          void this.loadMailSettings(owner);
+        } else if (['feishu', 'feishu_bot', 'feishu-bot', 'lark_bot', 'larksync'].includes(norm)) {
+          void this.loadFeishuConnectorSettings(owner);
+        }
       }
     }
     else if (page === 'channel_detail') await this.management.openChannel(owner, row);
@@ -3410,7 +3423,21 @@ export struct SettingsPage {
   }
   @Builder connectorDetailPage() {
     List() {
-      if (!this.connectorAllowed(this.management.selectedId) || (!this.management.loading && !this.selectedConnector())) {
+      if (!this.connectorAllowed(this.management.selectedId)) {
+        ListItem() {
+          Text(tr('read_only'))
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor($r('sys.color.font_secondary')).padding(Tokens.inset)
+        }
+      } else if (resolveConnectorDetailOutcome({
+        allowed: true,
+        loading: this.management.loading,
+        error: this.management.error,
+        loaded: this.connectorsListLoaded,
+        found: !!this.selectedConnector()
+      }) === 'not_installed') {
         ListItem() {
           Column({ space: Tokens.spaceM }) {
             Text(tr('connector_not_installed_hint'))
