@@ -19,7 +19,7 @@ func TestMemoryScenePreservesPoolMetadata(t *testing.T) {
 	pool := memoryapp.CachedPool([]memoryapp.Entry{{}}, false, []string{"pool"}, 4096, map[string]int{"old": 2}, nil)
 	r := &kbtoolstest.SceneReader{Scene: []extmgr.MemorySourceRead{{Err: context.DeadlineExceeded}}}
 	read := func() memoryapp.Merged {
-		return kbtools.ReadScene(t.Context(), r, memoryapp.Scene{}.WithCallerScene(wire.MemoryCallerSceneOwnerMain), true, pool)
+		return kbtools.ReadScene(t.Context(), r, (memoryapp.Scene{}).WithCallerScene(wire.MemoryCallerSceneOwnerMain), true, pool)
 	}
 	if b := read(); b.Tagged() || b.Budget() != 4096 || !slices.Equal(b.Names(), pool.Names()) || b.Drops()["old"] != 2 || len(b.Entries()) != len(pool.Entries()) {
 		t.Fatal(b)
@@ -54,8 +54,12 @@ func TestSceneQueryPrivacyBeforeDispatch(t *testing.T) {
 
 func TestLegacyScenePrivacy(t *testing.T) {
 	r := &kbtoolstest.SceneReader{}
-	pool := memoryapp.CachedPool([]memoryapp.Entry{{}}, true, nil, 0, nil, nil)
-	scene := memoryapp.NewScene("studio", "", nil, "")
+	entry, ok, _ := memoryapp.FromWire(wire.MemoryEntry{ID: "local", Text: "Check the work plan", Domain: "work", Status: "active"})
+	if !ok {
+		t.Fatal("invalid fixture")
+	}
+	pool := memoryapp.CachedPool([]memoryapp.Entry{entry}, true, nil, 0, nil, nil)
+	scene := memoryapp.NewScene("studio", "work", nil, "")
 	for _, auto := range []bool{false, true} {
 		for _, q := range []string{"my API key", "medical diagnosis", "<context>"} {
 			if len(kbtools.ReadScene(t.Context(), r, scene.WithQuery(q), auto, pool).Entries()) != 1 {
@@ -117,6 +121,29 @@ func TestSceneLostGrantDropsPool(t *testing.T) {
 	pool := memoryapp.CachedPool([]memoryapp.Entry{{}}, true, nil, 42, nil, nil)
 	if got := kbtools.ReadScene(t.Context(), r, memoryapp.Scene{}.WithQuery("delivery"), true, pool); len(got.Entries()) != 0 {
 		t.Fatal("retained pool after explicit revocation")
+	}
+}
+
+func TestSceneFiltersSensitiveLiveAndCachedEntries(t *testing.T) {
+	private := wire.MemoryEntry{ID: "scoped", Text: "Sample personal note", Domain: "life", Status: "active"}
+	entries, _, _, _ := memoryapp.BatchOf([]wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{private}}})
+	if len(entries) != 1 {
+		t.Fatal("invalid fixture")
+	}
+	pool := memoryapp.CachedPool(entries, true, nil, 0, nil, nil)
+	reader := &kbtoolstest.SceneReader{}
+	scene := (memoryapp.Scene{}).WithCallerScene(wire.MemoryCallerSceneDevAgentHandoff)
+	if len(kbtools.ReadScene(t.Context(), reader, scene, true, pool).Entries()) != 0 {
+		t.Error("personal cache disclosed")
+	}
+	reader.Scene = []extmgr.MemorySourceRead{{Extension: "sample", Pages: []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{private}}}}}
+	for _, cache := range []memoryapp.Merged{{}, pool} {
+		if len(kbtools.ReadScene(t.Context(), reader, scene, true, cache).Entries()) != 0 {
+			t.Error("personal result disclosed")
+		}
+	}
+	if len(kbtools.ReadScene(t.Context(), reader, scene.WithCallerScene(wire.MemoryCallerSceneOwnerMain), true, pool).Entries()) != 1 {
+		t.Error("owner result lost")
 	}
 }
 

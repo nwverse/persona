@@ -43,6 +43,8 @@ const (
 	delivery
 	readReceipt
 	runtimeState
+	browser
+	webPage
 )
 
 var unboundPattern = lazyre.New(`(?i)无项目|(?:没[有]?|未|不|无|尚未)绑定|项目(?:名)?为空|未指定项目|unbound|without (?:a )?(?:bound )?project|no project`) // i18n-ignore: query vocabulary
@@ -51,6 +53,8 @@ var facetPatterns = []struct {
 	facet uint32
 	re    *lazyre.Regexp
 }{
+	{browser, lazyre.New(`(?i)浏览器|\bbrowser\b`)},                                    // i18n-ignore: query vocabulary
+	{webPage, lazyre.New(`(?i)网页|页面|原型|\bweb\b|\bprototype\b`)},                     // i18n-ignore: query vocabulary
 	{workspace, lazyre.New(`(?i)工作区|工作树|目录|worktree|workspace|directory`)},          // i18n-ignore: query vocabulary
 	{modification, lazyre.New(`(?i)只读|读写|写入|写文件|改文件|修改|改动|read.only|modify|write`)}, // i18n-ignore: query vocabulary
 	{inspection, lazyre.New(`(?i)复核|审查|审阅|评审|review|inspect`)},                      // i18n-ignore: query vocabulary
@@ -183,10 +187,17 @@ func preferCoverage(rows []Entry, coverage map[string]factCoverage) {
 	}
 }
 
+var draftChange = lazyre.New(`(?i)草稿|\bdraft\b`)                   // i18n-ignore: query vocabulary
+var reviewTransition = lazyre.New(`(?i)合并|转正|\b(?:ready|merge)\b`) // i18n-ignore: query vocabulary
+
+func draftTransition(text string) bool {
+	return draftChange.MatchString(text) && reviewTransition.MatchString(text)
+}
+
 var clausePunctuation = strings.NewReplacer(",", " ", ".", " ", "!", " ", "?", " ")
 
 func (q evidenceFacets) allowsRule(overlap evidenceFacets) bool {
-	return overlap.has(workspace|modification) || overlap.has(workspace|inspection) ||
+	return overlap.has(browser|webPage) || overlap.has(workspace|modification) || overlap.has(workspace|inspection) ||
 		overlap.has(reporting|language) || overlap.has(testScope|testBreadth) ||
 		q.has(waiting) && q.mask&(approval|polling) != 0 && overlap.has(waiting)
 }

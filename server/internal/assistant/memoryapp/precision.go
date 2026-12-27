@@ -202,7 +202,7 @@ func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 			corroborated := decision && len(seen) > 0 && len(matched) >= max(4, (len(allTerms)+4)/5)
 			supported := overlap.has(delivery|readReceipt) || overlap.has(deployment|runtimeState) ||
 				overlap.has(theme|screenshot) || overlap.has(role|shared) || overlap.has(role|private) || overlap.has(unbound|role) || overlap.has(waiting|polling) || overlap.has(language|reporting)
-			if rule && !requested.allowsRule(overlap) {
+			if rule && !requested.allowsRule(overlap) && !(draftTransition(query) && draftTransition(text)) {
 				continue
 			}
 			if len(seen) < max(2, (len(terms)+4)/5) && !corroborated && !supported && !rule {

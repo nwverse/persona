@@ -49,12 +49,17 @@ func CachedPool(entries []Entry, tagged bool, names []string, budget int, drops 
 
 func (m Merged) Generation() *uint64 { return m.generation }
 
+// ForScene restricts a detached view without changing the cached source pool.
+func (m Merged) ForScene(scene Scene) Merged {
+	m.entries = scene.FilterEntries(m.entries)
+	return m
+}
+
 // WithPool never upgrades the trust of an untagged pool.
-func (m Merged) WithPool(scene Scene, pool Merged, generation uint64) Merged {
+func (m Merged) WithPool(pool Merged, generation uint64, scene Scene) Merged {
 	m.generation = &generation
 	if pool.entries == nil && pool.names == nil && pool.drops == nil && pool.standingBytes == 0 {
-		m.entries = scene.FilterEntries(m.entries)
-		return m
+		return m.ForScene(scene)
 	}
 	m.tagged = m.tagged && pool.tagged
 	m.entries = scene.Combine(m.entries, pool.entries)
