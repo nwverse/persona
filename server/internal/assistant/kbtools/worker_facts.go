@@ -129,7 +129,7 @@ func (c *Component) sharedFacts(ctx context.Context, e *kb.Engine, query, projec
 	if project != "" {
 		params.Projects = []string{project}
 	}
-	merged, ok := recallSharedPrimary(ctx, reader, params)
+	merged, ok := recallPrimaryFacts(ctx, reader, params, false)
 	if !ok {
 		return nil, false
 	}
