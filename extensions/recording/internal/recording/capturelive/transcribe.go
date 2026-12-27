@@ -68,6 +68,11 @@ type liveMark struct {
 	downAt   time.Time // since when nobody who brings audio is attached
 	noWait   bool      // the phone's text is wanted at once: a fatal error, or no live audio will come
 	fallback bool      // the phone's text fills the live log
+
+	// gone is set once the recording was deleted or trimmed: no service gets its
+	// audio. Each deletion has a pointer of its own, so that who found the recording
+	// there takes off only the mark it knew before it looked, not a later one.
+	gone *time.Time
 }
 
 // LiveTranscriber runs one duplex real-time transcription session for a
@@ -114,6 +119,10 @@ type LiveTranscriber struct {
 	doneOnce sync.Once
 }
 
+// transcribeLock and a recording's id name the lock that is held while a frame
+// of it is given to its job, and while the job is opened for it.
+const transcribeLock = "transcribe:"
+
 // startLiveRun returns the recording's shared live run, opening one from sample
 // from when there is none and one may be opened now. Phone and Lark audio entry
 // points therefore cannot dial duplicate providers for the same recording. The
@@ -149,6 +158,12 @@ func (s *Service) startLiveRun(ctx context.Context, id string, from int64) (*Liv
 	defer opened()
 	now := s.now()
 	sess, err := s.transcriber.Dial(ctx)
+	if s.liveMarkOf(id).gone != nil {
+		if err == nil {
+			_ = sess.Close()
+		}
+		return nil, errLiveWaits
+	}
 	if err != nil {
 		s.unreachable(id, now)
 		return nil, wrapWireError(502, codeUnavailable, "transcription dial failed", err)
@@ -166,6 +181,10 @@ func (s *Service) startLiveRun(ctx context.Context, id string, from int64) (*Liv
 	s.liveMu.Unlock()
 
 	go lt.readLoop(runCtx)
+	if s.liveMarkOf(id).gone != nil { // DropLiveTranscription marks first: it closes this run, or it is seen here
+		_ = lt.Close()
+		return nil, errLiveWaits
+	}
 	return lt, nil
 }
 
@@ -268,7 +287,7 @@ func (s *Service) fallbackDue(id string, now time.Time, attached bool) bool {
 	}
 	s.liveMarks[id] = m
 	stands := func(since time.Time) bool { return !since.IsZero() && now.Sub(since) >= liveFallbackAfter }
-	return !m.fallback && (m.noWait || stands(m.failedAt) || stands(m.downAt))
+	return !m.fallback && m.gone == nil && (m.noWait || stands(m.failedAt) || stands(m.downAt))
 }
 
 // checkFallback starts the fallback of recording id when it is due. One that
@@ -292,7 +311,7 @@ func (s *Service) checkFallback(ctx context.Context, id string, now time.Time, a
 	if m, ok := s.liveMarks[id]; on && ok {
 		m.fallback = true
 		s.liveMarks[id] = m
-	} else {
+	} else if m.gone == nil { // else it was deleted meanwhile, which stays known
 		delete(s.liveMarks, id)
 	}
 	s.markMu.Unlock()
@@ -309,6 +328,9 @@ func (s *Service) DeviceUploaded(ctx context.Context, id string) {
 }
 
 func (s *Service) deviceUploaded(ctx context.Context, id string) {
+	if !s.stillThere(ctx, id) {
+		return
+	}
 	s.markMu.Lock()
 	if _, known := s.liveMarks[id]; !known {
 		s.liveMarks[id] = liveMark{downAt: s.now()}
@@ -317,6 +339,31 @@ func (s *Service) deviceUploaded(ctx context.Context, id string) {
 	if docs, err := s.liveDocs(); docs != nil && err == nil {
 		s.fillLive(ctx, docs, id)
 	}
+}
+
+// stillThere reports whether recording id, whose upload was stored a moment
+// ago, may be transcribed. One that is marked gone may have been deleted after
+// that upload, or uploaded again after the deletion: only what is stored says
+// which, so it is read, and the mark goes when the recording is there. It stays
+// when the recording cannot be read, or was deleted once more since.
+func (s *Service) stillThere(ctx context.Context, id string) bool {
+	gone := s.liveMarkOf(id).gone
+	if gone == nil {
+		return true
+	}
+	docs, ok := s.docs.(capturedDocs)
+	if !ok {
+		return false
+	}
+	if st, err := docs.ReadRecordingState(ctx, id); err != nil || st.Trimmed {
+		return false
+	}
+	s.markMu.Lock()
+	defer s.markMu.Unlock()
+	if s.liveMarks[id].gone == gone {
+		delete(s.liveMarks, id)
+	}
+	return s.liveMarks[id].gone == nil
 }
 
 func (s *Service) fillLive(ctx context.Context, docs liveLogDocWriter, id string) {
@@ -377,8 +424,11 @@ func (s *Service) writeLiveAudio(ctx context.Context, id string, from int64, pcm
 	if s.transcriber == nil || len(pcm) == 0 {
 		return
 	}
-	unlock := s.lockRecording("transcribe:" + id)
+	unlock := s.lockRecording(transcribeLock + id)
 	defer unlock()
+	if s.liveMarkOf(id).gone != nil {
+		return
+	}
 	heard := s.advanceLiveEdge(id, from, int64(len(pcm)/2))
 	from, pcm = from+heard, pcm[heard*2:]
 	if len(pcm) == 0 {
@@ -432,17 +482,30 @@ func (s *Service) closeLiveRun(ctx context.Context, id string) error {
 	return errors.Join(errs...)
 }
 
-// Transcribing reports whether recording id has a live job.
+// Transcribing reports whether audio of recording id may be on its way to a
+// service: it has a live job, one is being opened, or a feed is attached.
 func (s *Service) Transcribing(id string) bool {
+	s.idMu.Lock()
+	opening := s.idLocks[transcribeLock+id] != nil
+	s.idMu.Unlock()
 	s.liveMu.Lock()
 	defer s.liveMu.Unlock()
-	return s.liveRuns[id] != nil
+	return opening || s.liveRuns[id] != nil || s.hasActiveFeed(id)
 }
 
 // DropLiveTranscription closes the live job of a recording that is gone, also
-// one that was just being opened or is saying its last sentences: there is
-// nothing left to write them to.
+// one that is saying its last sentences: there is nothing left to write them to.
+// From its return on, no audio of the recording is sent: a job that is being
+// opened is closed once it is, without any.
 func (s *Service) DropLiveTranscription(id string) {
+	now := s.now()
+	s.markMu.Lock()
+	s.liveMarks[id] = liveMark{gone: &now}
+	s.markMu.Unlock()
+	go s.closeDropped(id)
+}
+
+func (s *Service) closeDropped(id string) {
 	drop := func() {
 		s.liveMu.Lock()
 		lt := s.liveRuns[id]
@@ -452,7 +515,7 @@ func (s *Service) DropLiveTranscription(id string) {
 		}
 	}
 	drop()
-	unlock := s.lockRecording("transcribe:" + id)
+	unlock := s.lockRecording(transcribeLock + id)
 	defer unlock()
 	drop()
 	s.liveMu.Lock()
@@ -460,9 +523,6 @@ func (s *Service) DropLiveTranscription(id string) {
 		delete(s.liveRuns, id)
 	}
 	s.liveMu.Unlock()
-	s.markMu.Lock()
-	delete(s.liveMarks, id)
-	s.markMu.Unlock()
 }
 
 // end sends the end frame, once, and waits until the job said its last sentences

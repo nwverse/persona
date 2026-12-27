@@ -1,9 +1,38 @@
 # Lessons: extension settings lifecycle
 
+- A shallow copy of a template shares its editable fields across spaces
+  (#44871). Test a change with a sibling already open, create a third space
+  and check that the catalog still matches. For nested tool inputs, compare
+  the description and schema from the packaged manifest with the actual
+  standard input discovery reply. An empty request cannot exercise a menu.
+
+- Spaces storage supplies a UTC write timestamp while calendar previews
+  use the server's local day (#44935). Read the local clock again inside
+  the write transaction, then store the edit timestamp in UTC. Test a
+  dependency cycle with a downstream task and a separate runnable task.
+
 - A monthly renewal on the 31st can skip February if advanced with an
   unrestricted month addition (#44831). Derive every date from the saved
   day and the target month's first day. Test the March rebound, a yearly
   leap-day renewal and a charge already entered on the next renewal date.
+
+- GitHub search identifies a pull request by its issue database ID, while
+  the pull detail has a different database ID (#44926). Match the repository,
+  number, author and opening instant across endpoints. Recheck each ID on
+  its own endpoint and deduplicate original commits across pull requests
+  before counting authors. A committer alone cannot establish authorship.
+
+- Recheck a source album after the comparison album finishes loading
+  (#45035). Their individual scans can both be stable while the first
+  changes during the second. Withhold differences on partial scans and
+  test two assets with identical filenames and times but different IDs.
+  Ship the named time-zone fallback for hosts without system zoneinfo.
+
+- An album cursor can repeat an asset while the album size stays constant
+  (#44989). Count unique IDs, reject conflicting repeats, and separate
+  visible dates from missing timestamps and excluded assets. Test a clock
+  change where a later photo has an earlier local time and an edit on a
+  different report page. An incomplete scan cannot establish a missing day.
 
 - The GitHub comparison endpoint returns a diff from the common ancestor
   (#42487). Check that ancestor against the submitted review before using the
@@ -25,10 +54,21 @@
   Test a year with week 53, the same local cutoff across a clock change and a
   replacement between index reads. Do not match task identities by title alone.
 
+- A card practiced today can become due again before an exam (#44868).
+  Keep distinct coverage separate from attempts and outstanding reviews.
+  Compare each day of the ordinary schedule against the existing forecast
+  and test a review due exactly at the start of the exam date.
+
 - A new flashcard answered exactly at midnight consumes the next day's
   allowance (#42613). Stop forecast sessions before that grade. Compare
   generated traces against the real review queue, including short learning
   steps, skipped local times, rest days and a nearly finished day.
+
+- The Household manifest already has sixteen native tools (#45003). Keep
+  alternative planning inputs separate from ordinary record edits. Check
+  both the packaged schema and the approval boundary, including a duplicate
+  nested field replayed under an existing request ID. Existing work of
+  unknown duration cannot imply free time for a new chore.
 
 - Protect the stock actually allocated to future meals, including meals
   that already have a shortage (#44840). A meal using no stock after
@@ -40,9 +80,31 @@
   a write. Test the same approval against a reopened store. A pending purchase
   can reduce the shopping gap without increasing the stock available to cook.
 
+- In PowerPoint the slide root controls whether the default show skips a page (#44806).
+  A nested element or a namespaced attribute can also say `show="0"`. Check both cases
+  and preserve file order so the reported positions still point to the right pages.
+
 - Excel stores sheet visibility on the workbook entry (#44288). Two entries pointing at the
   same worksheet part can have different states. Test both hidden states next to a visible
   entry and a namespaced lookalike attribute. The first row can still contain private data.
+
+- A Word run can become a hidden-text finding when its first text node
+  is already inside a deletion (#45009). Registration order is then the
+  reverse of XML nesting. Close captures by owning depth and check both
+  excerpts against unrelated later text. Keep field marker stacks separate
+  across notes, comments and nested text boxes.
+
+- Turning off Word revision tracking leaves old edit markup in the file
+  (#44956). Check the setting and the stored elements separately. Count
+  comment bodies, references and range marks by ID. Include an unreferenced
+  reply and a nonstandard internal part, then check that default output
+  includes neither document text nor the part's filename.
+
+- The same saved number can survive replacing a formula with a constant
+  (#44910). Compare formula presence and text before cached values. Include
+  a change at the far corner of a sparse sheet and two integers beyond
+  exact binary floating-point precision. Verify that a replaced workbook
+  invalidates the next page even when the visible sample is unchanged.
 
 - An Excel error and a string can both display `#DIV/0!` (#43990). Check the saved type and value.
   Put an unrelated cell inside an XML extension between a real error and the next implicit address.

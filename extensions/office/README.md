@@ -32,8 +32,125 @@ The program is `<skill dir>/bin/office` (`bin/office.exe` on Windows; write the 
 | `office pptx <file.md> [-o out.pptx] [--title T]` | 16:9 presentation |
 | `office xlsx <file.json\|file.csv> [-o out.xlsx]` | Excel workbook; formulas are computed into the file so previews show them |
 | `office check <file.docx\|.xlsx\|.pptx>` | Reads the structure back: title, sheets, slide titles, tables, formula counts |
+| `office compare old.xlsx new.xlsx` | Compare saved worksheet data, formulas and visibility |
 
 Without `-o` the output goes next to the input. After writing it prints JSON with `file` (the absolute path), `bytes` and `check`. It never writes over its input, `-o` can only name a file of the same kind, and a failed write leaves the earlier file as it was. Exit codes: 0 success, 1 failure (one line on stderr), 2 bad usage. What the Markdown, JSON and CSV may contain is in `SKILL.md`.
+
+## Review a Word file before sharing
+
+From Office 1.4, ask “Are comments or earlier versions of the wording
+still inside this document?” Run `office review report.docx`. It reads
+the file locally and leaves it unchanged. The default report gives
+categories, counts, part numbers and paragraph positions. It omits
+document text, reviewer names, dates, paths and relationship targets.
+
+- `tracking` reports the stored setting for future edits. Turning off
+  tracking does not remove earlier revisions. A true setting alone does
+  not count as a finding.
+- Insertions, deletions, move sources and destinations, and property
+  changes count saved markup elements. A single edit in Word can span
+  several of them. Deleted text outside a deletion or move is reported
+  separately.
+- A comment row groups a body, document references and range marks by
+  numeric ID. Check bodies without references, IDs without a body,
+  extra references after the first, and ranges with missing or repeated
+  ends. An unreferenced body can be a reply. The check does not infer
+  whether a discussion is resolved.
+- Hidden runs count directly marked runs containing stored text. A run
+  with several hiding properties counts once. Inherited styles and the
+  appearance of text in a particular viewer are outside the check.
+
+The scan includes the main document, headers, footers, footnotes, endnotes,
+comments and settings. It checks standard members even when detached, plus
+supported internal parts declared in the content types or main document
+relationships. Paragraphs count from one in each part in XML order,
+including text boxes. A finding outside a paragraph has no paragraph number.
+
+Use `--section comments`, `--section changes` or `--section hidden` to narrow
+the list. `has_findings` and totals still refer to the whole scan. Use
+`--excerpts` only when the text itself is needed. Excerpts stop at 120
+characters and can contain private wording. Keep the same file, section
+and excerpt option when passing `--offset` with `next_offset` and
+`--revision` with the returned revision. The default page size is 20.
+Use `--limit` for 1–100 rows.
+
+The normal archive and XML limits apply, with at most 256 supported parts
+and 10,000 findings. Check failures produce no partial report. A completed
+scan cannot certify a document safe to share. Check metadata, embedded
+files, images, unsupported markup and the final rendering separately.
+
+### Review stored field instructions
+
+Office 1.5 includes Word fields in the default review. Use
+`office review report.docx --section fields` to list them separately.
+A field can display a page number, date, link or value from another source.
+The report looks only at the stored instruction. It never follows the
+destination or updates the displayed result.
+
+A simple field stores its instruction on one element. A complex field can
+span multiple runs or paragraphs. Its instruction ends at the separator
+before the displayed result, or at the end marker. Nested fields have their
+own entries. Unattached instruction text counts as an incomplete field.
+Unmatched markers are counted separately. A deleted instruction can appear
+both as a field and as an edit. A hidden instruction can also be part of
+a hidden run. These overlapping counts describe different aspects of the
+same content.
+
+The default report gives broad categories such as page, date, reference
+or external content. An ordinary page number can produce a finding. A
+category is a prompt to inspect the field, never a safety verdict.
+Adding `--excerpts` can reveal a stored address, property name or other
+private text. Do this only when you need to check the wording. Excerpts
+for a deletion stop at the end of that deletion even if its enclosing
+hidden run contains more text.
+
+## Hidden PowerPoint slides
+
+From Office 1.6.0, `office check deck.pptx` marks a slide with `"hidden": true` when it
+is hidden from the default slide show. If the second of three slides is hidden, the
+report still contains three entries in file order. Only the second has the marker.
+
+The slide and its title stay in the file, and the raw report still contains the title.
+The check does not change the presentation or predict which slides a custom show will
+play. Ordinary slides and older versions omit the marker.
+
+## Compare two Excel files
+
+From Office 1.3, ask “What changed in the revised budget?” or run
+`office compare previous.xlsx revised.xlsx`. The command reads both files
+locally. It neither recalculates formulas nor opens any external link.
+
+Start with the totals. The default output includes worksheet names and
+addresses but omits cell values, formulas and file paths. Treat sheet
+names as private. Use `--sheet "Annual budget"` to focus on one exact name.
+Only add `--values` if you want the saved text or formula. A preview stops
+at 160 characters and marks a shortened result with `clipped`. The comparison
+uses the full content.
+
+- A renamed sheet appears as a removal and an addition. Check sheet order,
+  visibility and the workbook date system even when no cell changed.
+- Each changed address appears once. `added` and `removed` cover cells
+  present on only one side, including nonempty cells on added or removed
+  sheets. `formula` includes switching to or from a constant. `cache` means
+  the formula text stayed the same and its saved result changed. `value`
+  covers other changes to saved types or values.
+- Text and numbers stay distinct. Numeric spellings such as `1.00` and
+  `1e0` compare equal. The report ignores styled empty cells, formatting,
+  chart objects, comments and display formats. It compares coordinates.
+  Inserting a row can change many addresses.
+
+Use `--limit` from 1 to 100 (default 20). When `next_offset` appears,
+pass it as `--offset` together with `--revision` and the revision from
+that page. Keep file order, sheet selection and value visibility unchanged.
+Totals always cover the selected scope. Replacing either file requires
+starting again.
+
+Each workbook has the same archive and XML limits as `check`, plus
+100,000 cell elements, 100,000 shared strings and 32 MiB of referenced
+cell text and formulas. A shared string counts at every reference. Shared,
+array and data-table formulas, ambiguous addresses and unresolved worksheet
+parts stop the comparison. A successful exit means the comparison ran.
+Read `different` to see whether it found changes in the supported content.
 
 ## Hidden Excel sheets
 

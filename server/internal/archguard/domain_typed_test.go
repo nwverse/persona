@@ -448,11 +448,15 @@ func TestDomainTypedVisitorCandidates(t *testing.T) {
 // and the number of files checked.
 func typedCheck(units []typedUnit, strict map[string]bool, layers map[string]string, contracts map[string]bool,
 	listed map[string]listedPkg) ([]typedFinding, int, error) {
-	loaded, err := sourceTypes.load(listed, nil)
+	judged := make(map[string]bool, len(units))
+	for _, unit := range units {
+		judged[unit.path] = true
+	}
+	loaded, err := sourceTypes.load(listed, judged)
 	if err != nil {
 		return nil, 0, err
 	}
-	imp := unitImporter{planted: map[string]*sourcePkg{}, loaded: loaded}
+	imp := unitImporter{base: loaded.baseImporter(), planted: map[string]*sourcePkg{}}
 	checked := make([]*sourcePkg, 0, len(units))
 	files := 0
 	for _, u := range units {
@@ -550,7 +554,7 @@ func strictVisitorMethodNames(strict map[string]bool, listed map[string]listedPk
 	for path := range strict {
 		add(path)
 	}
-	loaded, err := sourceTypes.load(cores, nil)
+	loaded, err := sourceTypes.load(cores, map[string]bool{})
 	if err != nil {
 		return nil, err
 	}
@@ -633,9 +637,9 @@ func containsAnyIdent(src []byte, names map[string]bool) bool {
 }
 
 // unitImporter imports a package as it was loaded, or a planted one as typedCheck type-checked it before: the planted
-// units import one another that way.
+// units import one another that way. Listed packages use the stable type generation that syntax checks import.
 type unitImporter struct {
-	loaded  types.Importer
+	base    types.Importer
 	planted map[string]*sourcePkg
 }
 
@@ -643,7 +647,7 @@ func (u unitImporter) Import(path string) (*types.Package, error) {
 	if p := u.planted[path]; p != nil {
 		return p.types, nil
 	}
-	return u.loaded.Import(path)
+	return u.base.Import(path)
 }
 
 // typedChecks is the rules over one type-checked unit.
