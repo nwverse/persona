@@ -42,7 +42,7 @@ import {
   publicPlacementsSnapshot,
   type PublicPlacements,
 } from "../../lib/ui-placements-client";
-import { scopePlacementEdit } from "../../lib/ui-placements-edits";
+import { scopePlacementEdit, type WebPlacementOp } from "../../lib/ui-placements-edits";
 import {
   WEB_UI_PLACEMENT_REGISTRY,
   type WebUIPlacementRegion,
@@ -59,7 +59,6 @@ import {
   uIPlacementVariantID,
   type UIPlacementBucket,
   type UIPlacementID,
-  type UIPlacementOp,
   type UIPlacementOwnerRef,
   type UIPlacementPatch,
   type UIPlacementPlan,
@@ -343,8 +342,8 @@ async function seedLivePlacements(
   return { fetcher, patches, socket, setCurrent: (next: PublicPlacements) => { current = next; } };
 }
 
-/** Validate a wire op against schema/wire/ui-placements.schema.json and server/internal/assistant/uiplacements/edit.go. */
-function assertValidWireOp(op: UIPlacementOp) {
+/** Check the shared placement operations and the Web recovery operation against their wire contracts. */
+function assertValidWireOp(op: WebPlacementOp) {
   if (op.op === "adopt_recommendation") {
     expect(op.confirmed.length).toBeGreaterThan(0);
     for (const c of op.confirmed) {
@@ -364,7 +363,7 @@ function assertValidWireOp(op: UIPlacementOp) {
     }
     return;
   }
-  if (op.op === "undo_grouped_adoption") {
+  if (op.op === "undo_grouped_adoption" || op.op === "swap_custom") {
     expect(op.revision.length).toBeGreaterThan(0);
     return;
   }
@@ -1301,10 +1300,11 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await flush();
 
     // Non-fullscreen Feed shows all enabled public regions + 1 assistant-private Saved Prompts region;
-    // the 4 module-only regions (trailing-actions/voice, online-meetings/recording, health-starter/health,
+    // the 3 module-only regions (online-meetings/recording, health-starter/health,
     // direction-okr/task-workspace) stay hidden when their modules are not registered/enabled.
+    // composer.trailing-actions stays visible because the quota ring has no module dependency.
     // Filter to "agents" narrows to 6 regions, and "workspace" narrows to 18 enabled regions.
-    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(WORKBENCH_REGIONS.length - 4 + 1);
+    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(WORKBENCH_REGIONS.length - 3 + 1);
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-feed-filter="agents"]')!.click();
     });
