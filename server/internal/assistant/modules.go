@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 
@@ -192,6 +193,20 @@ func (host settingsHost) UpdateModuleValue(ctx context.Context, key string, assi
 		host.s.settingsChanged(ctx)
 	}
 	return err
+}
+
+// SaveRegisteredValue stores a self-described module setting as one settings-table row (the registered path), then
+// publishes the change. JSON null is stored as null so the module's Value reads it back as its default.
+func (host settingsHost) SaveRegisteredValue(ctx context.Context, key string, value json.RawMessage) error {
+	st := host.s.store()
+	if st == nil {
+		return errors.New("no database on this hub")
+	}
+	if err := st.PutSetting(ctx, key, value); err != nil {
+		return err
+	}
+	host.s.settingsChanged(ctx)
+	return nil
 }
 
 func unavailableModuleSetting(key string) error { return settings.UnavailableModuleSetting(key) }
