@@ -187,7 +187,8 @@ func (h handler) resource(w http.ResponseWriter, r *http.Request, usageRequest b
 			view.resolvedHost = assistantwire.UIPlacementHost(query.Get(assistantwire.UIPlacementResolvedQuery))
 		}
 	} else if composerSlotsRequested || resolvedRequested || templatesRequested {
-		// The composer vocabulary, the resolved layout and the Web templates are increments of the entry-presentation view, never of V1.
+		// The composer vocabulary, the resolved layout and the Web templates are increments of the entry-presentation
+		// view, never of V1.
 		reject(w, assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation})
 		return
 	} else if owner.Kind == assistantwire.UIPlacementOwnerKindAssistantPrivate {
