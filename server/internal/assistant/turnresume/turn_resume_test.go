@@ -1206,7 +1206,8 @@ func TestRestartInterruptedNoticeRecovery(t *testing.T) {
 		{"answered", proto.StopRestart, proto.StopRestart, db.TurnDone, 0},
 		{"unsafe tool", proto.StopRestart, proto.StopRestart, db.TurnNeedsManual, 0},
 		{"command ended behind the notice", proto.StopRestart, proto.StopRestart, db.TurnResuming, 1},
-		{"command killed behind the notice", proto.StopRestart, proto.StopRestart, db.TurnNeedsManual, 0},
+		{"command killed behind the notice", proto.StopRestart, proto.StopRestart, db.TurnResuming, 1},
+		{"command killed behind an answer", proto.StopRestart, proto.StopRestart, db.TurnDone, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newResumeHarness()
@@ -1221,7 +1222,7 @@ func TestRestartInterruptedNoticeRecovery(t *testing.T) {
 				old := notice
 				old.ID, old.Seq = "old", 13
 				h.fh.items = append(h.fh.items, old)
-			case "answered":
+			case "answered", "command killed behind an answer":
 				h.fh.items = append(h.fh.items, proto.Item{ID: "answer", Seq: 13, Role: "assistant", Kind: proto.KindText, Text: "All done."})
 			case "unsafe tool":
 				h.fh.items = append(h.fh.items, proto.Item{ID: "write", Seq: 13, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Write", ToolUseID: "w"})

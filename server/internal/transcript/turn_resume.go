@@ -223,12 +223,17 @@ func IsSystemTurnID(id string) bool {
 // unexported so the verdict adds no exported record to the frozen transcript package;
 // the assistant layer reads it through the accessors.
 type TurnResumeDanglingCall struct {
-	name    string
-	summary string
+	name      string
+	summary   string
+	atRestart bool
 }
 
 func (c TurnResumeDanglingCall) Name() string    { return c.name }
 func (c TurnResumeDanglingCall) Summary() string { return c.summary }
+
+// EndedAtRestart reports that the runtime recorded the end of this command behind the
+// interruption of the restart: it was at work in the turn when the restart killed it.
+func (c TurnResumeDanglingCall) EndedAtRestart() bool { return c.atRestart }
 
 // The scan phase separates the owner's own interrupted segment from Persona-generated rounds that
 // may have been inserted after the kill and from the single fenced continuation prompt. Untyped
@@ -311,6 +316,7 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 	continuationAnswered := false
 	silentFinish := false
 	reactionFinish := -1
+	interruptedAt := 0 // the notice of the restart that stopped the turn
 	if systemTurn {
 		reactionFinish = silentReactionIndex(items[ownerIndex:])
 	}
@@ -319,6 +325,10 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 			if ownerAnswered || continuationAnswered || silentFinish {
 				// A short-circuit cancel/interrupt emitted after a completed silent
 				// supervision_finish or final answer does not undo the completed turn.
+				// Nor does the end of a command the restart killed behind it.
+				if phase == phaseOwner && cause == proto.StopRestart && restartTail(it, items[ownerIndex+offset+2:], uses, results) {
+					break
+				}
 				continue
 			}
 			// A runtime can report the restart itself as an interrupt. Only the
@@ -331,6 +341,7 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 			}
 			out.lastSeq, out.lastItemID = it.Seq, it.ID
 			if atRestart {
+				interruptedAt = it.Seq
 				break
 			} // maintenance after the abort is not another checkpoint
 			continue
@@ -474,8 +485,9 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 		result, ok := results[id]
 		if !ok || result.Seq < use.Seq || unknownToolOutcome(result) {
 			dangling = append(dangling, TurnResumeDanglingCall{
-				name:    canonicalAutoResumeToolName(use.ToolName),
-				summary: summarizeToolInput(use.ToolInput),
+				name:      canonicalAutoResumeToolName(use.ToolName),
+				summary:   summarizeToolInput(use.ToolInput),
+				atRestart: ok && interruptedAt > 0 && result.Seq > interruptedAt,
 			})
 		}
 	}

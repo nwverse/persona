@@ -639,6 +639,11 @@ func TestRestartNoticeCommandTail(t *testing.T) {
 			if why == TurnResumeEligible && (b.LastItemID() != notice || len(b.DanglingCalls()) != tc.dangling) {
 				t.Fatalf("checkpoint=%q dangling=%+v", b.LastItemID(), b.DanglingCalls())
 			}
+			for _, call := range b.DanglingCalls() {
+				if !call.EndedAtRestart() || call.Summary() == "" {
+					t.Fatalf("killed command: %+v", call)
+				}
+			}
 		})
 	}
 }
