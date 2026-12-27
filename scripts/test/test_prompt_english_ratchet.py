@@ -15,8 +15,8 @@ HELPER = SOURCE.parent / "ratchet_base.py"  # the ratchet imports it from its ow
 def install(script):
     """Copy the ratchet and the helper it imports to script's place in a fixture repository."""
     script.parent.mkdir(parents=True, exist_ok=True)
-    script.write_text(SOURCE.read_text())
-    (script.parent / HELPER.name).write_text(HELPER.read_text())
+    script.write_text(SOURCE.read_text(encoding="utf-8"), encoding="utf-8")
+    (script.parent / HELPER.name).write_text(HELPER.read_text(encoding="utf-8"), encoding="utf-8")
 
 
 def git(root, *args):
@@ -37,7 +37,7 @@ class PromptEnglishRatchetTests(unittest.TestCase):
             for name, text in files.items():
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(text)
+                path.write_text(text, encoding="utf-8")
             return self.ratchet.scan_prompts(root.parents[2])
 
     def test_scan_tracks_every_cjk_prompt_including_language_branches(self):
@@ -57,9 +57,9 @@ class PromptEnglishRatchetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "server/internal/assistantskills/builtin/good").mkdir(parents=True)
-            (root / "server/internal/assistantskills/builtin/good/SKILL.md").write_text("# Good\n")
+            (root / "server/internal/assistantskills/builtin/good/SKILL.md").write_text("# Good\n", encoding="utf-8")
             (root / "server/internal/assistantskills/builtin/bad").mkdir(parents=True)
-            (root / "server/internal/assistantskills/builtin/bad/SKILL.md").write_text("# 坏\n")
+            (root / "server/internal/assistantskills/builtin/bad/SKILL.md").write_text("# 坏\n", encoding="utf-8")
             got = self.ratchet.scan_skills(root)
         self.assertEqual(got, ["server/internal/assistantskills/builtin/bad/SKILL.md"])
 
@@ -97,10 +97,10 @@ class PromptEnglishRatchetCliTests(unittest.TestCase):
         self.skills = self.root / "server/internal/assistantskills/builtin/example"
         self.prompts.mkdir(parents=True)
         self.skills.mkdir(parents=True)
-        (self.prompts / "old.md").write_text("用中文写")
-        (self.skills / "SKILL.md").write_text("# Example\n\nEnglish.\n")
+        (self.prompts / "old.md").write_text("用中文写", encoding="utf-8")
+        (self.skills / "SKILL.md").write_text("# Example\n\nEnglish.\n", encoding="utf-8")
         self.baseline = self.root / "scripts/ci/prompt_english_baseline.json"
-        self.baseline.write_text(json.dumps({"agents": {"count": 1, "files": ["agents/old.md"]}}))
+        self.baseline.write_text(json.dumps({"agents": {"count": 1, "files": ["agents/old.md"]}}), encoding="utf-8")
         git(self.root, "init", "-q", "-b", "main")
         git(self.root, "add", ".")
         git(self.root, "commit", "-q", "-m", "baseline")
@@ -109,32 +109,32 @@ class PromptEnglishRatchetCliTests(unittest.TestCase):
 
     def run_ratchet(self, *args):
         return subprocess.run([sys.executable, str(self.script), "--base", "main", *args], cwd=self.root,
-                              env=self.env, capture_output=True, text=True, timeout=120)
+                              env=self.env, capture_output=True, text=True, timeout=120, encoding="utf-8")
 
     def test_a_new_cjk_prompt_fails_even_with_a_language_branch(self):
-        (self.prompts / "new.md").write_text('{{if .Language}}Write in {{.Language}}{{else}}用中文写{{end}}')
+        (self.prompts / "new.md").write_text('{{if .Language}}Write in {{.Language}}{{else}}用中文写{{end}}', encoding="utf-8")
         result = self.run_ratchet()
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("new CJK-bearing prompts: agents/new.md", result.stdout)
 
     def test_a_cjk_builtin_skill_fails(self):
-        (self.skills / "SKILL.md").write_text("# 示例\n")
+        (self.skills / "SKILL.md").write_text("# 示例\n", encoding="utf-8")
         result = self.run_ratchet()
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("built-in skills are English only", result.stdout)
 
     def test_update_lowers_the_baseline_and_refuses_a_raise(self):
-        (self.prompts / "old.md").write_text("English instructions")
+        (self.prompts / "old.md").write_text("English instructions", encoding="utf-8")
         self.assertEqual(self.run_ratchet("--update").returncode, 0)
-        self.assertEqual(json.loads(self.baseline.read_text()), {})
+        self.assertEqual(json.loads(self.baseline.read_text(encoding="utf-8")), {})
         git(self.root, "commit", "-q", "-am", "clean the prompt")
-        (self.prompts / "new.md").write_text("用中文写")
+        (self.prompts / "new.md").write_text("用中文写", encoding="utf-8")
         self.assertEqual(self.run_ratchet("--update").returncode, 1)
-        self.assertEqual(json.loads(self.baseline.read_text()), {})
+        self.assertEqual(json.loads(self.baseline.read_text(encoding="utf-8")), {})
 
     def test_editing_the_baseline_cannot_raise_it(self):
-        (self.prompts / "new.md").write_text("用中文写")
-        self.baseline.write_text(json.dumps({"agents": {"count": 2, "files": ["agents/new.md", "agents/old.md"]}}))
+        (self.prompts / "new.md").write_text("用中文写", encoding="utf-8")
+        self.baseline.write_text(json.dumps({"agents": {"count": 2, "files": ["agents/new.md", "agents/old.md"]}}), encoding="utf-8")
         result = self.run_ratchet()
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("new CJK-bearing prompts: agents/new.md", result.stdout)
@@ -147,12 +147,12 @@ class PromptEnglishRatchetCliTests(unittest.TestCase):
         self.assertFalse(self.baseline.exists())
 
     def test_a_prompt_cleaned_at_the_merge_base_may_not_gain_cjk(self):
-        (self.prompts / "old.md").write_text("English instructions")
-        self.baseline.write_text(json.dumps({"agents": {"count": 1, "files": ["agents/old.md"]}}))
+        (self.prompts / "old.md").write_text("English instructions", encoding="utf-8")
+        self.baseline.write_text(json.dumps({"agents": {"count": 1, "files": ["agents/old.md"]}}), encoding="utf-8")
         git(self.root, "add", ".")
         git(self.root, "commit", "-q", "-m", "clean it")
         git(self.root, "checkout", "-q", "-b", "change")
-        (self.prompts / "old.md").write_text("用中文写")
+        (self.prompts / "old.md").write_text("用中文写", encoding="utf-8")
         git(self.root, "commit", "-q", "-am", "regress")
         result = self.run_ratchet()
         self.assertEqual(result.returncode, 1, result.stdout)
@@ -161,9 +161,9 @@ class PromptEnglishRatchetCliTests(unittest.TestCase):
 
 class PromptEnglishRatchetWiringTests(unittest.TestCase):
     def test_the_ratchet_is_wired_into_the_guards_and_baseline_tools(self):
-        guards = (ROOT / "scripts/ci/guards.sh").read_text()
-        lower = (ROOT / "scripts/ci/lower_baselines.py").read_text()
-        check_fast = (ROOT / "scripts/ci/check_fast_map.py").read_text()
+        guards = (ROOT / "scripts/ci/guards.sh").read_text(encoding="utf-8")
+        lower = (ROOT / "scripts/ci/lower_baselines.py").read_text(encoding="utf-8")
+        check_fast = (ROOT / "scripts/ci/check_fast_map.py").read_text(encoding="utf-8")
         self.assertIn("python3 scripts/ci/prompt_english_ratchet.py", guards)
         self.assertIn("prompt_english_ratchet.py", lower)
         self.assertIn("prompt_english_ratchet.py", check_fast)

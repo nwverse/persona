@@ -139,7 +139,7 @@ def lowered(actual, baseline):
 
 def _git(*args):
     try:
-        return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, timeout=60)
+        return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, timeout=60, encoding="utf-8")
     except subprocess.TimeoutExpired:
         raise ValueError("git " + " ".join(args[:3]) + " timed out")
 
