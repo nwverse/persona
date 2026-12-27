@@ -2,7 +2,9 @@ package memsrc
 
 import (
 	"encoding/hex"
+	"fmt"
 	"hash/fnv"
+	"maps"
 	"path"
 	"slices"
 	"sort"
@@ -72,7 +74,8 @@ type WireConversationPlace struct {
 // WirePlaceIndex is an immutable snapshot of deterministic coordinate mappings
 // consumed by AlignWireWhereForHub on the memory.entries read path.
 type WirePlaceIndex struct {
-	Version       string                           // deterministic fingerprint for pool cache keys
+	Version       string                           // full index content fingerprint (swaps snapshot when changed)
+	ImpactVersion string                           // scoped fingerprint over referenced projects/sessions/conversations
 	Sessions      map[string]WireSessionPlace      // normalized bare session/conversation ID -> resolved coords
 	Conversations map[string]WireConversationPlace // normalized "<convID>" -> resolved coords
 	// projectKeys maps normalized exact project keys (ID, KBSlug(ID), Name,
@@ -80,6 +83,126 @@ type WirePlaceIndex struct {
 	// unique KB project slug. An empty string value poisons an ambiguous key
 	// shared by two or more KB projects. Substring matching is never used.
 	projectKeys map[string]string
+}
+
+func (idx *WirePlaceIndex) EffectiveVersion() string {
+	if idx == nil {
+		return ""
+	}
+	if idx.ImpactVersion != "" {
+		return idx.ImpactVersion
+	}
+	return idx.Version
+}
+
+func ExtractBareTaskID(ref string) string {
+	ref = strings.TrimSpace(ref)
+	if cid, ok := strings.CutPrefix(ref, "chats/persona-"); ok {
+		return strings.TrimSpace(cid)
+	}
+	if rest, ok := strings.CutPrefix(ref, "agents/"); ok {
+		if m, s, ok := strings.Cut(rest, "/"); ok && strings.TrimSpace(m) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	return ""
+}
+
+func (idx *WirePlaceIndex) WithImpactState(st *store.State, corrDir string, extraTasks []string) *WirePlaceIndex {
+	if idx == nil {
+		return nil
+	}
+	projs, tasks := map[string]struct{}{}, map[string]struct{}{}
+	add := func(m map[string]struct{}, s string) {
+		if s = strings.TrimSpace(s); s != "" {
+			m[s] = struct{}{}
+		}
+	}
+	addScope := func(k, v string) {
+		if k == entry.ScopeProject {
+			add(projs, v)
+		} else if k == "task" {
+			add(tasks, ExtractBareTaskID(v))
+		}
+	}
+	addGroups := func(gs []entry.ClaimGroup) {
+		for _, g := range gs {
+			for i, sc := range g.K.Sc {
+				addScope(sc.K, sc.N)
+				if i < len(g.SN) {
+					addScope(sc.K, g.SN[i])
+				}
+			}
+			for _, p := range g.P {
+				add(projs, p.Ws)
+			}
+			for _, u := range g.U {
+				add(tasks, ExtractBareTaskID(u.R))
+			}
+		}
+	}
+	var walkCold func([]entry.ColdClaimMember)
+	walkCold = func(ms []entry.ColdClaimMember) {
+		for _, m := range ms {
+			addGroups(m.Groups)
+			walkCold(m.Members)
+		}
+	}
+	if st != nil {
+		for _, e := range st.Entries {
+			if e == nil || !e.Live() {
+				continue
+			}
+			for _, sc := range e.Scopes {
+				addScope(sc.Kind, sc.Name)
+			}
+			for _, ev := range st.EntryResidentEvidence(e) {
+				add(projs, ev.Workspace)
+				add(tasks, ExtractBareTaskID(ev.Ref))
+			}
+			if e.Claims != nil {
+				addGroups(e.Claims.G)
+			}
+			if e.MemberSummary != nil {
+				walkCold(e.MemberSummary.ColdClaims)
+			}
+		}
+	}
+	if d := strings.TrimSpace(corrDir); d != "" {
+		if events, _, err := store.LoadApplicabilityCorrections(d); err == nil {
+			for _, ev := range events {
+				if ev.Place != nil {
+					add(projs, ev.Place.Project)
+					add(tasks, ExtractBareTaskID(ev.Place.Task))
+				}
+			}
+		}
+	}
+	for _, t := range extraTasks {
+		add(tasks, t)
+		add(tasks, ExtractBareTaskID(t))
+	}
+	h := fnv.New128a()
+	for _, id := range slices.Sorted(maps.Keys(tasks)) {
+		sp, ok := idx.lookupSession(id)
+		c, cok := idx.lookupConversation(id)
+		add(projs, sp.Project)
+		add(projs, c.Project)
+		_, _ = fmt.Fprintf(h, "s:%s=%t|%t|%s|%t|%s|%s|c:%t|%s|%s\x00", id, ok, sp.Found, sp.LogicalID, sp.Main, sp.Space, sp.Project, cok, c.Space, c.Project)
+		if ok && sp.Found && sp.LogicalID != "" {
+			lc, lok := idx.lookupConversation(sp.LogicalID)
+			add(projs, lc.Project)
+			_, _ = fmt.Fprintf(h, "sc:%s=%t|%s|%s\x00", sp.LogicalID, lok, lc.Space, lc.Project)
+		}
+	}
+	for _, p := range slices.Sorted(maps.Keys(projs)) {
+		slug, ok := idx.LookupKBProject(p)
+		_, _ = fmt.Fprintf(h, "p:%s=%t|%s\x00", p, ok, slug)
+	}
+	var sum [16]byte
+	cp := *idx
+	cp.ImpactVersion = "imp:" + hex.EncodeToString(h.Sum(sum[:0]))
+	return &cp
 }
 
 // BuildWirePlaceIndex builds an immutable WirePlaceIndex from known KB

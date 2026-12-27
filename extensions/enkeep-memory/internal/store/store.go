@@ -866,6 +866,7 @@ type Store struct {
 	txnPoisoned    atomic.Bool
 	txnFenced      atomic.Int64
 	txnReloads     atomic.Int64
+	lastReloadHist int
 	txnEvents      bool
 	txnItemsStaged atomic.Bool
 	txnDone        []*Done

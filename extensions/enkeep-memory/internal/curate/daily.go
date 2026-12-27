@@ -164,7 +164,7 @@ func (c *Curator) RunDailyWithPriorRefusals(ctx context.Context, day string, dry
 		// pass was written), the calls it paid for are noted, and a pause leaves only its marker.
 		c.St.Lock()
 		poisoned := c.St.TxnPoisoned()
-		if rerr := c.reloadIfPoisonedLocked(); rerr != nil {
+		if rerr := c.reloadIfPoisoned(false); rerr != nil {
 			err = errors.Join(err, rerr)
 		} else {
 			noted, replayed := 0, false
@@ -194,7 +194,9 @@ func (c *Curator) RunDailyWithPriorRefusals(ctx context.Context, day string, dry
 			if relTelemetry != nil {
 				relTelemetry()
 			}
-			c.Publish()
+			if pause != nil || noted > 0 || !c.snapshotMatchesDiskLocked() {
+				c.Publish()
+			}
 		}
 		c.St.Unlock()
 	} else if pause != nil {

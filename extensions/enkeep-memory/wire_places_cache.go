@@ -186,7 +186,9 @@ type wirePlacesState struct {
 	fetchProjects     func(ctx context.Context) ([]entry.KBProject, error)
 	// saveSidecar writes wire-places-cache.json; production leaves this nil
 	// (defaulting to saveWirePlacesSidecar) and only tests override it.
-	saveSidecar func(dir string, sc *wirePlacesSidecar) error
+	saveSidecar        func(dir string, sc *wirePlacesSidecar) error
+	observedSessionIDs []string
+	lastImpactState    *store.State
 }
 
 func emptyWirePlacesSidecar() *wirePlacesSidecar {
@@ -407,44 +409,42 @@ func (a *app) wireSessionPlacesFetcherLocked() WireSessionPlacesFetcher {
 	return unavailableWireSessionPlacesFetcher{}
 }
 
-// publishWirePlaceIndex stores idx atomically only if its monotonic build
-// generation is strictly newer than the last published generation and the app
-// has not closed. Uses leaf mutex wirePlaces.mu strictly around the generation
-// guard and lock-free atomic.Pointer store.
-func (a *app) publishWirePlaceIndex(gen uint64, idx *memsrc.WirePlaceIndex) bool {
-	if a == nil || idx == nil {
-		return false
+func (a *app) buildWirePlaceIndexWithImpact(st *store.State, projects []entry.KBProject, sessions map[string]memsrc.WireSessionPlace, convs map[string]memsrc.WireConversationPlace) *memsrc.WirePlaceIndex {
+	idx := memsrc.BuildWirePlaceIndex(projects, nil, sessions, convs)
+	if st == nil && a.c != nil && a.c.Live != nil {
+		if snap := a.c.Live.Snapshot(); snap != nil {
+			st = a.effectiveState(snap.State)
+		}
 	}
 	a.wirePlaces.mu.Lock()
-	defer a.wirePlaces.mu.Unlock()
-	if a.wirePlaces.closed || gen <= a.wirePlaces.publishedGen {
-		return false
-	}
-	a.wirePlaces.publishedGen = gen
-	prev := a.wirePlaceIndexSnapshot()
-	if prev != nil && prev.Version == idx.Version {
-		return false
-	}
-	a.setWirePlaceIndex(idx)
-	return true
+	extraTasks := slices.Clone(a.wirePlaces.observedSessionIDs)
+	a.wirePlaces.mu.Unlock()
+	return idx.WithImpactState(st, a.wirePlacesDir(), extraTasks)
 }
 
+func (a *app) publishWirePlaceIndex(gen uint64, idx *memsrc.WirePlaceIndex) bool {
+	return a.publishWirePlaceIndexGuard(gen, 0, false, idx)
+}
 func (a *app) publishWirePlaceIndexForPass(gen, passCancelGen uint64, idx *memsrc.WirePlaceIndex) bool {
+	return a.publishWirePlaceIndexGuard(gen, passCancelGen, true, idx)
+}
+
+func (a *app) publishWirePlaceIndexGuard(gen, passCancelGen uint64, checkCancel bool, idx *memsrc.WirePlaceIndex) bool {
 	if a == nil || idx == nil {
 		return false
 	}
 	a.wirePlaces.mu.Lock()
 	defer a.wirePlaces.mu.Unlock()
-	if a.wirePlaces.closed || a.wirePlaces.cancelGen != passCancelGen || gen <= a.wirePlaces.publishedGen {
+	if a.wirePlaces.closed || (checkCancel && a.wirePlaces.cancelGen != passCancelGen) || gen <= a.wirePlaces.publishedGen {
 		return false
 	}
 	a.wirePlaces.publishedGen = gen
 	prev := a.wirePlaceIndexSnapshot()
-	if prev != nil && prev.Version == idx.Version {
+	if prev != nil && prev.Version == idx.Version && prev.EffectiveVersion() == idx.EffectiveVersion() {
 		return false
 	}
 	a.setWirePlaceIndex(idx)
-	return true
+	return prev == nil || prev.EffectiveVersion() != idx.EffectiveVersion()
 }
 
 // openWirePlaces loads wire-places-cache.json at startup and publishes the
@@ -469,11 +469,12 @@ func (a *app) openWirePlaces(dir string, st *store.State) {
 	a.wirePlaces.stateProjHash = stateHash
 	a.wirePlaces.stateProjGen++
 	a.wirePlaces.liveProjects = nil
+	a.wirePlaces.lastImpactState = st
 	a.wirePlaces.indexGen++
 	gen := a.wirePlaces.indexGen
 	a.wirePlaces.mu.Unlock()
 
-	idx := memsrc.BuildWirePlaceIndex(stateProjects, nil, sc.Sessions, sc.Conversations)
+	idx := a.buildWirePlaceIndexWithImpact(st, stateProjects, sc.Sessions, sc.Conversations)
 	a.publishWirePlaceIndex(gen, idx)
 }
 
@@ -510,10 +511,12 @@ func (a *app) syncWirePlaceIndexProjectsSync(st *store.State) bool {
 		a.wirePlaces.stateProjGen++
 		a.wirePlaces.liveProjects = nil
 	}
-	if !projChanged && !cacheExpired && a.wirePlaceIndexSnapshot() != nil {
+	stateChanged := st != a.wirePlaces.lastImpactState
+	if !projChanged && !cacheExpired && !stateChanged && a.wirePlaceIndexSnapshot() != nil {
 		a.wirePlaces.mu.Unlock()
 		return false
 	}
+	a.wirePlaces.lastImpactState = st
 	effectiveProjects := a.wirePlaces.stateProjects
 	if a.wirePlaces.liveProjects != nil {
 		effectiveProjects = a.wirePlaces.liveProjects
@@ -523,7 +526,7 @@ func (a *app) syncWirePlaceIndexProjectsSync(st *store.State) bool {
 	gen := a.wirePlaces.indexGen
 	a.wirePlaces.mu.Unlock()
 
-	idx := memsrc.BuildWirePlaceIndex(effectiveProjects, nil, sc.Sessions, sc.Conversations)
+	idx := a.buildWirePlaceIndexWithImpact(st, effectiveProjects, sc.Sessions, sc.Conversations)
 	return a.publishWirePlaceIndex(gen, idx)
 }
 
@@ -541,7 +544,7 @@ func (a *app) syncWirePlaceIndexForState(st *store.State) {
 		return
 	}
 	if a.syncWirePlaceIndexProjectsSync(st) {
-		a.invalidateMemoryCaches()
+		a.invalidateMemoryCaches("wire_places")
 	}
 	now := time.Now().UTC()
 	a.wirePlaces.mu.Lock()
@@ -583,9 +586,9 @@ func (a *app) noteKBProjectsFetched(projects []entry.KBProject) {
 	gen := a.wirePlaces.indexGen
 	a.wirePlaces.mu.Unlock()
 
-	idx := memsrc.BuildWirePlaceIndex(projects, nil, sc.Sessions, sc.Conversations)
+	idx := a.buildWirePlaceIndexWithImpact(nil, projects, sc.Sessions, sc.Conversations)
 	if a.publishWirePlaceIndex(gen, idx) {
-		a.invalidateMemoryCaches()
+		a.invalidateMemoryCaches("wire_places")
 	}
 }
 
@@ -947,6 +950,9 @@ func (a *app) executeWirePlacesRefresh(
 	}
 	if needConvs {
 		a.wirePlaces.lastRefresh = now
+		if wantSessions {
+			a.wirePlaces.observedSessionIDs = slices.Clone(sessionIDs)
+		}
 	}
 
 	sidecarChanged := false
@@ -1031,30 +1037,9 @@ func (a *app) executeWirePlacesRefresh(
 		a.wirePlaces.saveMu.Unlock()
 	}
 
-	idx := memsrc.BuildWirePlaceIndex(effectiveProjects, nil, sessions, convs)
+	idx := a.buildWirePlaceIndexWithImpact(nil, effectiveProjects, sessions, convs)
 	if a.publishWirePlaceIndexForPass(gen, passCancelGen, idx) {
-		a.invalidateMemoryCaches()
-	}
-}
-
-func extractBareSessionPlaceID(ref string) string {
-	ref = strings.TrimSpace(ref)
-	switch {
-	case strings.HasPrefix(ref, "chats/persona-"):
-		id := strings.TrimPrefix(ref, "chats/persona-")
-		if strings.TrimSpace(id) == "" {
-			return ""
-		}
-		return id
-	case strings.HasPrefix(ref, "agents/"):
-		rest := strings.TrimPrefix(ref, "agents/")
-		machine, session, ok := strings.Cut(rest, "/")
-		if !ok || strings.TrimSpace(machine) == "" || strings.TrimSpace(session) == "" {
-			return ""
-		}
-		return session
-	default:
-		return ""
+		a.invalidateMemoryCaches("wire_places")
 	}
 }
 
@@ -1066,7 +1051,7 @@ func collectSessionPlaceIDs(st *store.State, dir string) []string {
 	seen := make(map[string]bool)
 	var out []string
 	addRef := func(ref string) {
-		id := extractBareSessionPlaceID(ref)
+		id := memsrc.ExtractBareTaskID(ref)
 		if id == "" || seen[id] {
 			return
 		}
