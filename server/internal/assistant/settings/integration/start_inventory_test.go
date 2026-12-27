@@ -9,16 +9,19 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
 type coldStartInventory struct {
-	*db.DB
+	*repositorystore.Store
 	reads atomic.Int32
 }
+
+var _ records.WindowStore = (*coldStartInventory)(nil)
 
 func (s *coldStartInventory) ResidentTodoIDs(context.Context, time.Time) ([]string, error) {
 	s.reads.Add(1)
@@ -26,7 +29,7 @@ func (s *coldStartInventory) ResidentTodoIDs(context.Context, time.Time) ([]stri
 }
 
 func TestRegisteredStartWithoutOriginSharesColdInventoryFailure(t *testing.T) {
-	store := &coldStartInventory{DB: openIntegrationManagerDB(t)}
+	store := &coldStartInventory{Store: repositorystore.New(openIntegrationManagerDB(t))}
 	hub := &kbVisitorHub{trustSettingsTestHub: newTrustSettingsTestHub(assistant.Device{ID: "server", Online: true, Reachable: true})}
 	svc := assistant.New(assistant.Options{Hub: hub, Devices: devices.New(devices.Options{}),
 		Store: func() assistant.Store { return store }, Modules: []modapi.Module{}})
