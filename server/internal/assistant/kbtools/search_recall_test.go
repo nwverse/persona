@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
+	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -778,6 +779,36 @@ func TestSemanticDiversityAndClippingKeepRank(t *testing.T) {
 	}
 }
 
+func TestMainFactsOwnerOnlyDelivery(t *testing.T) {
+	const query = "warehouse delivery"
+	const text = "warehouse delivery on Tuesday"
+	h := newHost(t)
+	c := NewWithSync(h, semanticReadFunc(func(_ wire.MemoryEntriesParams, includeAssistantOnly bool) []wire.MemoryEntriesResult {
+		if !includeAssistantOnly {
+			return nil
+		}
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "private-note", Layer: "fact", Status: "active", Text: text, SourceRef: "external:notes.md"}}}}
+	}))
+	owner := WithMemoryPersonal(t.Context(), true)
+	guest := kbrel.WithCaller(owner, kbrel.Caller{Known: true, Guest: true})
+	space := kbrel.WithCaller(owner, kbrel.Caller{Known: true, Space: "team"})
+	for _, ctx := range []context.Context{t.Context(), guest, space, WithMemoryPersonal(owner, false)} {
+		if got := c.MainFacts(ctx, query, nil); len(got) != 0 {
+			t.Fatal("private fact delivered without owner access")
+		}
+	}
+	h.outward = true
+	if got := c.MainFacts(owner, query, nil); len(got) != 0 {
+		t.Fatal("outward read received a private fact")
+	}
+	h.outward = false
+	facts := c.MainFacts(owner, query, func(_ context.Context, q string) bool { return q == query })
+	section, sent := memoryapp.MainFacts(facts, "", memrecall.NewTurnDedup(), strings.ToLower)
+	if len(sent) != 1 || !strings.Contains(section, text) {
+		t.Fatal("screened owner turn omitted its private fact")
+	}
+}
+
 func TestMainFactsProjectSummary(t *testing.T) {
 	h := newHost(t)
 	if err := h.e.Store.PutProject(&kb.Project{Slug: "atlas", Name: "Atlas", Status: "active"}); err != nil {
@@ -789,8 +820,8 @@ func TestMainFactsProjectSummary(t *testing.T) {
 	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
 	entry := wire.MemoryEntry{ID: "a", Layer: "fact", Status: "active", SourceRef: "project:atlas", Text: "Release on Thursday.", Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "atlas"}}}}
 	c := NewWithSync(h, semanticReadFunc(func(_ wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
-		if private {
-			t.Error("automatic project recall requested assistant-only memory")
+		if !private {
+			t.Error("owner project recall omitted assistant-only memory")
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{entry}}}
 	}))
