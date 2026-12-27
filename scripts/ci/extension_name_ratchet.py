@@ -287,6 +287,19 @@ def _diff_name_status(root, base, head):
     return changes
 
 
+def _prefetch_core_blobs(root, base, head):
+    """Batch-fetch the base/head Core blobs a blob:none CI checkout is missing.
+
+    In a partial clone (actions/checkout ``filter: blob:none``, fetch-depth 2) the base side's blobs are
+    usually absent. Reading them through ``cat-file --batch`` makes the promisor fetch each missing blob in
+    its own round trip; a large memory-consolidation PR (hundreds of Core files) blew the 60s git timeout
+    that way and crashed with exit 1, indistinguishable from a count rise. A ``git diff --shortstat`` over
+    the same path walks both sides' blobs and triggers one batched promisor fetch; after it, the reads below
+    are local. This is the only prefetch: no download logic, no retry, no larger timeout.
+    """
+    _git(root, ["diff", "--shortstat", "--no-renames", base, head, "--", CORE_DIR])
+
+
 def _batch_blobs(root, rev, paths):
     """{path: text} for the paths that are blobs at rev; missing paths are absent."""
     if not paths:
@@ -306,9 +319,16 @@ def _batch_blobs(root, rev, paths):
     if not oid_of:
         return {}
     oids = list(dict.fromkeys(oid_of.values()))
-    proc = subprocess.run(["git", "-C", str(root), "cat-file", "--batch"],
-                          input=("".join(oid + "\n" for oid in oids)).encode(),
-                          capture_output=True, timeout=GIT_TIMEOUT)
+    try:
+        proc = subprocess.run(["git", "-C", str(root), "cat-file", "--batch"],
+                              input=("".join(oid + "\n" for oid in oids)).encode(),
+                              capture_output=True, timeout=GIT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        # A timeout here must be a check error (exit 2), never an uncaught crash (exit 1) that looks like
+        # the extension count rose. _prefetch_core_blobs is what normally prevents the lazy downloads.
+        raise ExtensionNameError(
+            "git cat-file --batch timed out after {0}s reading {1} blob(s) at {2}; the blob:none checkout "
+            "could not fetch them in one batch".format(GIT_TIMEOUT, len(oids), rev))
     if proc.returncode != 0:
         raise ExtensionNameError("git cat-file --batch failed: "
                                 + (proc.stderr or b"").decode("utf-8", "replace").strip())
@@ -333,6 +353,9 @@ def compare_revisions(root, base, head, ids):
     Returns ``(rises, changed_count)``.
     """
     changes = _diff_name_status(root, base, head)
+    # In a blob:none checkout, batch-fetch the two sides' Core blobs once before any cat-file read, so a
+    # large change does not fetch missing blobs one round trip at a time and hit the 60s timeout.
+    _prefetch_core_blobs(root, base, head)
     base_paths, head_paths, relevant = set(), set(), []
     for code, old_path, new_path in changes:
         old_counts = counted_path(old_path)
@@ -469,7 +492,9 @@ def render(rises, base_label):
             "  Fix: do not add the extension id as a Core string literal. Reach the extension through the "
             "extension/module registry or a generic seam, or move the extension-specific logic into "
             "extensions/{0}/. If this literal is genuinely unrelated ordinary Core vocabulary, add the id to "
-            "ORDINARY_WORD_IDS with replay evidence and a reason in this script.".format(rise.extension_id))
+            "ORDINARY_WORD_IDS with replay evidence and a reason in a SEPARATE PR that merges first: CI runs the "
+            "merge-base copy of this checker, so editing the list in this same PR does not change the check that "
+            "blocks it.".format(rise.extension_id))
     return lines
 
 

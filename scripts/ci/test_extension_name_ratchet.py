@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import extension_name_ratchet as ratchet  # noqa: E402
@@ -276,6 +277,103 @@ class ComparisonTests(GitCase):
             code = ratchet.main(["--root", str(self.repo), "--base", "0123456789abcdef0123456789abcdef01234567"])
         self.assertEqual(code, 2)
         self.assertIn("does not resolve", err.getvalue())
+
+    def test_a_cat_file_timeout_is_a_check_error_exit_2_not_a_rise_exit_1(self):
+        real_run = subprocess.run
+
+        def run(cmd, *args, **kwargs):
+            if isinstance(cmd, list) and "cat-file" in cmd:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=ratchet.GIT_TIMEOUT)
+            return real_run(cmd, *args, **kwargs)
+
+        # The commit entry point (CI/replay) is the one that reads blobs via cat-file --batch.
+        self.write("server/internal/core.go",
+                   'package internal\n\nconst base = "github"\nconst more = "discord"\n')
+        self._git("add", ".")
+        self._git("commit", "-q", "-m", "head")
+        head = self._git("rev-parse", "HEAD")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            with unittest.mock.patch.object(ratchet.subprocess, "run", side_effect=run):
+                code = ratchet.main(["--root", str(self.repo), "--base", self.base_sha, "--head", head])
+        self.assertEqual(code, 2)
+        self.assertIn("timed out", err.getvalue())
+
+
+class PartialCloneTests(unittest.TestCase):
+    """A real file:// blob:none clone, like actions/checkout filter: blob:none (round-2 timeout fix)."""
+
+    def _git(self, cwd, *args, check=True):
+        result = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=60)
+        if check and result.returncode != 0:
+            self.fail("git {0} failed: {1}".format(args[:3], result.stderr))
+        return result.stdout.strip()
+
+    def test_batch_prefetch_reads_missing_blobs_without_per_file_downloads(self):
+        temp = Path(tempfile.mkdtemp(prefix="extname-partial-"))
+        self.addCleanup(shutil.rmtree, temp, ignore_errors=True)
+        origin = temp / "origin.git"
+        seed = temp / "seed"
+        clone = temp / "clone"
+        seed.mkdir()
+        self._git(seed, "init", "-q", "-b", "main")
+        self._git(seed, "config", "user.email", "test@example.com")
+        self._git(seed, "config", "user.name", "Test")
+        self._git(seed, "config", "commit.gpgsign", "false")
+        (seed / "extensions" / "github").mkdir(parents=True)
+        core = seed / "server" / "internal"
+        core.mkdir(parents=True)
+        # Several Core files at the base.
+        for i in range(6):
+            (core / "f{0}.go".format(i)).write_text("package internal\n\nconst v{0} = {1}\n".format(i, i),
+                                                    encoding="utf-8")
+        (seed / "extensions/github/manifest.json").write_text("{}\n", encoding="utf-8")
+        self._git(seed, "add", ".")
+        self._git(seed, "commit", "-q", "-m", "base")
+        base = self._git(seed, "rev-parse", "HEAD")
+        # A large-ish follow-up touching every Core file plus one added github mention.
+        for i in range(6):
+            p = core / "f{0}.go".format(i)
+            p.write_text(p.read_text(encoding="utf-8") + "\n// touch {0}\n".format(i), encoding="utf-8")
+        (core / "added.go").write_text('package internal\n\nconst x = "github"\n', encoding="utf-8")
+        self._git(seed, "add", ".")
+        self._git(seed, "commit", "-q", "-m", "head")
+        head = self._git(seed, "rev-parse", "HEAD")
+        self._git(temp, "init", "--bare", "-q", str(origin))
+        self._git(origin, "config", "uploadpack.allowFilter", "true")
+        self._git(seed, "remote", "add", "origin", origin.as_uri())
+        self._git(seed, "push", "-q", "origin", "main")
+        # blob:none and --no-checkout so neither side's blobs are materialized by the clone. -b main because
+        # the bare repo's advertised HEAD may still name master.
+        self._git(temp, "clone", "-q", "--no-checkout", "--filter=blob:none", "-b", "main",
+                  origin.as_uri(), str(clone))
+
+        def missing_blobs(rev):
+            # --missing=print lists promisor blobs as "?<oid>" without fetching them (cat-file -e would
+            # itself trigger an on-demand download and hide the setup).
+            out = subprocess.run(["git", "-C", str(clone), "rev-list", "--objects",
+                                  "--missing=print", rev], capture_output=True, text=True, timeout=60)
+            return [line for line in out.stdout.splitlines() if line.startswith("?")]
+
+        self.assertTrue(missing_blobs(base), "test setup: base blobs should be missing in a blob:none clone")
+
+        real_run = subprocess.run
+        catfile_calls = []
+
+        def spy(cmd, *args, **kwargs):
+            if isinstance(cmd, list) and "cat-file" in cmd:
+                catfile_calls.append(cmd)
+            return real_run(cmd, *args, **kwargs)
+
+        # The clone is --no-checkout, so ids are supplied directly (the seed only defines github).
+        with unittest.mock.patch.object(ratchet.subprocess, "run", side_effect=spy):
+            rises, changed = ratchet.compare_revisions(clone, base, head, {"github"})
+        self.assertEqual([r.extension_id for r in rises], ["github"])
+        self.assertGreaterEqual(changed, 1)
+        # One batched cat-file per revision (base + head), never one per file.
+        self.assertEqual(len(catfile_calls), 2, catfile_calls)
+        # After the batched prefetch the base blob is local.
+        self._git(clone, "cat-file", "-e", "{0}:server/internal/f0.go".format(base))
 
 
 class RealTreeTests(unittest.TestCase):
