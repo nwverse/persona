@@ -340063,6 +340063,28 @@
         }
       }
     },
+    "Chats [Phone Chat History]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chats"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "聊天"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "チャット"
+          }
+        }
+      }
+    },
     "Message %@ [Phone Chats]": {
       "localizations": {
         "en": {

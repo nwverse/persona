@@ -1031,13 +1031,24 @@ struct AssistantSidebar: View {
                                                    order: model.conversationOrder, tasks: taskChats.known(on: model.api),
                                                    includeTasks: model.recentTaskChats)
         if !rows.pinned.isEmpty {
-            plainHeading(String(localized: "Pinned [Conversation Pins]")) { EmptyView() }
+            historyHeading(Text("Pinned [Conversation Pins]"))
             ForEach(rows.pinned) { row($0) }
         }
         if !rows.recent.isEmpty {
-            plainHeading(String(localized: "Recent")) { EmptyView() }
+            historyHeading(Text("Chats [Phone Chat History]"))
+                .padding(.top, rows.pinned.isEmpty ? Theme.Space.flush : Theme.Space.section)
             ForEach(rows.recent) { row($0) }
         }
+    }
+
+    private func historyHeading(_ title: Text) -> some View {
+        title.font(Theme.Font.bodyStrong)
+            .foregroundStyle(Color.primary)
+            .padding(.horizontal, Theme.Space.m)
+            .padding(.vertical, Theme.Sidebar.rowPadding)
+            .scaledFrame(maxWidth: .infinity, minHeight: Theme.Sidebar.row, alignment: .leading)
+            .padding(.bottom, Theme.Space.xs)
+            .accessibilityAddTraits(.isHeader)
     }
 
     @ViewBuilder private var whole: some View {
