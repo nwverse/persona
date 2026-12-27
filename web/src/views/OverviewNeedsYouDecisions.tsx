@@ -24,7 +24,6 @@ import { RecommendedTag } from "../ui/RecommendedTag";
 import { StatusMark } from "../ui/StatusMark";
 import { DecisionVisualEvidence } from "./assistant/DecisionVisualEvidence";
 import { EvidenceLinks } from "./assistant/EvidenceLink";
-import { Rule } from "./overview/MorningParts";
 
 function requiresDetailReview(todo: Todo): boolean {
   const ask = openAsk(todo);
@@ -241,7 +240,9 @@ export function OverviewNeedsYouDecisions({ todos, interactions = [], quiet = fa
   if (!quiet) return rows;
   return (
     <section data-overview-quiet>
-      <Rule title={t("overview-morning.quiet_decisions")} count={todos.length} />
+      <h2 className="mb-3 text-tree-row font-semibold text-ink-2">
+        {t("overview-morning.quiet_decisions")} <span className="ml-1 tabular-nums text-ink-3">{todos.length}</span>
+      </h2>
       <div className="flex flex-col gap-1.5">{rows}</div>
     </section>
   );
