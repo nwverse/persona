@@ -93,13 +93,19 @@ internal fun SpatialTodosWorkbench(
     onAcceptTodoDelivery: (todoId: String, askedAt: String) -> Unit,
     onRequestSecondOpinion: (targetKey: String, request: SecondOpinionRequest) -> Unit,
     modifier: Modifier = Modifier,
+    focusTodoId: String? = null,
 ) {
     val palette = LocalSpatialPalette.current
     val confirmHaptic = rememberSpatialConfirmHaptic()
     val playSound = rememberSpatialAudioFeedback()
-    var filter by rememberSaveable { mutableStateOf(TodosWorkbenchFilter.Open) }
+    var filter by rememberSaveable(focusTodoId) {
+        mutableStateOf(
+            if (focusTodoId != null && todos.any { it.id == focusTodoId && it.isDone }) TodosWorkbenchFilter.Done
+            else TodosWorkbenchFilter.Open,
+        )
+    }
     var draftTitle by rememberSaveable { mutableStateOf("") }
-    var expandedTodoId by rememberSaveable { mutableStateOf<String?>(null) }
+    var expandedTodoId by rememberSaveable(focusTodoId) { mutableStateOf(focusTodoId) }
     val sessionsByKey = remember(sessions) { sessions.associateBy(Session::key) }
     val baseVisible = remember(todos, filter, sessionsByKey) {
         SpatialWorkbenchModel.filterAndSortTodos(todos, filter, sessionsByKey)
@@ -116,8 +122,9 @@ internal fun SpatialTodosWorkbench(
         SpatialTodosModel.effectiveClosedCursors(closedCursors, todosState.historyCursorProgress)
     }
     val listState = rememberLazyListState()
-    LaunchedEffect(filter) {
-        listState.scrollToItem(0)
+    LaunchedEffect(filter, focusTodoId) {
+        val row = visible.indexOfFirst { it.id == focusTodoId }
+        listState.scrollToItem(if (row >= 0 && filter != TodosWorkbenchFilter.Waiting) row else 0)
     }
 
     Column(

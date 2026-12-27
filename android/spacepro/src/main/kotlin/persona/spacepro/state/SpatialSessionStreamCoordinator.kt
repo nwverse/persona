@@ -1009,13 +1009,18 @@ internal class SpatialSessionStreamCoordinator(
         }
     }
 
-    fun reviewNextNeedsYou(expectedPreview: GlanceReview? = null) {
+    fun reviewNextNeedsYou(
+        expectedPreview: GlanceReview? = null,
+        request: Interaction? = null,
+        expectedHubGen: Long? = null,
+    ) {
         var nextKeyToLoad: SessionKey? = null
         val capturedHubGen: Long
         val departingComposer: SessionKey?
         val delta = synchronized(runtime.hubStorageLock) {
             capturedHubGen = runtime.lifecycleGen
             val current = state.value
+            if (request != null && (capturedHubGen != expectedHubGen || !current.canOpenOverviewRequest(request))) return
             if (expectedPreview != null && (
                     expectedPreview.hubGeneration != capturedHubGen ||
                         expectedPreview.focusEpoch != runtime.overviewFocusEpoch ||
@@ -1032,7 +1037,7 @@ internal class SpatialSessionStreamCoordinator(
             reviewReturn = origin?.let { SpatialReviewReturn(it, capturedHubGen, terminalNavigationToken) }
             departingComposer = ownedCockpitSubwindowDictationKeyLocked(current)
             val closingKey = subwindowSessionKey(current)
-            val next = current.nextReviewRequest
+            val next = request ?: current.nextReviewRequest
             if (next == null) {
                 state.update { it.copy(subwindowMode = SubwindowMode.NeedsYouReviewer(null)) }
                 buildCleanupDeltaLocked(listOfNotNull(closingKey))

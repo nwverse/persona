@@ -1320,6 +1320,14 @@ visible peers only. Test both window sizes and a menu with an unranked navigatio
 - **`:spacepro` treats a dropped must-use result as a compile error** (`configureReturnValueChecks()`): a `runCatching { … }`
   statement or `list.add(x)` at the end of a `Unit` lambda fails the build; write `val _ = …`.
 
+## Space Pro Overview and spatial review (#44151)
+
+- The main page and floating glance have different lifetimes. A focus preset can exclude the companion without
+  blocking an explicit visit to Overview. Keep the companion's focus epoch guard on its own callbacks.
+- A clicked request can be anywhere in the queue. Revalidate the displayed occurrence under the hub lock.
+  Calling Next would open the oldest request or its successor, even if the user selected a different row.
+- A usage series may end yesterday. Align points by local calendar date and preserve missing days.
+
 ## Space Pro window ownership and delayed input (#43970)
 
 - A weighted child of a Compose `FlowRow` can receive an intrinsic size query. A nested `BoxWithConstraints` cannot

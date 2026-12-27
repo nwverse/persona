@@ -1302,6 +1302,9 @@ internal class SpatialParityCoordinator(
                     machineLoads = mergedLoads,
                     machineMetrics = mergedMetrics,
                     loading = false,
+                    overviewData = if (todos != null && inboxItems != null && usage != null) {
+                        OverviewData.Current
+                    } else OverviewData.Incomplete,
                 ),
                 todosWorkbench = if (nextHistoryTodos !== current.todosWorkbench.historyTodos) {
                     current.todosWorkbench.copy(historyTodos = nextHistoryTodos)

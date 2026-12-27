@@ -40,11 +40,7 @@ internal fun SpatialUiState.glanceReview(): GlanceReview? {
     val request = nextReviewRequest ?: return null
     val sensitive = request.secret == true || request.isSecretRun || request.isSecretHandoff ||
         request.fields?.any { it.secret } == true
-    val title = if (sensitive) null else {
-        request.glanceTitle(request.taskTitle)
-            ?: request.glanceTitle(request.sessionTitle)
-            ?: request.glanceTitle(sessionByKey[request.sessionKey]?.title)
-    }
+    val title = request.overviewTitle(sessionByKey[request.sessionKey])
     val computer = if (sensitive) null else machineById[request.machineId]?.name
         ?.takeIf { it.isNotBlank() && it != request.machineId && it != title }
     return GlanceReview(
@@ -61,11 +57,6 @@ internal fun SpatialUiState.glanceReview(): GlanceReview? {
 internal val WorkspaceMode.requiresPairingForReview: Boolean
     get() = this == WorkspaceMode.Unpaired || (this is WorkspaceMode.Live &&
         (connectionState == ConnectionState.Revoked || connectionState == ConnectionState.CertificateMismatch))
-
-private fun Interaction.glanceTitle(value: String?): String? =
-    value?.substringBefore('\n')?.trim()?.takeIf {
-        it.isNotEmpty() && it != sessionId && it != machineId && it != cwd
-    }
 
 /** One computer: online status plus rich live telemetry from the Persona server (null until reported). */
 data class GlanceComputer(

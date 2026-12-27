@@ -1543,6 +1543,7 @@ class SpatialAppController(
             _state.update {
                 it.copy(
                     primaryDestination = destination,
+                    overviewLink = null,
                     activeCustomDeskPresetId = if (destination != it.primaryDestination) null else it.activeCustomDeskPresetId,
                     settingsOpen = false,
                     activeWebDestination = null,
@@ -1565,23 +1566,33 @@ class SpatialAppController(
         destination: HubWebDestination?,
         forceWeb: Boolean = false,
         expectedHubGen: Long? = null,
+        overviewLink: SpatialOverviewLink? = null,
     ) {
         val capturedHubGen: Long
-        val hadTerminalPane: Boolean
+        val dismissInspector: Boolean
         synchronized(runtime.hubStorageLock) {
             if (expectedHubGen != null && runtime.lifecycleGen != expectedHubGen) return
             capturedHubGen = runtime.lifecycleGen
+            val current = _state.value
+            if (overviewLink != null && !overviewLink.accepts(current, destination, capturedHubGen)) return
             sessionStreamCoordinator.advanceTerminalNavigationTokenLocked()
-            hadTerminalPane = _state.value.subwindowMode is SubwindowMode.TerminalPane
+            dismissInspector = current.subwindowMode is SubwindowMode.TerminalPane ||
+                (destination == HubWebDestination.Overview && current.subwindowMode is SubwindowMode.AgentInspector)
             _state.update {
                 it.copy(
+                    primaryDestination = when {
+                        overviewLink != null -> PrimaryDestination.Assistant
+                        destination == HubWebDestination.Overview -> it.currentOverviewLink?.origin ?: it.primaryDestination
+                        else -> it.primaryDestination
+                    },
+                    overviewLink = overviewLink,
                     activeWebDestination = destination,
                     forceWebParity = forceWeb,
                     settingsOpen = false,
                 )
             }
         }
-        if (hadTerminalPane && runtime.isCurrentHubGen(capturedHubGen)) {
+        if (dismissInspector && runtime.isCurrentHubGen(capturedHubGen)) {
             closeSubwindow(expectedHubGen = capturedHubGen, restoreReturnDestination = false)
         }
         if (!runtime.isCurrentHubGen(capturedHubGen)) return
@@ -1595,17 +1606,37 @@ class SpatialAppController(
         connectionCoordinator.resumeDeferredStartupRestoreIfIdle()
         if (destination != null && !forceWeb && destination in NativeSpatialWorkbenchDestinations) {
             if (destination == HubWebDestination.Knowledge) {
-                knowledgeCoordinator.refreshKnowledge()
+                if (overviewLink != null) {
+                    assistantMemoryCoordinator.selectSection(SpatialKnowledgeSection.KnowledgeBase, expectedHubGen = capturedHubGen)
+                }
+                knowledgeCoordinator.refreshKnowledge(expectedHubGen = capturedHubGen)
                 if (_state.value.assistantMemory.activeSection != SpatialKnowledgeSection.KnowledgeBase) {
                     assistantMemoryCoordinator.refresh(expectedHubGen = capturedHubGen)
                 }
             } else {
-                refreshHubParity()
+                refreshHubParity(expectedHubGen = capturedHubGen)
                 if (destination == HubWebDestination.Extensions) {
                     extensionsCoordinator.refreshGlobalAutoUpgrades(expectedHubGen = capturedHubGen)
                 }
             }
         }
+    }
+
+    internal fun closeWorkbench(expectedHubGen: Long? = null) {
+        val destination = if (_state.value.currentOverviewLink != null) HubWebDestination.Overview else null
+        openHubWebDestination(destination, expectedHubGen = expectedHubGen)
+    }
+
+    internal fun openOverviewRequest(request: Interaction, expectedHubGen: Long) {
+        sessionStreamCoordinator.reviewNextNeedsYou(request = request, expectedHubGen = expectedHubGen)
+    }
+
+    internal fun openOverviewAgent(key: SessionKey, expectedHubGen: Long) {
+        sessionStreamCoordinator.openAgentInSubwindow(
+            key, SubwindowTab.Chat, expectedHubGen = expectedHubGen,
+            returnWebDestination = HubWebDestination.Overview,
+            canProceedLocked = { _state.value.canOpenOverviewAgent(key) },
+        )
     }
 
     // ---- Knowledge, Files, and Hub Parity Workbenches ----
@@ -3214,7 +3245,7 @@ class SpatialAppController(
             return true
         }
         if (current.activeWebDestination != null) {
-            openHubWebDestination(null)
+            closeWorkbench()
             return true
         }
         return false
@@ -3317,6 +3348,7 @@ class SpatialAppController(
                 it.copy(
                     primaryDestination = PrimaryDestination.Agents,
                     selectedMachineFilterId = machineId,
+                    overviewLink = null,
                     activeCustomDeskPresetId = if (layoutChanged) null else it.activeCustomDeskPresetId,
                     settingsOpen = false,
                     activeWebDestination = null,
@@ -3346,6 +3378,7 @@ class SpatialAppController(
             _state.update {
                 it.copy(
                     selectedMachineFilterId = machineId,
+                    activeWebDestination = it.activeWebDestination?.takeUnless { route -> route == HubWebDestination.Overview },
                     activeCustomDeskPresetId = if (it.selectedMachineFilterId != machineId) null else it.activeCustomDeskPresetId,
                 )
             }
