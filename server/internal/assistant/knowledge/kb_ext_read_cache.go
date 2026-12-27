@@ -11,7 +11,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"weak"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -202,11 +201,9 @@ func (r *kbExtReadCache) put(k kbExtReadKey, version uint64, expiresAt time.Time
 	}
 	r.bytes += size
 	if r.expiry == nil {
-		ref, epoch := weak.Make(r), k.epoch
-		r.expiry = time.AfterFunc(r.cacheTTL(), func() {
-			if cache := ref.Value(); cache != nil {
-				cache.expire(epoch)
-			}
+		epoch := k.epoch
+		r.expiry = kb.NewCacheExpiryTimer(r, r.cacheTTL(), func(cache *kbExtReadCache) {
+			cache.expire(epoch)
 		})
 	}
 }

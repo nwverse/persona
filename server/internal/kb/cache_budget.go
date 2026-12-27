@@ -4,7 +4,20 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
+	"weak"
 )
+
+// NewCacheExpiryTimer schedules a sweep without extending the lifetime of
+// the cache or its enclosing engine. The callback must not capture owner.
+func NewCacheExpiryTimer[T any](owner *T, delay time.Duration, sweep func(*T)) *time.Timer {
+	ref := weak.Make(owner)
+	return time.AfterFunc(delay, func() {
+		if cache := ref.Value(); cache != nil {
+			sweep(cache)
+		}
+	})
+}
 
 // The six local ceilings total 520 MiB. Keep each available to a busy
 // layer, but bound their combined charges across all stores and engines.

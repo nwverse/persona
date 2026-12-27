@@ -10,7 +10,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"weak"
 )
 
 // Cache byte limits bound findCache's live heap across file texts, known entry snapshots and directory listings.
@@ -249,12 +248,7 @@ func (c *findCache) beginWalkLocked() {
 	c.incomplete = false
 	c.dirUse = time.Now()
 	if c.dirTimer == nil {
-		ref := weak.Make(c)
-		c.dirTimer = time.AfterFunc(findDirsIdle, func() {
-			if cache := ref.Value(); cache != nil {
-				cache.expireDirs()
-			}
-		})
+		c.dirTimer = NewCacheExpiryTimer(c, findDirsIdle, (*findCache).expireDirs)
 	}
 }
 
@@ -861,12 +855,7 @@ func (c *findCache) dropKnownLocked() {
 // reference lets short-lived engines disappear before the idle deadline.
 func (c *findCache) armTextTimerLocked() {
 	if c.textTimer == nil {
-		ref := weak.Make(c)
-		c.textTimer = time.AfterFunc(findTextIdle, func() {
-			if cache := ref.Value(); cache != nil {
-				cache.expireTexts()
-			}
-		})
+		c.textTimer = NewCacheExpiryTimer(c, findTextIdle, (*findCache).expireTexts)
 	}
 }
 
