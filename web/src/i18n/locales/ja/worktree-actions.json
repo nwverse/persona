@@ -51,7 +51,7 @@
   "closed": "ワークスペースを閉じました",
   "linked_only": "リンクされた Git ワークツリーを削除できます。このワークスペースは閉じることができます。",
   "project_groups": "プロジェクトグループを管理…",
-  "group_title": "Orca のプロジェクトグループ",
+  "group_title": "プロジェクトグループ",
   "group_move": "移動",
   "group_create": "作成",
   "group_rename": "名前変更",
@@ -60,7 +60,7 @@
   "group_pick_project": "プロジェクトを選択",
   "group_destination": "移動先",
   "group_none": "グループなし",
-  "group_effect": "Orca でプロジェクト全体を移動します。ファイルの場所は変わりません。",
+  "group_effect": "プロジェクト全体のグループを変更します。ファイルの場所は変わりません。",
   "group_parent": "親グループ",
   "group_top": "最上位",
   "group_selection": "グループ",
@@ -70,11 +70,11 @@
   "group_count_other": "このグループから {count} 件のプロジェクトが外れます。",
   "group_confirm": "このグループを削除しますか？",
   "group_delete_button": "グループを削除",
-  "group_loss": "Orca でグループとその設定を削除します。プロジェクトとファイルは残ります。",
-  "group_protected": "このグループは保護されているか、フック、子グループ、フォルダ、非表示の項目が含まれています。削除する前に Orca で確認してください。",
-  "group_saved": "Orca に保存しました。",
+  "group_loss": "グループとその設定を削除します。プロジェクトとファイルは残ります。",
+  "group_protected": "このグループは保護されているか、自動処理、子グループ、フォルダ、非表示の項目が含まれています。削除する前にパソコンで確認してください。",
+  "group_saved": "プロジェクトグループを更新しました。",
   "group_refresh": "更新",
   "group_review": "更新して最新のグループを確認してから、次の変更を行ってください。",
   "group_missing": "この項目は利用できなくなりました。別の項目を選択してください。",
-  "group_list_invalid": "Orca のグループ一覧を確認できませんでした。"
+  "group_list_invalid": "プロジェクトグループの一覧をすべて読み込めませんでした。"
 }
