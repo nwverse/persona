@@ -243,9 +243,9 @@ check, never permission to take it.
 
 Why the rules exist, in this repository's own code:
 
-- **One type plays three roles.** `InboxItem` (`server/internal/assistant/inbox.go`) is the wire shape, the stored row
+- **One type plays three roles.** `InboxItem` (`server/internal/assistant/inbox/record/item.go`) is the wire shape, the stored row
   and the domain type at once, with exported, json-tagged fields (`awk '/^type InboxItem struct/,/^}/'
-  server/internal/assistant/inbox.go`), so callers decide from its fields:
+  server/internal/assistant/inbox/record/item.go`), so callers decide from its fields:
   `git grep -nE '\.(DoneAt|DoneBy) = ' -- 'server/internal/assistant/*.go' ':!*_test.go'` lists writes of an item's or
   a to-do's done state, each with its own meaning.
 - **Validating constructors are skipped.** `sessionhistory` validates input in `Parse`, yet
@@ -1375,6 +1375,9 @@ in `server/internal/nodecmd/machine_probe.go`. The probe methods share one provi
   `Node.handleMethod` supplies its `Admission`, after route epoch fencing, alias and thread resolution, identity
   checks and route selection. Use `Admission.SessionID()` for the resolved target. Ordinary dispatch cannot call
   this handler. Session methods with specialized handling remain in the switch until migrated.
+- `session.start` and `session.start.work` leave `Node.handleMethod` right after the shared decode. `prepareSessionStart`
+  (`server/internal/node/start_op.go`) checks the visitor and reserved sessions, takes the route lease, resolves
+  aliases, identity, route and owner, and fetches the launcher's key, in that order. `startSession` then starts it.
 - The name lists in `server/internal/node/node_methods.go` also drive the registration guard and switch freeze.
   `session.*`, `terminal.*`, `assistant.send`, `assistant.answer_again`, `assistant.permissions.reset` and
   `codex.answer` are protected. Neither table accepts a delivery alias or a dedicated dispatcher's namespace.
@@ -2041,6 +2044,15 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   (`todo_scope.go`, the work domain's until it has a package), the spaces' policies and records (`track_registry.go`,
   `conversation_space.go`), the caller's space and machine, and the category tagging (`info_use.go`). Archguard's
   `TestOutboundRulesStayWithTheirOwners` keeps the decisions out of the root by name, and the adapter without a branch.
+- **The Inbox's item record** is `assistant/inbox/record` (#43790): `InboxItem` with the types it stores, how the list and
+  the item's own page show it, and every decision that reads or changes that one row only. It takes no lock and does no
+  storage: the inbox's book, still in the root, holds the items, and calls the record under its lock. The exported
+  fields are the stored ones. What only this process knows of an item stays unexported and is used through operations
+  named for their meaning (`runtime.go`), because undoing a failed write copies the exported fields by reflection and
+  must leave the rest alone. The root keeps same-name aliases in `aliases_inbox.go`, a file that only shrinks. What
+  stays in the root needs more than the row: `authorizeExternalReview` reads the caller and `keepToldOthers` uses the
+  task package. Archguard's `TestInboxRecordStaysWithItsOwner` keeps the moved names out of the root, and locks,
+  storage and goroutines out of the record.
 - **Guests and visitors**: `guest.go` has what the root knows of a guest, an outward reader and a visitor whatever the
   channel (the walk back to a visitor's root is `requestrole.VisitorTree`); `larkx_dm.go` is the Lark private-DM
   adapter in one block, which tells two facts of its own (`visitorGuest`, `visitorKept`). `guest.go` imports nothing of
