@@ -67,11 +67,6 @@ func TestClassifyMemoryPrivacyAndInfoUseSensitiveDomain(t *testing.T) {
 		{name: "health origin space", originSpace: "health", wantHealth: true},
 		{name: "health legacy subject", subjects: []string{"track:health"}, wantHealth: true},
 		{name: "life origin space", originSpace: "private", wantLife: true},
-		{name: "life-space origin with general domain fails closed to life", domain: "general", originSpace: "life-space", wantLife: true},
-		{name: "explicit work domain on life-space slug stays work", domain: "work", originSpace: "life-space"},
-		{name: "explicit work domain on life slug stays work", domain: "work", originSpace: "life"},
-		{name: "health origin space overrides explicit work domain", domain: "work", originSpace: "health", wantHealth: true},
-		{name: "sensitive category overrides explicit work domain on life-space", domain: "work", originSpace: "life-space", categories: []string{"finance"}, wantLife: true},
 		{name: "life legacy subject", subjects: []string{"track:life"}, wantLife: true},
 		{name: "finance category", categories: []string{"finance"}, wantLife: true},
 		{name: "relationships category exact match", categories: []string{" Relationships "}, wantLife: true},
@@ -198,17 +193,12 @@ func TestAllowMemoryInSceneMatrix(t *testing.T) {
 		t.Fatalf("work categories [healthcheck, personal access token] misclassified or blocked in work_space: privacy=%+v", workSubstr)
 	}
 
-	// Reserved health origin space segments always override an erroneous "work" domain (fail-closed);
-	// personal/life origin space segments fail closed when domain is omitted or general, while an
-	// authoritative Hub "work" domain on a space slug takes precedence unless sensitive categories/subjects exist.
+	// Reserved health/personal origin space segments override an erroneous "work" domain (fail-closed).
 	if p := ClassifyMemoryPrivacy("work", nil, "apple-health", nil); !p.IsHealth() {
 		t.Fatalf("apple-health with domain=work classified as %+v, want OwnerHealth", p)
 	}
-	if p := ClassifyMemoryPrivacy("", nil, "family-travel", nil); !p.IsLife() {
-		t.Fatalf("family-travel with empty domain classified as %+v, want OwnerLife", p)
-	}
-	if p := ClassifyMemoryPrivacy("work", nil, "family-travel", nil); p.IsSensitive() {
-		t.Fatalf("family-travel with explicit Hub domain=work classified as %+v, want WorkOrGeneral", p)
+	if p := ClassifyMemoryPrivacy("work", nil, "family-travel", nil); !p.IsLife() {
+		t.Fatalf("family-travel with domain=work classified as %+v, want OwnerLife", p)
 	}
 }
 

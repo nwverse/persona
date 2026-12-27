@@ -97,7 +97,7 @@ func oracleQueryLiveRecallCandidates(
 
 	if in.State != nil {
 		for _, e := range in.State.Entries {
-			if !liveEligibleEntry(in.State, e, derived.entityNames, derived.excluded, allowLife, opts.SpaceDomains) || req.ExitQuarantine.Has(e.ID) {
+			if !liveEligibleEntry(in.State, e, derived.entityNames, derived.excluded, allowLife) || req.ExitQuarantine.Has(e.ID) {
 				continue
 			}
 			totalDocs++
@@ -242,7 +242,7 @@ func oracleQueryLiveRecallCandidates(
 	seen := make(map[string]bool, topN+len(wantIDs))
 	if in.State != nil && topN > 0 {
 		for _, h := range winSlice {
-			src := recallSourceFromEntryWithLookup(in.State, h.e, derived.entityNames, derived.excluded, opts.SpaceDomains)
+			src := recallSourceFromEntryWithLookup(in.State, h.e, derived.entityNames, derived.excluded)
 			if entryTombstoned(in.State, h.e, derived.excluded, in.Tombstones) {
 				src.Tombstoned = true
 			}

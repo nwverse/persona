@@ -486,7 +486,6 @@ func recallTotalCap(trigger string, override int) int {
 
 func filterRecallDomain(items []RecallItem, req RecallRequest) []RecallItem {
 	allowLife := RecallRequestAllowsLife(req)
-	spaceDomains := EffectiveSpaceDomains(req.SpaceDomains, req.Space, req.Domain)
 	out := make([]RecallItem, 0, len(items))
 	for _, it := range items {
 		if req.ExitQuarantine.Has(it.ID) {
@@ -509,12 +508,9 @@ func filterRecallDomain(items []RecallItem, req RecallRequest) []RecallItem {
 				texts = append(texts, it.Triggers.TaskHint)
 			}
 		}
-		cls := ClassifyRecallPrivacy(RecallPrivacyInput{Domain: it.Domain, OriginSpaces: spaces, Entities: ents, Texts: texts, SpaceDomains: spaceDomains})
+		cls := ClassifyRecallPrivacy(RecallPrivacyInput{Domain: it.Domain, OriginSpaces: spaces, Entities: ents, Texts: texts})
 		if cls == RecallPrivacyBlock || (cls == RecallPrivacyOwnerPrivate && !allowLife) {
 			continue
-		}
-		if effDom := EffectiveEntryDomain(it.Domain, it.OriginSpace, spaceDomains); effDom != "" {
-			it.Domain = RecallPrivacyToWireDomain(effDom, cls)
 		}
 		out = append(out, it)
 	}

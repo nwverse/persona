@@ -221,7 +221,6 @@ type liveIndexStateDiff struct {
 	targetState    *store.State
 	excluded       excludedContactSet
 	entityNames    map[string][]string
-	spaceDomainsFP string
 	suppressed     []uint32
 	changedEntries []*entry.Entry
 }
@@ -230,13 +229,12 @@ type liveIndexStateDiff struct {
 // the background alongside RecallIndex. DocIDs are partitioned so [0..publicCount)
 // are non-private entries and [publicCount..totalDocs) are owner-private entries.
 type recallLiveInvertedIndex struct {
-	baseState      *store.State
-	snapSeq        uint64
-	deltaGen       uint64
-	buildGen       uint64
-	excluded       excludedContactSet
-	entityNames    map[string][]string
-	spaceDomainsFP string
+	baseState   *store.State
+	snapSeq     uint64
+	deltaGen    uint64
+	buildGen    uint64
+	excluded    excludedContactSet
+	entityNames map[string][]string
 
 	docs           []*entry.Entry
 	docFlags       []uint8
@@ -1099,18 +1097,7 @@ func buildRecallLiveIndexCtx(
 	excluded excludedContactSet,
 	snapSeq, deltaGen, buildGen uint64,
 ) *recallLiveInvertedIndex {
-	return buildRecallLiveIndexWithSpaceDomainsCtx(ctx, st, entityNames, excluded, snapSeq, deltaGen, buildGen, nil)
-}
-
-func buildRecallLiveIndexWithSpaceDomainsCtx(
-	ctx context.Context,
-	st *store.State,
-	entityNames map[string][]string,
-	excluded excludedContactSet,
-	snapSeq, deltaGen, buildGen uint64,
-	spaceDomains map[string]string,
-) *recallLiveInvertedIndex {
-	idx, _ := buildRecallLiveIndexWithSpaceDomainsCtxErr(ctx, st, entityNames, excluded, snapSeq, deltaGen, buildGen, spaceDomains)
+	idx, _ := buildRecallLiveIndexCtxErr(ctx, st, entityNames, excluded, snapSeq, deltaGen, buildGen)
 	return idx
 }
 
@@ -1121,28 +1108,16 @@ func buildRecallLiveIndexCtxErr(
 	excluded excludedContactSet,
 	snapSeq, deltaGen, buildGen uint64,
 ) (*recallLiveInvertedIndex, error) {
-	return buildRecallLiveIndexWithSpaceDomainsCtxErr(ctx, st, entityNames, excluded, snapSeq, deltaGen, buildGen, nil)
-}
-
-func buildRecallLiveIndexWithSpaceDomainsCtxErr(
-	ctx context.Context,
-	st *store.State,
-	entityNames map[string][]string,
-	excluded excludedContactSet,
-	snapSeq, deltaGen, buildGen uint64,
-	spaceDomains map[string]string,
-) (*recallLiveInvertedIndex, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, nil
 	}
 	idx := &recallLiveInvertedIndex{
-		baseState:      st,
-		snapSeq:        snapSeq,
-		deltaGen:       deltaGen,
-		buildGen:       buildGen,
-		excluded:       excluded,
-		entityNames:    entityNames,
-		spaceDomainsFP: memsrc.SpaceDomainsFingerprint(spaceDomains),
+		baseState:   st,
+		snapSeq:     snapSeq,
+		deltaGen:    deltaGen,
+		buildGen:    buildGen,
+		excluded:    excluded,
+		entityNames: entityNames,
 	}
 	if st == nil || len(st.Entries) == 0 {
 		return idx, nil
@@ -1160,15 +1135,11 @@ func buildRecallLiveIndexWithSpaceDomainsCtxErr(
 		if e != nil && len(e.Members) > 0 {
 			clusterEntries = append(clusterEntries, e)
 		}
-		cls, ok := liveEligibleEntryClass(st, e, entityNames, excluded, true, spaceDomains)
+		cls, ok := liveEligibleEntryClass(st, e, entityNames, excluded, true)
 		if !ok {
 			continue
 		}
-		effDom := memsrc.EffectiveEntryDomain(e.Domain, e.OriginSpace, spaceDomains)
-		if effDom == "" {
-			effDom = e.Domain
-		}
-		if cls != memsrc.RecallPrivacyOwnerPrivate && memsrc.IsKnownPublicRecallDomain(effDom) {
+		if cls != memsrc.RecallPrivacyOwnerPrivate && memsrc.IsKnownPublicRecallDomain(e.Domain) {
 			pubDocs = append(pubDocs, e)
 		} else {
 			privDocs = append(privDocs, e)
@@ -1275,22 +1246,11 @@ func (idx *recallLiveInvertedIndex) diffForState(
 	excluded excludedContactSet,
 	entityNames map[string][]string,
 ) (*liveIndexStateDiff, bool) {
-	return idx.diffForStateWithSpaceDomains(ctx, st, excluded, entityNames, "")
-}
-
-func (idx *recallLiveInvertedIndex) diffForStateWithSpaceDomains(
-	ctx context.Context,
-	st *store.State,
-	excluded excludedContactSet,
-	entityNames map[string][]string,
-	spaceFP string,
-) (*liveIndexStateDiff, bool) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, false
 	}
 	idx.diffMu.Lock()
 	if c := idx.diffCache; c != nil && c.targetState == st &&
-		c.spaceDomainsFP == spaceFP &&
 		excludedContactSetsEqual(c.excluded, excluded) &&
 		entityNameLookupsEqual(c.entityNames, entityNames) {
 		idx.diffMu.Unlock()
@@ -1300,7 +1260,6 @@ func (idx *recallLiveInvertedIndex) diffForStateWithSpaceDomains(
 
 	excludedSame := excludedContactSetsEqual(idx.excluded, excluded)
 	entitySame := entityNameLookupsEqual(idx.entityNames, entityNames)
-	spaceSame := idx.spaceDomainsFP == spaceFP
 
 	var suppressed []uint32
 	var changed []*entry.Entry
@@ -1322,7 +1281,7 @@ func (idx *recallLiveInvertedIndex) diffForStateWithSpaceDomains(
 		if idx.baseState != nil {
 			baseEntries = idx.baseState.Entries
 		}
-		if st == idx.baseState && excludedSame && entitySame && spaceSame {
+		if st == idx.baseState && excludedSame && entitySame {
 			// Exact match; nothing changed.
 		} else if !entitySame {
 			scanned := 0
@@ -1359,13 +1318,6 @@ func (idx *recallLiveInvertedIndex) diffForStateWithSpaceDomains(
 				if basePtr, ok := baseEntries[id]; ok {
 					if basePtr == cur {
 						unchanged++
-						if !spaceSame && cur != nil && (cur.OriginSpace != "" || len(cur.Members) > 0) {
-							if oldDoc, wasIdx := idx.lookupDocID(id); wasIdx {
-								addSup(oldDoc)
-							}
-							changed = append(changed, cur)
-							continue
-						}
 						if !excludedSame && cur != nil {
 							if oldDoc, wasIdx := idx.lookupDocID(id); wasIdx {
 								if excluded.matchEntry(cur) {
@@ -1406,10 +1358,6 @@ func (idx *recallLiveInvertedIndex) diffForStateWithSpaceDomains(
 					if p == nil || st.Entries[p.ID] != p {
 						continue
 					}
-					if !spaceSame {
-						// Already suppressed and appended to changed in the loop above.
-						continue
-					}
 					memberChanged := false
 					for _, mid := range p.Members {
 						baseMem := baseEntries[mid]
@@ -1444,7 +1392,6 @@ func (idx *recallLiveInvertedIndex) diffForStateWithSpaceDomains(
 		targetState:    st,
 		excluded:       excluded,
 		entityNames:    entityNames,
-		spaceDomainsFP: spaceFP,
 		suppressed:     suppressed,
 		changedEntries: changed,
 	}
@@ -2048,7 +1995,6 @@ func queryLiveRecallCandidatesWithIndex(
 	matcher := memsrc.NewRecallTokenMatcher(qTerms, ents, projs)
 	var aBuf, bBuf [16]string
 
-	wantSpaceFP := memsrc.SpaceDomainsFingerprint(opts.SpaceDomains)
 	var suppressed map[uint32]struct{}
 	var deltaEntries []*entry.Entry
 	if inv == nil {
@@ -2062,10 +2008,9 @@ func queryLiveRecallCandidatesWithIndex(
 		}
 	} else {
 		if in.State != inv.baseState ||
-			wantSpaceFP != inv.spaceDomainsFP ||
 			!excludedContactSetsEqual(derived.excluded, inv.excluded) ||
 			!entityNameLookupsEqual(derived.entityNames, inv.entityNames) {
-			diff, ok := inv.diffForStateWithSpaceDomains(ctx, in.State, derived.excluded, derived.entityNames, wantSpaceFP)
+			diff, ok := inv.diffForState(ctx, in.State, derived.excluded, derived.entityNames)
 			if !ok {
 				return nil, nil
 			}
@@ -2124,7 +2069,7 @@ func queryLiveRecallCandidatesWithIndex(
 		if i&255 == 0 && ctx != nil && ctx.Err() != nil {
 			return nil, nil
 		}
-		if !liveEligibleEntry(in.State, e, derived.entityNames, derived.excluded, allowLife, opts.SpaceDomains) || req.ExitQuarantine.Has(e.ID) {
+		if !liveEligibleEntry(in.State, e, derived.entityNames, derived.excluded, allowLife) || req.ExitQuarantine.Has(e.ID) {
 			continue
 		}
 		totalDocs++
@@ -2544,7 +2489,7 @@ func queryLiveRecallCandidatesWithIndex(
 	seen := make(map[string]bool, topN+len(wantIDs))
 	if in.State != nil && topN > 0 {
 		for _, h := range winSlice {
-			src := recallSourceFromEntryWithLookup(in.State, h.e, derived.entityNames, derived.excluded, opts.SpaceDomains)
+			src := recallSourceFromEntryWithLookup(in.State, h.e, derived.entityNames, derived.excluded)
 			if entryTombstoned(in.State, h.e, derived.excluded, in.Tombstones) {
 				src.Tombstoned = true
 			}

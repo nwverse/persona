@@ -149,9 +149,7 @@ type RecallRequest struct {
 	TensionActive bool `json:"tension_active,omitempty"`
 	// NowDay is an optional evaluation day (YYYY-MM-DD) for TTL checks;
 	// wire-invisible like other evaluation hooks.
-	NowDay string `json:"-"`
-	// SpaceDomains supplies Hub-resolved space->domain mappings (wire-invisible).
-	SpaceDomains   map[string]string     `json:"-"`
+	NowDay         string                `json:"-"`
 	ExitQuarantine *entry.ExitQuarantine `json:"-"`
 }
 

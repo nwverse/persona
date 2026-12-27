@@ -228,7 +228,7 @@ func (s *Service) conversationHistoryOptions(ctx context.Context, includeArchive
 			}
 		}
 		return spaces, leaders
-	}).SpaceDomain(func(ctx context.Context, sp string) string { return s.spaceProfile(ctx, sp).Domain }).Read(time.Time{}, time.Time{}, 0, 0, here.Main)
+	}).SpaceDomain(func(ctx context.Context, sp string) string { e, _ := s.trackEntryOf(ctx, sp); return conversationhistory.ExplicitSpaceDomain(sp, e.Config.Domain) }).Read(time.Time{}, time.Time{}, 0, 0, here.Main)
 }
 
 func ownTitle(c proto.Session) string { return conversationhistory.OwnTitle(c) }

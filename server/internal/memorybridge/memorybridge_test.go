@@ -221,44 +221,6 @@ func TestAuthorizeReadFailClosed(t *testing.T) {
 	}
 }
 
-func TestAuthorizeReadSpaceDomainSingleSource(t *testing.T) {
-	cases := []struct {
-		name        string
-		space       string
-		domain      string
-		wantDomain  string
-		wantPrivate bool
-		wantDenied  bool
-	}{
-		{name: "main unset defaults to general private", space: "", domain: "", wantDomain: "general", wantPrivate: true},
-		{name: "named space unset defaults to work", space: "team-ops", domain: "", wantDomain: "work", wantPrivate: false},
-		{name: "exact life slug unset defaults to work", space: "life", domain: "", wantDomain: "work", wantPrivate: false},
-		{name: "life-space slug unset defaults to work", space: "life-space", domain: "", wantDomain: "work", wantPrivate: false},
-		{name: "explicit life domain wins on life-space", space: "life-space", domain: "life", wantDomain: "life", wantPrivate: true},
-		{name: "explicit life domain wins on custom space", space: "custom-space", domain: "life", wantDomain: "life", wantPrivate: true},
-		{name: "explicit work domain wins on life slug", space: "life", domain: "work", wantDomain: "work", wantPrivate: false},
-		{name: "health slug denied", space: "health", domain: "", wantDenied: true},
-		{name: "health domain denied", space: "life-space", domain: "health", wantDenied: true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			grant, err := AuthorizeRead(nil, tc.space, tc.domain, "conv-1", true, true, false, false, false)
-			if tc.wantDenied {
-				if !errors.Is(err, ErrSpaceDenied) || grant.valid {
-					t.Fatalf("got grant=%+v err=%v, want ErrSpaceDenied", grant, err)
-				}
-				return
-			}
-			if err != nil || !grant.valid {
-				t.Fatalf("unexpected refusal: %v", err)
-			}
-			if grant.domain != tc.wantDomain || grant.ownerPrivate != tc.wantPrivate {
-				t.Fatalf("got domain=%q private=%v, want domain=%q private=%v", grant.domain, grant.ownerPrivate, tc.wantDomain, tc.wantPrivate)
-			}
-		})
-	}
-}
-
 func TestAuthorizeSystemSpaceRejectsGuestsAndBackground(t *testing.T) {
 	if _, err := AuthorizeSystemSpace("work", "work", "conv-1", true, false, false, false); err != nil {
 		t.Fatalf("normal delayed trigger: %v", err)
@@ -357,6 +319,55 @@ func TestBriefLifeVisibilityFollowsPrivateSpace(t *testing.T) {
 	}
 	if len(privateResult.Analogies) != 2 {
 		t.Fatalf("private main lost an authorized life analogy: %+v", privateResult.Analogies)
+	}
+}
+
+func TestBriefPropagatesCallerScene(t *testing.T) {
+	cases := []struct {
+		name      string
+		space     string
+		domain    string
+		outward   bool
+		wantScene wire.MemoryCallerScene
+		wantPriv  bool
+	}{
+		{name: "main conversation", space: "", domain: "", outward: false, wantScene: wire.MemoryCallerSceneOwnerMain, wantPriv: true},
+		{name: "owner private life space", space: "life-space", domain: "life", outward: false, wantScene: wire.MemoryCallerSceneOwnerPrivateSpace, wantPriv: true},
+		{name: "named work space", space: "team-ops", domain: "work", outward: false, wantScene: wire.MemoryCallerSceneWorkSpace, wantPriv: false},
+		{name: "outward main fails closed to outward", space: "", domain: "", outward: true, wantScene: wire.MemoryCallerSceneOutward, wantPriv: false},
+		{name: "outward life space fails closed to outward", space: "life-space", domain: "life", outward: true, wantScene: wire.MemoryCallerSceneOutward, wantPriv: false},
+		{name: "outward work space uses outward", space: "team-ops", domain: "work", outward: true, wantScene: wire.MemoryCallerSceneOutward, wantPriv: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := &fakeMemory{briefResult: wire.MemoryTensionBriefResult{Mode: "on", Status: wire.MemoryTensionBriefStatusNoAnalogy}}
+			svc := newTestService(mem, newFakeReceipts())
+			grant, err := AuthorizeRead(nil, tc.space, tc.domain, "conv-scene", true, true, false, false, tc.outward)
+			if err != nil {
+				t.Fatalf("AuthorizeRead: %v", err)
+			}
+			if _, status, err := svc.Brief(context.Background(), grant, "Should we expand the release window?"); err != nil || status != BriefOK {
+				t.Fatalf("Brief status=%q err=%v", status, err)
+			}
+			if len(mem.briefParams) != 1 {
+				t.Fatalf("brief calls = %d, want 1", len(mem.briefParams))
+			}
+			got := mem.briefParams[0]
+			if got.CallerScene != tc.wantScene || got.IsOwnerPrivateSpace != tc.wantPriv {
+				t.Fatalf("Brief params caller_scene=%q is_owner_private_space=%v, want %q / %v",
+					got.CallerScene, got.IsOwnerPrivateSpace, tc.wantScene, tc.wantPriv)
+			}
+		})
+	}
+
+	// A raw grant without a valid caller scene fails closed to work_space (never empty).
+	mem := &fakeMemory{briefResult: wire.MemoryTensionBriefResult{Mode: "on", Status: wire.MemoryTensionBriefStatusNoAnalogy}}
+	svc := newTestService(mem, newFakeReceipts())
+	if _, status, err := svc.Brief(context.Background(), testGrant("team-ops", "conv-raw", false), "Should we expand the release window?"); err != nil || status != BriefOK {
+		t.Fatalf("raw grant Brief status=%q err=%v", status, err)
+	}
+	if len(mem.briefParams) != 1 || mem.briefParams[0].CallerScene != wire.MemoryCallerSceneWorkSpace {
+		t.Fatalf("raw grant caller_scene = %+v, want work_space", mem.briefParams)
 	}
 }
 

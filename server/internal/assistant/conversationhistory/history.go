@@ -113,8 +113,9 @@ type Options struct {
 	// key for each direction leader; its value is the bound project slug, which
 	// may be empty.
 	placeFacts func(ctx context.Context, ids []string) (spaces, leaders map[string]string)
-	// spaceDomain resolves a non-main space slug to its Hub-resolved memory domain
-	// (Service.spaceProfile(ctx, space).Domain). Nil omits space_domain.
+	// spaceDomain resolves a non-main space slug to its explicitly configured
+	// memory domain (or "health" for the built-in health space). Spaces without an
+	// explicit domain return "" so space_domain is omitted. Nil omits space_domain.
 	spaceDomain func(ctx context.Context, space string) string
 	// logical resolves physical segments to their logical conversation; sameMachine recognizes an alias of
 	// the logical root's machine. A nil lookup means logical conversations are not configured.
@@ -167,8 +168,29 @@ func (o Options) Places(facts func(ctx context.Context, ids []string) (spaces, l
 	return o
 }
 
-// SpaceDomain is o with the manager's authoritative space-profile domain
-// resolver for non-main spaces.
+// ExplicitSpaceDomain returns the wire space_domain for a non-main space: the
+// explicitly configured memory domain when set, "health" for the built-in
+// health space, and "" for unset non-health spaces so wire APIs omit
+// space_domain instead of asserting a default.
+func ExplicitSpaceDomain(space, configured string) string {
+	sp := strings.ToLower(strings.TrimSpace(space))
+	if sp == "" {
+		return ""
+	}
+	if sp == "health" {
+		return "health"
+	}
+	dom := strings.ToLower(strings.TrimSpace(configured))
+	switch dom {
+	case "work", "life", "health", "general":
+		return dom
+	default:
+		return ""
+	}
+}
+
+// SpaceDomain is o with the manager's explicit space-domain resolver for
+// non-main spaces (returning "" for unset non-health spaces).
 func (o Options) SpaceDomain(fn func(ctx context.Context, space string) string) Options {
 	o.spaceDomain = fn
 	return o
@@ -212,7 +234,7 @@ func (o *Options) applyPlaces(ctx context.Context, items []assistantwire.Assista
 		}
 		dom, ok := domains[e.Space]
 		if !ok {
-			dom = o.spaceDomain(ctx, e.Space)
+			dom = ExplicitSpaceDomain(e.Space, o.spaceDomain(ctx, e.Space))
 			domains[e.Space] = dom
 		}
 		e.SpaceDomain = dom
@@ -382,7 +404,7 @@ func (o Options) SessionPlaces(ctx context.Context, ids []wireids.SessionID) (as
 			if space != "" && o.spaceDomain != nil {
 				dom, ok := domains[space]
 				if !ok {
-					dom = o.spaceDomain(ctx, space)
+					dom = ExplicitSpaceDomain(space, o.spaceDomain(ctx, space))
 					domains[space] = dom
 				}
 				e.SpaceDomain = dom

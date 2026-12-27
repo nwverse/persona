@@ -84,8 +84,8 @@ func IsHealthTag(raw string) bool { return hasExactToken(raw, healthTagTokens) }
 func IsHealthSpaceTag(raw string) bool { return hasSpaceToken(raw, healthTagTokens) }
 
 // IsPersonalSpaceTag reports whether a structured origin space denotes a personal
-// or life-domain space by delimiter-segmented reserved token match (used as a
-// fail-closed fallback when an entry omits an explicit work domain).
+// or life-domain space by delimiter-segmented reserved token match (fail-closed:
+// reserved personal/life space segments always override a "work" domain).
 func IsPersonalSpaceTag(raw string) bool { return hasSpaceToken(raw, lifeSpaceTokens) }
 
 // IsLifeCategoryTag reports whether a structured category tag denotes personal or
@@ -157,8 +157,7 @@ func ClassifyMemoryPrivacy(domain string, categories []string, originSpace strin
 			return MemoryPrivacyOwnerLife()
 		}
 	}
-	normDom := strings.ToLower(strings.TrimSpace(domain))
-	if (normDom == "" || normDom == "general") && IsPersonalSpaceTag(originSpace) {
+	if IsPersonalSpaceTag(originSpace) {
 		return MemoryPrivacyOwnerLife()
 	}
 	for _, subj := range subjects {

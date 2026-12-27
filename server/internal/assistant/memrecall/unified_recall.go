@@ -130,7 +130,10 @@ func isExplicitLifeSpace(space, domain string) bool {
 	if space == "health" || domain == "health" || domain == "work" || domain == "workspace" {
 		return false
 	}
-	return isLifeOrPersonalTag(domain)
+	if isLifeOrPersonalTag(domain) {
+		return true
+	}
+	return isLifeOrPersonalTag(space) && domain == ""
 }
 
 func isExplicitHealthSpace(space, domain string) bool {

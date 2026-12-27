@@ -306,9 +306,6 @@ func TestResolveAssemblyCallerScene(t *testing.T) {
 		{name: "owner main", role: RoleRecall, memoryRole: "main", spaceKnown: true, want: wire.MemoryCallerSceneOwnerMain},
 		{name: "owner leader", role: RoleRecall, memoryRole: "leader", spaceKnown: true, want: wire.MemoryCallerSceneOwnerLeader},
 		{name: "owner life space", role: RoleRecall, space: "life", spaceKnown: true, domain: "life", want: wire.MemoryCallerSceneOwnerPrivateSpace},
-		{name: "owner life-space explicit life", role: RoleRecall, space: "life-space", spaceKnown: true, domain: "life", want: wire.MemoryCallerSceneOwnerPrivateSpace},
-		{name: "life slug unset domain defaults to work space", role: RoleRecall, space: "life", spaceKnown: true, domain: "", want: wire.MemoryCallerSceneWorkSpace},
-		{name: "life-space slug unset domain defaults to work space", role: RoleRecall, space: "life-space", spaceKnown: true, domain: "", want: wire.MemoryCallerSceneWorkSpace},
 		{name: "owner health space", role: RoleRecall, space: "health", spaceKnown: true, domain: "health", want: wire.MemoryCallerSceneOwnerPrivateSpace},
 		{name: "work space leader", role: RoleRecall, memoryRole: "leader", space: "team-ops", spaceKnown: true, domain: "work", want: wire.MemoryCallerSceneWorkSpace},
 		{name: "unclassified side chat", role: RoleRecall, spaceKnown: true, want: wire.MemoryCallerSceneWorkSpace},
@@ -324,5 +321,83 @@ func TestResolveAssemblyCallerScene(t *testing.T) {
 				t.Fatalf("ResolveAssemblyCallerScene = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestWorkSpaceSameSpaceReadbackAndStrictIsolation(t *testing.T) {
+	mustEntry := func(w wire.MemoryEntry) Entry {
+		t.Helper()
+		w.Status = "active"
+		e, ok, _ := FromWire(w)
+		if !ok {
+			t.Fatalf("invalid fixture %+v", w)
+		}
+		return e
+	}
+
+	lifeSameSpace := mustEntry(wire.MemoryEntry{ID: "life-own", Text: "household routine note", Domain: "life", OriginSpace: "life-space"})
+	lifeSameSpaceCat := mustEntry(wire.MemoryEntry{ID: "life-own-fin", Text: "budget checkpoint", Domain: "life", OriginSpace: "life-space", Categories: []string{"finance"}})
+	workOnPersonalSlug := mustEntry(wire.MemoryEntry{ID: "work-life-slug", Text: "project milestone note", Domain: "work", OriginSpace: "life-space"})
+	lifeOtherSpace := mustEntry(wire.MemoryEntry{ID: "life-other", Text: "other personal note", Domain: "life", OriginSpace: "family-hub"})
+	lifeNoOrigin := mustEntry(wire.MemoryEntry{ID: "life-global", Text: "unspaced personal note", Domain: "life"})
+	healthDomainOwn := mustEntry(wire.MemoryEntry{ID: "health-dom", Text: "clinic note", Domain: "health", OriginSpace: "life-space"})
+	healthCatOwn := mustEntry(wire.MemoryEntry{ID: "health-cat", Text: "sleep metric", Domain: "life", OriginSpace: "life-space", Categories: []string{"health"}})
+	healthSubjOwn := mustEntry(wire.MemoryEntry{ID: "health-subj", Text: "legacy health note", Domain: "life", OriginSpace: "life-space", Subjects: []string{"track:health"}})
+	healthSpaceOwn := mustEntry(wire.MemoryEntry{ID: "health-sp", Text: "built-in health note", Domain: "health", OriginSpace: "health"})
+	portraitOwn := mustEntry(wire.MemoryEntry{ID: "portrait-own", Text: "legacy portrait note", Domain: "life", OriginSpace: "life-space", Subjects: []string{"track:portrait"}})
+	workLifeMismatch := mustEntry(wire.MemoryEntry{ID: "team-life", Text: "life item tagged with work origin", Domain: "life", OriginSpace: "team-ops"})
+
+	// 1. work_space allows same-space non-health readback (including explicit domain=life space).
+	lifeSpaceWorkCaller := NewScene("life-space", "life", nil, "track").WithCallerScene(wire.MemoryCallerSceneWorkSpace)
+	if !lifeSpaceWorkCaller.Includes(lifeSameSpace) {
+		t.Fatal("work_space must allow reading back same-space domain=life entry")
+	}
+	if !lifeSpaceWorkCaller.Includes(lifeSameSpaceCat) {
+		t.Fatal("work_space must allow reading back same-space domain=life entry with non-health category")
+	}
+	workOnLifeSlugScene := NewScene("life-space", "work", nil, "track").WithCallerScene(wire.MemoryCallerSceneWorkSpace)
+	if !workOnLifeSlugScene.Includes(workOnPersonalSlug) {
+		t.Fatal("work_space must allow reading back same-space domain=work entry on life-space slug")
+	}
+	if workOnLifeSlugScene.Includes(lifeSameSpace) {
+		t.Fatal("work-domain space must still reject domain=life entry even with matching origin_space")
+	}
+
+	// 2. Cross-space, unspaced, health, portrait, and cross-domain entries stay strictly blocked in work_space.
+	for _, blocked := range []Entry{
+		lifeOtherSpace,
+		lifeNoOrigin,
+		healthDomainOwn,
+		healthCatOwn,
+		healthSubjOwn,
+		portraitOwn,
+	} {
+		if lifeSpaceWorkCaller.Includes(blocked) {
+			t.Fatalf("work_space leaked %q", blocked.ID())
+		}
+	}
+	if NewScene("health", "health", nil, "track").WithCallerScene(wire.MemoryCallerSceneWorkSpace).Includes(healthSpaceOwn) {
+		t.Fatal("work_space must strictly block health entries even when origin_space is health")
+	}
+	if NewScene("team-ops", "work", nil, "track").WithCallerScene(wire.MemoryCallerSceneWorkSpace).Includes(workLifeMismatch) {
+		t.Fatal("work_space with domain=work must reject domain=life entry even with matching origin_space")
+	}
+
+	// 3. High-risk caller scenes strictly block same-space sensitive entries without relaxation.
+	for _, sc := range []Scene{
+		NewScene("life-space", "life", nil, "track").WithCallerScene(wire.MemoryCallerSceneDevAgentHandoff),
+		NewScene("life-space", "life", nil, "track").WithCallerScene(wire.MemoryCallerSceneDevAgentHandoff).WithConfirmedTopic([]string{"finance"}),
+		NewScene("life-space", "life", nil, "track").WithCallerScene(wire.MemoryCallerSceneOutward),
+		NewScene("life-space", "life", nil, "track").WithCallerScene(wire.MemoryCallerSceneLockscreenPush),
+		NewScene("life-space", "life", nil, "track").WithCallerScene(wire.MemoryCallerSceneThirdPartyExt),
+		NewScene("life-space", "work", nil, "track").WithCallerScene(wire.MemoryCallerSceneOutward),
+		NewScene("life-space", "work", nil, "track").WithCallerScene(wire.MemoryCallerSceneLockscreenPush),
+		NewScene("life-space", "work", nil, "track").WithCallerScene(wire.MemoryCallerSceneThirdPartyExt),
+	} {
+		for _, entry := range []Entry{lifeSameSpace, lifeSameSpaceCat, workOnPersonalSlug, healthDomainOwn} {
+			if sc.Includes(entry) {
+				t.Fatalf("high-risk scene %q (domain=%q) leaked same-space entry %q", sc.CallerScene(), sc.Domain(), entry.ID())
+			}
+		}
 	}
 }
