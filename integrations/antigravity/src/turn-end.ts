@@ -34,6 +34,84 @@ export interface TurnEnd {
 
 const STOP_REASONS = new Set(["end_turn", "max_tokens", "max_turn_requests", "refusal"]);
 const FINISH = "mcp__persona__supervision_finish", QUIET = "mcp__persona__schedule_run_quiet";
+const CANCELLED_STEP_STATUSES = new Set(["CANCELLED", "CANCELED", "CORTEX_STEP_STATUS_CANCELLED", "CORTEX_STEP_STATUS_CANCELED"]);
+const ACTIVE_STEP_STATUSES = new Set(["RUNNING", "PENDING", "IN_PROGRESS", "QUEUED", "CORTEX_STEP_STATUS_RUNNING", "CORTEX_STEP_STATUS_PENDING", "CORTEX_STEP_STATUS_IN_PROGRESS", "CORTEX_STEP_STATUS_QUEUED"]);
+
+export const CANCELLED_AFTER_TOOLS_ERROR = "Turn was cancelled after tool execution before a reply was produced. Please try again.";
+
+export function cancelledAfterToolsTurnError() {
+  return {
+    turn_error: CANCELLED_AFTER_TOOLS_ERROR,
+    turn_error_kind: "no_output" as const,
+    turn_error_after_work: true,
+  };
+}
+
+function isCompletedGenericStep(step: EndStep | null | undefined): boolean {
+  if (!step || normalizeStepType(step.type) !== "GENERIC") return false;
+  const st = typeof step.status === "string" ? step.status.trim().toUpperCase() : "";
+  return !CANCELLED_STEP_STATUSES.has(st) && !ACTIVE_STEP_STATUSES.has(st);
+}
+
+/** Count completed GENERIC tool-result steps since the latest explicit user input. */
+export function completedToolResults(steps: readonly EndStep[]): number {
+  let count = 0;
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i]!;
+    if (normalizeStepType(step.type) === "USER_INPUT") break;
+    if (isCompletedGenericStep(step)) count++;
+  }
+  return count;
+}
+
+/** Pre-cancel tool count and reply text length snapshot for structured cancel logging. */
+export function turnCancelStats(turn?: {
+  readonly liveSteps?: readonly EndStep[];
+  readonly streamingText?: string;
+  readonly liveToolsById?: ReadonlyMap<string, { resultStep?: EndStep | null }>;
+} | null, extraSteps?: readonly EndStep[]) {
+  const liveSteps = Array.isArray(turn?.liveSteps) ? turn.liveSteps : [];
+  const liveWork = workOf(liveSteps);
+  const extraWork = extraSteps?.length ? workOf(extraSteps) : undefined;
+  let liveMapResults = 0;
+  if (turn?.liveToolsById) {
+    for (const entry of turn.liveToolsById.values()) {
+      if (isCompletedGenericStep(entry?.resultStep)) liveMapResults++;
+    }
+  }
+  const toolResults = Math.max(
+    completedToolResults(liveSteps),
+    extraSteps?.length ? completedToolResults(extraSteps) : 0,
+    liveMapResults,
+  );
+  const tools = Math.max(liveWork.tools, extraWork?.tools ?? 0, turn?.liveToolsById?.size ?? 0, toolResults);
+  const streamChars = typeof turn?.streamingText === "string" ? [...turn.streamingText.trim()].length : 0;
+  const replyChars = Math.max(streamChars, liveWork.reply, extraWork?.reply ?? 0);
+  return {
+    tools,
+    toolResults,
+    replyChars,
+    quiet: liveWork.quiet || Boolean(extraWork?.quiet),
+    last: extraWork && extraWork.last !== "none" ? extraWork.last : liveWork.last,
+  };
+}
+
+/** What a cancelled turn did after completed tool results with zero final assistant reply; undefined for any other turn. */
+export function cancelledAfterToolsWithoutReply(turn: {
+  readonly liveSteps: readonly EndStep[];
+  readonly streamingText: string;
+  readonly liveToolsById?: ReadonlyMap<string, { resultStep?: EndStep | null }>;
+  readonly yielded?: boolean;
+  readonly compaction?: unknown;
+  readonly silentFinishReady?: boolean;
+  readonly cutFor?: unknown;
+  readonly gateStopped?: boolean;
+}, extraSteps?: readonly EndStep[]) {
+  if (turn.yielded || turn.compaction || turn.silentFinishReady || turn.cutFor || turn.gateStopped || turn.streamingText.trim()) return;
+  const stats = turnCancelStats(turn, extraSteps);
+  if (stats.replyChars > 0 || stats.quiet || stats.toolResults <= 0) return;
+  return stats;
+}
 
 /** What a turn's steps did: the tool calls of the whole turn, a message sent into it included; the length of the reply to
  *  its last message, the words after the last tool call since; and whether it closed with nothing to say by design. A
