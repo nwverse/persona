@@ -236,10 +236,15 @@ function reviewSummary(groups: PrimaryModelSummary[], pending: boolean, showUsag
   const judged = groups.reduce((sum, group) => sum + group.judged, 0);
   const passed = groups.reduce((sum, group) => sum + (group.firstPass?.numerator ?? 0), 0);
   const small = judged < SMALL_SAMPLE_DENOMINATOR;
-  const lead = !missing && !pending && showUsage && !small && groups.length > 1
+  const canCompare = !pending && showUsage && !small && net > 0;
+  const lead = canCompare && groups.length > 1
     ? groups.filter(g => !g.smallSample && g.judged && g.reworkTokens > 0).sort((a, b) => b.reworkTokens - a.reworkTokens)[0]
     : undefined;
   const headline = pending ? [t("dispatch.review.waiting"), missing ? t("dispatch.review.missing", { count: missing }) : ""].filter(Boolean).join(" ")
+    : missing && n && canCompare ? t("dispatch.review.partialShare", {
+      // Keep all delivered usage in the denominator and never round the minimum up.
+      n, count: missing, share: pct(Math.floor(reworked * 1000 / net) / 1000),
+    })
     : missing && n ? t("dispatch.review.partial", { n, count: missing })
     : missing ? t("dispatch.review.missing", { count: missing })
     : !n ? t("dispatch.review.zero")
@@ -634,7 +639,7 @@ export function TaskOutcomesSection({ range }: { range: number }) {
             <div className="rounded-card bg-surface px-4 py-3 shadow-card">
               <h3 className="text-base font-semibold text-ink" aria-live="polite" data-outcome-headline>{headline}</h3>
               {!isOpen && n > 0 && showUsage && <p className="mt-1 text-meta text-ink-2">
-                {lead && t("dispatch.review.lead", { model: outcomeModelLabel(lead.model), n: lead.reworkTasks, net: formatTokens(lead.reworkTokens) })}
+                {lead && t(missing ? "dispatch.review.confirmedLead" : "dispatch.review.lead", { model: outcomeModelLabel(lead.model), n: lead.reworkTasks, net: formatTokens(lead.reworkTokens) })}
                 {" "}{t("dispatch.review.whole")}
               </p>}
               <p className="mt-1 text-label text-ink-2">{t("dispatch.review.caution")}</p>

@@ -154,6 +154,8 @@
   "review.zero": "やり直しが必要なタスクはありませんでした",
   "review.missing": "{count} 件のタスクに確認記録がありません",
   "review.missingShort": "記録なし {count} 件",
+  "review.partialShare": "やり直しを確認できた {n} 件は、納品済みタスクの正味使用量の少なくとも {share} を占めます。ほかに {count} 件のタスクに確認記録がありません。",
+  "review.confirmedLead": "やり直しを確認できたタスクのうち、{model} の {n} 件は合計 {net} token を使用しました。",
   "review.partial": "{n} 件でやり直しがあり、ほかに {count} 件のタスクに確認記録がありません",
   "review.other": "その他の使用量（確認記録のないタスクを含む）",
   "review.single": "やり直しのあったタスクは {n} 件です",

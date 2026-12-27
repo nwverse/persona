@@ -946,6 +946,24 @@ describe("TaskOutcomesSection primary-model comparison", () => {
     expect(host.textContent).not.toContain("返工 0 次");
   });
 
+  it("shows a lower bound and confirmed model with sufficient partial records", async () => {
+    const [passed, reworked] = modelFixture().tasks;
+    const other = { ...passed, models: [{ requested_model: "model-beta", tokens: { input: 100 } }] };
+    hub.fixture = { ...modelFixture(), tasks: [
+      ...Array.from({ length: 3 }, (_, i) => ({ ...passed, todo_id: "passed_" + i })),
+      reworked, { ...reworked, todo_id: "another_rework" },
+      ...Array.from({ length: 7 }, (_, i) => ({ ...other, todo_id: "other_" + i })),
+      { ...other, todo_id: "missing", outcome: null },
+    ] };
+    await show(<TaskOutcomesSection range={2} />);
+    // 600 / 1700 includes the missing task in the denominator. Never round a lower bound up.
+    expect(host.querySelector("[data-outcome-headline]")?.textContent).toBe("已确认 2 个任务有返工，至少占已交付任务净用量的 35.2%。另有 1 个任务缺少验收记录。");
+    expect(host.textContent).toContain("已确认有返工的任务中，Model Alpha 组有 2 个");
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-ui-placement$=".focus"]')!.click());
+    expect(host.querySelectorAll("[data-task-row]")).toHaveLength(2);
+    expect(host.querySelector("[data-task-row=missing]")).toBeNull();
+  });
+
   it("keeps confirmed rework separate from missing records when filtering", async () => {
     const [a, b, c] = modelFixture().tasks;
     hub.fixture = { ...modelFixture(), tasks: [a, b, { ...c, outcome: null }] };
