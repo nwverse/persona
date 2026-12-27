@@ -1,11 +1,12 @@
 import importlib.util
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import tempfile
 import subprocess
 import json
 import os
 import sys
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "scripts" / "ci" / "prompt_english_ratchet.py"
@@ -52,6 +53,19 @@ class PromptEnglishRatchetTests(unittest.TestCase):
             "agents": ["agents/localized.md", "agents/old.md"],
             "kb": ["kb/one.md"],
         })
+
+    def test_nested_directories_read_the_same_where_paths_use_backslashes(self):
+        # Windows' Path for names; the fixture's own directory stays a real path.
+        names = lambda path: path if isinstance(path, Path) else PureWindowsPath(path)
+        nested = {"mcp/agents": ["mcp/agents/one.md"]}
+        listed = json.dumps(self.ratchet.encoded(nested))
+        with mock.patch.object(self.ratchet, "Path", names):
+            self.assertEqual(self.scan({"mcp/agents/one.md": "用中文写"}), nested)
+            self.assertEqual(self.ratchet.parse_baseline(listed, "fixture"),
+                             {"server/internal/prompts/mcp/agents/one.md": 1})
+            for outside in ("mcp/one.md", "/mcp/agents/one.md", "mcp/agents/../one.md", "mcp/agents/one.txt"):
+                with self.subTest(outside=outside), self.assertRaisesRegex(ValueError, "outside its directory"):
+                    self.ratchet.decode_baseline({"mcp/agents": {"count": 1, "files": [outside]}})
 
     def test_builtin_skills_allow_no_cjk(self):
         with tempfile.TemporaryDirectory() as directory:
