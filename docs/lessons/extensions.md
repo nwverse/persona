@@ -11,6 +11,12 @@
   day and the target month's first day. Test the March rebound, a yearly
   leap-day renewal and a charge already entered on the next renewal date.
 
+- GitHub search identifies a pull request by its issue database ID, while
+  the pull detail has a different database ID (#44926). Match the repository,
+  number, author and opening instant across endpoints. Recheck each ID on
+  its own endpoint and deduplicate original commits across pull requests
+  before counting authors. A committer alone cannot establish authorship.
+
 - The GitHub comparison endpoint returns a diff from the common ancestor
   (#42487). Check that ancestor against the submitted review before using the
   files. Test a force push with a convincing patch, a renamed path reused by
@@ -54,6 +60,12 @@
 - Excel stores sheet visibility on the workbook entry (#44288). Two entries pointing at the
   same worksheet part can have different states. Test both hidden states next to a visible
   entry and a namespaced lookalike attribute. The first row can still contain private data.
+
+- The same saved number can survive replacing a formula with a constant
+  (#44910). Compare formula presence and text before cached values. Include
+  a change at the far corner of a sparse sheet and two integers beyond
+  exact binary floating-point precision. Verify that a replaced workbook
+  invalidates the next page even when the visible sample is unchanged.
 
 - An Excel error and a string can both display `#DIV/0!` (#43990). Check the saved type and value.
   Put an unrelated cell inside an XML extension between a real error and the next implicit address.

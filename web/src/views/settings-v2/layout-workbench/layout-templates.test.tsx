@@ -203,14 +203,22 @@ describe("the layout choice", () => {
     hub.state = { mode: "compact", custom: { [TASKS]: "hidden", [FILES]: "hidden" } };
     await openPage();
     expect(choices()).toEqual(["standard", "compact", "custom"]);
+    // The cards in the list are only drawn again when something in them changed, so read them after every step.
+    expect([shown(TASKS), shown(FILES)]).toEqual(["pinned", "more"]);
     await click(pick(TASKS, "more"));
     expect(mode()).toBe("custom");
+    expect([shown(TASKS), shown(FILES)]).toEqual(["more", "more"]);
     expect(hub.state.custom).toEqual({ [TASKS]: "more", [FILES]: "more" });
 
     await click(byId("uil-undo-action"));
     expect(hub.patches.at(-1)!.operations).toEqual([{ op: "undo_grouped_adoption", revision: "r2" }]);
     expect(mode()).toBe("compact");
+    expect([shown(TASKS), shown(FILES)]).toEqual(["pinned", "more"]);
     expect(hub.state.custom).toEqual({ [TASKS]: "hidden", [FILES]: "hidden" });
+    await choose("standard");
+    expect([shown(TASKS), shown(FILES)]).toEqual(["pinned", "pinned"]);
+    await choose("compact");
+    expect([shown(TASKS), shown(FILES)]).toEqual(["pinned", "more"]);
     await choose("custom");
     expect([shown(TASKS), shown(FILES)]).toEqual(["hidden", "hidden"]);
   });

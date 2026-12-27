@@ -243,6 +243,17 @@ const flush = async (times = 8) => {
 let host: HTMLDivElement;
 let root: Root;
 
+/** A popover or dialog by its test ID. They are drawn beside the page, so looking there first spares searching the page. */
+const overlay = (testId: string): HTMLElement | null => {
+  const selector = `[data-testid="${testId}"]`;
+  for (const el of document.body.children) {
+    if (el === host) continue;
+    const found = el.matches(selector) ? el : el.querySelector(selector);
+    if (found) return found as HTMLElement;
+  }
+  return document.body.querySelector<HTMLElement>(selector);
+};
+
 beforeAll(async () => {
   await loadPages();
 }, 60_000);
@@ -2655,11 +2666,11 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(restore()).toBeNull();
   });
 
-  it("renders 1:1 sidebar navigation parity (useTodosSplit tasks, custom groups, hidden pages) with zero fetches and supports Phase 7-0 sidebar Agents/Footer inline popovers & atomic adoption", async () => {
+  it("renders 1:1 sidebar navigation parity (useTodosSplit tasks, custom groups, hidden pages) with zero fetches", async () => {
     const fetchSpy = vi.fn(() => Promise.resolve(Response.json({})));
     vi.stubGlobal("fetch", fetchSpy);
 
-    // 1. Enable tasks split on roster + user custom group "Personal" + hide "review-center" (and attempt hiding protected "settings").
+    // Enable tasks split on roster + user custom group "Personal" + hide "review-center" (and attempt hiding protected "settings").
     setRoster({
       default: "m-owner",
       managers: [
@@ -2720,11 +2731,10 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(usageStrip).not.toBeNull();
     expect(usageStrip!.textContent).toContain("Codex");
     expect(usageStrip!.textContent).toContain("Antigravity");
+  });
 
-    // 2. Seed pre-Phase-7 baseline (sidebar-conversations has only 2 old entries; sidebar-agents & sidebar-footer absent in layout.baseline, present in recommendation.baseline).
-    act(() => root.unmount());
-    root = createRoot(host);
-    resetStore();
+  it("supports Phase 7-0 sidebar Agents/Footer inline popovers & atomic adoption", async () => {
+    // Seed pre-Phase-7 baseline (sidebar-conversations has only 2 old entries; sidebar-agents & sidebar-footer absent in layout.baseline, present in recommendation.baseline).
     const base = makeSnapshot({ withSecondEntry: true });
     const webEntry = (id: string, visibility: UIPlacementVisibility) => ({
       id: uIPlacementID(id),
@@ -4202,7 +4212,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     await flush(12);
 
-    const dialog = () => document.body.querySelector<HTMLElement>('[data-testid="uil-overall-adopt-dialog"]');
+    const dialog = () => overlay("uil-overall-adopt-dialog");
     expect(dialog()).not.toBeNull();
     expect(dialog()!.querySelector('[data-overall-adopt-region="core/conversation.header"]')).not.toBeNull();
     expect(dialog()!.querySelector('[data-overall-adopt-region="core/message.footer"]')).not.toBeNull();
@@ -4484,7 +4494,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await act(async () => tasksBtn.click());
     await flush();
 
-    const floatCard = () => document.body.querySelector<HTMLElement>('[data-testid="uil-quick-popover"]')!;
+    const floatCard = () => overlay("uil-quick-popover")!;
     expect(floatCard()).not.toBeNull();
     expect(floatCard().querySelector('[data-testid="uil-float-title"]')?.textContent).toBe(
       t("settings-ui-layout.item_header_tasks"),

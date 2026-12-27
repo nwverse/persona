@@ -30,7 +30,7 @@ import { itemRoute } from "../../lib/inbox";
 import { href, navigate, onLinkClick } from "../../lib/router";
 import { useComposition } from "../../lib/ime";
 import { composing } from "../../lib/send-history";
-import { todoStageIndex } from "../../lib/todo-stage";
+import { observedTodoStage } from "../../lib/todo-stage-observed";
 import type { TodoDecisionOption } from "../../lib/todo-board-wire";
 import { hubHas, useStore } from "../../lib/store";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
@@ -48,6 +48,7 @@ import {
 import { stateName } from "../../lib/state-labels";
 import type { AgentState } from "../../lib/types";
 import { HandoverDialog } from "../../features/tasks/lazy-task-dialog";
+import { ownerDeliveryApproval } from "../../lib/todo-triage";
 import { taskDecisionCue } from "./task-decision-cue";
 import { coreTaskGlance } from "../../features/tasks/glance";
 import { useReachableTask } from "../../features/tasks/todo-reads";
@@ -1992,7 +1993,9 @@ export function TaskDetailView({
 
   const terminal = isTerminalTaskPhase(task.phase);
   const parsedPhase = parseCoreTaskPhase(task.phase);
-  const cue = taskDecisionCue(task);
+  const decision = taskDecisionCue(task);
+  // The question's source check does not resolve a separate delivery hold.
+  const cue = taskTodo && ownerDeliveryApproval(taskTodo) ? undefined : decision;
   const tone = cue?.muted ? "muted" : taskPhaseTone(task.phase);
   const prAuthFailure = findPRAuthReadFailure(task, assistantDeliveryGate);
   const settingsManager = isMultiAssistant ? targetManager : undefined;
@@ -2001,7 +2004,18 @@ export function TaskDetailView({
   const openSettings = (url: string) => navigate(url);
   const waitKey = taskWaitKey(task.wait);
   const waitReasonText = taskWaitWords(task.wait);
-  const showStageBar = task.stage_kind !== "general" && todoStageIndex(task.stage) >= 0;
+  const stageView = observedTodoStage({
+    stage: task.stage,
+    stage_kind: task.stage_kind,
+    pr_url: task.pr_url,
+    pr_status: task.pr_status,
+    other_prs: task.other_prs,
+    delivery: task.delivery,
+    stage_done: task.stage_done,
+  });
+  // The strip keeps its old visibility rule: code work with a known stage. PR links stay in the repository links
+  // section, so the strip itself gains no duplicate anchor.
+  const showStageBar = task.stage_kind !== "general" && stageView.index >= 0;
   const gates = detail.gates ?? [];
   const recordedGates = gates.filter((g) => g.state === "active");
   const activeGates: TaskBlocker[] = parkedOn?.todo_id && !recordedGates.some((g) => g.target === parkedOn.todo_id)
@@ -2070,7 +2084,11 @@ export function TaskDetailView({
   );
   const stageBar = showStageBar && (
     <div className="task-detail-stage-wrap" data-testid="task-detail-stage-bar">
-      <TodoStageBar stage={task.stage} stageKind={task.stage_kind} done={terminal} />
+      <TodoStageBar
+        stage={stageView.stage ?? undefined}
+        stageKind={task.stage_kind}
+        done={terminal || stageView.done}
+      />
     </div>
   );
   const hasQuickAddRow =
@@ -2469,8 +2487,8 @@ export function TaskDetailView({
                 )}
               </div>
 
-              {cue?.check && (
-                <div data-task-decision-check className="text-label text-ink-2 [overflow-wrap:anywhere]">{cue.check}</div>
+              {decision?.check && (
+                <div data-task-decision-check className="text-label text-ink-2 [overflow-wrap:anywhere]">{decision.check}</div>
               )}
 
               {/* Single-assistant view omits redundant assistant name; shown only in multi-assistant hubs */}
