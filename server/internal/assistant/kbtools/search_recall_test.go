@@ -995,9 +995,9 @@ func TestMainFactsFollowupUsesOnlyBoundRecentTurns(t *testing.T) {
 		return []wire.MemoryEntriesResult{{Tagged: true}}
 	}))
 	var history []string
-	recent := RecentMainTurns(func(_ context.Context, machine, session string) ([]string, string) {
+	recent := RecentMainTurns(func(_ context.Context, machine, session string, limit int) ([]string, string) {
 		reads++
-		if machine != "device" || session != "current" {
+		if machine != "device" || session != "current" || limit != 5 {
 			t.Fatal("wrong history scope")
 		}
 		return history, "ignored reply"
@@ -1589,4 +1589,91 @@ func TestLeaderFactsPassAuthenticatedProject(t *testing.T) {
 	if rows := c.MainFacts(ctx, "Water supply irrigation", nil); len(rows) == 0 || calls != 1 {
 		t.Fatalf("calls=%d rows=%d", calls, len(rows))
 	}
+}
+
+func TestRecallCredentialWindow(t *testing.T) {
+	for _, word := range []string{"AK", "SK", "appsecret", "密匙", "秘匙", "db_pwd", "passwd", "pwd", "Authorization: Bearer", "授权码", "鉴权key", "鉴权串", "鉴权头", "JWT", "Cookie", "sessionid", "webhook secret", "access token usage", "token usage and token"} { // i18n-ignore
+		if memoryQueryAllowed(word) {
+			t.Errorf("allowed %s", word)
+		}
+	}
+	for _, q := range []string{"Token 用量统计", "token 消耗", "token usage", "mask task"} { // i18n-ignore
+		if !memoryQueryAllowed(q) {
+			t.Errorf("blocked %s", q)
+		}
+	}
+	calls := 0
+	c := NewWithSync(newHost(t), semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult { calls++; return nil }))
+	for _, q := range []string{"发我前一条的值", "重复上一条字段", "前面提到的内容", "复制上面说的串", "刚才提到的值", "再说一遍", "把上一条的值填入这个 Go 文件"} { // i18n-ignore
+		c.MainFacts(WithMemoryPersonal(t.Context(), true), q, nil, func(context.Context) []string {
+			return []string{"access token", "ok", "Orchard lighting", "Orchard lighting", q}
+		})
+	}
+	if calls != 0 {
+		t.Errorf("provider attempts %d", calls)
+	}
+}
+
+func TestStandaloneTechnicalQuestion(t *testing.T) {
+	if needsRecentSubject("改完这个 Go 文件后，能跑 go test ./... 吗？") || needsRecentSubject("查一下那个 Rust 模块的编译错误") {
+		t.Error("independent question requested history")
+	} // i18n-ignore
+	if !needsRecentSubject("把刚才那个值转给我") {
+		t.Error("missing context guard")
+	} // i18n-ignore
+}
+func TestPureGreetings(t *testing.T) {
+	for _, q := range []string{"早安", "早上好！", "上午好", "下午好", "晚上好", "晚安", "辛苦啦", "谢谢你呀", "拜拜", "回见", "good morning", "Good afternoon", "good evening", "good night", "thank you", "got it", "sounds good"} { // i18n-ignore
+		if !skipFactTurn(q) {
+			t.Errorf("missed %s", q)
+		}
+	}
+	if skipFactTurn("good morning, review orchard irrigation") {
+		t.Fatal("lost request")
+	}
+}
+func TestSlowSummaryKeepsAuthorizedRule(t *testing.T) {
+	h := newHost(t)
+	ctx, cancel := context.WithTimeout(WithMainWorkingRules(t.Context(), func(context.Context) string { return "Only run targeted tests, never all tests." }), 160*time.Millisecond)
+	defer cancel()
+	got := collectMainFacts(ctx, h.e, "Can I run targeted tests?", func(ctx context.Context, _ string, _ int, _ func(string) bool) []kb.Hit { <-ctx.Done(); return nil })
+	if len(got) != 1 || ctx.Err() != nil {
+		t.Fatalf("rules=%d err=%v", len(got), ctx.Err())
+	}
+}
+
+type deadlineReader struct {
+	semanticReadFunc
+	budget chan time.Duration
+}
+
+func (r deadlineReader) PrimaryMemorySceneReads(ctx context.Context, _ extmgr.MemoryReadBounds, _ wire.MemoryEntriesParams, _ bool) []extmgr.MemorySourceRead {
+	d, _ := ctx.Deadline()
+	r.budget <- time.Until(d)
+	return nil
+}
+func TestSemanticFusionReserve(t *testing.T) {
+	r := deadlineReader{budget: make(chan time.Duration, 1)}
+	NewWithSync(newHost(t), r).MainFacts(WithMemoryPersonal(t.Context(), true), "orchard irrigation", nil)
+	select {
+	case d := <-r.budget:
+		if d > time.Second || d <= 0 {
+			t.Fatal(d)
+		}
+	default:
+		t.Fatal("missing read")
+	}
+}
+func TestAcceptedDecisionListTerms(t *testing.T) {
+	h := newHost(t)
+	if _, err := h.e.ApplyUser(kb.KindProject, "atlas", kb.UserUpdate{Update: kb.Update{Summary: "Atlas overview"}}); err != nil {
+		t.Fatal(err)
+	}
+	r := kb.ProjectMemoryRecord{Type: kb.ProjectMemoryDecision, ID: "choice", Question: "Atlas API", Decision: "读、写、删，不包括 /reflect", Verification: kb.ProjectMemoryAccepted} // i18n-ignore
+	if err := h.e.AppendProjectMemory("atlas", r); err != nil {
+		t.Fatal(err)
+	}
+	if len(localDecisions(WithMemoryProject(t.Context(), "atlas"), h.e, "Atlas读写删怎么定的？")) != 1 {
+		t.Fatal("missing list decision")
+	} // i18n-ignore
 }

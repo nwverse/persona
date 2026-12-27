@@ -195,6 +195,7 @@ func TestExplicitWorkerShareRoundTrip(t *testing.T) {
 	}, true}
 	c := NewWithSync(h, provider)
 	ctx := WithWriteInspect(WithMemoryPersonal(rememberCtx(), true), func(string) ([]string, error) { return nil, nil })
+	ctx = WithGlobalRuleCheck(ctx, func(_ context.Context, text string) bool { return text == "Use metric units" })
 	shared := jsonRaw(`{"text":"Use metric units","visibility":"shared_with_workers"}`)
 	for _, denied := range []context.Context{WithWriteInspect(rememberCtx(), func(string) ([]string, error) { return nil, nil }), rememberCtx(), WithMemoryPersonal(ctx, false), WithWriteInspect(ctx, func(string) ([]string, error) { return []string{"health"}, nil }), requestrole.WithNotOwner(ctx, true), requestrole.WithOutward(ctx), kbrel.WithCaller(ctx, kbrel.Caller{Known: true, Guest: true}), kbrel.WithCaller(ctx, kbrel.Caller{Known: true, Space: "other"})} {
 		if _, err := c.Tool(denied, "memory_remember", shared); err == nil {
@@ -622,6 +623,7 @@ func TestMemoryProjectDefaultsAndDelivery(t *testing.T) {
 	}, true}
 	c := NewWithSync(h, reader)
 	ctx := WithWriteInspect(WithMemoryPersonal(rememberCtx(), true), func(string) ([]string, error) { return nil, nil })
+	ctx = WithGlobalRuleCheck(ctx, func(_ context.Context, text string) bool { return text == "Delivery rule 5" })
 	for i, tc := range []struct {
 		project, visibility string
 		shared              bool
@@ -644,7 +646,7 @@ func TestMemoryProjectDefaultsAndDelivery(t *testing.T) {
 		entries = append(entries, wire.MemoryEntry{ID: fmt.Sprint(i), Layer: "fact", Status: "active", SourceRef: string(ref.SourceID), Text: item.Content})
 	}
 	for _, slug := range []string{"atlas", "other", "restricted"} {
-		entries = append(entries, wire.MemoryEntry{ID: slug, Layer: "fact", Status: "active", SourceRef: "project:" + slug, Text: "Summary " + slug, Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: wire.MemoryPlaceID(slug)}}}})
+		entries = append(entries, wire.MemoryEntry{ID: slug, Layer: "fact", Status: "active", SourceRef: "project:" + slug, Text: "Delivery summary " + slug, Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: wire.MemoryPlaceID(slug)}}}})
 	}
 	search := c.WorkerSearch(&platformtest.MemStore{}, func(context.Context) (string, string) { return "task", "atlas" }, t.Logf)
 	rows, status, _ := search(ctx, "delivery")
@@ -653,7 +655,7 @@ func TestMemoryProjectDefaultsAndDelivery(t *testing.T) {
 	}
 	for _, row := range rows {
 		switch row.Text {
-		case "Delivery rule 0", "Delivery rule 5", "Summary atlas":
+		case "Delivery rule 0", "Delivery rule 5", "Delivery summary atlas":
 		default:
 			t.Fatal(row)
 		}
@@ -806,6 +808,65 @@ func TestApprovedGlobalRuleDefaultsShared(t *testing.T) {
 		doc, _, _, err := h.e.Store.ReadRememberRef(events[0].SourceRefs[0])
 		if err != nil || kb.SharedRemember(doc) != (i == 0) || len(doc.Projects) != 0 {
 			t.Fatal("wrong global visibility", i, err)
+		}
+	}
+}
+
+func TestGlobalShareRequiresApprovalAndSafeText(t *testing.T) {
+	h := newHost(t)
+	c := NewWithSync(h, workerWriter{nil, true})
+	ctx := WithWriteInspect(WithMemoryPersonal(rememberCtx(), true), func(string) ([]string, error) { return nil, nil })
+	for _, tc := range []struct {
+		body  string
+		allow bool
+	}{{"unapproved", false}, {"AK", true}, {"授权码", true}, {"webhook secret", true}} { // i18n-ignore
+		raw, _ := json.Marshal(rememberArgs{Text: tc.body, Visibility: "shared"})
+		if _, err := c.Tool(WithGlobalRuleCheck(ctx, func(context.Context, string) bool { return tc.allow }), "memory_remember", raw); err == nil {
+			t.Errorf("shared %q", tc.body)
+		}
+	}
+	if _, err := c.Tool(ctx, "memory_remember", jsonRaw(`{"text":"private note","visibility":"shared"}`)); err == nil {
+		t.Fatal("missing checker allowed")
+	}
+}
+func TestProjectWorkerQueryRanking(t *testing.T) {
+	h := newHost(t)
+	if _, err := h.e.ApplyUser(kb.KindProject, "atlas", kb.UserUpdate{Update: kb.Update{Summary: "Atlas overview"}}); err != nil {
+		t.Fatal(err)
+	}
+	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+		var rows []wire.MemoryEntry
+		for i, text := range []string{"Atlas calendar review", "Irrigation only", "Atlas lighting", "Calendar review", "Calendar tasks", "Irrigation pump schedule"} {
+			rows = append(rows, wire.MemoryEntry{ID: fmt.Sprint(i), Layer: "fact", Status: "active", Text: text, SourceRef: "project:atlas", Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "atlas"}}}})
+		}
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
+	}))
+	rows, ok := c.sharedFacts(t.Context(), h.e, "Atlas irrigation pump schedule", "atlas")
+	if !ok || len(rows) != 2 || rows[0].Assistant("").Text != "Irrigation pump schedule" {
+		t.Errorf("unexpected ranked results: %d", len(rows))
+	}
+}
+
+func TestProjectShareSensitiveTitleOrBody(t *testing.T) {
+	h := newHost(t)
+	h.e.Store.RecordSourceEvents = func() bool { return true }
+	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: "Orchard"}}); err != nil {
+		t.Fatal(err)
+	}
+	c := NewWithSync(h, workerWriter{nil, true})
+	ctx := WithMemoryProject(WithWriteInspect(WithMemoryPersonal(rememberCtx(), true), func(string) ([]string, error) { return nil, nil }), "orchard")
+	for i, a := range []rememberArgs{{Text: "SK"}, {Title: "授权码", Text: "Delivery rule"}} { // i18n-ignore
+		raw, _ := json.Marshal(a)
+		if _, err := c.Tool(ctx, "memory_remember", raw); err != nil {
+			t.Fatal(err)
+		}
+		events, err := h.e.Store.SourceEventReceipts(kbwire.EventPosition(i), 1)
+		if err != nil || len(events) != 1 {
+			t.Fatal(err)
+		}
+		item, _, _, err := h.e.Store.ReadRememberRef(events[0].SourceRefs[0])
+		if err != nil || kb.SharedRemember(item) {
+			t.Fatal("shared credential")
 		}
 	}
 }

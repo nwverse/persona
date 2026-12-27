@@ -26,3 +26,14 @@ func TestAutomatedStatusSummaryBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestAutomatedReportCounters(t *testing.T) {
+	for _, s := range []string{"【定时巡检播报】错误数：0", "[监控巡检] pending: 2", "巡检 错误数0 延迟 26ms", "monitoring pending：3 errors: 0"} { // i18n-ignore
+		if !AutomatedStatus(s) {
+			t.Error(s)
+		}
+	}
+	if AutomatedStatus("How to change monitoring pending: 2?") {
+		t.Fatal("ordinary question")
+	}
+}

@@ -309,6 +309,10 @@ func (s *Store) SourceEventReceipts(after kbwire.EventPosition, limit int) ([]kb
 }
 
 func (s *Store) hasSourceRef(ref kbwire.DurableSourceRef) (bool, error) {
+	return s.matchSourceRef(ref, false)
+}
+
+func (s *Store) matchSourceRef(ref kbwire.DurableSourceRef, logLine bool) (bool, error) {
 	j := &s.sourceEvents
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -328,7 +332,13 @@ func (s *Store) hasSourceRef(ref kbwire.DurableSourceRef) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return slices.ContainsFunc(event.SourceRefs, func(stored kbwire.DurableSourceRef) bool { return sameSourceRef(ref, stored) }), nil
+	return slices.ContainsFunc(event.SourceRefs, func(stored kbwire.DurableSourceRef) bool {
+		// Log revisions hash the entire line, including its zone-less timestamp.
+		if logLine {
+			ref.ObservedAt = stored.ObservedAt
+		}
+		return sameSourceRef(ref, stored)
+	}), nil
 }
 
 // ReadSourceRef takes the source metadata and the retained bytes under the

@@ -161,7 +161,13 @@ func (s *Store) publishProjectLog(id string, u UserUpdate) error {
 
 func (s *Store) currentSummaryLocked(ref kbwire.DurableSourceRef) (kbwire.RetainMaterial, error) {
 	if kind, id, ok := SummarySourceEntity(string(ref.SourceID)); ok && kind == KindProject && strings.HasPrefix(string(ref.SourceRevision), "log-") {
-		return s.projectLogMaterialLocked(id, "", ref.SourceRevision)
+		mat, err := s.projectLogMaterialLocked(id, "", ref.SourceRevision)
+		// The caller verified the exact published receipt. Reuse its instant
+		// when the unchanged local timestamp is read in another time zone.
+		if mat.Ref.SourceRevision == ref.SourceRevision {
+			mat.Ref.ObservedAt = ref.ObservedAt
+		}
+		return mat, err
 	}
 	if kind, id, ok := SummarySourceEntity(string(ref.SourceID)); ok && kind == KindProject && strings.HasPrefix(string(ref.SourceRevision), "decision-") {
 		var current kbwire.RetainMaterial
@@ -268,7 +274,7 @@ func (s *Store) HasProjectEvidence(slug string) bool {
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
 	if m, err := s.projectLogMaterialLocked(slug, "", ""); err == nil && m.Ref.SourceID != "" {
-		if known, err := s.hasSourceRef(m.Ref); err == nil && known {
+		if known, err := s.matchSourceRef(m.Ref, true); err == nil && known {
 			return true
 		}
 	}

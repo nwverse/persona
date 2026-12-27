@@ -200,3 +200,28 @@ func TestProjectMemoryMarksSummaryStale(t *testing.T) {
 	_, refreshed := projectViews(t, e, "persona")
 	fieldReview(t, refreshed.Freshness.Fields["summary"], "", 0)
 }
+
+func TestProjectLogEvidenceAcrossZones(t *testing.T) {
+	e := testEngine(t, &scriptModel{})
+	s := e.Store
+	s.RecordSourceEvents = func() bool { return true }
+	s.zone = time.UTC
+	if err := s.PutProject(&Project{Slug: "orchard", Name: "Orchard", Status: "active", Created: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ApplyUserWithRetain(KindProject, "orchard", UserUpdate{Update: Update{Log: "Inspect irrigation"}}); err != nil {
+		t.Fatal(err)
+	}
+	m, err := s.projectLogMaterialLocked("orchard", "", "")
+	if err != nil || !s.HasProjectEvidence("orchard") {
+		t.Fatal("missing initial evidence", err)
+	}
+	s.zone = time.FixedZone("shift", 8*3600)
+	if !s.HasProjectEvidence("orchard") {
+		t.Error("lost evidence after zone change")
+	}
+	got, _, err := s.ReadSummaryRef(m.Ref)
+	if err != nil || !got.Ref.Equal(m.Ref) {
+		t.Fatal("lost original publication", err)
+	}
+}

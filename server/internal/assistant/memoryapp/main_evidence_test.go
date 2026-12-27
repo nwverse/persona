@@ -95,3 +95,24 @@ func TestLeaderProjectPriorityAndSnapshotDedup(t *testing.T) {
 		t.Fatal("static evidence repeated")
 	}
 }
+
+func TestWorkingRuleActions(t *testing.T) {
+	for q, r := range map[string]string{
+		"对外发言需要批准吗":  "向外部群发消息须先审批", // i18n-ignore
+		"提工单需要授权吗":   "开工单先征得同意",    // i18n-ignore
+		"生产变更能直接操作吗": "线上变更先审批",     // i18n-ignore
+		"部署路径可以改代码吗": "部署目录只读",      // i18n-ignore
+		"等结果可以反复查吗":  "等待时禁止轮询",     // i18n-ignore
+	} {
+		f := evidenceFor(q)
+		if !f.allowsRule(f.overlap(evidenceFor(r))) {
+			t.Error(q)
+		}
+	}
+}
+
+func TestDecisionListWordBoundaries(t *testing.T) {
+	if !DecisionRelevant("Atlas supports Export、Import、Validate", "Atlas Import") {
+		t.Fatal("joined separate command names")
+	} // i18n-ignore
+}

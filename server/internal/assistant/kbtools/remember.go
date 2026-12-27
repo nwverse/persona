@@ -148,10 +148,14 @@ func (c *Component) remember(ctx context.Context, e *kb.Engine, raw json.RawMess
 	// Personal notes stay private. A project binding comes only from the host.
 	// An edit without an explicit visibility never promotes a private revision.
 	approved, _ := ctx.Value(globalRuleCheckKey{}).(func(context.Context, string) bool)
-	global := visibility == "" && project == "" && !exists && approved != nil && a.Title == rememberTitle(a.Text) && approved(ctx, a.Text)
+	global := project == "" && (visibility == ext.MemoryShared || visibility == "" && !exists) &&
+		approved != nil && a.Title == rememberTitle(a.Text) && approved(ctx, a.Text)
+	if project == "" && visibility == ext.MemoryShared && !global {
+		return "", errors.New("global sharing requires an approved rulebook entry")
+	}
 	if visibility == ext.MemoryShared || global || visibility == "" && project != "" && (!exists || kb.SharedRemember(old)) {
 		grant, ok := c.memorySource.(interface{ WorkerMemoryWritable() bool })
-		share := ok && grant.WorkerMemoryWritable() && kbrel.CallerFromContext(ctx) != nil && ctx.Value(memoryPersonalKey{}) == true && WriteInspectOf(ctx) != nil && len(cats) == 0 && !privateFactText(a.Text+" "+a.Title) &&
+		share := ok && grant.WorkerMemoryWritable() && kbrel.CallerFromContext(ctx) != nil && ctx.Value(memoryPersonalKey{}) == true && WriteInspectOf(ctx) != nil && len(cats) == 0 && !credentialText(a.Text) && !credentialText(a.Title) && !privateFactText(a.Text+" "+a.Title) &&
 			(project == "" || workerProject(e, project)) && (!exists || len(old.SensitiveCategories) == 0 && !kb.DocSensitive(kb.SensitivityOfItem(old)))
 		if share {
 			tags = []string{kb.RememberTag, kb.WorkerShareTag}

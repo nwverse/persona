@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const mainFactTimeout = memoryapp.MainReadTimeout
@@ -27,12 +26,19 @@ const mainFactTimeout = memoryapp.MainReadTimeout
 // Match whole conversational turns only. A short name or a ticket number
 // remains useful even when it has no surrounding words.
 // i18n-ignore: matches conversational filler in the original user query.
-var factFiller = lazyre.New(`^(嗯+|哦+|啊+|在吗|嗨|哈+|好的呢|可以|没问题|明白了?|知道了|对[的啊]?|进展呢?|有进展吗|有结果吗|说说|接着说|再说说|还有吗|好[的啊吧呀]?|行|是的|收到|谢谢|你好|继续[吧呢]?|然后呢?|[这那](个|事)?呢|[咋怎]么?样了?|如何了?|还有呢?|巡检(播报|通知|报告|结果)?|ok(ay)?|hi|hello|thanks|continue|goon|whatnext|howisitgoing)+$`)
+var factFiller = lazyre.New(`^(嗯+|哦+|啊+|在吗|嗨|哈+|好的呢|可以|没问题|明白了?|知道了|对[的啊]?|进展呢?|有进展吗|有结果吗|说说|接着说|再说说|还有吗|好[的啊吧呀]?|行|是的|收到|早安|早上好|上午好|下午好|晚上好|晚安|辛苦[了啦]?|谢谢(你[啦呀]?)?|拜拜|回见|good(morning|afternoon|evening|night)|thankyou|gotit|soundsgood|你好|继续[吧呢]?|然后呢?|[这那](个|事)?呢|[咋怎]么?样了?|如何了?|还有呢?|巡检(播报|通知|报告|结果)?|ok(ay)?|hi|hello|thanks|continue|goon|whatnext|howisitgoing)+$`)
 
 // i18n-ignore: matches credential requests in the original user query.
-var credentialTopic = lazyre.New(`密[码鑰钥碼]|秘[钥鑰]|令牌|凭[证据]|口令|私钥|助记词|验证码|pass(word|code|phrase)|(api|private|secret|access)key|(access|refresh|bearer|api|auth)token|clientsecret|recoverycode|one(timepassword|timecode)|seedphrase`)
+var credentialTopic = lazyre.New(`密[码鑰钥碼匙]|秘[钥鑰匙]|授权码|鉴权(key|串|头|bearer)|authorizationbearer|bearerheader|appsecret|webhooksecret|sessionid|dbpwd|令牌|凭[证据]|口令|私钥|助记词|验证码|pass(word|code|phrase)|(api|private|secret|access)key|(access|refresh|bearer|api|auth)token|clientsecret|recoverycode|one(timepassword|timecode)|seedphrase`)
 
-var credentialWord = lazyre.New(`(?i)\btokens?\b`)
+var credentialWord = lazyre.New(`(?i)\b(tokens?|ak|sk|passwd|pwd|jwt|cookies?|bearer)\b`)
+
+// i18n-ignore: usage metrics are not authentication tokens.
+var tokenMetric = lazyre.New(`(?i)\btokens?\s*(用量|消耗|usage\b)`)
+
+func credentialText(text string) bool {
+	return credentialTopic.MatchString(compactQuery(text)) || credentialWord.MatchString(tokenMetric.ReplaceAllString(text, " "))
+}
 
 func compactQuery(query string) string {
 	compact := strings.Map(func(r rune) rune {
@@ -53,7 +59,7 @@ func skipFactTurn(query string) bool {
 }
 
 func memoryQueryAllowed(query string) bool {
-	return strings.TrimSpace(query) != "" && utf8.ValidString(query) && !strings.ContainsAny(query, "<\x00") && !credentialTopic.MatchString(compactQuery(query)) && !credentialWord.MatchString(query) && !privateFactText(query)
+	return strings.TrimSpace(query) != "" && utf8.ValidString(query) && !strings.ContainsAny(query, "<\x00") && !credentialText(query) && !privateFactText(query)
 }
 
 func privateFactText(text string) bool {
@@ -115,7 +121,7 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 	}
 	deadline, _ := ctx.Deadline()
 	// Leave room for final authorization and fusion even if a reader ignores cancellation.
-	deadline = deadline.Add(-50 * time.Millisecond)
+	deadline = deadline.Add(-200 * time.Millisecond)
 	semanticCtx, stop := context.WithDeadline(ctx, deadline)
 	defer stop()
 	archiveCtx, stopArchive := context.WithTimeout(semanticCtx, 525*time.Millisecond)
@@ -213,18 +219,25 @@ func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchRea
 
 // Match demonstrative follow-ups, never infer a topic from another session.
 // i18n-ignore: recognizes references in the original user query.
+var previousReference = lazyre.New(`(?:前一条|上一条|(?:前面|上面|刚才)(?:提到|说)的)(?:的)?(?:值|字段|内容|串)?`)
+
+// i18n-ignore: demonstratives in the original query.
 var factReference = lazyre.New(`(?i)(?:[那这](?:个|件|块|条|串|组|段|两|些|套|边|次|事|份)|^(?:what|how|where|when|why|did|does|do|is|was|were|can|could|should)\b.*\b(?:that one|this one|it|those)\b)`)
 
 // A named object before the question is sufficient without borrowing history.
 // i18n-ignore: demonstrative noun phrases in the original input.
-var explicitFactTopic = lazyre.New(`^[那这](?:个|套|件|块|条|份)[ ]*(?:[[:alpha:]][[:alnum:]_-]{2,}|[\p{Han}]{2,}[ ]+[[:alpha:]][[:alnum:]_-]{2,}|[\p{Han}]{4,}(?:上次|怎么|如何|为什么|能否|是否))`)
+var explicitFactTopic = lazyre.New(`[那这]个\s*[[:alpha:]][[:alnum:]_-]+\s*(?:文件|命令|模块|项目|接口|服务|脚本|工具)|^[那这](?:个|套|件|块|条|份)[ ]*(?:[[:alpha:]][[:alnum:]_-]{2,}|[\p{Han}]{2,}[ ]+[[:alpha:]][[:alnum:]_-]{2,}|[\p{Han}]{4,}(?:上次|怎么|如何|为什么|能否|是否))`)
 
 // A request to repeat or paraphrase an implicit object needs the same local
 // safety check as a demonstrative, even without a leading pronoun.
 // i18n-ignore: dependent clauses in user input.
-var dependentRequest = lazyre.New(`^(?:那(?:还|就|到底|是|能|可|要|得|又|算|该|需)|这(?:是|就|能|算)|(?:能否|能不能|可以|请|帮我|麻烦|你|再|把|给我|能|否|不|一下|刚刚|刚才|上面|之前|的|内容|原文|说法|换种|换个说法|换一种说法|用别的话|[，、 ])*(?:转述|复述|重述|重复|告诉我|发一遍|说一遍|发给我|再发|再说))`)
+var dependentRequest = lazyre.New(`^(?:那(?:还|就|到底|是|能|可|要|得|又|算|该|需)|这(?:是|就|能|算)|(?:能否|能不能|可以|请|帮我|麻烦|你|再|把|给我|能|否|不|一下|刚刚|刚才|上面|之前|前面|上一条|前一条|提到|说的|字段|值|串|的|内容|原文|说法|换种|换个说法|换一种说法|用别的话|[，、 ])*(?:转述|复述|重述|重复|告诉我|发一遍|说一遍|发给我|再发|再说))`)
 
 func needsRecentSubject(query string) bool {
+	// A named destination does not resolve a reference to an earlier value.
+	if previousReference.MatchString(query) {
+		return true
+	}
 	if explicitFactTopic.MatchString(query) || topicSwitch.MatchString(query) && namedSubject.MatchString(query) {
 		return false
 	}
@@ -235,12 +248,13 @@ func needsRecentSubject(query string) bool {
 }
 
 // RecentMainTurns binds the history read to this authenticated foreground turn.
-func RecentMainTurns(read func(context.Context, string, string) ([]string, string), machine, session string) func(context.Context) []string {
+func RecentMainTurns(read func(context.Context, string, string, int) ([]string, string), machine, session string) func(context.Context) []string {
 	return func(ctx context.Context) []string {
 		if machine == "" || session == "" {
 			return nil
 		}
-		asks, _ := read(ctx, machine, session)
+		// Allow for a current turn already present in the device history.
+		asks, _ := read(ctx, machine, session, 5)
 		return asks
 	}
 }
@@ -266,11 +280,17 @@ func recentFactSubject(asks []string, query string) string {
 	if len(asks) > 0 && strings.TrimSpace(asks[len(asks)-1]) == query {
 		asks = asks[:len(asks)-1]
 	}
+	// Screen four prior turns before any early return from two-turn subject selection.
+	for _, ask := range asks[max(0, len(asks)-4):] {
+		if len(ask) > 360 || !memoryQueryAllowed(ask) {
+			return ""
+		}
+	}
 	var latest string
 	var dependent bool
 	for i := len(asks) - 1; i >= max(0, len(asks)-2); i-- {
 		ask := strings.TrimSpace(asks[i])
-		if len(ask) > 360 || !memoryQueryAllowed(ask) || kb.AutomatedStatus(ask) {
+		if kb.AutomatedStatus(ask) {
 			return ""
 		}
 		if skipFactTurn(ask) {
@@ -283,7 +303,7 @@ func recentFactSubject(asks []string, query string) string {
 		ask = strings.TrimSpace(topicLead.ReplaceAllString(ask, ""))
 		// A dependent observation can corroborate a short subject whose
 		// surrounding generic nouns would otherwise be stripped.
-		if factReference.MatchString(ask) || !memoryapp.HasFactSubject(ask) && !(dependent && memoryapp.HasFactAnchor(ask)) {
+		if previousReference.MatchString(ask) || factReference.MatchString(ask) || !memoryapp.HasFactSubject(ask) && !(dependent && memoryapp.HasFactAnchor(ask)) {
 			return ""
 		}
 		if latest == "" {
@@ -367,16 +387,25 @@ func collectMainFacts(ctx context.Context, e *kb.Engine, query string, search fu
 	// Keep current decisions in contention when process logs fill a mixed
 	// search page. Unused summary slots go back to logs and chat summaries.
 	const candidates, summaries = 36, 16
+	// Finish authorized work before the outer archive timer closes delivery.
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-20*time.Millisecond))
+		defer cancel()
+	}
 	decisions := localDecisions(ctx, e, query)
 	rules := mainWorkingFacts(ctx, query)
 	projectSummary := func(path string) bool {
 		return strings.HasPrefix(path, kb.KindProject+"/") && strings.HasSuffix(path, "/summary.md")
 	}
-	hits := search(ctx, query, summaries, func(path string) bool {
-		return skip(path) || !projectSummary(path)
+	out := append(rules, decisions...)
+	hits := <-readMainBranch(ctx, func() []kb.Hit {
+		return search(ctx, query, summaries, func(path string) bool {
+			return skip(path) || !projectSummary(path)
+		})
 	})
 	if ctx.Err() != nil {
-		return nil
+		return out
 	}
 	// The optional log scan must leave time to authorize earlier hits.
 	// Keep the parent deadline for visibility checks and cancellation.
@@ -397,10 +426,9 @@ func collectMainFacts(ctx context.Context, e *kb.Engine, query string, search fu
 		})
 	})
 	hits = append(hits, (<-logs)...)
-	out := append(rules, decisions...)
 	for _, hit := range hits {
 		if ctx.Err() != nil {
-			return nil
+			break
 		}
 		if skip(hit.Path) {
 			continue
@@ -469,7 +497,7 @@ func localDecisions(ctx context.Context, e *kb.Engine, query string) []memoryapp
 	var rows []memoryapp.Entry
 	for _, p := range projects[:min(len(projects), 12)] {
 		if ctx.Err() != nil {
-			return nil
+			break
 		}
 		if p.Mode == "reference-only" || !searchEntityVisible(e, kb.KindProject, p.Slug) || e.ArchiveHidden(kb.KindProject, p.Slug) {
 			continue
@@ -488,11 +516,11 @@ func localDecisions(ctx context.Context, e *kb.Engine, query string) []memoryapp
 			if anchor != "" && !strings.Contains(strings.ToLower(text), strings.ToLower(anchor)) {
 				continue
 			}
-			if len(text) > memoryapp.HandoffFactMax || !memoryapp.EntryRelevant(proto.AssistantEntry{Text: text}, query) {
+			if len(text) > memoryapp.HandoffFactMax || !memoryapp.DecisionRelevant(text, query) {
 				continue
 			}
 			if ctx.Err() != nil {
-				return nil
+				break
 			}
 			if !memoryQueryAllowed(text) || kb.AutomatedStatus(text) {
 				continue
@@ -505,7 +533,7 @@ func localDecisions(ctx context.Context, e *kb.Engine, query string) []memoryapp
 			}
 		}
 	}
-	return memoryapp.FuseMainFacts(query, rows, nil)
+	return memoryapp.FuseMainFacts(query, rows, nil, bound)
 }
 
 type mainRulesKey struct{}
@@ -524,7 +552,7 @@ func mainWorkingFacts(ctx context.Context, query string) []memoryapp.Entry {
 	for _, line := range strings.Split(read(ctx), "\n") {
 		text := strings.TrimSpace(line)
 		if ctx.Err() != nil {
-			return nil
+			break
 		}
 		if len(text) > memoryapp.HandoffFactMax || !memoryQueryAllowed(text) || kb.AutomatedStatus(text) {
 			continue

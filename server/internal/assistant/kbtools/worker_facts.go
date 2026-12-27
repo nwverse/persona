@@ -145,7 +145,7 @@ func (c *Component) sharedFacts(ctx context.Context, e *kb.Engine, query, projec
 		}
 	}
 	allowed = memoryapp.ProjectWorkerCandidates(query, allowed)
-	return allowed, ctx.Err() == nil
+	return memoryapp.RankedWorkerFacts(query, allowed), ctx.Err() == nil
 }
 
 func (c *Component) workerFacts(ctx context.Context, e *kb.Engine, entries []memoryapp.Entry, project string) ([]assistantwire.KBAgentMatch, string, bool) {

@@ -123,21 +123,50 @@ func (e Entry) matchesRecallSubject(lower string) bool {
 // i18n-ignore: query vocabulary, not UI copy.
 var taskFiller = lazyre.New(`(?i)工作|项目|卡片|页面|评审|验收|核对|检查|共享|决定|其他|上次|任务|确认|发布|\b(?:cards?|pages?|review|verify|project|acceptance|release|task|check)\b`)
 
-// ProjectWorkerCandidates keeps scoped evidence and short semantic searches.
-// Match global rules against the object of a descriptive task after authorization.
+// ProjectWorkerCandidates filters only authorized entries. A project name
+// identifies a partition, not the topic of every fact in that partition.
 func ProjectWorkerCandidates(query string, entries []Entry) []Entry {
-	if len(sceneTerms(query)) <= relevantTerms {
+	topic := taskFiller.ReplaceAllString(query, " ")
+	terms := slices.DeleteFunc(sceneTerms(topic), func(t string) bool { return memrecall.EntityStopwords[t] })
+	if len(terms) == 0 {
 		return entries
 	}
-	topic := taskFiller.ReplaceAllString(query, " ")
-	terms := sceneTerms(topic)
+	lower := strings.ToLower(topic)
+	short := len(sceneTerms(query)) <= relevantTerms
 	return slices.DeleteFunc(entries, func(e Entry) bool {
-		if e.where != nil || e.matchesRecallSubject(strings.ToLower(topic)) {
+		if e.where == nil && short {
 			return false
 		}
+		var scope string
+		if e.where != nil && len(e.where.Places) == 1 {
+			scope = strings.ToLower(string(e.where.Places[0].ID))
+			if len(terms) == 1 && terms[0] == scope {
+				return false
+			}
+		}
+		for _, subject := range e.subjects() {
+			if strings.EqualFold(subject, scope) {
+				continue
+			}
+			if _, ok := memrecall.MatchEntityInQuery(lower, subject); ok {
+				return false
+			}
+		}
+		text := sceneFiller.Replace(e.evidenceText())
+		if e.where != nil {
+			return !scanTerms(text, true, func(term string) bool {
+				_, ok := slices.BinarySearch(terms, term)
+				return ok && term != scope
+			})
+		}
 		match := termMatch{terms: terms, scene: true}
-		return !scanTerms(sceneFiller.Replace(e.evidenceText()), true, match.hit)
+		return !scanTerms(text, true, match.hit)
 	})
+}
+
+// RankedWorkerFacts applies the recall window after authorization and relevance filtering.
+func RankedWorkerFacts(query string, entries []Entry) []Entry {
+	return (Merged{entries: entries}).RankedRecall(taskFiller.ReplaceAllString(query, " "))
 }
 
 // HasFactAnchor checks for a non-filler term in an already corroborated turn.
@@ -157,7 +186,7 @@ func FuseMainFacts(query string, local, semantic []Entry, binding ...string) []E
 	diagnosis := incidentQuestion.MatchString(query)
 	answers := map[string]bool{}
 	coverage := map[string]factCoverage{}
-	subject := mainQuestions.Replace(query)
+	subject := mainQuestions.Replace(foldDecisionList(query))
 	terms := sceneTerms(subject)
 	allTerms := splitTerms(subject, true)
 	ids := recallNumber.FindAllString(query, -1)
@@ -178,6 +207,9 @@ func FuseMainFacts(query string, local, semantic []Entry, binding ...string) []E
 		decision := isLocal && strings.HasSuffix(e.SourceRef(), "/memory.jsonl")
 		seen := map[string]bool{}
 		matched := map[string]bool{}
+		if decision {
+			text = foldDecisionList(text)
+		}
 		scanTerms(text, true, func(t string) bool {
 			if decision {
 				if _, ok := slices.BinarySearch(allTerms, t); ok {
