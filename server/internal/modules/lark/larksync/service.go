@@ -344,6 +344,7 @@ type Service struct {
 
 	rtMu     sync.Mutex
 	runtimes map[string]*bindingRuntime
+	held     bool // no run may start: the sync is changing hands
 
 	// regMu orders the sync bots' registration steps (a begin or a poll at a time).
 	regMu sync.Mutex
@@ -360,6 +361,8 @@ type Service struct {
 	lastPrune time.Time
 	// grantRetry is when a grant whose refresh failed is tried again, by binding (keepGrants; the scheduler's own).
 	grantRetry map[string]time.Time
+	toldMu     sync.Mutex
+	told       told
 
 	// ownerBegin is held while AskOwner joins or starts the owner's authorization, so two asked at once (the meeting's
 	// and the calendar's) never both start one without the other's scopes: the second joins the first, or covers it.

@@ -217,7 +217,8 @@ over the other's messages.
 
 The host stores one owner per capability, `builtin` or `extension`, with a generation that grows by one at every change
 (table `capability_owners`). A capability without a row belongs to the built-in. Only the sync, `lark.sync`, has an owner
-today. Nothing changes it yet.
+today. `HandOver` and `TakeBack` of the sync service change it (`service_switch.go`). Nothing calls them, and they refuse
+unless the host has a verified successor, which it does not have while the candidate is not registered.
 
 Every write to the sync's tables names the owner and generation its run began under. The database compares them in the
 same transaction and holds the row, so a change of owner waits for a commit under way, and a later one is refused. A run
@@ -229,7 +230,8 @@ The steps below are for one capability. The others go on as they were.
 1. Check the package, permissions, IDs and data version. Nothing has changed yet.
 2. Stop taking this capability's new work: sync runs, Inbox reads, or bot messages and sends. Refuse the bot's switch
    while a meeting is live.
-3. Let running work finish. Record each send as sent, failed or unknown.
+3. Let running work finish. Record each send as sent, failed or unknown. The sync's switch does not wait: it is refused
+   while a run is under way.
 4. Stop the old writer. For the bot, confirm its connection is closed.
 5. Copy the saved state, compare the copy with its source, and save the new owner and the next generation. Refuse a copy
    that would not fit before anything is written.
@@ -279,9 +281,31 @@ The built-in must not go on from its frozen tables. The knowledge base keeps its
 number, and that position moved on with the extension. New rows numbered below it are taken as read, so their messages
 never arrive. In a test 1542 messages were lost this way.
 
-The extension's write access is withdrawn first. Then the cursors, the index, the outbox, its sequence and the owner are
-restored in one transaction. The sequence goes on after the knowledge base's position. If the transaction does not
-complete, the sync stays with the extension and is stopped, and the owner can try again.
+The extension's process is stopped and its write access withdrawn first. The host binds the storage to a run of its own,
+so a process that is still about cannot store anything. How the accounts' runs went is saved to the bindings. Then the
+cursors, the index, the outbox, its sequence and the owner are restored in one transaction, which compares the new tables
+with their source before it ends. The sequence goes on after the extension's last one, which is never behind the
+knowledge base's position. If the transaction does not complete, the sync stays with the extension and is stopped, and the
+owner can try again or let the extension go on. No account has to be authorized again.
+
+### Switching the sync
+
+- **Refused before anything is written:** without a verified successor; while the host still has the App Secret; while an
+  account in use reads through a sync app of its own, whose secret the extension does not have; while a run is under way;
+  or when the copy would not leave 128 MiB of the extension's 1 GiB free.
+- **The copy is whole:** all cursors, the index and the outbox with their sequences and times. Documents older than a week
+  are not offered to the knowledge base again, as the built-in does not either.
+- **It is compared twice:** the extension's records with what was read, and the tables once more in the transaction that
+  saves the owner, when nothing can write them any more. A run that another process stored in between refuses the switch.
+- **After the owner is saved** the extension gets its accounts, and only then reads. Until that succeeded neither side
+  runs. Asking for the switch again goes on from there, and asking for the way back works too.
+- **While the extension has the sync** the host refreshes the tokens, passes on what the owner changes on the accounts,
+  takes over how the runs went for the page and the notices, and sends `lark.messages` for what the extension stored. "Sync
+  now" does nothing then, and an account added through a sync app of its own is not read until the way back. After a restart
+  of the host the messages stored just before it may go untold, as with a run of the built-in. The host reaches the extension's storage beside the running process, not through its program.
+
+What the host has to add when the candidate is registered: its `Successor`, which starts and stops the verified program,
+binds its storage and moves the connector `larksync` between the two.
 
 ### Order of work
 

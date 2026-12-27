@@ -137,6 +137,24 @@ func cut(coll, base string, doc []byte) []change {
 	return out
 }
 
+func cursorChanges(binding, resource, value string, at time.Time) ([]change, error) {
+	raw, err := encode(cursorDoc{binding, resource, value, at})
+	return cut(cursorsColl, binding+"|"+resource, raw), err
+}
+
+func indexChange(r syncread.IndexRecord) (change, error) {
+	if r.Sources == nil {
+		r.Sources = []syncread.SourceRef{}
+	}
+	raw, err := encodeClean(indexDoc{r.Kind, r.Revision, r.BodyHash, r.Sources, r.Updated})
+	return change{coll: indexColl, key: r.Key, data: raw}, err
+}
+
+func rowChanges(r syncrun.Row) ([]change, error) {
+	raw, err := encodeClean(rowDoc{r.Seq, r.CanonicalKey, r.CreatedAt, r.Payload})
+	return cut(string(r.Kind), seqKey(r.Seq), raw), err
+}
+
 func baseOf(key string) string {
 	if i := strings.LastIndexByte(key, '/'); i >= 0 {
 		return key[:i]
@@ -576,13 +594,12 @@ func (a account) Commit(ctx context.Context, cursors map[string]string, recs []s
 		}
 	}
 	for resource, value := range cursors {
-		raw, err := encode(cursorDoc{a.binding, resource, value, now})
+		parts, err := cursorChanges(a.binding, resource, value, now)
 		if err != nil {
 			return err
 		}
-		base := lower + resource
-		left := stored[base]
-		for _, c := range cut(cursorsColl, base, raw) {
+		left := stored[lower+resource]
+		for _, c := range parts {
 			c.rev = left[c.key]
 			delete(left, c.key)
 			changes = append(changes, c)
@@ -611,14 +628,13 @@ func (a account) Commit(ctx context.Context, cursors map[string]string, recs []s
 	for _, k := range keys {
 		have, ok := old[k]
 		m := merge(have, ok, merged[k])
-		if m.Sources == nil {
-			m.Sources = []syncread.SourceRef{}
-		}
-		raw, err := encodeClean(indexDoc{m.Kind, m.Revision, m.BodyHash, m.Sources, now})
+		m.Key, m.Updated = k, now
+		c, err := indexChange(m)
 		if err != nil {
 			return err
 		}
-		changes = append(changes, change{coll: indexColl, key: k, data: raw, rev: revs[k]})
+		c.rev = revs[k]
+		changes = append(changes, c)
 	}
 
 	for _, row := range rows {
@@ -626,11 +642,12 @@ func (a account) Commit(ctx context.Context, cursors map[string]string, recs []s
 			return errors.New("outbox: unknown kind " + string(row.Kind))
 		}
 		st.Seq++
-		raw, err := encodeClean(rowDoc{st.Seq, row.CanonicalKey, now, row.Payload})
+		row.Seq, row.CreatedAt = st.Seq, now
+		parts, err := rowChanges(row)
 		if err != nil {
 			return err
 		}
-		changes = append(changes, cut(string(row.Kind), seqKey(st.Seq), raw)...)
+		changes = append(changes, parts...)
 	}
 	return s.apply(ctx, changes, st, stateRev)
 }

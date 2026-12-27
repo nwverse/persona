@@ -135,12 +135,13 @@ func (s *Service) acquireRefreshRuntime(key string) (*bindingRuntime, func()) {
 }
 
 // claimRun acquires key's runtime and marks it running under s.rtMu so deletion cannot detach it before running is
-// observed. Returns nil when a run is already under way on key.
+// observed. Returns nil when a run is already under way on key, or the sync is
+// changing hands.
 func (s *Service) claimRun(key string) *bindingRuntime {
 	s.rtMu.Lock()
 	defer s.rtMu.Unlock()
 	rt := s.runtimeLocked(key)
-	if !rt.running.CompareAndSwap(false, true) {
+	if s.held || !rt.running.CompareAndSwap(false, true) {
 		return nil
 	}
 	return rt
@@ -583,6 +584,9 @@ func (s *Service) tickOnce(ctx context.Context) {
 	}
 	if held.Owner != larksyncwire.OwnerBuiltin {
 		s.keepGrants(ctx)
+		if err := s.attend(ctx); err != nil && !errors.Is(err, errNoSuccessor) {
+			s.host.Logf("lark sync: beside the extension: %v", err)
+		}
 		return
 	}
 	if s.lastPrune.IsZero() || now.Sub(s.lastPrune) >= syncrun.PruneEvery {

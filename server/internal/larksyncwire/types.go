@@ -753,3 +753,24 @@ type Store interface {
 	LarkSyncDocsSince(ctx context.Context, since time.Time) ([]OutboxRow, error)
 	PruneLarkSyncOutbox(ctx context.Context, held Tenure, before time.Time) (int64, error)
 }
+
+// SwitchStore is a Store whose sync can change hands.
+type SwitchStore interface {
+	Store
+	// ReadLarkSync gives to all the tables hold, as of one moment.
+	ReadLarkSync(ctx context.Context, to Saved) error
+	// HandOverLarkSync makes the extension the owner, in a new generation. check is given the tables once nothing writes
+	// them any more; its error refuses. ErrNotOwner unless the built-in has the sync under held.
+	HandOverLarkSync(ctx context.Context, held Tenure, check Saved) (Tenure, error)
+	// TakeBackLarkSync replaces the tables with what fill gives and makes the built-in the owner, in one transaction.
+	// check is given the new tables before it ends. held is the extension's tenure.
+	TakeBackLarkSync(ctx context.Context, held Tenure, fill func(Saved) error, check Saved) (Tenure, error)
+}
+
+// Saved takes everything the sync keeps, one value at a time and the last sequence at the end.
+type Saved interface {
+	Cursor(binding, resource, value string, at time.Time) error
+	Index(rec IndexRecord) error
+	Row(r OutboxRow) error
+	Seq(last int64) error
+}
